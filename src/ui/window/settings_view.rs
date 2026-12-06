@@ -404,6 +404,7 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    #[cfg(windows)]
     pub(crate) fn finish_update_install(&mut self, cx: &mut Cx<'_, Msg>, result: Result<(), String>) {
         match result {
             Ok(()) => self.quit(cx),
@@ -718,6 +719,7 @@ impl Shell {
                 else { self.status = crate::updater::NOT_THIS_PROFILE.into(); }
                 self.refresh_update_settings(cx);
             }
+            #[cfg(windows)]
             "desktop.update.later" => {
                 if let Err(e) = crate::updater::approve_next_start() { self.status = e; }
                 self.refresh_update_settings(cx);

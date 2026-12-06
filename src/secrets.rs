@@ -5,6 +5,7 @@
 //! * Windows: a generic credential written with `CRED_PERSIST_LOCAL_MACHINE` (C# port ADR 0008:
 //!   refresh tokens must not roam with the Windows profile; the `keyring` crate can only write
 //!   `CRED_PERSIST_ENTERPRISE`), the value as UTF-8. Linux: Secret Service through `keyring`.
+//!   macOS: generic passwords in the user's Keychain through `keyring`.
 //! * Upgrade from 0.1.0, which wrote `session.Barbican` and friends (service `Barbican`, user
 //!   `<name>`) through `keyring`: the default profile adopts such an entry the first time it is
 //!   read (copy, read back, then remove the old one). Other profiles never look at the old names.
@@ -306,7 +307,7 @@ mod os {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 mod os {
     use super::ReadError;
     use std::collections::HashMap;
@@ -335,6 +336,36 @@ mod os {
     pub fn read(target: &str) -> Result<Option<String>, ReadError> { super::keyring_read("mdmail", target) }
     pub fn write(target: &str, value: &str) -> bool { entry(target).is_some_and(|e| e.set_password(value).is_ok()) }
     pub fn remove(target: &str) { if let Some(e) = entry(target) { let _ = e.delete_credential(); } }
+}
+
+#[cfg(target_os = "macos")]
+mod os {
+    use super::ReadError;
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+    use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+
+    fn listed(service: &str, account: &str) -> bool {
+        let Ok(keychain) = SecKeychain::default_for_domain(SecPreferencesDomain::User) else { return false; };
+        ItemSearchOptions::new()
+            .keychains(&[keychain])
+            .class(ItemClass::generic_password())
+            .service(service)
+            .account(account)
+            .load_attributes(true)
+            .limit(1)
+            .search()
+            .is_ok_and(|items| !items.is_empty())
+    }
+
+    pub fn contains(target: &str) -> bool { listed("mdmail", target) }
+    pub fn contains_legacy(name: &str) -> bool { listed("Barbican", name) }
+    pub fn read(target: &str) -> Result<Option<String>, ReadError> { super::keyring_read("mdmail", target) }
+    pub fn write(target: &str, value: &str) -> bool {
+        keyring::Entry::new("mdmail", target).and_then(|entry| entry.set_password(value)).is_ok()
+    }
+    pub fn remove(target: &str) {
+        if let Ok(entry) = keyring::Entry::new("mdmail", target) { let _ = entry.delete_credential(); }
+    }
 }
 
 /// An in-memory [`Backend`] for tests (never the Credential Manager): the profile's entries, the

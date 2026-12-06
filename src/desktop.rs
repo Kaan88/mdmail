@@ -106,9 +106,29 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
         out.push(row("section", "", "Updates", "This profile does not update mdmail. The default profile checks for updates and installs them."));
         return out;
     }
+    out.push(row("section", "", "Updates", ""));
+    #[cfg(windows)]
+    windows_update_rows(&mut out);
+    #[cfg(unix)]
+    {
+        let (button, label, status) = updater::about();
+        let mut r = row("button", button, "Updates", &format!("mdmail {} · {status}", updater::VERSION));
+        r.text = s(label);
+        out.push(r);
+    }
+    let update_help = if cfg!(windows) {
+        "Checks every few hours and downloads new versions in the background. Nothing installs until you say so."
+    } else {
+        "Checks at launch and every few hours. Choose an available update to download and install it."
+    };
+    out.push(toggle("desktop.autoUpdate", "Check for updates automatically", update_help, p.bool("desktop.autoUpdate", true)));
+    out
+}
+
+#[cfg(windows)]
+fn windows_update_rows(out: &mut Vec<crate::ui_types::SettingRow>) {
     let st = updater::state();
     let kind = updater::current_kind();
-    out.push(row("section", "", "Updates", ""));
     let (label, button) = match st.status {
         updater::Status::Ready => ("Restart to update", "desktop.update.restart"),
         updater::Status::Available if !matches!(kind, updater::Kind::Dev) => ("Download", "desktop.update.download"),
@@ -129,9 +149,6 @@ fn about_rows(enabled: bool, p: &settings::Settings) -> Vec<crate::ui_types::Set
         later.text = s("Install next time");
         out.push(later);
     }
-    out.push(toggle("desktop.autoUpdate", "Check for updates automatically",
-        "Checks every few hours and downloads new versions in the background. Nothing installs until you say so.", p.bool("desktop.autoUpdate", true)));
-    out
 }
 
 /// After a desktop setting changed. `by_user`: the user flipped its toggle on the Settings page
