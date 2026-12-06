@@ -24,7 +24,7 @@ def wait_for_state(app, port, predicate, description, command="shell"):
         try:
             state = json.loads(send(port, command))
             if isinstance(state, dict) and predicate(state):
-                return
+                return state
         except (OSError, ValueError):
             pass
         time.sleep(0.25)
@@ -43,7 +43,7 @@ def open_startup_gate(app, gate):
     raise RuntimeError("The primary never entered startup recovery")
 
 
-def check_web_reader(app, port, scratch, *, enabled=True):
+def check_web_reader(app, port, scratch, *, enabled=True, macos=False):
     if send(port, "composer close") != "ok":
         raise RuntimeError("Could not close the handoff draft")
     wait_for_state(app, port, lambda s: s.get("composer") is None, "the closed handoff draft")
@@ -69,12 +69,50 @@ def check_web_reader(app, port, scratch, *, enabled=True):
                 and web["seq"] > 0 and web["page_h"] and web["place"] == "Shown")
 
     wait_for_state(app, port, reader_shown, "a measured HTML message in its native child slot", command="reader")
+    if macos:
+        if send(port, "ctx at 8 100") != "ok":
+            raise RuntimeError("Could not open the context menu outside the reader")
+        wait_for_state(app, port, lambda s: s.get("menu_rect") is not None,
+                       "the laid-out context menu", command="reader")
+        for _ in range(5):
+            state = json.loads(send(port, "reader"))
+            mx, _, mw, _ = state["menu_rect"]
+            if mx + mw > state["web"]["slot"][0] or not reader_shown(state) or state["web"]["covered"]:
+                raise RuntimeError(f"The non-overlapping menu disturbed the web view: {state['web']}")
+            time.sleep(0.05)
+        send(port, "key Escape")
+        wait_for_state(app, port, lambda s: s["menu"] is None, "the dismissed context menu", command="reader")
+        print("The macOS HTML reader stayed shown under a non-overlapping context menu.")
+        x, y, _, _ = state["web"]["slot"]
+        if send(port, f"ctx at {x + 20} {y + 20}") != "ok":
+            raise RuntimeError("Could not open the context menu over the reader")
+        wait_for_state(app, port, lambda s: s["menu_rect"] is not None and s["web"]["place"] == "Parked",
+                       "the reader parked under an overlapping context menu", command="reader")
+        send(port, "key Escape")
+        wait_for_state(app, port, reader_shown, "the reader restored after the overlapping menu", command="reader")
     if not send(port, "code-preview packaged smoke overlay").startswith("ok open=true"):
         raise RuntimeError("Could not open the reader overlay")
     wait_for_state(app, port, lambda s: s["web"]["place"] == "Parked", "the parked web view", command="reader")
     send(port, "code-preview cancel")
     wait_for_state(app, port, reader_shown, "the restored web view", command="reader")
     print("The packaged web view rendered and measured an HTML message, parked under an overlay and restored.")
+    if macos:
+        state = json.loads(send(port, "reader"))
+        x, y, _, _ = state["web"]["slot"]
+        reply = send(port, f"fixture-search-edit-menu {x + 20} {y + 20}")
+        if reply != "ok":
+            raise RuntimeError(f"Could not open the title search field's edit menu: {reply}")
+        state = wait_for_state(app, port, lambda s: s["first_search_edit_place"] is not None,
+                               "the first frame with a laid-out search edit menu", command="reader")
+        mx, my, mw, mh = state["search_edit_rect"]
+        x, y, w, h = state["web"]["slot"]
+        if not (mx < x + w and x < mx + mw and my < y + h and y < my + mh):
+            raise RuntimeError(f"The title search edit menu {state['search_edit_rect']} missed the HTML slot {state['web']['slot']}")
+        if state["first_search_edit_place"] != "Parked":
+            raise RuntimeError(f"The HTML reader was {state['first_search_edit_place']} on the first frame of the search edit menu")
+        send(port, "key Escape")
+        wait_for_state(app, port, reader_shown, "the reader restored after the search edit menu", command="reader")
+        print("The macOS HTML reader parked on the first frame of the overlapping title search edit menu.")
 
 
 def check_pdf_pixels(app, port, scratch):
@@ -196,14 +234,30 @@ def check_cli_handoff(binary, env, macos, *, web=True):
                     raise RuntimeError("A duplicate login launch showed the window")
                 relaunch()
                 wait_for_state(app, port, lambda s: s.get("hidden") is False, "the window shown by a relaunch", command="desk")
-                check_web_reader(app, port, scratch, enabled=web)
+                check_web_reader(app, port, scratch, enabled=web, macos=macos)
                 if web:
                     check_file_preview(app, port, scratch, macos=macos)
+                if macos:
+                    check_mac_chrome(app, port)
                 if send(port, "tray quit") != "ok" or app.wait(timeout=20) != 0:
                     raise RuntimeError("The handoff demo did not shut down cleanly")
             finally:
                 if app.poll() is None:
                     app.kill()
+
+
+def check_mac_chrome(app, port):
+    wait_for_state(app, port, lambda s: s["title_inset"] > 0 and not s["fullscreen"],
+                   "the windowed traffic-light inset", command="window chrome")
+    if send(port, "window fullscreen") != "ok":
+        raise RuntimeError("Could not enter macOS full screen")
+    wait_for_state(app, port, lambda s: s["fullscreen"] and s["title_inset"] == 0,
+                   "the full-screen title without traffic lights", command="window chrome")
+    if send(port, "window exit-fullscreen") != "ok":
+        raise RuntimeError("Could not exit macOS full screen")
+    wait_for_state(app, port, lambda s: s["title_inset"] > 0 and not s["fullscreen"],
+                   "the restored traffic-light inset", command="window chrome")
+    print("The macOS title inset followed the transition into and out of full screen.")
 
 
 def check_mac_links(app, port, bundle):

@@ -554,6 +554,8 @@ pub struct Reader {
     pub card_page_w: f32,
     /// The cards' pages show their stills (a popup over them, a screenshot).
     pub card_stills: bool,
+    #[cfg(target_os = "macos")]
+    pub covered_cards: Vec<String>,
     /// The card whose text is being selected (None: the open message's).
     pub sel_card: Option<String>,
     /// A card that came in (a reply sent, a message arrived): it is brought into view.
@@ -622,6 +624,8 @@ impl Reader {
             card_slots: Vec::new(),
             card_page_w: 0.0,
             card_stills: false,
+            #[cfg(target_os = "macos")]
+            covered_cards: Vec::new(),
             sel_card: None,
             reveal_new: None,
             scroll_goal: None,
@@ -1825,11 +1829,14 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         p.text_center(Face::Ui, 13.0, slot, "HTML message", pal.muted);
     }
     // and the other cards' pages
-    if rd.card_stills {
-        for cs in &rd.card_slots {
-            if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { p.image(px, *iw, *ih, cs.slot, 0.0, 1.0); }
-            else if rd.web_placeholder { p.text_center(Face::Ui, 13.0, cs.slot, "HTML message", pal.muted); }
-        }
+    for cs in &rd.card_slots {
+        #[cfg(target_os = "macos")]
+        let covered = rd.covered_cards.contains(&cs.id);
+        #[cfg(not(target_os = "macos"))]
+        let covered = rd.card_stills && rd.web_placeholder;
+        if !rd.card_stills && !covered { continue; }
+        if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { p.image(px, *iw, *ih, cs.slot, 0.0, 1.0); }
+        else if covered { p.text_center(Face::Ui, 13.0, cs.slot, "HTML message", pal.muted); }
     }
     p.restore(clip);
     mdshared_ui::scrollarea::draw_bars(p, &pal, view, &rd.scroll, look.pointer_in);

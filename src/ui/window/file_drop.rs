@@ -194,12 +194,17 @@ impl Shell {
         None
     }
 
-    pub(super) fn draw_file_drop_refusal(&self, p: &mut Painter, w: f32, h: f32) {
-        let Some(note) = self.file_drop.refusal else { return };
+    pub(super) fn file_drop_refusal_rect(&self, p: &mut Painter, w: f32, h: f32) -> Option<Rect> {
+        let note = self.file_drop.refusal?;
         let width = (w - 32.0).min(p.measure(Face::Ui, self.m.text, note) + 28.0);
         let text_width = (width - 28.0).max(1.0);
         let height = p.paragraph_height(Face::Ui, self.m.text, text_width, note) + 16.0;
-        let rect = Rect::new((w - width) / 2.0, h - height - 16.0, width, height);
+        Some(Rect::new((w - width) / 2.0, h - height - 16.0, width, height))
+    }
+
+    pub(super) fn draw_file_drop_refusal(&self, p: &mut Painter, w: f32, h: f32) {
+        let (Some(note), Some(rect)) = (self.file_drop.refusal, self.file_drop_refusal_rect(p, w, h)) else { return };
+        let text_width = (rect.w - 28.0).max(1.0);
         let pal = self.col.pal;
         p.frame(rect, self.m.radius, pal.popup, pal.popup_line);
         p.paragraph(Face::Ui, self.m.text, rect.x + 14.0, rect.y + 8.0, text_width, note, pal.text);

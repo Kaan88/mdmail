@@ -820,6 +820,16 @@ impl Shell {
             ("tray", "check") => { self.tray_command(cx, desk::CHECK); "ok".into() }
             ("tray", "quit") if self.demo => { self.tray_command(cx, desk::QUIT); "ok".into() }
             ("window", "close") => { self.close_window(cx); "ok".into() }
+            #[cfg(target_os = "macos")]
+            ("window", "chrome") if self.demo => json!({
+                "title_inset": crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset),
+                "fullscreen": cx.window().fullscreen().is_some(),
+            }).to_string(),
+            #[cfg(target_os = "macos")]
+            ("window", "fullscreen" | "exit-fullscreen") if self.demo => {
+                cx.window().set_fullscreen((rest == "fullscreen").then_some(winit::window::Fullscreen::Borderless(None)));
+                "ok".into()
+            }
             // minimized and back (never activated: a background window stays one)
             ("window", "minimize") => { self.rx.cards.clear_read_visibility(); cx.minimize(); format!("ok minimized={:?}", cx.window().is_minimized()) }
             ("window", "restore") => { if cx.window().is_minimized() == Some(true) { cx.restore(); } cx.request_redraw_all(); format!("ok minimized={:?}", cx.window().is_minimized()) }

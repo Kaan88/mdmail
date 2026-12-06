@@ -50,6 +50,8 @@ jobs:
           bash packaging/macos/make-bundle.sh target/release/mdmail target/ci-dist "$v"
           ditto -x -k "target/ci-dist/mdmail-$v-macos-aarch64.zip" target/ci-app
           codesign --verify --strict target/ci-app/mdmail.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' target/ci-app/mdmail.app/Contents/Info.plist)" = com.kaan88.mdmail
+          codesign --display --verbose=4 target/ci-app/mdmail.app 2>&1 | grep -Fx 'Identifier=com.kaan88.mdmail'
           hdiutil verify "target/ci-dist/mdmail-$v-macos-aarch64.dmg"
           python3 tools/desktop-smoke.py --macos-bundle target/ci-app/mdmail.app
       - name: Package and launch the Linux AppImage demo

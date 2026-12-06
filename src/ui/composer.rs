@@ -1927,6 +1927,14 @@ impl Composer {
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn edit_menu_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.fields.iter().chain(self.over.iter().flat_map(|over| over.iter()))
+            .filter_map(|(_, input)| input.edit_menu_bounds())
+            .chain(self.body.edit_menu_bounds())
+            .chain(self.find.as_ref().and_then(|find| find.1.edit_menu_bounds()))
+    }
+
     /// The bin pressed: true when it should discard now (blank, or the second press in time);
     /// otherwise it waits for the second press and the note says so.
     pub fn arm_discard(&mut self, now: std::time::Instant) -> bool {

@@ -130,6 +130,11 @@ impl SearchUi {
     pub fn panel_menu_open(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| p.from_in.menu_open() || p.words_in.menu_open())
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn edit_menu_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.panel.iter().flat_map(|p| [p.from_in.edit_menu_bounds(), p.words_in.edit_menu_bounds()].into_iter().flatten())
+    }
     /// Sources changed under the rows (a recent search removed).
     fn stale(&mut self) { self.rows_for = None; }
 }

@@ -132,6 +132,14 @@ impl WinMenu {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn panel_rects(&self) -> Vec<Rect> {
+        match self {
+            WinMenu::Flat(menu) => vec![menu.rect()],
+            WinMenu::Tree(cascade, _) => (0..cascade.depth()).filter_map(|level| cascade.menu(level)).map(Menu::rect).collect(),
+        }
+    }
+
     pub fn contains(&self, x: f32, y: f32) -> bool {
         match self {
             WinMenu::Flat(m) => m.contains(x, y),
