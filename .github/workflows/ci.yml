@@ -37,11 +37,12 @@ jobs:
           test "$(uname -m)" = arm64
           cargo check --locked --all-targets -j 4
       - name: Build
+        id: build
         run: cargo build --release --locked -j 4
       - name: Test
         run: cargo test --release --locked -j 4
       - name: Bundle and launch the macOS demo
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.build.outcome == 'success' }}
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash packaging/macos/make-bundle.sh target/release/mdmail target/ci-dist "$v"
@@ -50,7 +51,7 @@ jobs:
           hdiutil verify "target/ci-dist/mdmail-$v-macos-aarch64.dmg"
           python3 tools/desktop-smoke.py target/ci-app/mdmail.app/Contents/MacOS/mdmail
       - name: Package and launch the Linux AppImage demo
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash packaging/linux/make-appimage.sh target/release/mdmail target/ci-dist "$v"

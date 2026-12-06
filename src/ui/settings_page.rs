@@ -2068,7 +2068,8 @@ mod tests {
         let row = p.form.rect_of_row(fi as usize);
         let y = row.cy();
         let left = (0..row.w as i32).map(|i| row.x + i as f32).find(|&x| p.form.pointer_cursor_at(x, y) == Some(mdshared_ui::cursor::Cursor::Text)).expect("a text box in the row");
-        // a double click on the first word, on the shaped route: Cut then takes that word only
+        // A double click selects the first word and enables Cut. Delete the selection
+        // without requiring access to the host clipboard in CI.
         let t0 = std::time::Instant::now();
         let at = left + 20.0;
         for k in 0..2u64 {
@@ -2076,11 +2077,12 @@ mod tests {
             p.release_with(at, y, Some((t0 + std::time::Duration::from_millis(80 * k + 10), &mut gfx, 1.0)));
         }
         let items = p.edit_menu(Some((at, y))).expect("the edit menu of a text row");
+        assert!(items.iter().any(|item| item.id == MenuAction::Cut && item.enabled));
         assert!(items.iter().any(|item| item.id == MenuAction::Undo && item.enabled));
         assert!(items.iter().any(|item| item.id == MenuAction::Redo && !item.enabled));
-        let _ = p.edit_action(MenuAction::Cut);
+        let _ = p.key(&KeyName::Delete, Mods::default(), None);
         assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some(" desk example"));
-        let _ = p.edit_menu(Some((at, y))).expect("reopen the menu after Cut");
+        let _ = p.edit_menu(Some((at, y))).expect("reopen the menu after Delete");
         let _ = p.edit_action(MenuAction::Undo);
         assert_eq!(p.pending.as_ref().map(|t| t.text.as_str()), Some("abuse desk example"));
         // no menu off the text boxes
