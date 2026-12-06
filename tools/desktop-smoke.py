@@ -42,6 +42,34 @@ def open_startup_gate(app, gate):
     raise RuntimeError("The primary never entered startup recovery")
 
 
+def check_mac_web(app, port, scratch):
+    if send(port, "composer close") != "ok":
+        raise RuntimeError("Could not close the handoff draft")
+    wait_for_state(app, port, lambda s: s.get("composer") is None, "the closed handoff draft")
+    fixture = Path(scratch) / "html-message.json"
+    fixture.write_text(json.dumps({
+        "htmlBody": [{"partId": "1", "type": "text/html"}],
+        "bodyValues": {"1": {"value": "<h2>Packaged WKWebView smoke test</h2><p>HTML reader fixture.</p>"}},
+    }), encoding="utf-8")
+    for command in (f"reader-pref body-from {fixture}", "open 0"):
+        reply = send(port, command)
+        if not reply.startswith("ok"):
+            raise RuntimeError(f"{command} returned {reply}")
+
+    def reader_shown(state):
+        web = state["web"]
+        return (state["html"] and web["shell"] and web["seq"] == web["revealed"]
+                and web["seq"] > 0 and web["page_h"] and web["place"] == "Shown")
+
+    wait_for_state(app, port, reader_shown, "a measured HTML message in its WKWebView slot", command="reader")
+    if not send(port, "code-preview macOS smoke overlay").startswith("ok open=true"):
+        raise RuntimeError("Could not open the reader overlay")
+    wait_for_state(app, port, lambda s: s["web"]["place"] == "Parked", "the parked WKWebView", command="reader")
+    send(port, "code-preview cancel")
+    wait_for_state(app, port, reader_shown, "the restored WKWebView", command="reader")
+    print("The packaged WKWebView rendered and measured an HTML message, parked under an overlay and restored.")
+
+
 def check_cli_handoff(binary, env, macos):
     port = reserve_port()
     with tempfile.TemporaryDirectory() as scratch:
@@ -83,6 +111,8 @@ def check_cli_handoff(binary, env, macos):
                     raise RuntimeError("A duplicate login launch showed the window")
                 relaunch()
                 wait_for_state(app, port, lambda s: s.get("hidden") is False, "the window shown by a relaunch", command="desk")
+                if macos:
+                    check_mac_web(app, port, scratch)
                 if send(port, "tray quit") != "ok" or app.wait(timeout=20) != 0:
                     raise RuntimeError("The handoff demo did not shut down cleanly")
             finally:

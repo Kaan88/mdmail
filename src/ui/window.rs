@@ -1138,6 +1138,14 @@ impl Shell {
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader_closed();
+        #[cfg(target_os = "macos")]
+        {
+            // The reader's website store belongs to this account session.
+            self.web = None;
+            self.rx.shell_ready = false;
+            self.rx.place = None;
+            self.rx.preview = None;
+        }
         self.dismiss_reader_overlays();
         self.rx.cards = Default::default();
         self.rx.carry = None;
@@ -5213,7 +5221,7 @@ impl App for Shell {
         // a view left without an event (a worker's switch): its text boxes let go before the frame
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
-        self.update_card_page_intents();
+        self.update_card_page_intents(cx.child_window_capabilities().embedding);
         self.web_before_draw(cx);
         self.files_before_draw(cx);
         let (w, h) = layout::client_size(cx.window(), cx.size());

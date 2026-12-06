@@ -314,6 +314,12 @@ impl Shell {
     }
 
     fn files_clear_web(&mut self, cx: &mut Cx<'_, Msg>) {
+        if cfg!(target_os = "macos") {
+            // A WKWebView has its own in-memory store and owns the current PDF.
+            // Drop it on close so neither the page nor its data can be reused.
+            self.files_discard_web(cx);
+            return;
+        }
         let deadline = cx.now() + std::time::Duration::from_secs(2);
         if self.files.preview_web.as_mut().is_some_and(|web| web.clear_file(deadline)) {
             cx.timer_at(FILES_CLEAR_TIMER, deadline);
@@ -440,7 +446,7 @@ impl Shell {
         } else if self.files.preview_web_place == Place::Shown && !preview.start_web
             && preview.covered_still.is_none() && preview.cover_capture.is_none() {
             if let Some(web) = self.files.preview_web.as_mut() {
-                let shot = web.capture(cx);
+                let shot = if cx.child_window_capabilities().synchronous_capture { web.capture(cx) } else { None };
                 // the window's own pixels under the preview, before the host parks it (`MailWeb::prime`)
                 if let Some(i) = shot.as_ref() { web.prime(i); }
                 preview.covered_still = shot.and_then(|(w, h, rgba)| image::RgbaImage::from_raw(w, h, rgba)).map(Arc::new);
@@ -501,7 +507,7 @@ impl Shell {
             // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
             // Only from a draw call that drew the whole slot (the frame may come in pieces): else
             // the view waits where it was for a frame that draws the slot
-            if place == Place::Shown && self.files.preview_web_place != Place::Shown {
+            if cx.child_window_capabilities().reveal && place == Place::Shown && self.files.preview_web_place != Place::Shown {
                 let whole = damage.x <= slot.x + 0.5 && damage.y <= slot.y + 0.5 && damage.right() >= slot.right() - 0.5 && damage.bottom() >= slot.bottom() - 0.5;
                 if whole { web.prime_show(slot, cx.scale(), bmp); } else { place = self.files.preview_web_place; cx.request_redraw(slot); }
             }

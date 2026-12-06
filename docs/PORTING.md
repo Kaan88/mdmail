@@ -6,8 +6,11 @@ The macOS bundle accepts `mailto:`, `webcal:`, `webcals:`, and `.ics` through La
 
 macOS and Linux use process-lifetime locks for profile ownership and system DNS for SRV and TXT. The macOS reader's external image requests use CFNetwork proxy settings and PAC resolution, matching the Windows call site.
 
+macOS embeds WKWebView in the reader, expanded conversation cards, and HTML and PDF file previews. WebKit uses nonpersistent website data stores. Preview bytes stay in memory and closing a Files preview drops its store and document. When a menu, modal or scrim covers a native child, the child parks offscreen and the host draws a snapshot or placeholder.
+
 ## Later lanes and desktop verification
 
-- Add HTML mail and PDF previews when the toolkit can host native children on macOS and Linux. The text reader is available today.
+- Add native children for HTML mail and PDF previews on Linux when the toolkit's X11 backend is available. Linux currently uses text rendering.
+- Verify WKWebView keyboard focus, PDF rendering and scrolling, link routing, and overlay placement on a Mac desktop.
 - Add native macOS attachment quarantine.
 - Verify default-handler confirmation, login and start-hidden, notification buttons and reminders, Dock badges, proxy/PAC environments, Finder drops, Keychain access after bundle replacement, and AppImage updates on interactive desktops.

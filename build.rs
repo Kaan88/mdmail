@@ -26,8 +26,9 @@ fn main() {
 
 fn build_macos_desktop() {
     println!("cargo:rerun-if-changed=src/platform/macos.m");
-    cc::Build::new().file("src/platform/macos.m").flag("-fobjc-arc").flag("-fblocks").compile("mdmail_desktop");
-    for framework in ["AppKit", "CoreServices", "CFNetwork", "UserNotifications"] {
+    println!("cargo:rerun-if-changed=src/ui/webview/macos.m");
+    cc::Build::new().files(["src/platform/macos.m", "src/ui/webview/macos.m"]).flag("-fobjc-arc").flag("-fblocks").compile("mdmail_desktop");
+    for framework in ["AppKit", "CoreServices", "CFNetwork", "UserNotifications", "WebKit"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
 }

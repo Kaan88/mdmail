@@ -911,7 +911,7 @@ impl Shell {
                     b.head.avatar_sender.id = id.into();
                 }
                 self.rx.cards.prepared.insert(id.to_string(), prep);
-                self.update_card_page_intents();
+                self.update_card_page_intents(cx.child_window_capabilities().embedding);
                 if self.rx.cards.draft.as_deref() == Some(id) {
                     self.rx.cards.draft = None;
                     if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft(cx, &m); }
@@ -930,7 +930,9 @@ impl Shell {
     }
 
     /// Whether card pages can be made here (WebView2 exists; the reader's own view says so).
-    fn cards_web_ok(&self) -> bool { self.rx.web_error.is_none() && self.rx.cards.error.is_none() && cfg!(windows) }
+    fn cards_web_ok(&self, embedding: bool) -> bool {
+        self.rx.web_error.is_none() && self.rx.cards.error.is_none() && embedding
+    }
 
     pub(super) fn monitor_card_link_checks(&mut self, on: bool) {
         for card in &mut self.rx.cards.webs { card.web.monitor_link_check(on); }
@@ -1020,20 +1022,20 @@ impl Shell {
 
     /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
     /// for promotion when one of its owners closes.
-    fn planned_card_pages(&self, open: &[String]) -> Vec<String> {
+    fn planned_card_pages(&self, open: &[String], embedding: bool) -> Vec<String> {
         let ready = open.iter().filter(|&id| {
             self.reader.cards.get(id).is_some_and(|b| b.state == rp::Shown::Ready)
                 && self.rx.cards.prepared.get(id).is_some_and(|p| p.html.is_some())
         }).cloned().collect();
-        let capacity = if self.cards_web_ok() { POOL_MAX } else { self.rx.cards.webs.len() };
+        let capacity = if self.cards_web_ok(embedding) { POOL_MAX } else { self.rx.cards.webs.len() };
         plan_card_pages(ready, self.rx.cards.webs.iter().filter_map(|w| w.owner.as_deref()), capacity)
     }
 
     /// Set the render path before painting, including for cached bodies and pages that are
     /// still being created. The allocator consumes this same plan after drawing.
-    pub(super) fn update_card_page_intents(&mut self) {
+    pub(super) fn update_card_page_intents(&mut self, embedding: bool) {
         let open = self.reader.other_open();
-        let planned = self.planned_card_pages(&open);
+        let planned = self.planned_card_pages(&open, embedding);
         for id in open {
             if let Some(body) = self.reader.cards.get_mut(&id) {
                 body.html = planned.contains(&id);
@@ -1042,7 +1044,8 @@ impl Shell {
     }
 
     fn card_pages(&mut self, cx: &mut Cx<'_, Msg>) {
-        let want = self.planned_card_pages(&self.reader.other_open());
+        let embedding = cx.child_window_capabilities().embedding;
+        let want = self.planned_card_pages(&self.reader.other_open(), embedding);
         let bg = crate::mailview::reader_bg();
         let prefs = settings::snapshot();
         let mut layout_changed = false;
@@ -1073,10 +1076,10 @@ impl Shell {
             let free = self.rx.cards.webs.iter().position(|w| w.owner.is_none());
             let at = match free {
                 Some(k) => k,
-                None if self.rx.cards.webs.len() < POOL_MAX && self.cards_web_ok() => match self.new_card_web(cx) {
+                None if self.rx.cards.webs.len() < POOL_MAX && self.cards_web_ok(embedding) => match self.new_card_web(cx) {
                     Some(k) => k,
                     None => {
-                        self.update_card_page_intents();
+                        self.update_card_page_intents(embedding);
                         cx.request_redraw_all();
                         break;
                     }
@@ -1121,7 +1124,7 @@ impl Shell {
     fn spare_card_web(&mut self, cx: &mut Cx<'_, Msg>) {
         let c = &self.rx.cards;
         if c.moving || c.error.is_some() || c.webs.len() >= POOL_MAX || c.webs.iter().any(|w| w.owner.is_none()) { return; }
-        if !self.reader.is_ready() || !self.cards_web_ok() { return; }
+        if !self.reader.is_ready() || !self.cards_web_ok(cx.child_window_capabilities().embedding) { return; }
         // never while another page is still starting (making a WebView2 then blocked the window
         // for seconds, live): the reader's own page and every card page have their shell, and the
         // conversation has been open a moment
@@ -1200,6 +1203,7 @@ impl Shell {
     pub(super) fn card_stills(&mut self, cx: &mut Cx<'_, Msg>, now_covered: bool, was_covered: bool) {
         if now_covered && !was_covered {
             for w in &self.rx.cards.webs {
+                if !cx.child_window_capabilities().synchronous_capture { break; }
                 if w.place != Some(Place::Shown) { continue; }
                 if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) {
                     // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
@@ -1426,12 +1430,12 @@ mod tests {
             html: Some("<p>Page</p>".into()), text: "Fallback".into(), remote: false, sanitized: String::new(),
         });
 
-        shell.update_card_page_intents();
+        shell.update_card_page_intents(true);
         let card = &shell.reader.cards["card"];
         assert!(card.html && !card.page_shown && shell.rx.cards.webs.is_empty());
 
         shell.rx.cards.error = Some("WebView unavailable".into());
-        shell.update_card_page_intents();
+        shell.update_card_page_intents(true);
         assert!(!shell.reader.cards["card"].html);
     }
 

@@ -206,7 +206,7 @@ pub fn page_key(spec: &str) -> Option<WebEvent> {
 }
 
 /// The shell identifies the show that produced an input, before it is queued to the window.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn page_input(spec: &str) -> Option<(u64, &str)> {
     let (show, payload) = spec.split_once(':')?;
     Some((show.parse().ok()?, payload))
@@ -291,12 +291,69 @@ pub fn frame_navigation_allowed(url: &str) -> bool {
     matches!(url.trim().to_ascii_lowercase().as_str(), "about:srcdoc" | "about:blank")
 }
 
+/// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
+/// page has its own number (`window/thread_web.rs`).
+#[cfg(any(windows, target_os = "macos"))]
+fn send_from(tag: u32, ev: WebEvent) { send_input(tag, 0, ev); }
+
+#[cfg(any(windows, target_os = "macos"))]
+fn send_input(tag: u32, show: u64, ev: WebEvent) {
+    match tag {
+        0 => crate::ui::post::hop(move |sh, cx| sh.web_event(cx, ev)),
+        tag if tag & FILES_TAG != 0 => crate::ui::post::hop(move |sh, cx| sh.files_web_event(cx, tag, ev)),
+        _ => crate::ui::post::hop(move |sh, cx| sh.card_web_event(cx, tag, show, ev)),
+    };
+}
+
+
+#[cfg(any(windows, target_os = "macos"))]
+fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
+    let ev = if b == "shell" { Some(WebEvent::Shell) }
+        else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
+        else if let Some(n) = b.strip_prefix("revealed:") {
+            n.parse().ok().map(|n| {
+                revealed(n);
+                WebEvent::Revealed(n)
+            })
+        }
+        // a card's page keeps its own height
+        else if let (true, Some(m)) = (tag != 0, b.strip_prefix("height:").or_else(|| b.strip_prefix("resize:"))) {
+            parse_measure(m).map(|(s, h, w)| WebEvent::Height(s, h, w))
+        }
+        // the first height comes before `revealed`; a later one (images, a resize) redraws
+        else if let Some(m) = b.strip_prefix("height:") { measured(m); None }
+        else if let Some(m) = b.strip_prefix("resize:") { measured(m).map(WebEvent::Revealed) }
+        else if b == "input" { Some(WebEvent::Input) }
+        else if let Some(k) = b.strip_prefix("key:") {
+            if let Some((show, key)) = page_input(k) {
+                if let Some(event) = page_key(key) { send_input(tag, show, event); }
+            }
+            None
+        }
+        else if let (true, Some(u)) = (stamped_links || (tag != 0 && tag & FILES_TAG == 0), b.strip_prefix("link:")) {
+            if let Some((show, url)) = page_input(u) {
+                send_input(tag, show, WebEvent::Link(url.into()));
+            }
+            None
+        }
+        else if let Some(j) = b.strip_prefix("ctx:") { crate::ui::body_menu::parse(j).map(WebEvent::Body) }
+        else if let Some(j) = b.strip_prefix("code:") { page_code(j) }
+        else if let Some(d) = b.strip_prefix("wheel:") { parse_wheel(d).map(WebEvent::Wheel) }
+        else { None };
+    if let Some(ev) = ev { send_from(tag, ev); }
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::MailWeb;
+
 #[cfg(windows)]
 pub use imp::MailWeb;
 
 #[cfg(windows)]
 mod imp {
-    use super::{FileFailure, FILES_TAG, WebEvent};
+    use super::{send_from, send_input, FileFailure, FILES_TAG, WebEvent};
     use crate::ui::{post, window::file_drop::DropSource, Msg};
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
     use mdshared_ui::gfx::Rect;
@@ -327,19 +384,6 @@ mod imp {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle};
     use wry::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
     use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
-
-    /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
-    /// page has its own number (`window/thread_web.rs`).
-    fn send_from(tag: u32, ev: WebEvent) { send_input(tag, 0, ev); }
-
-    fn send_input(tag: u32, show: u64, ev: WebEvent) {
-        match tag {
-            0 => post::hop(move |sh, cx| sh.web_event(cx, ev)),
-            tag if tag & FILES_TAG != 0 => post::hop(move |sh, cx| sh.files_web_event(cx, tag, ev)),
-            _ => post::hop(move |sh, cx| sh.card_web_event(cx, tag, show, ev)),
-        };
-    }
-
 
     /// The host's bounds and visibility, passed on to wry so the WebView2 controller follows its
     /// container (the example's adapter).
@@ -760,39 +804,9 @@ mod imp {
                         file.tag()
                     } else { tag };
                     let b = req.body().as_str();
-                    let ev = if b == "shell" { Some(WebEvent::Shell) }
-                        else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
-                        else if let Some(n) = b.strip_prefix("revealed:") {
-                            n.parse().ok().map(|n| {
-                                if ipc_show.get().0 == n { ipc_show.set((n, n)); }
-                                WebEvent::Revealed(n)
-                            })
-                        }
-                        // a card's page keeps its own height
-                        else if let (true, Some(m)) = (tag != 0, b.strip_prefix("height:").or_else(|| b.strip_prefix("resize:"))) {
-                            super::parse_measure(m).map(|(s, h, w)| WebEvent::Height(s, h, w))
-                        }
-                        // the first height comes before `revealed`; a later one (images, a resize) redraws
-                        else if let Some(m) = b.strip_prefix("height:") { super::measured(m); None }
-                        else if let Some(m) = b.strip_prefix("resize:") { super::measured(m).map(WebEvent::Revealed) }
-                        else if b == "input" { Some(WebEvent::Input) }
-                        else if let Some(k) = b.strip_prefix("key:") {
-                            if let Some((show, key)) = super::page_input(k) {
-                                if let Some(event) = super::page_key(key) { send_input(tag, show, event); }
-                            }
-                            None
-                        }
-                        else if let (true, Some(u)) = (tag != 0 && tag & FILES_TAG == 0, b.strip_prefix("link:")) {
-                            if let Some((show, url)) = super::page_input(u) {
-                                send_input(tag, show, WebEvent::Link(url.into()));
-                            }
-                            None
-                        }
-                        else if let Some(j) = b.strip_prefix("ctx:") { crate::ui::body_menu::parse(j).map(WebEvent::Body) }
-                        else if let Some(j) = b.strip_prefix("code:") { super::page_code(j) }
-                        else if let Some(d) = b.strip_prefix("wheel:") { super::parse_wheel(d).map(WebEvent::Wheel) }
-                        else { None };
-                    if let Some(ev) = ev { send_from(tag, ev); }
+                    super::receive_page(tag, b, false, |n| {
+                        if ipc_show.get().0 == n { ipc_show.set((n, n)); }
+                    });
                 })
                 .with_navigation_handler(move |url| {
                     // a card's page has its own message's switch (reported as phishing), not the open one's
@@ -1143,10 +1157,10 @@ mod imp {
 
 /// Elsewhere there is no native child yet (the toolkit registers none on Linux): HTML mail
 /// shows its text.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct MailWeb;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
