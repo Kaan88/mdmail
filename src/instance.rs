@@ -4,13 +4,23 @@
 //!
 //! Every instance listens on 127.0.0.1 (a free port) and writes the port and a random token
 //! to `instance.json` in the config folder; a later launch reads them, sends
-//! "<token>\n<url>\n" and waits for "ok". The token keeps other local programs from
-//! injecting links. Plain launches without a link stay independent instances (as before).
+//! "<token>\n<request>\n" and waits for "ok". The token keeps other local programs from
+//! injecting requests. On Unix an interactive relaunch can also ask to show the window.
 //! With MDMAIL_AUTOMATION the file is per automation port, so test instances never take
 //! links meant for the user's own mdmail.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Link(String),
+    #[cfg(unix)]
+    ShowWindow,
+}
+
+#[cfg(unix)]
+const SHOW_WINDOW: &str = "show-window";
 
 fn file() -> std::path::PathBuf {
     let name = match std::env::var("MDMAIL_AUTOMATION_PORT").ok().filter(|_| crate::automation::enabled()) {
@@ -70,6 +80,22 @@ pub fn forward(url: &str) -> bool {
     read_endpoint().is_some_and(|e| send(&e, url))
 }
 
+/// Wait only for the primary to publish its endpoint. Its listener can accept
+/// requests while the main thread is still starting the window.
+#[cfg(unix)]
+pub(crate) fn forward_to_primary(request: Request) -> bool {
+    let wire = match &request {
+        Request::Link(url) => url.as_str(),
+        Request::ShowWindow => SHOW_WINDOW,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if forward(wire) { return true; }
+        if std::time::Instant::now() >= deadline { return false; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// 128 random bits as hex; None when the system has no randomness to give (then this
 /// instance does not listen: a guessable token would let any local program inject links).
 fn random_hex() -> Option<String> {
@@ -78,43 +104,42 @@ fn random_hex() -> Option<String> {
     Some(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-/// Read one handoff from a connection: the URL when the token matches.
-pub fn read_request(stream: impl Read, token: &str) -> Option<String> {
+/// Read one handoff from a connection when the token matches.
+fn read_request(stream: impl Read, token: &str) -> Option<Request> {
     let mut r = BufReader::new(stream.take(256 * 1024));
     let (mut t, mut url) = (String::new(), String::new());
     r.read_line(&mut t).ok()?;
     r.read_line(&mut url).ok()?;
     if t.trim() != token { return None; }
     let url = url.trim().to_string();
-    crate::protocol_links::accepts(&url).then_some(url)
+    #[cfg(unix)]
+    if url == SHOW_WINDOW { return Some(Request::ShowWindow); }
+    crate::protocol_links::accepts(&url).then_some(Request::Link(url))
 }
 
 /// Connections handled at once; more are closed straight away.
 const MAX_CONNS: usize = 8;
 
-/// Serve handoffs from later launches: each link goes to `on_link`. Every connection gets its
+/// Serve handoffs from later launches. Every connection gets its
 /// own thread and a short deadline, so idle connections cannot hold up the next launch.
-pub fn serve(listener: TcpListener, token: String, greet: String, on_link: impl Fn(String) + Send + Sync + 'static) {
+fn serve(listener: TcpListener, token: String, greet: String, accept: impl Fn(Request) -> bool + Send + Sync + 'static) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
-    let on_link = Arc::new(on_link);
+    let accept = Arc::new(accept);
     let busy = Arc::new(AtomicUsize::new(0));
     let (token, greet) = (Arc::new(token), Arc::new(greet));
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             if busy.load(Ordering::SeqCst) >= MAX_CONNS { continue; }
             busy.fetch_add(1, Ordering::SeqCst);
-            let (on_link, busy, token, greet) = (on_link.clone(), busy.clone(), token.clone(), greet.clone());
+            let (accept, busy, token, greet) = (accept.clone(), busy.clone(), token.clone(), greet.clone());
             std::thread::spawn(move || {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 if writeln!(stream, "{greet}").is_ok() {
                     if let Ok(read) = stream.try_clone() {
-                        match read_request(read, &token) {
-                            // the receiver owns the link once it acknowledges it
-                            Some(url) => { on_link(url); let _ = writeln!(stream, "ok"); }
-                            None => { let _ = writeln!(stream, "no"); }
-                        }
+                        let accepted = read_request(read, &token).is_some_and(|request| accept(request));
+                        let _ = writeln!(stream, "{}", if accepted { "ok" } else { "no" });
                     }
                 }
                 busy.fetch_sub(1, Ordering::SeqCst);
@@ -125,8 +150,8 @@ pub fn serve(listener: TcpListener, token: String, greet: String, on_link: impl 
 
 thread_local! { static MINE: std::cell::RefCell<Option<Endpoint>> = const { std::cell::RefCell::new(None) }; }
 
-/// Listen for links from later launches and record where (this instance becomes the target).
-pub fn listen(on_link: impl Fn(String) + Send + Sync + 'static) {
+/// Listen for handoffs from later launches and record the endpoint.
+pub(crate) fn listen(accept: impl Fn(Request) -> bool + Send + Sync + 'static) {
     let (Some(token), Some(greet)) = (random_hex(), random_hex()) else { return };
     let greet = format!("mdmail {greet}");
     let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else { return };
@@ -136,7 +161,7 @@ pub fn listen(on_link: impl Fn(String) + Send + Sync + 'static) {
     let data = serde_json::json!({"port": port, "token": token, "greet": greet, "pid": pid});
     if std::fs::write(file(), data.to_string()).is_err() { return; }
     MINE.with(|m| *m.borrow_mut() = Some(Endpoint { port, token: token.clone(), greet: greet.clone(), pid }));
-    serve(listener, token, greet, on_link);
+    serve(listener, token, greet, accept);
 }
 
 /// Clean exit: remove the file when it still points at this instance (a later instance may
@@ -155,7 +180,7 @@ mod tests {
         let a = |v: &[&str]| mailto_arg(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(a(&["--flag", "\"mailto:a@x.io?subject=Hi\""]), Some("mailto:a@x.io?subject=Hi".into()));
         assert_eq!(a(&["http://x"]), None);
-        assert_eq!(read_request(&b"tok\nmailto:a@x.io\n"[..], "tok"), Some("mailto:a@x.io".into()));
+        assert_eq!(read_request(&b"tok\nmailto:a@x.io\n"[..], "tok"), Some(Request::Link("mailto:a@x.io".into())));
         assert_eq!(read_request(&b"bad\nmailto:a@x.io\n"[..], "tok"), None);
         assert_eq!(read_request(&b"tok\nfile:///etc/passwd\n"[..], "tok"), None);
     }
@@ -166,7 +191,7 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
-        serve(l, "secret".into(), "mdmail hi".into(), move |u| { let _ = tx.lock().unwrap().send(u); });
+        serve(l, "secret".into(), "mdmail hi".into(), move |request| tx.lock().unwrap().send(request).is_ok());
         let e = |token: &str, greet: &str| Endpoint { port, token: token.into(), greet: greet.into(), pid: 0 };
         assert!(!send(&e("wrong", "mdmail hi"), "mailto:a@x.io"));
         // a server that does not greet as expected gets nothing
@@ -175,7 +200,7 @@ mod tests {
         // idle connections do not block a real handoff
         let idle: Vec<_> = (0..3).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
         assert!(send(&e("secret", "mdmail hi"), "mailto:a@x.io?subject=Hand%20off"));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "mailto:a@x.io?subject=Hand%20off");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Request::Link("mailto:a@x.io?subject=Hand%20off".into()));
         drop(idle);
     }
 
@@ -184,15 +209,15 @@ mod tests {
         // the running instance: listens and writes instance.json (in the test's own folder)
         let (tx, rx) = std::sync::mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
-        listen(move |u| { let _ = tx.lock().unwrap().send(u); });
+        listen(move |request| tx.lock().unwrap().send(request).is_ok());
         let e = read_endpoint().expect("the instance file");
         assert_eq!(e.pid, std::process::id());
         // the later launch: its argument as the OS passes it ("%1", quoted), forwarded
         let args = vec!["\"mailto:bob@barbican.test?subject=Lunch&cc=carol@barbican.test\"".to_string()];
         let link = mailto_arg(&args).expect("a mailto argument");
         assert!(forward(&link));
-        let got = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        let m = crate::mailto::parse(&got).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), Request::Link(link.clone()));
+        let m = crate::mailto::parse(&link).unwrap();
         assert_eq!((m.to, m.cc, m.subject.as_str()), (vec!["bob@barbican.test".to_string()], vec!["carol@barbican.test".to_string()], "Lunch"));
         // a launch without a link forwards nothing; a link that is not mailto: is not one
         assert_eq!(mailto_arg(&["--minimized".to_string()]), None);

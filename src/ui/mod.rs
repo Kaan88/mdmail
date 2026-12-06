@@ -84,17 +84,24 @@ pub enum Msg {
     Automation(String, std::sync::mpsc::Sender<String>),
     /// Work for the UI thread: a load that landed, a session that came up.
     Run(Box<dyn FnOnce(&mut window::Shell, &mut mdshared_ui::host::Cx<'_, Msg>) + Send>),
+    #[cfg(unix)]
+    Instance(crate::instance::Request),
     /// A batch of avatar worker answers is ready.
     SenderPictures,
     /// End the program (the automation channel's `tray quit`).
     Quit,
 }
 
+/// Both the early loopback listener and Launch Services can post before the UI attaches.
+#[cfg(unix)]
+pub(crate) fn receive_instance_request(request: crate::instance::Request) -> bool {
+    post::post(Msg::Instance(request))
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn receive_desktop_link(value: &str) -> bool {
     if !crate::protocol_links::accepts(value) { return false; }
-    let value = value.to_owned();
-    post::hop(move |shell, cx| shell.mailto_arrived(cx, value))
+    receive_instance_request(crate::instance::Request::Link(value.to_owned()))
 }
 
 #[cfg(target_os = "macos")]

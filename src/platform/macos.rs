@@ -28,6 +28,11 @@ pub(crate) fn initialize() {
 }
 
 #[no_mangle]
+extern "C" fn mdmail_reopen_window() -> bool {
+    crate::ui::receive_instance_request(crate::instance::Request::ShowWindow)
+}
+
+#[no_mangle]
 extern "C" fn mdmail_receive_link(value: *const c_char) -> bool {
     // The bridge passes UTF-8 owned by an NSString for the duration of the call.
     if value.is_null() {

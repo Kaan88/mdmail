@@ -8,6 +8,7 @@
 #include <string.h>
 
 extern bool mdmail_receive_link(const char *value);
+extern bool mdmail_reopen_window(void);
 extern void mdmail_receive_notification(const char *action, const char *context, const char *profile, const char *reminder);
 
 static NSString *const BundleID = @"com.kaan88.mdmail";
@@ -35,6 +36,12 @@ static void openFiles(__unused id delegate, __unused SEL selector,
     [app replyToOpenOrPrint:accepted ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
 }
 
+static BOOL reopen(__unused id delegate, __unused SEL selector,
+                   __unused NSApplication *app, BOOL visible) {
+    if (visible) return YES;
+    return mdmail_reopen_window() ? NO : YES;
+}
+
 @interface MDMailApplication : NSApplication
 @end
 
@@ -46,6 +53,8 @@ static void openFiles(__unused id delegate, __unused SEL selector,
         Class type = object_getClass(delegate);
         class_addMethod(type, @selector(application:openURLs:), (IMP)openURLs, "v@:@@");
         class_addMethod(type, @selector(application:openFiles:), (IMP)openFiles, "v@:@@");
+        class_addMethod(type, @selector(applicationShouldHandleReopen:hasVisibleWindows:), (IMP)reopen,
+                        @encode(BOOL)[0] == 'B' ? "B@:@B" : "c@:@c");
     }
     [super setDelegate:delegate];
 }

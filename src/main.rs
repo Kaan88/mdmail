@@ -1032,15 +1032,6 @@ fn main() -> std::io::Result<()> {
     #[cfg(unix)]
     let first = {
         platform::unix_instance::acquire()?;
-        // Another launch may have its lock but still be starting its link listener.
-        if let Some(link) = link.as_deref().filter(|_| !platform::first_of_profile()) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while std::time::Instant::now() < deadline {
-                if instance::forward(link) { return Ok(()); }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            return Err(std::io::Error::other("The running mdmail did not accept the link."));
-        }
         platform::first_instance()
     };
     // the window; the opt-in automation channel (a test profile only) is served from it, and
@@ -1048,6 +1039,8 @@ fn main() -> std::io::Result<()> {
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => {
+            #[cfg(unix)]
+            instance::listen(ui::receive_instance_request);
             assistant::claude::sweep_startup();
             let root = config_dir();
             if let Err(error) = fresh_start::prepare(&root) { fresh_start::record_problem(&root, error); }
@@ -1061,6 +1054,18 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2)
         }
         Start::AlreadyRunning => {
+            #[cfg(unix)]
+            {
+                if let Some(link) = link {
+                    return if instance::forward_to_primary(instance::Request::Link(link)) { Ok(()) }
+                        else { Err(std::io::Error::other("The running mdmail did not accept the link.")) };
+                }
+                if args.iter().any(|arg| arg == platform::AUTOSTART_ARG)
+                    || instance::forward_to_primary(instance::Request::ShowWindow)
+                {
+                    return Ok(());
+                }
+            }
             platform::attach_parent_console();
             eprintln!("mdmail is already running for this profile.");
             Ok(())
