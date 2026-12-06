@@ -69,6 +69,20 @@ def check_mac_web(app, port, scratch):
     wait_for_state(app, port, reader_shown, "the restored WKWebView", command="reader")
     print("The packaged WKWebView rendered and measured an HTML message, parked under an overlay and restored.")
 
+    send(port, "files open")
+    rows = send(port, "files rows").split(" | ")
+    pdf = next((row.split(" ", 1)[0] for row in rows if row.endswith(".pdf")), None)
+    if pdf is None:
+        raise RuntimeError(f"No PDF in the demo files: {rows}")
+    for command in (f"files select {pdf}", "files activate"):
+        reply = send(port, command)
+        if not reply.startswith("ok"):
+            raise RuntimeError(f"{command} returned {reply}")
+    wait_for_state(app, port, lambda s: s["kind"] == "pdf" and s["web_loaded"] and s["placement"] == "Shown",
+                   "a PDF loaded into the preview slot", command="files preview state")
+    send(port, "files preview close")
+    print("The packaged WKWebView loaded the demo PDF into the Files preview slot.")
+
 
 def check_cli_handoff(binary, env, macos):
     port = reserve_port()

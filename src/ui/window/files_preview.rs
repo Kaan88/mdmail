@@ -282,8 +282,12 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn files_create_web(&mut self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
-        self.files.preview_web = Some(MailWeb::create_file(cx)?);
+    fn files_create_web(&mut self, cx: &mut Cx<'_, Msg>, _pdf: bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        let web = MailWeb::create_file(cx, _pdf)?;
+        #[cfg(not(target_os = "macos"))]
+        let web = MailWeb::create_file(cx)?;
+        self.files.preview_web = Some(web);
         self.files.preview_web_starts += 1;
         Ok(())
     }
@@ -302,7 +306,7 @@ impl Shell {
             if self.files.preview_web.as_ref().and_then(MailWeb::file_failure).is_some() {
                 self.files_discard_web(cx);
             }
-            if self.files.preview_web.is_none() { error = self.files_create_web(cx).err(); }
+            if self.files.preview_web.is_none() { error = self.files_create_web(cx, matches!(shown, Shown::Pdf(_))).err(); }
         }
         if let Some(preview) = self.files.preview.as_mut() {
             preview.use_web = wants_web && error.is_none();
@@ -466,7 +470,8 @@ impl Shell {
             // have not been handed to WebView2 yet, so it can start in a fresh child.
             let waiting = self.files.preview.as_ref().is_some_and(|p| p.start_web);
             let error = if failure == FileFailure::Clear && waiting {
-                self.files_create_web(cx).err()
+                let pdf = self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Pdf(_))));
+                self.files_create_web(cx, pdf).err()
             } else {
                 Some("WebView2 stopped while displaying this preview.".to_string())
             };
@@ -620,6 +625,12 @@ impl Shell {
             "state" => return self.files.preview.as_ref().map(|p| json!({
                 "key": p.key, "name": p.name, "web": p.use_web, "web_error": p.web_error,
                 "web_started": p.use_web && !p.start_web, "views": self.files.preview_web_starts,
+                "web_loaded": {
+                    #[cfg(target_os = "macos")]
+                    { self.files.preview_web.as_ref().is_some_and(MailWeb::file_loaded) }
+                    #[cfg(not(target_os = "macos"))]
+                    { p.use_web && !p.start_web }
+                },
                 "scroll": p.scroll, "scroll_limit": p.scroll_limit, "text_draw_us": p.text_draw_us,
                 "placement": format!("{:?}", self.files.preview_web_place),
                 "slot_bottom": p.slot.bottom(), "covered_still": p.covered_still.is_some(),

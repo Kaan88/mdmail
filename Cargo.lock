@@ -2137,6 +2137,8 @@ dependencies = [
  "mdshared-text",
  "mdshared-ui",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-web-kit",
  "parley 0.11.1",
  "parley 0.12.0",
  "png 0.17.16",

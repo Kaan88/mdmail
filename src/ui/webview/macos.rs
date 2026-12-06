@@ -23,6 +23,11 @@ const SCHEME: &str = "mdmail-preview";
 const SHELL: &str = "mdmail-preview://local/shell.html";
 const EMPTY: &str = "mdmail-preview://local/empty.html";
 
+enum ViewKind {
+    Mail(u32),
+    File { pdf: bool },
+}
+
 struct FilePage {
     generation: u64,
     url: String,
@@ -142,20 +147,24 @@ pub struct MailWeb {
 
 impl MailWeb {
     pub fn create(cx: &mut Cx<'_, Msg>) -> Result<Self, String> {
-        Self::build(cx, 0, false)
+        Self::build(cx, ViewKind::Mail(0))
     }
     pub fn create_card(cx: &mut Cx<'_, Msg>, tag: u32) -> Result<Self, String> {
-        Self::build(cx, tag, false)
+        Self::build(cx, ViewKind::Mail(tag))
     }
-    pub fn create_file(cx: &mut Cx<'_, Msg>) -> Result<Self, String> {
-        Self::build(cx, 0, true)
+    pub fn create_file(cx: &mut Cx<'_, Msg>, pdf: bool) -> Result<Self, String> {
+        Self::build(cx, ViewKind::File { pdf })
     }
 
-    fn build(cx: &mut Cx<'_, Msg>, tag: u32, is_file: bool) -> Result<Self, String> {
+    fn build(cx: &mut Cx<'_, Msg>, kind: ViewKind) -> Result<Self, String> {
         if !cx.child_window_capabilities().embedding {
             return Err("This window cannot embed a web view.".into());
         }
 
+        let (tag, is_file, pdf) = match kind {
+            ViewKind::Mail(tag) => (tag, false, false),
+            ViewKind::File { pdf } => (0, true, pdf),
+        };
         let file = is_file.then(|| Arc::new(Mutex::new(None::<FilePage>)));
         let resource_file = file.clone();
         let nav_file = file.clone();
@@ -173,7 +182,7 @@ impl MailWeb {
         let file_loaded = Rc::new(Cell::new(false));
         let loaded = file_loaded.clone();
         let shell = crate::mailview::shell_html();
-        let view = WebViewBuilder::new()
+        let builder = WebViewBuilder::new()
             // Cocoa has no private path option for WKWebsiteDataStore. Use one
             // nonpersistent store per view. Dropping a view drops its website data.
             .with_incognito(true)
@@ -203,8 +212,24 @@ impl MailWeb {
                     }
                 }
             })
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .with_ipc_handler(move |req| {
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+        let builder = if pdf {
+            use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
+            let main =
+                objc2::MainThreadMarker::new().ok_or("WKWebView must open on the main thread.")?;
+            // SAFETY: the main thread owns the new, unattached configuration. Pass an
+            // explicit private store because wry preserves caller-supplied configurations.
+            let config = unsafe {
+                let config = WKWebViewConfiguration::new(main);
+                config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(main));
+                config
+                    .defaultWebpagePreferences()
+                    .setAllowsContentJavaScript(false);
+                config
+            };
+            builder.with_webview_configuration(config)
+        } else {
+            builder.with_ipc_handler(move |req| {
                 let uri = req.uri().to_string();
                 let tag = match &ipc_file {
                     None if uri == SHELL => tag,
@@ -232,6 +257,8 @@ impl MailWeb {
                     }
                 });
             })
+        };
+        let view = builder
             .with_on_page_load_handler(move |event, url| {
                 if !matches!(event, PageLoadEvent::Finished) {
                     return;
@@ -288,6 +315,9 @@ impl MailWeb {
     }
     pub fn file_visible(&self) -> bool {
         !self.view.webview().isHidden()
+    }
+    pub fn file_loaded(&self) -> bool {
+        self.file_loaded.get()
     }
     pub fn file_clear_ready(&self) -> bool {
         !self.failed.get()

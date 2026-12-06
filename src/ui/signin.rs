@@ -442,8 +442,6 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
 
 #[cfg(test)]
 mod tests {
-#[cfg(test)]
-mod tests {
     /// Every field has undo; the password's is inert while hidden (nothing recorded, Ctrl+Z goes
     /// on to the window), and a password shown, typed in and hidden again cannot be taken back to
     /// an older value after it is shown again: hiding forgets the history (toolkit #194).
