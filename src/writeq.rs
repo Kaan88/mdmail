@@ -634,10 +634,12 @@ mod tests {
         let q = Queues::default();
         let (tx, rx) = channel();
         let (go_tx, go_rx) = channel::<()>();
-        q.push("https://mail.example.test|A", Write::new(move || { go_rx.recv().unwrap(); Ok(()) }, noted(&tx, "first")));
         let c = server(Default::default(), "");
+        let lane = key(&c);
+        q.push(&lane, Write::new(move || { go_rx.recv().unwrap(); Ok(()) }, noted(&tx, "first")));
         let t2 = tx.clone();
         other(&q, &c, |_| Ok::<usize, String>(7), move |r| { let _ = t2.send((format!("all {r:?}"), Ok(()))); });
+        assert_eq!(q.pending_for(&lane), 2);
         go_tx.send(()).unwrap();
         let done = wait(&rx, 2);
         assert_eq!(done[0].0, "first");

@@ -11,7 +11,7 @@ app="$scratch/mdmail.app"
 iconset="$scratch/mdmail.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$iconset" "$out"
 install -m 755 "$binary" "$app/Contents/MacOS/mdmail"
-lipo -verify_arch arm64 "$app/Contents/MacOS/mdmail"
+lipo "$app/Contents/MacOS/mdmail" -verify_arch arm64
 source_icon="$root/packaging/icons/mdmail-512.png"
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" "$source_icon" --out "$iconset/icon_${size}x${size}.png" >/dev/null
