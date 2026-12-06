@@ -2511,7 +2511,7 @@ dependencies = [
 [[package]]
 name = "mdshared-app"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=c6c51690883a593775f4b1c48b223b927be3b1e1#c6c51690883a593775f4b1c48b223b927be3b1e1"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2e5eec9c13544c2127bc1653274454fc0eb2eb28#2e5eec9c13544c2127bc1653274454fc0eb2eb28"
 dependencies = [
  "libc",
  "notify",
@@ -2521,7 +2521,7 @@ dependencies = [
 [[package]]
 name = "mdshared-text"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=c6c51690883a593775f4b1c48b223b927be3b1e1#c6c51690883a593775f4b1c48b223b927be3b1e1"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2e5eec9c13544c2127bc1653274454fc0eb2eb28#2e5eec9c13544c2127bc1653274454fc0eb2eb28"
 dependencies = [
  "parley 0.12.0",
  "png 0.18.1",
@@ -2535,7 +2535,7 @@ dependencies = [
 [[package]]
 name = "mdshared-ui"
 version = "0.1.0"
-source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=c6c51690883a593775f4b1c48b223b927be3b1e1#c6c51690883a593775f4b1c48b223b927be3b1e1"
+source = "git+https://github.com/Kaan88/markdown-shared-rs?rev=2e5eec9c13544c2127bc1653274454fc0eb2eb28#2e5eec9c13544c2127bc1653274454fc0eb2eb28"
 dependencies = [
  "accesskit",
  "accesskit_winit",
