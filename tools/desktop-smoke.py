@@ -60,7 +60,7 @@ def check_web_reader(app, port, scratch, *, enabled=True):
     if not enabled:
         wait_for_state(app, port, lambda s: not s["html"] and not s["web"]["made"] and s["web"]["error"],
                        "the text-only reader fallback", command="reader")
-        print("The packaged app opened the message in the text host with GTK X11 explicitly disabled.")
+        print("The packaged app opened the message in the text reader.")
         return
 
     def reader_shown(state):
@@ -227,6 +227,9 @@ def main():
     port = reserve_port()
     env = dict(os.environ, MDMAIL_AUTOMATION="1", MDMAIL_DEMO="1",
                MDMAIL_PROFILE=f"ci-desktop-{port}", MDMAIL_AUTOMATION_PORT=str(port))
+    if sys.argv[1] == "--linux-text":
+        check_cli_handoff(sys.argv[2:], env, False, web=False)
+        return
     bundle = Path(sys.argv[2]).resolve() if sys.argv[1] == "--macos-bundle" else None
     if bundle:
         binary = [str(bundle / "Contents/MacOS/mdmail")]

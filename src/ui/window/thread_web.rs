@@ -1043,7 +1043,7 @@ impl Shell {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
     pub(super) fn retire_failed_card_views(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.rx.cards.webs.iter().any(|page| page.web.process_failed()) { return; }
         self.release_card_pages();

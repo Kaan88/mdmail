@@ -286,9 +286,9 @@ impl Shell {
     }
 
     fn files_create_web(&mut self, cx: &mut Cx<'_, Msg>, _pdf: bool) -> Result<(), String> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
         let web = MailWeb::create_file(cx, _pdf)?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "linux-web"))))]
         let web = MailWeb::create_file(cx)?;
         self.files.preview_web = Some(web);
         self.files.preview_web_starts += 1;
@@ -321,7 +321,7 @@ impl Shell {
     }
 
     fn files_clear_web(&mut self, cx: &mut Cx<'_, Msg>) {
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
+        if cfg!(any(target_os = "macos", all(target_os = "linux", feature = "linux-web"))) {
             // Each WebKit view has its own in-memory store and owns the current PDF.
             // Drop it on close so neither the page nor its data can be reused.
             self.files_discard_web(cx);
@@ -625,7 +625,7 @@ impl Shell {
             "close" => self.files_close_preview(cx),
             "next" => self.files_preview_control(cx, Control::Next),
             "prev" => self.files_preview_control(cx, Control::Previous),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
             "loaded" => return json!({
                 "web_loaded": self.files.preview_web.as_ref().is_some_and(MailWeb::file_loaded),
                 "placement": format!("{:?}", self.files.preview_web_place),

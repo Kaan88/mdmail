@@ -71,8 +71,8 @@ pub mod textin;
 pub mod timers;
 pub mod tips;
 pub mod webview;
-#[cfg(target_os = "linux")]
-pub(crate) mod linux_host;
+#[cfg(all(target_os = "linux", feature = "linux-web"))]
+mod linux_host;
 pub mod window;
 
 
@@ -133,12 +133,12 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .icon_png(include_bytes!("../../packaging/icons/mdmail-64.png"))
         .dark(shell.dark())
         // Mail and file previews use native children when the host can embed them.
-        .native_children(true)
+        .native_children(cfg!(any(windows, target_os = "macos", feature = "linux-web")))
         // a test's window never takes the keyboard or comes to the front (`background`)
         .background(background::wanted());
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "linux-web"))]
     let res = linux_host::run(config, shell);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", feature = "linux-web")))]
     let res = mdshared_ui::host::run(config, shell);
     post::close();
     // later launches no longer find this instance for their mailto: links

@@ -293,7 +293,7 @@ pub fn shell_html() -> String {
     shell_page(&shell_js)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-web"))]
 pub(crate) fn gtk_shell_html(nonce: &str) -> String {
     // WebKitGTK's wry IPC callback reports the top-level URL even for senders
     // in a frame. Keep an unguessable token inside the shell's private closure.

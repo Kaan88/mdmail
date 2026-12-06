@@ -213,7 +213,7 @@ pub fn page_key(spec: &str) -> Option<WebEvent> {
 }
 
 /// The shell identifies the show that produced an input, before it is queued to the window.
-#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"), test))]
 fn page_input(spec: &str) -> Option<(u64, &str)> {
     let (show, payload) = spec.split_once(':')?;
     Some((show.parse().ok()?, payload))
@@ -300,10 +300,10 @@ pub fn frame_navigation_allowed(url: &str) -> bool {
 
 /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
 /// page has its own number (`window/thread_web.rs`).
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn send_from(tag: u32, ev: WebEvent) { send_input(tag, 0, ev); }
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn send_input(tag: u32, show: u64, ev: WebEvent) {
     match tag {
         0 => crate::ui::post::hop(move |sh, cx| sh.web_event(cx, ev)),
@@ -313,7 +313,7 @@ fn send_input(tag: u32, show: u64, ev: WebEvent) {
 }
 
 
-#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
     let ev = if b == "shell" { Some(WebEvent::Shell) }
         else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
@@ -355,9 +355,9 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::MailWeb;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-web"))]
 mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-web"))]
 pub use linux::MailWeb;
 
 #[cfg(windows)]
@@ -1168,10 +1168,10 @@ mod imp {
 }
 
 /// The text reader is used on platforms without a native browser backend.
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"))))]
 pub struct MailWeb;
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"))))]
 impl MailWeb {
     pub fn create(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }
     pub fn create_card(_cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _tag: u32) -> Result<MailWeb, String> { Err("no HTML view on this system yet".into()) }

@@ -10,7 +10,7 @@ macOS embeds WKWebView in the reader, expanded conversation cards, and HTML and 
 
 Linux uses WebKitGTK 4.1 with a private, nonpersistent store for HTML mail, expanded conversation cards, and Files previews. The GTK host uses X11, including XWayland on a Wayland desktop. If the X11 display cannot connect, or an explicit backend choice such as `GDK_BACKEND=wayland` selects a different route, mdmail uses its native text reader. The Files viewer shows PDFs inline when the system WebKitGTK advertises support and offers Download otherwise.
 
-The Linux AppImage uses system GTK 3 and WebKitGTK 4.1, including WebKit's subprocesses and sandbox helpers. On Debian and Ubuntu the runtime packages are `libgtk-3-0` (or its `t64` successor) and `libwebkit2gtk-4.1-0`. Other distributions need the corresponding GTK 3 and WebKitGTK 4.1 runtime. A Wayland session needs XWayland for embedded previews. The Debian package declares the runtime dependencies. System packaging supplies WebKit updates for both formats.
+The Linux AppImage can start in text mode without WebKitGTK. Its executable loads the optional web engine in-process, so the updater can still identify the running AppImage in either mode. For embedded previews, install the system GTK 3 and WebKitGTK 4.1 runtimes, including WebKit's subprocesses and sandbox helpers. Debian and Ubuntu provide `libgtk-3-0` (or `libgtk-3-0t64`) and `libwebkit2gtk-4.1-0`. Fedora provides `webkit2gtk4.1`. The Debian package declares its runtime dependencies. System packaging supplies WebKit updates for both formats. GTK selects X11 inside mdmail, so launched programs inherit the user's backend settings.
 
 ## Later lanes and desktop verification
 

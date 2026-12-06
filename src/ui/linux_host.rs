@@ -10,15 +10,6 @@ fn wants_x11() -> bool {
         })
 }
 
-pub(crate) fn prepare() {
-    if wants_x11() && std::env::var_os("GDK_BACKEND").is_none() {
-        // SAFETY: main calls this before spawning workers or initializing GTK or winit.
-        unsafe {
-            std::env::set_var("GDK_BACKEND", "x11");
-        }
-    }
-}
-
 pub(super) fn run<A: App>(config: Config, app: A) -> Result<(), String> {
     if wants_x11() {
         // Probe with GTK before winit creates its once-per-process event loop.
