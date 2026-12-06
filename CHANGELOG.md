@@ -20,6 +20,7 @@ mdmail now runs on macOS and Linux, and can keep your settings in step across de
 - Linux needs GTK 3 and WebKitGTK 4.1 for HTML mail (libgtk-3-0 and libwebkit2gtk-4.1-0 on Debian and Ubuntu, webkit2gtk4.1 on Fedora). Without them, mail opens in the plain-text reader.
 - On Linux, mdmail runs under X11, including XWayland on a Wayland desktop.
 - Opening mdmail a second time hands off to the running window.
+- On macOS, mdmail asks for notification permission, uses a menu-bar icon that follows light and dark mode, keeps clear of the window buttons, and no longer flickers HTML mail when a menu opens elsewhere.
 
 ### Sync
 
