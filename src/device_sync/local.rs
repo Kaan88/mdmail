@@ -17,7 +17,7 @@ pub(super) static FILES: Mutex<()> = Mutex::new(());
 const PROVIDER_EXCLUDED: &[&str] = &["claudePath", "openaiKey", "anthropicKey"];
 const SCOPED: &[&str] = &[
     "preferredIdentityIds", "folderIcons", "folderCountModes", "sharedCalendarColors", "emailKeywords",
-    "myOtherAddresses", "pinnedFolders", "notificationMutes", "trustedSendersFrom",
+    "myOtherAddresses", "pinnedFolders", "notificationMutes", "trustedSendersFrom", crate::shared_mail::ALL_FOLDERS,
 ];
 const EXTRA_PREFS: &[&str] = &[
     "spellingDictionary", "filesSettings", "filesShowDetails", "showHiddenFiles", "subAddressTags", "nestedTags",
@@ -54,7 +54,7 @@ fn pref_section(key: &str) -> &'static str {
 pub(super) fn blocked(prefs: &Settings, section: &str) -> bool { prefs.bool(&format!("deviceSync.only.{section}"), false) }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Shape { Value, Map, Set, Search }
+enum Shape { Value, Map, Tree, Set, Search }
 
 fn item_id(shape: &Shape, value: &Value) -> String {
     match shape {
@@ -68,6 +68,22 @@ fn split(shape: &Shape, value: &Value) -> Values {
         Shape::Value if !value.is_null() => Values::from([(String::new(), value.clone())]),
         Shape::Value => Values::new(),
         Shape::Map => value.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        Shape::Tree => {
+            fn walk(value: &Value, path: &mut Vec<String>, items: &mut Values) {
+                if let Some(fields) = value.as_object() {
+                    for (key, child) in fields {
+                        path.push(key.clone());
+                        walk(child, path, items);
+                        path.pop();
+                    }
+                } else if !path.is_empty() {
+                    items.insert(json!(path).to_string(), value.clone());
+                }
+            }
+            let mut items = Values::new();
+            walk(value, &mut Vec::new(), &mut items);
+            items
+        }
         Shape::Set | Shape::Search => value.as_array().into_iter().flatten()
             .map(|value| (item_id(shape, value), value.clone())).collect(),
     }
@@ -78,6 +94,22 @@ fn assemble(shape: &Shape, items: &Items, current: &Value) -> Value {
     match shape {
         Shape::Value => value("").cloned().unwrap_or_default(),
         Shape::Map => Value::Object(items.iter().filter_map(|(key, r)| Some((key.clone(), r.value.clone()?))).collect()),
+        Shape::Tree => {
+            let mut tree = json!({});
+            let mut ordered: Vec<_> = items.iter().filter(|(_, record)| record.value.is_some()).collect();
+            ordered.sort_by(|a, b| a.1.stamp.cmp(&b.1.stamp));
+            for (key, record) in ordered {
+                let Ok(path) = serde_json::from_str::<Vec<String>>(key) else { continue; };
+                if path.is_empty() || path.len() > 16 { continue; }
+                let mut node = &mut tree;
+                for key in path {
+                    if !node.is_object() { *node = json!({}); }
+                    node = &mut node[key];
+                }
+                *node = record.value.clone().unwrap_or_default();
+            }
+            tree
+        }
         Shape::Set | Shape::Search => {
             let current = current.as_array().into_iter().flatten().map(|item| item_id(shape, item));
             let mut additions: Vec<_> = items.iter().filter(|(_, r)| r.value.is_some()).collect();
@@ -105,8 +137,9 @@ fn assemble(shape: &Shape, items: &Items, current: &Value) -> Value {
 fn pref_shape(key: &str) -> Shape {
     match key {
         "trustedSenders" | "explicitSettings" | "emailKeywords" | "myOtherAddresses" | "pinnedFolders" => Shape::Set,
-        "filesSettings" | "folderIcons" | "folderCountModes" | "sharedCalendarColors" | "trustedSendersFrom"
-        | "spellingDictionary" | "notificationMutes" => Shape::Map,
+        "folderIcons" | "folderCountModes" | "spellingDictionary" => Shape::Tree,
+        "filesSettings" | "sharedCalendarColors" | "trustedSendersFrom" | "notificationMutes"
+        | "preferredIdentityIds" | crate::shared_mail::ALL_FOLDERS => Shape::Map,
         _ => Shape::Value,
     }
 }
@@ -148,7 +181,7 @@ fn scoped_read(prefs: &Map<String, Value>, key: &str, login: &LoginId) -> Value 
         _ => {
             let map: Map<_, _> = login.accounts.iter().filter_map(|account| {
                 let scope = local_scope(local, account);
-                let v = if key == "preferredIdentityIds" { value?.get(scope) } else { folders::appearance_map(value, &scope) }?;
+                let v = if matches!(key, "preferredIdentityIds" | crate::shared_mail::ALL_FOLDERS) { value?.get(scope) } else { folders::appearance_map(value, &scope) }?;
                 Some((account.clone(), v.clone()))
             }).collect();
             Value::Object(map)
@@ -193,6 +226,16 @@ fn scoped_write(prefs: &mut Map<String, Value>, key: &str, login: &LoginId, valu
             for account in &login.accounts {
                 let scope = local_scope(local, account);
                 if let Some(id) = value[account].as_str() { all.insert(scope, json!(id)); } else { all.remove(&scope); }
+            }
+            Value::Object(all)
+        }
+        crate::shared_mail::ALL_FOLDERS => {
+            let mut all = old.and_then(Value::as_object).cloned().unwrap_or_default();
+            for account in &login.accounts {
+                let scope = local_scope(local, account);
+                if let Some(ids) = value[account].as_array().filter(|ids| ids.iter().all(Value::is_string)) {
+                    all.insert(scope, json!(ids));
+                } else { all.remove(&scope); }
             }
             Value::Object(all)
         }
@@ -289,6 +332,12 @@ impl Snapshot {
                 add(&mut blocks, &prefs, "assistant", key, Source::Assistant(key.into()), Shape::Value, assistant[key].clone());
             }
         }
+        if !blocked(&prefs, "preferences") {
+            let desktop = config::sync_desktop()?;
+            for key in config::SYNC_DESKTOP {
+                add(&mut blocks, &prefs, "preferences", key, Source::Assistant((*key).into()), Shape::Value, desktop[*key].clone());
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         let memory_path = crate::account_data_dir().join("ai-memory.json");
         let memories = if blocked(&prefs, "history") { Value::Null } else { read_file(&memory_path)? };
@@ -296,16 +345,15 @@ impl Snapshot {
             let id = stream(&login);
             if !seen.insert(id.clone()) { continue; }
             for key in SCOPED {
-                let shape = match *key { "preferredIdentityIds" => Shape::Map, "folderIcons" | "folderCountModes" => Shape::Map, _ => pref_shape(key) };
-                add(&mut blocks, &prefs, pref_section(key), &format!("{key}/{id}"), Source::Scoped((*key).into(), Box::new(login.clone())), shape, scoped_read(&prefs.prefs, key, &login));
+                add(&mut blocks, &prefs, pref_section(key), &format!("{key}/{id}"), Source::Scoped((*key).into(), Box::new(login.clone())), pref_shape(key), scoped_read(&prefs.prefs, key, &login));
             }
             let Some(dir) = crate::login_data_dir(&login.key) else { continue; };
             add(&mut blocks, &prefs, "history", &format!("memory/{id}"), Source::Memory(login.key.clone()), Shape::Set, memories[&login.key].clone());
-            for (section, name, shape) in [("search", "search-history.json", Shape::Search), ("compose", "compose-style.json", Shape::Map), ("mail", "files.json", Shape::Map), ("history", "chat.json", Shape::Set)] {
+            for (section, name, shape) in [("search", "search-history.json", Shape::Search), ("compose", "compose-style.json", Shape::Tree), ("mail", "files.json", Shape::Set), ("history", "chat.json", Shape::Set)] {
                 if blocked(&prefs, section) { continue; }
                 let path = dir.join(name);
                 let mut value = read_file(&path)?;
-                let shape = if name == "files.json" { value = value["filesFavorites"].clone(); Shape::Set } else { shape };
+                if name == "files.json" { value = value["filesFavorites"].clone(); }
                 add(&mut blocks, &prefs, section, &format!("{name}/{id}"), Source::File(path), shape, value);
             }
         }
@@ -414,8 +462,14 @@ impl Snapshot {
             applied.insert(name.clone(), hashes(&block.shape, &next));
         }
         for (field, value) in config::apply_sync_settings(&provider)? {
-            if provider.iter().any(|(key, before, _)| *key == field && *before != value) { changed.push("deviceSync.assistant".into()); }
-            applied.insert(format!("assistant/{field}"), hashes(&Shape::Value, &value));
+            let desktop = config::SYNC_DESKTOP.contains(&field.as_str());
+            if provider.iter().any(|(key, before, _)| *key == field && *before != value) {
+                changed.push(match field.as_str() {
+                    "showCleanSpam" => "spam.showClean", "renderMode" => "desktop.renderMode", _ => "deviceSync.assistant",
+                }.into());
+            }
+            let section = if desktop { "preferences" } else { "assistant" };
+            applied.insert(format!("{section}/{field}"), hashes(&Shape::Value, &value));
         }
         Ok((applied, changed))
     }
@@ -470,4 +524,38 @@ fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_crede
     for key in ["password", "logins", "admin.key", "desktop.startAtLogin", "windowBounds", "ai.claudePath", "ai.openaiKey", "deviceSync.account", "settingsSyncDisabled"] {
         assert!(!pref_allowed(key), "{key}");
     }
+}
+
+#[test]
+fn mail_preferences_survive_different_local_login_ids() {
+    let login = |id| LoginId::from_entry(&json!({"loginId": id, "user": "alice@example.test", "server": "https://mail.example.test", "accountIds": ["b"], "kind": "password"}));
+    let a = login("11111111-1111-4111-8111-111111111111");
+    let b = login("22222222-2222-4222-8222-222222222222");
+    assert_eq!(stream(&a), stream(&b));
+    let scope_a = local_scope(&a.key, "b");
+    let scope_b = local_scope(&b.key, "b");
+    let prefs = Map::from_iter([
+        ("folderIcons".into(), folders::with_appearance_map(None, &scope_a, json!({"in": "Star"}))),
+        ("pinnedFolders".into(), json!([folders::pin_key(&scope_a, "in")])),
+        ("notificationMutes".into(), json!({"accounts": [scope_a], "mailboxes": {}})),
+    ]);
+    let mut remote = Map::new();
+    for key in ["folderIcons", "pinnedFolders", "notificationMutes"] {
+        let portable = scoped_read(&prefs, key, &a);
+        assert!(!portable.to_string().contains(&a.key));
+        scoped_write(&mut remote, key, &b, portable.clone());
+        assert_eq!(scoped_read(&remote, key, &b), portable);
+    }
+    assert!(folders::Mutes::decode(remote.get("notificationMutes")).account_muted(&scope_b));
+    assert_eq!(folders::appearance_map(remote.get("folderIcons"), &scope_b), Some(&json!({"in": "Star"})));
+}
+
+#[test]
+fn mcp_registry_projection_leaves_credentials_and_local_process_arguments_out() {
+    let config = json!({"mcpServers": {
+        "local": {"type": "stdio", "command": "C:/Programs/local.exe", "args": ["token"], "env": {"PASSWORD": "token"}},
+        "remote": {"type": "http", "url": "https://mcp.example.test/api", "headers": {"Authorization": "token"}},
+        "private": {"url": "https://name:password@mcp.example.test/api?secret=1"}
+    }});
+    assert_eq!(mcp_list(&config), json!({"local":{"type":"stdio"},"remote":{"type":"http","url":"https://mcp.example.test/api"},"private":{}}));
 }

@@ -166,4 +166,16 @@ mod tests {
         merge_items(&mut left, &edit("z".into(), "last"));
         assert_eq!(left["choice"].value, Some(json!("last")));
     }
+
+    #[test]
+    fn retries_reuse_offline_stamps_and_resume_an_interrupted_apply() {
+        let value = Values::from([("leaf".into(), json!("edited"))]);
+        let mut checkpoint = Checkpoint::default();
+        checkpoint.applied.insert("preferences".into(), BTreeMap::new());
+        let first = checkpoint.edits("preferences", &value, &Stamp(10, "device".into()), &value_digest);
+        let second = checkpoint.edits("preferences", &value, &Stamp(20, "device".into()), &value_digest);
+        assert_eq!(first, second);
+        checkpoint.landing.insert("preferences".into(), BTreeMap::from([("leaf".into(), value_digest(&value["leaf"]))]));
+        assert!(checkpoint.edits("preferences", &value, &Stamp(30, "device".into()), &value_digest).is_empty());
+    }
 }

@@ -199,7 +199,7 @@ fn write_checkpoint(path: &Path, checkpoint: &Checkpoint) -> Result<(), String> 
 }
 
 fn device_id() -> Result<String, String> {
-    let path = crate::account_data_dir().join("device-sync-id");
+    let path = crate::platform::data_dir().join("device-sync").join(crate::profile::current()).join("id");
     match std::fs::read_to_string(&path) {
         Ok(id) if crate::login_store::valid_id(&id) => Ok(id),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -231,29 +231,31 @@ fn key_snapshot() -> Result<Values, String> {
     Ok(keys)
 }
 
-fn persist_keys(before: &Values, items: &Items, hash: &dyn Fn(&Value) -> String) -> Result<std::collections::BTreeMap<String, String>, String> {
+fn persist_keys(before: &Values, items: &Items, baseline: &mut std::collections::BTreeMap<String, String>, hash: &dyn Fn(&Value) -> String) -> Result<bool, String> {
     let _guard = config::SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let mut current = key_snapshot()?;
+    let mut changed = false;
     for slot in KEY_SLOTS {
         if current.get(slot) != before.get(slot) { continue; }
-        let Some(record) = items.get(slot) else { continue; };
-        match &record.value {
-            Some(value) if current.get(slot) != Some(value) => {
+        match items.get(slot).map(|r| &r.value) {
+            Some(Some(value)) if current.get(slot) != Some(value) => {
                 let raw = value.as_str().ok_or("The encrypted API key entry is invalid.")?;
                 if !secrets::set(slot, raw) { return Err("Could not write an AI API key to the OS secret store.".into()); }
                 current.insert(slot.into(), value.clone());
+                changed = true;
             }
-            None if current.contains_key(slot) => {
+            Some(None) if current.contains_key(slot) => {
                 secrets::delete(slot);
                 if checked_secret(slot)?.is_some() { return Err("Could not delete an AI API key from the OS secret store.".into()); }
                 current.remove(slot);
+                changed = true;
             }
             _ => {}
         }
+        if let Some(value) = current.get(slot) { baseline.insert(slot.into(), hash(value)); }
+        else { baseline.remove(slot); }
     }
-    // A concurrently edited slot remains pending for the next worker pass.
-    Ok(current.iter().filter(|(slot, value)| items.get(*slot).and_then(|item| item.value.as_ref()) == Some(*value))
-        .map(|(slot, value)| (slot.clone(), hash(value))).collect())
+    Ok(changed)
 }
 
 fn legacy(client: &Client, snapshot: &local::Snapshot) -> Result<Blocks<super::Record>, String> {
@@ -265,6 +267,49 @@ fn legacy(client: &Client, snapshot: &local::Snapshot) -> Result<Blocks<super::R
         Remote::Blob { settings, .. } => Ok(snapshot.migration(client, settings)),
         Remote::NotReady | Remote::Newer => Err("The previous Inbox settings are incomplete or use a newer format.".into()),
     }
+}
+
+struct KeyPlan<'a> {
+    envelope: crypto::Envelope,
+    before: Values,
+    items: Items,
+    marker: String,
+    remember: Option<&'a str>,
+}
+
+fn plan_keys<'a>(existing: Option<&crypto::Envelope>, operation: Option<&'a Passphrase>, stored: Option<&'a str>,
+    login: &str, checkpoint: &mut Checkpoint, stamp: &Stamp) -> Result<Option<KeyPlan<'a>>, String> {
+    let pass = match operation { Some(Passphrase::Enter(pass)) => Some(pass.as_str()), _ => stored };
+    let Some(pass) = pass else {
+        if operation.is_some() { return Err("Enter the current sync passphrase first.".into()); }
+        return Ok(None);
+    };
+    let mut items = match existing {
+        Some(envelope) => envelope.open(pass)?,
+        None => Items::new(),
+    };
+    let next = match operation { Some(Passphrase::Change(next)) => next.as_str(), _ => pass };
+    let rotate = matches!(operation, Some(Passphrase::Change(_)));
+    if next.len() > 512 || ((existing.is_none() || rotate) && next.chars().count() < 12) {
+        return Err("Use a passphrase of at least 12 characters and at most 512 bytes.".into());
+    }
+    let marker_slot = format!("device-sync-key-fingerprints/{login}");
+    let marker = match checked_secret(&marker_slot)? {
+        Some(value) => value,
+        None => {
+            let value = URL_SAFE_NO_PAD.encode(crypto::random::<32>()?);
+            if !secrets::set(&marker_slot, &value) { return Err("The OS secret store could not save the sync key fingerprint seed.".into()); }
+            value
+        }
+    };
+    let before = { let _guard = config::SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()); key_snapshot()? };
+    let old = items.clone();
+    merge_items(&mut items, &checkpoint.edits(KEY_BLOCK, &before, stamp, &|value| secret_digest(&marker, value)));
+    let envelope = match existing {
+        Some(existing) if !rotate && items == old => existing.clone(),
+        _ => crypto::Envelope::seal(&items, next)?,
+    };
+    Ok(Some(KeyPlan { envelope, before, items, marker, remember: operation.map(|_| next) }))
 }
 
 fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<String>), String> {
@@ -284,11 +329,11 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         if !edited.is_empty() { edits.insert(block.clone(), edited); }
     }
     checkpoint.clock = stamp.0;
+    write_checkpoint(&path, &checkpoint)?;
     if !keys_allowed && operation.is_some() { return Err("Turn off the AI API keys ‘this device only’ override before entering a passphrase.".into()); }
     let pass_slot = format!("device-sync-passphrase/{}", client.login_key());
     let stored = keys_allowed.then(|| checked_secret(&pass_slot).ok().flatten()).flatten().map(Zeroizing::new);
     let mut imported = None;
-    let mut pass_error = None;
     for _ in 0..5 {
         let Some(copy) = remote::read(client)? else { continue; };
         let mut merged = copy.document.clone().unwrap_or_default();
@@ -299,44 +344,10 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         }
         for (name, items) in &edits { merge_items(merged.items.entry(name.clone()).or_default(), items); }
 
-        let mut materialize_keys = None;
-        let mut save_passphrase = None;
-        if keys_allowed {
-            let pass = match operation { Some(Passphrase::Enter(pass)) => Some(pass), _ => stored.as_ref() };
-            let unlocked = match (&merged.keys, pass) {
-                (Some(keys), Some(pass)) => keys.open(pass).ok(),
-                (None, Some(_)) => Some(Items::new()),
-                _ => None,
-            };
-            if let (Some(mut items), Some(pass)) = (unlocked, pass) {
-                let next_pass = match operation { Some(Passphrase::Change(next)) => next, _ => pass };
-                let valid_new = next_pass.chars().count() >= 12 && next_pass.len() <= 512;
-                if operation.is_some() && (merged.keys.is_none() || matches!(operation, Some(Passphrase::Change(_)))) && !valid_new {
-                    return Err("Use a passphrase of at least 12 characters and at most 512 bytes.".into());
-                }
-                let marker_slot = format!("device-sync-key-fingerprints/{}", client.login_key());
-                let marker = match checked_secret(&marker_slot)? {
-                    Some(value) => value,
-                    None => {
-                        let value = URL_SAFE_NO_PAD.encode(crypto::random::<32>()?);
-                        if !secrets::set(&marker_slot, &value) { return Err("The OS secret store could not save the sync key fingerprint seed.".into()); }
-                        value
-                    }
-                };
-                let hash = |value: &Value| secret_digest(&marker, value);
-                let before = { let _guard = config::SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()); key_snapshot()? };
-                let old = items.clone();
-                merge_items(&mut items, &checkpoint.edits(KEY_BLOCK, &before, &stamp, &hash));
-                if merged.keys.is_none() || items != old || matches!(operation, Some(Passphrase::Change(_))) {
-                    merged.keys = Some(crypto::Envelope::seal(&items, next_pass)?);
-                }
-                if operation.is_some() { save_passphrase = Some(next_pass); }
-                materialize_keys = Some((before, items, marker));
-                pass_error = None;
-            } else if operation.is_some() {
-                pass_error = Some("The passphrase did not unlock the API keys. Enter the current passphrase first.");
-            }
-        }
+        let planned = if keys_allowed { plan_keys(merged.keys.as_ref(), operation, stored.as_ref().map(|pass| pass.as_str()),
+            client.login_key(), &mut checkpoint, &stamp) } else { Ok(None) };
+        let (key_plan, mut key_error) = match planned { Ok(plan) => (plan, None), Err(error) => (None, Some(error)) };
+        if let Some(plan) = &key_plan { merged.keys = Some(plan.envelope.clone()); }
         // Reject any public block containing a configured credential, including text copied into
         // a synced preference, saved prompt or history. Provider keys travel only in the envelope.
         let keys = config::configured_keys();
@@ -358,13 +369,13 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         }
         if (content_changed || elapsed) && !remote::write(client, &copy, &merged)? { continue; }
         checkpoint.landing.extend(snapshot.landing(&merged.items));
-        if let Some((_, items, marker)) = &materialize_keys {
-            let hashes = items.iter().filter_map(|(slot, item)| Some((slot.clone(), secret_digest(marker, item.value.as_ref()?)))).collect();
+        if let Some(plan) = &key_plan {
+            let hashes = plan.items.iter().filter_map(|(slot, item)| Some((slot.clone(), secret_digest(&plan.marker, item.value.as_ref()?)))).collect();
             checkpoint.landing.insert(KEY_BLOCK.into(), hashes);
         }
         write_checkpoint(&path, &checkpoint)?;
-        if let Some(pass) = save_passphrase {
-            if !secrets::set(&pass_slot, pass) { return Err("Could not remember the passphrase in the OS secret store.".into()); }
+        if let Some(pass) = key_plan.as_ref().and_then(|plan| plan.remember) {
+            if !secrets::set(&pass_slot, pass) { key_error = Some("Could not remember the passphrase in the OS secret store.".into()); }
         }
         let (applied, mut changes) = snapshot.apply(client, &merged.items)?;
         for (block, values) in applied {
@@ -372,20 +383,28 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             checkpoint.landing.remove(&block);
             checkpoint.applied.insert(block, values);
         }
-        let locked = merged.keys.is_some() && materialize_keys.is_none();
-        if let Some((before, items, marker)) = materialize_keys {
-            let hashes = persist_keys(&before, &items, &|value| secret_digest(&marker, value))?;
-            checkpoint.applied.insert(KEY_BLOCK.into(), hashes);
-            checkpoint.pending.remove(KEY_BLOCK);
-            checkpoint.landing.remove(KEY_BLOCK);
-            checkpoint.clock = checkpoint.clock.max(items.values().map(|r| r.stamp.0).max().unwrap_or_default());
-            if operation.is_some() || before != key_snapshot()? { changes.push("deviceSync.keys".into()); }
+        let locked = merged.keys.is_some() && key_plan.is_none();
+        if let Some(KeyPlan { before, items, marker, .. }) = key_plan {
+            let baseline = checkpoint.applied.entry(KEY_BLOCK.into()).or_default();
+            match persist_keys(&before, &items, baseline, &|value| secret_digest(&marker, value)) {
+                Ok(changed) => {
+                    checkpoint.pending.remove(KEY_BLOCK);
+                    checkpoint.landing.remove(KEY_BLOCK);
+                    checkpoint.clock = checkpoint.clock.max(items.values().map(|r| r.stamp.0).max().unwrap_or_default());
+                    if operation.is_some() || changed { changes.push("deviceSync.keys".into()); }
+                }
+                Err(error) => key_error = Some(error),
+            }
         }
         checkpoint.clock = checkpoint.clock.max(merged.items.values().flat_map(|items| items.values()).map(|r| r.stamp.0).max().unwrap_or_default());
         write_checkpoint(&path, &checkpoint)?;
         let devices = merged.devices.values().map(|device| (device.label.clone(), device.last_sync)).collect();
-        let note = pass_error.unwrap_or(if locked { "Preferences synced. AI API keys are locked." } else { "Synced with your Files." });
-        return Ok((Status { note: note.into(), devices }, changes));
+        let note = match key_error {
+            Some(error) => format!("Preferences synced. AI API keys are locked or unavailable. {error}"),
+            None if locked => "Preferences synced. AI API keys are locked.".into(),
+            None => "Synced with your Files.".into(),
+        };
+        return Ok((Status { note, devices }, changes));
     }
     Err("Files changed during sync. Your edits are queued for the next sync.".into())
 }

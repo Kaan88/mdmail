@@ -54,7 +54,9 @@ fn read_named(client: &Client, name: &str) -> Result<Option<Copy>, String> {
     let list = after["list"].as_array().filter(|list| list.len() == ids.len()).ok_or("The Files lookup was incomplete.")?;
     let mut roots = list.iter().filter(|file| file["name"] == name && file["parentId"].is_null());
     let Some(node) = roots.next() else { return Ok(Some(Copy { account, state: state.into(), id: None, document: None })); };
-    if roots.next().is_some() || node["@type"] != "File" || !node.get("shareWith").is_some_and(|acl| acl.is_null() || acl.as_object().is_some_and(|a| a.is_empty())) {
+    // Stalwart 1.2 omits shareWith on regular files. Sharing is directory-only on that
+    // version, and a root file has no parent ACL to inherit. Older builds return the file ACL.
+    if roots.next().is_some() || node["@type"] != "File" || !node.get("shareWith").is_none_or(|acl| acl.is_null() || acl.as_object().is_some_and(|a| a.is_empty())) {
         return Err("The reserved sync file is shared, ambiguous or has the wrong type.".into());
     }
     let id = node["id"].as_str().ok_or("Sync file is missing its ID.")?;
