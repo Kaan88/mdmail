@@ -83,6 +83,13 @@ def check_web_reader(app, port, scratch, *, enabled=True, macos=False):
         send(port, "key Escape")
         wait_for_state(app, port, lambda s: s["menu"] is None, "the dismissed context menu", command="reader")
         print("The macOS HTML reader stayed shown under a non-overlapping context menu.")
+        x, y, _, _ = state["web"]["slot"]
+        if send(port, f"ctx at {x + 20} {y + 20}") != "ok":
+            raise RuntimeError("Could not open the context menu over the reader")
+        wait_for_state(app, port, lambda s: s["menu_rect"] is not None and s["web"]["place"] == "Parked",
+                       "the reader parked under an overlapping context menu", command="reader")
+        send(port, "key Escape")
+        wait_for_state(app, port, reader_shown, "the reader restored after the overlapping menu", command="reader")
     if not send(port, "code-preview packaged smoke overlay").startswith("ok open=true"):
         raise RuntimeError("Could not open the reader overlay")
     wait_for_state(app, port, lambda s: s["web"]["place"] == "Parked", "the parked web view", command="reader")

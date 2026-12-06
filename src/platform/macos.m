@@ -36,7 +36,7 @@ static void authorize(UNUserNotificationCenter *center, BOOL diagnostics, void (
                 (long)settings.notificationCenterSetting, (long)settings.soundSetting]);
         }
         switch (settings.authorizationStatus) {
-            case UNAuthorizationStatusNotDetermined:
+            case UNAuthorizationStatusNotDetermined: {
                 notificationLog(@"requesting alert and sound authorization");
                 [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
                     completionHandler:^(BOOL granted, NSError *error) {
@@ -45,6 +45,7 @@ static void authorize(UNUserNotificationCenter *center, BOOL diagnostics, void (
                         if (granted && ready) ready();
                     }];
                 break;
+            }
             case UNAuthorizationStatusDenied:
                 notificationLog(@"authorization denied in System Settings > Notifications");
                 break;
@@ -186,23 +187,23 @@ void mdmail_macos_notify(const char *json) {
             NSString *identifier = [@[note[@"profile"], note[@"group"], note[@"id"]] componentsJoinedByString:@"|"];
             UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
             authorize(center, NO, ^{
-                    if (!category) {
+                if (!category) {
+                    deliver(center, request);
+                    return;
+                }
+                [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory *> *registered) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        static NSMutableDictionary<NSString *, UNNotificationCategory *> *categories;
+                        if (!categories) categories = [NSMutableDictionary dictionary];
+                        for (UNNotificationCategory *old in registered) {
+                            if (!categories[old.identifier]) categories[old.identifier] = old;
+                        }
+                        categories[category.identifier] = category;
+                        [center setNotificationCategories:[NSSet setWithArray:categories.allValues]];
                         deliver(center, request);
-                        return;
-                    }
-                    [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory *> *registered) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            static NSMutableDictionary<NSString *, UNNotificationCategory *> *categories;
-                            if (!categories) categories = [NSMutableDictionary dictionary];
-                            for (UNNotificationCategory *old in registered) {
-                                if (!categories[old.identifier]) categories[old.identifier] = old;
-                            }
-                            categories[category.identifier] = category;
-                            [center setNotificationCategories:[NSSet setWithArray:categories.allValues]];
-                            deliver(center, request);
-                        });
-                    }];
-                });
+                    });
+                }];
+            });
         });
     }
 }
