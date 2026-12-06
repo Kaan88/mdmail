@@ -1,4 +1,4 @@
-# Build and test every push and pull request on Windows, Linux and macOS. No secrets, no artifacts.
+# Build and test every push and pull request and keep the tested macOS and Linux packages.
 # On Windows it also compiles the Inno Setup installer (never runs it), so the first compile is not
 # at release time.
 name: CI
@@ -80,6 +80,40 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 dbus-run-session -- xvfb-run -a \
             python3 /smoke.py --linux-text "$1"
           SMOKE
+      - name: Get the short commit SHA for test artifacts
+        if: runner.os == 'macOS' || runner.os == 'Linux'
+        id: test_build
+        run: echo "sha=${GITHUB_SHA:0:8}" >> "$GITHUB_OUTPUT"
+      - name: Upload the macOS DMG
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdmail-macos-aarch64-dmg-${{ steps.test_build.outputs.sha }}
+          path: target/ci-dist/mdmail-*-macos-aarch64.dmg
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+          compression-level: 0
+      - name: Upload the macOS app ZIP
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdmail-macos-aarch64-app-zip-${{ steps.test_build.outputs.sha }}
+          path: target/ci-dist/mdmail-*-macos-aarch64.zip
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+          compression-level: 0
+      - name: Upload the Linux AppImage
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdmail-linux-x86_64-appimage-${{ steps.test_build.outputs.sha }}
+          path: target/ci-dist/mdmail-*-linux-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+          compression-level: 0
       - name: mdmail.exe carries a version resource (Hub reads it)
         if: runner.os == 'Windows'
         shell: pwsh
