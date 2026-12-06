@@ -1085,7 +1085,7 @@ fn first_search_import_keeps_local_order_and_only_seeds_missing_remote_items() {
     use super::{merge_items, Checkpoint, Stamp};
     let block = "search/search-history.json/account";
     let shape = Shape::Search;
-    let source = json!(["hotel", "invoice", "train"]);
+    let source = json!(["train", "hotel", "invoice"]);
     let mut checkpoint = Checkpoint::default();
     let mut remote = Items::new();
     let edits = checkpoint.search_edits(
@@ -1097,7 +1097,7 @@ fn first_search_import_keeps_local_order_and_only_seeds_missing_remote_items() {
     merge_items(&mut remote, &edits);
     assert_eq!(assemble(&shape, &remote, &Value::Null), source);
 
-    let second = json!(["train", "hotel", "invoice", "meeting"]);
+    let second = json!(["invoice", "train", "hotel", "meeting"]);
     let edits = Checkpoint::default().search_edits(
         block,
         &split(&shape, &second),
@@ -1107,7 +1107,7 @@ fn first_search_import_keeps_local_order_and_only_seeds_missing_remote_items() {
     merge_items(&mut remote, &edits);
     assert_eq!(
         assemble(&shape, &remote, &second),
-        json!(["hotel", "invoice", "train", "meeting"])
+        json!(["train", "hotel", "invoice", "meeting"])
     );
 }
 
