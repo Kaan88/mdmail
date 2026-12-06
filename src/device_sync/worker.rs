@@ -539,6 +539,9 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         config::ensure_sync_v2()?;
     }
     let snapshot = local::Snapshot::read(client)?;
+    let pending_inbox = handoff
+        .as_ref()
+        .map_or_else(Vec::new, |handoff| handoff.pending_local(client));
     let mut edits = Blocks::new();
     for (block, values) in &snapshot.values {
         let edited = match snapshot.search_order(block) {
@@ -577,13 +580,22 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
                 return Err("The previously synced Files document is missing.".into());
             }
             if imported.is_none() {
-                imported = Some(legacy(client, &snapshot)?);
+                imported = Some(match &handoff {
+                    Some(handoff) if handoff.uses_inbox() => {
+                        if !handoff.still_current(client) {
+                            return Err("Inbox settings changed during Files migration.".into());
+                        }
+                        legacy(client, &snapshot)?
+                    }
+                    _ => Blocks::new(),
+                });
             }
             merged.items = imported.clone().unwrap_or_default();
         }
         for (name, items) in &edits {
             merge_items(merged.items.entry(name.clone()).or_default(), items);
         }
+        snapshot.merge_pending_inbox(&pending_inbox, &mut merged.items, &stamp);
         snapshot.compact(&mut merged.items);
 
         let planned = if keys_allowed {
@@ -645,7 +657,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             is_selected(client)
                 && handoff
                     .as_ref()
-                    .is_none_or(|handoff| !handoff.has_pending(client))
+                    .is_none_or(|handoff| handoff.still_current(client))
                 && super::SECTIONS.iter().all(|(section, _)| {
                     local::blocked(&current, section) == local::blocked(&prefs, section)
                 })
@@ -754,4 +766,127 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
 fn secret_digest(marker: &str, value: &Value) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, marker.as_bytes());
     URL_SAFE_NO_PAD.encode(ring::hmac::sign(&key, value.to_string().as_bytes()).as_ref())
+}
+
+#[test]
+fn disabled_inbox_migrates_pending_edits_directly_to_files() {
+    use super::{Document, Record};
+    use crate::{files::CAP, settings_sync};
+
+    let _files = settings::TEST_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for existing in [false, true] {
+        let _scope = settings::CacheScope::new();
+        let mut prefs = Settings::with_prefs(
+            json!({
+                "settingsSyncDisabled": true, "deviceSync.enabled": true,
+                "deviceSync.only.keys": true, "deviceSync.only.assistant": true,
+                "theme": "dark", "density": "compact",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let stored = Arc::new(Mutex::new(None::<Document>));
+        let capture = stored.clone();
+        let mut cloud = Document::default();
+        let future = now() + 60_000;
+        for (key, value) in [
+            ("theme", "dark"),
+            ("density", "compact"),
+            ("fontSize", "large"),
+        ] {
+            cloud
+                .items
+                .entry(format!("preferences/{key}"))
+                .or_default()
+                .insert(
+                    String::new(),
+                    Record {
+                        stamp: Stamp(future, "another-device".into()),
+                        value: Some(json!(value)),
+                    },
+                );
+        }
+        let bytes = String::from_utf8(cloud.encode().unwrap()).unwrap();
+        let mut client = Client::fake(
+            "https://files.example.test",
+            "personal",
+            &[CAP, "urn:ietf:params:jmap:metadata"],
+            move |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|call| {
+                let method = call[0].as_str().unwrap();
+                let answer = match method {
+                    "FileNode/get" => {
+                        let list = if existing && call[1]["ids"] == json!(["sync"]) {
+                            json!([{"id":"sync", "name":remote::NAME, "parentId":null, "@type":"File", "blobId":"old", "size":bytes.len()}])
+                        } else { json!([]) };
+                        json!({"accountId":"personal", "state":"current", "list":list})
+                    }
+                    "FileNode/query" if existing => json!({"ids":["sync"], "total":1}),
+                    "FileNode/query" => json!({"ids":[], "total":0}),
+                    "blob/download" if existing => json!({"text":bytes}),
+                    "blob/upload" => {
+                        let text = call[1]["text"].as_str().unwrap();
+                        *capture.lock().unwrap() = Some(Document::decode(text.as_bytes()).unwrap());
+                        json!({"blobId":"uploaded"})
+                    }
+                    "FileNode/set" => {
+                        assert_eq!(call[1]["ifInState"], "current");
+                        if existing {
+                            assert_eq!(call[1]["update"]["sync"]["blobId"], "uploaded");
+                            json!({"updated":{"sync":null}})
+                        } else {
+                            assert_eq!(call[1]["create"]["sync"]["blobId"], "uploaded");
+                            json!({"created":{"sync":{"id":"sync"}}})
+                        }
+                    }
+                    _ => panic!("Unexpected {method} request with Inbox sync disabled"),
+                };
+                json!([method, answer, call[2]])
+            }).collect())
+            },
+        );
+        client.bind_login(
+            client
+                .login_descriptor("https://files.example.test", "")
+                .new(),
+            false,
+        );
+        let mut session = client.session_snapshot();
+        session["primaryAccounts"][CAP] = json!("personal");
+        session["accounts"]["personal"] = json!({"isPersonal":true, "isReadOnly":false,
+            "accountCapabilities":{CAP:{"supportedNodeTypes":["File"]}}});
+        client.set_live_session(session);
+        let client = Arc::new(client);
+        prefs.remember(ACCOUNT, json!(client.login_key()));
+        let prior = ACTIVE.lock().unwrap().replace(client.clone());
+        settings_sync::begin(client.clone());
+        prefs.prefs.remove("density");
+        prefs.remember("theme", json!("light"));
+        settings::sync_saved(&prefs.prefs);
+
+        sync(&client, None).unwrap_or_else(|error| panic!("Files migration failed: {error}"));
+        let document = stored
+            .lock()
+            .unwrap()
+            .take()
+            .expect("Files sync wrote the local edits");
+        let theme = &document.items["preferences/theme"][""];
+        assert_eq!(theme.value, Some(json!("light")));
+        assert!(document.items["preferences/density"][""].value.is_none());
+        if existing {
+            assert!(theme.stamp.0 > future);
+            assert_eq!(
+                document.items["preferences/fontSize"][""].value,
+                Some(json!("large"))
+            );
+        }
+        assert!(settings_sync::migrated());
+        assert_eq!(Settings::load().prefs["theme"], "light");
+        assert!(!Settings::load().prefs.contains_key("density"));
+        settings_sync::stop();
+        *ACTIVE.lock().unwrap() = prior;
+    }
 }

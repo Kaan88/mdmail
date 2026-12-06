@@ -1038,21 +1038,38 @@ thread_local! {
 
 pub(crate) fn migrated() -> bool { crate::settings::bool_pref(FILES_MIGRATED, false) }
 
+fn inbox_enabled() -> bool { !crate::settings::bool_pref(DISABLED_KEY, false) }
+
 fn disabled() -> bool {
     frozen() || migrated() || MIGRATING.load(std::sync::atomic::Ordering::SeqCst)
-        || crate::settings::bool_pref(DISABLED_KEY, false)
+        || !inbox_enabled()
 }
 
-/// Freeze Inbox I/O while Files imports it. A write already in flight finishes before Files
-/// takes its snapshot. If Files fails, Inbox sync resumes without changing either switch.
-pub(crate) struct Handoff { _writes: std::sync::MutexGuard<'static, ()> }
+/// Freeze Inbox I/O during the switch to Files. When Inbox sync is on, a write already in
+/// flight finishes before import. If Files fails, the Inbox switch still controls syncing.
+pub(crate) struct Handoff {
+    _writes: Option<std::sync::MutexGuard<'static, ()>>,
+    use_inbox: bool,
+}
+
+pub(crate) struct LocalPending {
+    pub(crate) owner: String,
+    pub(crate) key: String,
+    pub(crate) common: Value,
+}
 
 pub(crate) fn begin_handoff(client: &Client) -> Result<Handoff, String> {
-    wait_flushes(std::time::Duration::from_secs(10));
-    if let Some(active) = pending_push() {
-        push_as_checked(&active, true).map_err(|error| format!("Could not send pending Inbox settings before migration: {error}"))?;
+    let use_inbox = inbox_enabled();
+    if use_inbox {
+        wait_flushes(std::time::Duration::from_secs(10));
+        if let Some(active) = pending_push() {
+            push_as_checked(&active, true).map_err(|error| format!("Could not send pending Inbox settings before migration: {error}"))?;
+        }
     }
     let handoff = pause_inbox();
+    if handoff.uses_inbox() != use_inbox || inbox_enabled() != use_inbox {
+        return Err("The Inbox sync switch changed. Retry Files migration.".into());
+    }
     if handoff.has_pending(client) {
         return Err("Inbox settings still have unsent changes. Sync them before retrying Files migration.".into());
     }
@@ -1060,13 +1077,21 @@ pub(crate) fn begin_handoff(client: &Client) -> Result<Handoff, String> {
 }
 
 fn pause_inbox() -> Handoff {
-    let guard = PUSHING.lock().unwrap_or_else(|e| e.into_inner());
+    let use_inbox = inbox_enabled();
+    let guard = use_inbox.then(|| PUSHING.lock().unwrap_or_else(|e| e.into_inner()));
     MIGRATING.store(true, std::sync::atomic::Ordering::SeqCst);
-    Handoff { _writes: guard }
+    Handoff { _writes: guard, use_inbox }
 }
 
 impl Handoff {
-    pub(crate) fn has_pending(&self, client: &Client) -> bool {
+    pub(crate) fn uses_inbox(&self) -> bool { self.use_inbox }
+
+    pub(crate) fn still_current(&self, client: &Client) -> bool {
+        self.use_inbox == inbox_enabled() && !self.has_pending(client)
+    }
+
+    fn has_pending(&self, client: &Client) -> bool {
+        if !self.use_inbox { return false; }
         let target = client.account_scope();
         let keep = keep_cross();
         with_state(|st| {
@@ -1075,6 +1100,29 @@ impl Handoff {
             (st.owner.as_deref().is_some_and(relevant) && st.dirty.keys().any(|key| dirty(key)))
                 || st.pending.iter().any(|(owner, saved)| relevant(owner)
                     && saved["dirty"].as_object().is_some_and(|keys| keys.keys().any(|key| dirty(key))))
+        })
+    }
+
+    /// With Inbox sync off, the journal identifies the local edits to carry to Files. Its
+    /// common values identify edits within a list or map without deleting unrelated Files items.
+    pub(crate) fn pending_local(&self, client: &Client) -> Vec<LocalPending> {
+        if self.use_inbox { return Vec::new(); }
+        let target = client.account_scope();
+        with_state(|st| {
+            let relevant = |owner: &str| owner == target || st.active.as_deref() == Some(owner);
+            let mut marked = std::collections::BTreeMap::new();
+            for (owner, saved) in st.pending.iter().filter(|(owner, _)| relevant(owner)) {
+                for (key, _) in saved["dirty"].as_object().into_iter().flatten().filter(|(key, _)| is_synced(key)) {
+                    marked.insert((owner.clone(), key.clone()), saved["common"][key].clone());
+                }
+            }
+            if let Some(owner) = st.owner.as_ref().filter(|owner| relevant(owner) && !st.blocked) {
+                for key in st.dirty.keys().filter(|key| is_synced(key)) {
+                    let common = st.common.get(key).cloned().unwrap_or_default();
+                    marked.insert((owner.clone(), key.clone()), common);
+                }
+            }
+            marked.into_iter().map(|((owner, key), common)| LocalPending { owner, key, common }).collect()
         })
     }
 
@@ -1413,7 +1461,7 @@ fn push_as_checked(a: &Active, check_gen: bool) -> Result<bool, String> {
     let mut access = |f: &mut dyn FnMut(&mut Map<String, Value>, &mut DeviceState) -> bool| {
         let mut changed = false;
         crate::settings::with_live(|s| {
-            if check_gen && !current(gen) { return; }
+            if disabled() || (check_gen && !current(gen)) { return; }
             changed = with_state(|st| {
                 let c = f(&mut s.prefs, st);
                 if !c { persist(st); }

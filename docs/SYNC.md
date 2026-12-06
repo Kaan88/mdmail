@@ -4,7 +4,7 @@ Enable **Sync between devices** in **Settings → Backup & reset**. mdmail uses 
 
 **This device only** pauses sending and receiving the selected section on that installation. The other devices keep their copy. Turning off the main switch pauses all sections. The device list shows the last time each installation checked in. mdmail records a check-in with local changes and at most once per 15 minutes for a pull alone, to avoid triggering an endless exchange of status updates.
 
-An upgrade keeps the existing Inbox settings sync until the first successful Files sync. mdmail sends pending Inbox edits before importing. If a pending write fails, migration waits for a successful retry so the older Inbox copy cannot overwrite the edit. After migration, turning off Files sync pauses syncing on that device.
+An upgrade keeps the existing Inbox settings sync until the first successful Files sync. mdmail sends pending Inbox edits before importing. If a pending write fails, migration waits for a successful retry so the older Inbox copy cannot overwrite the edit. If Inbox sync was already off, mdmail skips the Inbox and gives pending local edits priority in Files. After migration, turning off Files sync pauses syncing on that device.
 
 ## Data and account scope
 

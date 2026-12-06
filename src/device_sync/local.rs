@@ -805,6 +805,81 @@ impl Snapshot {
         }
     }
 
+    pub(super) fn merge_pending_inbox(
+        &self,
+        pending: &[crate::settings_sync::LocalPending],
+        items: &mut Blocks<Record>,
+        stamp: &super::Stamp,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let latest = items
+            .values()
+            .flat_map(|block| block.values())
+            .map(|record| record.stamp.0)
+            .max()
+            .unwrap_or_default();
+        let stamp = super::Stamp(stamp.0.max(latest.saturating_add(1)), stamp.1.clone());
+        for edit in pending {
+            let scope = edit
+                .owner
+                .strip_prefix("account:")
+                .and_then(|owner| owner.split_once('\n'));
+            for (name, block) in &self.blocks {
+                let (local, common) = match &block.source {
+                    Source::Pref(key) if key == &edit.key => {
+                        (block.value.clone(), edit.common.clone())
+                    }
+                    Source::Scoped(key, login) if key == &edit.key => {
+                        let Some((_, account)) = scope.filter(|(owner, _)| *owner == login.key)
+                        else {
+                            continue;
+                        };
+                        if key == "preferredIdentityIds"
+                            || folders::APPEARANCE_KEYS.contains(&key.as_str())
+                        {
+                            if !login.accounts.iter().any(|id| id == account) {
+                                continue;
+                            }
+                            let wrap = |value: &Value| {
+                                if value.is_null() {
+                                    json!({})
+                                } else {
+                                    json!({(account): value})
+                                }
+                            };
+                            (wrap(&block.value[account]), wrap(&edit.common))
+                        } else {
+                            (block.value.clone(), edit.common.clone())
+                        }
+                    }
+                    _ => continue,
+                };
+                let changes = if block.shape == Shape::Value {
+                    // The journal marks the entire scalar, including an explicit reset to default.
+                    Items::from([(
+                        String::new(),
+                        Record {
+                            stamp: stamp.clone(),
+                            value: (!local.is_null()).then_some(local),
+                        },
+                    )])
+                } else {
+                    super::difference(
+                        &split(&block.shape, &local),
+                        Some(&hashes(&block.shape, &common)),
+                        &stamp,
+                        &value_digest,
+                    )
+                };
+                if !changes.is_empty() {
+                    super::merge_items(items.entry(name.clone()).or_default(), &changes);
+                }
+            }
+        }
+    }
+
     /// Apply only values still based on the snapshot that was sent. A local edit during the
     /// requests remains on disk and is picked up by the queued sync instead of being overwritten.
     pub(super) fn apply(
