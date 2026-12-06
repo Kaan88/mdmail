@@ -51,7 +51,7 @@ jobs:
           ditto -x -k "target/ci-dist/mdmail-$v-macos-aarch64.zip" target/ci-app
           codesign --verify --strict target/ci-app/mdmail.app
           hdiutil verify "target/ci-dist/mdmail-$v-macos-aarch64.dmg"
-          python3 tools/desktop-smoke.py target/ci-app/mdmail.app/Contents/MacOS/mdmail
+          python3 tools/desktop-smoke.py --macos-bundle target/ci-app/mdmail.app
       - name: Package and launch the Linux AppImage demo
         if: ${{ !cancelled() && runner.os == 'Linux' && steps.build.outcome == 'success' }}
         run: |

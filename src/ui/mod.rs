@@ -84,10 +84,31 @@ pub enum Msg {
     Automation(String, std::sync::mpsc::Sender<String>),
     /// Work for the UI thread: a load that landed, a session that came up.
     Run(Box<dyn FnOnce(&mut window::Shell, &mut mdshared_ui::host::Cx<'_, Msg>) + Send>),
+    #[cfg(unix)]
+    Instance(crate::instance::Request),
     /// A batch of avatar worker answers is ready.
     SenderPictures,
     /// End the program (the automation channel's `tray quit`).
     Quit,
+}
+
+/// Both the early loopback listener and Launch Services can post before the UI attaches.
+#[cfg(unix)]
+pub(crate) fn receive_instance_request(request: crate::instance::Request) -> bool {
+    post::post(Msg::Instance(request))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn receive_desktop_link(value: &str) -> bool {
+    if !crate::protocol_links::accepts(value) { return false; }
+    receive_instance_request(crate::instance::Request::Link(value.to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn receive_desktop_notification(
+    activation: crate::notify::Activation, reminder: Option<crate::platform::macos::ReminderTarget>,
+) {
+    post::hop(move |shell, cx| shell.queue_desktop_notification(cx, activation, reminder));
 }
 
 /// Opens the window and runs it until it closes. `demo`: the demo data source instead of the
@@ -99,6 +120,8 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     // the toolkit's own shadows (toasts, the palette, the Settings dropdown, date pickers) at
     // mdmail's strength, as `elevation` casts the rest
     elevation::install();
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::initialize();
     let shell = window::Shell::new(demo);
     let config = mdshared_ui::host::Config::new("mdmail")
         .size(SIZE.0, SIZE.1)
@@ -120,6 +143,9 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     let left = crate::writeq::global().drain(std::time::Duration::from_secs(3));
     if left > 0 { crate::writeq::tell_not_sent(left); }
     #[cfg(unix)]
-    if res.is_ok() { crate::updater::restart_after_quit()?; }
+    {
+        crate::platform::unix_instance::release();
+        if res.is_ok() { crate::updater::restart_after_quit()?; }
+    }
     res.map_err(std::io::Error::other)
 }

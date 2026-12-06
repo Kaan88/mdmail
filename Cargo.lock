@@ -2118,6 +2118,7 @@ version = "0.2.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "cc",
  "chrono",
  "chrono-tz",
  "crc32fast",

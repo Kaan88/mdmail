@@ -13,6 +13,12 @@
 use std::path::{Path, PathBuf};
 
 pub mod hunspell;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod dns;
+#[cfg(unix)]
+pub mod unix_instance;
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(windows)]
 pub mod win;
 
@@ -132,7 +138,9 @@ fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
 pub fn first_instance() -> bool {
     #[cfg(windows)]
     { win::first_instance() }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    { unix_instance::first_instance() }
+    #[cfg(not(any(unix, windows)))]
     { true }
 }
 
@@ -159,7 +167,9 @@ pub fn start_quit_listener(on_signal: fn()) {
 pub fn first_of_profile() -> bool {
     #[cfg(windows)]
     { win::first_of_profile() }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    { unix_instance::first_of_profile() }
+    #[cfg(not(any(unix, windows)))]
     { true }
 }
 
@@ -171,7 +181,9 @@ pub fn first_of_profile() -> bool {
 pub fn other_of_profile_running() -> bool {
     #[cfg(windows)]
     { win::other_of_profile_running() }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    { unix_instance::other_of_profile_running() }
+    #[cfg(not(any(unix, windows)))]
     { true }
 }
 
@@ -475,6 +487,8 @@ pub enum Autostart {
     WindowsRun { name: String, command: Option<String> },
     /// An XDG autostart entry: written, or removed (None).
     DesktopFile { path: PathBuf, contents: Option<String> },
+    #[cfg(target_os = "macos")]
+    LaunchAgent { path: PathBuf, program: Option<PathBuf> },
 }
 
 /// Argument the login entry starts mdmail with ("Start in the tray" applies only then).
@@ -487,6 +501,12 @@ pub fn launcher_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mdmail"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn autostart_plan(enable: bool, exe: &Path) -> Autostart {
+    Autostart::LaunchAgent { path: macos::agent_path(), program: enable.then(|| exe.to_path_buf()) }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn autostart_plan(enable: bool, exe: &std::path::Path) -> Autostart {
     if cfg!(windows) {
         Autostart::WindowsRun { name: "mdmail".into(), command: enable.then(|| format!("\"{}\" {AUTOSTART_ARG}", exe.display())) }
@@ -522,6 +542,8 @@ pub fn autostart_active() -> bool {
             { let _ = (name, command); false }
         }
         Autostart::DesktopFile { path, .. } => path.exists(),
+        #[cfg(target_os = "macos")]
+        Autostart::LaunchAgent { path, .. } => macos::autostart_active(&path),
     }
 }
 
@@ -534,6 +556,8 @@ pub fn apply_autostart(plan: &Autostart, by_user: bool) -> Result<(), String> {
             #[cfg(not(windows))]
             { let _ = (name, command, by_user); Err("not on Windows".into()) }
         }
+        #[cfg(target_os = "macos")]
+        Autostart::LaunchAgent { path, program } => macos::apply_autostart(path, program.as_deref(), by_user),
         Autostart::DesktopFile { path, contents } => match contents {
             Some(c) => {
                 if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
@@ -553,7 +577,9 @@ pub fn apply_autostart(plan: &Autostart, by_user: bool) -> Result<(), String> {
 pub fn proxy_for(url: &str) -> Option<String> {
     #[cfg(windows)]
     { win::proxy_for(url) }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { macos::proxy_for(url) }
+    #[cfg(not(any(windows, target_os = "macos")))]
     { let _ = url; None }
 }
 
@@ -636,6 +662,11 @@ mod tests {
     fn autostart_plans() {
         let exe = std::path::Path::new(if cfg!(windows) { r"C:\Apps\mdmail\mdmail.exe" } else { "/opt/mdmail.AppImage" });
         match autostart_plan(true, exe) {
+            #[cfg(target_os = "macos")]
+            Autostart::LaunchAgent { path, program } => {
+                assert!(path.ends_with("Library/LaunchAgents/com.kaan88.mdmail.plist"));
+                assert_eq!(program.as_deref(), Some(exe));
+            }
             Autostart::WindowsRun { name, command } => {
                 assert_eq!(name, "mdmail");
                 assert_eq!(command.as_deref(), Some(r#""C:\Apps\mdmail\mdmail.exe" --autostart"#));
@@ -648,6 +679,8 @@ mod tests {
             }
         }
         match autostart_plan(false, exe) {
+            #[cfg(target_os = "macos")]
+            Autostart::LaunchAgent { program, .. } => assert!(program.is_none()),
             Autostart::WindowsRun { command, .. } => assert!(command.is_none()),
             Autostart::DesktopFile { contents, .. } => assert!(contents.is_none()),
         }

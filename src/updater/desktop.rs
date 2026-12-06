@@ -172,6 +172,7 @@ pub fn install_now() -> Result<(), String> {
             if offer()?.as_ref() != Some(&approved) {
                 return Err("The release changed. Check again before installing.".to_owned());
             }
+            let _lock = crate::platform::unix_instance::begin_update()?;
             toolkit::install(&approved, files, &fetch)
         };
         let next = match install() {

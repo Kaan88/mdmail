@@ -2,11 +2,11 @@
 use std::collections::HashSet;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Srv {
-    target: String,
-    port: u16,
-    priority: u16,
-    weight: u16,
+pub(crate) struct Srv {
+    pub target: String,
+    pub port: u16,
+    pub priority: u16,
+    pub weight: u16,
 }
 
 trait Resolver {
@@ -140,7 +140,12 @@ mod windows_dns {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Resolver for SystemResolver {
+    fn srv(&self, name: &str) -> Vec<Srv> { crate::platform::dns::srv(name) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl Resolver for SystemResolver {
     fn srv(&self, _: &str) -> Vec<Srv> { Vec::new() }
 }

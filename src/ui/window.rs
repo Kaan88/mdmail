@@ -4528,7 +4528,11 @@ impl App for Shell {
         crate::msgload::SHARED.with(|s| *s.borrow_mut() = Some(self.shared.clone()));
         if crate::automation::enabled() { crate::automation::listen(); }
         // mailto: links from later launches come here (`instance`, the single-instance handoff)
-        crate::instance::listen(|url| { post::hop(move |sh, cx| sh.mailto_arrived(cx, url)); });
+        #[cfg(not(unix))]
+        crate::instance::listen(|crate::instance::Request::Link(url)| {
+            post::hop(move |sh, cx| sh.mailto_arrived(cx, url));
+            true
+        });
         self.start_desktop();
         self.start_hidden(cx);
         if self.demo {
@@ -5154,6 +5158,11 @@ impl App for Shell {
                 if let Some(answer) = self.automation(cx, &line, &reply) { let _ = reply.send(answer); }
             }
             Msg::Run(f) => f(self, cx),
+            #[cfg(unix)]
+            Msg::Instance(request) => match request {
+                crate::instance::Request::Link(url) => self.mailto_arrived(cx, url),
+                crate::instance::Request::ShowWindow => self.show_main(cx),
+            },
             Msg::SenderPictures => { if crate::avatars::take_arrived() { cx.request_redraw_all(); } }
             Msg::Quit => self.quit(cx),
         }

@@ -1024,15 +1024,23 @@ fn main() -> std::io::Result<()> {
     }
     // The instance mutex lives for the process. Only the first default profile
     // process schedules the previously approved setup.
+    #[cfg(not(unix))]
     let first = platform::first_instance();
     // a mailto: link from the OS while mdmail already runs: hand it over and quit
     let link = instance::launch_arg(&args.iter().filter_map(|arg| arg.to_str().map(str::to_owned)).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
+    #[cfg(unix)]
+    let first = {
+        platform::unix_instance::acquire()?;
+        platform::first_instance()
+    };
     // the window; the opt-in automation channel (a test profile only) is served from it, and
     // the demo data source runs only there (ui::demo::enabled)
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");
     match start_decision(demo_asked, ui::demo::enabled(), platform::first_of_profile(), automation::enabled()) {
         Start::Window { demo } => {
+            #[cfg(unix)]
+            instance::listen(ui::receive_instance_request);
             assistant::claude::sweep_startup();
             let root = config_dir();
             if let Err(error) = fresh_start::prepare(&root) { fresh_start::record_problem(&root, error); }
@@ -1046,6 +1054,18 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2)
         }
         Start::AlreadyRunning => {
+            #[cfg(unix)]
+            {
+                if let Some(link) = link {
+                    return if instance::forward_to_primary(instance::Request::Link(link)) { Ok(()) }
+                        else { Err(std::io::Error::other("The running mdmail did not accept the link.")) };
+                }
+                if args.iter().any(|arg| arg == platform::AUTOSTART_ARG)
+                    || instance::forward_to_primary(instance::Request::ShowWindow)
+                {
+                    return Ok(());
+                }
+            }
             platform::attach_parent_console();
             eprintln!("mdmail is already running for this profile.");
             Ok(())
