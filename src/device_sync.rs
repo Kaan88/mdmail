@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use local::{ACCOUNT, ENABLED, SECTIONS};
-pub(crate) use worker::{account_choices, active, change_passphrase, changed, flush, forget_login, init, is_selected, push, refresh, status, submit_passphrase};
+pub(crate) use worker::{
+    account_choices, active, change_passphrase, changed, flush, forget_login, init, is_selected,
+    push, refresh, status, submit_passphrase,
+};
 pub(crate) const FILE_NAME: &str = remote::NAME;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const FORMAT: u32 = 1;
@@ -47,20 +50,38 @@ struct Document {
 }
 
 impl Default for Document {
-    fn default() -> Self { Self { format: FORMAT, items: BTreeMap::new(), devices: BTreeMap::new(), keys: None } }
+    fn default() -> Self {
+        Self {
+            format: FORMAT,
+            items: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            keys: None,
+        }
+    }
 }
 
 impl Document {
     fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_BYTES { return Err("The device sync file exceeds 4 MiB.".into()); }
-        let document: Self = serde_json::from_slice(bytes).map_err(|_| "The device sync file could not be read.")?;
-        if document.format != FORMAT { return Err("This device sync format needs a different version of mdmail.".into()); }
+        if bytes.len() > MAX_BYTES {
+            return Err("The device sync file exceeds 4 MiB.".into());
+        }
+        let document: Self =
+            serde_json::from_slice(bytes).map_err(|_| "The device sync file could not be read.")?;
+        if document.format != FORMAT {
+            return Err("This device sync format needs a different version of mdmail.".into());
+        }
         Ok(document)
     }
 
     fn encode(&self) -> Result<Vec<u8>, String> {
-        let bytes = serde_json::to_vec(self).map_err(|_| "Could not encode the device sync file.")?;
-        if bytes.len() > MAX_BYTES { return Err("The device sync file is full (4 MiB). Your changes are still on this device.".into()); }
+        let bytes =
+            serde_json::to_vec(self).map_err(|_| "Could not encode the device sync file.")?;
+        if bytes.len() > MAX_BYTES {
+            return Err(
+                "The device sync file is full (4 MiB). Your changes are still on this device."
+                    .into(),
+            );
+        }
         Ok(bytes)
     }
 }
@@ -70,7 +91,9 @@ fn digest(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
 }
 
-fn value_digest(value: &Value) -> String { digest(value.to_string().as_bytes()) }
+fn value_digest(value: &Value) -> String {
+    digest(value.to_string().as_bytes())
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Checkpoint {
@@ -86,16 +109,28 @@ struct Checkpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Pending { fingerprint: Option<String>, stamp: Stamp }
+struct Pending {
+    fingerprint: Option<String>,
+    stamp: Stamp,
+}
 
 pub(crate) fn lock_files() -> std::sync::MutexGuard<'static, ()> {
     local::FILES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Checkpoint {
-    fn edits(&mut self, block: &str, current: &Values, stamp: &Stamp, hash: &dyn Fn(&Value) -> String) -> Items {
+    fn edits(
+        &mut self,
+        block: &str,
+        current: &Values,
+        stamp: &Stamp,
+        hash: &dyn Fn(&Value) -> String,
+    ) -> Items {
         if let Some(target) = self.landing.remove(block) {
-            let hashes: BTreeMap<_, _> = current.iter().map(|(key, value)| (key.clone(), hash(value))).collect();
+            let hashes: BTreeMap<_, _> = current
+                .iter()
+                .map(|(key, value)| (key.clone(), hash(value)))
+                .collect();
             if hashes == target {
                 self.applied.insert(block.into(), hashes);
                 self.pending.remove(block);
@@ -106,8 +141,16 @@ impl Checkpoint {
         pending.retain(|key, _| records.contains_key(key));
         for (key, record) in &mut records {
             let fingerprint = record.value.as_ref().map(hash);
-            let entry = pending.entry(key.clone()).or_insert_with(|| Pending { fingerprint: fingerprint.clone(), stamp: record.stamp.clone() });
-            if entry.fingerprint != fingerprint { *entry = Pending { fingerprint, stamp: record.stamp.clone() }; }
+            let entry = pending.entry(key.clone()).or_insert_with(|| Pending {
+                fingerprint: fingerprint.clone(),
+                stamp: record.stamp.clone(),
+            });
+            if entry.fingerprint != fingerprint {
+                *entry = Pending {
+                    fingerprint,
+                    stamp: record.stamp.clone(),
+                };
+            }
             record.stamp = entry.stamp.clone();
         }
         records
@@ -116,24 +159,48 @@ impl Checkpoint {
 
 fn merge_items(remote: &mut Items, local: &Items) {
     for (key, record) in local {
-        if remote.get(key).is_none_or(|current| record.stamp > current.stamp) {
+        if remote
+            .get(key)
+            .is_none_or(|current| record.stamp > current.stamp)
+        {
             remote.insert(key.clone(), record.clone());
         }
     }
 }
 
-fn difference(current: &Values, before: Option<&BTreeMap<String, String>>, stamp: &Stamp,
-    fingerprint: &dyn Fn(&Value) -> String) -> Items {
-    let keys: BTreeSet<_> = current.keys().chain(before.into_iter().flatten().map(|(key, _)| key)).collect();
-    keys.into_iter().filter_map(|key| {
-        let value = current.get(key);
-        let old = before.and_then(|old| old.get(key));
-        if value.map(fingerprint).as_ref() == old { return None; }
-        // On first contact existing server values (including tombstones) take precedence;
-        // independent local keys still populate the file. Migrations have the same priority.
-        let stamp = if before.is_none() { Stamp::default() } else { stamp.clone() };
-        Some((key.clone(), Record { stamp, value: value.cloned() }))
-    }).collect()
+fn difference(
+    current: &Values,
+    before: Option<&BTreeMap<String, String>>,
+    stamp: &Stamp,
+    fingerprint: &dyn Fn(&Value) -> String,
+) -> Items {
+    let keys: BTreeSet<_> = current
+        .keys()
+        .chain(before.into_iter().flatten().map(|(key, _)| key))
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| {
+            let value = current.get(key);
+            let old = before.and_then(|old| old.get(key));
+            if value.map(fingerprint).as_ref() == old {
+                return None;
+            }
+            // On first contact existing server values (including tombstones) take precedence;
+            // independent local keys still populate the file. Migrations have the same priority.
+            let stamp = if before.is_none() {
+                Stamp::default()
+            } else {
+                stamp.clone()
+            };
+            Some((
+                key.clone(),
+                Record {
+                    stamp,
+                    value: value.cloned(),
+                },
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -144,9 +211,18 @@ mod tests {
     #[test]
     fn independent_edits_converge_and_deletion_beats_an_old_replica() {
         let before = BTreeMap::from([("a".into(), value_digest(&json!("old")))]);
-        let left = difference(&Values::new(), Some(&before), &Stamp(8, "a".into()), &value_digest);
-        let right = difference(&BTreeMap::from([("a".into(), json!("stale")), ("b".into(), json!("new"))]),
-            Some(&before), &Stamp(7, "b".into()), &value_digest);
+        let left = difference(
+            &Values::new(),
+            Some(&before),
+            &Stamp(8, "a".into()),
+            &value_digest,
+        );
+        let right = difference(
+            &BTreeMap::from([("a".into(), json!("stale")), ("b".into(), json!("new"))]),
+            Some(&before),
+            &Stamp(7, "b".into()),
+            &value_digest,
+        );
         let mut one = left.clone();
         merge_items(&mut one, &right);
         let mut two = right;
@@ -154,14 +230,29 @@ mod tests {
         assert_eq!(one, two);
         assert_eq!(one["a"].value, None);
         assert_eq!(one["b"].value, Some(json!("new")));
-        merge_items(&mut one, &difference(&BTreeMap::from([("a".into(), json!("first device"))]), None,
-            &Stamp(99, "c".into()), &value_digest));
+        merge_items(
+            &mut one,
+            &difference(
+                &BTreeMap::from([("a".into(), json!("first device"))]),
+                None,
+                &Stamp(99, "c".into()),
+                &value_digest,
+            ),
+        );
         assert_eq!(one["a"].value, None);
     }
 
     #[test]
     fn same_time_edits_resolve_by_installation_id() {
-        let edit = |device, value| Items::from([("choice".into(), Record { stamp: Stamp(42, device), value: Some(json!(value)) })]);
+        let edit = |device, value| {
+            Items::from([(
+                "choice".into(),
+                Record {
+                    stamp: Stamp(42, device),
+                    value: Some(json!(value)),
+                },
+            )])
+        };
         let mut left = edit("a".into(), "first");
         merge_items(&mut left, &edit("z".into(), "last"));
         assert_eq!(left["choice"].value, Some(json!("last")));
@@ -171,11 +262,33 @@ mod tests {
     fn retries_reuse_offline_stamps_and_resume_an_interrupted_apply() {
         let value = Values::from([("leaf".into(), json!("edited"))]);
         let mut checkpoint = Checkpoint::default();
-        checkpoint.applied.insert("preferences".into(), BTreeMap::new());
-        let first = checkpoint.edits("preferences", &value, &Stamp(10, "device".into()), &value_digest);
-        let second = checkpoint.edits("preferences", &value, &Stamp(20, "device".into()), &value_digest);
+        checkpoint
+            .applied
+            .insert("preferences".into(), BTreeMap::new());
+        let first = checkpoint.edits(
+            "preferences",
+            &value,
+            &Stamp(10, "device".into()),
+            &value_digest,
+        );
+        let second = checkpoint.edits(
+            "preferences",
+            &value,
+            &Stamp(20, "device".into()),
+            &value_digest,
+        );
         assert_eq!(first, second);
-        checkpoint.landing.insert("preferences".into(), BTreeMap::from([("leaf".into(), value_digest(&value["leaf"]))]));
-        assert!(checkpoint.edits("preferences", &value, &Stamp(30, "device".into()), &value_digest).is_empty());
+        checkpoint.landing.insert(
+            "preferences".into(),
+            BTreeMap::from([("leaf".into(), value_digest(&value["leaf"]))]),
+        );
+        assert!(checkpoint
+            .edits(
+                "preferences",
+                &value,
+                &Stamp(30, "device".into()),
+                &value_digest
+            )
+            .is_empty());
     }
 }

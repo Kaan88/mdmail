@@ -633,6 +633,11 @@ impl Page {
             rows.splice(0..0, self.managed_accounts.iter().cloned());
         }
         if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
+        if id == "ai" && self.store && crate::device_sync::status().keys_locked {
+            for row in rows.iter_mut().filter(|row| matches!(row.key.as_str(), "ai.openaiKey" | "ai.anthropicKey")) {
+                row.desc.push_str(" Synced keys are locked on this device.");
+            }
+        }
         if !self.store { rows.retain(|row| !row.key.starts_with("deviceSync.")); }
         without_store_rows(rows, self.store)
     }

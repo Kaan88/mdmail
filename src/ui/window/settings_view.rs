@@ -456,7 +456,8 @@ impl Shell {
                 if let Some(id) = self.open.clone().filter(|_| self.searching.is_none()) { self.open_folder(cx, &id); }
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
-            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox" => self.folders_changed(cx),
+            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox"
+            | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" => self.folders_changed(cx),
             // the Email tags section: a tag's name or colour changed (the page saved it)
             k if k.starts_with("tag.") => self.folders_changed(cx),
             "unifiedCrossAccount" if mail::showing_unified() => self.reload_list(),

@@ -892,6 +892,7 @@ impl Settings {
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
+        prefs.retain(|key, _| !key.starts_with("deviceSync."));
         let login = crate::mail::view_login();
         for key in LOGIN_LIST_KEYS {
             if let Some(list) = login_list(self.prefs.get(key), &login) {
