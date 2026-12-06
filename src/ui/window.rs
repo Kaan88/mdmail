@@ -231,6 +231,8 @@ impl Account {
 
 pub struct Shell {
     m: Metrics,
+    #[cfg(target_os = "macos")]
+    windowed_title_inset: std::cell::Cell<f32>,
     col: Colours,
     /// The "theme" setting as read at start (or set by the automation channel).
     theme: String,
@@ -468,6 +470,8 @@ impl Shell {
         if let Some(s) = &saved.list { list.apply_setting(s); }
         Shell {
             m,
+            #[cfg(target_os = "macos")]
+            windowed_title_inset: std::cell::Cell::new(0.0),
             col: Self::colours_for(&theme, system_dark),
             theme,
             system_dark,
@@ -591,7 +595,7 @@ impl Shell {
     fn base_frame(&self, cx: &Cx<'_, Msg>) -> Frame {
         let (w, h) = layout::client_size(cx.window(), cx.size());
         #[cfg(target_os = "macos")]
-        let metrics = Metrics { mark_w: self.m.mark_w + crate::platform::macos::title_inset(cx.window()), ..self.m };
+        let metrics = Metrics { mark_w: self.m.mark_w + crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset), ..self.m };
         #[cfg(not(target_os = "macos"))]
         let metrics = self.m;
         layout::frame(w, h, &metrics, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open))
@@ -3886,7 +3890,7 @@ impl Shell {
         self.search.set_placeholder(self.search_hint());
         cx.frost(p, f.title);
         #[cfg(target_os = "macos")]
-        let inset = crate::platform::macos::title_inset(cx.window());
+        let inset = crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset);
         #[cfg(not(target_os = "macos"))]
         let inset = 0.0;
         p.icon(icons::MAIL, m.mark_icon, inset + 22.0, f.title.cy(), pal.accent);

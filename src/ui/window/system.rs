@@ -822,7 +822,7 @@ impl Shell {
             ("window", "close") => { self.close_window(cx); "ok".into() }
             #[cfg(target_os = "macos")]
             ("window", "chrome") if self.demo => json!({
-                "title_inset": crate::platform::macos::title_inset(cx.window()),
+                "title_inset": crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset),
                 "fullscreen": cx.window().fullscreen().is_some(),
             }).to_string(),
             #[cfg(target_os = "macos")]

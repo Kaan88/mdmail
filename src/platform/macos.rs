@@ -22,12 +22,17 @@ extern "C" {
     fn mdmail_macos_proxy(url: *const c_char) -> *mut c_char;
 }
 
-pub(crate) fn title_inset(window: &winit::window::Window) -> f32 {
+pub(crate) fn title_inset(window: &winit::window::Window, windowed: &std::cell::Cell<f32>) -> f32 {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = window.window_handle() else { return 0.0 };
     let RawWindowHandle::AppKit(view) = handle.as_raw() else { return 0.0 };
     // The AppKit window handle borrows a live NSView on the UI thread.
-    unsafe { mdmail_macos_title_inset(view.ns_view.as_ptr()) as f32 }
+    let inset = unsafe { mdmail_macos_title_inset(view.ns_view.as_ptr()) as f32 };
+    if inset < 0.0 { return 0.0; }
+    // AppKit may detach the buttons during the full-screen transition. Keep the
+    // last measured windowed inset until their frames are available again.
+    if inset > 0.0 { windowed.set(inset); }
+    windowed.get()
 }
 
 #[no_mangle]

@@ -212,11 +212,12 @@ double mdmail_macos_title_inset(const void *nativeView) {
     @autoreleasepool {
         NSView *view = (__bridge NSView *)nativeView;
         NSWindow *window = view.window;
-        if (window.styleMask & NSWindowStyleMaskFullScreen) return 0;
+        if (window.styleMask & NSWindowStyleMaskFullScreen) return -1;
         CGFloat right = 0;
-        for (NSNumber *kind in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
-            NSButton *button = [window standardWindowButton:kind.unsignedIntegerValue];
-            if (!button || [button isHiddenOrHasHiddenAncestor]) continue;
+        const NSWindowButton buttons[] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
+        for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) {
+            NSButton *button = [window standardWindowButton:buttons[i]];
+            if (!button || button.window != window) continue;
             NSRect bounds = [view convertRect:[button convertRect:button.bounds toView:nil] fromView:nil];
             right = MAX(right, NSMaxX(bounds) - NSMinX(view.bounds));
         }
