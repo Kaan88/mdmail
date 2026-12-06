@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # Use the same pinned AppImage tools as mdview. The direct AppRun link lets the
 # toolkit verify which running AppImage owns mdmail before it replaces the file.
+# Only the optional engine links GTK 3 and WebKitGTK 4.1 from the host.
 set -euo pipefail
-binary="${1:?path to mdmail executable}"
-out="${2:?output directory}"
-version="${3:?release version}"
+out="${1:?output directory}"
+version="${2:?release version}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+cargo build --manifest-path "$root/Cargo.toml" --release --locked -j 4 \
+    --no-default-features --features linux-appimage-engine --example mdmail_web_engine
+cargo build --manifest-path "$root/Cargo.toml" --release --locked -j 4 \
+    --no-default-features --features linux-appimage-loader --bin mdmail
+
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 
@@ -19,8 +25,9 @@ printf '%s  %s\n' \
 chmod +x "$tool"
 
 appdir="$scratch/AppDir"
-mkdir -p "$appdir/usr/bin" "$out"
-install -m 755 "$binary" "$appdir/usr/bin/mdmail"
+mkdir -p "$appdir/usr/bin" "$appdir/usr/lib" "$out"
+install -m 755 "$CARGO_TARGET_DIR/release/mdmail" "$appdir/usr/bin/mdmail"
+install -m 644 "$CARGO_TARGET_DIR/release/examples/libmdmail_web_engine.so" "$appdir/usr/lib/mdmail-web-engine.so"
 install -m 644 "$root/packaging/linux/mdmail.desktop" "$appdir/mdmail.desktop"
 install -m 644 "$root/packaging/icons/mdmail-256.png" "$appdir/mdmail.png"
 ln -s mdmail.png "$appdir/.DirIcon"

@@ -120,10 +120,13 @@ impl FilePreview {
             }
             Some(Shown::Doc { body: html, head, cut, .. }) => {
                 let text = self.fallback_text.get_or_insert_with(|| model::doc_text(html, head.as_ref()));
-                let note = if *cut { model::CUT_NOTE } else { "WebView2 could not display this document." };
+                let error = if cfg!(target_os = "linux") { "WebKitGTK could not display this document." } else { "WebView2 could not display this document." };
+                let note = if *cut { model::CUT_NOTE } else { error };
                 self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll, &mut self.text_layout);
             }
-            Some(Shown::Pdf(_)) => p.text_center(Face::Ui, 14.0, body, "WebView2 could not display this PDF. Download it to open it.", pal.text),
+            Some(Shown::Pdf(_)) => p.text_center(Face::Ui, 14.0, body, if cfg!(target_os = "linux") {
+                "WebKitGTK could not display this PDF. Download it to open it."
+            } else { "WebView2 could not display this PDF. Download it to open it." }, pal.text),
             None => p.text_center(Face::Ui, 14.0, body, "Loading preview…", pal.muted),
         }
         let y = body.cy() - 20.0;
@@ -283,9 +286,9 @@ impl Shell {
     }
 
     fn files_create_web(&mut self, cx: &mut Cx<'_, Msg>, _pdf: bool) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
         let web = MailWeb::create_file(cx, _pdf)?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "linux-web"))))]
         let web = MailWeb::create_file(cx)?;
         self.files.preview_web = Some(web);
         self.files.preview_web_starts += 1;
@@ -318,8 +321,8 @@ impl Shell {
     }
 
     fn files_clear_web(&mut self, cx: &mut Cx<'_, Msg>) {
-        if cfg!(target_os = "macos") {
-            // A WKWebView has its own in-memory store and owns the current PDF.
+        if cfg!(any(target_os = "macos", all(target_os = "linux", feature = "linux-web"))) {
+            // Each WebKit view has its own in-memory store and owns the current PDF.
             // Drop it on close so neither the page nor its data can be reused.
             self.files_discard_web(cx);
             return;
@@ -473,7 +476,7 @@ impl Shell {
                 let pdf = self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Pdf(_))));
                 self.files_create_web(cx, pdf).err()
             } else {
-                Some(if cfg!(target_os = "macos") { "WKWebView" } else { "WebView2" }.to_owned() + " stopped while displaying this preview.")
+                Some(format!("{} stopped while displaying this preview.", webview::ENGINE))
             };
             if let Some(preview) = self.files.preview.as_mut().filter(|p| p.use_web) {
                 preview.navigation_posted = false;
@@ -622,7 +625,7 @@ impl Shell {
             "close" => self.files_close_preview(cx),
             "next" => self.files_preview_control(cx, Control::Next),
             "prev" => self.files_preview_control(cx, Control::Previous),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
             "loaded" => return json!({
                 "web_loaded": self.files.preview_web.as_ref().is_some_and(MailWeb::file_loaded),
                 "placement": format!("{:?}", self.files.preview_web_place),

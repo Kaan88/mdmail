@@ -129,7 +129,7 @@ jobs:
           mkdir -p dist
           cargo deb --no-build --output dist/
       - name: AppImage
-        run: bash packaging/linux/make-appimage.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}"
+        run: bash packaging/linux/make-appimage.sh dist "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux

@@ -1138,7 +1138,7 @@ impl Shell {
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader_closed();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
         {
             // The reader's website store belongs to this account session.
             self.web = None;

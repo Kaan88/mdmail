@@ -998,6 +998,10 @@ fn webview_env_to_clear(names: impl Iterator<Item = std::ffi::OsString>, keep: b
 }
 
 fn main() -> std::io::Result<()> {
+    #[cfg(all(target_os = "linux", feature = "linux-appimage-loader", not(feature = "linux-web")))]
+    if let Some(result) = appimage_engine::start() {
+        return result;
+    }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     // Claude starts another copy of this exe with stdio pipes. Dispatch before the
     // instance mutex, the updater and any profile or window initialization.
@@ -1072,6 +1076,21 @@ fn main() -> std::io::Result<()> {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "linux-appimage-engine"))]
+#[no_mangle]
+extern "C" fn mdmail_web_engine_main() -> i32 {
+    match main() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("mdmail: {error}");
+            1
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-appimage-loader", not(feature = "linux-web")))]
+mod appimage_engine;
 
 /// How a start goes on (see [`start_decision`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
