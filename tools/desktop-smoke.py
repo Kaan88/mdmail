@@ -217,11 +217,11 @@ def check_cli_handoff(binary, env, macos, *, web=True):
                     raise RuntimeError("A duplicate login launch showed the window")
                 relaunch()
                 wait_for_state(app, port, lambda s: s.get("hidden") is False, "the window shown by a relaunch", command="desk")
-                if macos:
-                    check_mac_chrome(app, port)
                 check_web_reader(app, port, scratch, enabled=web, macos=macos)
                 if web:
                     check_file_preview(app, port, scratch, macos=macos)
+                if macos:
+                    check_mac_chrome(app, port)
                 if send(port, "tray quit") != "ok" or app.wait(timeout=20) != 0:
                     raise RuntimeError("The handoff demo did not shut down cleanly")
             finally:
