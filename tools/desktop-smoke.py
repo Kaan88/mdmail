@@ -10,8 +10,8 @@ import tempfile
 import time
 
 
-def send(port, command):
-    with socket.create_connection(("127.0.0.1", port), timeout=2) as conn:
+def send(port, command, timeout=2):
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as conn:
         conn.sendall((command + "\n").encode())
         with conn.makefile() as stream:
             return stream.readline().strip()
@@ -77,6 +77,43 @@ def check_web_reader(app, port, scratch, *, enabled=True):
     print("The packaged web view rendered and measured an HTML message, parked under an overlay and restored.")
 
 
+def check_pdf_pixels(app, port, scratch):
+    from PIL import Image
+
+    fixture = Path(scratch) / "coloured.pdf"
+    paint = b"0.84 0.10 0.71 rg 0 0 300 300 re f\n"
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>",
+        f"<< /Length {len(paint)} >>\nstream\n".encode() + paint + b"endstream",
+    )
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode() + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode())
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode())
+    pdf.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    fixture.write_bytes(pdf)
+    if send(port, f"files preview fixture {fixture}") != "ok":
+        raise RuntimeError("The packaged app could not open the PDF colour fixture.")
+    wait_for_state(app, port, lambda s: s["web_loaded"] and s["placement"] == "Shown",
+                   "the PDF colour fixture", command="files preview loaded")
+    shot = Path(scratch) / "pdf.png"
+    for _ in range(8):
+        if send(port, f"screenshot {shot}", timeout=8).startswith("ok"):
+            with Image.open(shot) as image:
+                count = sum(r > 150 and g < 55 and b > 125 for r, g, b in image.convert("RGB").getdata())
+                if count > 100:
+                    return
+        time.sleep(0.25)
+    raise RuntimeError("The PDF navigation completed but WebKitGTK did not paint the PDF fixture.")
+
+
 def check_file_preview(app, port, scratch, *, macos):
     send(port, "files open")
     if not macos:
@@ -107,7 +144,8 @@ def check_file_preview(app, port, scratch, *, macos):
         if state["web"]:
             wait_for_state(app, port, lambda s: s["web_loaded"] and s["placement"] == "Shown",
                            "a PDF loaded into WebKitGTK", command="files preview loaded")
-            print("The installed WebKitGTK supports inline PDF files.")
+            check_pdf_pixels(app, port, scratch)
+            print("The packaged AppImage rendered an inline PDF in WebKitGTK.")
         elif state["kind"] == "pdf" and "cannot display PDF files inline" in (state["web_error"] or ""):
             print("The system WebKitGTK has no inline PDF support. The preview offers Download.")
         else:

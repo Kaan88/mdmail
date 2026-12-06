@@ -18,6 +18,7 @@ use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewExtUnix};
 const SCHEME: &str = "mdmail-preview";
 const SHELL: &str = "mdmail-preview://local/shell.html";
 const EMPTY: &str = "mdmail-preview://local/empty.html";
+const PDF_VIEWER: &str = "webkit-pdfjs-viewer://pdfjs/web/viewer.html?file=";
 
 struct FilePage {
     tag: u32,
@@ -174,6 +175,11 @@ impl MailWeb {
                 if super::frame_navigation_allowed(&url) {
                     return true;
                 }
+                // WebKitGTK may implement PDF rendering with its built-in PDF.js.
+                // Admit only its bundled viewer with an empty source parameter.
+                if pdf && url == PDF_VIEWER {
+                    return true;
+                }
                 match &navigation {
                     None => url == SHELL,
                     Some(file) => {
@@ -228,11 +234,8 @@ impl MailWeb {
             WebViewExt::settings(&widget).ok_or("WebKitGTK settings are unavailable.")?;
         settings.set_enable_dns_prefetching(false);
         settings.set_enable_hyperlink_auditing(false);
-        if pdf {
-            settings.set_enable_javascript(false);
-            if !widget.can_show_mime_type("application/pdf") {
-                return Err("This WebKitGTK installation cannot display PDF files inline.".into());
-            }
+        if pdf && !widget.can_show_mime_type("application/pdf") {
+            return Err("This WebKitGTK installation cannot display PDF files inline.".into());
         }
         widget.connect_context_menu(|_, _, _, _| true);
         widget.connect_permission_request(|_, request| {
@@ -339,10 +342,10 @@ impl MailWeb {
         let widget = self.view.webview();
         !widget.is_loading()
             && self.file.as_ref().is_some_and(|file| {
-                file.lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|page| widget.uri().as_deref() == Some(&*page.url))
+                file.lock().unwrap().as_ref().is_some_and(|page| {
+                    widget.uri().as_deref() == Some(&*page.url)
+                        && (page.pdf.is_some() || self.input.revealed.get() > 0)
+                })
             })
     }
     pub fn file_clear_ready(&self) -> bool {
