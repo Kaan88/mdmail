@@ -316,6 +316,17 @@ impl Shell {
     /// Before the frame is drawn: a popup that just opened over the page takes its still first
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(target_os = "macos")]
+        if self.web.as_ref().is_some_and(MailWeb::process_failed) {
+            if let Some(web) = self.web.take() { web.forget(cx); }
+            self.reader.html = false;
+            self.reader.web_waiting = false;
+            self.rx.web_error = Some("WKWebView stopped while displaying this message.".into());
+            self.rx.place = None;
+            self.rx.preview = None;
+        }
+        #[cfg(target_os = "macos")]
+        self.retire_failed_card_views(cx);
         // the page is a native child: left in place it would hide a popup and take its pointer
         // Keep native pages from receiving a press intended to dismiss the Assistant settings.
         let open = self.popups().any() || self.ai_settings_popover_open() || self.file_drop.refusal.is_some();

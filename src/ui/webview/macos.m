@@ -41,9 +41,10 @@ void *mdmail_wk_monitor(const void *rawView, const void *context, bool file) {
         NSResponder *responder = window.firstResponder;
         if (![responder isKindOfClass:NSView.class] || ![(NSView *)responder isDescendantOf:view]) return event;
         NSEventModifierFlags mods = event.modifierFlags;
+        uint32_t key = accelerator(event);
+        if ((mods & NSEventModifierFlagCommand) && (key == 'Q' || key == 'W')) return event;
         uint8_t flags = ((mods & (NSEventModifierFlagControl | NSEventModifierFlagCommand)) ? 1 : 0)
             | ((mods & NSEventModifierFlagShift) ? 2 : 0) | ((mods & NSEventModifierFlagOption) ? 4 : 0);
-        uint32_t key = accelerator(event);
         return key && mdmail_wk_key(context, key, flags, event.isARepeat) ? nil : event;
     }];
     return (__bridge_retained void *)monitor;

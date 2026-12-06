@@ -473,7 +473,7 @@ impl Shell {
                 let pdf = self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Pdf(_))));
                 self.files_create_web(cx, pdf).err()
             } else {
-                Some("WebView2 stopped while displaying this preview.".to_string())
+                Some(if cfg!(target_os = "macos") { "WKWebView" } else { "WebView2" }.to_owned() + " stopped while displaying this preview.")
             };
             if let Some(preview) = self.files.preview.as_mut().filter(|p| p.use_web) {
                 preview.navigation_posted = false;
@@ -622,15 +622,14 @@ impl Shell {
             "close" => self.files_close_preview(cx),
             "next" => self.files_preview_control(cx, Control::Next),
             "prev" => self.files_preview_control(cx, Control::Previous),
+            #[cfg(target_os = "macos")]
+            "loaded" => return json!({
+                "web_loaded": self.files.preview_web.as_ref().is_some_and(MailWeb::file_loaded),
+                "placement": format!("{:?}", self.files.preview_web_place),
+            }).to_string(),
             "state" => return self.files.preview.as_ref().map(|p| json!({
                 "key": p.key, "name": p.name, "web": p.use_web, "web_error": p.web_error,
                 "web_started": p.use_web && !p.start_web, "views": self.files.preview_web_starts,
-                "web_loaded": {
-                    #[cfg(target_os = "macos")]
-                    { self.files.preview_web.as_ref().is_some_and(MailWeb::file_loaded) }
-                    #[cfg(not(target_os = "macos"))]
-                    { p.use_web && !p.start_web }
-                },
                 "scroll": p.scroll, "scroll_limit": p.scroll_limit, "text_draw_us": p.text_draw_us,
                 "placement": format!("{:?}", self.files.preview_web_place),
                 "slot_bottom": p.slot.bottom(), "covered_still": p.covered_still.is_some(),

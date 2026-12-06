@@ -319,6 +319,9 @@ impl MailWeb {
     pub fn file_loaded(&self) -> bool {
         self.file_loaded.get()
     }
+    pub fn process_failed(&self) -> bool {
+        self.failed.get()
+    }
     pub fn file_clear_ready(&self) -> bool {
         !self.failed.get()
     }

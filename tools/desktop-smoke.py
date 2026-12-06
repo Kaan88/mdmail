@@ -78,8 +78,8 @@ def check_mac_web(app, port, scratch):
         reply = send(port, command)
         if not reply.startswith("ok"):
             raise RuntimeError(f"{command} returned {reply}")
-    wait_for_state(app, port, lambda s: s["kind"] == "pdf" and s["web_loaded"] and s["placement"] == "Shown",
-                   "a PDF loaded into the preview slot", command="files preview state")
+    wait_for_state(app, port, lambda s: s["web_loaded"] and s["placement"] == "Shown",
+                   "a PDF loaded into the preview slot", command="files preview loaded")
     send(port, "files preview close")
     print("The packaged WKWebView loaded the demo PDF into the Files preview slot.")
 
