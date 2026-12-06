@@ -221,6 +221,7 @@ pub fn wipe_login(id: &crate::oauth::LoginId) -> bool {
         done &= remove_any(&roots.config.join(dir).join(&id.key)).is_ok();
     }
     done &= crate::admin::clear_saved_key(&id.key);
+    crate::device_sync::forget_login(&id.key);
     done &= crate::settings_sync::forget_login(&id.key);
     let file = roots.config.join("login.txt");
     match std::fs::read_to_string(&file) {

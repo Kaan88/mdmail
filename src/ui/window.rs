@@ -1411,7 +1411,6 @@ impl Shell {
         app::install_session(&self.shared, &s);
         crate::server_settings::reset(&self.srv);
         crate::unified::set_active(client.clone());
-        crate::settings_sync::begin(client.clone());
         if let Some(notice) = s.notice { self.status = notice; }
         self.pim_reconnect_pending.clear();
         self.load_sender_identities();
@@ -4547,14 +4546,19 @@ impl App for Shell {
             self.start_demo(cx);
         } else {
             let prefs = settings::Settings::load();
-            crate::settings_sync::init(&prefs.prefs, Box::new(|| {
-                post::hop(|shell, cx| {
+            settings::register_live(Arc::new(std::sync::Mutex::new(prefs)));
+            crate::device_sync::init(Box::new(|keys| {
+                post::hop(move |shell, cx| {
+                    let history_changed = keys.iter().any(|key| key == "deviceSync.history");
+                    for key in keys {
+                        if crate::retention::role_of_key(&key).is_none() { shell.settings_applied(cx, &key); }
+                    }
+                    shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == "account") { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == "backup" || (history_changed && page.tab_id() == "ai")) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));
-            settings::register_live(Arc::new(std::sync::Mutex::new(prefs)));
             if crate::updater::enabled() {
                 self.timers.arm(Timer::Updates, cx.now());
                 crate::updater::check(false);

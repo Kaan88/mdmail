@@ -878,7 +878,7 @@ impl Settings {
             // a change to a synced setting goes to the account (debounced); after the cache has
             // it, so whatever that reads back is the new values. Not in an untrusted session:
             // its values started from the defaults, not from the user's settings.
-            if !untrusted { crate::settings_sync::local_saved(&self.prefs); }
+            if !untrusted { crate::device_sync::changed(); }
             std::thread::spawn(move || {
                 let _w = WRITE.lock();
                 write_save(&cell, seq, &write_file);
@@ -1045,7 +1045,7 @@ impl Settings {
             }
             let ok = match kinds.get(&k).map(String::as_str) {
                 // the keys kept with the AI key: never from a file
-                _ if k.starts_with("ai.") || matches!(k.as_str(), "admin.key" | "spam.showClean" | "desktop.renderMode") => false,
+                _ if k.starts_with("ai.") || k.starts_with("deviceSync.") || matches!(k.as_str(), "admin.key" | "spam.showClean" | "desktop.renderMode") => false,
                 // state without a settings row, kept so an export and import round trip keeps it:
                 // tags, pinned folders, calendar colours
                 _ if k == "emailKeywords" => v.as_array().is_some_and(|a| a.iter().all(|t| t["id"].is_string())),
@@ -1293,9 +1293,31 @@ impl Settings {
             "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file())),
             // About & backup: sync, the backup file, fixing problems, updates, the admin key, the version
             "backup" => {
-                out.push(row("section", "", "Settings sync", ""));
-                let off = self.bool(crate::settings_sync::DISABLED_KEY, false);
-                out.push(toggle(crate::settings_sync::DISABLED_KEY, "Settings sync", &crate::settings_sync::row_desc(), !off));
+                out.push(row("section", "", "Device sync", "Use your own Stalwart Files to share settings and history between mdmail installs."));
+                let enabled = self.bool(crate::device_sync::ENABLED, false);
+                let status = crate::device_sync::status();
+                out.push(toggle(crate::device_sync::ENABLED, "Sync between devices", &status.note, enabled));
+                if enabled {
+                    let logins = crate::device_sync::account_choices();
+                    let selected = self.str(crate::device_sync::ACCOUNT, "");
+                    let index = logins.iter().position(|(key, _)| *key == selected).unwrap_or(0) as i32;
+                    let labels: Vec<_> = logins.iter().map(|(_, label)| label.as_str()).collect();
+                    if !labels.is_empty() { out.push(select(crate::device_sync::ACCOUNT, "Sync account", "The file lives in this account’s personal Files.", &labels, index)); }
+                    out.push(text("button", "deviceSync.refresh", "Sync now", "Check for changes in the selected account’s Files.", "Sync now"));
+                    out.push(text("password", "deviceSync.passphrase", "Sync passphrase", "Enter your current passphrase, or use at least 12 characters to create one.", ""));
+                    out.push(text("button", "deviceSync.unlock", "Set or enter passphrase", "Remember the passphrase in this device’s OS secret store.", "Set or unlock"));
+                    out.push(text("button", "deviceSync.rotate", "Change passphrase", "Unlock with your current passphrase first, then enter the new one above.", "Change"));
+                    out.push(row("section", "", "Devices", "Last sync reported by each installation."));
+                    for (label, last_sync) in status.devices {
+                        let time = chrono::DateTime::from_timestamp_millis(last_sync).map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+                        out.push(text("value", "", &label, "", &time));
+                    }
+                    out.push(row("section", "", "This device only", "Pause sending and receiving for selected sections on this device."));
+                    for (section, label) in crate::device_sync::SECTIONS {
+                        let key = format!("deviceSync.only.{section}");
+                        out.push(toggle(&key, label, "", self.bool(&key, false)));
+                    }
+                }
                 out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));
                 out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your mdmail and Bulwark settings (API keys are not included).", "Export"));
                 out.push(text("button", "backup.import", "Import settings", "Replaces your settings with the ones in a file you exported.", "Import"));
@@ -1660,11 +1682,11 @@ mod tests {
     #[test]
     fn the_settings_sync_row_is_live() {
         let s = Settings::with_prefs(Map::new());
-        let rows = s.schema_rows("about");
-        let r = rows.iter().find(|r| r.key == crate::settings_sync::DISABLED_KEY).expect("row");
-        assert!(r.on, "on by default (Bulwark settingsSyncDisabled: false)");
-        assert!(s.is_inverted(crate::settings_sync::DISABLED_KEY));
-        assert!(r.desc.contains("Sign-ins"), "{}", r.desc);
+        let rows = s.rows("backup", &Config::default(), &Account::default());
+        let r = rows.iter().find(|r| r.key == crate::device_sync::ENABLED).expect("row");
+        assert!(!r.on, "full device sync is opt-in");
+        assert!(!s.is_inverted(crate::device_sync::ENABLED));
+        assert_eq!(r.label, "Sync between devices");
     }
 
     #[test]

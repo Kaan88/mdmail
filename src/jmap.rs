@@ -530,6 +530,8 @@ impl Client {
         self.login.as_ref().map_or(self.local_id.as_str(), |id| id.key.as_str())
     }
 
+    pub(crate) fn sync_login(&self) -> Option<&crate::oauth::LoginId> { self.login.as_ref() }
+
     pub fn account_scope(&self) -> String {
         crate::login_store::account_scope(self.login_key(), &self.account)
     }

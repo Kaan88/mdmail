@@ -22,8 +22,9 @@ pub fn load(login: &str) -> Vec<String> {
 
 fn save(login: &str, v: &[String]) {
     let Some(p) = path(login) else { return; };
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let _ = std::fs::write(p, serde_json::to_string(v).unwrap_or_default());
+    if crate::settings::write_text(&p, &serde_json::to_string(v).unwrap_or_default()).is_ok() {
+        crate::device_sync::changed();
+    }
 }
 
 /// The list with `q` put first (case-insensitive duplicates dropped), capped.
@@ -37,12 +38,14 @@ pub fn with_added(list: &[String], q: &str) -> Vec<String> {
 }
 
 pub fn add(login: &str, q: &str) {
+    let _guard = crate::device_sync::lock_files();
     let cur = load(login);
     let next = with_added(&cur, q);
     if next != cur { save(login, &next); }
 }
 
 pub fn remove(login: &str, q: &str) {
+    let _guard = crate::device_sync::lock_files();
     let mut v = load(login);
     v.retain(|x| x != q);
     save(login, &v);

@@ -797,9 +797,13 @@ pub fn without_signature(text: &str, signature: &str) -> String {
 /// Counts a message that went out (its send succeeded and can no longer be undone).
 pub fn learn(login: &str, o: &Obs) {
     let Some(dir) = crate::login_data_dir(login) else { return; };
+    let _guard = crate::device_sync::lock_files();
     let style = add_to_file(&dir.join("compose-style.json"), o);
     *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((login.into(), style));
+    crate::device_sync::changed();
 }
+
+pub(crate) fn invalidate_saved_style() { *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = None; }
 
 /// One of the user's own messages found in a cache, to be read off the UI thread.
 pub struct Found {

@@ -86,6 +86,7 @@ mod security;
 mod server_settings;
 mod settings;
 mod settings_sync;
+mod device_sync;
 #[cfg(test)]
 mod settings_wiring_tests;
 mod sieve;

@@ -186,7 +186,7 @@ impl Redactor {
         }
     }
 
-    pub(super) fn contains_in_json(&self, value: &serde_json::Value) -> bool {
+    pub(crate) fn contains_in_json(&self, value: &serde_json::Value) -> bool {
         use serde_json::Value;
         match value {
             Value::Object(fields) => fields.iter().any(|(key, value)| self.contains_key(key) || self.contains_in_json(value)),

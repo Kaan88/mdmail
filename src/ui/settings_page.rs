@@ -429,6 +429,7 @@ pub struct Page {
     pub ai_check: Option<(String, crate::assistant::sse::Cancel, std::sync::Arc<()>)>,
     pub(super) ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
     ai_save: Rect,
+    sync_passphrase: zeroize::Zeroizing<String>,
 }
 
 impl Page {
@@ -442,7 +443,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
-            ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default() };
+            ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -547,6 +548,14 @@ impl Page {
     pub fn reset_form(&mut self) {
         self.form = Form::new("", vec![]);
         self.form_tab = None;
+        self.sync_passphrase = Default::default();
+    }
+
+    pub(super) fn take_sync_passphrase(&mut self) -> String {
+        let pass = std::mem::take(&mut *self.sync_passphrase);
+        self.reset_form();
+        self.load();
+        pass
     }
 
     fn set_form_rows(&mut self, rows: Vec<SettingRow>) {
@@ -602,7 +611,7 @@ impl Page {
                 kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
             };
             rows.push(row("section", String::new(), "Assistant memory", "", ""));
-            rows.push(row("value", String::new(), "These notes are stored on this PC for this account and sent to your AI provider with later chats.", "", ""));
+            rows.push(row("value", String::new(), "These account notes are sent to your AI provider with later chats.", "", ""));
             match store.notes(account) {
                 Ok(notes) if notes.is_empty() => rows.push(row("value", String::new(), "No saved notes.", "", "")),
                 Ok(notes) => for (i, note) in notes.iter().enumerate() {
@@ -610,12 +619,21 @@ impl Page {
                 },
                 Err(_) => rows.push(row("value", String::new(), "Could not read saved notes.", "", "")),
             }
+            if let Ok(chats) = crate::assistant::chat_archive::list(account) {
+                if !chats.is_empty() { rows.push(row("section", String::new(), "Chat history", "Saved transcripts for this account.", "")); }
+                for chat in chats {
+                    let Some(id) = chat["id"].as_str().filter(|id| crate::login_store::valid_id(id)) else { continue; };
+                    let title: String = chat["messages"][0]["text"].as_str().unwrap_or("Chat").chars().take(70).collect();
+                    rows.push(row("button", format!("chat.view.{id}"), &title, "", "View transcript"));
+                }
+            }
         }
         if id == "account" {
             if let Some(login) = &self.login { rows.extend(self.other_address_rows(s, login)); }
             rows.splice(0..0, self.managed_accounts.iter().cloned());
         }
         if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
+        if !self.store { rows.retain(|row| !row.key.starts_with("deviceSync.")); }
         without_store_rows(rows, self.store)
     }
 
@@ -700,6 +718,21 @@ impl Page {
         let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
         crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
         self.load();
+        Ok(())
+    }
+
+    pub(super) fn open_chat_history(&mut self, id: &str) -> Result<(), String> {
+        let login = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai").ok_or("Chat history is unavailable here.")?;
+        let chat = crate::assistant::chat_archive::list(login).map_err(|err| err.to_string())?.into_iter()
+            .find(|chat| chat["id"] == id).ok_or("This transcript was removed.")?;
+        let transcript = chat["messages"].as_array().into_iter().flatten().filter_map(|message| {
+            let speaker = if message["role"] == "user" { "You" } else { "Assistant" };
+            Some(format!("{speaker}\n{}", message["text"].as_str()?))
+        }).collect::<Vec<_>>().join("\n\n");
+        let area = crate::ui::caret::style(TextArea::with_text(&transcript)).read_only(true).tab_key(TabKey::MoveFocus)
+            .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.archive-chat");
+        self.lines = Some(Lines { key: format!("chat.view.{id}"), tab: "ai".into(), label: "Chat transcript".into(), desc: String::new(),
+            area, saving: None, script_before: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
         Ok(())
     }
 
@@ -797,7 +830,7 @@ impl Page {
         if i >= self.tabs.len() || !self.shown.contains(&i) { return false; }
         self.flush_deferred();
         self.lines = None;
-        if i != self.tab { self.server_ready = false; }
+        if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); }
         self.tab = i;
         self.form = Form::new("", vec![]);
         self.load();
@@ -896,6 +929,21 @@ impl Page {
     /// Applies a change of the form's row `id`.
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {        let Some(r) = self.rows.get(id as usize).cloned() else { return Act::None };
         if r.key.is_empty() { return Act::None; }
+        if r.key.starts_with("deviceSync.") && !self.store { return Act::None; }
+        if r.key == "deviceSync.passphrase" {
+            if let FormValue::Text(value) = v { self.sync_passphrase = zeroize::Zeroizing::new(value); }
+            return Act::Redraw;
+        }
+        if r.key == crate::device_sync::ACCOUNT {
+            if let FormValue::Choice(index) = v {
+                if let Some((key, _)) = crate::device_sync::account_choices().get(index as usize) {
+                    Settings::put(&r.key, Some(json!(key)));
+                    self.reset_form();
+                    self.load();
+                }
+            }
+            return Act::Redraw;
+        }
         // the Email tags section's rows: the tags are mdmail's own, saved with the account's
         // settings (never a server setting), so they are written here
         if r.key.starts_with("tag.") { return self.tag_apply(&r, v); }
@@ -1065,6 +1113,15 @@ impl Page {
             return Act::Server(l.key.clone(), json!(l.area.text()));
         }
         let Some(l) = self.lines.take() else { return Act::None };
+        if let Some(id) = l.key.strip_prefix("chat.view.") {
+            if keep {
+                if let Some(login) = &self.login {
+                    if let Err(error) = crate::assistant::chat_archive::remove(login, id) { return Act::Say(error.to_string()); }
+                }
+                self.load();
+            }
+            return Act::Redraw;
+        }
         if !keep { return Act::Redraw; }
         let t = l.area.text().to_string();
         let Some(i) = self.row_by_key(&l.tab, &l.key) else {
@@ -1127,7 +1184,7 @@ impl Page {
             return match key {
                 KeyName::Escape if !repeat => self.close_lines(false),
                 KeyName::Escape => Act::None,
-                KeyName::Enter if mods.ctrl => self.close_lines(true),
+                KeyName::Enter if mods.ctrl && !self.lines.as_ref().is_some_and(|l| l.key.starts_with("chat.view.")) => self.close_lines(true),
                 _ => Act::Unused,
             };
         }
@@ -1410,17 +1467,19 @@ impl Page {
         l.area.draw_highlighted(p, area, &colors, super::selection::highlight(pal, self.hc), caret_on, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
-        let save = if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
+        let chat = l.key.starts_with("chat.view.");
+        let save = if chat { "Delete transcript" } else if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
             else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") { "Apply to draft" } else { "Save" };
         let sw = button::width(p, save, button::Kind::Primary);
         l.save = Rect::new(x + w - sw, by, sw, button::HEIGHT);
-        let cw = button::width(p, "Cancel", button::Kind::Secondary);
+        let cancel = if chat { "Done" } else { "Cancel" };
+        let cw = button::width(p, cancel, button::Kind::Secondary);
         l.cancel = Rect::new(l.save.x - 8.0 - cw, by, cw, button::HEIGHT);
         let hover = l.hover;
         let look = |on: bool| button::Look { hovered: hover == Some(on), disabled: l.saving.is_some(), ..Default::default() };
-        button::draw(p, pal, l.cancel, "Cancel", button::Kind::Secondary, look(false));
+        button::draw(p, pal, l.cancel, cancel, button::Kind::Secondary, look(false));
         button::draw(p, pal, l.save, save, button::Kind::Primary, look(true));
-        let hint = if l.key == "ai.instructions" {
+        let hint = if chat { String::new() } else if l.key == "ai.instructions" {
             format!("{} characters · Ctrl+Enter applies", l.area.text().chars().count())
         } else { "Ctrl+Enter applies, Escape cancels".into() };
         p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), &hint, pal.muted, (l.cancel.x - x - 14.0).max(0.0));

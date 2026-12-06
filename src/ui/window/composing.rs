@@ -2276,6 +2276,7 @@ impl Shell {
     fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>) {
         self.cancel_transfer();
         if let Some(u) = self.undo.take() { learn_style(&u); }
+        crate::device_sync::flush(std::time::Duration::from_secs(2));
         cx.exit();
     }
 

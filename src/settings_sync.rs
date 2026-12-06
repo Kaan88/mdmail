@@ -172,6 +172,12 @@ fn kinds() -> &'static HashMap<String, Kind> {
 /// Whether `key` is carried by the sync.
 pub fn is_synced(key: &str) -> bool { !denied(key) && kinds().contains_key(key) }
 
+pub(crate) fn preference_names() -> impl Iterator<Item = &'static str> {
+    kinds().keys().map(String::as_str).chain(DENY.iter().copied())
+}
+
+pub(crate) fn is_preference(key: &str) -> bool { is_synced(key) || DENY.contains(&key) }
+
 fn same_number(a: &Value, b: &Value) -> bool { matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if x == y) }
 
 fn text_ok(v: &Value) -> bool { v.as_str().is_some_and(|s| s.chars().count() <= MAX_TEXT_CHARS) }
@@ -1028,7 +1034,7 @@ thread_local! {
     static STATE_WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn disabled() -> bool { frozen() || crate::settings::bool_pref(DISABLED_KEY, false) }
+fn disabled() -> bool { !cfg!(test) || frozen() || crate::settings::bool_pref(DISABLED_KEY, false) }
 
 /// Whether an account's settings are pulled: the server keeps metadata and the switch is on.
 fn may_pull(supported: bool, disabled: bool) -> bool { supported && !disabled }

@@ -49,6 +49,10 @@ pub(crate) fn mime(n: &Value) -> String {
 }
 
 pub(crate) fn key(n: &Value) -> String { n["_key"].as_str().unwrap_or("").to_string() }
+
+fn reserved_sync_file(n: &Value) -> bool {
+    n["parentId"].is_null() && !is_dir(n) && n["name"] == crate::device_sync::FILE_NAME
+}
 pub(crate) fn acc_of(n: &Value) -> String { n["_acc"].as_str().unwrap_or("").to_string() }
 pub(crate) fn raw_id(n: &Value) -> String { n["id"].as_str().unwrap_or("").to_string() }
 fn shared(n: &Value) -> bool { n["_shared"] == true }
@@ -263,13 +267,16 @@ pub fn is_starred(k: &str) -> bool { prefs_list(&view_login(), "filesFavorites")
 
 /// Star / unstar a folder (Bulwark keeps favourites on the device, `files-favorites`).
 pub fn toggle_star(login: &str, k: &str) {
+    let _guard = crate::device_sync::lock_files();
     let mut v = prefs_list(login, "filesFavorites");
     if let Some(i) = v.iter().position(|x| x == k) { v.remove(i); } else { v.push(k.to_string()); }
     set_prefs_list(login, "filesFavorites", &v);
+    crate::device_sync::changed();
 }
 
 /// Drop an entry from the sidebar's Recent list.
 pub fn remove_recent(login: &str, k: &str) {
+    let _guard = crate::device_sync::lock_files();
     let mut v = prefs_list(login, "filesRecent");
     v.retain(|x| x != k);
     set_prefs_list(login, "filesRecent", &v);
@@ -281,6 +288,7 @@ pub fn parent_of(k: &str) -> Option<String> {
 }
 
 pub(crate) fn note_recent(login: &str, k: &str) {
+    let _guard = crate::device_sync::lock_files();
     let mut v = prefs_list(login, "filesRecent");
     v.retain(|x| x != k);
     v.insert(0, k.to_string());
@@ -324,7 +332,7 @@ pub fn fetch_nodes(c: &Client) -> Result<Listing, String> {
     for chunk in ids.chunks(c.max_get()) {
         let g = c.call(json!([["FileNode/get", {"accountId": primary, "ids": chunk, "properties": PROPS}, "g"]]))?;
         for n in g[0][1]["list"].as_array().cloned().unwrap_or_default() {
-            nodes.push(prepare(n, &primary, false));
+            if !reserved_sync_file(&n) { nodes.push(prepare(n, &primary, false)); }
         }
     }
     let draft18 = draft_cap || nodes.iter().any(|n| n["@type"].is_string());
@@ -373,6 +381,7 @@ pub fn apply_live(ds: &[crate::livesync::Applied]) {
         for (_, account, _, delta) in ds.iter().filter(|(_, account, _, _)| account == &primary) {
             crate::livesync::apply(&mut s.nodes, account, delta, |n| (acc_of(n), raw_id(n)), |n| prepare(n, account, false));
         }
+        s.nodes.retain(|node| !reserved_sync_file(node));
     });
 }
 
