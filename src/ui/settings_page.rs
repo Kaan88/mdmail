@@ -214,6 +214,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         }
         // a multi-line box comes later: the row says what it holds and opens nothing
         "textarea" => Row::action(id, r.label.clone(), "Edit\u{2026}").help(lines_preview(&r.text, &r.desc)),
+        "details" => Row::action(id, r.label.clone(), "View details"),
         // a filter rule: on or off (its other parts are edited in the rule editor)
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         // an address: an action row with a help line, drawn by the form with its Edit button, its
@@ -1060,9 +1061,14 @@ impl Page {
                     } else { Act::None };
                 }
                 match r.kind.as_str() {
-                    "textarea" => {
+                    "textarea" | "details" => {
                         let mut area = crate::ui::caret::style(TextArea::with_text(&r.text)).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
-                        area.set_caret(r.text.len());
+                        if r.kind == "details" {
+                            area = area.read_only(true);
+                            area.set_caret(0);
+                        } else {
+                            area.set_caret(r.text.len());
+                        }
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None });
                         Act::Redraw
                     }
@@ -1118,6 +1124,7 @@ impl Page {
             return Act::Server(l.key.clone(), json!(l.area.text()));
         }
         let Some(l) = self.lines.take() else { return Act::None };
+        if l.key == "deviceSync.status" { return Act::Redraw; }
         if let Some(id) = l.key.strip_prefix("chat.view.") {
             if keep {
                 if let Some(login) = &self.login {
@@ -1472,6 +1479,14 @@ impl Page {
         l.area.draw_highlighted(p, area, &colors, super::selection::highlight(pal, self.hc), caret_on, super::caret::on(caret_on, frame));
         l.area.draw_bars(p, pal, area, false);
         let by = frame.bottom() + 12.0;
+        if l.key == "deviceSync.status" {
+            let width = button::width(p, "Done", button::Kind::Secondary);
+            l.save = Rect::default();
+            l.cancel = Rect::new(x + w - width, by, width, button::HEIGHT);
+            button::draw(p, pal, l.cancel, "Done", button::Kind::Secondary,
+                button::Look { hovered: l.hover == Some(false), ..Default::default() });
+            return;
+        }
         let chat = l.key.starts_with("chat.view.");
         let save = if chat { "Delete transcript" } else if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
             else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") { "Apply to draft" } else { "Save" };
@@ -2202,6 +2217,24 @@ mod tests {
         assert_eq!(p.open_lines(i), Act::Redraw);
         p.search("remote");
         assert!(p.lines.is_none());
+    }
+
+    #[test]
+    fn device_sync_details_open_with_the_full_status() {
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id("backup"));
+        let key = "deviceSync.status";
+        let status = format!("Could not send Inbox settings. {}\nNamespace values must be objects.", "Long error details. ".repeat(100));
+        page.rows.retain(|row| row.key != key);
+        let index = page.rows.len();
+        page.rows.push(SettingRow {
+            kind: "details".into(), key: key.into(), label: "Device sync status".into(),
+            text: status.clone(), ..Default::default()
+        });
+        assert_eq!(page.outcome(Outcome::Action(index as u32)), Act::Redraw);
+        assert_eq!(page.lines.as_ref().unwrap().area.text(), status);
+        assert_eq!(page.close_lines(true), Act::Redraw);
+        assert!(page.lines.is_none());
     }
 
     #[test]

@@ -41,8 +41,14 @@ The `keys` envelope contains unpadded standard Base64 `salt`, `nonce` and `ciphe
 
 mdmail reads the node and its FileNode state before downloading the blob. A replacement uploads a blob, then commits a guarded `FileNode/set` using `ifInState`. Initial creation rejects name collisions. On a conflict the client rereads and merges. FileNode push and stream reconnect trigger pulls, and local edits are debounced. There is no periodic full-file polling. Once a current Files document exists, mdmail uses that document instead of writing to Inbox metadata. On the first creation only, it can seed the new document from the validated `org.barbican.settings` Inbox metadata. The old metadata is left in place for older builds.
 
+When Inbox settings are enabled, mdmail tries to send pending Inbox changes before migration. If that fails, it carries those changes directly into Files, where they take precedence over conflicting values. It still imports a readable Inbox copy when creating the Files document. Migration warnings appear in **Device sync status → View details** and are recorded in `device-sync-migration.log` in the local profile.
+
+Legacy Inbox writes use JSON objects for the manifest and each part, as required by JMAP Object Metadata. Each part holds its text in a `d` field. Updated clients can still read older string parts. Older builds cannot read the object-wrapped parts written by updated clients.
+
 Search history keeps the ten newest synced revisions in the same order on every device. A query moved to the front by a repeat search gets a newer revision. First import seeds missing queries in their existing local order. Evicted revisions become tombstones, and a new search can add the same query again.
 
 ## Tests
 
 Run `cargo test --locked` for the merge, encryption, and data-boundary tests. The ignored `live_device_sync_guard_and_push` test uses the same `MDMAIL_TEST_STALWART_PORT` and `MDMAIL_TEST_ALICE_PASSWORD` settings as the existing Files integration tests. Point it at a disposable Stalwart 1.x on loopback with the `alice@barbican.test` fixture, then run `cargo test --locked live_device_sync_guard_and_push -- --ignored`. It creates a uniquely named test file, watches FileNode push, races two independent sessions against one state, retries the losing edit, and removes the fixture.
+
+Run `cargo test --locked live_inbox_metadata_object_parts_round_trip -- --ignored` against the same disposable fixture with an empty Inbox settings namespace. It checks Stalwart's rejection of old string parts, the object-encoded write and read, and namespace cleanup.

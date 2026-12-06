@@ -1303,6 +1303,9 @@ impl Settings {
                 let enabled = self.bool(crate::device_sync::ENABLED, false);
                 let status = crate::device_sync::status();
                 out.push(toggle(crate::device_sync::ENABLED, "Sync between devices", &status.note, enabled));
+                if !status.note.is_empty() {
+                    out.push(text("details", "deviceSync.status", "Device sync status", "", &status.note));
+                }
                 if !self.bool(crate::settings_sync::FILES_MIGRATED, false) {
                     let key = crate::settings_sync::DISABLED_KEY;
                     out.push(toggle(key, "Settings sync", &crate::settings_sync::row_desc(), !self.bool(key, false)));

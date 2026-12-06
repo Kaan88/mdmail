@@ -522,7 +522,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         return Err("The sync account changed.".into());
     }
     let handoff = (!crate::settings_sync::migrated())
-        .then(|| crate::settings_sync::begin_handoff(client))
+        .then(crate::settings_sync::begin_handoff)
         .transpose()?;
     let dir = crate::login_data_dir(client.login_key())
         .ok_or("The sync account has no local data folder.")?;
@@ -542,6 +542,11 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
     let pending_inbox = handoff
         .as_ref()
         .map_or_else(Vec::new, |handoff| handoff.pending_local(client));
+    let mut migration_warnings: Vec<String> = handoff
+        .as_ref()
+        .and_then(|handoff| handoff.flush_error.clone())
+        .into_iter()
+        .collect();
     let mut edits = Blocks::new();
     for (block, values) in &snapshot.values {
         let edited = match snapshot.search_order(block) {
@@ -582,10 +587,20 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             if imported.is_none() {
                 imported = Some(match &handoff {
                     Some(handoff) if handoff.uses_inbox() => {
-                        if !handoff.still_current(client) {
+                        if !handoff.still_current() {
                             return Err("Inbox settings changed during Files migration.".into());
                         }
-                        legacy(client, &snapshot)?
+                        match legacy(client, &snapshot) {
+                            Err(error) if handoff.flush_error.is_some() || !pending_inbox.is_empty() => {
+                                let message = format!(
+                                    "Could not read Inbox settings during migration: {error}"
+                                );
+                                crate::settings_sync::log_handoff_error(&message);
+                                migration_warnings.push(message);
+                                Blocks::new()
+                            }
+                            result => result?,
+                        }
                     }
                     _ => Blocks::new(),
                 });
@@ -657,7 +672,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             is_selected(client)
                 && handoff
                     .as_ref()
-                    .is_none_or(|handoff| handoff.still_current(client))
+                    .is_none_or(|handoff| handoff.still_current())
                 && super::SECTIONS.iter().all(|(section, _)| {
                     local::blocked(&current, section) == local::blocked(&prefs, section)
                 })
@@ -744,13 +759,17 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             .map(|device| (device.label.clone(), device.last_sync))
             .collect();
         let keys_locked = locked || key_error.is_some();
-        let note = match key_error {
+        let mut note = match key_error {
             Some(error) => {
                 format!("Preferences synced. AI API keys are locked or unavailable. {error}")
             }
             None if locked => "Preferences synced. AI API keys are locked.".into(),
             None => "Synced with your Files.".into(),
         };
+        for warning in migration_warnings {
+            note.push('\n');
+            note.push_str(&warning);
+        }
         return Ok((
             Status {
                 note,
@@ -769,18 +788,18 @@ fn secret_digest(marker: &str, value: &Value) -> String {
 }
 
 #[test]
-fn disabled_inbox_migrates_pending_edits_directly_to_files() {
+fn inbox_handoff_carries_pending_edits_when_disabled_or_rejected() {
     use super::{Document, Record};
     use crate::{files::CAP, settings_sync};
 
     let _files = settings::TEST_FILES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    for existing in [false, true] {
+    for (disabled, existing) in [(true, false), (true, true), (false, false), (false, true)] {
         let _scope = settings::CacheScope::new();
         let mut prefs = Settings::with_prefs(
             json!({
-                "settingsSyncDisabled": true, "deviceSync.enabled": true,
+                "settingsSyncDisabled": disabled, "deviceSync.enabled": true,
                 "deviceSync.only.keys": true, "deviceSync.only.assistant": true,
                 "theme": "dark", "density": "compact",
             })
@@ -810,6 +829,19 @@ fn disabled_inbox_migrates_pending_edits_directly_to_files() {
                 );
         }
         let bytes = String::from_utf8(cloud.encode().unwrap()).unwrap();
+        let inbox_copy = |theme, time, generation| {
+            let prefs = json!({"theme":theme, "density":"compact", "fontSize":"large"});
+            let (parts, manifest) = settings_sync::encode(prefs.as_object().unwrap(), time, generation).unwrap();
+            let mut metadata: serde_json::Map<_, _> = parts.into_iter().collect();
+            metadata.insert("org.barbican.settings.manifest".into(), manifest);
+            metadata
+        };
+        let initial = inbox_copy("dark", "2026-11-25T10:00:00.000Z", "aaa");
+        // A newer Inbox edit can replace the local value during legacy push preparation.
+        let future_inbox = chrono::DateTime::from_timestamp_millis(future).unwrap().to_rfc3339();
+        let changed = inbox_copy("system", &future_inbox, "bbb");
+        let inbox_changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let changed_for_server = inbox_changed.clone();
         let mut client = Client::fake(
             "https://files.example.test",
             "personal",
@@ -818,6 +850,16 @@ fn disabled_inbox_migrates_pending_edits_directly_to_files() {
                 Ok(calls.as_array().unwrap().iter().map(|call| {
                 let method = call[0].as_str().unwrap();
                 let answer = match method {
+                    "Mailbox/get" if !disabled => {
+                        let metadata = if changed_for_server.load(std::sync::atomic::Ordering::Relaxed) { &changed } else { &initial };
+                        json!({"state":"mail", "list":[{"id":"inbox", "role":"inbox", "metadata":metadata}]})
+                    }
+                    "Mailbox/set" if !disabled => {
+                        assert_eq!(Settings::load().prefs["theme"], "light", "Inbox preparation must leave the local edit intact");
+                        json!({"notUpdated":{"inbox":{
+                            "type":"invalidProperties", "description":"Namespace values must be objects."
+                        }}})
+                    }
                     "FileNode/get" => {
                         let list = if existing && call[1]["ids"] == json!(["sync"]) {
                             json!([{"id":"sync", "name":remote::NAME, "parentId":null, "@type":"File", "blobId":"old", "size":bytes.len()}])
@@ -862,12 +904,15 @@ fn disabled_inbox_migrates_pending_edits_directly_to_files() {
         let client = Arc::new(client);
         prefs.remember(ACCOUNT, json!(client.login_key()));
         let prior = ACTIVE.lock().unwrap().replace(client.clone());
-        settings_sync::begin(client.clone());
+        settings_sync::begin_for_migration_test(client.clone());
+        prefs = Settings::load();
         prefs.prefs.remove("density");
         prefs.remember("theme", json!("light"));
         settings::sync_saved(&prefs.prefs);
+        inbox_changed.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        sync(&client, None).unwrap_or_else(|error| panic!("Files migration failed: {error}"));
+        let (status, _) = sync(&client, None).unwrap_or_else(|error| panic!("Files migration failed: {error}"));
+        assert_eq!(status.note.contains("Namespace values must be objects."), !disabled);
         let document = stored
             .lock()
             .unwrap()
@@ -878,6 +923,8 @@ fn disabled_inbox_migrates_pending_edits_directly_to_files() {
         assert!(document.items["preferences/density"][""].value.is_none());
         if existing {
             assert!(theme.stamp.0 > future);
+        }
+        if existing || !disabled {
             assert_eq!(
                 document.items["preferences/fontSize"][""].value,
                 Some(json!("large"))
