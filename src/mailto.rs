@@ -273,8 +273,8 @@ pub fn command_matches(registered: &str, exe: &str) -> bool {
 /// At startup: mdmail is the default but its registration names an old path (moved or
 /// updated). Writes it again for this exe. Acts only when the user made mdmail the default
 /// before; never in automation runs.
+#[cfg(not(target_os = "macos"))]
 pub fn repair_registration() {
-    #[cfg(not(target_os = "macos"))]
     if crate::automation::enabled() { return; }
     std::thread::spawn(|| {
         if !query_default() { return; }
