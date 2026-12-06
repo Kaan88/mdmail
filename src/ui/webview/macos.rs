@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wry::http::{Request, Response};
 use wry::{
-    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtMacos,
-    WebViewExtMacOS,
+    NewWindowResponse, PageLoadEvent, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
+    WebViewBuilderExtMacos, WebViewExtMacOS,
 };
 
 const SCHEME: &str = "mdmail-preview";
@@ -196,7 +196,7 @@ impl MailWeb {
                 resource(req, resource_file.as_ref(), shell.as_bytes())
             })
             .with_url(if is_file { EMPTY } else { SHELL })
-            .with_navigation_handler(move |url| {
+            .with_navigation_handler(move |url: String| {
                 if frame_navigation_allowed(&url) {
                     return true;
                 }
@@ -222,9 +222,9 @@ impl MailWeb {
             let config = unsafe {
                 let config = WKWebViewConfiguration::new(main);
                 config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(main));
-                config
-                    .defaultWebpagePreferences()
-                    .setAllowsContentJavaScript(false);
+                let preferences = config.defaultWebpagePreferences();
+                preferences.setAllowsContentJavaScript(false);
+                config.setDefaultWebpagePreferences(&preferences);
                 config
             };
             builder.with_webview_configuration(config)
