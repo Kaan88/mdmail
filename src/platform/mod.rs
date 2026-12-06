@@ -40,7 +40,9 @@ fn app_config_dir() -> PathBuf {
         let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
         PathBuf::from(base).join("mdmail")
     }
-    #[cfg(all(not(test), not(windows)))]
+    #[cfg(all(not(test), target_os = "macos"))]
+    { macos_dir("Application Support") }
+    #[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
     {
         xdg_dir("XDG_CONFIG_HOME", ".config").join("mdmail")
     }
@@ -68,7 +70,9 @@ pub fn data_dir() -> PathBuf {
         let base = std::env::var("LOCALAPPDATA").or_else(|_| std::env::var("APPDATA")).unwrap_or_else(|_| ".".into());
         PathBuf::from(base).join("mdmail")
     }
-    #[cfg(all(not(test), not(windows)))]
+    #[cfg(all(not(test), target_os = "macos"))]
+    { macos_dir("Caches") }
+    #[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
     {
         xdg_dir("XDG_DATA_HOME", ".local/share").join("mdmail")
     }
@@ -109,7 +113,12 @@ pub fn webview_dir() -> PathBuf { webview_dir_for(crate::profile::current(), &da
 /// This process's folder for files opened from mail.
 pub fn mail_temp_dir() -> PathBuf { temp_folder_for(crate::profile::current(), &std::env::temp_dir()) }
 
-#[cfg(not(windows))]
+#[cfg(all(not(test), target_os = "macos"))]
+fn macos_dir(folder: &str) -> PathBuf {
+    std::env::home_dir().expect("macOS user home directory").join("Library").join(folder).join("mdmail")
+}
+
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
 fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
     match std::env::var(var) {
         Ok(v) if v.starts_with('/') => PathBuf::from(v),
@@ -167,7 +176,9 @@ pub fn other_of_profile_running() -> bool {
 }
 
 pub fn keystore_name() -> &'static str {
-    if cfg!(windows) { "Windows Credential Manager" } else { "your system keyring (Secret Service)" }
+    if cfg!(windows) { "Windows Credential Manager" }
+    else if cfg!(target_os = "macos") { "macOS Keychain" }
+    else { "your system keyring (Secret Service)" }
 }
 
 /// The spell checker's name, for setting descriptions.
@@ -221,6 +232,7 @@ pub fn fresh_open_dir() -> std::io::Result<PathBuf> {
 /// Marks a file as coming from the internet (Mark of the Web: the `Zone.Identifier` stream, zone 3),
 /// so Windows' own checks (SmartScreen, Office Protected View) apply to it. A disk without alternate
 /// streams (FAT) gives an error; the caller decides.
+#[cfg(windows)]
 pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     let mut stream = path.as_os_str().to_os_string();
     stream.push(":Zone.Identifier");
@@ -228,6 +240,9 @@ pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
 ZoneId=3
 ")
 }
+
+#[cfg(not(windows))]
+pub fn mark_from_internet(_path: &Path) -> std::io::Result<()> { Ok(()) }
 
 /// Writes a file the user saved from mail and marks it as downloaded ([`mark_from_internet`]).
 /// A disk without alternate streams keeps the file unmarked: the user chose to save it there.
@@ -244,7 +259,11 @@ pub fn open_url(url: &str) {
     {
         let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").args(["--", url]).spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
@@ -689,6 +708,8 @@ mod tests {
             let mut z = f.as_os_str().to_os_string();
             z.push(":Zone.Identifier");
             assert!(std::fs::read_to_string(z).unwrap().contains("ZoneId=3"));
+        } else {
+            assert!(!d.join("saved.zip:Zone.Identifier").exists());
         }
         let _ = std::fs::remove_dir_all(&d);
     }

@@ -1,10 +1,11 @@
 # Release: push a tag v1.2.3 (stable) or v1.2.3-beta.1 (beta).
 #
-# Builds and tests on Windows x64 and Ubuntu, packages
+# Builds and tests on Windows x64, Ubuntu x64 and Apple Silicon, packages
 #   Windows: per-user Inno Setup installer (packaging/inno/mdmail.iss) + portable zip
 #            (the MSI, cargo-wix + wix/main.wxs, is on hold: built only when vars.BUILD_MSI is "true")
-#   Linux:   AppImage (linuxdeploy) + .deb (cargo-deb)
-# Writes hub.txt, release notes and SHA256SUMS, then uploads them with the packages.
+#   Linux:   AppImage (appimagetool) + .deb (cargo-deb)
+#   macOS:   ad-hoc-signed .app ZIP for updates + DMG for manual installation
+# Writes hub.txt, desktop update manifests, release notes and SHA256SUMS.
 # The tag needs a matching "## <version>" entry in CHANGELOG.md. Stable releases
 # become visible through releases/latest only after their draft assets are uploaded.
 name: Release
@@ -104,8 +105,7 @@ jobs:
           path: dist/*
 
   linux:
-    # Off until the repository variable MDMAIL_BUILD_LINUX is "true" (Hub only needs the Windows setup).
-    if: ${{ vars.MDMAIL_BUILD_LINUX == 'true' }}
+    needs: changelog
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -114,7 +114,7 @@ jobs:
       - name: Build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev file libfuse2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev squashfs-tools
       - name: Version from the tag
         run: |
           v="${GITHUB_REF_NAME#v}"
@@ -129,26 +129,38 @@ jobs:
           mkdir -p dist
           cargo deb --no-build --output dist/
       - name: AppImage
-        run: |
-          v="${GITHUB_REF_NAME#v}"
-          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-x86_64.AppImage
-          chmod +x linuxdeploy-x86_64.AppImage
-          export APPIMAGE_EXTRACT_AND_RUN=1 LDAI_OUTPUT="dist/mdmail-${v}-x86_64.AppImage"
-          ./linuxdeploy-x86_64.AppImage --appdir AppDir \
-            --executable target/release/mdmail \
-            --desktop-file packaging/linux/mdmail.desktop \
-            --icon-file packaging/icons/mdmail-256.png \
-            --icon-filename mdmail \
-            --output appimage
+        run: bash packaging/linux/make-appimage.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: dist/*
 
+  macos:
+    needs: changelog
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version from the tag
+        run: |
+          test "$(uname -m)" = arm64
+          v="${GITHUB_REF_NAME#v}"
+          sed -i '' "s/^version = \".*\"/version = \"${v}\"/" Cargo.toml
+      - name: Test
+        run: cargo test --release -j 4
+      - name: Build
+        run: cargo build --release -j 4
+      - name: App bundle, ZIP and DMG
+        run: bash packaging/macos/make-bundle.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+          if-no-files-found: error
+
   publish:
-    needs: [changelog, windows, linux]
-    # A skipped linux job (variable not set) must not skip the release.
-    if: ${{ !cancelled() && needs.changelog.result == 'success' && needs.windows.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
+    needs: [changelog, windows, linux, macos]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -181,6 +193,8 @@ jobs:
           ./tools/verify-hub-txt.ps1 -HubTxt dist/hub.txt -Dir dist
           if ($LASTEXITCODE) { exit 1 }
           Get-Content dist/hub.txt
+      - name: Linux and macOS update manifests
+        run: bash packaging/write-desktop-manifests.sh dist "${GITHUB_REF_NAME#v}"
       - name: Write SHA256SUMS
         shell: pwsh
         run: |
@@ -209,4 +223,7 @@ jobs:
           check=$(mktemp -d)
           gh release download "$tag" --pattern hub.txt --dir "$check"
           cmp dist/hub.txt "$check/hub.txt"
+          gh release download "$tag" --pattern 'mdmail-update*.txt' --dir "$check"
+          cmp dist/mdmail-update.txt "$check/mdmail-update.txt"
+          cmp dist/mdmail-update-macos.txt "$check/mdmail-update-macos.txt"
           gh release edit "$tag" --draft=false "${flags[@]}"

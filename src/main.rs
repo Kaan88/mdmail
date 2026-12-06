@@ -122,6 +122,7 @@ mod desktop;
 mod icon;
 mod notify;
 mod platform;
+#[cfg_attr(unix, path = "updater/desktop.rs")]
 mod updater;
 #[cfg(test)]
 mod release_manifest;

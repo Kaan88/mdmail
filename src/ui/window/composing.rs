@@ -2321,6 +2321,12 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    #[cfg(unix)]
+    pub(crate) fn quit_for_update(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.comp.quit_anyway = None;
+        self.quit(cx);
+    }
+
     /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on
     /// the server: quit now.
     pub(super) fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2329,6 +2335,8 @@ impl Shell {
 
     /// The save at quit failed or did not finish in time: stay, and let a second quit go.
     pub(super) fn quit_refused(&mut self, cx: &mut Cx<'_, Msg>, why: &str) {
+        #[cfg(unix)]
+        crate::updater::cancel_restart();
         self.comp.quitting = false;
         self.comp.quit_anyway = Some(Instant::now() + QUIT_AGAIN);
         self.timers.cancel(Timer::QuitWait);

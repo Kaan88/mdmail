@@ -506,15 +506,24 @@ mod sys {
         std::thread::spawn(move || {
             let mut x = notify_rust::Notification::new();
             x.appname("mdmail").summary(&n.title).body(&n.body).icon("mdmail");
+            #[cfg(not(target_os = "macos"))]
             if n.sound { x.sound_name(n.tone.freedesktop_name()); }
+            #[cfg(target_os = "macos")]
+            if n.sound { x.sound_name("default"); }
+            #[cfg(not(target_os = "macos"))]
             if n.group.starts_with("mail:") { x.hint(notify_rust::Hint::Category("email.arrived".into())); }
             // "default" is a click on the notification itself
+            #[cfg(not(target_os = "macos"))]
             x.action("default", "Open");
             for (id, label) in &n.actions { x.action(id, label); }
             let Ok(handle) = x.show() else { return };
             let context = n.context.clone();
             handle.wait_for_action(move |action| {
                 if action == "__closed" { return; }
+                // The macOS notification backend returns the button's label.
+                #[cfg(target_os = "macos")]
+                let action = n.actions.iter().find(|(_, label)| label == action)
+                    .map_or(action, |(id, _)| id.as_str());
                 let action = if action == "default" { "open" } else { action };
                 activate(Activation { action: action.to_string(), context: context.clone() });
             });

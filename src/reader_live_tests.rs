@@ -2042,6 +2042,7 @@ fn live_reader_parity() {
 /// writes exactly the previewed text (read back from the clipboard, which is put back after).
 /// `MDMAIL_LIVE_OUT`: a folder to leave Alice's message JSON in for the app-level check
 /// (`tools/cdp_copycode.py`). Both accounts end with what they had.
+#[cfg(windows)]
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts and Microsoft Edge"]
 fn live_copy_code() {

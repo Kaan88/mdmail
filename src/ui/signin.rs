@@ -98,9 +98,8 @@ impl Drop for SignIn {
 impl SignIn {
     /// A form with the last server and user filled in (`login.txt`, as the old form had).
     pub fn new(server: &str, user: &str) -> SignIn {
-        // undo in every field: the toolkit keeps none for a secret field (the hidden password
-        // records nothing, undo and redo do nothing and Ctrl+Z goes on to the window), and hiding
-        // the password again forgets what was typed while it showed (toolkit #194)
+        // The toolkit keeps undo disabled while the password field holds protected text,
+        // including when Show reveals that text.
         let mk = |ph: &str, timer: &'static str| (FramedField::new().with_undo().with_placeholder(ph), crate::ui::textin::input(timer));
         let mut fields = [mk("you@example.com", "mdmail.field.signin-email"), mk("mail.example.com", "mdmail.field.signin-server"), mk("Password", "mdmail.field.signin-password"), mk("6-digit code", "mdmail.field.signin-code")];
         fields[0].0.field_mut().set_text(user);
@@ -444,11 +443,9 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
 
 #[cfg(test)]
 mod tests {
-    /// Every field has undo; the password's is inert while hidden (nothing recorded, Ctrl+Z goes
-    /// on to the window), and a password shown, typed in and hidden again cannot be taken back to
-    /// an older value after it is shown again: hiding forgets the history (toolkit #194).
+    /// Showing the password keeps its protected storage and the pause in undo recording.
     #[test]
-    fn the_hidden_password_keeps_no_undo_and_hiding_forgets_it() {
+    fn revealing_the_password_keeps_its_undo_history_empty() {
         use crate::ui::textin::{idle_undo_key, UndoPass};
         use mdshared_ui::keys::{KeyName, Mods};
         let mut f = SignIn::new("", "");
@@ -462,11 +459,10 @@ mod tests {
         assert!(idle_undo_key(f.fields[pw].0.field(), &KeyName::Char('z'), ctrl));
         assert_eq!(f.fields[pw].0.key_pass(&KeyName::Char('z'), ctrl, None), mdshared_ui::controls::field::Outcome::Unused);
         assert_eq!(f.text(Field::Password), "old");
-        // shown: typing is a step
         f.toggle_password();
+        assert!(f.show_password);
         typed(&mut f, "new");
-        assert!(f.fields[pw].0.field().can_undo());
-        // hidden again: forgotten, and still forgotten when shown once more
+        assert!(!f.fields[pw].0.field().can_undo());
         f.toggle_password();
         assert!(!f.fields[pw].0.field().can_undo() && !f.fields[pw].0.field().can_redo());
         f.toggle_password();
