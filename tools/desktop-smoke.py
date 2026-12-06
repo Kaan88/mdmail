@@ -24,7 +24,7 @@ def wait_for_state(app, port, predicate, description, command="shell"):
         try:
             state = json.loads(send(port, command))
             if isinstance(state, dict) and predicate(state):
-                return
+                return state
         except (OSError, ValueError):
             pass
         time.sleep(0.25)
@@ -48,9 +48,12 @@ def check_web_reader(app, port, scratch, *, enabled=True, macos=False):
         raise RuntimeError("Could not close the handoff draft")
     wait_for_state(app, port, lambda s: s.get("composer") is None, "the closed handoff draft")
     fixture = Path(scratch) / "html-message.json"
+    html = "<h2>Packaged web reader smoke test</h2><p>HTML reader fixture.</p>"
+    if macos:
+        html += "<p>Scroll the message body below the title search.</p>" * 60
     fixture.write_text(json.dumps({
         "htmlBody": [{"partId": "1", "type": "text/html"}],
-        "bodyValues": {"1": {"value": "<h2>Packaged web reader smoke test</h2><p>HTML reader fixture.</p>"}},
+        "bodyValues": {"1": {"value": html}},
     }), encoding="utf-8")
     for command in (f"reader-pref body-from {fixture}", "open 0"):
         reply = send(port, command)
@@ -96,6 +99,27 @@ def check_web_reader(app, port, scratch, *, enabled=True, macos=False):
     send(port, "code-preview cancel")
     wait_for_state(app, port, reader_shown, "the restored web view", command="reader")
     print("The packaged web view rendered and measured an HTML message, parked under an overlay and restored.")
+    if macos:
+        state = json.loads(send(port, "reader"))
+        x, y, _, _ = state["web"]["slot"]
+        if send(port, f"wheel {x + 20} {y + 20} 0 -360") != "ok":
+            raise RuntimeError("Could not scroll the HTML reader")
+        state = wait_for_state(app, port, lambda s: reader_shown(s) and s["web"]["slot"][1] < y - 20,
+                               "the HTML body scrolled up to the reader's top", command="reader")
+        sx, sy, sw, sh = state["search_rect"]
+        if send(port, f"rclick {sx + sw - 45} {sy + sh / 2}") != "ok":
+            raise RuntimeError("Could not right-click the title search field")
+        state = wait_for_state(app, port, lambda s: s["first_search_edit_place"] is not None,
+                               "the first frame with a laid-out search edit menu", command="reader")
+        mx, my, mw, mh = state["search_edit_rect"]
+        x, y, w, h = state["web"]["slot"]
+        if not (mx < x + w and x < mx + mw and my < y + h and y < my + mh):
+            raise RuntimeError(f"The title search edit menu {state['search_edit_rect']} missed the HTML slot {state['web']['slot']}")
+        if state["first_search_edit_place"] != "Parked":
+            raise RuntimeError(f"The HTML reader was {state['first_search_edit_place']} on the first frame of the search edit menu")
+        send(port, "key Escape")
+        wait_for_state(app, port, reader_shown, "the reader restored after the search edit menu", command="reader")
+        print("The macOS HTML reader parked on the first frame of the overlapping title search edit menu.")
 
 
 def check_pdf_pixels(app, port, scratch):

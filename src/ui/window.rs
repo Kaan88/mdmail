@@ -899,11 +899,6 @@ impl Shell {
         let (w, h) = cx.size();
         self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
-        // Field controls place their edit menus as they draw them.
-        #[cfg(target_os = "macos")]
-        if self.popups().field_menu && self.mac_web_overlays(p, w, h) != self.rx.web_cover {
-            cx.request_redraw_all();
-        }
     }
 
     fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
@@ -5262,7 +5257,7 @@ impl App for Shell {
         #[cfg(target_os = "macos")]
         {
             if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
-            self.mac_web_cover(p, w, h);
+            self.prepare_mac_web_cover(p, w, h);
         }
         self.web_before_draw(cx);
         self.files_before_draw(cx);
@@ -5425,6 +5420,8 @@ impl App for Shell {
         }
         self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
+        #[cfg(target_os = "macos")]
+        self.finish_mac_web_cover(cx, p, w, h);
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
         self.files_place_preview(cx, p.bmp, damage);

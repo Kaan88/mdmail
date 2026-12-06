@@ -144,6 +144,8 @@ pub struct Rx {
     pub open_last: bool,
     #[cfg(target_os = "macos")]
     pub(super) web_cover: WebCover,
+    #[cfg(target_os = "macos")]
+    first_search_edit_place: Option<Place>,
     /// The pages' shows when they were parked (`Shell::page_shows`): one shown again while
     /// parked has a stale still, so the pages come back rather than linger under it.
     pub parked_shows: u64,
@@ -335,7 +337,7 @@ impl Shell {
 
     /// AppKit children need only yield the slots an in-window popup actually paints over.
     #[cfg(target_os = "macos")]
-    pub(super) fn mac_web_overlays(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
+    fn mac_web_overlays(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
         let popups = self.popups();
         let mut rects = self.menu.as_ref().map_or_else(Vec::new, WinMenu::panel_rects);
         rects.extend(self.sx.cover());
@@ -354,17 +356,43 @@ impl Shell {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn mac_web_cover(&mut self, p: &mut Painter, w: f32, h: f32) {
-        let cover = self.mac_web_overlays(p, w, h);
+    fn set_mac_web_cover(&mut self, cover: WebCover) -> bool {
         let open = !cover.is_empty();
+        let mut changed = false;
         if open || !(self.rx.open_last || self.popup_fading()) || self.page_shows() != self.rx.parked_shows {
+            changed = self.rx.web_cover != cover;
             self.rx.web_cover = cover;
             if open { self.rx.parked_shows = self.page_shows(); }
         }
+        let covered_cards = self.reader.card_slots.iter().filter(|card| self.rx.web_cover.covers(card.slot))
+            .map(|card| card.id.clone()).collect::<Vec<_>>();
+        changed |= self.reader.covered_cards != covered_cards;
+        self.reader.covered_cards = covered_cards;
+        changed
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepare_mac_web_cover(&mut self, p: &mut Painter, w: f32, h: f32) {
+        self.set_mac_web_cover(self.mac_web_overlays(p, w, h));
+    }
+
+    /// Field menus and other overlays can gain their bounds while drawing. Commit the final
+    /// geometry before the native placements, and repaint any new placeholders on the next frame.
+    #[cfg(target_os = "macos")]
+    pub(super) fn finish_mac_web_cover(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, w: f32, h: f32) {
+        let cover = self.mac_web_overlays(p, w, h);
+        let open = !cover.is_empty();
+        let changed = self.set_mac_web_cover(cover);
         self.rx.open_last = open;
-        self.reader.covered_cards.clear();
-        self.reader.covered_cards.extend(self.reader.card_slots.iter()
-            .filter(|card| self.rx.web_cover.covers(card.slot)).map(|card| card.id.clone()));
+        let covered = self.mac_reader_covered();
+        let reader_changed = covered != self.rx.covered;
+        if reader_changed { self.update_web_cover(cx, covered); }
+        if changed || reader_changed { cx.request_redraw_all(); }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac_reader_covered(&self) -> bool {
+        self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot))
     }
 
     /// Capture the last frame before parking a child under an overlay.
@@ -392,7 +420,11 @@ impl Shell {
             open || lingering
         };
         #[cfg(target_os = "macos")]
-        let covered = self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot));
+        let covered = self.mac_reader_covered();
+        self.update_web_cover(cx, covered);
+    }
+
+    fn update_web_cover(&mut self, cx: &mut Cx<'_, Msg>, covered: bool) {
         let can_capture = cx.child_window_capabilities().synchronous_capture;
         self.reader.web_placeholder = covered && !can_capture;
         let shown = self.rx.place == Some(Place::Shown);
@@ -459,6 +491,14 @@ impl Shell {
         }
         w.place(cx, slot.unwrap_or_default(), place);
         self.rx.place = Some(place);
+        #[cfg(target_os = "macos")]
+        if self.background && self.demo {
+            if !self.search_input.menu_open() {
+                self.rx.first_search_edit_place = None;
+            } else if self.search_input.edit_menu_bounds().is_some() {
+                self.rx.first_search_edit_place.get_or_insert(place);
+            }
+        }
     }
 
     // ---------------- opening ----------------
@@ -2150,6 +2190,9 @@ impl Shell {
             let mut state = state;
             state["menu_rect"] = json!(self.menu.as_ref().map(|menu| menu.bounds())
                 .filter(|r| r.w > 0.0 && r.h > 0.0).map(|r| [r.x, r.y, r.w, r.h]));
+            state["search_rect"] = json!(self.frame(cx).search.map(|r| [r.x, r.y, r.w, r.h]));
+            state["search_edit_rect"] = json!(self.search_input.edit_menu_bounds().map(|r| [r.x, r.y, r.w, r.h]));
+            state["first_search_edit_place"] = json!(self.rx.first_search_edit_place.map(|place| format!("{place:?}")));
             state
         };
         state
