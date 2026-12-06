@@ -223,4 +223,7 @@ jobs:
           check=$(mktemp -d)
           gh release download "$tag" --pattern hub.txt --dir "$check"
           cmp dist/hub.txt "$check/hub.txt"
+          gh release download "$tag" --pattern 'mdmail-update*.txt' --dir "$check"
+          cmp dist/mdmail-update.txt "$check/mdmail-update.txt"
+          cmp dist/mdmail-update-macos.txt "$check/mdmail-update-macos.txt"
           gh release edit "$tag" --draft=false "${flags[@]}"

@@ -796,6 +796,7 @@ mod tests {
         assert!(store.remove(&bob).unwrap().iter().any(|row| bob.same_account(row, "account-1") && row.key == alias.key));
     }
 
+    #[cfg(windows)]
     #[test]
     fn failed_index_write_preserves_other_rows_and_secrets() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -899,6 +900,7 @@ mod tests {
         assert_eq!(store.open().unwrap().rows, vec![kept]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_failed_existing_index_write_rolls_back_with_or_without_an_old_credential() {
         use std::os::windows::fs::OpenOptionsExt;

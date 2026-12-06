@@ -708,6 +708,8 @@ mod tests {
             let mut z = f.as_os_str().to_os_string();
             z.push(":Zone.Identifier");
             assert!(std::fs::read_to_string(z).unwrap().contains("ZoneId=3"));
+        } else {
+            assert!(!d.join("saved.zip:Zone.Identifier").exists());
         }
         let _ = std::fs::remove_dir_all(&d);
     }
