@@ -285,10 +285,16 @@ pub fn shell_html() -> String {
     // the shell's own policy is the most a message may get; each message frame narrows it with
     // its own (images blocked unless allowed, only our accessibility script by its hash)
     let bg = reader_bg();
+    // WKWebView denies all external navigation. Route real link clicks from the
+    // trusted shell, the same way Windows conversation cards identify their pages.
+    #[cfg(target_os = "macos")]
+    let shell_js = SHELL_JS.replacen("card=false", "card=true", 1);
+    #[cfg(not(target_os = "macos"))]
+    let shell_js = SHELL_JS;
     format!(
         "<!doctype html><html style=\"background:{bg}\"><head><meta charset=utf-8>{NO_DNS_PREFETCH}\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' *; font-src * data:; img-src * data:; script-src 'unsafe-inline'; base-uri 'none'; frame-src 'self' about:; object-src 'none'; form-action 'none'\">\
-<style>html,body{{margin:0;padding:0;height:100%;overflow:hidden}}</style></head><body><script>{SHELL_JS}</script><script>{}</script></body></html>",
+<style>html,body{{margin:0;padding:0;height:100%;overflow:hidden}}</style></head><body><script>{shell_js}</script><script>{}</script></body></html>",
         crate::ui::body_menu::JS
     )
 }

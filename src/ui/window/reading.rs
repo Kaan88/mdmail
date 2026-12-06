@@ -316,6 +316,17 @@ impl Shell {
     /// Before the frame is drawn: a popup that just opened over the page takes its still first
     /// (`capture_child`, else WebView2's own picture), so the page can be parked under it.
     pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(target_os = "macos")]
+        if self.web.as_ref().is_some_and(MailWeb::process_failed) {
+            if let Some(web) = self.web.take() { web.forget(cx); }
+            self.reader.html = false;
+            self.reader.web_waiting = false;
+            self.rx.web_error = Some("WKWebView stopped while displaying this message.".into());
+            self.rx.place = None;
+            self.rx.preview = None;
+        }
+        #[cfg(target_os = "macos")]
+        self.retire_failed_card_views(cx);
         // the page is a native child: left in place it would hide a popup and take its pointer
         // Keep native pages from receiving a press intended to dismiss the Assistant settings.
         let open = self.popups().any() || self.ai_settings_popover_open() || self.file_drop.refusal.is_some();
@@ -329,10 +340,12 @@ impl Shell {
             && self.page_shows() == self.rx.parked_shows;
         self.rx.open_last = open;
         let covered = open || lingering;
+        let can_capture = cx.child_window_capabilities().synchronous_capture;
+        self.reader.web_placeholder = covered && !can_capture;
         let shown = self.rx.place == Some(Place::Shown);
         if covered && !self.rx.covered { self.rx.parked_shows = self.page_shows(); }
         if covered && !self.rx.covered && shown && self.reader.html {
-            let img = self.web.as_ref().and_then(|w| w.capture(cx));
+            let img = if can_capture { self.web.as_ref().and_then(|w| w.capture(cx)) } else { None };
             match img {
                 Some(i) => {
                     // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
@@ -342,12 +355,15 @@ impl Shell {
                     self.rx.capture = "capture_child (Parent): real pixels".into();
                 }
                 None => {
-                    self.rx.capture = "capture_child gave none: CapturePreview asked".into();
+                    self.rx.capture = if can_capture { "capture_child gave none: CapturePreview asked" } else { "native preview placeholder" }.into();
                     if let Some(n) = self.web.as_mut().and_then(|w| w.preview().ok()) { self.rx.preview = Some((n, Purpose::Cover)); }
                 }
             }
         }
-        if !covered && self.rx.covered && self.rx.shots.is_empty() { self.reader.show_still = false; }
+        if !covered && self.rx.covered && self.rx.shots.is_empty() {
+            self.reader.show_still = false;
+            if !can_capture && matches!(self.rx.preview, Some((_, Purpose::Cover))) { self.rx.preview = None; }
+        }
         let was = self.rx.covered;
         self.card_stills(cx, covered, was);
         self.rx.covered = covered;
@@ -375,7 +391,7 @@ impl Shell {
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), self.rx.covered);
         // During an Assistant resize, keep the reader's existing order while it moves.
         // Reveal remains in effect when the drag ends and for other native children.
-        if self.ai.dragging_width() && self.rx.place == Some(Place::Shown) && place == Place::Shown {
+        if cx.child_window_capabilities().reveal && self.ai.dragging_width() && self.rx.place == Some(Place::Shown) && place == Place::Shown {
             w.keep_order_this_frame(cx);
         }
         w.place(cx, slot.unwrap_or_default(), place);

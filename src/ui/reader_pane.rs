@@ -565,6 +565,8 @@ pub struct Reader {
     /// The page's picture, drawn in the slot while the view is parked (a popup, a screenshot).
     pub still: Option<(u32, u32, Vec<u8>)>,
     pub show_still: bool,
+    /// A covered native child with no synchronous capture.
+    pub web_placeholder: bool,
     /// The page is not on screen yet (loading): the slot says so.
     pub web_waiting: bool,
     /// The body's skeleton phase while it shows (`window/motion.rs`: a load shows one only once
@@ -626,6 +628,7 @@ impl Reader {
             scroll_from: None,
             still: None,
             show_still: false,
+            web_placeholder: false,
             web_waiting: false,
             skeleton: None,
         }
@@ -1818,11 +1821,14 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // the page's still while the view is parked (a popup over it, a screenshot)
     if let (true, Some(slot), Some((iw, ih, px))) = (web && rd.show_still, rd.geo.web, rd.still.as_ref()) {
         p.image(px, *iw, *ih, slot, 0.0, 1.0);
+    } else if let (true, Some(slot)) = (web && rd.web_placeholder, rd.geo.web) {
+        p.text_center(Face::Ui, 13.0, slot, "HTML message", pal.muted);
     }
     // and the other cards' pages
     if rd.card_stills {
         for cs in &rd.card_slots {
             if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { p.image(px, *iw, *ih, cs.slot, 0.0, 1.0); }
+            else if rd.web_placeholder { p.text_center(Face::Ui, 13.0, cs.slot, "HTML message", pal.muted); }
         }
     }
     p.restore(clip);
