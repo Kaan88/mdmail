@@ -43,7 +43,7 @@ def open_startup_gate(app, gate):
     raise RuntimeError("The primary never entered startup recovery")
 
 
-def check_web_reader(app, port, scratch, *, enabled=True):
+def check_web_reader(app, port, scratch, *, enabled=True, macos=False):
     if send(port, "composer close") != "ok":
         raise RuntimeError("Could not close the handoff draft")
     wait_for_state(app, port, lambda s: s.get("composer") is None, "the closed handoff draft")
@@ -69,6 +69,20 @@ def check_web_reader(app, port, scratch, *, enabled=True):
                 and web["seq"] > 0 and web["page_h"] and web["place"] == "Shown")
 
     wait_for_state(app, port, reader_shown, "a measured HTML message in its native child slot", command="reader")
+    if macos:
+        if send(port, "ctx at 8 100") != "ok":
+            raise RuntimeError("Could not open the context menu outside the reader")
+        wait_for_state(app, port, lambda s: s.get("menu_rect") is not None,
+                       "the laid-out context menu", command="reader")
+        for _ in range(5):
+            state = json.loads(send(port, "reader"))
+            mx, _, mw, _ = state["menu_rect"]
+            if mx + mw > state["web"]["slot"][0] or not reader_shown(state) or state["web"]["covered"]:
+                raise RuntimeError(f"The non-overlapping menu disturbed the web view: {state['web']}")
+            time.sleep(0.05)
+        send(port, "key Escape")
+        wait_for_state(app, port, lambda s: s["menu"] is None, "the dismissed context menu", command="reader")
+        print("The macOS HTML reader stayed shown under a non-overlapping context menu.")
     if not send(port, "code-preview packaged smoke overlay").startswith("ok open=true"):
         raise RuntimeError("Could not open the reader overlay")
     wait_for_state(app, port, lambda s: s["web"]["place"] == "Parked", "the parked web view", command="reader")
@@ -196,7 +210,9 @@ def check_cli_handoff(binary, env, macos, *, web=True):
                     raise RuntimeError("A duplicate login launch showed the window")
                 relaunch()
                 wait_for_state(app, port, lambda s: s.get("hidden") is False, "the window shown by a relaunch", command="desk")
-                check_web_reader(app, port, scratch, enabled=web)
+                if macos:
+                    check_mac_chrome(app, port)
+                check_web_reader(app, port, scratch, enabled=web, macos=macos)
                 if web:
                     check_file_preview(app, port, scratch, macos=macos)
                 if send(port, "tray quit") != "ok" or app.wait(timeout=20) != 0:
@@ -204,6 +220,20 @@ def check_cli_handoff(binary, env, macos, *, web=True):
             finally:
                 if app.poll() is None:
                     app.kill()
+
+
+def check_mac_chrome(app, port):
+    wait_for_state(app, port, lambda s: s["title_inset"] > 0 and not s["fullscreen"],
+                   "the windowed traffic-light inset", command="window chrome")
+    if send(port, "window fullscreen") != "ok":
+        raise RuntimeError("Could not enter macOS full screen")
+    wait_for_state(app, port, lambda s: s["fullscreen"] and s["title_inset"] == 0,
+                   "the full-screen title without traffic lights", command="window chrome")
+    if send(port, "window exit-fullscreen") != "ok":
+        raise RuntimeError("Could not exit macOS full screen")
+    wait_for_state(app, port, lambda s: s["title_inset"] > 0 and not s["fullscreen"],
+                   "the restored traffic-light inset", command="window chrome")
+    print("The macOS title inset followed the transition into and out of full screen.")
 
 
 def check_mac_links(app, port, bundle):

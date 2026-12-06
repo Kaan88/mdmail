@@ -129,6 +129,21 @@ fn image(unread: i64) -> Option<Image> {
     Image::new(32, 32, icon::render(&icon::app_svg(n), 32)?)
 }
 
+#[cfg(target_os = "macos")]
+fn template_images(unread: bool) -> Vec<Image> {
+    // The unread dot sits just above the shortened envelope's top-right corner.
+    let svg = if unread {
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
+        <path d="M12 5H3v10h12V8M3 5l6 5 3-2.5" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/>
+        <circle cx="15" cy="4.5" r="1.65" fill="black"/></svg>"#
+    } else {
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">
+        <rect x="3" y="5" width="12" height="10" rx="1" fill="none" stroke="black" stroke-width="1.4"/>
+        <path d="m3.5 6 5.5 4.5L14.5 6" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/></svg>"#
+    };
+    [18, 36].into_iter().filter_map(|size| Image::new(size, size, icon::render(svg, size)?)).collect()
+}
+
 /// The tray icon and badge, and what the window knows about being closed to the tray.
 #[derive(Default)]
 pub struct Desk {
@@ -166,6 +181,8 @@ impl Desk {
         let Some(img) = image(0) else { return };
         match Tray::new_within(&Identity { name: "mdmail", id: "mdmail" }, &img, wake, TRAY_WAIT) {
             Ok(mut t) => {
+                #[cfg(target_os = "macos")]
+                if let Err(e) = t.set_template_icon(&template_images(false)) { self.note(format!("tray template: {e}")); }
                 if let Err(e) = t.set_menu(&menu()) { self.note(format!("tray menu: {e}")); }
                 self.tray = Some(t);
                 self.count = None;
@@ -182,6 +199,8 @@ impl Desk {
     /// The unread count on the tray icon, its tooltip and the taskbar button `hwnd`.
     pub fn set_count(&mut self, n: i64, hwnd: Option<isize>) {
         if self.count == Some(n) { return; }
+        #[cfg(target_os = "macos")]
+        let template_changed = self.count.map(|last| last > 0) != Some(n > 0);
         self.count = Some(n);
         self.tooltip = desktop::tooltip(n);
         self.note(format!("badge {n}"));
@@ -189,6 +208,9 @@ impl Desk {
         #[cfg(target_os = "macos")]
         crate::platform::macos::set_badge(n);
         if let Some(t) = self.tray.as_mut() {
+            #[cfg(target_os = "macos")]
+            if template_changed { let _ = t.set_template_icon(&template_images(n > 0)); }
+            #[cfg(not(target_os = "macos"))]
             if let Some(img) = image(n) { let _ = t.set_icon(&img); }
             let _ = t.set_tooltip(&self.tooltip);
         }
@@ -208,6 +230,23 @@ mod tests {
     use notify::{Activation, MailRef};
 
     fn act(action: &str, context: &str) -> ToastDo { toast_do(&Activation { action: action.into(), context: context.into() }) }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn menu_bar_templates_have_two_scales_and_a_separate_unread_dot() {
+        let plain = template_images(false);
+        let unread = template_images(true);
+        assert_eq!(plain.len(), 2);
+        assert_eq!(unread.len(), 2);
+        for ((plain, unread), size) in plain.iter().zip(&unread).zip([18, 36]) {
+            assert_eq!((plain.width, plain.height), (size, size));
+            assert_eq!((unread.width, unread.height), (plain.width, plain.width));
+            assert!(unread.rgba.chunks_exact(4).all(|pixel| pixel[..3] == [0, 0, 0]));
+            let scale = plain.width / 18;
+            assert_eq!(plain.pixel(15 * scale, 3 * scale).unwrap()[3], 0);
+            assert!(unread.pixel(15 * scale, 3 * scale).unwrap()[3] > 0);
+        }
+    }
 
     #[test]
     fn the_badge_counts_other_accounts_only_when_asked() {

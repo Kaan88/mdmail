@@ -433,6 +433,10 @@ impl Shell {
         self.view == RailItem::Files && self.files.preview.is_some()
     }
 
+    #[cfg(target_os = "macos")]
+    fn files_preview_covered(&self, slot: Rect) -> bool { self.rx.web_cover.covers(slot) }
+
+    #[cfg(not(target_os = "macos"))]
     fn files_preview_covered(&self, slot: Rect) -> bool {
         let popups = self.popups();
         // parked last frame and a popup that closed still fades out (`rx.covered`, see

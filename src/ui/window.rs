@@ -69,7 +69,9 @@ use super::timers::{refresh_for, Change, Timer, Timers};
 use super::{background, demo, icons, post, shot, skeleton, states, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
-use mdshared_ui::chrome::{self, WinButton};
+use mdshared_ui::chrome::WinButton;
+#[cfg(not(target_os = "macos"))]
+use mdshared_ui::chrome;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::cursor::Cursor;
 use mdshared_ui::focus::{self, Focus};
@@ -588,7 +590,11 @@ impl Shell {
 
     fn base_frame(&self, cx: &Cx<'_, Msg>) -> Frame {
         let (w, h) = layout::client_size(cx.window(), cx.size());
-        layout::frame(w, h, &self.m, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open))
+        #[cfg(target_os = "macos")]
+        let metrics = Metrics { mark_w: self.m.mark_w + crate::platform::macos::title_inset(cx.window()), ..self.m };
+        #[cfg(not(target_os = "macos"))]
+        let metrics = self.m;
+        layout::frame(w, h, &metrics, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open))
     }
 
     fn assistant_other_min(&self) -> f32 {
@@ -889,6 +895,11 @@ impl Shell {
         let (w, h) = cx.size();
         self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
+        // Field controls place their edit menus as they draw them.
+        #[cfg(target_os = "macos")]
+        if self.popups().field_menu && self.mac_web_overlays(p, w, h) != self.rx.web_cover {
+            cx.request_redraw_all();
+        }
     }
 
     fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
@@ -2293,6 +2304,7 @@ impl Shell {
     fn target(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<Target> {
         let (w, _) = cx.size();
         let f = self.frame(cx);
+        #[cfg(not(target_os = "macos"))]
         for (n, b) in [(0, WinButton::Close), (1, WinButton::Max), (2, WinButton::Min)] {
             if layout::caption(w, n).contains(x, y) { return Some(Target::Caption(b)); }
         }
@@ -3873,8 +3885,12 @@ impl Shell {
         p.fill(f.title, pal.title);
         self.search.set_placeholder(self.search_hint());
         cx.frost(p, f.title);
-        p.icon(icons::MAIL, m.mark_icon, 22.0, f.title.cy(), pal.accent);
-        p.text(Face::Semibold, m.mark_text, 38.0, f.title.cy(), "mdmail", pal.text, m.mark_w - 44.0);
+        #[cfg(target_os = "macos")]
+        let inset = crate::platform::macos::title_inset(cx.window());
+        #[cfg(not(target_os = "macos"))]
+        let inset = 0.0;
+        p.icon(icons::MAIL, m.mark_icon, inset + 22.0, f.title.cy(), pal.accent);
+        p.text(Face::Semibold, m.mark_text, inset + 38.0, f.title.cy(), "mdmail", pal.text, m.mark_w - 44.0);
         if let Some(r) = f.search {
             let look = field::Look {
                 // a background (automation) window never has the keyboard but is drawn as if it had
@@ -3892,15 +3908,18 @@ impl Shell {
                 p.text_center(Face::Ui, m.text_small, k, "/", pal.muted);
             }
         }
-        let w = f.title.w;
-        for (n, b) in [(0, WinButton::Close), (1, WinButton::Max), (2, WinButton::Min)] {
-            let t = Some(Target::Caption(b));
-            chrome::draw_win_button(p, &pal, b, layout::caption(w, n), cx.maximized(), self.hover == t, self.pressed == t);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let w = f.title.w;
+            for (n, b) in [(0, WinButton::Close), (1, WinButton::Max), (2, WinButton::Min)] {
+                let t = Some(Target::Caption(b));
+                chrome::draw_win_button(p, &pal, b, layout::caption(w, n), cx.maximized(), self.hover == t, self.pressed == t);
+            }
+            // snap layouts over the maximize button, less the resize band at the top
+            let mut max = layout::caption(w, 1);
+            if !cx.maximized() { max.y += mdshared_ui::window::EDGE; max.h -= mdshared_ui::window::EDGE; }
+            cx.set_maximize_button(Some(max));
         }
-        // snap layouts over the maximize button, less the resize band at the top
-        let mut max = layout::caption(w, 1);
-        if !cx.maximized() { max.y += mdshared_ui::window::EDGE; max.h -= mdshared_ui::window::EDGE; }
-        cx.set_maximize_button(Some(max));
     }
 
     fn button_fill(&self, p: &mut Painter, r: Rect, t: Target, on: bool) {
@@ -5235,9 +5254,14 @@ impl App for Shell {
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
         self.update_card_page_intents(cx.child_window_capabilities().embedding);
+        let (w, h) = layout::client_size(cx.window(), cx.size());
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
+            self.mac_web_cover(p, w, h);
+        }
         self.web_before_draw(cx);
         self.files_before_draw(cx);
-        let (w, h) = layout::client_size(cx.window(), cx.size());
         self.refresh_reader_seen_menu();
         // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
         // and the spinner then move nothing (the toolkit's animator is told once a frame)
@@ -5252,6 +5276,7 @@ impl App for Shell {
         self.ai_hide_unplaced(cx, &f);
         let pal = self.col.pal;
         // an open menu stands where this frame draws it before the motion reads its bounds
+        #[cfg(not(target_os = "macos"))]
         if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
         // what changed since the last frame is saved to blend from, before this one draws
         self.motion_begin(cx, p, &f);

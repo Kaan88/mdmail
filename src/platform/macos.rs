@@ -1,5 +1,6 @@
 //! AppKit and system services used by the macOS desktop.
 use std::ffi::{c_char, CStr, CString};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,7 @@ const AGENT_ID: &str = "com.kaan88.mdmail";
 extern "C" {
     fn mdmail_macos_initialize(notifications: bool);
     fn mdmail_macos_notify(json: *const c_char);
+    fn mdmail_macos_title_inset(view: *const std::ffi::c_void) -> f64;
     fn mdmail_macos_badge(unread: i64);
     fn mdmail_macos_default_handler(calendar: bool) -> bool;
     fn mdmail_macos_is_bundled() -> bool;
@@ -18,6 +20,28 @@ extern "C" {
         profile: *const c_char,
     ) -> bool;
     fn mdmail_macos_proxy(url: *const c_char) -> *mut c_char;
+}
+
+pub(crate) fn title_inset(window: &winit::window::Window) -> f32 {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else { return 0.0 };
+    let RawWindowHandle::AppKit(view) = handle.as_raw() else { return 0.0 };
+    // The AppKit window handle borrows a live NSView on the UI thread.
+    unsafe { mdmail_macos_title_inset(view.ns_view.as_ptr()) as f32 }
+}
+
+#[no_mangle]
+extern "C" fn mdmail_macos_notification_log(message: *const c_char) {
+    // The bridge passes a non-null UTF-8 NSString held until this call returns.
+    let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    let line = format!("{} notifications: {message}", chrono::Local::now().to_rfc3339());
+    eprintln!("{line}");
+    let dir = crate::config_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("notifications.log")) {
+            let _ = log.write_all(format!("{line}\n").as_bytes());
+        }
+    }
 }
 
 /// Called on the main thread before winit creates its event loop.

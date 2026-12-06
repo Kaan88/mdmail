@@ -554,6 +554,11 @@ impl Page {
     /// question, or the move target list. Its menus are the window's.
     pub fn popup_open(&self) -> bool { self.edit.is_some() }
 
+    #[cfg(target_os = "macos")]
+    pub fn edit_menu_rect(&self) -> Option<Rect> {
+        self.edit.as_ref().and_then(|_| self.edit_in.edit_menu_bounds())
+    }
+
     pub fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
         let (h, r) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
         self.tip_for(h, *r)

@@ -3,6 +3,7 @@
 #import <CoreServices/CoreServices.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,12 +11,54 @@
 extern bool mdmail_receive_link(const char *value);
 extern bool mdmail_reopen_window(void);
 extern void mdmail_receive_notification(const char *action, const char *context, const char *profile, const char *reminder);
+extern void mdmail_macos_notification_log(const char *message);
 
 static NSString *const BundleID = @"com.kaan88.mdmail";
 static NSString *const CalendarType = @"com.apple.ical.ics";
 
 static bool packaged(void) {
     return [NSBundle.mainBundle.bundleIdentifier isEqualToString:BundleID];
+}
+
+static void notificationLog(NSString *message) {
+    mdmail_macos_notification_log(message.UTF8String);
+}
+
+static void notificationError(NSString *operation, NSError *error) {
+    notificationLog([NSString stringWithFormat:@"%@ failed (%@ %ld)", operation, error.domain, (long)error.code]);
+}
+
+static void authorize(UNUserNotificationCenter *center, BOOL diagnostics, void (^ready)(void)) {
+    [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        if (diagnostics) {
+            notificationLog([NSString stringWithFormat:@"authorization=%ld alert=%ld notificationCenter=%ld sound=%ld",
+                (long)settings.authorizationStatus, (long)settings.alertSetting,
+                (long)settings.notificationCenterSetting, (long)settings.soundSetting]);
+        }
+        switch (settings.authorizationStatus) {
+            case UNAuthorizationStatusNotDetermined:
+                notificationLog(@"requesting alert and sound authorization");
+                [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                    completionHandler:^(BOOL granted, NSError *error) {
+                        if (error) notificationError(@"authorization request", error);
+                        else notificationLog(granted ? @"authorization granted" : @"authorization declined");
+                        if (granted && ready) ready();
+                    }];
+                break;
+            case UNAuthorizationStatusDenied:
+                notificationLog(@"authorization denied in System Settings > Notifications");
+                break;
+            default:
+                if (ready) ready();
+                break;
+        }
+    }];
+}
+
+static void deliver(UNUserNotificationCenter *center, UNNotificationRequest *request) {
+    [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+        if (error) notificationError(@"notification submission", error);
+    }];
 }
 
 static void openURLs(__unused id delegate, __unused SEL selector,
@@ -67,6 +110,8 @@ static BOOL reopen(__unused id delegate, __unused SEL selector,
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
  willPresentNotification:(UNNotification *)notification
  withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
+    static dispatch_once_t presented;
+    dispatch_once(&presented, ^{ notificationLog(@"received foreground presentation callback"); });
     UNNotificationPresentationOptions options = UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList;
     if (notification.request.content.sound) options |= UNNotificationPresentationOptionSound;
     done(options);
@@ -91,10 +136,16 @@ static BOOL reopen(__unused id delegate, __unused SEL selector,
 void mdmail_macos_initialize(bool notifications) {
     @autoreleasepool {
         [MDMailApplication sharedApplication];
+        if (notifications && !packaged()) notificationLog(@"unavailable outside the packaged app (expected bundle ID com.kaan88.mdmail)");
         if (notifications && packaged()) {
             static MDMailNotifications *delegate;
             delegate = [MDMailNotifications new];
-            UNUserNotificationCenter.currentNotificationCenter.delegate = delegate;
+            UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+            center.delegate = delegate;
+            [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidFinishLaunchingNotification
+                object:NSApp queue:nil usingBlock:^(__unused NSNotification *notice) {
+                    authorize(center, YES, nil);
+                }];
         }
     }
 }
@@ -104,7 +155,10 @@ void mdmail_macos_notify(const char *json) {
         if (!packaged()) return;
         NSData *bytes = [NSData dataWithBytes:json length:strlen(json)];
         NSDictionary *note = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:NULL];
-        if (!note) return;
+        if (!note) {
+            notificationLog(@"could not decode notification request");
+            return;
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
             UNMutableNotificationContent *content = [UNMutableNotificationContent new];
@@ -131,11 +185,9 @@ void mdmail_macos_notify(const char *json) {
             }
             NSString *identifier = [@[note[@"profile"], note[@"group"], note[@"id"]] componentsJoinedByString:@"|"];
             UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:nil];
-            [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
-                completionHandler:^(BOOL allowed, __unused NSError *error) {
-                    if (!allowed) return;
+            authorize(center, NO, ^{
                     if (!category) {
-                        [center addNotificationRequest:request withCompletionHandler:nil];
+                        deliver(center, request);
                         return;
                     }
                     [center getNotificationCategoriesWithCompletionHandler:^(NSSet<UNNotificationCategory *> *registered) {
@@ -147,11 +199,27 @@ void mdmail_macos_notify(const char *json) {
                             }
                             categories[category.identifier] = category;
                             [center setNotificationCategories:[NSSet setWithArray:categories.allValues]];
-                            [center addNotificationRequest:request withCompletionHandler:nil];
+                            deliver(center, request);
                         });
                     }];
-                }];
+                });
         });
+    }
+}
+
+double mdmail_macos_title_inset(const void *nativeView) {
+    @autoreleasepool {
+        NSView *view = (__bridge NSView *)nativeView;
+        NSWindow *window = view.window;
+        if (window.styleMask & NSWindowStyleMaskFullScreen) return 0;
+        CGFloat right = 0;
+        for (NSNumber *kind in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)]) {
+            NSButton *button = [window standardWindowButton:kind.unsignedIntegerValue];
+            if (!button || [button isHiddenOrHasHiddenAncestor]) continue;
+            NSRect bounds = [view convertRect:[button convertRect:button.bounds toView:nil] fromView:nil];
+            right = MAX(right, NSMaxX(bounds) - NSMinX(view.bounds));
+        }
+        return right > 0 ? ceil(right) + 8 : 0;
     }
 }
 

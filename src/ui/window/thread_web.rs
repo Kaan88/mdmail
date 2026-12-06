@@ -1171,12 +1171,15 @@ impl Shell {
         if on && conv { self.card_pages(cx); self.spare_card_web(cx); }
         // no conversation: the pages are blanked and freed (nothing of theirs keeps running)
         if !conv { self.release_card_pages(); }
-        let covered = self.rx.covered;
         for w in self.rx.cards.webs.iter_mut() {
             let slot = if on { w.owner.as_ref().and_then(|o| self.reader.card_slots.iter().find(|s| &s.id == o)) } else { None };
             let place = match (slot, &w.owner) {
                 (Some(s), Some(_)) => {
                     if (s.top - w.at).abs() >= 0.5 { w.web.at(s.top); w.at = s.top; }
+                    #[cfg(not(target_os = "macos"))]
+                    let covered = self.rx.covered;
+                    #[cfg(target_os = "macos")]
+                    let covered = self.rx.web_cover.covers(s.slot);
                     let p = webview::placement(s.slot, true, covered);
                     w.web.place(cx, s.slot, p);
                     p
@@ -1209,6 +1212,7 @@ impl Shell {
 
     /// A popup just opened over the card pages: each takes its still first (as the open
     /// message's page does), so it can be parked under the popup. `gone`: the popup went.
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn card_stills(&mut self, cx: &mut Cx<'_, Msg>, now_covered: bool, was_covered: bool) {
         if now_covered && !was_covered {
             for w in &self.rx.cards.webs {
