@@ -1047,10 +1047,16 @@ fn disabled() -> bool {
 /// takes its snapshot. If Files fails, Inbox sync resumes without changing either switch.
 pub(crate) struct Handoff { _writes: std::sync::MutexGuard<'static, ()> }
 
-pub(crate) fn begin_handoff() -> Handoff {
-    flush();
+pub(crate) fn begin_handoff(client: &Client) -> Result<Handoff, String> {
     wait_flushes(std::time::Duration::from_secs(10));
-    pause_inbox()
+    if let Some(active) = pending_push() {
+        push_as_checked(&active, true).map_err(|error| format!("Could not send pending Inbox settings before migration: {error}"))?;
+    }
+    let handoff = pause_inbox();
+    if handoff.has_pending(client) {
+        return Err("Inbox settings still have unsent changes. Sync them before retrying Files migration.".into());
+    }
+    Ok(handoff)
 }
 
 fn pause_inbox() -> Handoff {
@@ -1060,6 +1066,18 @@ fn pause_inbox() -> Handoff {
 }
 
 impl Handoff {
+    pub(crate) fn has_pending(&self, client: &Client) -> bool {
+        let target = client.account_scope();
+        let keep = keep_cross();
+        with_state(|st| {
+            let relevant = |owner: &str| owner == target || st.active.as_deref() == Some(owner);
+            let dirty = |key: &str| journal_key(key) && publishable(key, keep);
+            (st.owner.as_deref().is_some_and(relevant) && st.dirty.keys().any(|key| dirty(key)))
+                || st.pending.iter().any(|(owner, saved)| relevant(owner)
+                    && saved["dirty"].as_object().is_some_and(|keys| keys.keys().any(|key| dirty(key))))
+        })
+    }
+
     pub(crate) fn complete(&self) -> bool {
         crate::settings::Settings::put(FILES_MIGRATED, Some(json!(true)));
         crate::settings::Settings::flush_checked()
@@ -1380,9 +1398,15 @@ fn push_now() {
 /// Push to `a` (one push at a time). `check_gen`: only while `a` is still the account signed in
 /// (a flush of the account being left goes regardless; the owner check still holds).
 fn push_as(a: &Active, check_gen: bool) {
-    if disabled() { return; }
+    if push_as_checked(a, check_gen) == Ok(true) && crate::settings::bool_pref(crate::device_sync::ENABLED, false) {
+        crate::device_sync::changed();
+    }
+}
+
+fn push_as_checked(a: &Active, check_gen: bool) -> Result<bool, String> {
+    if disabled() { return Ok(false); }
     let _one = PUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    if disabled() || (check_gen && !current(a.gen)) { return; }
+    if disabled() || (check_gen && !current(a.gen)) { return Ok(false); }
     let keep = keep_cross();
     let gen = a.gen;
     let mut redraw = false;
@@ -1406,7 +1430,8 @@ fn push_as(a: &Active, check_gen: bool) {
     let res = push_core(&a.client, &a.owner, &a.acct, keep, &now_ms, &mut access);
     if redraw { applied(); }
     // a failed write keeps the changes marked: the next change or sign-in sends them
-    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = res.err();
+    *LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = res.as_ref().err().cloned();
+    res
 }
 
 #[cfg(test)]
@@ -2177,7 +2202,7 @@ mod tests {
     /// computers write right after each of our reads (one per read, as long as there are any),
     /// and what Mailbox/get of the metadata answers (None: the usual).
     #[derive(Default)]
-    struct Srv { meta: Value, n: u64, others: Vec<Value>, get: Option<Value> }
+    struct Srv { meta: Value, n: u64, others: Vec<Value>, get: Option<Value>, refuse_write: bool }
 
     fn fake(caps: &[&str], srv: Srv, log: &Log) -> (Client, Arc<Mutex<Srv>>) {
         let (log, srv) = (log.clone(), Arc::new(Mutex::new(srv)));
@@ -2200,6 +2225,7 @@ mod tests {
                     }
                     "Mailbox/get" => json!({"state": format!("s{}", s.n), "list": [{"id": "in1", "role": "inbox", "name": "Inbox"}]}),
                     "Mailbox/set" => {
+                        if s.refuse_write { return json!(["error", {"type": "forbidden"}, c[2]]); }
                         if a.get("ifInState").is_some_and(|x| *x != json!(format!("s{}", s.n))) {
                             return json!(["error", {"type": "stateMismatch"}, c[2]]);
                         }
@@ -2526,15 +2552,26 @@ mod tests {
         let Remote::Blob { settings, .. } = decode(&server.lock().unwrap().meta) else { panic!("Inbox blob expected") };
         assert_eq!(settings["theme"], "light");
 
+        prefs.remember("theme", json!("dark"));
+        crate::settings::sync_saved(&prefs.prefs);
         prefs.remember(crate::device_sync::ENABLED, json!(true));
-        let handoff = begin_handoff();
+        server.lock().unwrap().refuse_write = true;
+        assert!(matches!(begin_handoff(&active.client), Err(error) if error.contains("pending Inbox settings")));
+        assert!(!disabled() && !migrated());
+        assert_eq!(Settings::load().prefs["theme"], "dark");
+        assert!(with_state(|state| state.dirty.contains_key("theme")));
+        let Remote::Blob { settings, .. } = fetch(&active.client).unwrap().remote else { panic!("Inbox remains readable") };
+        assert_eq!(settings["theme"], "light", "failed writes leave a stale but readable Inbox copy");
+
+        server.lock().unwrap().refuse_write = false;
+        let handoff = begin_handoff(&active.client).unwrap();
         let Remote::Blob { settings, .. } = fetch(&active.client).unwrap().remote else { panic!("migration source expected") };
-        assert_eq!(settings["theme"], "light");
+        assert_eq!(settings["theme"], "dark", "migration can only import after the pending edit reaches the Inbox");
         assert!(handoff.complete());
         drop(handoff);
         let mut prefs = Settings::load();
         prefs.remember(crate::device_sync::ENABLED, json!(false));
-        prefs.remember("theme", json!("dark"));
+        prefs.remember("theme", json!("light"));
         let request_count = log.lock().unwrap().len();
         crate::settings::sync_saved(&prefs.prefs);
         push_now();

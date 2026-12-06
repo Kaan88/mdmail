@@ -21,6 +21,8 @@ const FORMAT: u32 = 1;
 type Values = BTreeMap<String, Value>;
 type Items = BTreeMap<String, Record>;
 type Blocks<T> = BTreeMap<String, BTreeMap<String, T>>;
+// A local-only checkpoint entry. Search item IDs use URL-safe Base64 and cannot contain '$'.
+const SEARCH_ORDER: &str = "$order";
 
 /// UTC milliseconds, then a random installation ID as a deterministic tie breaker.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -119,6 +121,19 @@ pub(crate) fn lock_files() -> std::sync::MutexGuard<'static, ()> {
 }
 
 impl Checkpoint {
+    fn reconcile_landing(
+        &mut self,
+        block: &str,
+        current: impl FnOnce() -> BTreeMap<String, String>,
+    ) {
+        if let Some(target) = self.landing.remove(block) {
+            if current() == target {
+                self.applied.insert(block.into(), target);
+                self.pending.remove(block);
+            }
+        }
+    }
+
     fn edits(
         &mut self,
         block: &str,
@@ -126,21 +141,82 @@ impl Checkpoint {
         stamp: &Stamp,
         hash: &dyn Fn(&Value) -> String,
     ) -> Items {
-        if let Some(target) = self.landing.remove(block) {
-            let hashes: BTreeMap<_, _> = current
+        self.reconcile_landing(block, || {
+            current
                 .iter()
                 .map(|(key, value)| (key.clone(), hash(value)))
-                .collect();
-            if hashes == target {
-                self.applied.insert(block.into(), hashes);
-                self.pending.remove(block);
+                .collect()
+        });
+        let records = difference(current, self.applied.get(block), stamp, hash);
+        self.remember_edits(block, records, |_, value| hash(value))
+    }
+
+    fn search_edits(
+        &mut self,
+        block: &str,
+        current: &Values,
+        order: &[String],
+        stamp: &Stamp,
+    ) -> Items {
+        self.reconcile_landing(block, || search_hashes(current, order));
+        let mut baseline = self.applied.get(block).cloned();
+        let previous_order: Option<Vec<String>> = baseline
+            .as_mut()
+            .and_then(|before| before.remove(SEARCH_ORDER))
+            .and_then(|encoded| serde_json::from_str(&encoded).ok());
+        let mut records = difference(current, baseline.as_ref(), stamp, &value_digest);
+        if let Some(previous) = &previous_order {
+            // Local searches move to the front. Walk backwards through the suffix whose items
+            // kept their relative order. Removing an item alone never promotes another query.
+            let mut before = previous.len();
+            let retained = order
+                .iter()
+                .rev()
+                .take_while(|id| {
+                    if let Some(index) = previous[..before].iter().position(|old| old == *id) {
+                        before = index;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .count();
+            for id in order.iter().take(order.len() - retained) {
+                records.entry(id.clone()).or_insert_with(|| Record {
+                    stamp: stamp.clone(),
+                    value: current.get(id).cloned(),
+                });
             }
         }
-        let mut records = difference(current, self.applied.get(block), stamp, hash);
+        for (rank, id) in order.iter().enumerate() {
+            if let Some(record) = records.get_mut(id) {
+                let rank = rank as i64;
+                record.stamp = if baseline.is_none() {
+                    Stamp(-1 - rank, stamp.1.clone())
+                } else {
+                    Stamp(
+                        stamp.0.saturating_add(order.len() as i64 - 1 - rank),
+                        stamp.1.clone(),
+                    )
+                };
+            }
+        }
+        self.remember_edits(block, records, |id, value| {
+            let rank = order.iter().position(|item| item == id);
+            value_digest(&serde_json::json!([value, rank]))
+        })
+    }
+
+    fn remember_edits(
+        &mut self,
+        block: &str,
+        mut records: Items,
+        hash: impl Fn(&str, &Value) -> String,
+    ) -> Items {
         let pending = self.pending.entry(block.into()).or_default();
         pending.retain(|key, _| records.contains_key(key));
         for (key, record) in &mut records {
-            let fingerprint = record.value.as_ref().map(hash);
+            let fingerprint = record.value.as_ref().map(|value| hash(key, value));
             let entry = pending.entry(key.clone()).or_insert_with(|| Pending {
                 fingerprint: fingerprint.clone(),
                 stamp: record.stamp.clone(),
@@ -157,10 +233,21 @@ impl Checkpoint {
     }
 }
 
+fn search_hashes(current: &Values, order: &[String]) -> BTreeMap<String, String> {
+    let mut hashes: BTreeMap<_, _> = current
+        .iter()
+        .map(|(key, value)| (key.clone(), value_digest(value)))
+        .collect();
+    hashes.insert(SEARCH_ORDER.into(), serde_json::json!(order).to_string());
+    hashes
+}
+
 fn merge_items(remote: &mut Items, local: &Items) {
     for (key, record) in local {
         if remote.get(key).is_none_or(|current| {
-            record.stamp > current.stamp
+            // Negative timestamps are ranks for previously unsynced local search lists.
+            // They seed absent items without superseding an established revision.
+            (record.stamp.0 >= 0 && record.stamp > current.stamp)
                 || (record.stamp == current.stamp && record.value.is_none())
         }) {
             remote.insert(key.clone(), record.clone());

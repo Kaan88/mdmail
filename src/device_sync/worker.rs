@@ -521,7 +521,9 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
     if !is_selected(client) {
         return Err("The sync account changed.".into());
     }
-    let handoff = (!crate::settings_sync::migrated()).then(crate::settings_sync::begin_handoff);
+    let handoff = (!crate::settings_sync::migrated())
+        .then(|| crate::settings_sync::begin_handoff(client))
+        .transpose()?;
     let dir = crate::login_data_dir(client.login_key())
         .ok_or("The sync account has no local data folder.")?;
     let path = dir.join("device-sync-checkpoint.json");
@@ -539,12 +541,19 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
     let snapshot = local::Snapshot::read(client)?;
     let mut edits = Blocks::new();
     for (block, values) in &snapshot.values {
-        let edited = checkpoint.edits(block, values, &stamp, &value_digest);
+        let edited = match snapshot.search_order(block) {
+            Some(order) => checkpoint.search_edits(block, values, &order, &stamp),
+            None => checkpoint.edits(block, values, &stamp, &value_digest),
+        };
         if !edited.is_empty() {
             edits.insert(block.clone(), edited);
         }
     }
-    checkpoint.clock = stamp.0;
+    checkpoint.clock = edits
+        .values()
+        .flat_map(|items| items.values())
+        .map(|record| record.stamp.0)
+        .fold(stamp.0, i64::max);
     write_checkpoint(&path, &checkpoint)?;
     if !keys_allowed && operation.is_some() {
         return Err(
@@ -634,6 +643,9 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         let current = || {
             let current = Settings::load();
             is_selected(client)
+                && handoff
+                    .as_ref()
+                    .is_none_or(|handoff| !handoff.has_pending(client))
                 && super::SECTIONS.iter().all(|(section, _)| {
                     local::blocked(&current, section) == local::blocked(&prefs, section)
                 })
@@ -644,11 +656,9 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         if (content_changed || elapsed) && !remote::write(client, &copy, &merged, current)? {
             continue;
         }
-        if let Some(handoff) = &handoff {
-            if !handoff.complete() {
-                return Err("Could not save the Inbox sync migration locally.".into());
-            }
-        }
+        // An edit made while the first copy was being uploaded is newer than the snapshot.
+        // If local apply skips that block, its next diff still has a baseline to compare with.
+        snapshot.record_first_contact(&mut checkpoint.applied);
         checkpoint.landing.extend(snapshot.landing(&merged.items));
         if let Some(plan) = &key_plan {
             let hashes = plan
@@ -664,6 +674,11 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             checkpoint.landing.insert(KEY_BLOCK.into(), hashes);
         }
         write_checkpoint(&path, &checkpoint)?;
+        if let Some(handoff) = &handoff {
+            if !handoff.complete() {
+                return Err("Could not save the Inbox sync migration locally.".into());
+            }
+        }
         if let Some(pass) = key_plan.as_ref().and_then(|plan| plan.remember) {
             if !secrets::set(&pass_slot, pass) {
                 key_error =

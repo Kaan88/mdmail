@@ -243,6 +243,16 @@ fn recent_search_ids(items: &Items) -> Vec<String> {
     active.into_iter().map(|(id, _)| id.clone()).collect()
 }
 
+fn search_order(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item.is_string())
+        .map(|item| item_id(&Shape::Search, item))
+        .collect()
+}
+
 fn compact_searches(items: &mut Items) {
     for id in recent_search_ids(items)
         .into_iter()
@@ -604,6 +614,13 @@ fn add(
 }
 
 impl Snapshot {
+    pub(super) fn search_order(&self, block: &str) -> Option<Vec<String>> {
+        self.blocks
+            .get(block)
+            .filter(|block| block.shape == Shape::Search)
+            .map(|block| search_order(&block.value))
+    }
+
     pub(super) fn compact(&self, items: &mut Blocks<Record>) {
         // Remove geometry published by versions that allowed this preference to sync.
         items.remove("preferences/replyDockShare");
@@ -778,6 +795,14 @@ impl Snapshot {
                 )
             })
             .collect()
+    }
+
+    pub(super) fn record_first_contact(&self, applied: &mut Blocks<String>) {
+        for (name, block) in &self.blocks {
+            applied
+                .entry(name.clone())
+                .or_insert_with(|| hashes(&block.shape, &block.value));
+        }
     }
 
     /// Apply only values still based on the snapshot that was sent. A local edit during the
@@ -982,7 +1007,11 @@ impl Snapshot {
 }
 
 fn hashes(shape: &Shape, value: &Value) -> BTreeMap<String, String> {
-    split(shape, value)
+    let items = split(shape, value);
+    if *shape == Shape::Search {
+        return super::search_hashes(&items, &search_order(value));
+    }
+    items
         .into_iter()
         .map(|(key, value)| (key, value_digest(&value)))
         .collect()
@@ -1049,6 +1078,78 @@ fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_crede
             "{key}"
         );
     }
+}
+
+#[test]
+fn first_search_import_keeps_local_order_and_only_seeds_missing_remote_items() {
+    use super::{merge_items, Checkpoint, Stamp};
+    let block = "search/search-history.json/account";
+    let shape = Shape::Search;
+    let source = json!(["hotel", "invoice", "train"]);
+    let mut checkpoint = Checkpoint::default();
+    let mut remote = Items::new();
+    let edits = checkpoint.search_edits(
+        block,
+        &split(&shape, &source),
+        &search_order(&source),
+        &Stamp(100, "first".into()),
+    );
+    merge_items(&mut remote, &edits);
+    assert_eq!(assemble(&shape, &remote, &Value::Null), source);
+
+    let second = json!(["train", "hotel", "invoice", "meeting"]);
+    let edits = Checkpoint::default().search_edits(
+        block,
+        &split(&shape, &second),
+        &search_order(&second),
+        &Stamp(200, "second".into()),
+    );
+    merge_items(&mut remote, &edits);
+    assert_eq!(
+        assemble(&shape, &remote, &second),
+        json!(["hotel", "invoice", "train", "meeting"])
+    );
+}
+
+#[test]
+fn reused_search_gets_a_new_stamp_and_stays_first_after_a_pull() {
+    use super::{merge_items, Checkpoint, Stamp};
+    let block = "search/search-history.json/account";
+    let shape = Shape::Search;
+    let initial = json!(["hotel", "invoice", "train"]);
+    let mut checkpoint = Checkpoint::default();
+    let mut remote = checkpoint.search_edits(
+        block,
+        &split(&shape, &initial),
+        &search_order(&initial),
+        &Stamp(100, "device".into()),
+    );
+    checkpoint
+        .applied
+        .insert(block.into(), hashes(&shape, &initial));
+
+    let repeated = json!(crate::search_history::with_added(
+        &["hotel".into(), "invoice".into(), "train".into()],
+        "train"
+    ));
+    let moved = split(&shape, &repeated);
+    let order = search_order(&repeated);
+    let edits = checkpoint.search_edits(block, &moved, &order, &Stamp(200, "device".into()));
+    assert_eq!(edits.len(), 1);
+    assert!(edits[&order[0]].stamp > remote[&order[0]].stamp);
+    assert_eq!(
+        checkpoint.search_edits(block, &moved, &order, &Stamp(300, "device".into())),
+        edits
+    );
+    merge_items(&mut remote, &edits);
+    let next = assemble(&shape, &remote, &initial);
+    assert_eq!(next, repeated);
+    checkpoint
+        .landing
+        .insert(block.into(), hashes(&shape, &next));
+    assert!(checkpoint
+        .search_edits(block, &moved, &order, &Stamp(400, "device".into()))
+        .is_empty());
 }
 
 #[test]

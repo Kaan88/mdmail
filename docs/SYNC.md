@@ -4,7 +4,7 @@ Enable **Sync between devices** in **Settings → Backup & reset**. mdmail uses 
 
 **This device only** pauses sending and receiving the selected section on that installation. The other devices keep their copy. Turning off the main switch pauses all sections. The device list shows the last time each installation checked in. mdmail records a check-in with local changes and at most once per 15 minutes for a pull alone, to avoid triggering an endless exchange of status updates.
 
-An upgrade keeps the existing Inbox settings sync until the first successful Files sync. mdmail pauses Inbox writes while it imports the old copy, and resumes Inbox sync if the migration fails. After migration, turning off Files sync pauses syncing on that device.
+An upgrade keeps the existing Inbox settings sync until the first successful Files sync. mdmail sends pending Inbox edits before importing. If a pending write fails, migration waits for a successful retry so the older Inbox copy cannot overwrite the edit. After migration, turning off Files sync pauses syncing on that device.
 
 ## Data and account scope
 
@@ -41,7 +41,7 @@ The `keys` envelope contains unpadded standard Base64 `salt`, `nonce` and `ciphe
 
 mdmail reads the node and its FileNode state before downloading the blob. A replacement uploads a blob, then commits a guarded `FileNode/set` using `ifInState`. Initial creation rejects name collisions. On a conflict the client rereads and merges. FileNode push and stream reconnect trigger pulls, and local edits are debounced. There is no periodic full-file polling. Once a current Files document exists, mdmail uses that document instead of writing to Inbox metadata. On the first creation only, it can seed the new document from the validated `org.barbican.settings` Inbox metadata. The old metadata is left in place for older builds.
 
-Search history keeps the ten newest synced revisions in the same order on every device. Evicted revisions become tombstones. Searching for the same text in a newer revision can add it again.
+Search history keeps the ten newest synced revisions in the same order on every device. A query moved to the front by a repeat search gets a newer revision. First import seeds missing queries in their existing local order. Evicted revisions become tombstones, and a new search can add the same query again.
 
 ## Tests
 
