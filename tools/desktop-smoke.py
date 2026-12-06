@@ -43,34 +43,53 @@ def open_startup_gate(app, gate):
     raise RuntimeError("The primary never entered startup recovery")
 
 
-def check_mac_web(app, port, scratch):
+def check_web_reader(app, port, scratch, *, enabled=True):
     if send(port, "composer close") != "ok":
         raise RuntimeError("Could not close the handoff draft")
     wait_for_state(app, port, lambda s: s.get("composer") is None, "the closed handoff draft")
     fixture = Path(scratch) / "html-message.json"
     fixture.write_text(json.dumps({
         "htmlBody": [{"partId": "1", "type": "text/html"}],
-        "bodyValues": {"1": {"value": "<h2>Packaged WKWebView smoke test</h2><p>HTML reader fixture.</p>"}},
+        "bodyValues": {"1": {"value": "<h2>Packaged web reader smoke test</h2><p>HTML reader fixture.</p>"}},
     }), encoding="utf-8")
     for command in (f"reader-pref body-from {fixture}", "open 0"):
         reply = send(port, command)
         if not reply.startswith("ok"):
             raise RuntimeError(f"{command} returned {reply}")
 
+    if not enabled:
+        wait_for_state(app, port, lambda s: not s["html"] and not s["web"]["made"] and s["web"]["error"],
+                       "the text-only reader fallback", command="reader")
+        print("The packaged app opened the message in the text host with GTK X11 explicitly disabled.")
+        return
+
     def reader_shown(state):
         web = state["web"]
         return (state["html"] and web["shell"] and web["seq"] == web["revealed"]
                 and web["seq"] > 0 and web["page_h"] and web["place"] == "Shown")
 
-    wait_for_state(app, port, reader_shown, "a measured HTML message in its WKWebView slot", command="reader")
-    if not send(port, "code-preview macOS smoke overlay").startswith("ok open=true"):
+    wait_for_state(app, port, reader_shown, "a measured HTML message in its native child slot", command="reader")
+    if not send(port, "code-preview packaged smoke overlay").startswith("ok open=true"):
         raise RuntimeError("Could not open the reader overlay")
-    wait_for_state(app, port, lambda s: s["web"]["place"] == "Parked", "the parked WKWebView", command="reader")
+    wait_for_state(app, port, lambda s: s["web"]["place"] == "Parked", "the parked web view", command="reader")
     send(port, "code-preview cancel")
-    wait_for_state(app, port, reader_shown, "the restored WKWebView", command="reader")
-    print("The packaged WKWebView rendered and measured an HTML message, parked under an overlay and restored.")
+    wait_for_state(app, port, reader_shown, "the restored web view", command="reader")
+    print("The packaged web view rendered and measured an HTML message, parked under an overlay and restored.")
 
+
+def check_file_preview(app, port, scratch, *, macos):
     send(port, "files open")
+    if not macos:
+        html = Path(scratch) / "preview.html"
+        html.write_text("<p>Packaged HTML file preview</p>", encoding="utf-8")
+        reply = send(port, f"files preview fixture {html}")
+        if not reply.startswith("ok"):
+            raise RuntimeError(f"Could not open the HTML file preview: {reply}")
+        wait_for_state(app, port, lambda s: s["web_loaded"] and s["placement"] == "Shown",
+                       "the HTML file loaded in WebKitGTK", command="files preview loaded")
+        send(port, "files preview close")
+        print("The packaged AppImage opened an HTML file in WebKitGTK.")
+
     rows = send(port, "files rows").split(" | ")
     pdf = next((row.split(" ", 1)[0] for row in rows if row.endswith(".pdf")), None)
     if pdf is None:
@@ -79,13 +98,24 @@ def check_mac_web(app, port, scratch):
         reply = send(port, command)
         if not reply.startswith("ok"):
             raise RuntimeError(f"{command} returned {reply}")
-    wait_for_state(app, port, lambda s: s["web_loaded"] and s["placement"] == "Shown",
-                   "a PDF loaded into the preview slot", command="files preview loaded")
+    if macos:
+        wait_for_state(app, port, lambda s: s["web_loaded"] and s["placement"] == "Shown",
+                       "a PDF loaded into the preview slot", command="files preview loaded")
+        print("The packaged WKWebView loaded the demo PDF into the Files preview slot.")
+    else:
+        state = json.loads(send(port, "files preview state"))
+        if state["web"]:
+            wait_for_state(app, port, lambda s: s["web_loaded"] and s["placement"] == "Shown",
+                           "a PDF loaded into WebKitGTK", command="files preview loaded")
+            print("The installed WebKitGTK supports inline PDF files.")
+        elif state["kind"] == "pdf" and "cannot display PDF files inline" in (state["web_error"] or ""):
+            print("The system WebKitGTK has no inline PDF support. The preview offers Download.")
+        else:
+            raise RuntimeError(f"The PDF did not load or use its fallback: {state}")
     send(port, "files preview close")
-    print("The packaged WKWebView loaded the demo PDF into the Files preview slot.")
 
 
-def check_cli_handoff(binary, env, macos):
+def check_cli_handoff(binary, env, macos, *, web=True):
     port = reserve_port()
     with tempfile.TemporaryDirectory() as scratch:
         home = Path(scratch)
@@ -94,6 +124,8 @@ def check_cli_handoff(binary, env, macos):
         else:
             config = home / ".config/mdmail"
         env = dict(env, HOME=scratch, XDG_CONFIG_HOME=str(config.parent), MDMAIL_AUTOMATION_PORT=str(port))
+        if not macos:
+            env["MDMAIL_SHOTS_DIR"] = scratch
         profile = config / "profiles" / env["MDMAIL_PROFILE"]
         profile.mkdir(parents=True)
         # Recovery reads this journal before UI startup. The FIFO holds it there
@@ -126,8 +158,9 @@ def check_cli_handoff(binary, env, macos):
                     raise RuntimeError("A duplicate login launch showed the window")
                 relaunch()
                 wait_for_state(app, port, lambda s: s.get("hidden") is False, "the window shown by a relaunch", command="desk")
-                if macos:
-                    check_mac_web(app, port, scratch)
+                check_web_reader(app, port, scratch, enabled=web)
+                if web:
+                    check_file_preview(app, port, scratch, macos=macos)
                 if send(port, "tray quit") != "ok" or app.wait(timeout=20) != 0:
                     raise RuntimeError("The handoff demo did not shut down cleanly")
             finally:
@@ -167,6 +200,8 @@ def main():
         binary = launch = sys.argv[1:]
 
     check_cli_handoff(binary, env, bundle is not None)
+    if not bundle:
+        check_cli_handoff(binary, dict(env, GDK_BACKEND="wayland"), False, web=False)
     with subprocess.Popen(launch, env=env) as app:
         try:
             wait_for_state(app, port, lambda state: state.get("session") == "demo", "the demo")

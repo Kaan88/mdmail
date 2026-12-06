@@ -1043,12 +1043,12 @@ impl Shell {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(super) fn retire_failed_card_views(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.rx.cards.webs.iter().any(|page| page.web.process_failed()) { return; }
         self.release_card_pages();
         for page in self.rx.cards.webs.drain(..) { page.web.forget(cx); }
-        self.rx.cards.error = Some("WKWebView stopped while displaying the conversation.".into());
+        self.rx.cards.error = Some(format!("{} stopped while displaying the conversation.", webview::ENGINE));
         self.update_card_page_intents(false);
     }
 

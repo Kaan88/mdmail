@@ -284,13 +284,30 @@ pub const NO_DNS_PREFETCH: &str = "<meta http-equiv=\"x-dns-prefetch-control\" c
 pub fn shell_html() -> String {
     // the shell's own policy is the most a message may get; each message frame narrows it with
     // its own (images blocked unless allowed, only our accessibility script by its hash)
-    let bg = reader_bg();
     // WKWebView denies all external navigation. Route real link clicks from the
     // trusted shell, the same way Windows conversation cards identify their pages.
     #[cfg(target_os = "macos")]
     let shell_js = SHELL_JS.replacen("card=false", "card=true", 1);
     #[cfg(not(target_os = "macos"))]
     let shell_js = SHELL_JS;
+    shell_page(&shell_js)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn gtk_shell_html(nonce: &str) -> String {
+    // WebKitGTK's wry IPC callback reports the top-level URL even for senders
+    // in a frame. Keep an unguessable token inside the shell's private closure.
+    // The script removes its source before creating an untrusted srcdoc.
+    let js = SHELL_JS.replacen("card=false", "card=true", 1).replacen(
+        "function post(m){try{window.ipc.postMessage(m)}catch(e){}}",
+        &format!("document.currentScript.remove();function post(m){{try{{window.ipc.postMessage({}+m)}}catch(e){{}}}}", serde_json::json!(nonce)),
+        1,
+    );
+    shell_page(&js)
+}
+
+fn shell_page(shell_js: &str) -> String {
+    let bg = reader_bg();
     format!(
         "<!doctype html><html style=\"background:{bg}\"><head><meta charset=utf-8>{NO_DNS_PREFETCH}\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' *; font-src * data:; img-src * data:; script-src 'unsafe-inline'; base-uri 'none'; frame-src 'self' about:; object-src 'none'; form-action 'none'\">\

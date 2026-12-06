@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Use the same pinned AppImage tools as mdview. The direct AppRun link lets the
 # toolkit verify which running AppImage owns mdmail before it replaces the file.
+# GTK 3, WebKitGTK 4.1 and its web/network subprocesses come from the host's
+# packages. Keep AppRun as a direct link so the updater can identify the image.
 set -euo pipefail
 binary="${1:?path to mdmail executable}"
 out="${2:?output directory}"

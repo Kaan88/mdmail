@@ -57,7 +57,9 @@ jobs:
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           bash packaging/linux/make-appimage.sh target/release/mdmail target/ci-dist "$v"
-          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a python3 tools/desktop-smoke.py "target/ci-dist/mdmail-$v-linux-x86_64.AppImage"
+          APPIMAGE_EXTRACT_AND_RUN=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 LIBGL_ALWAYS_SOFTWARE=1 \
+            dbus-run-session -- xvfb-run -a -s "-screen 0 1280x900x24" \
+            python3 tools/desktop-smoke.py "target/ci-dist/mdmail-$v-linux-x86_64.AppImage"
       - name: mdmail.exe carries a version resource (Hub reads it)
         if: runner.os == 'Windows'
         shell: pwsh

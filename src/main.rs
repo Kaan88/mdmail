@@ -1004,6 +1004,8 @@ fn main() -> std::io::Result<()> {
     if args.first().is_some_and(|arg| arg == "--ai-mcp-bridge") {
         return assistant::bridge::stdio(&args[1..]);
     }
+    #[cfg(target_os = "linux")]
+    ui::linux_host::prepare();
     struct ClaudeCleanup;
     impl Drop for ClaudeCleanup {
         fn drop(&mut self) { assistant::claude::shutdown(); }

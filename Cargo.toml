@@ -48,10 +48,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # The window, its widgets and painter (U4, docs/UI-TOOLKIT-EVAL.md): the owner's toolkit, pinned
 # by commit (K10 IME, F6 focus groups, outline, splitter strips, L18 Cx::gfx, K8 drag and drop).
 # mdshared-app at the same commit for the backdrop type the host takes.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "7392007cc2d0764e7a0026826214fca2bac14757", features = ["host", "a11y"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "7392007cc2d0764e7a0026826214fca2bac14757" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "8527b230e068b2922d8bc9350c6d8518daef8c2b", features = ["host", "a11y"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "8527b230e068b2922d8bc9350c6d8518daef8c2b" }
 # the picture type the toolkit's tray takes (mdshared-ui does not re-export it); same commit
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "7392007cc2d0764e7a0026826214fca2bac14757" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "8527b230e068b2922d8bc9350c6d8518daef8c2b" }
 # The window's own type for a size asked for and a move seen (src/ui/window.rs): the version and
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
@@ -80,6 +80,10 @@ wry = { version = "=0.57.2", default-features = false }
 webview2-com = "=0.39.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "8527b230e068b2922d8bc9350c6d8518daef8c2b", features = ["host-gtk"] }
+gtk = "=0.18.2"
+webkit2gtk = "=2.0.2"
+wry = { version = "=0.57.2", default-features = false, features = ["os-webview", "x11"] }
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
 # Match Secret Service items by attributes without opening a secret session.
 zbus = "4.4"
