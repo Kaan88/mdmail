@@ -1317,6 +1317,12 @@ impl Settings {
                 let selected = usize::from(open == "new-tab") as i32;
                 out.push(select("protocolOpenMode", "How links open", "Choose what happens when mdmail opens an email or calendar link.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
                 use crate::protocol_links::CalendarStatus;
+                #[cfg(target_os = "macos")]
+                match crate::protocol_links::calendar_status() {
+                    CalendarStatus::Registered => out.push(text("value", "", "Calendar links and iCalendar files", "", "Open in mdmail")),
+                    _ => out.push(text("button", "mailapp.calendar", "Use mdmail for calendar links and iCalendar files", "Sets mdmail as the default for webcal links and .ics files.", "Set as default")),
+                }
+                #[cfg(not(target_os = "macos"))]
                 match crate::protocol_links::calendar_status() {
                     CalendarStatus::Unknown => out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Register a handler for webcal links and iCalendar files.", "Register")),
                     CalendarStatus::Unregistered => out.push(text("button", "mailapp.calendar", "Open calendar links in mdmail", "Unregistered on this device.", "Register")),
@@ -1331,7 +1337,10 @@ impl Settings {
                 if crate::mailto::is_default() {
                     out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
                 } else {
-                    out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", if cfg!(windows) { "Registers mdmail for your Windows account, then opens Default apps so you can choose it." } else { "Adds mdmail.desktop and sets it as the mailto: handler." }, "Set as default"));
+                    let help = if cfg!(windows) { "Registers mdmail for your Windows account, then opens Default apps so you can choose it." }
+                        else if cfg!(target_os = "macos") { "Sets mdmail as the default for mailto: links in macOS." }
+                        else { "Adds mdmail.desktop and sets it as the mailto: handler." };
+                    out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", help, "Set as default"));
                 }
                 if crate::mailto::is_registered() {
                     out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes mdmail's registration for mailto: links from this account.", "Remove"));

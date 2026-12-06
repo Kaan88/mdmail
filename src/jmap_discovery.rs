@@ -140,7 +140,12 @@ mod windows_dns {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Resolver for SystemResolver {
+    fn srv(&self, name: &str) -> Vec<Srv> { crate::platform::dns::srv(name) }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl Resolver for SystemResolver {
     fn srv(&self, _: &str) -> Vec<Srv> { Vec::new() }
 }

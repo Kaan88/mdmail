@@ -849,7 +849,10 @@ pub(crate) fn txt_records(name: &str) -> Result<Vec<String>, ()> {
     Ok(out)
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn txt_records(name: &str) -> Result<Vec<String>, ()> { crate::platform::dns::txt(name) }
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(crate) fn txt_records(_name: &str) -> Result<Vec<String>, ()> { Ok(vec![]) }
 
 /// The host of the account's JMAP URL.

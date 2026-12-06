@@ -1024,10 +1024,25 @@ fn main() -> std::io::Result<()> {
     }
     // The instance mutex lives for the process. Only the first default profile
     // process schedules the previously approved setup.
+    #[cfg(not(unix))]
     let first = platform::first_instance();
     // a mailto: link from the OS while mdmail already runs: hand it over and quit
     let link = instance::launch_arg(&args.iter().filter_map(|arg| arg.to_str().map(str::to_owned)).collect::<Vec<_>>());
     if link.as_deref().is_some_and(instance::forward) { return Ok(()); }
+    #[cfg(unix)]
+    let first = {
+        platform::unix_instance::acquire()?;
+        // Another launch may have its lock but still be starting its link listener.
+        if let Some(link) = link.as_deref().filter(|_| !platform::first_of_profile()) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if instance::forward(link) { return Ok(()); }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            return Err(std::io::Error::other("The running mdmail did not accept the link."));
+        }
+        platform::first_instance()
+    };
     // the window; the opt-in automation channel (a test profile only) is served from it, and
     // the demo data source runs only there (ui::demo::enabled)
     let demo_asked = std::env::var("MDMAIL_DEMO").is_ok_and(|v| !v.is_empty() && v != "0");

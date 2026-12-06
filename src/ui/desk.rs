@@ -186,6 +186,8 @@ impl Desk {
         self.tooltip = desktop::tooltip(n);
         self.note(format!("badge {n}"));
         if self.inert { return; }
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::set_badge(n);
         if let Some(t) = self.tray.as_mut() {
             if let Some(img) = image(n) { let _ = t.set_icon(&img); }
             let _ = t.set_tooltip(&self.tooltip);

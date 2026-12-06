@@ -238,13 +238,19 @@ impl Shell {
     // ---------------- mailto: links ----------------
 
     /// Handle the single-instance handoff for mailto and calendar file or feed launches.
-    pub(super) fn mailto_arrived(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
+    pub(in crate::ui) fn mailto_arrived(&mut self, cx: &mut Cx<'_, Msg>, url: String) {
         self.launches.push_back(Launch::Link(url));
         self.drain_launches(cx);
     }
 
     fn launches_wait_for_account(&self) -> bool {
         self.account_transition_active() || self.ov.adding || self.editor_change_pending()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::ui) fn queue_desktop_notification(&mut self, cx: &mut Cx<'_, Msg>, activation: notify::Activation) {
+        self.launches.push_back(Launch::Notification(activation));
+        self.drain_launches(cx);
     }
 
     pub(super) fn drain_launches(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -255,6 +261,11 @@ impl Shell {
                     if self.signed_out() { self.status = "Sign in to open the link.".into(); }
                     return;
                 }
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(self.launches.front(), Some(Launch::Notification(_))) && !self.has_folders() {
+                if self.signed_out() { self.status = "Sign in to open the notification.".into(); }
+                return;
             }
             match self.launches.pop_front() {
                 Some(Launch::Link(url)) => {

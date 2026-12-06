@@ -9,12 +9,27 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if matches!(target_os.as_str(), "macos" | "linux") {
+        println!("cargo:rerun-if-changed=src/platform/dns.c");
+        cc::Build::new().file("src/platform/dns.c").compile("mdmail_dns");
+        println!("cargo:rustc-link-lib=resolv");
+    }
+    if target_os == "macos" { build_macos_desktop(); }
     println!("cargo:rerun-if-changed=packaging/icons/mdmail.ico");
     println!("cargo:rerun-if-env-changed=MDMAIL_LLVM_RC");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
     embed_resources();
+}
+
+fn build_macos_desktop() {
+    println!("cargo:rerun-if-changed=src/platform/macos.m");
+    cc::Build::new().file("src/platform/macos.m").flag("-fobjc-arc").flag("-fblocks").compile("mdmail_desktop");
+    for framework in ["AppKit", "CoreServices", "CFNetwork", "UserNotifications"] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
 }
 
 fn embed_resources() {

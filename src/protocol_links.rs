@@ -44,7 +44,9 @@ pub fn calendar_status() -> CalendarStatus {
 pub fn refresh_calendar_status() {
     #[cfg(windows)]
     let registered = registry::Registration::new("Software").registered();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let registered = crate::platform::macos::default_handler(true);
+    #[cfg(not(any(windows, target_os = "macos")))]
     let registered = crate::mailto::desktop_dir().is_ok_and(|dir| dir.join("mdmail-calendar.desktop").is_file());
     CALENDAR_STATUS.store(if registered { 2 } else { 1 }, Ordering::Relaxed);
 }
@@ -55,14 +57,20 @@ pub fn open_calendar_defaults() {
 }
 
 pub fn register_calendar() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(windows)] {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         registry::Registration::new("Software").register(&exe)?;
         refresh_calendar_status();
         open_calendar_defaults();
         Ok("Choose mdmail Calendar for webcal links and .ics files in Windows Default apps.".into())
     }
-    #[cfg(not(windows))] {
+    #[cfg(target_os = "macos")] {
+        let result = crate::platform::macos::set_default(true);
+        refresh_calendar_status();
+        result
+    }
+    #[cfg(not(any(windows, target_os = "macos")))] {
+        let exe = crate::platform::launcher_path();
         let dir = crate::mailto::desktop_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let entry = crate::mailto::desktop_entry(&exe.to_string_lossy()).replace("Name=mdmail", "Name=mdmail Calendar")
@@ -77,7 +85,9 @@ pub fn register_calendar() -> Result<String, String> {
 pub fn unregister_calendar() -> Result<String, String> {
     #[cfg(windows)]
     let result = registry::Registration::new("Software").remove();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let result: Result<(), String> = Err("Choose another handler in macOS to change calendar link and file defaults.".into());
+    #[cfg(not(any(windows, target_os = "macos")))]
     let result = crate::mailto::desktop_dir().and_then(|dir| {
         match std::fs::remove_file(dir.join("mdmail-calendar.desktop")) {
             Ok(()) => {}

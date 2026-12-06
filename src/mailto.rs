@@ -141,13 +141,19 @@ pub fn desktop_entry(exe: &str) -> String {
 
 /// Register mdmail as the default mail app (Settings button). Returns what to tell the user.
 pub fn register_default() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-    let r = write_registration(&exe, true);
+    #[cfg(windows)]
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let exe = crate::platform::launcher_path();
+    #[cfg(not(target_os = "macos"))]
+    let r = write_registration(&exe.to_string_lossy(), true);
+    #[cfg(target_os = "macos")]
+    let r = crate::platform::macos::set_default(false);
     refresh_default();
     r
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn desktop_dir() -> Result<std::path::PathBuf, String> {
     let base = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from)
         .or_else(|_| std::env::var("HOME").map(|h| std::path::Path::new(&h).join(".local/share")))
@@ -169,6 +175,7 @@ pub(crate) fn write_windows_registration(values: Vec<(String, String, String)>) 
 }
 
 /// Write the registration for `exe`; `interactive` also opens Windows' Default apps page.
+#[cfg(not(target_os = "macos"))]
 fn write_registration(exe: &str, interactive: bool) -> Result<String, String> {
     let exe = exe.to_string();
     #[cfg(windows)]
@@ -198,7 +205,10 @@ thread_local! {
 
 fn status() -> (bool, bool) {
     if let Some(v) = STATUS.with(|c| c.get()) { return v; }
+    #[cfg(not(target_os = "macos"))]
     let v = (query_default(), registered_command().is_some());
+    #[cfg(target_os = "macos")]
+    let v = (query_default(), false);
     STATUS.with(|c| c.set(Some(v)));
     v
 }
@@ -237,7 +247,9 @@ pub fn unregister() -> Result<String, String> {
         refresh_default();
         Ok("mdmail no longer handles mailto: links.".into())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { Err("Choose another default email app in Mail settings.".into()) }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let dir = desktop_dir()?;
         let _ = std::fs::remove_file(dir.join("mdmail.desktop"));
@@ -262,15 +274,20 @@ pub fn command_matches(registered: &str, exe: &str) -> bool {
 /// updated). Writes it again for this exe. Acts only when the user made mdmail the default
 /// before; never in automation runs.
 pub fn repair_registration() {
+    #[cfg(not(target_os = "macos"))]
     if crate::automation::enabled() { return; }
     std::thread::spawn(|| {
         if !query_default() { return; }
+        #[cfg(windows)]
         let Ok(exe) = std::env::current_exe() else { return };
+        #[cfg(not(windows))]
+        let exe = crate::platform::launcher_path();
         let exe = exe.to_string_lossy().to_string();
         if registered_command().is_some_and(|c| !command_matches(&c, &exe)) { let _ = write_registration(&exe, false); }
     });
 }
 
+#[cfg(not(target_os = "macos"))]
 fn registered_command() -> Option<String> {
     #[cfg(windows)]
     {
@@ -310,7 +327,9 @@ fn query_default() -> bool {
             .creation_flags(0x0800_0000).output().ok()
             .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains(PROG_ID))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    { crate::platform::macos::default_handler(false) }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         std::process::Command::new("xdg-mime").args(["query", "default", "x-scheme-handler/mailto"]).output().ok()
             .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "mdmail.desktop")

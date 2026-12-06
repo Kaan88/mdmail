@@ -90,6 +90,18 @@ pub enum Msg {
     Quit,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn receive_desktop_link(value: &str) -> bool {
+    if !crate::protocol_links::accepts(value) { return false; }
+    let value = value.to_owned();
+    post::hop(move |shell, cx| shell.mailto_arrived(cx, value))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn receive_desktop_notification(activation: crate::notify::Activation) {
+    post::hop(move |shell, cx| shell.queue_desktop_notification(cx, activation));
+}
+
 /// Opens the window and runs it until it closes. `demo`: the demo data source instead of the
 /// remembered session (see `demo::enabled`).
 pub fn run(demo: bool) -> std::io::Result<()> {
@@ -99,6 +111,8 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     // the toolkit's own shadows (toasts, the palette, the Settings dropdown, date pickers) at
     // mdmail's strength, as `elevation` casts the rest
     elevation::install();
+    #[cfg(target_os = "macos")]
+    crate::platform::macos::initialize();
     let shell = window::Shell::new(demo);
     let config = mdshared_ui::host::Config::new("mdmail")
         .size(SIZE.0, SIZE.1)
@@ -120,6 +134,9 @@ pub fn run(demo: bool) -> std::io::Result<()> {
     let left = crate::writeq::global().drain(std::time::Duration::from_secs(3));
     if left > 0 { crate::writeq::tell_not_sent(left); }
     #[cfg(unix)]
-    if res.is_ok() { crate::updater::restart_after_quit()?; }
+    {
+        crate::platform::unix_instance::release();
+        if res.is_ok() { crate::updater::restart_after_quit()?; }
+    }
     res.map_err(std::io::Error::other)
 }
