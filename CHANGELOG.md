@@ -7,6 +7,14 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.6.2 — 2026-12-07
+
+Sync between devices now starts on servers that rejected the old settings format.
+
+- Sync between devices no longer gets stuck on "Could not send pending Inbox settings before migration"; your local settings are carried across.
+- Settings saved with the Inbox now use a format Stalwart accepts.
+- Device sync status has View details with the full error text.
+
 ## 0.6.1 — 2026-12-07
 
 mdmail now runs on macOS and Linux, and can keep your settings in step across devices.
