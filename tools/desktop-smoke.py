@@ -19,6 +19,7 @@ def send(port, command):
 
 def wait_for_state(app, port, predicate, description, command="shell"):
     deadline = time.monotonic() + 40
+    state = None
     while time.monotonic() < deadline and app.poll() is None:
         try:
             state = json.loads(send(port, command))
@@ -27,7 +28,7 @@ def wait_for_state(app, port, predicate, description, command="shell"):
         except (OSError, ValueError):
             pass
         time.sleep(0.25)
-    raise RuntimeError(f"mdmail did not reach {description} (exit status {app.poll()})")
+    raise RuntimeError(f"mdmail did not reach {description} (exit status {app.poll()}, last {command}: {state})")
 
 
 def open_startup_gate(app, gate):

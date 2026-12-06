@@ -224,7 +224,7 @@ impl MailWeb {
                 config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(main));
                 let preferences = config.defaultWebpagePreferences();
                 preferences.setAllowsContentJavaScript(false);
-                config.setDefaultWebpagePreferences(&preferences);
+                config.setDefaultWebpagePreferences(Some(&preferences));
                 config
             };
             builder.with_webview_configuration(config)
