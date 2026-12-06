@@ -325,6 +325,7 @@ pub fn end_session_keep_data() {
 pub fn stop_session_services() {
     admin::bind_session(None);
     livesync::forget_all();
+    crate::device_sync::active(None);
     settings_sync::stop();
     unified::clear();
 }
@@ -389,6 +390,7 @@ pub fn sign_out(st: &Shared, srv: &server_settings::Shared, expected: Option<&oa
     server_settings::reset(srv);
     // nothing of this account's out-of-office page stays to be shown or written elsewhere
     server_settings::set_account(srv, "");
+    crate::device_sync::active(None);
     *RESTORE_PENDING.lock().unwrap() = None;
     crate::writeq::global().forget(&crate::writeq::key(&client));
     let id = client.login.clone()?;
@@ -475,6 +477,11 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
             let res = c.watch(&types_wanted, &mut |ev| {
                 if !live() { return false; }
                 if ev == jmap::PushEvent::Open { opened = true; }
+                match &ev {
+                    jmap::PushEvent::Open => crate::device_sync::push(&c, None),
+                    jmap::PushEvent::State(state) => crate::device_sync::push(&c, Some(state)),
+                    _ => {}
+                }
                 let (types, reconnect) = match ev {
                     jmap::PushEvent::Open => (reconnect_types(&c), true),
                     jmap::PushEvent::State(v) => (livesync::pushed_types(&v, &c.account), false),

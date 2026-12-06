@@ -44,12 +44,13 @@ const SECRET: &str = "ai-api-key";
 impl Config {
     /// This reader preference shares the old config file, but changing it needs no AI key.
     pub fn save_show_clean_spam(show: bool) {
+        let _guard = crate::assistant::config::SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
         let saved = crate::assistant::config::read_file().and_then(|mut v| {
             if !v.is_object() { v = json!({}); }
             v["showCleanSpam"] = json!(show);
             crate::assistant::config::write_file(&v)
         });
-        if let Err(e) = saved { eprintln!("{e}"); }
+        if let Err(e) = saved { eprintln!("{e}"); } else { crate::device_sync::changed(); }
     }
 
     pub fn load() -> Config {
@@ -108,6 +109,7 @@ impl Config {
     }
 
     pub fn save(&self) {
+        let _guard = crate::assistant::config::SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
         // the file is shared with the new assistant settings (src/assistant/config.rs, the
         // "assistant" entry) and may hold entries of other versions: only this struct's own
         // entries change, and a file that is there but does not parse is left as it is
@@ -136,6 +138,7 @@ impl Config {
             };
             if !ok { eprintln!("The AI key could not be saved."); }
         }
+        crate::device_sync::changed();
     }
 
     /// The old Settings form shares these controls with a v2 profile. Keep the current

@@ -26,6 +26,7 @@
 pub mod agent;
 pub mod anthropic;
 pub mod bridge;
+pub(crate) mod chat_archive;
 pub mod claude;
 pub(crate) mod memory;
 pub(crate) mod draft_origins;

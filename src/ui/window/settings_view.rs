@@ -456,7 +456,8 @@ impl Shell {
                 if let Some(id) = self.open.clone().filter(|_| self.searching.is_none()) { self.open_folder(cx, &id); }
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
-            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox" => self.folders_changed(cx),
+            "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox"
+            | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" => self.folders_changed(cx),
             // the Email tags section: a tag's name or colour changed (the page saved it)
             k if k.starts_with("tag.") => self.folders_changed(cx),
             "unifiedCrossAccount" if mail::showing_unified() => self.reload_list(),
@@ -533,6 +534,18 @@ impl Shell {
     }
 
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+        if key == "deviceSync.refresh" {
+            if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
+            return;
+        }
+        if matches!(key, "deviceSync.unlock" | "deviceSync.rotate") {
+            let Some(page) = self.settings_page.as_mut().filter(|page| page.store) else { return; };
+            let passphrase = page.take_sync_passphrase();
+            if passphrase.is_empty() { self.status = "Enter a sync passphrase first.".into(); }
+            else if key == "deviceSync.rotate" { crate::device_sync::change_passphrase(passphrase); }
+            else { crate::device_sync::submit_passphrase(passphrase); }
+            return;
+        }
         if let Some(result) = self.settings_page.as_mut().and_then(|p| p.edit_other_addresses(key)) {
             self.status = result.err().unwrap_or_default();
             cx.request_redraw_all();
@@ -591,6 +604,12 @@ impl Shell {
                 }
             }
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
+            k if let Some(id) = k.strip_prefix("chat.view.") => {
+                if let Some(page) = self.settings_page.as_mut() {
+                    if let Err(error) = page.open_chat_history(id) { self.status = error; }
+                    cx.request_redraw_all();
+                }
+            }
             k if k.starts_with("memory.delete") => {
                 if let Some(page) = self.settings_page.as_mut() {
                     self.status = match page.delete_memory(k) {

@@ -642,7 +642,7 @@ fn scrub_file_models(file: &mut Value, redactor: &super::redact::Redactor) {
     }
 }
 
-fn configured_keys() -> [String; 3] {
+pub(crate) fn configured_keys() -> [String; 3] {
     // Automated demo runs have no access to the secret store.
     let read = !crate::automation::enabled();
     [OPENAI_SECRET, ANTHROPIC_SECRET, OLD_SECRET].map(|slot| {
@@ -661,11 +661,77 @@ pub(crate) fn backup_value(mut backup: Value) -> Value {
 /// Apply and save a v2 edit, migrating the legacy slot and its bound keystore entry first.
 /// The panel should use this for Effort and other single-setting edits.
 pub(crate) fn update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+    let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let file = read_file()?;
     let mut settings = Settings::load_from(&file, &crate::secrets::get);
     edit(&mut settings);
     settings.save_v2(file)?;
+    crate::device_sync::changed();
     Ok(settings)
+}
+
+pub(crate) static SYNC_SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn ensure_sync_v2() -> Result<(), String> {
+    let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let file = read_file()?;
+    if !file["assistant"].is_object() && crate::secrets::exists(OLD_SECRET) {
+        let mut settings = Settings::load_from(&file, &crate::secrets::get);
+        settings.save_v2(file)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_settings() -> Result<Value, String> {
+    let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let file = read_file()?;
+    Ok(file.get("assistant").cloned().unwrap_or_else(|| migrate(&file, "").to_value()))
+}
+
+pub(crate) const SYNC_DESKTOP: &[&str] = &["showCleanSpam", "renderMode", "remoteImages"];
+
+fn sync_desktop_values(file: &Value) -> Value {
+    json!({"showCleanSpam": file["showCleanSpam"].as_bool().unwrap_or(false),
+        "renderMode": crate::ai::render_mode_of(file["renderMode"].as_i64().unwrap_or_default()),
+        "remoteImages": file["remoteImages"].as_bool().unwrap_or(false)})
+}
+
+pub(crate) fn sync_desktop() -> Result<Value, String> {
+    let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    read_file().map(|file| sync_desktop_values(&file))
+}
+
+pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<Vec<(String, Value)>, String> {
+    if updates.is_empty() { return Ok(Vec::new()); }
+    let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut file = read_file()?;
+    if !file.is_object() { return Err("Could not read the assistant settings object.".into()); }
+    let before = file.get("assistant").cloned().unwrap_or_else(|| migrate(&file, "").to_value());
+    let desktop = sync_desktop_values(&file);
+    let defaults = Settings::default().to_value();
+    let mut desktop_changed = false;
+    let mut next = before.clone();
+    let mut applied = Vec::new();
+    for (name, expected, value) in updates {
+        if SYNC_DESKTOP.contains(&name.as_str()) {
+            if desktop[name] != *expected { continue; }
+            let val = if name == "renderMode" { json!(crate::ai::render_mode_of(value.as_i64().unwrap_or_default())) }
+                else { json!(value.as_bool().unwrap_or(false)) };
+            if val != *expected { file[name] = val.clone(); desktop_changed = true; }
+            applied.push((name.clone(), val));
+            continue;
+        }
+        if before[name] != *expected { continue; }
+        // Keep the recorded type and the machine-specific CLI path. Restore a default on deletion.
+        let value = if value.is_null() { &defaults[name] } else { value };
+        if std::mem::discriminant(value) != std::mem::discriminant(&defaults[name]) { continue; }
+        next[name] = value.clone();
+        applied.push((name.clone(), value.clone()));
+    }
+    let assistant_changed = next != before;
+    if assistant_changed { file["assistant"] = next; }
+    if assistant_changed || desktop_changed { write_file(&file)?; }
+    Ok(applied)
 }
 
 /// Whether the settings' key for `kind` may go to `base_url`, read from the keystore: refused

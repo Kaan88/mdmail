@@ -1,0 +1,892 @@
+use super::{
+    crypto, local, merge_items, remote, value_digest, Blocks, Checkpoint, Device, Items, Stamp,
+    Values, ACCOUNT, ENABLED,
+};
+use crate::{
+    assistant::config,
+    jmap::{Client, PushEvent},
+    secrets,
+    settings::{self, Settings},
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde_json::{json, Value};
+use std::{
+    path::Path,
+    sync::{mpsc, Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const DEBOUNCE: Duration = Duration::from_secs(2);
+const HEARTBEAT_MS: i64 = 15 * 60 * 1000;
+const KEY_BLOCK: &str = "keys";
+
+type Callback = Box<dyn Fn(Vec<String>) + Send + Sync>;
+static SENDER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
+static ACTIVE: Mutex<Option<Arc<Client>>> = Mutex::new(None);
+static STATUS: Mutex<Status> = Mutex::new(Status {
+    note: String::new(),
+    devices: Vec::new(),
+    keys_locked: false,
+});
+
+#[derive(Clone)]
+pub(crate) struct Status {
+    pub(crate) note: String,
+    pub(crate) devices: Vec<(String, i64)>,
+    pub(crate) keys_locked: bool,
+}
+
+enum Request {
+    Edit,
+    Pull,
+    Passphrase(Passphrase),
+    Flush(mpsc::SyncSender<()>),
+}
+
+enum Passphrase {
+    Enter(Zeroizing<String>),
+    Change(Zeroizing<String>),
+}
+
+fn send(request: Request) {
+    if let Some(tx) = SENDER.get() {
+        let _ = tx.send(request);
+    }
+}
+
+pub(crate) fn status() -> Status {
+    STATUS.lock().unwrap().clone()
+}
+
+pub(crate) fn account_choices() -> Vec<(String, String)> {
+    let active = ACTIVE.lock().unwrap().clone();
+    let rows = if let Some(client) = active {
+        local::logins(&client)
+    } else {
+        crate::oauth::descriptors()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| id.verified_descriptor())
+            .collect()
+    };
+    rows.into_iter()
+        .map(|id| {
+            (
+                id.key,
+                format!("{} · {}", id.user, crate::restore::server_host(&id.server)),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn init(on_update: Callback) {
+    if crate::automation::enabled() || crate::ui::demo::enabled() {
+        return;
+    }
+    SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || run(rx, on_update));
+        tx
+    });
+}
+
+pub(crate) fn changed() {
+    if SENDER.get().is_some() {
+        send(Request::Edit);
+    }
+}
+pub(crate) fn refresh() {
+    send(Request::Pull);
+}
+
+pub(crate) fn forget_login(login: &str) {
+    secrets::delete(&format!("device-sync-passphrase/{login}"));
+    secrets::delete(&format!("device-sync-key-fingerprints/{login}"));
+}
+
+pub(crate) fn active(client: Option<Arc<Client>>) {
+    if SENDER.get().is_none() {
+        return;
+    }
+    *ACTIVE.lock().unwrap() = client;
+    send(Request::Pull);
+}
+
+fn selected(active: &Client) -> String {
+    let stored = settings::str_pref(ACCOUNT, "");
+    if !stored.is_empty() {
+        return stored;
+    }
+    crate::oauth::descriptors()
+        .ok()
+        .and_then(|rows| rows.into_iter().find(|id| id.verified_descriptor()))
+        .map_or_else(|| active.login_key().into(), |id| id.key)
+}
+
+pub(crate) fn is_selected(client: &Client) -> bool {
+    if settings::unsaved_session() || !settings::bool_pref(ENABLED, false) {
+        return false;
+    }
+    ACTIVE
+        .lock()
+        .unwrap()
+        .clone()
+        .is_some_and(|visible| selected(&visible) == client.login_key())
+}
+
+pub(crate) fn push(client: &Client, state: Option<&Value>) {
+    if SENDER.get().is_none() || !is_selected(client) {
+        return;
+    }
+    if state.is_none_or(|state| {
+        remote::account(client).is_ok_and(|id| state["changed"][id].get("FileNode").is_some())
+    }) {
+        send(Request::Pull);
+    }
+}
+
+pub(crate) fn submit_passphrase(passphrase: String) {
+    send(Request::Passphrase(Passphrase::Enter(Zeroizing::new(
+        passphrase,
+    ))));
+}
+pub(crate) fn change_passphrase(passphrase: String) {
+    send(Request::Passphrase(Passphrase::Change(Zeroizing::new(
+        passphrase,
+    ))));
+}
+
+pub(crate) fn flush(timeout: Duration) {
+    if SENDER.get().is_none() || !settings::bool_pref(ENABLED, false) {
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    send(Request::Flush(tx));
+    let _ = rx.recv_timeout(timeout);
+}
+
+struct Background {
+    client: Arc<Client>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn connection(background: &mut Option<Background>) -> Result<Option<Arc<Client>>, String> {
+    use std::sync::atomic::Ordering;
+    let active = ACTIVE.lock().unwrap().clone();
+    let Some(visible) =
+        active.filter(|_| !settings::unsaved_session() && settings::bool_pref(ENABLED, false))
+    else {
+        *background = None;
+        return Ok(None);
+    };
+    let key = selected(&visible);
+    if key == visible.login_key() {
+        *background = None;
+        return Ok(Some(visible));
+    }
+    if let Some(existing) = background
+        .as_ref()
+        .filter(|b| b.client.login_key() == key && !b.cancel.load(Ordering::Relaxed))
+    {
+        return Ok(Some(existing.client.clone()));
+    }
+    *background = None;
+    let login = crate::oauth::descriptors()
+        .ok()
+        .and_then(|ids| {
+            ids.into_iter()
+                .find(|id| id.key == key && id.verified_descriptor())
+        })
+        .ok_or("Choose a signed-in account for device sync.")?;
+    let entry = crate::oauth::saved_entry(&login)
+        .filter(crate::restore::can_restore)
+        .ok_or("Sign in to the selected sync account again.")?;
+    let mut client = crate::restore::connect(&entry)?;
+    client.bind_login(login, true);
+    let client = Arc::new(client);
+    remote::account(&client)?;
+    let watcher = client.clone();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = cancel.clone();
+    std::thread::spawn(move || {
+        let still_running = || !stopped.load(Ordering::Relaxed) && is_selected(&watcher);
+        let mut backoff = 2;
+        while still_running() {
+            let start = Instant::now();
+            let result = watcher.watch(&["FileNode"], &mut |event| {
+                if !still_running() {
+                    return false;
+                }
+                match event {
+                    PushEvent::Open => push(&watcher, None),
+                    PushEvent::State(state) => push(&watcher, Some(&state)),
+                    _ => {}
+                }
+                true
+            });
+            if result
+                .as_ref()
+                .is_err_and(|error| crate::jmap::auth_rejected(error))
+            {
+                stopped.store(true, Ordering::Relaxed);
+                send(Request::Pull);
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(120) {
+                backoff = 2;
+            }
+            std::thread::sleep(Duration::from_secs(backoff));
+            backoff = (backoff * 2).min(120);
+        }
+    });
+    *background = Some(Background {
+        client: client.clone(),
+        cancel,
+    });
+    Ok(Some(client))
+}
+
+fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
+    let mut background = None;
+    let mut deadline = None::<Instant>;
+    loop {
+        let request = if let Some(at) = deadline {
+            match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(request) => Some(request),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(request) => Some(request),
+                Err(_) => break,
+            }
+        };
+        if matches!(request, Some(Request::Edit)) {
+            deadline = Some(Instant::now() + DEBOUNCE);
+            continue;
+        }
+        deadline = None;
+        let passphrase = match &request {
+            Some(Request::Passphrase(operation)) => Some(operation),
+            _ => None,
+        };
+        let result = connection(&mut background).and_then(|client| match client {
+            Some(client) => sync(&client, passphrase).map(Some),
+            None if passphrase.is_some() => {
+                Err("Enable sync and sign in to the sync account first.".into())
+            }
+            None => Ok(None),
+        });
+        let (status, changes) = match result {
+            Ok(Some(value)) => value,
+            Ok(None) => (
+                Status {
+                    note: String::new(),
+                    devices: Vec::new(),
+                    keys_locked: false,
+                },
+                Vec::new(),
+            ),
+            Err(note) => (Status { note, ..status() }, Vec::new()),
+        };
+        let mut previous = STATUS.lock().unwrap();
+        let refresh = previous.note != status.note
+            || previous.devices != status.devices
+            || previous.keys_locked != status.keys_locked
+            || !changes.is_empty();
+        *previous = status;
+        drop(previous);
+        if refresh {
+            on_update(changes);
+        }
+        if let Some(Request::Flush(done)) = request {
+            let _ = done.send(());
+        }
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn read_checkpoint(path: &Path) -> Result<Checkpoint, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| "The local device sync checkpoint could not be read.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Checkpoint::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write_checkpoint(path: &Path, checkpoint: &Checkpoint) -> Result<(), String> {
+    settings::write_text(
+        path,
+        &serde_json::to_string(checkpoint).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn device_id() -> Result<String, String> {
+    #[cfg(windows)]
+    let path = crate::platform::data_dir()
+        .join("device-sync")
+        .join(crate::profile::current())
+        .join("id");
+    #[cfg(not(windows))]
+    let path = crate::account_data_dir().join("device-sync-id");
+    match std::fs::read_to_string(&path) {
+        Ok(id) if crate::login_store::valid_id(&id) => Ok(id),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let id = crate::login_store::new_id();
+            settings::write_text(&path, &id).map_err(|e| e.to_string())?;
+            Ok(id)
+        }
+        _ => Err("The local device sync ID could not be read.".into()),
+    }
+}
+
+fn device_label() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|host| !host.is_empty())
+        .map(|host| host.chars().take(80).collect())
+        .unwrap_or_else(|| std::env::consts::OS.to_owned())
+}
+
+fn checked_secret(slot: &str) -> Result<Option<String>, String> {
+    secrets::load_checked(secrets::store(), crate::profile::current(), slot)
+        .map_err(|_| "The OS secret store is unavailable.".into())
+}
+
+const KEY_SLOTS: [&str; 2] = [config::OPENAI_SECRET, config::ANTHROPIC_SECRET];
+
+fn key_snapshot() -> Result<Values, String> {
+    let mut keys = Values::new();
+    for slot in KEY_SLOTS {
+        if let Some(raw) = checked_secret(slot)? {
+            keys.insert(slot.into(), json!(raw));
+        }
+    }
+    Ok(keys)
+}
+
+fn persist_keys(
+    before: &Values,
+    items: &Items,
+    baseline: &mut std::collections::BTreeMap<String, String>,
+    hash: &dyn Fn(&Value) -> String,
+) -> Result<bool, String> {
+    let _guard = config::SYNC_SETTINGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut current = key_snapshot()?;
+    let mut changed = false;
+    for slot in KEY_SLOTS {
+        if current.get(slot) != before.get(slot) {
+            continue;
+        }
+        match items.get(slot).map(|r| &r.value) {
+            Some(Some(value)) if current.get(slot) != Some(value) => {
+                let raw = value
+                    .as_str()
+                    .ok_or("The encrypted API key entry is invalid.")?;
+                if !secrets::set(slot, raw) {
+                    return Err("Could not write an AI API key to the OS secret store.".into());
+                }
+                current.insert(slot.into(), value.clone());
+                changed = true;
+            }
+            Some(None) if current.contains_key(slot) => {
+                secrets::delete(slot);
+                if checked_secret(slot)?.is_some() {
+                    return Err("Could not delete an AI API key from the OS secret store.".into());
+                }
+                current.remove(slot);
+                changed = true;
+            }
+            _ => {}
+        }
+        if let Some(value) = current.get(slot) {
+            baseline.insert(slot.into(), hash(value));
+        } else {
+            baseline.remove(slot);
+        }
+    }
+    Ok(changed)
+}
+
+fn legacy(client: &Client, snapshot: &local::Snapshot) -> Result<Blocks<super::Record>, String> {
+    use crate::settings_sync::Remote;
+    let mail_account = &client.session_snapshot()["accounts"][&client.account];
+    if !crate::settings_sync::supported(client) || mail_account["isPersonal"] != true {
+        return Ok(Blocks::new());
+    }
+    match crate::settings_sync::fetch(client)?.remote {
+        Remote::Nothing => Ok(Blocks::new()),
+        Remote::Blob { settings, .. } => Ok(snapshot.migration(client, settings)),
+        Remote::NotReady | Remote::Newer => {
+            Err("The previous Inbox settings are incomplete or use a newer format.".into())
+        }
+    }
+}
+
+struct KeyPlan<'a> {
+    envelope: crypto::Envelope,
+    before: Values,
+    items: Items,
+    marker: String,
+    remember: Option<&'a str>,
+}
+
+fn plan_keys<'a>(
+    existing: Option<&crypto::Envelope>,
+    operation: Option<&'a Passphrase>,
+    stored: Option<&'a str>,
+    login: &str,
+    checkpoint: &mut Checkpoint,
+    stamp: &Stamp,
+) -> Result<Option<KeyPlan<'a>>, String> {
+    let pass = match operation {
+        Some(Passphrase::Enter(pass)) => Some(pass.as_str()),
+        _ => stored,
+    };
+    let Some(pass) = pass else {
+        if operation.is_some() {
+            return Err("Enter the current sync passphrase first.".into());
+        }
+        return Ok(None);
+    };
+    let mut items = match existing {
+        Some(envelope) => envelope.open(pass)?,
+        None => Items::new(),
+    };
+    let next = match operation {
+        Some(Passphrase::Change(next)) => next.as_str(),
+        _ => pass,
+    };
+    let rotate = matches!(operation, Some(Passphrase::Change(_)));
+    if next.len() > 512 || ((existing.is_none() || rotate) && next.chars().count() < 12) {
+        return Err("Use a passphrase of at least 12 characters and at most 512 bytes.".into());
+    }
+    let marker_slot = format!("device-sync-key-fingerprints/{login}");
+    let marker = match checked_secret(&marker_slot)? {
+        Some(value) => value,
+        None => {
+            let value = URL_SAFE_NO_PAD.encode(crypto::random::<32>()?);
+            if !secrets::set(&marker_slot, &value) {
+                return Err(
+                    "The OS secret store could not save the sync key fingerprint seed.".into(),
+                );
+            }
+            value
+        }
+    };
+    let before = {
+        let _guard = config::SYNC_SETTINGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        key_snapshot()?
+    };
+    let old = items.clone();
+    merge_items(
+        &mut items,
+        &checkpoint.edits(KEY_BLOCK, &before, stamp, &|value| {
+            secret_digest(&marker, value)
+        }),
+    );
+    let envelope = match existing {
+        Some(existing) if !rotate && items == old => existing.clone(),
+        _ => crypto::Envelope::seal(&items, next)?,
+    };
+    Ok(Some(KeyPlan {
+        envelope,
+        before,
+        items,
+        marker,
+        remember: operation.map(|_| next),
+    }))
+}
+
+fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<String>), String> {
+    if !is_selected(client) {
+        return Err("The sync account changed.".into());
+    }
+    let handoff = (!crate::settings_sync::migrated())
+        .then(|| crate::settings_sync::begin_handoff(client))
+        .transpose()?;
+    let dir = crate::login_data_dir(client.login_key())
+        .ok_or("The sync account has no local data folder.")?;
+    let path = dir.join("device-sync-checkpoint.json");
+    let mut checkpoint = read_checkpoint(&path)?;
+    let device = device_id()?;
+    let stamp = Stamp(
+        now().max(checkpoint.clock.saturating_add(1)),
+        device.clone(),
+    );
+    let prefs = Settings::load();
+    let keys_allowed = !local::blocked(&prefs, KEY_BLOCK);
+    if keys_allowed || !local::blocked(&prefs, "assistant") {
+        config::ensure_sync_v2()?;
+    }
+    let snapshot = local::Snapshot::read(client)?;
+    let pending_inbox = handoff
+        .as_ref()
+        .map_or_else(Vec::new, |handoff| handoff.pending_local(client));
+    let mut edits = Blocks::new();
+    for (block, values) in &snapshot.values {
+        let edited = match snapshot.search_order(block) {
+            Some(order) => checkpoint.search_edits(block, values, &order, &stamp),
+            None => checkpoint.edits(block, values, &stamp, &value_digest),
+        };
+        if !edited.is_empty() {
+            edits.insert(block.clone(), edited);
+        }
+    }
+    checkpoint.clock = edits
+        .values()
+        .flat_map(|items| items.values())
+        .map(|record| record.stamp.0)
+        .fold(stamp.0, i64::max);
+    write_checkpoint(&path, &checkpoint)?;
+    if !keys_allowed && operation.is_some() {
+        return Err(
+            "Turn off the AI API keys ‘this device only’ override before entering a passphrase."
+                .into(),
+        );
+    }
+    let pass_slot = format!("device-sync-passphrase/{}", client.login_key());
+    let stored = keys_allowed
+        .then(|| checked_secret(&pass_slot).ok().flatten())
+        .flatten()
+        .map(Zeroizing::new);
+    let mut imported = None;
+    for _ in 0..5 {
+        let Some(copy) = remote::read(client)? else {
+            continue;
+        };
+        let mut merged = copy.document.clone().unwrap_or_default();
+        if copy.document.is_none() {
+            if !checkpoint.applied.is_empty() {
+                return Err("The previously synced Files document is missing.".into());
+            }
+            if imported.is_none() {
+                imported = Some(match &handoff {
+                    Some(handoff) if handoff.uses_inbox() => {
+                        if !handoff.still_current(client) {
+                            return Err("Inbox settings changed during Files migration.".into());
+                        }
+                        legacy(client, &snapshot)?
+                    }
+                    _ => Blocks::new(),
+                });
+            }
+            merged.items = imported.clone().unwrap_or_default();
+        }
+        for (name, items) in &edits {
+            merge_items(merged.items.entry(name.clone()).or_default(), items);
+        }
+        snapshot.merge_pending_inbox(&pending_inbox, &mut merged.items, &stamp);
+        snapshot.compact(&mut merged.items);
+
+        let planned = if keys_allowed {
+            plan_keys(
+                merged.keys.as_ref(),
+                operation,
+                stored.as_ref().map(|pass| pass.as_str()),
+                client.login_key(),
+                &mut checkpoint,
+                &stamp,
+            )
+        } else {
+            Ok(None)
+        };
+        let (key_plan, mut key_error) = match planned {
+            Ok(plan) => (plan, None),
+            Err(error) => (None, Some(error)),
+        };
+        if let Some(plan) = &key_plan {
+            merged.keys = Some(plan.envelope.clone());
+        }
+        // Reject any public block containing a configured credential, including text copied into
+        // a synced preference, saved prompt or history. Provider keys travel only in the envelope.
+        let keys = config::configured_keys();
+        let redactor = crate::assistant::redact::Redactor::new(keys.iter().map(String::as_str));
+        if merged.items.iter().any(|(block, items)| {
+            redactor.contains_key(block)
+                || items.iter().any(|(item, record)| {
+                    redactor.contains_key(item)
+                        || record
+                            .value
+                            .as_ref()
+                            .is_some_and(|value| redactor.contains_in_json(value))
+                })
+        }) {
+            return Err("A synced field contains an AI API key. Remove that key from the field before syncing.".into());
+        }
+
+        let content_changed = copy
+            .document
+            .as_ref()
+            .is_none_or(|remote| remote.items != merged.items || remote.keys != merged.keys);
+        let elapsed = merged
+            .devices
+            .get(&device)
+            .is_none_or(|entry| now().saturating_sub(entry.last_sync) >= HEARTBEAT_MS);
+        if content_changed || elapsed {
+            merged.devices.insert(
+                device.clone(),
+                Device {
+                    label: device_label(),
+                    last_sync: now(),
+                },
+            );
+        }
+        write_checkpoint(&path, &checkpoint)?;
+        let current = || {
+            let current = Settings::load();
+            is_selected(client)
+                && handoff
+                    .as_ref()
+                    .is_none_or(|handoff| handoff.still_current(client))
+                && super::SECTIONS.iter().all(|(section, _)| {
+                    local::blocked(&current, section) == local::blocked(&prefs, section)
+                })
+        };
+        if !current() {
+            return Err("The sync account or section selection changed.".into());
+        }
+        if (content_changed || elapsed) && !remote::write(client, &copy, &merged, current)? {
+            continue;
+        }
+        // An edit made while the first copy was being uploaded is newer than the snapshot.
+        // If local apply skips that block, its next diff still has a baseline to compare with.
+        snapshot.record_first_contact(&mut checkpoint.applied);
+        checkpoint.landing.extend(snapshot.landing(&merged.items));
+        if let Some(plan) = &key_plan {
+            let hashes = plan
+                .items
+                .iter()
+                .filter_map(|(slot, item)| {
+                    Some((
+                        slot.clone(),
+                        secret_digest(&plan.marker, item.value.as_ref()?),
+                    ))
+                })
+                .collect();
+            checkpoint.landing.insert(KEY_BLOCK.into(), hashes);
+        }
+        write_checkpoint(&path, &checkpoint)?;
+        if let Some(handoff) = &handoff {
+            if !handoff.complete() {
+                return Err("Could not save the Inbox sync migration locally.".into());
+            }
+        }
+        if let Some(pass) = key_plan.as_ref().and_then(|plan| plan.remember) {
+            if !secrets::set(&pass_slot, pass) {
+                key_error =
+                    Some("Could not remember the passphrase in the OS secret store.".into());
+            }
+        }
+        let (applied, mut changes) = snapshot.apply(client, &merged.items)?;
+        for (block, values) in applied {
+            checkpoint.pending.remove(&block);
+            checkpoint.landing.remove(&block);
+            checkpoint.applied.insert(block, values);
+        }
+        let locked = merged.keys.is_some() && key_plan.is_none();
+        if let Some(KeyPlan {
+            before,
+            items,
+            marker,
+            ..
+        }) = key_plan
+        {
+            let baseline = checkpoint.applied.entry(KEY_BLOCK.into()).or_default();
+            match persist_keys(&before, &items, baseline, &|value| {
+                secret_digest(&marker, value)
+            }) {
+                Ok(changed) => {
+                    checkpoint.pending.remove(KEY_BLOCK);
+                    checkpoint.landing.remove(KEY_BLOCK);
+                    checkpoint.clock = checkpoint
+                        .clock
+                        .max(items.values().map(|r| r.stamp.0).max().unwrap_or_default());
+                    if operation.is_some() || changed {
+                        changes.push("deviceSync.keys".into());
+                    }
+                }
+                Err(error) => key_error = Some(error),
+            }
+        }
+        checkpoint.clock = checkpoint.clock.max(
+            merged
+                .items
+                .values()
+                .flat_map(|items| items.values())
+                .map(|r| r.stamp.0)
+                .max()
+                .unwrap_or_default(),
+        );
+        write_checkpoint(&path, &checkpoint)?;
+        let devices = merged
+            .devices
+            .values()
+            .map(|device| (device.label.clone(), device.last_sync))
+            .collect();
+        let keys_locked = locked || key_error.is_some();
+        let note = match key_error {
+            Some(error) => {
+                format!("Preferences synced. AI API keys are locked or unavailable. {error}")
+            }
+            None if locked => "Preferences synced. AI API keys are locked.".into(),
+            None => "Synced with your Files.".into(),
+        };
+        return Ok((
+            Status {
+                note,
+                devices,
+                keys_locked,
+            },
+            changes,
+        ));
+    }
+    Err("Files changed during sync. Your edits are queued for the next sync.".into())
+}
+
+fn secret_digest(marker: &str, value: &Value) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, marker.as_bytes());
+    URL_SAFE_NO_PAD.encode(ring::hmac::sign(&key, value.to_string().as_bytes()).as_ref())
+}
+
+#[test]
+fn disabled_inbox_migrates_pending_edits_directly_to_files() {
+    use super::{Document, Record};
+    use crate::{files::CAP, settings_sync};
+
+    let _files = settings::TEST_FILES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for existing in [false, true] {
+        let _scope = settings::CacheScope::new();
+        let mut prefs = Settings::with_prefs(
+            json!({
+                "settingsSyncDisabled": true, "deviceSync.enabled": true,
+                "deviceSync.only.keys": true, "deviceSync.only.assistant": true,
+                "theme": "dark", "density": "compact",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let stored = Arc::new(Mutex::new(None::<Document>));
+        let capture = stored.clone();
+        let mut cloud = Document::default();
+        let future = now() + 60_000;
+        for (key, value) in [
+            ("theme", "dark"),
+            ("density", "compact"),
+            ("fontSize", "large"),
+        ] {
+            cloud
+                .items
+                .entry(format!("preferences/{key}"))
+                .or_default()
+                .insert(
+                    String::new(),
+                    Record {
+                        stamp: Stamp(future, "another-device".into()),
+                        value: Some(json!(value)),
+                    },
+                );
+        }
+        let bytes = String::from_utf8(cloud.encode().unwrap()).unwrap();
+        let mut client = Client::fake(
+            "https://files.example.test",
+            "personal",
+            &[CAP, "urn:ietf:params:jmap:metadata"],
+            move |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|call| {
+                let method = call[0].as_str().unwrap();
+                let answer = match method {
+                    "FileNode/get" => {
+                        let list = if existing && call[1]["ids"] == json!(["sync"]) {
+                            json!([{"id":"sync", "name":remote::NAME, "parentId":null, "@type":"File", "blobId":"old", "size":bytes.len()}])
+                        } else { json!([]) };
+                        json!({"accountId":"personal", "state":"current", "list":list})
+                    }
+                    "FileNode/query" if existing => json!({"ids":["sync"], "total":1}),
+                    "FileNode/query" => json!({"ids":[], "total":0}),
+                    "blob/download" if existing => json!({"text":bytes}),
+                    "blob/upload" => {
+                        let text = call[1]["text"].as_str().unwrap();
+                        *capture.lock().unwrap() = Some(Document::decode(text.as_bytes()).unwrap());
+                        json!({"blobId":"uploaded"})
+                    }
+                    "FileNode/set" => {
+                        assert_eq!(call[1]["ifInState"], "current");
+                        if existing {
+                            assert_eq!(call[1]["update"]["sync"]["blobId"], "uploaded");
+                            json!({"updated":{"sync":null}})
+                        } else {
+                            assert_eq!(call[1]["create"]["sync"]["blobId"], "uploaded");
+                            json!({"created":{"sync":{"id":"sync"}}})
+                        }
+                    }
+                    _ => panic!("Unexpected {method} request with Inbox sync disabled"),
+                };
+                json!([method, answer, call[2]])
+            }).collect())
+            },
+        );
+        client.bind_login(
+            client
+                .login_descriptor("https://files.example.test", "")
+                .new(),
+            false,
+        );
+        let mut session = client.session_snapshot();
+        session["primaryAccounts"][CAP] = json!("personal");
+        session["accounts"]["personal"] = json!({"isPersonal":true, "isReadOnly":false,
+            "accountCapabilities":{CAP:{"supportedNodeTypes":["File"]}}});
+        client.set_live_session(session);
+        let client = Arc::new(client);
+        prefs.remember(ACCOUNT, json!(client.login_key()));
+        let prior = ACTIVE.lock().unwrap().replace(client.clone());
+        settings_sync::begin(client.clone());
+        prefs.prefs.remove("density");
+        prefs.remember("theme", json!("light"));
+        settings::sync_saved(&prefs.prefs);
+
+        sync(&client, None).unwrap_or_else(|error| panic!("Files migration failed: {error}"));
+        let document = stored
+            .lock()
+            .unwrap()
+            .take()
+            .expect("Files sync wrote the local edits");
+        let theme = &document.items["preferences/theme"][""];
+        assert_eq!(theme.value, Some(json!("light")));
+        assert!(document.items["preferences/density"][""].value.is_none());
+        if existing {
+            assert!(theme.stamp.0 > future);
+            assert_eq!(
+                document.items["preferences/fontSize"][""].value,
+                Some(json!("large"))
+            );
+        }
+        assert!(settings_sync::migrated());
+        assert_eq!(Settings::load().prefs["theme"], "light");
+        assert!(!Settings::load().prefs.contains_key("density"));
+        settings_sync::stop();
+        *ACTIVE.lock().unwrap() = prior;
+    }
+}

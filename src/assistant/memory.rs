@@ -1,11 +1,10 @@
-//! Account-local assistant notes. This file is outside settings sync and export.
+//! Account-local assistant notes, with optional device sync.
 use serde_json::{json, Map, Value};
-use std::{fs, io, path::PathBuf, sync::Mutex};
+use std::{fs, io, path::PathBuf};
 
 const FILE: &str = "ai-memory.json";
 const MAX_NOTES: usize = 32;
 pub(crate) const MAX_NOTE: usize = 300;
-static LOCK: Mutex<()> = Mutex::new(());
 
 
 pub(crate) struct Store(PathBuf);
@@ -25,7 +24,7 @@ impl Store {
     }
 
     pub(crate) fn notes(&self, account: &str) -> io::Result<Vec<String>> {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::device_sync::lock_files();
         account_notes(&self.read()?, account)
     }
 
@@ -33,7 +32,7 @@ impl Store {
         if note.trim().is_empty() || note.chars().count() > MAX_NOTE {
             return Err(io::Error::other("Use between 1 and 300 characters for a note."));
         }
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::device_sync::lock_files();
         let mut all = self.read()?;
         let mut notes = account_notes(&all, account)?;
         if notes.iter().any(|n| n == note) { return Ok(()); }
@@ -43,23 +42,27 @@ impl Store {
         notes.push(note.into());
         all.insert(account.to_owned(), json!(notes));
         fs::create_dir_all(&self.0)?;
-        crate::settings::write_file(&self.0.join(FILE), &all)
+        crate::settings::write_file(&self.0.join(FILE), &all)?;
+        crate::device_sync::changed();
+        Ok(())
     }
 
     pub(crate) fn delete(&self, account: &str, note: &str) -> io::Result<()> {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::device_sync::lock_files();
         let mut all = self.read()?;
         let mut notes = account_notes(&all, account)?;
         let len = notes.len();
         notes.retain(|text| text != note);
         if len == notes.len() { return Ok(()); }
         if notes.is_empty() { all.remove(account); } else { all.insert(account.into(), json!(notes)); }
-        crate::settings::write_file(&self.0.join(FILE), &all)
+        crate::settings::write_file(&self.0.join(FILE), &all)?;
+        crate::device_sync::changed();
+        Ok(())
     }
 
 
     pub(crate) fn forget_account(&self, account: &str) -> io::Result<()> {
-        let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::device_sync::lock_files();
         let mut all = self.read()?;
         if all.remove(account).is_some() { crate::settings::write_file(&self.0.join(FILE), &all)?; }
         Ok(())

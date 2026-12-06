@@ -84,6 +84,7 @@ pub(super) struct Panel {
     providers: Vec<config::Provider>,
     preferred: Option<String>,
     log: Log,
+    archive_id: Option<String>,
     run: Option<Run>,
     conversation: Option<Conversation>,
     reply: Option<ReplyTarget>,
@@ -183,7 +184,7 @@ impl Default for Panel {
             prompt: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus)
                 .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.assistant"),
             settings: config::Settings::default(), providers: vec![], preferred: None,
-            log: Log::default(), run: None, conversation: None, reply: None, selection: None,
+            log: Log::default(), archive_id: None, run: None, conversation: None, reply: None, selection: None,
             view: view::View::default(), announcements: Default::default(), announcement_id: 0, native_input: None, input: None,
         }
     }
@@ -309,6 +310,7 @@ impl Panel {
 
     fn new_chat(&mut self) {
         self.stop();
+        self.archive_id = None;
         self.run = None;
         self.conversation = None;
         self.reply = None;
@@ -1192,6 +1194,19 @@ fn ai_finished(id: Arc<()>, generation: u64, conversation: Option<Conversation>)
         sh.ai.stop();
         sh.ai.run = None;
         sh.ai.conversation = conversation;
+        if !sh.demo && crate::settings::bool_pref(crate::device_sync::ENABLED, false) {
+            if let Some(client) = crate::livesync::current() {
+                let id = sh.ai.archive_id.get_or_insert_with(crate::login_store::new_id).clone();
+                let messages = sh.ai.log.rows.iter().filter_map(|entry| match &entry.row {
+                    Row::User { text, .. } => Some(json!({"role": "user", "text": sh.ai.log.safe_text(text)})),
+                    Row::Answer { text, .. } if !text.is_empty() => Some(json!({"role": "assistant", "text": sh.ai.log.safe_text(text)})),
+                    _ => None,
+                }).collect();
+                if let Err(error) = crate::assistant::chat_archive::save(client.login_key(), &id, messages, || app::is_current(generation)) {
+                    sh.status = format!("Could not save this chat to history: {error}");
+                }
+            }
+        }
         if matches!(sh.ai.view.focus, Some(Hit::Stop | Hit::Approve(_) | Hit::Skip(_))) {
             sh.ai.view.focus = Some(Hit::Prompt);
         }
