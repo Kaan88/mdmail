@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.6.1 — 2026-12-07
+
 mdmail now runs on macOS and Linux, and can keep your settings in step across devices.
 
 ### macOS and Linux
