@@ -4,6 +4,8 @@ Enable **Sync between devices** in **Settings → Backup & reset**. mdmail uses 
 
 **This device only** pauses sending and receiving the selected section on that installation. The other devices keep their copy. Turning off the main switch pauses all sections. The device list shows the last time each installation checked in. mdmail records a check-in with local changes and at most once per 15 minutes for a pull alone, to avoid triggering an endless exchange of status updates.
 
+An upgrade keeps the existing Inbox settings sync until the first successful Files sync. mdmail pauses Inbox writes while it imports the old copy, and resumes Inbox sync if the migration fails. After migration, turning off Files sync pauses syncing on that device.
+
 ## Data and account scope
 
 | Section | Data |
@@ -18,6 +20,8 @@ Enable **Sync between devices** in **Settings → Backup & reset**. mdmail uses 
 | AI API keys | OpenAI-compatible and Anthropic key entries and each key’s bound provider origin, encrypted as described below. |
 
 Use **Sync now** after editing the profile’s `mcp.json` outside mdmail.
+
+An MCP URL with local credentials stays on its device. If a synced URL changes scheme, host or port, mdmail clears the previous endpoint’s local headers.
 
 Start at login, OS handler registrations, window and pane geometry, local CLI paths, command approvals, caches, recent Files activity, recovery drafts, account credentials and administrative keys are device-local. The profile’s login IDs are local as well. Per-account data uses a hash of the canonical server and authenticated principal to find the matching login on another install. Accounts present on only one device can keep their data in the shared document until a matching login is available on another device.
 
@@ -36,6 +40,8 @@ The UTF-8 JSON file has `format: 1`, `items`, `devices`, and an optional `keys` 
 The `keys` envelope contains unpadded standard Base64 `salt`, `nonce` and `ciphertext` fields. Argon2id v1.3 derives a 32-byte key with 64 MiB of memory, three iterations, one lane and a fresh random 16-byte salt. AES-256-GCM uses a fresh random 12-byte nonce and the associated data `mdmail device sync v1: API keys`. The ciphertext includes the authentication tag. Its plaintext is a map of per-provider records with the same stamp and tombstone rules. A device that cannot unlock the envelope preserves it during other updates.
 
 mdmail reads the node and its FileNode state before downloading the blob. A replacement uploads a blob, then commits a guarded `FileNode/set` using `ifInState`. Initial creation rejects name collisions. On a conflict the client rereads and merges. FileNode push and stream reconnect trigger pulls, and local edits are debounced. There is no periodic full-file polling. Once a current Files document exists, mdmail uses that document instead of writing to Inbox metadata. On the first creation only, it can seed the new document from the validated `org.barbican.settings` Inbox metadata. The old metadata is left in place for older builds.
+
+Search history keeps the ten newest synced revisions in the same order on every device. Evicted revisions become tombstones. Searching for the same text in a newer revision can add it again.
 
 ## Tests
 

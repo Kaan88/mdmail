@@ -80,6 +80,7 @@ fn pref_allowed(key: &str) -> bool {
     if matches!(
         key,
         "settingsSyncDisabled"
+            | "replyDockShare"
             | "retentionConsent"
             | "adminKey"
             | "defaultMailApp"
@@ -206,49 +207,49 @@ fn assemble(shape: &Shape, items: &Items, current: &Value) -> Value {
             }
             tree
         }
-        Shape::Set | Shape::Search => {
+        Shape::Search => Value::Array(
+            recent_search_ids(items)
+                .iter()
+                .take(crate::search_history::MAX_RECENT)
+                .filter_map(|id| value(id).cloned())
+                .collect(),
+        ),
+        Shape::Set => {
             let current = current
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(|item| item_id(shape, item));
             let mut additions: Vec<_> = items.iter().filter(|(_, r)| r.value.is_some()).collect();
-            if *shape == Shape::Search {
-                additions.sort_by(|a, b| b.1.stamp.cmp(&a.1.stamp));
-            } else {
-                additions.sort_by(|a, b| a.1.stamp.cmp(&b.1.stamp));
-            }
+            additions.sort_by(|a, b| a.1.stamp.cmp(&b.1.stamp));
             let mut order: Vec<_> = current.collect();
-            if *shape == Shape::Search {
-                // Newly arrived queries go first. Existing local queries retain their order.
-                let mut first: Vec<_> = additions
-                    .iter()
-                    .filter(|(id, _)| !order.contains(id))
-                    .map(|(id, _)| (*id).clone())
-                    .collect();
-                first.extend(order);
-                order = first;
-            } else {
-                let rest: Vec<_> = additions
-                    .iter()
-                    .filter(|(id, _)| !order.contains(id))
-                    .map(|(id, _)| (*id).clone())
-                    .collect();
-                order.extend(rest);
-            }
-            let max = if *shape == Shape::Search {
-                crate::search_history::MAX_RECENT
-            } else {
-                usize::MAX
-            };
-            Value::Array(
-                order
-                    .iter()
-                    .filter_map(|key| value(key).cloned())
-                    .take(max)
-                    .collect(),
-            )
+            let rest: Vec<_> = additions
+                .iter()
+                .filter(|(id, _)| !order.contains(id))
+                .map(|(id, _)| (*id).clone())
+                .collect();
+            order.extend(rest);
+            Value::Array(order.iter().filter_map(|key| value(key).cloned()).collect())
         }
+    }
+}
+
+fn recent_search_ids(items: &Items) -> Vec<String> {
+    let mut active: Vec<_> = items
+        .iter()
+        .filter(|(_, record)| record.value.is_some())
+        .collect();
+    active.sort_by(|(a_id, a), (b_id, b)| b.stamp.cmp(&a.stamp).then(a_id.cmp(b_id)));
+    active.into_iter().map(|(id, _)| id.clone()).collect()
+}
+
+fn compact_searches(items: &mut Items) {
+    for id in recent_search_ids(items)
+        .into_iter()
+        .skip(crate::search_history::MAX_RECENT)
+    {
+        // Keep the evicted revision. A later search for the same text can still win.
+        items.get_mut(&id).expect("ranked search record").value = None;
     }
 }
 
@@ -491,6 +492,16 @@ fn read_file(path: &Path) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|_| "A local sync file contains invalid JSON.".into())
 }
 
+fn public_mcp_url(value: &Value) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(value.as_str()?).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
+}
+
 fn mcp_list(value: &Value) -> Value {
     Value::Object(
         value["mcpServers"]
@@ -508,19 +519,8 @@ fn mcp_list(value: &Value) -> Value {
                         public.insert(key.into(), value.clone());
                     }
                 }
-                if let Some(url) = entry
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .and_then(|url| reqwest::Url::parse(url).ok())
-                {
-                    if matches!(url.scheme(), "http" | "https")
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                    {
-                        public.insert("url".into(), json!(url.as_str()));
-                    }
+                if let Some(url) = entry.get("url").and_then(public_mcp_url) {
+                    public.insert("url".into(), json!(url.as_str()));
                 }
                 Some((id.clone(), Value::Object(public)))
             })
@@ -528,36 +528,43 @@ fn mcp_list(value: &Value) -> Value {
     )
 }
 
-fn write_mcp(path: &Path, local: &Value, updated: &Value) -> Result<(), String> {
+fn merge_mcp(local: &Value, updated: &Value) -> Value {
     let public = mcp_list(&json!({"mcpServers": updated}));
     let mut file = local.as_object().cloned().unwrap_or_default();
     let mut servers = Map::new();
     for (id, entry) in public.as_object().into_iter().flatten() {
-        let mut old = local["mcpServers"][id]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
+        let original = &local["mcpServers"][id];
+        let mut old = original.as_object().cloned().unwrap_or_default();
         for key in ["type", "enabled", "description"] {
             old.remove(key);
         }
-        // Preserve a credential-bearing URL that is only available on this device.
-        if mcp_list(&json!({"mcpServers": {(id): Value::Object(old.clone())}}))[id]
-            .get("url")
-            .is_some()
-        {
+        let old_url = public_mcp_url(&original["url"]);
+        let new_url = public_mcp_url(&entry["url"]);
+        let local_only_url =
+            original["url"].as_str().is_some_and(|url| !url.is_empty()) && old_url.is_none();
+        if !local_only_url {
             old.remove("url");
+            if let Some(url) = &new_url {
+                old.insert("url".into(), json!(url.as_str()));
+            }
+            if old_url.as_ref().map(reqwest::Url::origin)
+                != new_url.as_ref().map(reqwest::Url::origin)
+            {
+                old.remove("headers");
+            }
         }
         old.extend(
             entry
                 .as_object()
                 .into_iter()
                 .flatten()
+                .filter(|(key, _)| key.as_str() != "url")
                 .map(|(key, value)| (key.clone(), value.clone())),
         );
         servers.insert(id.clone(), Value::Object(old));
     }
     file.insert("mcpServers".into(), Value::Object(servers));
-    settings::write_file(path, &file).map_err(|e| e.to_string())
+    Value::Object(file)
 }
 
 pub(super) fn logins(client: &Client) -> Vec<LoginId> {
@@ -597,6 +604,18 @@ fn add(
 }
 
 impl Snapshot {
+    pub(super) fn compact(&self, items: &mut Blocks<Record>) {
+        // Remove geometry published by versions that allowed this preference to sync.
+        items.remove("preferences/replyDockShare");
+        for (name, block) in &self.blocks {
+            if block.shape == Shape::Search {
+                if let Some(records) = items.get_mut(name) {
+                    compact_searches(records);
+                }
+            }
+        }
+    }
+
     pub(super) fn read(client: &Client) -> Result<Self, String> {
         let prefs = Settings::load();
         let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
@@ -882,9 +901,17 @@ impl Snapshot {
                     if mcp_list(&current) != block.value {
                         continue;
                     }
-                    if next != block.value {
-                        write_mcp(path, &current, &next)?;
+                    if next == block.value {
+                        applied.insert(name.clone(), hashes(&block.shape, &next));
+                        continue;
                     }
+                    let mcp = merge_mcp(&current, &next);
+                    if mcp != current {
+                        let object = mcp.as_object().expect("MCP registry object");
+                        settings::write_file(path, object).map_err(|e| e.to_string())?;
+                    }
+                    applied.insert(name.clone(), hashes(&block.shape, &mcp_list(&mcp)));
+                    continue;
                 }
                 _ => continue,
             }
@@ -1001,6 +1028,9 @@ fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_crede
         "desktop.startAtLogin",
         "desktop.startMinimized",
         "windowBounds",
+        "windowState",
+        "assistantWidth",
+        "replyDockShare",
         "ai.claudePath",
         "ai.openaiKey",
         "deviceSync.account",
@@ -1008,6 +1038,136 @@ fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_crede
     ] {
         assert!(!pref_allowed(key), "{key}");
     }
+    // Audit every preference the Inbox transport denied. Account-scoped preferences are
+    // projected separately, so they never pass through the global preference allowlist.
+    for key in
+        crate::settings_sync::preference_names().filter(|key| !crate::settings_sync::is_synced(key))
+    {
+        assert_eq!(
+            pref_allowed(key) || SCOPED.contains(&key),
+            !matches!(key, "settingsSyncDisabled" | "replyDockShare"),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn searches_converge_at_the_limit_and_evicted_revisions_stay_deleted() {
+    use super::{merge_items, Stamp};
+    let entries = |start, end, device: &str| -> Items {
+        (start..end)
+            .map(|time| {
+                let value = json!(format!("query {time}"));
+                (
+                    item_id(&Shape::Search, &value),
+                    Record {
+                        stamp: Stamp(time, device.into()),
+                        value: Some(value),
+                    },
+                )
+            })
+            .collect()
+    };
+    let mut left = entries(1, 11, "left");
+    let mut right = entries(11, 21, "right");
+    let old = left.clone();
+    let (left_before, right_before) = (left.clone(), right.clone());
+    merge_items(&mut left, &right_before);
+    merge_items(&mut right, &left_before);
+    compact_searches(&mut left);
+    compact_searches(&mut right);
+    assert_eq!(left, right);
+    assert_eq!(
+        left.values()
+            .filter(|record| record.value.is_none())
+            .count(),
+        10
+    );
+    let left_history = assemble(&Shape::Search, &left, &json!(["query 1"]));
+    let right_history = assemble(&Shape::Search, &right, &json!(["query 19", "query 20"]));
+    assert_eq!(left_history, right_history);
+    assert_eq!(
+        left_history,
+        json!((11..=20)
+            .rev()
+            .map(|i| format!("query {i}"))
+            .collect::<Vec<_>>())
+    );
+    // Revisiting an old replica cannot resurrect a dropped revision in either merge direction.
+    merge_items(&mut left, &old);
+    let mut older = old;
+    merge_items(&mut older, &left);
+    assert_eq!(left, right);
+    assert_eq!(older, left);
+    let mut repeated = entries(1, 2, "left");
+    repeated.values_mut().next().unwrap().stamp.0 = 21;
+    merge_items(&mut left, &repeated);
+    compact_searches(&mut left);
+    assert_eq!(
+        assemble(&Shape::Search, &left, &right_history)[0],
+        "query 1"
+    );
+}
+
+#[test]
+fn an_older_cloud_document_cannot_restore_reply_pane_geometry() {
+    let snapshot = Snapshot {
+        blocks: BTreeMap::new(),
+        values: Blocks::new(),
+    };
+    let mut wire = Blocks::from([(
+        "preferences/replyDockShare".into(),
+        Items::from([(
+            String::new(),
+            Record {
+                stamp: super::Stamp(1, "older".into()),
+                value: Some(json!(0.4)),
+            },
+        )]),
+    )]);
+    snapshot.compact(&mut wire);
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn mcp_keeps_private_urls_and_only_keeps_headers_at_the_same_origin() {
+    let headers = json!({"Authorization": "fixture key"});
+    for private in [
+        "https://name:pass@mcp.example.test/api",
+        "https://mcp.example.test/api?token=secret",
+        "https://mcp.example.test/api#token",
+    ] {
+        let local = json!({"mcpServers":{"example":{"url":private,"headers":headers}}});
+        let incoming = json!({"example":{"url":"https://other.example.test/api","enabled":true,"headers":{"Authorization":"remote secret"}}});
+        let merged = merge_mcp(&local, &incoming);
+        assert_eq!(
+            merged["mcpServers"]["example"],
+            json!({"url":private,"headers":headers,"enabled":true})
+        );
+        assert!(!mcp_list(&merged)["example"]
+            .as_object()
+            .unwrap()
+            .contains_key("url"));
+    }
+    let local = json!({"mcpServers":{"example":{"url":"https://mcp.example.test/api","headers":headers,"env":{"LOCAL":"setting"}}}});
+    for url in [
+        "https://other.example.test/api",
+        "http://mcp.example.test/api",
+        "https://mcp.example.test:8443/api",
+    ] {
+        let merged = merge_mcp(&local, &json!({"example":{"url":url}}));
+        assert_eq!(
+            merged["mcpServers"]["example"],
+            json!({"url":url,"env":{"LOCAL":"setting"}})
+        );
+    }
+    let merged = merge_mcp(
+        &local,
+        &json!({"example":{"url":"https://mcp.example.test:443/new"}}),
+    );
+    assert_eq!(merged["mcpServers"]["example"]["headers"], headers);
+    let removed = merge_mcp(&local, &json!({"example":{"enabled":false}}));
+    assert!(removed["mcpServers"]["example"].get("headers").is_none());
 }
 
 #[test]

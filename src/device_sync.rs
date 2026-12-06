@@ -159,10 +159,10 @@ impl Checkpoint {
 
 fn merge_items(remote: &mut Items, local: &Items) {
     for (key, record) in local {
-        if remote
-            .get(key)
-            .is_none_or(|current| record.stamp > current.stamp)
-        {
+        if remote.get(key).is_none_or(|current| {
+            record.stamp > current.stamp
+                || (record.stamp == current.stamp && record.value.is_none())
+        }) {
             remote.insert(key.clone(), record.clone());
         }
     }

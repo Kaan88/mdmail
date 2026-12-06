@@ -303,6 +303,11 @@ pub(crate) fn str_pref(key: &str, default: &str) -> String { get_str(&current(),
 #[allow(dead_code)]
 pub(crate) fn int_pref(key: &str, default: i64) -> i64 { get_int(&current(), key, default) }
 
+pub(crate) fn sync_saved(prefs: &Map<String, Value>) {
+    crate::settings_sync::local_saved(prefs);
+    crate::device_sync::changed();
+}
+
 /// Write the prefs file whole or not at all: a temporary file in the same folder, renamed over it
 /// (a crash or a full disk mid-write leaves the old file, never half of one).
 pub(crate) fn write_file(p: &std::path::Path, prefs: &Map<String, Value>) -> std::io::Result<()> {
@@ -878,7 +883,7 @@ impl Settings {
             // a change to a synced setting goes to the account (debounced); after the cache has
             // it, so whatever that reads back is the new values. Not in an untrusted session:
             // its values started from the defaults, not from the user's settings.
-            if !untrusted { crate::device_sync::changed(); }
+            if !untrusted { sync_saved(&self.prefs); }
             std::thread::spawn(move || {
                 let _w = WRITE.lock();
                 write_save(&cell, seq, &write_file);
@@ -1074,7 +1079,7 @@ impl Settings {
     }
 
     pub fn reset(&mut self) {
-        self.prefs.clear();
+        self.prefs.retain(|key, _| key == crate::settings_sync::FILES_MIGRATED);
         self.save();
         let _ = std::fs::remove_file(crate::config_dir().join("settings.json"));
     }
@@ -1298,6 +1303,10 @@ impl Settings {
                 let enabled = self.bool(crate::device_sync::ENABLED, false);
                 let status = crate::device_sync::status();
                 out.push(toggle(crate::device_sync::ENABLED, "Sync between devices", &status.note, enabled));
+                if !self.bool(crate::settings_sync::FILES_MIGRATED, false) {
+                    let key = crate::settings_sync::DISABLED_KEY;
+                    out.push(toggle(key, "Settings sync", &crate::settings_sync::row_desc(), !self.bool(key, false)));
+                }
                 if enabled {
                     let logins = crate::device_sync::account_choices();
                     let selected = self.str(crate::device_sync::ACCOUNT, "");

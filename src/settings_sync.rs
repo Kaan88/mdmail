@@ -55,6 +55,7 @@ const MAX_ITEMS: usize = 1000;
 #[cfg(not(test))]
 const DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
 pub const DISABLED_KEY: &str = "settingsSyncDisabled";
+pub(crate) const FILES_MIGRATED: &str = "deviceSync.migrated";
 
 fn manifest_key() -> String { format!("{NS}.manifest") }
 fn part_prefix() -> String { format!("{NS}.part.") }
@@ -948,6 +949,7 @@ static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(not(test))]
 static PUSH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PUSHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static MIGRATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Flushes of an outgoing account still running: a pull waits for them.
 static FLUSHING: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
 static FLUSHED: std::sync::Condvar = std::sync::Condvar::new();
@@ -1034,7 +1036,44 @@ thread_local! {
     static STATE_WRITES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn disabled() -> bool { !cfg!(test) || frozen() || crate::settings::bool_pref(DISABLED_KEY, false) }
+pub(crate) fn migrated() -> bool { crate::settings::bool_pref(FILES_MIGRATED, false) }
+
+fn disabled() -> bool {
+    frozen() || migrated() || MIGRATING.load(std::sync::atomic::Ordering::SeqCst)
+        || crate::settings::bool_pref(DISABLED_KEY, false)
+}
+
+/// Freeze Inbox I/O while Files imports it. A write already in flight finishes before Files
+/// takes its snapshot. If Files fails, Inbox sync resumes without changing either switch.
+pub(crate) struct Handoff { _writes: std::sync::MutexGuard<'static, ()> }
+
+pub(crate) fn begin_handoff() -> Handoff {
+    flush();
+    wait_flushes(std::time::Duration::from_secs(10));
+    pause_inbox()
+}
+
+fn pause_inbox() -> Handoff {
+    let guard = PUSHING.lock().unwrap_or_else(|e| e.into_inner());
+    MIGRATING.store(true, std::sync::atomic::Ordering::SeqCst);
+    Handoff { _writes: guard }
+}
+
+impl Handoff {
+    pub(crate) fn complete(&self) -> bool {
+        crate::settings::Settings::put(FILES_MIGRATED, Some(json!(true)));
+        crate::settings::Settings::flush_checked()
+    }
+}
+
+impl Drop for Handoff {
+    fn drop(&mut self) {
+        MIGRATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        if !disabled() && ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            std::thread::spawn(restart);
+        }
+    }
+}
 
 /// Whether an account's settings are pulled: the server keeps metadata and the switch is on.
 fn may_pull(supported: bool, disabled: bool) -> bool { supported && !disabled }
@@ -1056,7 +1095,7 @@ fn applied() { if let Some(f) = ON_APPLIED.get() { f(); } }
 /// pushed a few seconds later; switching the sync back on pulls.
 #[cfg_attr(test, allow(dead_code))]
 pub fn local_saved(prefs: &Map<String, Value>) {
-    if frozen() { return; }
+    if frozen() || crate::settings::get_bool(prefs, FILES_MIGRATED, false) { return; }
     let s = with_state(|st| {
         let keep = st.active.is_some() && keep_cross();
         let s = st.saved_for(prefs, now_ms(), keep);
@@ -1073,7 +1112,7 @@ fn keep_cross() -> bool { crate::oauth::login_keys().len() > 1 }
 /// A sign-in, a restored session or an account switch: pull for `c` in the background. Nothing
 /// is pushed for it until this pull has settled.
 pub fn begin(c: std::sync::Arc<Client>) {
-    if frozen() { return; }
+    if frozen() || migrated() { return; }
     let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let ok = supported(&c);
     *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = if ok { None } else { Some(UNSUPPORTED) };
@@ -1153,6 +1192,7 @@ pub fn leave() {
 
 /// Give settings from this login a chance to reach its server before erasing credentials.
 pub fn flush_before_removal(login: &str, max: std::time::Duration) -> std::io::Result<usize> {
+    if migrated() { return Ok(0); }
     if let Some(active) = pending_push().filter(|active| active.client.login_key() == login) {
         counted(move || push_as(&active, false));
         wait_flushes(max);
@@ -1230,7 +1270,8 @@ fn reset_last_login(prefs: &mut Map<String, Value>) -> bool {
     prefs.retain(|key, _| !PER_ACCOUNT.contains(&key.as_str()) && !crate::folders::APPEARANCE_KEYS.contains(&key.as_str())
         && !LOGIN_LIST_KEYS.contains(&key.as_str()) && !matches!(key.as_str(), crate::calendar::SHARED_COLORS | "birthdayCalendarColor"));
     let cleared = prefs.len() != before;
-    let synced = prefs.get(DISABLED_KEY) != Some(&json!(true)) && reset_synced(prefs, false);
+    let synced = !crate::settings::get_bool(prefs, FILES_MIGRATED, false)
+        && prefs.get(DISABLED_KEY) != Some(&json!(true)) && reset_synced(prefs, false);
     cleared || synced
 }
 
@@ -1274,13 +1315,13 @@ fn forget(owner: &str) {
 
 /// The sync was switched back on: pull again for the account signed in.
 fn restart() {
-    if frozen() { return; }
+    if disabled() { return; }
     let a = ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(a) = a { begin(a.client); }
 }
 
 fn pull(a: Active) {
-    if frozen() { return; }
+    if disabled() { return; }
     // a restored session can sign in before the window set up the live settings
     for _ in 0..600 {
         if ON_APPLIED.get().is_some() { break; }
@@ -1288,11 +1329,12 @@ fn pull(a: Active) {
     }
     // the account just left gets its waiting changes first
     wait_flushes(std::time::Duration::from_secs(10));
+    if disabled() || !current(a.gen) { return; }
     let remote = fetch(&a.client).map(|f| f.remote);
     let keep = keep_cross();
     let mut out = None;
     crate::settings::with_live(|s| {
-        if !current(a.gen) { return; }
+        if disabled() || !current(a.gen) { return; }
         let r = with_state(|st| {
             let old = st.base.clone();
             let was_blocked = st.blocked;
@@ -1338,9 +1380,9 @@ fn push_now() {
 /// Push to `a` (one push at a time). `check_gen`: only while `a` is still the account signed in
 /// (a flush of the account being left goes regardless; the owner check still holds).
 fn push_as(a: &Active, check_gen: bool) {
-    if frozen() { return; }
+    if disabled() { return; }
     let _one = PUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    if check_gen && !current(a.gen) { return; }
+    if disabled() || (check_gen && !current(a.gen)) { return; }
     let keep = keep_cross();
     let gen = a.gen;
     let mut redraw = false;
@@ -2447,6 +2489,60 @@ mod tests {
         let t = std::time::Instant::now();
         wait_flushes(std::time::Duration::from_secs(5));
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn upgraded_inbox_sync_runs_until_files_import_is_committed() {
+        use crate::settings::Settings;
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = crate::settings::CacheScope::new();
+        let prior_active = ACTIVE.lock().unwrap().take();
+        assert!(!disabled(), "upgraded installs still use Inbox sync by default");
+        {
+            let _failed_migration = pause_inbox();
+            assert!(disabled());
+        }
+        assert!(!disabled(), "an unsuccessful migration leaves Inbox sync available");
+
+        let log: Log = Default::default();
+        let (client, server) = fake(CAPS, Srv {
+            meta: other_copy(json!({"theme":"dark"}), "2026-11-25T10:00:00.000Z", "aaa"),
+            ..Default::default()
+        }, &log);
+        let owner = client.account_scope();
+        let active = Active { client: Arc::new(client), owner: owner.clone(), acct: "a@mail.example.test".into(),
+            gen: GEN.load(std::sync::atomic::Ordering::SeqCst), settled: false, blocked: false };
+        let prior_state = STATE.lock().unwrap().replace(state(Some(&owner), None));
+        *ACTIVE.lock().unwrap() = Some(active.clone());
+        init(&Map::new(), Box::new(|| {}));
+        pull(active.clone());
+        assert_eq!(Settings::load().prefs["theme"], "dark");
+
+        let mut prefs = Settings::load();
+        prefs.remember("theme", json!("light"));
+        crate::settings::sync_saved(&prefs.prefs);
+        push_now();
+        assert_eq!(sets(&log).len(), 1);
+        let Remote::Blob { settings, .. } = decode(&server.lock().unwrap().meta) else { panic!("Inbox blob expected") };
+        assert_eq!(settings["theme"], "light");
+
+        prefs.remember(crate::device_sync::ENABLED, json!(true));
+        let handoff = begin_handoff();
+        let Remote::Blob { settings, .. } = fetch(&active.client).unwrap().remote else { panic!("migration source expected") };
+        assert_eq!(settings["theme"], "light");
+        assert!(handoff.complete());
+        drop(handoff);
+        let mut prefs = Settings::load();
+        prefs.remember(crate::device_sync::ENABLED, json!(false));
+        prefs.remember("theme", json!("dark"));
+        let request_count = log.lock().unwrap().len();
+        crate::settings::sync_saved(&prefs.prefs);
+        push_now();
+        pull(active);
+        assert_eq!(log.lock().unwrap().len(), request_count);
+        assert!(disabled(), "turning Files off after migration does not restart Inbox sync");
+        *STATE.lock().unwrap() = prior_state;
+        *ACTIVE.lock().unwrap() = prior_active;
     }
 
     #[test]

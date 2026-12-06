@@ -521,6 +521,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
     if !is_selected(client) {
         return Err("The sync account changed.".into());
     }
+    let handoff = (!crate::settings_sync::migrated()).then(crate::settings_sync::begin_handoff);
     let dir = crate::login_data_dir(client.login_key())
         .ok_or("The sync account has no local data folder.")?;
     let path = dir.join("device-sync-checkpoint.json");
@@ -574,6 +575,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         for (name, items) in &edits {
             merge_items(merged.items.entry(name.clone()).or_default(), items);
         }
+        snapshot.compact(&mut merged.items);
 
         let planned = if keys_allowed {
             plan_keys(
@@ -641,6 +643,11 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         }
         if (content_changed || elapsed) && !remote::write(client, &copy, &merged, current)? {
             continue;
+        }
+        if let Some(handoff) = &handoff {
+            if !handoff.complete() {
+                return Err("Could not save the Inbox sync migration locally.".into());
+            }
         }
         checkpoint.landing.extend(snapshot.landing(&merged.items));
         if let Some(plan) = &key_plan {

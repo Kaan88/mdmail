@@ -155,7 +155,6 @@ pub fn install_session(st: &Shared, session: &Session) {
     *st.lock().unwrap() = Some(c.clone());
     admin::bind_session(Some(c));
     livesync::start_session(c.clone());
-    crate::device_sync::active(Some(c.clone()));
     crate::cal_extra::forget_people();
     trustbook::begin(c);
     let p = crate::config_path();
