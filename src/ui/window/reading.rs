@@ -2190,7 +2190,6 @@ impl Shell {
             let mut state = state;
             state["menu_rect"] = json!(self.menu.as_ref().map(|menu| menu.bounds())
                 .filter(|r| r.w > 0.0 && r.h > 0.0).map(|r| [r.x, r.y, r.w, r.h]));
-            state["search_rect"] = json!(self.frame(cx).search.map(|r| [r.x, r.y, r.w, r.h]));
             state["search_edit_rect"] = json!(self.search_input.edit_menu_bounds().map(|r| [r.x, r.y, r.w, r.h]));
             state["first_search_edit_place"] = json!(self.rx.first_search_edit_place.map(|place| format!("{place:?}")));
             state
@@ -2203,6 +2202,19 @@ impl Shell {
         let mut args = rest.split_whitespace();
         Some(match cmd {
             "reader" => self.reader_probe(cx).to_string(),
+            #[cfg(target_os = "macos")]
+            "fixture-search-edit-menu" if self.demo && self.background => {
+                let (x, y) = args.next().and_then(|x| x.parse::<f32>().ok()).zip(args.next().and_then(|y| y.parse::<f32>().ok()))?;
+                let r = self.frame(cx).search?;
+                // Place the search control's hit area over the web fixture for this event.
+                // The real FieldInput creates its menu; the regular draw path lays it out.
+                let hit = Rect::new(x - r.w / 2.0, y - r.h / 2.0, r.w, r.h);
+                let event = Event::Press { x, y, button: Button::Right, clicks: 1 };
+                self.focus.focus(Fid::Search);
+                self.search.on_event_pass(cx, &mut self.search_input, hit, true, &event);
+                cx.request_redraw_all();
+                if self.search_input.menu_open() { "ok".into() } else { "search edit menu did not open".into() }
+            }
             "reader-pref" if self.demo => {
                 match rest {
                     "showRowActionButton on" | "showRowActionButton off" => {

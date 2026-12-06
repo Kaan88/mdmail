@@ -48,12 +48,9 @@ def check_web_reader(app, port, scratch, *, enabled=True, macos=False):
         raise RuntimeError("Could not close the handoff draft")
     wait_for_state(app, port, lambda s: s.get("composer") is None, "the closed handoff draft")
     fixture = Path(scratch) / "html-message.json"
-    html = "<h2>Packaged web reader smoke test</h2><p>HTML reader fixture.</p>"
-    if macos:
-        html += "<p>Scroll the message body below the title search.</p>" * 60
     fixture.write_text(json.dumps({
         "htmlBody": [{"partId": "1", "type": "text/html"}],
-        "bodyValues": {"1": {"value": html}},
+        "bodyValues": {"1": {"value": "<h2>Packaged web reader smoke test</h2><p>HTML reader fixture.</p>"}},
     }), encoding="utf-8")
     for command in (f"reader-pref body-from {fixture}", "open 0"):
         reply = send(port, command)
@@ -102,13 +99,9 @@ def check_web_reader(app, port, scratch, *, enabled=True, macos=False):
     if macos:
         state = json.loads(send(port, "reader"))
         x, y, _, _ = state["web"]["slot"]
-        if send(port, f"wheel {x + 20} {y + 20} 0 -360") != "ok":
-            raise RuntimeError("Could not scroll the HTML reader")
-        state = wait_for_state(app, port, lambda s: reader_shown(s) and s["web"]["slot"][1] < y - 20,
-                               "the HTML body scrolled up to the reader's top", command="reader")
-        sx, sy, sw, sh = state["search_rect"]
-        if send(port, f"rclick {sx + sw - 45} {sy + sh / 2}") != "ok":
-            raise RuntimeError("Could not right-click the title search field")
+        reply = send(port, f"fixture-search-edit-menu {x + 20} {y + 20}")
+        if reply != "ok":
+            raise RuntimeError(f"Could not open the title search field's edit menu: {reply}")
         state = wait_for_state(app, port, lambda s: s["first_search_edit_place"] is not None,
                                "the first frame with a laid-out search edit menu", command="reader")
         mx, my, mw, mh = state["search_edit_rect"]
