@@ -8,7 +8,12 @@ const SRV: i32 = 33;
 type RecordFn = extern "C" fn(*mut c_void, *const u8, usize, u16, u16, u16);
 
 extern "C" {
-    fn mdmail_dns_records(name: *const c_char, kind: i32, emit: RecordFn, context: *mut c_void) -> i32;
+    fn mdmail_dns_records(
+        name: *const c_char,
+        kind: i32,
+        emit: RecordFn,
+        context: *mut c_void,
+    ) -> i32;
 }
 
 fn query<T>(name: &str, kind: i32, emit: RecordFn) -> Result<Vec<T>, ()> {
@@ -18,16 +23,39 @@ fn query<T>(name: &str, kind: i32, emit: RecordFn) -> Result<Vec<T>, ()> {
     static RESOLVER: Mutex<()> = Mutex::new(());
     let _guard = RESOLVER.lock().unwrap_or_else(|e| e.into_inner());
     // The native resolver calls emit synchronously with this vector and borrowed records.
-    let status = unsafe { mdmail_dns_records(name.as_ptr(), kind, emit, (&mut records as *mut Vec<T>).cast()) };
-    if status == 0 { Ok(records) } else { Err(()) }
+    let status = unsafe {
+        mdmail_dns_records(
+            name.as_ptr(),
+            kind,
+            emit,
+            (&mut records as *mut Vec<T>).cast(),
+        )
+    };
+    if status == 0 {
+        Ok(records)
+    } else {
+        Err(())
+    }
 }
 
 pub(crate) fn srv(name: &str) -> Vec<Srv> {
-    extern "C" fn emit(out: *mut c_void, data: *const u8, size: usize, priority: u16, weight: u16, port: u16) {
+    extern "C" fn emit(
+        out: *mut c_void,
+        data: *const u8,
+        size: usize,
+        priority: u16,
+        weight: u16,
+        port: u16,
+    ) {
         let bytes = unsafe { std::slice::from_raw_parts(data, size) };
         if let Ok(target) = std::str::from_utf8(bytes) {
             let out = unsafe { &mut *out.cast::<Vec<Srv>>() };
-            out.push(Srv { target: target.into(), port, priority, weight });
+            out.push(Srv {
+                target: target.into(),
+                port,
+                priority,
+                weight,
+            });
         }
     }
     query(name, SRV, emit).unwrap_or_default()

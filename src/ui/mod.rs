@@ -98,8 +98,10 @@ pub(crate) fn receive_desktop_link(value: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn receive_desktop_notification(activation: crate::notify::Activation) {
-    post::hop(move |shell, cx| shell.queue_desktop_notification(cx, activation));
+pub(crate) fn receive_desktop_notification(
+    activation: crate::notify::Activation, reminder: Option<crate::platform::macos::ReminderTarget>,
+) {
+    post::hop(move |shell, cx| shell.queue_desktop_notification(cx, activation, reminder));
 }
 
 /// Opens the window and runs it until it closes. `demo`: the demo data source instead of the

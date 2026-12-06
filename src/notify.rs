@@ -437,7 +437,16 @@ fn keep_live<T>(live: &mut Vec<(String, T)>, key: String, value: T, cap: usize) 
 }
 
 /// Show a notification (from any thread).
-pub fn show(n: Note) {
+pub fn show(n: Note) { display(n, sys::show); }
+
+pub(crate) fn show_reminder(n: Note, due: &crate::reminders::Due) {
+    #[cfg(target_os = "macos")]
+    display(n, |n| crate::platform::macos::notify_reminder(n, due));
+    #[cfg(not(target_os = "macos"))]
+    { let _ = due; show(n); }
+}
+
+fn display(n: Note, send: impl FnOnce(Note)) {
     if !crate::settings::bool_pref(DEVICE_KEY, true) { return; }
     if crate::automation::enabled() {
         let mut s = SHOWN.lock().unwrap();
@@ -446,7 +455,7 @@ pub fn show(n: Note) {
         if len > 50 { s.drain(..len - 50); }
         return;
     }
-    sys::show(n);
+    send(n);
 }
 
 #[cfg(windows)]

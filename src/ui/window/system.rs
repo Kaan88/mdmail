@@ -23,6 +23,8 @@ fn now_ms() -> i64 { chrono::Utc::now().timestamp_millis() }
 pub(super) enum Launch {
     Link(String),
     Notification(notify::Activation),
+    #[cfg(target_os = "macos")]
+    NativeNotification(notify::Activation, Option<crate::platform::macos::ReminderTarget>),
     OpenMail(notify::MailRef),
     Tray(u32),
 }
@@ -248,8 +250,10 @@ impl Shell {
     }
 
     #[cfg(target_os = "macos")]
-    pub(in crate::ui) fn queue_desktop_notification(&mut self, cx: &mut Cx<'_, Msg>, activation: notify::Activation) {
-        self.launches.push_back(Launch::Notification(activation));
+    pub(in crate::ui) fn queue_desktop_notification(
+        &mut self, cx: &mut Cx<'_, Msg>, activation: notify::Activation, reminder: Option<crate::platform::macos::ReminderTarget>,
+    ) {
+        self.launches.push_back(Launch::NativeNotification(activation, reminder));
         self.drain_launches(cx);
     }
 
@@ -263,7 +267,7 @@ impl Shell {
                 }
             }
             #[cfg(target_os = "macos")]
-            if matches!(self.launches.front(), Some(Launch::Notification(_))) && !self.has_folders() {
+            if matches!(self.launches.front(), Some(Launch::NativeNotification(..))) && !self.has_folders() {
                 if self.signed_out() { self.status = "Sign in to open the notification.".into(); }
                 return;
             }
@@ -278,6 +282,8 @@ impl Shell {
                     return;
                 }
                 Some(Launch::Notification(activation)) => self.toast_activated(cx, activation),
+                #[cfg(target_os = "macos")]
+                Some(Launch::NativeNotification(activation, reminder)) => self.native_notification_action(cx, activation, reminder),
                 Some(Launch::OpenMail(reference)) => self.open_from_toast(cx, reference),
                 Some(Launch::Tray(id)) => self.run_tray_command(cx, id),
                 None => return,
@@ -361,6 +367,25 @@ impl Shell {
     }
 
     // ---------------- notifications ----------------
+
+    #[cfg(target_os = "macos")]
+    fn native_notification_action(
+        &mut self, cx: &mut Cx<'_, Msg>, activation: notify::Activation, reminder: Option<crate::platform::macos::ReminderTarget>,
+    ) {
+        if let (Some(target), ToastDo::Reminder { key, owner, snooze: None }) = (reminder, desk::toast_do(&activation)) {
+            if self.reminder_owner().as_deref() == Some(owner.as_str()) {
+                self.show_main(cx);
+                if let Some(due) = self.reminders.as_mut().and_then(|r| r.dismiss(&key)) {
+                    self.open_reminder(cx, &due);
+                } else {
+                    self.open_reminder_event(cx, &target.event, target.start_ms);
+                }
+                cx.request_redraw_all();
+                return;
+            }
+        }
+        self.toast_activated(cx, activation);
+    }
 
     pub(super) fn toast_activated(&mut self, cx: &mut Cx<'_, Msg>, a: notify::Activation) {
         if self.launches_wait_for_account() {
@@ -684,7 +709,7 @@ impl Shell {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
             self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
             self.note_centre(login, notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
-            if let Some(n) = desk::reminder_note(d, owner, dnd, sound, tone, now) { notify::show(hide(n)); }
+            if let Some(n) = desk::reminder_note(d, owner, dnd, sound, tone, now) { notify::show_reminder(hide(n), d); }
         }
         if prefs.bool(notify::DEVICE_KEY, true) && !dnd && !self.background {
             cx.window().request_user_attention(Some(winit::window::UserAttentionType::Informational));
@@ -753,13 +778,17 @@ impl Shell {
 
     /// The calendar on the day of a reminder's event, the event picked.
     fn open_reminder(&mut self, cx: &mut Cx<'_, Msg>, d: &reminders::Due) {
+        self.open_reminder_event(cx, &d.event, d.start_ms);
+    }
+
+    fn open_reminder_event(&mut self, cx: &mut Cx<'_, Msg>, event: &str, start_ms: Option<i64>) {
         use crate::ui::calendar_page::Act;
         self.open_calendar();
-        let day = d.start_ms.and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.with_timezone(&chrono::Local).date_naive());
+        let day = start_ms.and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.with_timezone(&chrono::Local).date_naive());
         if let (Some(day), Some(p)) = (day, self.cal.page.as_mut()) { p.goto(day); }
         self.cal_act(cx, Act::Range);
-        if let Some(p) = self.cal.page.as_mut() { p.sel = Some(d.event.clone()); }
-        self.cal_act(cx, Act::Select(d.event.clone()));
+        if let Some(p) = self.cal.page.as_mut() { p.sel = Some(event.to_owned()); }
+        self.cal_act(cx, Act::Select(event.to_owned()));
     }
 
 

@@ -8,7 +8,7 @@
 #include <string.h>
 
 extern bool mdmail_receive_link(const char *value);
-extern void mdmail_receive_notification(const char *action, const char *context, const char *profile);
+extern void mdmail_receive_notification(const char *action, const char *context, const char *profile, const char *reminder);
 
 static NSString *const BundleID = @"com.kaan88.mdmail";
 static NSString *const CalendarType = @"com.apple.ical.ics";
@@ -72,7 +72,8 @@ static void openFiles(__unused id delegate, __unused SEL selector,
         NSDictionary *info = response.notification.request.content.userInfo;
         NSString *context = info[@"context"];
         NSString *profile = info[@"profile"];
-        mdmail_receive_notification(action.UTF8String, context.UTF8String, profile.UTF8String);
+        NSString *reminder = info[@"reminder"];
+        mdmail_receive_notification(action.UTF8String, context.UTF8String, profile.UTF8String, reminder.UTF8String);
     }
     done();
 }
@@ -101,7 +102,7 @@ void mdmail_macos_notify(const char *json) {
             content.title = note[@"title"];
             content.body = note[@"body"];
             content.threadIdentifier = note[@"group"];
-            content.userInfo = @{@"context": note[@"context"], @"profile": note[@"profile"]};
+            content.userInfo = @{@"context": note[@"context"], @"profile": note[@"profile"], @"reminder": note[@"reminder"]};
             if ([note[@"sound"] boolValue]) content.sound = UNNotificationSound.defaultSound;
 
             NSMutableArray<UNNotificationAction *> *actions = [NSMutableArray array];

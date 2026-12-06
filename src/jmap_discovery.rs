@@ -2,11 +2,11 @@
 use std::collections::HashSet;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Srv {
-    target: String,
-    port: u16,
-    priority: u16,
-    weight: u16,
+pub(crate) struct Srv {
+    pub target: String,
+    pub port: u16,
+    pub priority: u16,
+    pub weight: u16,
 }
 
 trait Resolver {
