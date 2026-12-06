@@ -7,6 +7,33 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+mdmail now runs on macOS and Linux, and can keep your settings in step across devices.
+
+### macOS and Linux
+
+- mdmail runs on macOS (Apple Silicon) and Linux (x86_64), with the same mail, calendar, contacts, Files and assistant as on Windows.
+- Download the macOS DMG or app ZIP, or the Linux AppImage, from the release page. The macOS app is not notarised: on first launch, open System Settings > Privacy & Security and choose Open Anyway.
+- On macOS, sign-ins are kept in the Keychain; on Linux, in the Secret Service.
+- On macOS, mdmail opens mailto:, webcal: and .ics links and files, and Settings can make it your default for mail and calendar links.
+- Start at login, notifications with actions and the Dock unread badge work on macOS, and remote images follow the system proxy.
+- HTML mail, conversation cards and HTML and PDF previews show in WKWebView on macOS and WebKitGTK on Linux.
+- Linux needs GTK 3 and WebKitGTK 4.1 for HTML mail (libgtk-3-0 and libwebkit2gtk-4.1-0 on Debian and Ubuntu, webkit2gtk4.1 on Fedora). Without them, mail opens in the plain-text reader.
+- On Linux, mdmail runs under X11, including XWayland on a Wayland desktop.
+- Opening mdmail a second time hands off to the running window.
+
+### Sync
+
+- Turn on Sync between devices in Settings > Backup & reset to share your settings between installs through your own Stalwart Files.
+- It syncs preferences, pins, mutes, trusted senders, assistant settings, memory and chat history, and the MCP server list. Settings that belong to one device stay there.
+- AI API keys sync encrypted with a passphrase you set once and enter on each device.
+- Pause any section on one device with This device only. An upgrade keeps Inbox sync until the first Files sync succeeds.
+
+### Updates
+
+- mdmail updates itself on macOS (the app bundle) and on Linux (the AppImage), and saves your drafts before it quits.
+- Windows still updates through Hub or the installer; Hub is Windows-only.
+- Debian packages and copies mdmail cannot replace show a download link instead.
+
 ## 0.5.0 — 2026-12-05
 
 mdmail brings a redesigned mail experience, an AI assistant, calendar and account improvements, and in-app updates.

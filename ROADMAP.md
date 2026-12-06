@@ -51,9 +51,9 @@ The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, gro
 
 **The polish gate.** When the lanes the owner wants before polish are merged, the owner checks the final results. On approval, a Fable high review covers polish and design consistency, followed by fix lanes. Open items from the 2026-12-01 design review include small windows (1.7), star state (2.4), the reader's shape between a message and a conversation (2.5), and editor details (2.10).
 
-**After polish:** Linux desktop validation (G-007, G-090). The keyless updater passed loopback verification through download, pending approval and withdrawal handling. Actual installation and Hub's quit signal are post-release checks (G-087, G-088). See [RELEASING.md](docs/RELEASING.md). Releases wait for the owner's approval. Printing is cut (G-008, G-010 and G-074).
+**After polish:** The macOS and Linux port is merged (builds, release assets, self-update, Keychain and Secret Service, Launch Services handlers, WKWebView and WebKitGTK mail, device sync; see docs/PORTING.md). What remains is checking it on real Mac and Linux desktops (G-007, G-090). The keyless updater passed loopback verification through download, pending approval and withdrawal handling. Actual installation and Hub's quit signal are post-release checks (G-087, G-088). See [RELEASING.md](docs/RELEASING.md). Releases wait for the owner's approval. Printing is cut (G-008, G-010 and G-074).
 
-Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, grant management for mail, calendars and address books, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout; focus outline, large targets, visual alerts and the rail account list dropped (owner 2026-12-02). Public file links (the owner's Stalwart fork's file sharing) and file links in mail (G-079) are cut (owner 2026-12-02). Settings link rows to other pages are not built: one home per setting (owner 2026-12-02). Date format region stays (owner 2026-12-02). The archived team features (shared mailboxes, sharing, invitations, groups, templates, phishing reports and the rest) are each one revertable group in docs/ARCHIVE.md; deferred with them: grammar proofreading, Compose button placement, the theme gallery and theme import, Settings and menu text scaling, Linux desktop verification.
+Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, grant management for mail, calendars and address books, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout; focus outline, large targets, visual alerts and the rail account list dropped (owner 2026-12-02). Public file links (the owner's Stalwart fork's file sharing) and file links in mail (G-079) are cut (owner 2026-12-02). Settings link rows to other pages are not built: one home per setting (owner 2026-12-02). Date format region stays (owner 2026-12-02). The archived team features (shared mailboxes, sharing, invitations, groups, templates, phishing reports and the rest) are each one revertable group in docs/ARCHIVE.md; deferred with them: grammar proofreading, Compose button placement, the theme gallery and theme import, Settings and menu text scaling, and checks of the macOS and Linux port on real desktops (the port itself is done, see docs/PORTING.md).
 
 ## Schedule (history, superseded 2026-11-25)
 
@@ -123,7 +123,7 @@ The repository is public, and every later phase builds on these.
 | Re-check `cid:` images in a re-opened draft | GAPS P1-14 |
 | Contacts data bugs: the `units` list lost on save; the 29 February birthday | D-M5-A06, D-M5-A07 |
 | vCard limits on untrusted files | D-M5-03, D-M5-A03, D-M5-A04 |
-| Mailto on Linux | GAPS P0-5 (needs a Linux build) |
+| Mailto on Linux | GAPS P0-5 (needs a Linux build); macOS and Linux build and handlers done since 0.5.0 (docs/PORTING.md) |
 
 ## Phase 2, track A: reader safety and mail moves (2–3 weeks) (history, superseded 2026-11-25)
 
@@ -259,7 +259,7 @@ Many of the plugin slots live on these screens.
 - Run CI for the first time: Inno installer, portable zip, .deb, AppImage. The MSI is on hold (built only with the repository variable `BUILD_MSI` = true). `packaging/inno/README.md` and Hub's `docs/COMPLIANCE.md` say what a release must carry; `CHANGELOG.md` drives the notes.
 - Run the updater end to end, and add the started-marker rollback (C# ADR 0009).
 - A local signed daily channel for the user's own build.
-- First Linux compile: WebKitGTK, Secret Service, the portal colour scheme, mailto handling.
+- First Linux compile: WebKitGTK, Secret Service, the portal colour scheme, mailto handling. (Done since 0.5.0 for Linux and macOS: see docs/PORTING.md; real-desktop checks remain.)
 
 ---
 

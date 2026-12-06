@@ -1,7 +1,8 @@
 # mdmail
 
 A Rust mail, calendar and contacts client for a person using their own Stalwart accounts (called
-Barbican until v25). [ARCHIVE.md](docs/ARCHIVE.md) records the archived team features and how to
+Barbican until v25). mdmail runs on Windows, macOS and Linux; Hub is Windows-only, while the mac and
+Linux builds update themselves. [ARCHIVE.md](docs/ARCHIVE.md) records the archived team features and how to
 restore them. The plan is in `ROADMAP.md` (gaps in `GAPS.md`). `CSHARP-LESSONS.md` records lessons
 from the previous C# port.
 

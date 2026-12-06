@@ -58,8 +58,10 @@ accessor does not expose the configured popup [T-007].
   [G-049]. Priority, previously stored draft label data, recipient autocomplete and smart compose,
   auto-reply templates and the personal Files pages all stay.
 - **Still deferred** (ARCHIVE.md, "Deferred planning"): grammar proofreading, the Compose button
-  placement, the theme gallery and custom theme import, Settings and menu text scaling, and Linux
-  desktop verification (WebKitGTK, Secret Service, portal colour scheme, mailto handoff).
+  placement, the theme gallery and custom theme import, Settings and menu text scaling, and
+  checks of the macOS and Linux port on real desktops. The port itself is done (builds, release
+  assets, self-update, Keychain and Secret Service, Launch Services handlers, WKWebView and
+  WebKitGTK mail); the remaining checks are in [docs/PORTING.md](docs/PORTING.md).
 - **Cut, not coming back:** see [docs/FEATURE-CUT.md](docs/FEATURE-CUT.md) (plugins, offline and
   outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out
   windows, app lock, grant management, Find a time, list columns, tabs, the server directory

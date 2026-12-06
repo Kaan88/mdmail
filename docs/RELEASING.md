@@ -21,11 +21,50 @@ own GitHub release pages.
    git push origin refs/tags/v0.5.0
    ```
 
+## What the Release workflow produces
+
+The `Release` workflow (`.github/workflows/release.yml`) first checks the tag has a
+`CHANGELOG.md` entry, then builds and tests on Windows x64, Ubuntu 22.04 x64 and an
+Apple Silicon runner. The `publish` job collects every artifact, writes the notes,
+`hub.txt`, the desktop update manifests and `SHA256SUMS`, creates a draft release with
+all of `dist/*`, checks `hub.txt` and both manifests by downloading them again, and
+only then publishes. A stable release is marked latest only when it is the highest
+stable tag.
+
+| Platform | Assets | Used for |
+| --- | --- | --- |
+| Windows | `mdmail-Setup-<v>.exe`, `mdmail-<v>-windows-x86_64.zip` (the MSI only with `vars.BUILD_MSI`) | Hub, the in-app updater, manual install |
+| Linux | `mdmail-<v>-linux-x86_64.AppImage`, the `.deb` from cargo-deb | AppImage self-update and manual install; the `.deb` is manual install |
+| macOS | `mdmail-<v>-macos-aarch64.zip` (ditto ZIP with one ad-hoc-signed `mdmail.app`), `mdmail-<v>-macos-aarch64.dmg` | ZIP for self-update; DMG for manual install |
+| All | `hub.txt`, `mdmail-update.txt`, `mdmail-update-macos.txt`, `release-notes-<v>.md`, `SHA256SUMS` | Hub, the toolkit updater, notes, checksums |
+
+The update manifests come from `packaging/write-desktop-manifests.sh`. Each is a
+small `key: value` file with `manifest: 1`, `version`, and `<platform>.asset`,
+`.url`, `.sha256` and `.size` for the release download:
+
+- `mdmail-update.txt` (the Linux manifest, found by the toolkit under the base name)
+  describes the AppImage as `linux-x86_64`.
+- `mdmail-update-macos.txt` describes the app ZIP as `macos-aarch64`.
+
+The script refuses a package over 128 MiB, the toolkit's limit. Windows keeps
+`hub.txt` and the Inno installer as before. The macOS app is ad-hoc signed only (no
+Developer ID, no notarisation), so the first launch on a Mac needs **System
+Settings → Privacy & Security → Open Anyway**.
+
+The `hub.txt` and SHA-256 rules for Hub apply to the Windows files only. Everything
+in `dist/` is uploaded, so macOS and Linux files appear next to them.
+
+CI builds on pushes and pull requests keep the macOS DMG, the macOS app ZIP and the Linux
+AppImage as workflow artifacts for 14 days (`.github/workflows/ci.yml`). They are test
+builds and never a release.
+
 ## Verify after publishing
 
 - Confirm the Release run succeeded and GitHub's latest release contains
   `hub.txt`, `mdmail-Setup-0.5.0.exe`, the portable ZIP, `SHA256SUMS`, and
-  `release-notes-0.5.0.md`. Check that the latest `hub.txt` downloads publicly.
+  `release-notes-0.5.0.md`, plus the AppImage, `.deb`, macOS ZIP and DMG, and
+  `mdmail-update.txt` and `mdmail-update-macos.txt`. Check that the latest `hub.txt`
+  downloads publicly.
 - Confirm Hub shows version `0.5.0` and its notes. Hub can cache release
   information for up to six hours. For an upgrade from `0.2.1`, use the tray
   icon's **Quit** once before starting Setup from Hub. Check that mdmail retains
