@@ -33,6 +33,7 @@ const NS: &str = "org.barbican.settings";
 const FORMAT: i64 = 1;
 /// Stalwart's limit for one metadata value (the value's JSON in UTF-8).
 pub const MAX_ENTRY_BYTES: usize = 8192;
+const PART_WRAPPER_BYTES: usize = r#"{"d":""}"#.len();
 
 #[cfg(test)]
 fn valid_metadata_key(key: &str) -> bool {
@@ -376,9 +377,9 @@ fn escaped_len(c: char) -> usize {
     match c { '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2, c if (c as u32) < 0x20 => 6, c => c.len_utf8() }
 }
 
-/// `text` split into strings whose JSON (quotes and escapes included) fits one entry.
+/// `text` split into strings whose wrapped JSON fits one metadata entry.
 pub fn chunk(text: &str) -> Vec<String> {
-    let budget = MAX_ENTRY_BYTES - 2;
+    let budget = MAX_ENTRY_BYTES - PART_WRAPPER_BYTES;
     let mut out = vec![];
     let mut cur = String::new();
     let mut used = 0;
@@ -407,11 +408,12 @@ fn good_gen(g: &str) -> bool { (1..=16).contains(&g.len()) && g.bytes().all(|b| 
 pub fn encode(settings: &Map<String, Value>, updated: &str, gen: &str) -> Result<(Vec<(String, Value)>, Value), String> {
     let text = json!({"format": FORMAT, "settings": settings}).to_string();
     if text.len() > MAX_BLOB_BYTES { return Err(format!("Your settings are too big to sync ({} of {} bytes).", text.len(), MAX_BLOB_BYTES)); }
-    let parts = chunk(&text);
-    let stored: usize = parts.iter().map(|p| value_bytes(&json!(p))).sum();
+    let parts: Vec<_> = chunk(&text).into_iter().enumerate()
+        .map(|(i, data)| (part_key(gen, i), json!({"d": data}))).collect();
+    let stored: usize = parts.iter().map(|(_, part)| value_bytes(part)).sum();
     if parts.len() > MAX_PARTS || stored > MAX_BLOB_BYTES { return Err(format!("Your settings are too big to sync ({stored} of {MAX_BLOB_BYTES} bytes).")); }
     let manifest = json!({"format": FORMAT, "updatedAt": updated, "gen": gen, "parts": parts.len(), "bytes": text.len(), "sha256": sha256_hex(&text)});
-    Ok((parts.into_iter().enumerate().map(|(i, p)| (part_key(gen, i), Value::String(p))).collect(), manifest))
+    Ok((parts, manifest))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -439,7 +441,8 @@ pub fn decode(meta: &Value) -> Remote {
     if m["format"].as_i64() != Some(FORMAT) || !good_gen(gen) || parts == 0 || parts as usize > MAX_PARTS { return Remote::NotReady; }
     let mut text = String::new();
     for i in 0..parts as usize {
-        let Some(p) = meta[part_key(gen, i)].as_str() else { return Remote::NotReady };
+        let part = &meta[part_key(gen, i)];
+        let Some(p) = part["d"].as_str().or_else(|| part.as_str()) else { return Remote::NotReady };
         text.push_str(p);
         if text.len() > MAX_BLOB_BYTES { return Remote::NotReady; }
     }
@@ -1050,28 +1053,50 @@ fn disabled() -> bool {
 pub(crate) struct Handoff {
     _writes: Option<std::sync::MutexGuard<'static, ()>>,
     use_inbox: bool,
+    pub(crate) flush_error: Option<String>,
 }
 
 pub(crate) struct LocalPending {
     pub(crate) owner: String,
     pub(crate) key: String,
     pub(crate) common: Value,
+    pub(crate) value: Option<Value>,
+    edited_at: i64,
 }
 
-pub(crate) fn begin_handoff(client: &Client) -> Result<Handoff, String> {
-    let use_inbox = inbox_enabled();
-    if use_inbox {
-        wait_flushes(std::time::Duration::from_secs(10));
-        if let Some(active) = pending_push() {
-            push_as_checked(&active, true).map_err(|error| format!("Could not send pending Inbox settings before migration: {error}"))?;
-        }
+pub(crate) fn log_handoff_error(message: &str) {
+    let path = crate::config_dir().join("device-sync-migration.log");
+    let line = format!("{} {message}\n", chrono::Utc::now().to_rfc3339());
+    use std::io::Write;
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = log.write_all(line.as_bytes());
     }
-    let handoff = pause_inbox();
+}
+
+pub(crate) fn begin_handoff() -> Result<Handoff, String> {
+    let use_inbox = inbox_enabled();
+    let active = if use_inbox {
+        wait_flushes(std::time::Duration::from_secs(10));
+        pending_push()
+    } else { None };
+    let mut handoff = pause_inbox();
     if handoff.uses_inbox() != use_inbox || inbox_enabled() != use_inbox {
         return Err("The Inbox sync switch changed. Retry Files migration.".into());
     }
-    if handoff.has_pending(client) {
-        return Err("Inbox settings still have unsent changes. Sync them before retrying Files migration.".into());
+    if let Some(active) = active.filter(|a| current(a.gen)) {
+        // A legacy push merges Inbox edits before the write. Stage it on a copy so the
+        // local values and journal survive until Files commits, even if either write fails.
+        let (mut prefs, mut state) = crate::settings::with_live(|s| {
+            with_state(|st| (s.prefs.clone(), st.clone()))
+        });
+        let mut access = |f: &mut dyn FnMut(&mut Map<String, Value>, &mut DeviceState) -> bool| {
+            f(&mut prefs, &mut state);
+        };
+        if let Err(error) = push_core(&active.client, &active.owner, &active.acct, keep_cross(), &now_ms, &mut access) {
+            let message = format!("Could not send pending Inbox settings before migration: {error}");
+            log_handoff_error(&message);
+            handoff.flush_error = Some(message);
+        }
     }
     Ok(handoff)
 }
@@ -1080,56 +1105,55 @@ fn pause_inbox() -> Handoff {
     let use_inbox = inbox_enabled();
     let guard = use_inbox.then(|| PUSHING.lock().unwrap_or_else(|e| e.into_inner()));
     MIGRATING.store(true, std::sync::atomic::Ordering::SeqCst);
-    Handoff { _writes: guard, use_inbox }
+    Handoff { _writes: guard, use_inbox, flush_error: None }
 }
 
 impl Handoff {
     pub(crate) fn uses_inbox(&self) -> bool { self.use_inbox }
 
-    pub(crate) fn still_current(&self, client: &Client) -> bool {
-        self.use_inbox == inbox_enabled() && !self.has_pending(client)
+    pub(crate) fn still_current(&self) -> bool {
+        self.use_inbox == inbox_enabled()
     }
 
-    fn has_pending(&self, client: &Client) -> bool {
-        if !self.use_inbox { return false; }
-        let target = client.account_scope();
-        let keep = keep_cross();
-        with_state(|st| {
-            let relevant = |owner: &str| owner == target || st.active.as_deref() == Some(owner);
-            let dirty = |key: &str| journal_key(key) && publishable(key, keep);
-            (st.owner.as_deref().is_some_and(relevant) && st.dirty.keys().any(|key| dirty(key)))
-                || st.pending.iter().any(|(owner, saved)| relevant(owner)
-                    && saved["dirty"].as_object().is_some_and(|keys| keys.keys().any(|key| dirty(key))))
-        })
-    }
-
-    /// With Inbox sync off, the journal identifies the local edits to carry to Files. Its
+    /// The journal identifies edits that did not reach the Inbox and need to go to Files. Its
     /// common values identify edits within a list or map without deleting unrelated Files items.
     pub(crate) fn pending_local(&self, client: &Client) -> Vec<LocalPending> {
-        if self.use_inbox { return Vec::new(); }
-        let target = client.account_scope();
-        with_state(|st| {
-            let relevant = |owner: &str| owner == target || st.active.as_deref() == Some(owner);
-            let mut marked = std::collections::BTreeMap::new();
-            for (owner, saved) in st.pending.iter().filter(|(owner, _)| relevant(owner)) {
-                for (key, _) in saved["dirty"].as_object().into_iter().flatten().filter(|(key, _)| is_synced(key)) {
-                    marked.insert((owner.clone(), key.clone()), saved["common"][key].clone());
-                }
-            }
-            if let Some(owner) = st.owner.as_ref().filter(|owner| relevant(owner) && !st.blocked) {
-                for key in st.dirty.keys().filter(|key| is_synced(key)) {
-                    let common = st.common.get(key).cloned().unwrap_or_default();
-                    marked.insert((owner.clone(), key.clone()), common);
-                }
-            }
-            marked.into_iter().map(|((owner, key), common)| LocalPending { owner, key, common }).collect()
-        })
+        let mut edits = pending_local(client);
+        edits.sort_by(|a, b| (a.edited_at, &a.owner, &a.key).cmp(&(b.edited_at, &b.owner, &b.key)));
+        edits
     }
 
     pub(crate) fn complete(&self) -> bool {
         crate::settings::Settings::put(FILES_MIGRATED, Some(json!(true)));
         crate::settings::Settings::flush_checked()
     }
+}
+
+fn pending_local(client: &Client) -> Vec<LocalPending> {
+    let target = client.account_scope();
+    let prefs = crate::settings::snapshot();
+    with_state(|st| {
+        let relevant = |owner: &str| owner == target || st.active.as_deref() == Some(owner);
+        let mut marked = std::collections::BTreeMap::new();
+        for (owner, saved) in st.pending.iter().filter(|(owner, _)| relevant(owner)) {
+            for (key, stamp) in saved["dirty"].as_object().into_iter().flatten().filter(|(key, _)| is_synced(key)) {
+                marked.insert((owner.clone(), key.clone()), LocalPending {
+                    owner: owner.clone(), key: key.clone(), common: saved["common"][key].clone(),
+                    value: saved["values"].get(key).cloned(), edited_at: stamp.as_i64().unwrap_or_default(),
+                });
+            }
+        }
+        if let Some(owner) = st.owner.as_ref().filter(|owner| relevant(owner) && !st.blocked) {
+            let current = view(&prefs, Some(owner));
+            for (key, stamp) in st.dirty.iter().filter(|(key, _)| is_synced(key)) {
+                marked.entry((owner.clone(), key.clone())).or_insert_with(|| LocalPending {
+                    owner: owner.clone(), key: key.clone(), common: st.common.get(key).cloned().unwrap_or_default(),
+                    value: Some(current.get(key).cloned().unwrap_or_default()), edited_at: stamp.as_i64().unwrap_or_default(),
+                });
+            }
+        }
+        marked.into_values().collect()
+    })
 }
 
 impl Drop for Handoff {
@@ -1178,7 +1202,17 @@ fn keep_cross() -> bool { crate::oauth::login_keys().len() > 1 }
 /// A sign-in, a restored session or an account switch: pull for `c` in the background. Nothing
 /// is pushed for it until this pull has settled.
 pub fn begin(c: std::sync::Arc<Client>) {
-    if frozen() || migrated() { return; }
+    if let Some(a) = activate(c) { std::thread::spawn(move || pull(a)); }
+}
+
+#[cfg(test)]
+pub(crate) fn begin_for_migration_test(c: std::sync::Arc<Client>) {
+    init(&crate::settings::snapshot(), Box::new(|| {}));
+    if let Some(a) = activate(c) { pull(a); }
+}
+
+fn activate(c: std::sync::Arc<Client>) -> Option<Active> {
+    if frozen() || migrated() { return None; }
     let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let ok = supported(&c);
     *NOTE.lock().unwrap_or_else(|e| e.into_inner()) = if ok { None } else { Some(UNSUPPORTED) };
@@ -1194,10 +1228,9 @@ pub fn begin(c: std::sync::Arc<Client>) {
         });
         if migrated { s.save(); }
     });
-    if !current(gen) { return; }
+    if !current(gen) { return None; }
     *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
-    if !may_pull(ok, disabled()) { return; }
-    std::thread::spawn(move || pull(a));
+    may_pull(ok, disabled()).then_some(a)
 }
 
 /// Nothing more goes to (or comes from) the account that was in.
@@ -1522,18 +1555,59 @@ mod tests {
         let (parts, manifest) = encode(&s, "2026-11-25T10:00:00.000Z", "0a1b").unwrap();
         assert!(parts.len() > 1, "{}", parts.len());
         for (k, v) in &parts {
+            assert!(v["d"].is_string(), "{k}");
             assert!(value_bytes(v) <= MAX_ENTRY_BYTES, "{k}");
             assert!(valid_metadata_key(k.strip_prefix("org.barbican.").unwrap()), "{k}");
         }
+        assert!(manifest.is_object());
         assert_eq!(manifest["parts"], parts.len());
         let Remote::Blob { manifest: m, settings, .. } = decode(&meta_of(&parts, &manifest)) else { panic!() };
         assert_eq!(m.gen, "0a1b");
         assert_eq!(settings, s);
         assert_eq!(chunk(""), vec![String::new()]);
         // a piece never splits inside the budget wrongly: the exact budget fits, one more does not
-        let exact = "a".repeat(MAX_ENTRY_BYTES - 2);
+        let exact = "a".repeat(MAX_ENTRY_BYTES - PART_WRAPPER_BYTES);
         assert_eq!(chunk(&exact).len(), 1);
         assert_eq!(chunk(&format!("{exact}\"")).len(), 2);
+    }
+
+    #[test]
+    fn a_legacy_blob_with_string_parts_still_decodes() {
+        let expected = blob(json!({"theme":"light"}), "2026-11-25T10:00:00.000Z");
+        let text = r#"{"format":1,"settings":{"theme":"light"}}"#;
+        let manifest = json!({"format":1, "gen":"ab", "updatedAt":"2026-11-25T10:00:00.000Z",
+            "parts":2, "bytes":text.len(), "sha256":sha256_hex(text)});
+        let (first, second) = text.split_at(15);
+        let parts = [(part_key("ab", 0), json!(first)), (part_key("ab", 1), json!(second))];
+        assert_eq!(decode(&meta_of(&parts, &manifest)), expected);
+    }
+
+    #[test]
+    #[ignore = "needs a disposable loopback Stalwart with the Alice fixture"]
+    fn live_inbox_metadata_object_parts_round_trip() {
+        let password = std::env::var("MDMAIL_TEST_ALICE_PASSWORD").expect("set the disposable fixture password");
+        let client = crate::live_stalwart::connect_at(crate::live_stalwart::settings_port(), "alice@barbican.test", &password);
+        let folder = inbox(&client).unwrap();
+        let before = fetch(&client).unwrap();
+        assert_eq!(before.remote, Remote::Nothing, "use an empty test fixture");
+        let response = client.request(json!([["Mailbox/set", {
+            "accountId": client.account, "update": {(folder.clone()): {
+                (format!("metadata/{}", part_key("dead", 0))): "invalid string part"
+            }}
+        }, "old"]])).unwrap();
+        assert!(matches!(set_answer(&response, &folder), Err(StoreError::Failed(error)) if error.contains("Namespace values must be objects")));
+        let before = fetch(&client).unwrap();
+        let settings = obj(json!({"theme":"dark", "density":"compact"}));
+        store(&client, &settings, "2026-11-25T10:00:00.000Z", &[], before.state.as_deref().unwrap()).unwrap();
+        let result = fetch(&client).unwrap();
+        let mut patch: Map<_, _> = result.parts.iter().map(|key| (format!("metadata/{key}"), Value::Null)).collect();
+        patch.insert(format!("metadata/{}", manifest_key()), Value::Null);
+        let response = client.request(json!([["Mailbox/set", {
+            "accountId":client.account, "ifInState":result.state,
+            "update":{(folder.clone()):patch}
+        }, "cleanup"]])).unwrap();
+        set_answer(&response, &folder).unwrap();
+        assert!(matches!(result.remote, Remote::Blob { settings: actual, .. } if actual == settings));
     }
 
     #[test]
@@ -1625,7 +1699,7 @@ mod tests {
         let (parts, manifest) = encode(&s, "2026-11-25T10:00:00.000Z", "abcd").unwrap();
         assert!(matches!(decode(&meta_of(&parts, &manifest)), Remote::Blob { .. }));
         let mut other = parts.clone();
-        other[0].1 = json!(other[0].1.as_str().unwrap().replace("light", "dark!"));
+        other[0].1["d"] = json!(other[0].1["d"].as_str().unwrap().replace("light", "dark!"));
         assert_eq!(decode(&meta_of(&other, &manifest)), Remote::NotReady);
         assert_eq!(decode(&meta_of(&[], &manifest)), Remote::NotReady);
         let mut m = manifest.clone();
@@ -2603,16 +2677,7 @@ mod tests {
         prefs.remember("theme", json!("dark"));
         crate::settings::sync_saved(&prefs.prefs);
         prefs.remember(crate::device_sync::ENABLED, json!(true));
-        server.lock().unwrap().refuse_write = true;
-        assert!(matches!(begin_handoff(&active.client), Err(error) if error.contains("pending Inbox settings")));
-        assert!(!disabled() && !migrated());
-        assert_eq!(Settings::load().prefs["theme"], "dark");
-        assert!(with_state(|state| state.dirty.contains_key("theme")));
-        let Remote::Blob { settings, .. } = fetch(&active.client).unwrap().remote else { panic!("Inbox remains readable") };
-        assert_eq!(settings["theme"], "light", "failed writes leave a stale but readable Inbox copy");
-
-        server.lock().unwrap().refuse_write = false;
-        let handoff = begin_handoff(&active.client).unwrap();
+        let handoff = begin_handoff().unwrap();
         let Remote::Blob { settings, .. } = fetch(&active.client).unwrap().remote else { panic!("migration source expected") };
         assert_eq!(settings["theme"], "dark", "migration can only import after the pending edit reaches the Inbox");
         assert!(handoff.complete());

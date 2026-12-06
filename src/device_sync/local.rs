@@ -820,7 +820,7 @@ impl Snapshot {
             .map(|record| record.stamp.0)
             .max()
             .unwrap_or_default();
-        let stamp = super::Stamp(stamp.0.max(latest.saturating_add(1)), stamp.1.clone());
+        let mut stamp = super::Stamp(stamp.0.max(latest.saturating_add(1)), stamp.1.clone());
         for edit in pending {
             let scope = edit
                 .owner
@@ -829,7 +829,7 @@ impl Snapshot {
             for (name, block) in &self.blocks {
                 let (local, common) = match &block.source {
                     Source::Pref(key) if key == &edit.key => {
-                        (block.value.clone(), edit.common.clone())
+                        (edit.value.clone().unwrap_or_else(|| block.value.clone()), edit.common.clone())
                     }
                     Source::Scoped(key, login) if key == &edit.key => {
                         let Some((_, account)) = scope.filter(|(owner, _)| *owner == login.key)
@@ -849,9 +849,9 @@ impl Snapshot {
                                     json!({(account): value})
                                 }
                             };
-                            (wrap(&block.value[account]), wrap(&edit.common))
+                            (wrap(edit.value.as_ref().unwrap_or(&block.value[account])), wrap(&edit.common))
                         } else {
-                            (block.value.clone(), edit.common.clone())
+                            (edit.value.clone().unwrap_or_else(|| block.value.clone()), edit.common.clone())
                         }
                     }
                     _ => continue,
@@ -877,6 +877,7 @@ impl Snapshot {
                     super::merge_items(items.entry(name.clone()).or_default(), &changes);
                 }
             }
+            stamp.0 = stamp.0.saturating_add(1);
         }
     }
 
