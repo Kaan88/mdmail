@@ -4,7 +4,14 @@
 //! The worker checks the public GitHub release's hub.txt and stages the Windows
 //! per-user setup after verifying its SHA-256 and size. Opening the verified
 //! setup requires approval and a local recheck of the cached offer and installer.
-use mdshared_app::update::{Version, verify_sha256_file};
+//!
+//! Windows installs by running mdmail's own Inno Setup. The toolkit's updater has no equivalent:
+//! it swaps a bare executable named by its own manifest, not the Setup that hub.txt names. What
+//! the toolkit does provide is used here: versions and SHA-256 (`update`) and the staging name,
+//! removal and leftover cleanup (`selfupdate`). macOS and Linux run the toolkit's updater
+//! (`desktop.rs`).
+use mdshared_app::selfupdate;
+use mdshared_app::update::{Sha256, Version, verify_sha256_file};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,8 +33,6 @@ pub enum Kind {
     Msi,
     /// Windows portable zip: says a version is available.
     Zip,
-    /// Linux AppImage: replaces the file in place.
-    AppImage,
     /// Debian package: the package manager owns the files, so only a notice.
     Deb,
     /// cargo run / an unpacked build.
@@ -39,8 +44,7 @@ impl Kind {
 }
 
 /// The installers leave `install-kind` next to the program ("inno" / "msi" / "zip" / "deb").
-pub fn detect_kind(exe: &Path, appimage: Option<&str>, marker: Option<&str>) -> Kind {
-    if appimage.is_some_and(|a| !a.is_empty()) { return Kind::AppImage; }
+pub fn detect_kind(exe: &Path, marker: Option<&str>) -> Kind {
     match marker.map(str::trim) {
         Some("inno") => Kind::Inno,
         Some("msi") => Kind::Msi,
@@ -54,12 +58,12 @@ pub fn detect_kind(exe: &Path, appimage: Option<&str>, marker: Option<&str>) -> 
 pub fn current_kind() -> Kind {
     if crate::automation::enabled() {
         if let Ok(k) = std::env::var("MDMAIL_UPDATE_KIND") {
-            return match k.as_str() { "inno" => Kind::Inno, "msi" => Kind::Msi, "zip" => Kind::Zip, "appimage" => Kind::AppImage, "deb" => Kind::Deb, _ => Kind::Dev };
+            return match k.as_str() { "inno" => Kind::Inno, "msi" => Kind::Msi, "zip" => Kind::Zip, "deb" => Kind::Deb, _ => Kind::Dev };
         }
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let marker = exe.parent().and_then(|d| std::fs::read_to_string(d.join("install-kind")).ok());
-    detect_kind(&exe, std::env::var("APPIMAGE").ok().as_deref(), marker.as_deref())
+    detect_kind(&exe, marker.as_deref())
 }
 
 // ---------------- manifest ----------------
@@ -204,6 +208,7 @@ pub fn check(manual: bool) {
 }
 
 fn run_check(current: &str) {
+    clean_staging(&updates_dir());
     if let Some(p) = Pending::load().filter(|p| !p.eligible(current)) { p.discard(); }
     let fetched = http().and_then(|client| {
         let bytes = fetch_manifest(&client)?;
@@ -282,47 +287,68 @@ fn file_name(url: &str, version: &str, kind: Kind) -> String {
     let last = url.rsplit('/').next().unwrap_or("").split('?').next().unwrap_or("");
     let safe: String = last.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).collect();
     if safe.is_empty() || safe.starts_with('.') {
-        format!("mdmail-{version}.{}", match kind { Kind::Inno => "exe", Kind::Msi => "msi", Kind::AppImage => "AppImage", Kind::Deb => "deb", _ => "zip" })
+        format!("mdmail-{version}.{}", match kind { Kind::Inno => "exe", Kind::Msi => "msi", Kind::Deb => "deb", _ => "zip" })
     } else { safe }
 }
 
 /// Stream the asset to `dir/<version>/<file>`, hashing as it goes; a wrong hash or size
-/// deletes it. Returns the verified file.
+/// deletes it. Returns the verified file. The bytes are written beside the package under the
+/// toolkit's staging name (`selfupdate::staged`, `<file>.new`), synced to the disk, and only then
+/// renamed into place, so an interrupted download is never mistaken for a package.
 fn download(c: &reqwest::blocking::Client, a: &Asset, dir: &Path, version: &str, kind: Kind, progress: impl Fn(u8)) -> Result<PathBuf, String> {
-    use sha2::Digest;
     use std::io::{Read, Write};
     let folder = dir.join(version.replace(['/', '\\'], "_"));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let path = folder.join(file_name(&a.url, version, kind));
-    let part = path.with_extension("part");
+    let part = selfupdate::staged(&path);
+    let _ = selfupdate::remove_any(&part);
     let mut r = c.get(asset_request_url(&a.url)).timeout(std::time::Duration::from_secs(10 * 60)).send().map_err(|e| e.to_string())?;
     if !r.status().is_success() { return Err(format!("HTTP {}", r.status().as_u16())); }
     let total = r.content_length().unwrap_or(a.size).max(1);
     let mut f = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    let mut h = sha2::Sha256::new();
+    let mut h = Sha256::new();
     let (mut got, mut last) = (0u64, 255u8);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match r.read(&mut buf) {
             Ok(n) => n,
-            Err(e) => { drop(f); let _ = std::fs::remove_file(&part); return Err(e.to_string()); }
+            Err(e) => { drop(f); let _ = selfupdate::remove_any(&part); return Err(e.to_string()); }
         };
         if n == 0 { break; }
         h.update(&buf[..n]);
-        f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(&buf[..n]) { drop(f); let _ = selfupdate::remove_any(&part); return Err(e.to_string()); }
         got += n as u64;
         if got > a.size { break; }
         let p = (got * 100 / total).min(100) as u8;
         if p != last { last = p; progress(p); }
     }
-    drop(f);
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = h.finish().iter().map(|b| format!("{b:02x}")).collect();
     if hex != a.sha256 || got != a.size {
-        let _ = std::fs::remove_file(&part);
+        drop(f);
+        let _ = selfupdate::remove_any(&part);
         return Err("The download does not match the GitHub release manifest.".into());
     }
-    std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
+    // On the disk before the rename: after a power loss the name could otherwise be there
+    // while the bytes are not.
+    if let Err(e) = f.sync_all() { drop(f); let _ = selfupdate::remove_any(&part); return Err(e.to_string()); }
+    drop(f);
+    std::fs::rename(&part, &path).map_err(|e| { let _ = selfupdate::remove_any(&part); e.to_string() })?;
     Ok(path)
+}
+
+/// Removes what an interrupted download left in the updates folder: staged (`.new`) files in a
+/// version folder. Files only, and only that name, so a package or pending.json is never touched.
+/// Local disk work, no network.
+fn clean_staging(dir: &Path) {
+    let Ok(folders) = std::fs::read_dir(dir) else { return };
+    for folder in folders.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_dir())) {
+        let Ok(entries) = std::fs::read_dir(folder.path()) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let leftover = path.extension().is_some_and(|e| e == "new") && entry.file_type().is_ok_and(|t| t.is_file());
+            if leftover { let _ = selfupdate::remove_any(&path); }
+        }
+    }
 }
 
 fn asset_request_url(url: &str) -> String {
@@ -611,7 +637,7 @@ pub fn powershell_exe() -> String {
 /// The file named by pending.json must lie inside the
 /// updates folder, has the package's extension and no quote or shell character.
 pub fn pending_path_ok(path: &Path, dir: &Path, kind: &str) -> bool {
-    let ext = match kind { "Inno" => "exe", "Msi" => "msi", "AppImage" => "AppImage", _ => return false };
+    let ext = match kind { "Inno" => "exe", "Msi" => "msi", _ => return false };
     let text = path.to_string_lossy();
     if text.chars().any(|c| matches!(c, '"' | '%' | '&' | '|' | '<' | '>' | '^' | '`' | '$' | ';') || c.is_control()) { return false; }
     let (Ok(p), Ok(d)) = (path.canonicalize(), dir.canonicalize()) else { return false };
@@ -639,25 +665,8 @@ fn install(p: &Pending) -> Result<(), String> {
             { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
             cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
         }
-        "AppImage" => {
-            let target = std::env::var("APPIMAGE").map_err(|_| "Not running from an AppImage.")?;
-            replace_file(Path::new(&p.path), Path::new(&target))?;
-            std::process::Command::new(&target).spawn().map(|_| ()).map_err(|e| e.to_string())
-        }
         k => Err(format!("{k} installs can't update themselves.")),
     }
-}
-
-/// Copy next to the target, make it executable, then rename over it (atomic on one disk).
-pub fn replace_file(new: &Path, target: &Path) -> Result<(), String> {
-    let tmp = target.with_extension("update-tmp");
-    std::fs::copy(new, &tmp).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&tmp, target).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })
 }
 
 /// The status line (Bulwark desktop_updates.status_*).
@@ -701,7 +710,6 @@ mod tests {
         assert_eq!(decide(&current, &v("2.0.0"), Kind::Inno), Decision::Install);
         assert_eq!(decide(&current, &v("2.0.0"), Kind::Zip), Decision::Notify);
         assert_eq!(decide(&current, &v("2.0.0"), Kind::Msi), Decision::Notify);
-        assert_eq!(decide(&current, &v("2.0.0"), Kind::AppImage), Decision::Notify);
         assert_eq!(decide(&current, &v("2.0.0-beta.1"), Kind::Inno), Decision::UpToDate);
         assert_eq!(decide(&current, &current, Kind::Inno), Decision::UpToDate);
     }
@@ -710,10 +718,9 @@ mod tests {
     fn kinds() {
         let exe = Path::new("mdmail.exe");
         for (marker, kind) in [("inno", Kind::Inno), ("msi", Kind::Msi), ("zip", Kind::Zip), ("deb", Kind::Deb)] {
-            assert_eq!(detect_kind(exe, None, Some(marker)), kind);
+            assert_eq!(detect_kind(exe, Some(marker)), kind);
         }
-        assert_eq!(detect_kind(exe, Some("/App.AppImage"), None), Kind::AppImage);
-        assert_eq!(detect_kind(exe, None, None), Kind::Dev);
+        assert_eq!(detect_kind(exe, None), Kind::Dev);
     }
 
     #[test]
@@ -749,18 +756,12 @@ mod tests {
     }
 
     #[test]
-    fn pending_round_trip_and_replace() {
+    fn pending_round_trip() {
         let dir = std::env::temp_dir().join(format!("mdmail-upd-test-{}", std::process::id()));
         let f = dir.join("pending.json");
         let p = Pending { version: "1.2.3".into(), channel: "stable".into(), path: "C:/x/y.msi".into(), sha256: SHA.into(), kind: "Msi".into(), approved: true };
         p.save_to(&f).unwrap();
         assert_eq!(Pending::load_from(&f), Some(p));
-        let (a, b) = (dir.join("new.bin"), dir.join("App.AppImage"));
-        std::fs::write(&a, b"new").unwrap();
-        std::fs::write(&b, b"old").unwrap();
-        replace_file(&a, &b).unwrap();
-        assert_eq!(std::fs::read(&b).unwrap(), b"new");
-        assert!(!b.with_extension("update-tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -810,7 +811,6 @@ mod tests {
         std::fs::write(dir.join("evil.exe"), b"x").unwrap();
         assert!(pending_path_ok(&good, &dir, "Msi"));
         assert!(!pending_path_ok(&good, &dir, "Zip"));
-        assert!(!pending_path_ok(&good, &dir, "AppImage"));
         // each kind only runs its own package type
         let setup = dir.join("2.0.0").join("mdmail-Setup-2.0.0.exe");
         std::fs::write(&setup, b"x").unwrap();
@@ -830,7 +830,7 @@ mod tests {
 
     #[test]
     fn names() {
-        assert_eq!(file_name("https://x/a/mdmail-1.2.0-x86_64.AppImage?x=1", "1.2.0", Kind::AppImage), "mdmail-1.2.0-x86_64.AppImage");
+        assert_eq!(file_name("https://x/a/mdmail-Setup-1.2.0.exe?x=1", "1.2.0", Kind::Inno), "mdmail-Setup-1.2.0.exe");
         assert_eq!(file_name("https://x/a/", "1.2.0", Kind::Msi), "mdmail-1.2.0.msi");
         assert_eq!(file_name("https://x/a/", "1.2.0", Kind::Inno), "mdmail-1.2.0.exe");
         assert_eq!(file_name("https://x/a/mdmail-Setup-1.2.0.exe", "1.2.0", Kind::Inno), "mdmail-Setup-1.2.0.exe");
@@ -841,10 +841,10 @@ mod tests {
     /// kept, a bad one is deleted.
     #[test]
     fn download_verifies_hash() {
-        use sha2::Digest;
+        
         use std::io::{Read, Write};
         let payload = b"mdmail update payload".to_vec();
-        let sha: String = sha2::Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect();
+        let sha = mdshared_app::update::sha256_hex(&payload);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let p2 = payload.clone();
@@ -863,18 +863,61 @@ mod tests {
         let got = download(&c, &Asset { url: url.clone(), sha256: sha, size: payload.len() as u64 }, &dir, "2.0.0", Kind::Msi, |_| {}).unwrap();
         assert_eq!(std::fs::read(&got).unwrap(), payload);
         assert!(download(&c, &Asset { url, sha256: SHA.into(), size: payload.len() as u64 }, &dir.join("bad"), "2.0.0", Kind::Msi, |_| {}).is_err());
-        assert!(!dir.join("bad").join("2.0.0").join("mdmail.part").exists());
+        assert!(!dir.join("bad").join("2.0.0").join("mdmail.msi.new").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    /// An interrupted download leaves `<package>.new` (the toolkit's staging name); the next check
+    /// removes it, and nothing else: a verified package and pending.json stay.
+    #[test]
+    fn interrupted_staging_is_cleaned_and_packages_are_kept() {
+        let dir = std::env::temp_dir().join(format!("mdmail-stage-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("2.0.0");
+        std::fs::create_dir_all(&folder).unwrap();
+        let setup = folder.join("mdmail-Setup-2.0.0.exe");
+        assert_eq!(selfupdate::staged(&setup), folder.join("mdmail-Setup-2.0.0.exe.new"));
+        std::fs::write(&setup, b"verified").unwrap();
+        std::fs::write(selfupdate::staged(&setup), b"half").unwrap();
+        std::fs::write(dir.join("pending.json"), b"{}").unwrap();
+        std::fs::write(dir.join("stray.new"), b"not in a version folder").unwrap();
+        clean_staging(&dir);
+        assert!(!selfupdate::staged(&setup).exists());
+        assert_eq!(std::fs::read(&setup).unwrap(), b"verified");
+        assert!(dir.join("pending.json").exists() && dir.join("stray.new").exists());
+        clean_staging(&dir.join("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drafts are saved by mdmail's own quit flow before anything is replaced or relaunched: the
+    /// update never ends the process itself. Once the helper is started the window quits through
+    /// `Shell::quit` (which saves the open and parked drafts first), and the helper waits for the
+    /// process instead of killing it.
+    #[test]
+    fn update_install_leaves_ending_the_process_to_the_quit_flow() {
+        let unix = |s: &str| s.replace("\r\n", "\n");
+        let updater = unix(include_str!("updater.rs"));
+        let code = updater.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for forbidden in ["process::exit", "Stop-Process", ".kill()", "TerminateProcess", "-Force"] {
+            assert!(!code.contains(forbidden), "{forbidden}");
+        }
+        let view = unix(include_str!("ui/window/settings_view.rs"));
+        let finish = view.split("fn finish_update_install").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(finish.contains("Ok(()) => self.quit(cx)"), "{finish}");
+        assert!(!finish.contains("exit"), "{finish}");
+        let composing = unix(include_str!("ui/window/composing.rs"));
+        let quit = composing.split("fn quit(&mut self").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(quit.contains("compose_save(cx, true)") && quit.contains("quit_when_done"), "{quit}");
+    }
     /// A server that sends more than the manifest's size, or closes early: both refused,
     /// nothing left behind.
     #[test]
     fn download_size_limits() {
-        use sha2::Digest;
+        
         use std::io::{Read, Write};
         let payload = vec![b'z'; 100_000];
-        let sha: String = sha2::Sha256::digest(&payload).iter().map(|b| format!("{b:02x}")).collect();
+        let sha = mdshared_app::update::sha256_hex(&payload);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let p2 = payload.clone();
@@ -900,7 +943,7 @@ mod tests {
         let a = Asset { url: format!("http://127.0.0.1:{port}/mdmail.msi"), sha256: sha, size: payload.len() as u64 };
         assert!(download(&c, &a, &dir.join("over"), "2.0.0", Kind::Msi, |_| {}).is_err());
         assert!(!dir.join("over").join("2.0.0").join("mdmail.msi").exists());
-        assert!(!dir.join("over").join("2.0.0").join("mdmail.part").exists());
+        assert!(!dir.join("over").join("2.0.0").join("mdmail.msi.new").exists());
         assert!(download(&c, &a, &dir.join("short"), "2.0.0", Kind::Msi, |_| {}).is_err());
         assert!(!dir.join("short").join("2.0.0").join("mdmail.msi").exists());
         let _ = std::fs::remove_dir_all(&dir);

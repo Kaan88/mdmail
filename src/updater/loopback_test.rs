@@ -171,7 +171,7 @@ fn check_and_assert(case: &str) {
         assert!(Pending::load().is_none());
         let folder = updates_dir().join(VERSION_OFFERED);
         assert!(!folder.join(SETUP).exists());
-        assert!(!folder.join(SETUP).with_extension("part").exists());
+        assert!(!selfupdate::staged(&folder.join(SETUP)).exists());
         return;
     }
     assert_eq!(state().status, Status::Ready);
