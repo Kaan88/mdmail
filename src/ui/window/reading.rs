@@ -420,7 +420,7 @@ impl Shell {
         #[cfg(not(target_os = "macos"))]
         self.card_stills(cx, covered, self.rx.covered);
         #[cfg(target_os = "macos")]
-        if !covered && self.rx.covered && self.rx.cards.shots.is_empty() { self.reader.card_stills = false; }
+        if !covered && self.rx.covered && !self.card_shots_pending() { self.reader.card_stills = false; }
         self.rx.covered = covered;
     }
 
