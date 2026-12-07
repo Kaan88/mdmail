@@ -1,0 +1,226 @@
+//! A scheduled send in the reader: the banner over a message of the Scheduled view with Cancel
+//! send, Edit and Reschedule, and what each does over `schedule.rs` (cancel the submission, the
+//! message goes back to Drafts; Edit opens it in the composer; Reschedule picks a new time in the
+//! composer's schedule picker and moves the release).
+use super::*;
+use super::folder_menu::Ask;
+use crate::ui::reader_pane::BannerView;
+use mdshared_ui::infobar::Severity;
+use mdshared_ui::theme::Palette;
+use crate::schedule::Act;
+use crate::ui::composer_dialog::{Action as DialogAction, Dialog};
+
+/// The window's part of it: the Reschedule picker (row, submission) and a write under way.
+#[derive(Default)]
+pub struct SchedUi {
+    dialog: Option<(Dialog, String, String)>,
+    busy: bool,
+}
+
+const NOT_CONNECTED: &str = "That account is not connected right now.";
+
+impl Shell {
+    /// The banner of the open message when it is a held send in the Scheduled view.
+    pub(super) fn scheduled_banner(&self) -> Option<BannerView> { self.scheduled_banner_of(self.reader.guard.current()) }
+
+    fn scheduled_banner_of(&self, id: Option<&str>) -> Option<BannerView> {
+        let id = id?;
+        let row = mail::email(id);
+        let (title, actions) = crate::schedule::reader_banner(self.open.as_deref(), row.as_ref())?;
+        let message = if self.sched.busy { "Working on it\u{2026}".to_string() } else { "It has not been sent yet.".to_string() };
+        let actions = actions.into_iter().map(|(a, l, _)| (a, l, !self.sched.busy)).collect();
+        Some(BannerView { key: "scheduled".into(), severity: Severity::Info, title, message, actions, closable: false })
+    }
+
+    /// A banner button of the scheduled banner.
+    pub(super) fn scheduled_action(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let Some(act) = Act::from_id(id) else { return };
+        if self.sched.busy { return; }
+        let Some(row) = self.reader.guard.current().map(String::from) else { return };
+        let Some((submission, _)) = crate::schedule::submission_of(&row) else {
+            self.status = "This message is no longer scheduled.".as_warning();
+            return;
+        };
+        if self.demo {
+            self.status = "Demo: nothing is held, so nothing was changed.".as_warning();
+            return;
+        }
+        let Some(client) = self.reader_client() else {
+            self.status = NOT_CONNECTED.as_error();
+            return;
+        };
+        match act {
+            Act::Cancel => self.ask_open(Ask::CancelSend { row, submission }),
+            Act::Edit => {
+                if self.composer.is_some() {
+                    self.status = "Finish or close the message you are writing first.".as_warning();
+                    return;
+                }
+                self.sched_cancel(cx, client, row, submission, true);
+            }
+            Act::Reschedule => {
+                let max = client.max_delayed_send();
+                if max == 0 {
+                    self.status = "Scheduled send is not supported for this account.".as_warning();
+                } else {
+                    self.sched.dialog = Some((Dialog::reschedule(chrono::Local::now(), max), row, submission));
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// "Cancel send" was confirmed.
+    pub(super) fn cancel_send_confirmed(&mut self, cx: &mut Cx<'_, Msg>, row: String, submission: String) {
+        if self.reader.guard.current() != Some(row.as_str()) {
+            self.status = "The message is no longer open. Open it again to cancel its send.".as_warning();
+            return cx.request_redraw_all();
+        }
+        match self.reader_client() {
+            Some(client) => self.sched_cancel(cx, client, row, submission, false),
+            None => self.status = NOT_CONNECTED.as_error(),
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Cancels the submission on a worker; with `edit` the message then opens in the composer.
+    fn sched_cancel(&mut self, cx: &mut Cx<'_, Msg>, client: Arc<jmap::Client>, row: String, submission: String, edit: bool) {
+        self.sched.busy = true;
+        self.refresh_banners();
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let res = crate::schedule::cancel(&c, &submission, edit);
+            post::hop(move |sh, cx| {
+                sh.sched.busy = false;
+                if !sh.is_live(&client) { return; }
+                match res {
+                    Err(e) => sh.status = format!("Could not cancel the send: {e}").as_error(),
+                    Ok(draft) => {
+                        sh.sched_gone(cx, &row);
+                        match (edit, draft) {
+                            (true, Some(message)) if sh.composer.is_none() => {
+                                sh.compose_draft(cx, &message);
+                                sh.status = Status::success("Send cancelled. Edit the message, then send or schedule it again.");
+                            }
+                            (true, _) => sh.status = Status::warning("Send cancelled. The message is in Drafts; it could not be opened here."),
+                            (false, _) => sh.status = Status::success("Send cancelled. The message is back in Drafts."),
+                        }
+                    }
+                }
+                sh.refresh_banners();
+                cx.request_redraw_all();
+            });
+        });
+        cx.request_redraw_all();
+    }
+
+    /// The row left the Scheduled view (cancelled): the reader closes and the lists are read again.
+    fn sched_gone(&mut self, cx: &mut Cx<'_, Msg>, row: &str) {
+        if self.reader.guard.current() == Some(row) { self.close_reader(cx); }
+        self.reload_list();
+        self.reload_folders_from(true);
+    }
+
+    /// The picker's time was chosen: moves the release to it.
+    fn sched_reschedule(&mut self, row: String, submission: String, at_ms: i64) {
+        let Some(when) = chrono::DateTime::from_timestamp_millis(at_ms).map(|d| d.with_timezone(&chrono::Local)) else { return };
+        let Some(client) = self.reader_client().filter(|_| self.reader.guard.current() == Some(row.as_str())) else {
+            self.status = NOT_CONNECTED.as_error();
+            return;
+        };
+        self.sched.busy = true;
+        self.refresh_banners();
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let res = crate::schedule::reschedule(&c, &submission, when);
+            post::hop(move |sh, cx| {
+                sh.sched.busy = false;
+                if !sh.is_live(&client) { return; }
+                sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
+                // the row has a new submission (or is back in Drafts): the list is the server's again
+                if sh.reader.guard.current() == Some(row.as_str()) { sh.close_reader(cx); }
+                sh.reload_list();
+                sh.reload_folders_from(true);
+                sh.refresh_banners();
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    /// The Reschedule picker is open: every event is its.
+    pub(super) fn sched_modal(&self) -> bool { self.sched.dialog.is_some() }
+
+    pub(super) fn sched_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        let Some((dialog, _, _)) = self.sched.dialog.as_mut() else { return false };
+        if matches!(event, Event::Focus(false) | Event::Resize { .. } | Event::Scale(_)) { dialog.close_time_list(); }
+        if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_)) { return false; }
+        let action = dialog.event(cx, event);
+        match action {
+            DialogAction::Stay => {}
+            DialogAction::Cancel => self.sched.dialog = None,
+            DialogAction::SendAt(at) => {
+                if let Some((_, row, submission)) = self.sched.dialog.take() { self.sched_reschedule(row, submission, at); }
+            }
+        }
+        cx.request_redraw_all();
+        true
+    }
+
+    pub(super) fn draw_sched(&mut self, p: &mut Painter, pal: &Palette, window: Rect, hc: bool) {
+        if let Some((dialog, _, _)) = self.sched.dialog.as_mut() { dialog.draw(p, pal, window, hc); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn held_row(id: &str) {
+        mail::install_mailboxes("acc", "acc", vec![json!({"id": "in", "role": "inbox", "name": "Inbox"})]);
+        let load = mail::start_list(json!({"scheduled": true}));
+        let emails = vec![json!({"id": id, "threadId": id, "mailboxIds": {"in": true}, "keywords": {"$seen": true},
+            "submissionId": "sub-1", "receivedAt": "2030-01-02T09:00:00Z"})];
+        mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 1, ..Default::default() });
+    }
+
+    #[test]
+    fn the_banner_shows_only_for_a_held_send_in_scheduled() {
+        held_row("held1");
+        let mut shell = Shell::new(true);
+        shell.open = Some("__scheduled".into());
+        let b = shell.scheduled_banner_of(Some("held1")).expect("banner in Scheduled");
+        assert!(b.title.starts_with("Scheduled for "), "{}", b.title);
+        assert_eq!(b.actions.iter().map(|a| (a.0.as_str(), a.1.as_str())).collect::<Vec<_>>(),
+            vec![("cancel", "Cancel send"), ("edit", "Edit"), ("reschedule", "Reschedule")]);
+        assert!(b.actions.iter().all(|a| a.2));
+        shell.open = Some("in".into());
+        assert!(shell.scheduled_banner_of(Some("held1")).is_none(), "not in another folder");
+        shell.open = Some("__scheduled".into());
+        assert!(shell.scheduled_banner_of(Some("other")).is_none(), "not for a row that is not held");
+        assert!(shell.scheduled_banner_of(None).is_none());
+        shell.sched.busy = true;
+        assert!(shell.scheduled_banner_of(Some("held1")).unwrap().actions.iter().all(|a| !a.2), "buttons off while writing");
+    }
+
+    #[test]
+    fn the_actions_map_to_the_banner_ids() {
+        for a in [Act::Cancel, Act::Edit, Act::Reschedule] { assert_eq!(Act::from_id(a.id()), Some(a)); }
+        assert_eq!(Act::from_id("images"), None);
+        assert_eq!(crate::schedule::banner_text(Some(&json!({"receivedAt": "2030-01-02T09:00:00Z"}))), "", "no submission, no banner");
+    }
+
+    #[test]
+    fn cancel_send_asks_first_and_reschedule_opens_the_picker() {
+        held_row("held2");
+        let mut shell = Shell::new(true);
+        shell.ask_open(Ask::CancelSend { row: "held2".into(), submission: "sub-1".into() });
+        let (title, body, button) = shell.ask_words(shell.fm.ask.as_ref().unwrap());
+        assert_eq!((title.as_str(), button), ("Cancel this scheduled send?", "Cancel send"));
+        assert!(body.contains("Drafts"));
+        assert!(!shell.sched_modal());
+        shell.sched.dialog = Some((Dialog::reschedule(chrono::Local::now(), 7 * 86400), "held2".into(), "sub-1".into()));
+        assert!(shell.sched_modal());
+        assert_eq!(shell.sched.dialog.as_ref().unwrap().0.title(), "Reschedule send");
+    }
+}
