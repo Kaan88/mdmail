@@ -907,8 +907,7 @@ impl Shell {
     /// the selection, while that menu is up).
     pub(super) fn targets(&self, from_list: bool) -> Vec<String> {
         if from_list {
-            if let Some(r) = self.mlist.ctx_row() { return self.mlist.rows.get(r).map(|m| vec![m.id.clone()]).unwrap_or_default(); }
-            self.mlist.sel.iter().filter_map(|i| self.mlist.rows.get(i).map(|r| r.id.clone())).collect()
+            return self.mlist.menu_targets();
         } else {
             self.command_reader_id().map(|s| vec![s.to_string()]).unwrap_or_default()
         }

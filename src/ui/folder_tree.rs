@@ -46,6 +46,8 @@ pub struct FolderTree {
     /// A new folder being named in place (the sidebar's "New subfolder"): the parent (a
     /// folder, or the Folders section for a top-level one) of the row that stands for it.
     pending: Option<Key>,
+    /// The row a right-click or Shift+F10 menu is open for (`ctxtarget`): marked while it is open.
+    ctx: Option<Key>,
 }
 
 /// The id of the row that stands for a folder being created (`FolderTree::add_pending`).
@@ -53,6 +55,10 @@ pub const PENDING: &str = "\u{1}new-folder";
 
 impl FolderTree {
     pub fn new() -> FolderTree { FolderTree::default() }
+
+    /// The row a context menu is open for (none: no menu); true when it changed.
+    pub fn set_ctx(&mut self, key: Option<Key>) -> bool { let ch = self.ctx != key; self.ctx = key; ch }
+    pub fn ctx(&self) -> Option<&Key> { self.ctx.as_ref() }
 
     /// Takes the folder rows (`mail::folder_rows`, every folder listed, depth first) and the tag
     /// rows (`mail::tag_rows`: the tree with nestedTags, a flat list of roots without). `system`
@@ -306,6 +312,19 @@ mod tests {
              f("projects", 0, 2), f("q3", 1, 0), f("offsite", 1, 4), f("venue", 2, 1), f("receipts", 0, 0)]
     }
 
+
+    /// The tree's target: one row, set by a right click or Shift+F10, gone with its menu.
+    #[test]
+    fn the_tree_marks_one_target_and_forgets_it() {
+        let mut t = FolderTree::new();
+        t.sync(&rows(), &[], system);
+        assert!(t.ctx().is_none());
+        assert!(t.set_ctx(Some(Key::Folder("projects".into()))));
+        assert_eq!(t.ctx(), Some(&Key::Folder("projects".into())));
+        assert!(t.set_ctx(Some(Key::Folder("q3".into()))), "a second right click retargets");
+        assert!(t.set_ctx(None));
+        assert!(!t.set_ctx(None), "nothing changed");
+    }
     #[test]
     fn a_new_folder_row_stands_under_its_parent_until_it_is_named() {
         let mut t = FolderTree::new();

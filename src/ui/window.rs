@@ -63,6 +63,7 @@ pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: cr
     rx.recv_timeout(Duration::from_secs(15)).map_err(|e| e.to_string())?
 }
 use super::folder_tree::{FolderTree, Key};
+use super::ctxtarget;
 use super::layout::{self, Frame, RailItem};
 use super::list::{self as mlist, Hit, MessageList};
 use super::popup::{self, Popups};
@@ -2692,6 +2693,8 @@ impl Shell {
                 self.menu = None;
                 self.mlist.set_ctx(None);
                 if let Some(c) = self.contacts.page.as_mut() { c.set_ctx(None); }
+                self.tree.set_ctx(None);
+                if let Some(p) = self.files.page.as_mut() { p.set_ctx(None); }
                 cx.request_redraw_all();
                 return false;
             }
@@ -3052,6 +3055,7 @@ impl Shell {
             KeyName::Left => outline::Key::Left,
             KeyName::Right => outline::Key::Right,
             KeyName::Char('*') if crate::shortcuts::resolve_key(crate::shortcuts::Place::Folders, self.key_ctx(), name, mods) == crate::shortcuts::Action::ExpandAll => outline::Key::ExpandAll,
+            KeyName::F(10) if crate::shortcuts::resolve_key(crate::shortcuts::Place::Folders, self.key_ctx(), name, mods) == crate::shortcuts::Action::ContextMenu => { self.tree_context_key(cx); return; }
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
@@ -3350,6 +3354,8 @@ impl Shell {
             self.menu_filter_input.cancel();
             if self.mlist.ctx_row().is_some() { self.mlist.set_ctx(None); cx.request_redraw_all(); }
             if let Some(c) = self.contacts.page.as_mut() { if c.set_ctx(None) { cx.request_redraw_all(); } }
+            if self.tree.set_ctx(None) { cx.request_redraw_all(); }
+            if let Some(p) = self.files.page.as_mut() { if p.set_ctx(None) { cx.request_redraw_all(); } }
         }
         // the stops follow the state now, not only at the next frame (a key before it lands on
         // what is there)
@@ -4190,8 +4196,11 @@ impl Shell {
             if matches!(row.id, Key::Section(_)) {
                 // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
                 if hot { p.rbox(b, 6.0, pal.hover); }
+                if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             } else {
                 pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Target::TreeRow(i)), selected);
+                // the row a right-click or Shift+F10 menu is open for
+                if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             }
             // carried mail over it: the drop target lights up (the toolkit's fade)
             let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop:{:?}", row.id).as_str(), self.drop_lit(&row.id));
@@ -4302,6 +4311,7 @@ impl Shell {
             }
             let selected = self.tree.outline.selected() == Some(k);
             self.button_fill(p, r, Target::Strip(i), selected);
+            if self.tree.ctx() == Some(k) { ctxtarget::mark(p, &self.col.pal, r, 6.0); }
             // carried mail over it: the drop target lights up, as in the tree
             let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop-strip:{k:?}").as_str(), self.drop_lit(k));
             if lit > 0.0 { mdshared_ui::dnd::draw_lit(p, &pal, r, lit); }

@@ -801,6 +801,19 @@ impl Page {
         }
     }
 
+    /// Shift+F10 or the Menu key on the list: the selected contact's menu beside its row, the row
+    /// outlined as a right click on it would (`ctxtarget`).
+    pub fn context_key(&mut self) -> Act {
+        if self.editing() || self.group.is_some() { return Act::None; }
+        let Some(i) = self.sel_row() else { return Act::None };
+        let Some(id) = self.rows.get(i).map(|r| r.id.clone()) else { return Act::None };
+        let row = self.rect_of(Hit::ListRow(i)).unwrap_or(self.list_area);
+        self.ctx = Some(id.clone());
+        let act = self.contact_menu(Rect::new(row.x + 80.0, row.cy(), 0.0, 0.0), &id);
+        if matches!(act, Act::None) { self.ctx = None; }
+        act
+    }
+
     /// A right click: on a list row it opens that contact's menu, the row outlined as its target;
     /// the selection and the details stay as they are.
     pub fn context(&mut self, x: f32, y: f32) -> Act {
@@ -1038,6 +1051,8 @@ impl Page {
             // a single key: nothing while single-key shortcuts are off
             KeyName::Char('/') if crate::shortcuts::resolve_key(crate::shortcuts::Place::Contacts,
                 crate::shortcuts::Ctx { single_keys: crate::shortcuts::single_keys_on(), ..Default::default() }, name, mods) == crate::shortcuts::Action::FocusSearch => { self.kb = Kb::Search; Act::Redraw }
+            // Shift+F10 / the Menu key: the menu of the selected contact beside its row (the one right-click rule)
+            KeyName::F(10) if self.kb == Kb::List && crate::shortcuts::resolve_key(crate::shortcuts::Place::Contacts, Default::default(), name, mods) == crate::shortcuts::Action::ContextMenu => self.context_key(),
             KeyName::F(5) => Act::Refetch,
             _ => Act::Unused,
         }
@@ -1180,7 +1195,7 @@ impl Page {
                     pane::draw_row_fill(p, &pal, b, hot || self.ctx.as_deref() == Some(row.id.as_str()), hot && self.pressed == Some(Hit::ListRow(i)), selected);
                     if selected && focused && self.kb == Kb::List { p.outline(b.inset(1.0), 5.0, pal.accent); }
                     // the row a right-click menu is open for
-                    else if self.ctx.as_deref() == Some(row.id.as_str()) { p.outline(b.inset(0.5), 5.0, mdshared_ui::gfx::mix(pal.page, pal.accent, 0.6)); }
+                    else if self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, &pal, b, 5.0); }
                     let av = Rect::new(b.x + 10.0, b.cy() - 16.0, 32.0, 32.0);
                     mlist::draw_tile(p, cols, av, &row.name, &row.initials);
                     let tx = av.right() + 10.0;
@@ -1747,6 +1762,28 @@ mod saved_read_tests {
     }
 
 
+
+    /// The probe of the one right-click rule: select A, right-click B (the menu is B's, the
+    /// selection stays A, B is marked), right-click the selected one (the same selection).
+    #[test]
+    fn context_probe_contacts() {
+        let mut p = page();
+        draw(&mut p);
+        let row = |p: &Page, id: &str| p.rows.iter().position(|r| r.id == id).and_then(|i| p.rect_of(Hit::ListRow(i))).unwrap();
+        let (b, a) = (row(&p, "b"), row(&p, "a"));
+        let Act::Menu(_, items) = p.context(b.cx(), b.cy()) else { panic!("a menu") };
+        assert_eq!(p.ctx.as_deref(), Some("b"));
+        assert_eq!(p.sel.as_deref(), Some("a"), "A stays selected");
+        assert!(items.iter().any(|i| i.cmd == MenuCmd::DeleteContact("b".into())), "B alone");
+        let Act::Menu(_, items) = p.context(a.cx(), a.cy()) else { panic!("a menu") };
+        assert_eq!(p.sel.as_deref(), Some("a"));
+        assert!(items.iter().any(|i| i.cmd == MenuCmd::DeleteContact("a".into())), "the selection");
+        // Shift+F10: the selected contact's menu, the row marked
+        p.set_ctx(None);
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert!(matches!(p.key(&KeyName::F(10), shift, None), Act::Menu(..)));
+        assert_eq!(p.ctx.as_deref(), Some("a"));
+    }
     #[test]
     fn failed_saved_read_keeps_the_card_locked_and_retry_installs_the_fresh_card() {
         let mut p = page();

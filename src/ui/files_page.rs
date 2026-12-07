@@ -182,6 +182,8 @@ pub struct Page {
     pub crumbs: Vec<(String, String)>,
     pub sel: Option<usize>,
     selected_keys: HashSet<String>,
+    /// The row a right-click menu is open for outside the selection (`ctxtarget`): the menu acts on it alone.
+    ctx: Option<String>,
     anchor: Option<String>,
     pub thumbs: crate::files_view::Lru<Option<crate::ui_types::Raster>>,
     pub drag: mdshared_ui::dnd::Drag<Vec<String>, Hit>,
@@ -251,7 +253,7 @@ impl Page {
             Column::new(COL_TYPE, "Type", 120.0).unsortable().fixed(),
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
-        Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
+        Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), ctx: None, anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
             note: None, note_retry: false, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: pick || crate::settings::bool_pref(crate::files_view::DETAILS_KEY, true), grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
     }
 
@@ -320,6 +322,46 @@ impl Page {
     fn selected(&self) -> Option<&FileRow> {
         if self.selected_keys.len() != 1 { return None; }
         self.rows.iter().find(|r| self.selected_keys.contains(&r.id))
+    }
+
+    /// What a menu acts on: the row a right click targeted alone (`ctx`), else the selection.
+    fn targets(&self) -> Vec<String> {
+        match self.ctx.as_ref() {
+            Some(id) => self.rows.iter().filter(|r| &r.id == id).map(|r| r.id.clone()).collect(),
+            None => self.selection(),
+        }
+    }
+
+    /// The one row a menu acts on, when it is one (`targets`).
+    fn target_row(&self) -> Option<&FileRow> {
+        match self.ctx.as_ref() {
+            Some(id) => self.rows.iter().find(|r| &r.id == id),
+            None => self.selected(),
+        }
+    }
+
+    /// The row a right-click menu is open for outside the selection.
+    pub fn ctx_row(&self) -> Option<&str> { self.ctx.as_deref() }
+
+    /// The menu is gone: the target goes with it. True when there was one.
+    pub fn set_ctx(&mut self, id: Option<String>) -> bool {
+        let ch = self.ctx != id;
+        self.ctx = id;
+        ch
+    }
+
+    /// The menu of row `i` (a right click or Shift+F10 on it), by the one rule (`ctxtarget`): a
+    /// selected row's menu acts on the selection, another row's on that row alone with the
+    /// selection untouched.
+    fn row_context(&mut self, i: usize, at: Rect) -> Act {
+        let Some(id) = self.rows.get(i).map(|r| r.id.clone()) else { return Act::None };
+        match super::ctxtarget::context_target(self.selected_keys.contains(&id)) {
+            super::ctxtarget::Target::Selection => { self.ctx = None; self.sel = Some(i); }
+            super::ctxtarget::Target::Item => self.ctx = Some(id),
+        }
+        let menu = self.row_menu();
+        if menu.is_empty() { self.ctx = None; return Act::None; }
+        Act::Menu(at, menu)
     }
 
     pub fn selection(&self) -> Vec<String> {
@@ -401,8 +443,8 @@ impl Page {
 
     /// Runs a toolbar button.
     pub fn tool(&mut self, t: Tool) -> Act {
-        let keys = self.selection();
-        let sel = self.selected().map(|r| (r.id.clone(), r.name.clone(), r.folder));
+        let keys = self.targets();
+        let sel = self.target_row().map(|r| (r.id.clone(), r.name.clone(), r.folder));
         if self.busy.is_some() && !matches!(t, Tool::Cancel | Tool::Trash | Tool::Refresh | Tool::ToolbarMore | Tool::SelectionMore) {
             return Act::Say("Wait for the running job to finish.".into());
         }
@@ -457,7 +499,7 @@ impl Page {
 
     /// What the More button and a right click on a row offer.
     pub fn row_menu(&self) -> Vec<MenuEntry> {
-        let keys = self.selection();
+        let keys = self.targets();
         if keys.len() > 1 {
             let mut items = vec![];
             if !self.in_trash() {
@@ -467,7 +509,7 @@ impl Page {
             items.push(MenuEntry { danger: true, ..MenuEntry::new(Tool::Delete, if self.in_trash() { "Delete for good" } else { "Delete" }) });
             return items;
         }
-        let Some(r) = self.rows.iter().find(|r| self.selected_keys.contains(&r.id)) else { return vec![] };
+        let Some(r) = self.target_row() else { return vec![] };
         let mut v = vec![];
         if self.in_trash() {
             v.push(MenuEntry::new(Tool::Restore, "Restore"));
@@ -770,15 +812,13 @@ impl Page {
         }
     }
 
-    /// A right click: on a row it selects it and asks for its menu at the pointer.
+    /// A right click: on a row, its menu at the pointer, by the one rule (`row_context`): the
+    /// selection and the details stay as they are when the row is outside the selection.
     pub fn context(&mut self, x: f32, y: f32) -> Act {
         if self.pick || self.edit.is_some() { return Act::None; }
+        self.ctx = None;
         match self.hit(x, y) {
-            Some(Hit::Row(i) | Hit::Check(i)) => {
-                let Some(row) = self.rows.get(i) else { return Act::None };
-                if !self.selected_keys.contains(&row.id) { self.select(i, Mods::default(), false); }
-                self.sel = Some(i);
-                Act::Menu(Rect::new(x, y, 0.0, 0.0), self.row_menu()) }
+            Some(Hit::Row(i) | Hit::Check(i)) => self.row_context(i, Rect::new(x, y, 0.0, 0.0)),
             _ => Act::None,
         }
     }
@@ -874,9 +914,11 @@ impl Page {
             KeyName::Space => { if let Some(i) = self.sel { self.select(i, mods, true); } Act::Redraw }
             KeyName::Escape if !self.pick && !self.selected_keys.is_empty() => { self.selected_keys.clear(); Act::Redraw }
             KeyName::Backspace => self.up(),
-            KeyName::F(10) if mods.shift && !self.pick && !self.selected_keys.is_empty() => {
-                let rect = self.sel.and_then(|i| self.rect_of(Hit::Row(i))).unwrap_or(self.list_area);
-                Act::Menu(rect, self.row_menu())
+            KeyName::F(10) if !self.pick && crate::shortcuts::resolve_key(crate::shortcuts::Place::Files, Default::default(), name, mods) == crate::shortcuts::Action::ContextMenu => {
+                let Some(i) = self.sel.filter(|i| *i < self.rows.len()) else { return Act::None };
+                let rect = self.rect_of(Hit::Row(i)).unwrap_or(self.list_area);
+                self.ctx = None;
+                self.row_context(i, rect)
             }
             KeyName::F(2) if !self.pick && !self.in_trash() => self.tool(Tool::Rename),
             KeyName::Delete if !self.pick => self.tool(Tool::Delete),
@@ -1306,6 +1348,7 @@ impl Page {
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
             pane::draw_row_fill(p, pal, rr, hot, hot && self.pressed.is_some(), selected);
+            if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, rr, 5.0); }
             let cy = rr.cy();
             let c0 = cell(&self.table, rr, 0);
             table::draw_check(p, pal, c0, Tick::new(selected));
@@ -1418,6 +1461,7 @@ impl Page {
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
             if selected { p.frame(t, 8.0, pal.on, mix(pal.on, pal.accent, 0.40)); } else if hot { p.rbox(t, 8.0, pal.hover); }
+            if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, t, 8.0); }
             let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, thumb_h);
             if !row.folder { p.frame(th, 6.0, pal.pane, pal.line); }
             let (icon, tint) = row_icon(row, &fs, pal);
@@ -2106,6 +2150,31 @@ mod confirm_tests {
     use super::*;
     use serde_json::json;
 
+
+    /// The probe of the one right-click rule: select A, right-click B (the menu acts on B alone,
+    /// the selection stays A), right-click inside a two-row selection (it acts on both).
+    #[test]
+    fn context_probe_files() {
+        files::install(vec![
+            json!({"id": "a", "parentId": null, "name": "a.txt", "@type": "File", "blobId": "b1", "size": 1}),
+            json!({"id": "b", "parentId": null, "name": "b.txt", "@type": "File", "blobId": "b2", "size": 1}),
+            json!({"id": "c", "parentId": null, "name": "c.txt", "@type": "File", "blobId": "b3", "size": 1}),
+        ], "A");
+        let mut p = Page::new(false);
+        p.refresh();
+        let at: Vec<Rect> = (0..3).map(|i| Rect::new(0.0, i as f32 * 30.0, 100.0, 28.0)).collect();
+        p.hits = at.iter().enumerate().map(|(i, r)| (Hit::Row(i), *r)).collect();
+        p.select(0, Mods::default(), false);
+        assert!(matches!(p.context(5.0, at[1].cy()), Act::Menu(..)));
+        assert_eq!(p.ctx_row(), Some("b"));
+        assert_eq!(p.selection(), ["a"], "A stays selected");
+        assert_eq!(p.tool(Tool::Delete), Act::DeleteMany(vec!["b".into()]), "B alone");
+        p.set_ctx(None);
+        p.select(1, Mods { ctrl: true, ..Mods::default() }, false);
+        assert!(matches!(p.context(5.0, at[0].cy()), Act::Menu(..)));
+        assert_eq!(p.ctx_row(), None);
+        assert_eq!(p.tool(Tool::Delete), Act::DeleteMany(vec!["a".into(), "b".into()]), "the selection");
+    }
     #[test]
     fn stale_row_and_checkbox_hits_are_ignored() {
         let mut page = Page::new(false);

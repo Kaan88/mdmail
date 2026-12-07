@@ -125,6 +125,8 @@ pub enum Action {
     Move(i32),
     // the folder tree
     ExpandAll,
+    /// Shift+F10 (the Menu key is made Shift+F10): the menu of the item the keyboard is on.
+    ContextMenu,
 }
 
 /// A printable key that only counts as a "single-key shortcut" (WCAG 2.1.4), which Settings >
@@ -167,6 +169,8 @@ pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bo
     if ctrl && shift && !alt && l == "f" && place == Place::Mail { return SearchFilters; }
     // a text field has the keyboard: every other key is the field's
     if ctx.typing { return Pass; }
+    // Shift+F10: the menu of the item the keyboard is on (Mail list: window.rs list_menu_key)
+    if shift && !ctrl && !alt && t == F10 && matches!(place, Place::Calendar | Place::Contacts | Place::Files | Place::Folders) { return ContextMenu; }
     // F5 / F9 refresh Mail; the other pages refresh on their own F5 (their `key`)
     if !ctrl && !alt && (t == F5 || t == F9) && place == Place::Mail { return Refresh; }
     // a printable key with no Ctrl or Alt is a single-key shortcut, off with the setting
@@ -841,7 +845,7 @@ mod tests {
     /// Every action `resolve` can answer has a consumer: the window's chords
     /// (`window/overlays.rs` chord_key, late_key), the mail keys (`window/reading.rs` mail_key,
     /// `window/thread_web.rs` ring_key, `window.rs` key and list_key), the Calendar and Contacts
-    /// pages (`key`) and the folder tree (`window.rs` tree_key). A new action fails here until
+    /// pages (`key`), Files (`key`) and the folder tree (`window.rs` tree_key). A new action fails here until
     /// one is written and listed.
     #[test]
     fn every_resolved_action_has_a_consumer() {
@@ -856,6 +860,7 @@ mod tests {
                 }
                 Cal(_) | CalView(_) | NewEvent => place == Place::Calendar,
                 ExpandAll => place == Place::Folders,
+                ContextMenu => matches!(place, Place::Calendar | Place::Contacts | Place::Files | Place::Folders),
             }
         }
         let names = [UP, DOWN, LEFT, RIGHT, HOME, END, ESC, DEL, BACKSPACE, F2, F5, F9, F10, PGUP, PGDN, "\n"];

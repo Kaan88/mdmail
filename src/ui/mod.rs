@@ -33,6 +33,7 @@ pub(crate) mod composer_writing;
 mod confirm;
 pub mod code_dialog;
 pub mod contacts_page;
+pub mod ctxtarget;
 pub mod files_page;
 pub mod calendar_page;
 pub mod calendar_editor;
