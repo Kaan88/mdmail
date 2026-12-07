@@ -324,8 +324,26 @@ impl Shell {
         });
     }
 
+    /// Reply, reply all or forward of a unified row of another signed-in login: that login is
+    /// switched to, the message is opened there and the answer starts from it (`commit_account_view`).
+    /// False: the row is this login's (or a shared account's, or that login is not signed in
+    /// here), so the answer is written as it is.
+    fn answer_in_owner_login(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str) -> bool {
+        if self.demo || self.account_transition_active() || !matches!(self.session, Session::Live { .. }) { return false; }
+        let Some((user, None, real)) = crate::unified::parse_row(id) else { return false };
+        if user.is_empty() || user == crate::unified::active_user() { return false; }
+        let Some(i) = self.accounts.iter().position(|a| a.login.key == user) else { return false };
+        let message = crate::notify::MailRef { id: real.to_string(), mailbox: None, account: Some(user.to_string()) };
+        self.answer_then = Some((real.to_string(), kind));
+        self.switch_account(cx, i, Some(message));
+        true
+    }
+
     /// Reply, reply all or forward of message `m` (list row or card `id`).
     pub(super) fn compose_answer(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, m: &serde_json::Value) {
+        // a message of another signed-in login (the unified view): the answer is written from that
+        // login, with its identities, so it opens there first
+        if self.answer_in_owner_login(cx, kind, id) { return; }
         if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
         let active = self.rec_account();

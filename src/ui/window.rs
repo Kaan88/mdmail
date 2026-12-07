@@ -250,6 +250,8 @@ pub struct Shell {
     switching: bool,
     switch_status: String,
     switch_then: Option<crate::notify::MailRef>,
+    /// A reply or forward of another login's message waits for that login to come up (`composing::answer_in_owner_login`).
+    answer_then: Option<(String, super::actions::Kind)>,
     active: usize,
     shared: crate::Shared,
     tree: FolderTree,
@@ -494,6 +496,7 @@ impl Shell {
             switching: false,
             switch_status: String::new(),
             switch_then: None,
+            answer_then: None,
             active: 0,
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
@@ -1410,7 +1413,11 @@ impl Shell {
         self.settings_page = None;
         let login = session.login.key.clone();
         self.session_up(cx, session, load, saved);
-        if let Some(message) = then { self.open_here(cx, message, true); }
+        if let Some(message) = then {
+            let answer = self.answer_then.take().filter(|(id, _)| *id == message.id);
+            self.open_here(cx, message, true);
+            if let Some((id, kind)) = answer { self.card_answer_id(cx, kind, &id); }
+        }
         self.show_restored_editors(cx, &login);
     }
 

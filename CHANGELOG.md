@@ -7,6 +7,13 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Turning off "Unread count on the taskbar icon" now also removes the number from the taskbar icon, the tray and the Dock; it used to hide it only in the window title.
+- Files: "Show file icons" now hides the icons in the list and grid, and the layout, sort and sort order you choose in Settings apply to an open Files view at once instead of the next time Files opens.
+- Files: the Details panel now stays open or closed the way you left it.
+- The gear button in the assistant now goes straight to the AI settings instead of opening a menu that repeated what the header already offers (service and effort).
+- Rules are now called Filters everywhere (Settings page, buttons, messages); searching for "rules" still finds them. The Filters list now reads the server again when you come back to the window, so a filter changed elsewhere shows without reopening Settings.
+- Replying to or forwarding a message from another signed-in account in the unified view now switches to that account first and writes the answer from its address, instead of using the account that was open.
+- The search Filters panel now opens under its button with its right edge level with the button, stays inside the window, and is tall enough that Cancel and Search are no longer cut off at its bottom edge.
 - A toast, a Settings switch or a hover over a row in Calendar, Contacts or Files now redraws only the part of the window that changes, and typing in the command palette or moving in the shortcuts sheet only that card, so large windows keep up and the screen no longer flickers on big monitors.
 - On Windows, the sidebar and title text no longer look smeared when mdmail's theme and Windows' app mode differ (for example a light theme with Windows in dark mode): the window frame now follows mdmail's theme, not Windows'.
 - Windows: Settings > Appearance > Window backdrop chooses Mica (as before), Acrylic or None for the frame behind the title bar, rail and folder pane.
