@@ -301,6 +301,36 @@ impl Shell {
         }
     }
 
+    /// The Filters page is read from the server again (a change made by another client or the
+    /// server's own admin shows without reopening Settings). Not while a filter is being edited.
+    pub(super) fn settings_filters_refresh(&mut self) {
+        if self.view != RailItem::Settings { return; }
+        let Session::Live { client, .. } = &self.session else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && p.server_ready) else { return };
+        // not under typed text, an open editor, or more often than once a minute
+        if page.busy_typing() || page.refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
+        let Some(srv) = page.srv.clone() else { return };
+        if srv.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some() { return; }
+        page.refreshed = Some(std::time::Instant::now());
+        let (c, parts) = (client.clone(), sp::server_parts("rules"));
+        server_queue(Box::new(move || {
+            let was = srv.lock().unwrap_or_else(|e| e.into_inner()).filters_loaded;
+            let ok = load_parts(&parts, &c, &srv);
+            if !ok {
+                // a failed background read leaves a working page as it was
+                let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
+                k.filters_loaded = was;
+                k.error.clear();
+                return;
+            }
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && !p.busy_typing()) { p.load(); }
+                cx.request_redraw_all();
+            });
+        }));
+    }
+
     /// A server-backed page shown for the first time since it opened: its data is read on a
     /// worker, and the page is built again when it lands (for the same page only).
     pub(super) fn settings_server_load(&mut self) {
@@ -478,6 +508,10 @@ impl Shell {
             k if k.starts_with("tag.") => self.folders_changed(cx),
             "unifiedCrossAccount" if mail::showing_unified() => { self.reload_list(); }
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
+            // Settings > Files: an open Files page follows (its layout, order, icons, hidden files)
+            k if k.starts_with("files:") => {
+                for page in [self.files.page.as_mut(), self.files.picker.as_mut()].into_iter().flatten() { page.settings_changed(k); }
+            }
             // what a list row shows: the rows are built again from the same messages
             k if LIST_KEYS.contains(&k) => {
                 self.mlist.rebuild(mail::list_rows());

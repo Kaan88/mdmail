@@ -7,6 +7,13 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Turning off "Unread count on the taskbar icon" now also removes the number from the taskbar icon, the tray and the Dock; it used to hide it only in the window title.
+- Files: "Show file icons" now hides the icons in the list and grid, and the layout, sort and sort order you choose in Settings apply to an open Files view at once instead of the next time Files opens.
+- Files: the Details panel now stays open or closed the way you left it.
+- The gear button in the assistant now goes straight to the AI settings instead of opening a menu that repeated what the header already offers (service and effort).
+- Rules are now called Filters everywhere (Settings page, buttons, messages); searching for "rules" still finds them. The Filters list now reads the server again when you come back to the window, so a filter changed elsewhere shows without reopening Settings.
+- Replying to or forwarding a message from another signed-in account in the unified view (All Mail) now switches to that account and opens the reply from its address, instead of using the account that was open; an open message is parked first.
+- The search Filters panel now opens under its button with its right edge level with the button, stays inside the window, and is tall enough that Cancel and Search are no longer cut off at its bottom edge.
 - When the server can't be reached, mail no longer says "All done": a folder that could not load shows "Can't reach" your server with the real error under Details and a Not connected bar with Retry now, and messages already on screen stay with a note that they may be out of date. F5 or Retry now says "Trying again…" and brings the list back once the server answers, and mdmail also reconnects by itself. Calendar, Contacts and Files show a Try again button when they could not load.
 - With an empty folder, the reading pane no longer asks you to choose a message: it says there is nothing to read and shows the keys to write, search and open the shortcuts.
 - Copy in the right-click menu of an HTML message now copies exactly what you selected, including joiners (a family or scientist emoji) and left-to-right or right-to-left marks; it used to drop them. Selecting text in a plain-text message after changing Message text size now follows the text you see, and Shift with the arrow keys, Home or End extends or shrinks a selection in the reader.

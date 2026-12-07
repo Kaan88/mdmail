@@ -381,7 +381,7 @@ impl Shell {
                 let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".into(); return cx.request_redraw_all() };
                 crate::compose::quote_only_next(Some(&hit.selection));
                 let id = match &page { BodyPage::Reader => self.reader.guard.current().unwrap_or("").to_string(), BodyPage::Card(id) => id.clone() };
-                self.compose_answer(cx, Kind::Reply, &id, &m);
+                self.compose_answer_in(cx, Kind::Reply, &id, &m, false);
                 // a reply that could not start (a draft is saving) does not keep the quote for the next
                 crate::compose::quote_only_next(None);
                 self.body.last = "Reply quoting the selection".into();

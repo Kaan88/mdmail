@@ -385,7 +385,7 @@ pub fn save_raw_script(c: &Client, text: &str, before: &str) -> Result<(), Strin
 fn save_script_at(c: &Client, text: &str, scripts: &[Value], state: &str) -> Result<String, String> {
     let existing = crate::vacation::target_script(scripts).and_then(|script| script["id"].as_str());
     let saved = write_filter_script(c, text, existing, "mdmail", true, Some(state), &|_| Ok(()))?;
-    saved.ok_or_else(|| "The server saved the script but did not report its new state. Reopen the rule.".into())
+    saved.ok_or_else(|| "The server saved the script but did not report its new state. Reopen the filter.".into())
 }
 
 /// The Settings rule editor and vacation sync share the upload, validation and guarded set.
@@ -603,9 +603,9 @@ pub(crate) fn read_filter_script_guarded(c: &Client, check: &dyn Fn(bool) -> Res
     let acc = c.account_for(SIEVE_CAP);
     check(false)?;
     let r = c.call(json!([["SieveScript/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "blobId", "isActive"]}, "s"]]))?;
-    let reply = r.first().ok_or("The server did not return its rules.")?;
+    let reply = r.first().ok_or("The server did not return its filters.")?;
     if reply[0] == "error" { return Err(crate::jmap::method_error(&reply[1])); }
-    let scripts = reply[1]["list"].as_array().ok_or("The server did not return its rules.")?.clone();
+    let scripts = reply[1]["list"].as_array().ok_or("The server did not return its filters.")?.clone();
     let state = reply[1]["state"].as_str().filter(|s| !s.is_empty()).ok_or("The server did not return the filter state.")?.to_string();
     let text = match crate::vacation::target_script(&scripts) {
         Some(active) => {
@@ -628,13 +628,13 @@ pub(crate) fn update_rules(c: &Client, cache: &Shared, state: &str, base: &Value
     if cache.lock().unwrap_or_else(|e| e.into_inner()).account != c.state_key() { return Err("The account changed.".into()); }
     crate::vacation::serialized(c, || {
         let script = read_filter_script(c)?;
-        if script.state != state { return Err("The script changed on the server. Reopen the rule to see the latest version.".into()); }
+        if script.state != state { return Err("The script changed on the server. Reopen the filter to see the latest version.".into()); }
         let parsed = crate::sieve::parse(&script.text);
-        if parsed.locked { return Err("The script changed and its rules can no longer be edited here.".into()); }
-        let rules = parsed.metadata["rules"].as_array().ok_or("The script has no editable rules.")?;
+        if parsed.locked { return Err("The script changed and its filters can no longer be edited here.".into()); }
+        let rules = parsed.metadata["rules"].as_array().ok_or("The script has no editable filters.")?;
         if let Some(id) = base["id"].as_str() {
             if rules.iter().find(|r| r["id"] == id) != Some(base) {
-                return Err("This rule changed on the server. Cancel and reopen the rule to see the latest version.".into());
+                return Err("This filter changed on the server. Cancel and reopen the filter to see the latest version.".into());
             }
         }
         let changed = change(rules);
@@ -806,7 +806,7 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
     let (label, desc) = match part {
         "security" => ("Password & sign-in", "Your password, two-step sign-in and app passwords are kept on your mail server. Sign in to an account to change them."),
         "vacation" => ("Out of office", "The automatic reply is kept on your mail server. Sign in to an account to set it."),
-        "filters" => ("Rules", "Sign in to see and change the rules for incoming mail."),
+        "filters" => ("Filters", "Sign in to see and change the filters for incoming mail."),
         "recover" => ("Recover deleted items", "Your mail server keeps deleted messages for a while. Sign in to an account to put them back."),
         "organize" => ("Your folders", "Your folders are on your mail server. Sign in to an account to create, rename and delete them."),
         "calendars" => ("Your calendars", "Sign in to an account to create, rename, colour and delete calendars."),
@@ -863,25 +863,25 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
         "vacation" => return Some(vacation_rows(&k, out)),
         "filters" => {
-            out.push(row("section", "", "Rules", "Rules are applied to incoming mail from top to bottom.", "", false));
+            out.push(row("section", "", "Filters", "Filters are applied to incoming mail from top to bottom.", "", false));
             if !k.rules_locked && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
-                out.push(row("empty", "", "No rules yet", "Add a rule to act on incoming mail.", "filter", false));
+                out.push(row("empty", "", "No filters yet", "Add a filter to act on incoming mail.", "filter", false));
             }
             if k.rules_locked {
-                out.push(row("value", "", "Edit these rules in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
+                out.push(row("value", "", "Edit these filters in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
             } else if k.filters_loaded || k.demo || k.rule_editor.is_some() {
                 crate::rule_settings::rows(&k, &mut out);
             } else if !k.error.is_empty() {
-                out.push(row("button", "server.rule.reload", "Rules and folders", "Read the rules and available folders again.", "Retry", false));
+                out.push(row("button", "server.rule.reload", "Filters and folders", "Read the filters and available folders again.", "Retry", false));
             }
             if k.rule_editor.is_some() { return Some(out); }
             out.push(row("section", "", "Script", "The Sieve script the server runs (advanced).", "", false));
             if let Some(script) = crate::vacation::target_script(&k.scripts) {
-                let label = if script["isActive"] == true { "Active script" } else { "Rules script" };
+                let label = if script["isActive"] == true { "Active script" } else { "Filters script" };
                 let name = script["name"].as_str().unwrap_or("Sieve");
                 out.push(row("value", "", &format!("{label}: {name}"), "", "", false));
             } else if k.error.is_empty() {
-                out.push(row("empty", "", "No active script", "Edit the script to write your own mail rules.", "doc", false));
+                out.push(row("empty", "", "No active script", "Edit the script to write your own mail filters.", "doc", false));
             }
             if k.filters_loaded {
                 out.push(row("textarea", "server.sieve.text", "Script", "Example:  require \"fileinto\";  if address :is \"from\" \"news@example.com\" { fileinto \"Newsletters\"; }", &k.script_text, false));
@@ -1284,7 +1284,7 @@ pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)
         "server.folder" => (&k.mailboxes, "folder", "The server may refuse to delete a folder that is in use.", |m| m["role"].as_str().unwrap_or("").is_empty()),
         "server.cal" => (&k.calendars, "calendar", "This also deletes all events in the calendar.", |v| v["isDefault"] != true),
         "server.book" => (&k.books, "address book", "This also deletes all contacts in the address book.", |v| v["isDefault"] != true),
-        "server.rule" if !k.rules_locked => (&k.rules, "rule", "The rule will stop acting on incoming mail.", |_| true),
+        "server.rule" if !k.rules_locked => (&k.rules, "rule", "The filter will stop acting on incoming mail.", |_| true),
         _ => return None,
     };
     let item = items.iter().find(|v| !id.is_empty() && v["id"] == id && eligible(v))?;

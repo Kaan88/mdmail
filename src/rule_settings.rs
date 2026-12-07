@@ -59,7 +59,7 @@ impl Editor {
         {
             let mut rule = self.base.clone();
             let name = self.name.trim();
-            rule["name"] = json!(if name.is_empty() { "Rule" } else { name });
+            rule["name"] = json!(if name.is_empty() { "Filter" } else { name });
             return Ok(rule);
         }
         let mut rule = fx::build_rule(&self.base, self.id(), &self.name, self.any, &self.conditions,
@@ -218,20 +218,20 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         for r in &k.rules {
             let Some(id) = r["id"].as_str() else { continue };
             let summary = fx::summary(r);
-            out.push(row("rule", id, r["name"].as_str().unwrap_or("Rule"), &summary, "", r["enabled"] != false));
-            out.push(button(&format!("edit:{id}"), "", "", "Edit rule…"));
+            out.push(row("rule", id, r["name"].as_str().unwrap_or("Filter"), &summary, "", r["enabled"] != false));
+            out.push(button(&format!("edit:{id}"), "", "", "Edit filter…"));
         }
-        out.push(button("new", "New rule", "Choose which incoming messages match and what to do with them.", "New rule…"));
+        out.push(button("new", "New filter", "Choose which incoming messages match and what to do with them.", "New filter…"));
         return;
     };
-    out.push(row("section", "server.rule.heading", if e.id().is_some() { "Edit rule" } else { "New rule" }, "", "", false));
+    out.push(row("section", "server.rule.heading", if e.id().is_some() { "Edit filter" } else { "New filter" }, "", "", false));
     if !e.message.is_empty() {
         out.push(row("section", "", &e.message, "", "", false));
     }
     if e.pending { return; }
     if let Some((steps, _)) = &e.scan {
         if fx::plan_count(steps) != 0 {
-            out.push(button("apply", "Apply rule to matching messages", "", "Apply changes"));
+            out.push(button("apply", "Apply filter to matching messages", "", "Apply changes"));
             out.push(button("dismissScan", "", "", "Cancel preview"));
         }
     }
@@ -239,7 +239,7 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         out.push(row("section", "", "A saved action is unavailable", &warning, "", false));
     }
     out.push(text("name", "Name", "", &e.name));
-    out.push(toggle("enabled", "Enable rule", "Applies to incoming mail.", e.enabled));
+    out.push(toggle("enabled", "Enable filter", "Applies to incoming mail.", e.enabled));
     out.push(choice("match", "Match", &["All conditions", "Any condition"], usize::from(e.any)));
     for (i, c) in e.conditions.iter().enumerate() {
         out.push(row("section", "", &format!("Condition {}", i + 1), "", "", false));
@@ -298,24 +298,24 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         if e.actions.len() > 1 { out.push(button(&format!("action.remove:{i}"), "", "", "Remove action")); }
     }
     out.push(button("action.add", "", "", "Add action"));
-    out.push(row("section", "", "Rule options", "", "", false));
-    out.push(toggle("stop", "Stop processing after this rule", "", e.stop));
+    out.push(row("section", "", "Filter options", "", "", false));
+    out.push(toggle("stop", "Stop processing after this filter", "", e.stop));
     out.push(toggle("spam", "Include spam", "Also move or copy messages marked as junk.", e.spam));
     out.push(text("from", "Active from", "Optional date, YYYY-MM-DD.", &e.from));
     out.push(text("until", "Active through", "Optional date, YYYY-MM-DD.", &e.until));
-    out.push(button("save", "", "", "Save rule"));
+    out.push(button("save", "", "", "Save filter"));
     out.push(button("close", "", "", "Cancel"));
     if let Some((id, at)) = e.id().and_then(|id| k.rules.iter().position(|r| r["id"] == id).map(|at| (id, at))) {
-        out.push(row("section", "", "Saved rule", "", "", false));
+        out.push(row("section", "", "Saved filter", "", "", false));
         if at > 0 { out.push(button("up", "", "", "Move up")); }
         if at + 1 < k.rules.len() { out.push(button("down", "", "", "Move down")); }
-        let help = fx::retro_unsupported(&e.base).unwrap_or("Check which Inbox messages the saved rule would change.");
+        let help = fx::retro_unsupported(&e.base).unwrap_or("Check which Inbox messages the saved filter would change.");
         if fx::retro_unsupported(&e.base).is_none() {
             out.push(button("scan", "Run on existing mail", help, "Check Inbox…"));
         } else {
             out.push(row("section", "", "Run on existing mail", help, "", false));
         }
-        out.push(button(&format!("delete:{id}"), "", "", "Delete rule…"));
+        out.push(button(&format!("delete:{id}"), "", "", "Delete filter…"));
     }
 }
 
@@ -381,7 +381,7 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
     if key == "close" { k.rule_editor = None; return None; }
     if e.buttons(key) { return None; }
     if key == "dismissScan" { e.scan = None; e.message.clear(); return None; }
-    if k.demo { e.message = "Sign in to save or run rules.".into(); return None; }
+    if k.demo { e.message = "Sign in to save or run filters.".into(); return None; }
 
     let token = e.token.clone();
     let finish = move |cache: &Shared, result: Result<Option<String>, String>, close: bool| {
@@ -449,6 +449,6 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
         _ => return None,
     };
     e.pending = true;
-    e.message = match key { "scan" => "Checking Inbox…", "apply" => "Applying rule…", _ => "Saving rule…" }.into();
+    e.message = match key { "scan" => "Checking Inbox…", "apply" => "Applying filter…", _ => "Saving filter…" }.into();
     Some(job)
 }

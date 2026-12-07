@@ -99,6 +99,7 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
             if *id == x.settings_tab { continue; }
             let mut c = cmd(&format!("settings:{id}"), "Settings", I_SETTINGS, &format!("Go to {label} settings"), "");
             c.keywords = vec!["settings".into()];
+            if label.contains("Filters") { c.keywords.push("rules".into()); }
             v.push(c);
         }
     } else {

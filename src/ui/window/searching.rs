@@ -69,6 +69,22 @@ pub(super) struct PopGeo {
     pub nav: Vec<PopItem>,
 }
 
+/// The Filters panel's size: its padding, the title line, two text fields, the Date and Read row,
+/// two choices and the buttons (all as `draw_filters` steps through them).
+const PANEL_W: f32 = 360.0;
+const PANEL_H: f32 = 1.0 + 16.0 + (20.0 + 12.0) + 2.0 * 60.0 + 60.0 + 2.0 * 42.0 + 28.0 + 16.0 + 1.0;
+
+/// Where the Filters panel's top left goes: just under `btn`, its right edge level with the
+/// button's, kept inside the `win` window (flipped above the button when it does not fit below).
+fn filters_panel_origin(btn: Rect, win: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+    const MARGIN: f32 = 8.0;
+    const GAP: f32 = 4.0;
+    let x = (btn.right() - size.0).min(win.0 - size.0 - MARGIN).max(MARGIN);
+    let below = btn.bottom() + GAP;
+    let y = if below + size.1 + MARGIN <= win.1 { below } else { (btn.y - GAP - size.1).max(MARGIN).min(below) };
+    (x, y.min((win.1 - size.1 - MARGIN).max(MARGIN)).max(MARGIN))
+}
+
 /// A part of the Filters panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum PHit { From, Words, Date, Read(u8), Attach, Starred, Clear, Cancel, Search }
@@ -241,6 +257,21 @@ mod tests {
     use super::*;
 
     fn roundtrip(raw: &str) -> String { let c = Controls::of(raw); compose(raw, &c, &c) }
+
+    #[test]
+    fn the_filters_panel_sits_under_its_button_and_stays_on_screen() {
+        let btn = Rect::new(315.0, 44.0, 80.0, 28.0);
+        let (x, y) = filters_panel_origin(btn, (1280.0, 800.0), (PANEL_W, PANEL_H));
+        assert_eq!((x, y), (btn.right() - PANEL_W, btn.bottom() + 4.0));
+        let (x, _) = filters_panel_origin(Rect::new(10.0, 44.0, 80.0, 28.0), (1280.0, 800.0), (PANEL_W, PANEL_H));
+        assert_eq!(x, 8.0);
+        let (x, _) = filters_panel_origin(Rect::new(1250.0, 44.0, 80.0, 28.0), (1280.0, 800.0), (PANEL_W, PANEL_H));
+        assert_eq!(x + PANEL_W, 1280.0 - 8.0);
+        let (_, y) = filters_panel_origin(btn, (1280.0, 300.0), (PANEL_W, PANEL_H));
+        assert!(y >= 8.0);
+        // the buttons fit inside the card
+        assert!(PANEL_H >= 17.0 + 32.0 + 120.0 + 60.0 + 84.0 + 28.0 + 16.0);
+    }
 
     #[test]
     fn the_panel_keeps_terms_it_does_not_own_once_and_in_place() {
@@ -652,14 +683,17 @@ impl Shell {
         let (pal, m) = (self.col.pal, self.m);
         let (w, h) = cx.size();
         let fp = self.sx.panel.as_ref().map(|k| (k.focus, k.ring)).unwrap_or((None, false));
-        let pw = 360.0;
-        let x = (f.list.right() + 26.0).min(w - pw - 8.0).max(8.0);
-        let y = f.list.y + m.pane_head + 3.0;
+        let pw = PANEL_W;
+        // under the Filters button, its right edge to the panel's (kept in the window)
+        let (x, y) = match self.head_rect(list_head::HeadPart::Filters) {
+            Some(btn) => filters_panel_origin(btn, (w, h), (pw, PANEL_H)),
+            None => (f.list.x + 8.0, f.list.y + m.pane_head + 3.0),
+        };
         let ix = x + 1.0 + 16.0;
         let iw = pw - 2.0 - 32.0;
         let mut cy = y + 1.0 + 16.0;
         let mut geo: Vec<(PHit, Rect)> = Vec::new();
-        let ph: f32 = 338.0;
+        let ph: f32 = PANEL_H;
         let rect = Rect::new(x, y, pw, ph.min(h - y - 8.0));
         crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
         p.frame(rect, 8.0, pal.popup, pal.popup_line);

@@ -174,7 +174,7 @@ const FILES_FIELDS: [(&str, &str); 7] = [("defaultViewMode", "grid"), ("showIcon
 
 /// Rows that are shown, are saved and come back, and are known not to act yet. Each is a gap in
 /// GAPS.md; `a_known_gap_is_still_a_gap` fails when one starts to act, so the entry goes.
-const KNOWN_GAPS: [&str; 1] = ["files:showIcons"];
+const KNOWN_GAPS: [&str; 0] = [];
 
 /// Why `key` has no reader, or `None` when something uses its value.
 fn unread_reason(code: &[(String, String)], key: &str) -> Option<String> {

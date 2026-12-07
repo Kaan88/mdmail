@@ -1019,7 +1019,7 @@ impl Shell {
     pub(super) fn reader_rules(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         use mdshared_ui::submenu::{FolderRow, MarkedNode};
         use quick_rules::Preset;
-        let Some(subject) = self.rules_subject(id) else { self.status = "No rules are available for this sender.".into(); return; };
+        let Some(subject) = self.rules_subject(id) else { self.status = "No filters are available for this sender.".into(); return; };
         let apply = |p| Pick::Do(Cmd::SaveRule(quick_rules::preset_rule(&p, &subject, &quick_rules::new_id())));
         let folders = reader::folder_rows();
         let move_rule = |kind, label| {
@@ -1051,7 +1051,7 @@ impl Shell {
     }
 
     pub(super) fn ask_block_sender(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(subject) = self.rules_subject(id) else { self.status = "No rules are available for this sender.".into(); return; };
+        let Some(subject) = self.rules_subject(id) else { self.status = "No filters are available for this sender.".into(); return; };
         let Some(junk) = reader::junk_folder() else { self.status = "No Junk folder is available.".into(); return; };
         let rule = quick_rules::preset_rule(&quick_rules::Preset::Block(junk), &subject, &quick_rules::new_id());
         self.ask_open(Ask::BlockSender { id: id.into(), sender: quick_rules::sender_name(&subject), rule });
@@ -1060,15 +1060,15 @@ impl Shell {
 
     pub(super) fn save_reader_rule(&mut self, cx: &mut Cx<'_, Msg>, id: &str, rule: Value) {
         if self.rules_subject(id).is_none() { return; }
-        if self.demo { self.status = format!("Rule saved (demo): {}", rule["name"].as_str().unwrap_or_default()); return; }
+        if self.demo { self.status = format!("Filter saved (demo): {}", rule["name"].as_str().unwrap_or_default()); return; }
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
-        self.status = "Saving rule…".into();
+        self.status = "Saving filter…".into();
         super::settings_view::server_queue(Box::new(move || {
             let res = quick_rules::save(&c, &rule);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = res.unwrap_or_else(|e| format!("Could not save the rule: {e}"));
+                sh.status = res.unwrap_or_else(|e| format!("Could not save the filter: {e}"));
                 sh.settings_server_load();
                 cx.request_redraw_all();
             });

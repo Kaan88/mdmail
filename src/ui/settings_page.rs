@@ -263,7 +263,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "accessibility" => "Reading, contrast, motion and the keyboard.",
         "reading" => "The message list, opening messages, attachments and deleting.",
         "composing" => "Writing, replying, signatures and sending.",
-        "rules" => "The automatic reply while you are away, and the rules the server runs on new mail.",
+        "rules" => "The automatic reply while you are away, and the filters the server runs on new mail.",
         "folders" => "Your folders, and messages deleted for good that the server can still put back.",
         "calendar" => "Views, working days, calendars and tasks.",
         "contacts" => "The contact list, import and export, and your address books.",
@@ -296,10 +296,17 @@ pub fn tab_icon(id: &str) -> &'static str {
     }
 }
 
+/// Whether `q` (lower case) names a page: by its label, or by an older name people still search
+/// for (Filters were Rules).
+pub fn page_matches(label: &str, q: &str) -> bool {
+    let label = label.to_lowercase();
+    label.contains(q) || (label.contains("filters") && q.len() > 1 && "rules".starts_with(q))
+}
+
 /// The rows of a page that match `q` (lower case), each with the section it is in; all of
 /// them when `q` is empty or the page's own name matches.
 pub fn filter_rows(rows: Vec<SettingRow>, q: &str, page: &str) -> Vec<SettingRow> {
-    if q.is_empty() || page.to_lowercase().contains(q) { return rows; }
+    if q.is_empty() || page_matches(page, q) { return rows; }
     // a button's or a value's own text too ("Export", "Sign out")
     let hit = |r: &SettingRow| [&r.label, &r.desc].into_iter().chain(r.options.iter())
         .chain(matches!(r.kind.as_str(), "button" | "value").then_some(&r.text)).any(|t| t.to_lowercase().contains(q))
@@ -425,6 +432,8 @@ pub struct Page {
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
     deferred: Vec<Act>,
+    /// When the Filters list was last read again on its own (`settings_filters_refresh`).
+    pub(super) refreshed: Option<std::time::Instant>,
     pub ai_form: Option<crate::assistant::config::Settings>,
     pub ai_check: Option<(String, crate::assistant::sse::Cancel, std::sync::Arc<()>)>,
     pub(super) ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
@@ -442,7 +451,7 @@ impl Page {
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
+            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![], refreshed: None,
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -510,7 +519,7 @@ impl Page {
         self.shown = (0..self.tabs.len()).filter(|&i| {
             let t = &self.tabs[i];
             // the page's own name matches even when its rows come from the server
-            self.query.is_empty() || t.label.to_lowercase().contains(&self.query) || !filter_rows(self.rows_of(&s, &t.id, &cfg), &self.query, &t.label).is_empty()
+            self.query.is_empty() || page_matches(&t.label, &self.query) || !filter_rows(self.rows_of(&s, &t.id, &cfg), &self.query, &t.label).is_empty()
         }).collect();
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
@@ -563,7 +572,7 @@ impl Page {
         self.set_form_rows(rows);
         if editor_changed {
             let sections = self.rows.iter().filter(|r| matches!(r.kind.as_str(), "section" | "empty"));
-            if let Some(index) = sections.enumerate().find(|(_, r)| r.key == "server.rule.heading" || (!is_editor(&self.rows) && r.label == "Rules")).map(|(i, _)| i) {
+            if let Some(index) = sections.enumerate().find(|(_, r)| r.key == "server.rule.heading" || (!is_editor(&self.rows) && r.label == "Filters")).map(|(i, _)| i) {
                 self.form.jump_to_category(index);
             }
         }
@@ -900,6 +909,12 @@ impl Page {
     fn flush_deferred(&mut self) {
         let a = self.flush();
         if !matches!(a, Act::None | Act::Redraw) { self.deferred.push(a); }
+    }
+
+    /// Text typed on the page that is not saved yet, or a text row or script being edited: a
+    /// background read must not rebuild the rows under it.
+    pub fn busy_typing(&self) -> bool {
+        self.pending.is_some() || self.lines.is_some() || !self.deferred.is_empty() || self.form.focused_text_id().is_some() || self.find_focus
     }
 
     /// What the page did that the window has not handled yet.
@@ -2428,6 +2443,14 @@ mod tests {
         assert!(p.open_id("organize"));
         assert_eq!(p.tab_id(), "folders");
         assert!(p.waits_for_server());
+    }
+
+    #[test]
+    fn the_filters_page_is_still_found_by_its_old_name() {
+        assert!(page_matches("Filters & out of office", "filters"));
+        assert!(page_matches("Filters & out of office", "rules"));
+        assert!(page_matches("Filters & out of office", "rule"));
+        assert!(!page_matches("Folders", "rules"));
     }
 
     #[test]

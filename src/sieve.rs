@@ -658,7 +658,7 @@ pub fn rule(name: &str, field: &str, cmp: &str, value: &str, action: &str, actio
     let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let (cmp, value) = if field == "attachment" { ("has_any", String::new()) } else if field == "all" { ("any", String::new()) } else { (cmp, value.to_string()) };
     let act = if action_value.trim().is_empty() { json!({"type": action}) } else { json!({"type": action, "value": action_value.trim()}) };
-    json!({"id": format!("bw-{id}"), "name": if name.trim().is_empty() { "Rule" } else { name.trim() }, "enabled": true, "matchType": "all",
+    json!({"id": format!("bw-{id}"), "name": if name.trim().is_empty() { "Filter" } else { name.trim() }, "enabled": true, "matchType": "all",
         "conditions": [{"field": field, "comparator": cmp, "value": value}], "actions": [act], "stopProcessing": stop})
 }
 

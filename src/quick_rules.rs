@@ -220,8 +220,8 @@ pub fn plan(p: &crate::sieve::Parsed, candidate: &Value) -> Result<Result<(Vec<V
     let rules = p.metadata["rules"].as_array().cloned().unwrap_or_default();
     Ok(match apply(&rules, candidate) {
         Outcome::Covered(n) => Err(format!("Already covered by \"{n}\"")),
-        Outcome::Created(r) => Ok((r, format!("Rule \"{}\" created", candidate["name"].as_str().unwrap_or("")))),
-        Outcome::Merged(r, n) => Ok((r, format!("Added to rule \"{n}\""))),
+        Outcome::Created(r) => Ok((r, format!("Filter \"{}\" created", candidate["name"].as_str().unwrap_or("")))),
+        Outcome::Merged(r, n) => Ok((r, format!("Added to filter \"{n}\""))),
     })
 }
 

@@ -1195,7 +1195,8 @@ impl Shell {
             Hit::CancelLink => { self.ai.view.link_confirmation = None; }
             Hit::ConfirmLink => {
                 if self.ai.input.is_some() { self.ai_confirm_link(cx, None); }
-            }            Hit::Settings => self.ai_open_settings_popover(cx),
+            }
+            Hit::Settings => self.ai_open_full_settings(cx),
             Hit::OpenAiSettings => self.ai_open_full_settings(cx),
             Hit::ClearSelection => {
                 self.ai.selection = None;

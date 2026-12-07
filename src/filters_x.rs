@@ -34,7 +34,7 @@ pub fn cmp_label(c: &str) -> &'static str { CMP_LABELS.iter().find(|x| x.0 == c)
 /// (type, label, what it needs)
 pub const ACTS: [(&str, &str, &str); 10] = [("move", "Move to folder", "folder"), ("copy", "Copy to folder", "folder"), ("forward", "Forward to", "address"),
     ("mark_read", "Mark as read", ""), ("star", "Star message", ""), ("add_label", "Add tag", "tag"), ("discard", "Discard (delete silently)", ""),
-    ("reject", "Reject with message", "text"), ("keep", "Keep in inbox", ""), ("stop", "Don't apply later rules", "")];
+    ("reject", "Reject with message", "text"), ("keep", "Keep in inbox", ""), ("stop", "Don't apply later filters", "")];
 
 /// The ACTS indices an action row offers on a server with these Sieve extensions (G-020: reject
 /// only when listed). The row's own type stays in the list, so an existing rule still shows it.
@@ -156,7 +156,7 @@ pub fn build_rule(base: &Value, id: Option<&str>, name: &str, any: bool, conds: 
         format!("bw-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
     });
     r["id"] = json!(id);
-    r["name"] = json!(if name.trim().is_empty() { "Rule" } else { name.trim() });
+    r["name"] = json!(if name.trim().is_empty() { "Filter" } else { name.trim() });
     if r.get("enabled").is_none() { r["enabled"] = json!(true); }
     r["matchType"] = json!(if any { "any" } else { "all" });
     r["conditions"] = json!(cj);
@@ -225,9 +225,9 @@ fn address_test(c: &Value) -> bool {
 
 /// Why a rule cannot run over existing mail, or None when it can.
 pub fn retro_unsupported(r: &Value) -> Option<&'static str> {
-    if r.get("activeFrom").is_some() || r.get("activeUntil").is_some() { return Some("This rule only acts on mail arriving in its active period, so it says nothing about mail you already have."); }
+    if r.get("activeFrom").is_some() || r.get("activeUntil").is_some() { return Some("This filter only acts on mail arriving in its active period, so it says nothing about mail you already have."); }
     let conds = r["conditions"].as_array().cloned().unwrap_or_default();
-    if conds.is_empty() { return Some("This rule has no conditions."); }
+    if conds.is_empty() { return Some("This filter has no conditions."); }
     for c in &conds {
         if !c["comparator"].as_str().is_some_and(|x| TEXT_CMPS.contains(&x)) || cond_header(c).is_none() {
             return Some("Body, size, attachment and regex conditions can only be checked by the server as mail arrives.");
@@ -235,11 +235,11 @@ pub fn retro_unsupported(r: &Value) -> Option<&'static str> {
     }
     let acts = r["actions"].as_array().cloned().unwrap_or_default();
     let applied = |t: &str| matches!(t, "move" | "copy" | "mark_read" | "star" | "add_label");
-    if !acts.iter().any(|a| a["type"].as_str().is_some_and(applied)) { return Some("None of this rule's actions changes a message that is already delivered."); }
+    if !acts.iter().any(|a| a["type"].as_str().is_some_and(applied)) { return Some("None of this filter's actions changes a message that is already delivered."); }
     for a in &acts {
         let t = a["type"].as_str().unwrap_or("");
         if !applied(t) && t != "stop" { return Some("Forward, reject, discard and keep never run on mail you already have."); }
-        if (t == "move" || t == "copy") && !a["mailboxId"].is_string() { return Some("Pick the folder again in the rule (it is only known by its name)."); }
+        if (t == "move" || t == "copy") && !a["mailboxId"].is_string() { return Some("Pick the folder again in the filter (it is only known by its name)."); }
         if t == "add_label" && a["value"].as_str().is_none_or(str::is_empty) { return Some("The tag action has no tag."); }
     }
     None
@@ -455,9 +455,9 @@ pub fn current(now: u64, gen: u64, open: bool) -> bool { open && now == gen }
 pub fn applied_text(r: &Applied, total: usize) -> String {
     let s = |n: usize| if n == 1 { "" } else { "s" };
     match r {
-        Applied::Done(n) => format!("Rule applied to {n} message{}", s(*n)),
-        Applied::Stale(0) => "Your mail changed since the check; nothing was applied. Run the rule again.".into(),
-        Applied::Stale(n) => format!("Applied to {n} of {total} message{}; your mail changed meanwhile, run the rule again for the rest.", s(total)),
+        Applied::Done(n) => format!("Filter applied to {n} message{}", s(*n)),
+        Applied::Stale(0) => "Your mail changed since the check; nothing was applied. Run the filter again.".into(),
+        Applied::Stale(n) => format!("Applied to {n} of {total} message{}; your mail changed meanwhile, run the filter again for the rest.", s(total)),
         Applied::Failed(n, e) => format!("Applied to {n} of {total} message{}: {e}", s(total)),
     }
 }
@@ -492,7 +492,7 @@ pub fn editor_rows(base: &Value, folders: &[(String, String)]) -> (Vec<Cond>, Ve
 pub fn unsupported_warning(rule: &Value, ext: &[String]) -> Option<String> {
     let unsupported: Vec<&str> = crate::sieve::unsupported_actions(rule, ext).iter()
         .map(|k| ACTS.iter().find(|a| a.0 == k.as_str()).map(|a| a.1).unwrap_or("an unknown action")).collect();
-    (!unsupported.is_empty()).then(|| format!("This rule uses {}, which this server does not list as a Sieve extension. The rule is kept as it is; the server may refuse the script when you save.", unsupported.join(", ")))
+    (!unsupported.is_empty()).then(|| format!("This filter uses {}, which this server does not list as a Sieve extension. The filter is kept as it is; the server may refuse the script when you save.", unsupported.join(", ")))
 }
 
 /// The rules with `rule` saved in place (by id) or appended.
@@ -522,7 +522,7 @@ pub fn scan_inbox(c: &Client, rule: &Value) -> Result<(Steps, String), String> {
 pub fn scan_text(steps: &[(String, Vec<String>, String)]) -> String {
     let n = plan_count(steps);
     if n == 0 { return "No message in your Inbox would change.".into(); }
-    format!("{n} message{} in your Inbox match{} and would be changed as the rule says. Forward, reject and discard never run on old mail.", if n == 1 { "" } else { "s" }, if n == 1 { "es" } else { "" })
+    format!("{n} message{} in your Inbox match{} and would be changed as the filter says. Forward, reject and discard never run on old mail.", if n == 1 { "" } else { "s" }, if n == 1 { "es" } else { "" })
 }
 
 /// Applies a scanned plan on the server. Blocking.
