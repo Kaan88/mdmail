@@ -931,10 +931,32 @@ impl Reader {
     /// and the key scrolls as before).
     pub fn refine_selection(&mut self, name: &mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
         use mdshared_ui::keys::KeyName as K;
-        let refining = mods.shift && !mods.alt && matches!(name, K::Left | K::Right | K::Up | K::Down | K::Home | K::End);
-        if self.html || !refining || !self.selection_text().has_selection() { return false; }
+        let refining = mods.shift && !mods.alt && matches!(name, K::Left | K::Right | K::Up | K::Down | K::Home | K::End)
+            && (!mods.ctrl || matches!(name, K::Home | K::End));
+        let card = self.sel_card.as_ref().is_some_and(|id| self.cards.contains_key(id));
+        if (self.html && !card) || !refining || !self.selection_text().has_selection() { return false; }
         self.selection_text().key(name, mods);
+        self.reveal_caret();
         true
+    }
+
+    /// Scrolls the least that brings the caret's line of the selected text into view.
+    fn reveal_caret(&mut self) {
+        let span = match self.sel_card.clone().and_then(|id| self.cards.get(&id).map(|b| (id, b))) {
+            Some((id, b)) => {
+                let top = self.geo.card_bodies.iter().find(|(i, _)| *i == id).map(|(_, r)| r.y);
+                top.zip(b.text.caret_line().and_then(|i| b.lines.get(i))).map(|(t, l)| (t + l.y, l.height))
+            }
+            None => self.body.caret_line().and_then(|i| self.geo.lines.get(i)).map(|l| (self.geo.body.y + l.y, l.height)),
+        };
+        let Some((y, h)) = span else { return };
+        let oy = self.scroll.offset().1 as f32;
+        let off = tv::reveal(y, y + h, oy, self.geo.view.h, self.geo.content_h);
+        self.anchor = None;
+        self.open_scroll = false;
+        self.reveal_new = None;
+        self.scroll_goal = None;
+        self.scroll.set_offset((0.0, f64::from(off)));
     }
 
     /// The wheel scrolls the pane; a held card lets go.
@@ -2472,6 +2494,18 @@ mod tests {
         // from an HTML message the page owns the selection
         rd.html = true;
         assert!(!rd.refine_selection(&KeyName::Left, shift));
+        // a plain card's text is selected while the message itself is HTML: the keys still refine it
+        let mut rd = Reader::new();
+        rd.html = true;
+        let mut b = CardBody::loading(Head::default());
+        b.text.set_text("card text");
+        b.text.select_all();
+        rd.cards.insert("c1".into(), b);
+        rd.sel_card = Some("c1".into());
+        assert!(rd.refine_selection(&KeyName::Left, shift));
+        assert_eq!(rd.cards["c1"].text.selected_text(), "card tex");
+        // Ctrl with an arrow is not a refinement: left to scroll
+        assert!(!rd.refine_selection(&KeyName::Left, Mods { ctrl: true, ..shift }));
     }
 
     #[test]
