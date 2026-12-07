@@ -83,8 +83,31 @@ pub struct SignIn {
     /// The line under the title: what went wrong, or "Continue in your browser…".
     pub status: String,
     pub error: bool,
-    /// Where the parts were drawn last (hits).
+    /// Where the parts were drawn last (hits), whole, at the offset `drawn`: what shows of them
+    /// now is `placed`, so a wheel turn moves the hits before the next draw.
     parts: Vec<(Part, Rect)>,
+    drawn: f32,
+    /// How far the card's content is scrolled (a window too short for it), the furthest it
+    /// goes, and the part of the window it shows in.
+    scroll: f32,
+    max_scroll: f32,
+    view: Rect,
+    /// The focus the scroll last made room for, and the status line last drawn: the card
+    /// follows the focus when it moves, and shows a failure at its top when one comes.
+    revealed: Option<Part>,
+    seen: (String, bool),
+    /// Where the focused part stood in the content at the last draw: when something above it
+    /// grows or shrinks (the server found, a longer message), the card moves with it, so the
+    /// part stays where the eye left it.
+    anchor: Option<(Part, f32)>,
+    /// The card's place (left edge, content top) and what its scrolling stands on (card height,
+    /// scrolling, shed, text size) at the last draw.
+    placed_at: (f32, f32),
+    shape: (f32, bool, bool, f32),
+    /// The card moved on the screen since the window last asked (the input method's caret).
+    moved: bool,
+    /// The card as drawn last (for the tests: every part lies inside it).
+    card: Rect,
 }
 
 impl Default for SignIn {
@@ -104,7 +127,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new() }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -280,10 +303,34 @@ impl SignIn {
 
     pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
         // the show button lies over the password field: it comes first
-        self.parts.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+        self.parts.iter().find(|(_, r)| self.placed(*r).is_some_and(|r| r.contains(x, y))).map(|(p, _)| *p)
     }
 
-    pub fn rect(&self, part: Part) -> Option<Rect> { self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r) }
+    /// The scroll in whole pixels: what is drawn, and what the hits follow.
+    fn offset(&self) -> f32 { self.scroll.round() }
+
+    /// `r` (as drawn) where it is now, as much of it as shows in the window.
+    fn placed(&self, r: Rect) -> Option<Rect> {
+        within(Rect::new(r.x, r.y + self.drawn - self.offset(), r.w, r.h), self.view)
+    }
+
+    /// A wheel turn (winit's sign: positive `dy` scrolls up) over the form; true when the card moved.
+    /// The scroll keeps its fraction (a trackpad's small turns add up); the card moves by whole pixels.
+    pub fn wheel(&mut self, dy: f32) -> bool {
+        let before = self.offset();
+        self.scroll = (self.scroll - dy).clamp(0.0, self.max_scroll);
+        let moved = self.offset() != before;
+        self.moved |= moved;
+        moved
+    }
+
+    /// Whether the card moved on the screen since this was last asked.
+    pub fn take_moved(&mut self) -> bool { std::mem::take(&mut self.moved) }
+
+    /// The text of the focused part changed: bring it into view at the next draw.
+    pub fn keep_in_view(&mut self) { self.revealed = None; }
+
+    pub fn rect(&self, part: Part) -> Option<Rect> { self.parts.iter().find(|(p, _)| *p == part).and_then(|(_, r)| self.placed(*r)) }
 }
 
 fn discovery_domain(email: &str) -> Option<&str> {
@@ -297,11 +344,10 @@ fn no_server(domain: &str) -> String {
     format!("Couldn't find a mail server for {domain}. Enter your server's address.")
 }
 
-/// The card's size, and where it goes in `area`.
-fn card(area: Rect, shown_code: bool) -> Rect {
-    let h = 576.0 + if shown_code { 62.0 } else { 0.0 };
-    let w = 400.0f32.min(area.w - 32.0).max(260.0);
-    Rect::new((area.cx() - w / 2.0).round(), (area.cy() - h / 2.0).round().max(area.y + 12.0), w, h)
+/// What the card's height stands on before anything is measured: the mockup's, with the code row
+/// and the "Manage accounts" line added in.
+fn base_height(code: bool, manage: bool) -> f32 {
+    576.0 + if code { 62.0 } else { 0.0 } + if manage { 24.0 } else { 0.0 }
 }
 
 /// How the form is drawn just now.
@@ -315,127 +361,277 @@ pub struct Look<'a> {
     pub demo_hint: Option<&'a str>,
 }
 
+/// Where everything on the card goes, measured before any of it is drawn (so a focus can be
+/// brought into view first). Rectangles are relative to the content's left edge and the card's
+/// top, which `shed` moves up by the logo row.
+struct Plan {
+    logo: Option<f32>,
+    title: f32,
+    status: f32,
+    retry: Option<Rect>,
+    /// Each shown field: its label's top and its box.
+    fields: Vec<(Field, &'static str, f32, Rect)>,
+    eye: Option<Rect>,
+    /// The line under Server: its top.
+    hint: f32,
+    remember: Rect,
+    signin: Rect,
+    or_y: f32,
+    sso: Rect,
+    sso_size: f32,
+    link: Rect,
+    link_size: f32,
+    manage: Option<Rect>,
+    /// The bottom of the last thing.
+    end: f32,
+}
+
+impl Plan {
+    /// The parts that take a press or a key, with the show button (which lies over the password
+    /// field) first.
+    fn parts(&self, sso_busy: bool) -> Vec<(Part, Rect)> {
+        let mut v = Vec::new();
+        if let Some(r) = self.eye { v.push((Part::ShowPassword, r)); }
+        if let Some(r) = self.retry { v.push((Part::Retry, r)); }
+        for (fld, _, _, r) in &self.fields { v.push((Part::Field(*fld), *r)); }
+        v.push((Part::Remember, self.remember));
+        v.push((Part::SignIn, self.signin));
+        v.push((if sso_busy { Part::Cancel } else { Part::Sso }, self.sso));
+        v.push((Part::CodeLink, self.link));
+        if let Some(r) = self.manage { v.push((Part::Manage, r)); }
+        v
+    }
+}
+
+/// `size`, or smaller when `text` would not fit `max_w` at it.
+fn fit(p: &mut Painter, face: Face, size: f32, text: &str, max_w: f32) -> f32 {
+    let w = p.measure(face, size, text);
+    if w <= max_w || w <= 0.0 { size } else { (size * max_w / w).max(9.0) }
+}
+
+/// The part of `r` inside `view`.
+fn within(r: Rect, view: Rect) -> Option<Rect> {
+    let (x0, y0, x1, y1) = (r.x.max(view.x), r.y.max(view.y), r.right().min(view.right()), r.bottom().min(view.bottom()));
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Measures the card's content `w` wide. The heights follow the mockup (measured on shell-sign-in
+/// from the card's top); a larger text size makes the rows that carry text taller. `shed` leaves
+/// out the logo row and starts the title near the top, for a window too short for the whole.
+fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bool) -> Plan {
+    let s = m.text_scale.max(1.0);
+    let (title, mut y, logo) = if shed { (34.0, 55.0, None) } else { (87.0, 108.0, Some(43.0)) };
+    let status = y;
+    let used = p.paragraph_height(Face::Ui, m.text, w, line);
+    y += used.max(18.0) - 18.0 + 32.0;
+    let retry = (f.retry && !f.busy).then(|| {
+        let lw = p.measure(Face::Ui, m.text_small, "Try again");
+        let r = Rect::new(-2.0, y - 8.0, lw + 8.0, 20.0 * s);
+        y += 24.0 * s;
+        r
+    });
+    let fh = 28.0;
+    let labels = [(Field::Email, "Email or username"), (Field::Server, "Server"), (Field::Password, "Password"), (Field::Code, "Code from your authenticator app")];
+    let shown = f.shown();
+    let mut fields = Vec::new();
+    let (mut eye, mut hint) = (None, 0.0);
+    for (fld, label) in labels {
+        if !shown.contains(&fld) { continue; }
+        let top = y;
+        y += 20.0 * s;
+        let r = Rect::new(0.0, y, w, fh);
+        fields.push((fld, label, top, r));
+        if fld == Field::Password { eye = Some(Rect::new(r.right() - 30.0, r.y + 2.0, 24.0, r.h - 4.0)); }
+        y += fh;
+        if fld == Field::Server {
+            let (text, found) = f.server_hint();
+            let inset = if found { 18.0 } else { 0.0 };
+            hint = y + 6.0;
+            y += p.paragraph_height(Face::Ui, m.text_small, w - inset, &text).max(13.0 * s) + 11.0;
+        } else {
+            y += 12.0;
+        }
+    }
+    y += 2.0;
+    let remember = checkbox::rect(p, Rect::new(-4.0, y, w + 4.0, 28.0), "Remember me");
+    y += 43.0;
+    let signin = Rect::new(0.0, y, w, 36.0);
+    y += 54.0;
+    let or_y = y + 6.0;
+    y += 27.0 * s;
+    let sso = Rect::new(0.0, y, w, 32.0 * s);
+    let sso_size = fit(p, Face::Ui, m.text, "Sign in with single sign-on", w - 16.0 - 24.0);
+    y += 32.0 * s + 14.0;
+    let label = if f.show_code { "Sign in without a code" } else { "I have a code from my authenticator app" };
+    let link_size = fit(p, Face::Ui, m.text_small, label, w - 8.0);
+    let lw = p.measure(Face::Ui, link_size, label);
+    let link = Rect::new(w / 2.0 - lw / 2.0 - 4.0, y, lw + 8.0, 20.0 * s);
+    let mut end = link.bottom();
+    let manage = f.manage_accounts.then(|| {
+        let mw = p.measure(Face::Ui, m.text_small, "Manage accounts") + 8.0;
+        let r = Rect::new(w / 2.0 - mw / 2.0, y + 24.0 * s, mw, 20.0 * s);
+        end = r.bottom();
+        r
+    });
+    Plan { logo, title, status, retry, fields, eye, hint, remember, signin, or_y, sso, sso_size, link, link_size, manage, end }
+}
+
 /// Draws the form in `area` (the window under the title row) and lays out its parts.
+///
+/// The card is the mockup's whenever it fits. In a window too short for it the card sheds its top
+/// margin and its logo row first; when even that is too tall, it fills the window's height and
+/// its content scrolls (the wheel; Tab brings the focused part into view).
 pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>) {
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
-    let area = if f.manage_accounts { Rect::new(area.x, area.y, area.w, area.h - 24.0) } else { area };
-    let mut c = card(area, f.show_code);
-    if f.manage_accounts { c.h += 24.0; }
     let (line, ink) = if f.status.is_empty() {
         ("Use your mail account. mdmail talks to it over JMAP.".to_string(), pal.muted)
     } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
-    let status_height = p.paragraph_height(Face::Ui, m.text, c.w - 64.0, &line);
-    let extra = (status_height - 36.0).max(0.0);
-    c.y = (c.y - extra / 2.0).round().max(area.y + 12.0);
-    c.h += extra;
+    let s = m.text_scale.max(1.0);
+    let cw = (400.0 * s).min(area.w - 32.0).max(260.0);
+    let w = cw - 64.0;
+    let cx = (area.cx() - cw / 2.0).round();
+    // the mockup's card
+    let mut plan = layout(p, m, f, w, &line, false);
+    let manage = if f.manage_accounts { 24.0 } else { 0.0 };
+    let full_h = base_height(f.show_code, f.manage_accounts).max(plan.end + 34.0);
+    let top = (area.y + (area.h - manage) / 2.0 - (full_h - manage) / 2.0).round().max(area.y + 12.0);
+    let mut c = Rect::new(cx, top, cw, full_h);
+    let (mut content_h, mut scrolls) = (full_h, false);
+    if c.bottom() + 12.0 > area.bottom() {
+        // too short: no logo row, a short top margin, and the card's own bottom padding
+        plan = layout(p, m, f, w, &line, true);
+        content_h = plan.end + 20.0;
+        if content_h + 16.0 <= area.h {
+            c = Rect::new(cx, (area.y + (area.h - content_h) / 2.0).round().max(area.y + 8.0), cw, content_h);
+        } else {
+            c = Rect::new(cx, area.y + 8.0, cw, (area.h - 16.0).max(0.0));
+            scrolls = true;
+        }
+    }
+    // whole pixels, so the end can be reached exactly
+    let max = if scrolls { (content_h - c.h).max(0.0).ceil() } else { 0.0 };
+    f.max_scroll = max;
+    let local = |part: Option<Part>, plan: &Plan, busy: bool| part.and_then(|part| plan.parts(busy).into_iter().find(|(q, _)| *q == part)).map(|(_, r)| r);
+    if let (Some((part, was)), Some(r)) = (f.anchor, local(look.focus, &plan, f.sso_busy)) {
+        if look.focus == Some(part) { f.scroll += r.y - was; }
+    }
+    f.scroll = f.scroll.clamp(0.0, max);
+    // the card's height, its mode or the text size changed: the focused part is brought into view again
+    let shape = (c.h, scrolls, plan.logo.is_none(), s);
+    if shape != f.shape {
+        f.shape = shape;
+        f.revealed = None;
+    }
+    // a failure is shown at the top of the card: bring it into view; the focus then stays
+    if (f.status.as_str(), f.error) != (f.seen.0.as_str(), f.seen.1) {
+        if f.error && !f.status.is_empty() { f.scroll = 0.0; f.revealed = look.focus; }
+        f.seen = (f.status.clone(), f.error);
+    }
+    // the focused part is brought into view when the focus moved (or the text there changed)
+    if look.focus != f.revealed {
+        f.revealed = look.focus;
+        if let Some(r) = local(look.focus, &plan, f.sso_busy) {
+            // a field's label goes with it; the ring and the halo need a little room
+            let up = if matches!(look.focus, Some(Part::Field(_))) { 24.0 } else { 6.0 };
+            let (a, b) = (r.y - up, r.bottom() + 6.0);
+            if a < f.scroll { f.scroll = a; } else if b > f.scroll + c.h { f.scroll = b - c.h; }
+            f.scroll = f.scroll.clamp(0.0, max);
+        }
+    }
+    f.anchor = look.focus.zip(local(look.focus, &plan, f.sso_busy)).map(|(part, r)| (part, r.y));
+    f.view = if scrolls { c.inset(1.0) } else { area };
+    f.card = c;
     crate::ui::elevation::mid(p, c, 8.0, pal.dark);
     p.frame(c, 8.0, pal.popup, pal.popup_line);
-    let x = c.x + 32.0;
-    let w = c.w - 64.0;
-    let t = c.y;
-    f.parts.clear();
-    // every y below is the mockup's, from the card's top (measured on shell-sign-in)
-    p.icon(icons::MAIL, 20.0, x + 10.0, t + 43.0, pal.accent);
-    p.text(Face::Semibold, 15.0, x + 30.0, t + 43.0, "mdmail", pal.text, w - 30.0);
-    p.text(Face::Semibold, 22.0, x, t + 87.0, "Sign in", pal.text, w);
-    let mut y = t + 108.0;
-    let used = p.paragraph(Face::Ui, m.text, x, y, w, &line, ink);
-    y += used.max(18.0) - 18.0 + 32.0;
-    if f.retry && !f.busy {
-        let lw = p.measure(Face::Ui, m.text_small, "Try again");
-        let lr = Rect::new(x - 2.0, y - 8.0, lw + 8.0, 20.0);
-        p.text(Face::Ui, m.text_small, lr.x + 4.0, lr.cy(), "Try again", if look.hover == Some(Part::Retry) { pal.text } else { pal.accent }, lr.w);
-        if look.focus == Some(Part::Retry) && look.ring { mdshared_ui::focus::draw_ring(p, pal, lr, 4.0); }
-        f.parts.push((Part::Retry, lr));
-        y += 24.0;
+    let clip = scrolls.then(|| p.clip(c.inset(1.0)));
+    let (x, oy) = (c.x + 32.0, c.y - f.offset());
+    if (x, oy) != f.placed_at {
+        f.placed_at = (x, oy);
+        f.moved = true;
     }
-    let fh = 28.0;
+    f.drawn = f.offset();
+    let at = |r: Rect| Rect::new(r.x + x, r.y + oy, r.w, r.h);
+    f.parts.clear();
+    for (part, r) in plan.parts(f.sso_busy) { f.parts.push((part, at(r))); }
     let focused = |part: Part| look.focus == Some(part);
-    let labels = [(Field::Email, "Email or username"), (Field::Server, "Server"), (Field::Password, "Password"), (Field::Code, "Code from your authenticator app")];
-    let shown = f.shown();
-    for (fld, label) in labels {
-        if !shown.contains(&fld) { continue; }
-        p.text(Face::Ui, m.text_small, x, y + 7.0, label, pal.muted, w);
-        y += 20.0;
-        let r = Rect::new(x, y, w, fh);
+    if let Some(y) = plan.logo {
+        p.icon(icons::MAIL, 20.0, x + 10.0, oy + y, pal.accent);
+        p.text(Face::Semibold, 15.0, x + 30.0, oy + y, "mdmail", pal.text, w - 30.0);
+    }
+    p.text(Face::Semibold, 22.0, x, oy + plan.title, "Sign in", pal.text, w);
+    p.paragraph(Face::Ui, m.text, x, oy + plan.status, w, &line, ink);
+    if let Some(r) = plan.retry.map(at) {
+        let lw = p.measure(Face::Ui, m.text_small, "Try again");
+        p.text(Face::Ui, m.text_small, r.x + 4.0, r.cy(), "Try again", if look.hover == Some(Part::Retry) { pal.text } else { pal.accent }, lw + 4.0);
+        if focused(Part::Retry) && look.ring { mdshared_ui::focus::draw_ring(p, pal, r, 4.0); }
+    }
+    for (fld, label, ly, r) in plan.fields.clone() {
+        let r = at(r);
+        p.text(Face::Ui, m.text_small, x, oy + ly + 7.0 * s, label, pal.muted, w);
         let lk = field::Look { focused: focused(Part::Field(fld)), high_contrast: look.high_contrast, disabled: f.busy, ..field::Look::default() };
         let caret = !super::fieldstyle::selection_shown(&f.fields[fld as usize].0) && super::caret::on(look.caret_on && lk.focused, r);
         super::fieldstyle::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, look.ring, caret);
-        f.parts.push((Part::Field(fld), r));
         if fld == Field::Password {
             let eye = Rect::new(r.right() - 30.0, r.y + 2.0, 24.0, r.h - 4.0);
             if look.hover == Some(Part::ShowPassword) { p.rbox(eye, 4.0, pal.hover); }
             p.icon(if f.show_password { icons::EYE_OFF } else { icons::EYE }, 14.0, eye.cx(), eye.cy(), pal.muted);
             if focused(Part::ShowPassword) && look.ring { mdshared_ui::focus::draw_ring(p, pal, eye, 4.0); }
-            f.parts.insert(0, (Part::ShowPassword, eye));
         }
-        y += fh;
         if fld == Field::Server {
             let (hint, found) = f.server_hint();
             let inset = if found { 18.0 } else { 0.0 };
-            if found { p.icon(icons::CHECK_CIRCLE, 14.0, x + 7.0, y + 13.0, pal.accent); }
-            let height = p.paragraph(Face::Ui, m.text_small, x + inset, y + 6.0, w - inset, &hint, pal.muted);
-            y += height.max(13.0) + 11.0;
-        } else {
-            y += 12.0;
+            let y = oy + plan.hint;
+            if found { p.icon(icons::CHECK_CIRCLE, 14.0, x + 7.0, y + 7.0, pal.accent); }
+            p.paragraph(Face::Ui, m.text_small, x + inset, y, w - inset, &hint, pal.muted);
         }
     }
     // remember me
-    y += 2.0;
-    let rr = Rect::new(x - 4.0, y, w + 4.0, 28.0);
-    let rr = checkbox::rect(p, rr, "Remember me");
+    let rr = at(plan.remember);
     let cl = ChoiceLook { hovered: look.hover == Some(Part::Remember), pressed: look.pressed == Some(Part::Remember), focused: focused(Part::Remember) && look.ring, disabled: f.busy, high_contrast: look.high_contrast };
     checkbox::draw(p, pal, rr, "Remember me", if f.remember { State::Checked } else { State::Unchecked }, cl);
-    f.parts.push((Part::Remember, rr));
-    y += 43.0;
     // Sign in
-    let b = Rect::new(x, y, w, 36.0);
+    let b = at(plan.signin);
     let bl = |part: Part| button::Look {
         hovered: look.hover == Some(part), pressed: look.pressed == Some(part), focused: focused(part) && look.ring,
         disabled: f.busy, high_contrast: look.high_contrast, ..button::Look::default()
     };
     button::draw(p, pal, b, if f.busy && f.waiting_for_server.is_none() { "Signing in…" } else { "Sign in" }, button::Kind::Primary, button::Look { default: true, ..bl(Part::SignIn) });
-    f.parts.push((Part::SignIn, b));
-    y += 54.0;
     // or
-    let mid = y + 6.0;
+    let mid = oy + plan.or_y;
     p.fill(Rect::new(x, mid, w / 2.0 - 18.0, 1.0), pal.line);
     p.fill(Rect::new(x + w / 2.0 + 18.0, mid, w / 2.0 - 18.0, 1.0), pal.line);
     p.text_center(Face::Ui, m.text_small, Rect::new(x, mid - 9.0, w, 18.0), "or", pal.muted);
-    y += 27.0;
-    let s = Rect::new(x, y, w, 32.0);
+    let sr = at(plan.sso);
     if f.sso_busy {
         // the browser has the sign-in: Cancel gives the form back
-        button::draw(p, pal, s, "Cancel", button::Kind::Secondary, button::Look { disabled: false, ..bl(Part::Cancel) });
-        f.parts.push((Part::Cancel, s));
+        button::draw(p, pal, sr, "Cancel", button::Kind::Secondary, button::Look { disabled: false, ..bl(Part::Cancel) });
     } else {
         // the building icon before the label, the pair centred (the mockup's .btn with an icon)
         let label = "Sign in with single sign-on";
-        button::draw(p, pal, s, "", button::Kind::Secondary, bl(Part::Sso));
-        let tw = p.measure(Face::Ui, m.text, label);
-        let left = s.cx() - (16.0 + 8.0 + tw) / 2.0;
-        p.icon(icons::BUILDING, 16.0, left + 8.0, s.cy(), if f.busy { pal.faint } else { pal.muted });
-        p.text(Face::Ui, m.text, left + 24.0, s.cy(), label, if f.busy { pal.faint } else { pal.text }, tw + 2.0);
-        f.parts.push((Part::Sso, s));
+        button::draw(p, pal, sr, "", button::Kind::Secondary, bl(Part::Sso));
+        let tw = p.measure(Face::Ui, plan.sso_size, label);
+        let left = sr.cx() - (16.0 + 8.0 + tw) / 2.0;
+        p.icon(icons::BUILDING, 16.0, left + 8.0, sr.cy(), if f.busy { pal.faint } else { pal.muted });
+        p.text(Face::Ui, plan.sso_size, left + 24.0, sr.cy(), label, if f.busy { pal.faint } else { pal.text }, tw + 2.0);
     }
-    y += 46.0;
     let link = if f.show_code { "Sign in without a code" } else { "I have a code from my authenticator app" };
-    let lw = p.measure(Face::Ui, m.text_small, link);
-    let lr = Rect::new(c.cx() - lw / 2.0 - 4.0, y, lw + 8.0, 20.0);
-    p.text_center(Face::Ui, m.text_small, lr, link, if look.hover == Some(Part::CodeLink) { pal.text } else { pal.accent });
+    let lr = at(plan.link);
+    p.text_center(Face::Ui, plan.link_size, lr, link, if look.hover == Some(Part::CodeLink) { pal.text } else { pal.accent });
     if focused(Part::CodeLink) && look.ring { mdshared_ui::focus::draw_ring(p, pal, lr, 4.0); }
-    f.parts.push((Part::CodeLink, lr));
-    if f.manage_accounts {
-        let label = "Manage accounts";
-        let w = p.measure(Face::Ui, m.text_small, label) + 8.0;
-        let r = Rect::new(c.cx() - w / 2.0, y + 24.0, w, 20.0);
+    if let Some(r) = plan.manage.map(at) {
         let ink = if f.busy { pal.faint } else if look.hover == Some(Part::Manage) { pal.text } else { pal.accent };
-        p.text_center(Face::Ui, m.text_small, r, label, ink);
+        p.text_center(Face::Ui, m.text_small, r, "Manage accounts", ink);
         if focused(Part::Manage) && look.ring { mdshared_ui::focus::draw_ring(p, pal, r, 4.0); }
-        f.parts.push((Part::Manage, r));
     }
-    if let Some(hint) = look.demo_hint {
+    if let Some(old) = clip { p.restore(old); }
+    if scrolls && max > 0.0 {
+        // a thin thumb at the card's right edge while the content runs on (the settings list's)
+        let h = (c.h * c.h / content_h).max(24.0);
+        let y = c.y + (c.h - h) * (f.offset() / max).clamp(0.0, 1.0);
+        p.rbox(Rect::new(c.right() - 6.0, y, 3.0, h), 1.5, pal.muted);
+    }
+    if let Some(hint) = look.demo_hint.filter(|_| c.bottom() + 28.0 <= area.bottom()) {
         p.text_center(Face::Ui, m.text_small, Rect::new(c.x, c.bottom() + 10.0, c.w, 18.0), hint, pal.faint);
     }
 }
@@ -482,6 +678,168 @@ mod tests {
             Attempt::Form { .. } => Err("Wrong username, password or 2FA code".into()),
             Attempt::Sso { server, .. } if server.ends_with("example.com") => Ok(()),
             Attempt::Sso { .. } => Err("The server has no single sign-on.".into()),
+        }
+    }
+
+    /// The form drawn once in `area` with the focus on `focus` (the keyboard's).
+    fn drawn(f: &mut SignIn, gfx: &mut mdshared_ui::gfx::Gfx, area: Rect, scale: f32, focus: Option<Part>) {
+        let mut m = Metrics::DEFAULT;
+        m.text_scale = scale;
+        m.text *= scale;
+        m.text_small *= scale;
+        let mut bmp = mdshared_text::Bitmap::new(area.right() as u32, area.bottom() as u32);
+        let mut p = Painter::new(&mut bmp, gfx, 1.0);
+        let look = Look { focus, ring: true, hover: None, pressed: None, caret_on: false, high_contrast: false, demo_hint: None };
+        draw(&mut p, &mdshared_ui::theme::LIGHT, &m, area, f, &look);
+    }
+
+    /// The states of the form that change what is on it.
+    fn states() -> Vec<(&'static str, SignIn)> {
+        let mut v = Vec::new();
+        v.push(("plain", SignIn::new("mail.example.com", "robin@example.com")));
+        let mut code = SignIn::new("", "");
+        code.show_code = true;
+        v.push(("code", code));
+        let mut err = SignIn::new("http://mail.example.com", "robin@example.com");
+        err.status = "Sign in over https: an address starting with http:// is only allowed for localhost.".into();
+        err.error = true;
+        v.push(("two-line error", err));
+        let mut add = SignIn::default();
+        add.status = "Sign in to another account. Your other accounts stay signed in. Esc goes back.".into();
+        v.push(("add account", add));
+        let mut all = SignIn::new("mail.example.com", "robin@example.com");
+        all.show_code = true;
+        all.retry = true;
+        all.manage_accounts = true;
+        all.status = "No network. Try again when you are online, or open Manage accounts.".into();
+        v.push(("code, retry and manage", all));
+        v
+    }
+
+    /// Every control of the form is reachable in the smallest window the app allows (520 x 480,
+    /// under the 40 px title row), at the standard text size and the larger ones: with the focus
+    /// on it, the card has scrolled it fully into view, and a press at its middle is its own.
+    #[test]
+    fn every_control_can_be_reached_in_the_smallest_window() {
+        let area = Rect::new(0.0, 40.0, 520.0, 440.0);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (name, mut f) in states() {
+                let mut order = Vec::new();
+                for fld in f.shown() {
+                    order.push(Part::Field(fld));
+                    if fld == Field::Password { order.push(Part::ShowPassword); }
+                }
+                order.extend([Part::Remember, Part::SignIn, Part::Sso, Part::CodeLink]);
+                if f.retry { order.insert(0, Part::Retry); }
+                if f.manage_accounts { order.push(Part::Manage); }
+                // forward, then back: the card follows the focus each way
+                let back: Vec<Part> = order.iter().rev().cloned().collect();
+                for part in order.into_iter().chain(back) {
+                    drawn(&mut f, &mut gfx, area, scale, Some(part));
+                    let r = f.rect(part).unwrap_or_else(|| panic!("{name} at {scale}: {part:?} is not on the screen"));
+                    assert!(r.y >= area.y + 4.0 && r.bottom() <= area.bottom() - 4.0, "{name} at {scale}: {part:?} at {r:?} is cut");
+                    assert_eq!(f.part_at(r.cx(), r.cy()), Some(part), "{name} at {scale}: {part:?} is not what a press at its middle hits");
+                }
+            }
+        }
+    }
+
+    /// The wheel moves the card to its ends and no further, and a failure comes to the top.
+    #[test]
+    fn the_wheel_scrolls_the_card_and_a_failure_shows_at_its_top() {
+        let area = Rect::new(0.0, 40.0, 520.0, 440.0);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut f = SignIn::new("mail.example.com", "robin@example.com");
+        drawn(&mut f, &mut gfx, area, 1.0, None);
+        assert!(f.max_scroll > 0.0 && f.scroll == 0.0);
+        assert!(f.rect(Part::CodeLink).is_none(), "the link starts below the window");
+        assert!(!f.wheel(50.0), "no further up than the top");
+        assert!(f.wheel(-10_000.0));
+        assert_eq!(f.scroll, f.max_scroll);
+        assert!(!f.wheel(-50.0), "no further down than the end");
+        drawn(&mut f, &mut gfx, area, 1.0, None);
+        assert!(f.rect(Part::CodeLink).is_some() && f.rect(Part::Sso).is_some());
+        f.status = "Wrong username, password or 2FA code".into();
+        f.error = true;
+        drawn(&mut f, &mut gfx, area, 1.0, None);
+        assert_eq!(f.scroll, 0.0, "the message is under the title");
+        // the part in focus stays where it is when what is above it changes height
+        let mut f = SignIn::new("", "");
+        f.set_text(Field::Email, "robin@example.com");
+        drawn(&mut f, &mut gfx, area, 2.0, Some(Part::SignIn));
+        assert!(f.scroll > 0.0);
+        let before = f.rect(Part::SignIn).unwrap();
+        f.set_text(Field::Server, "mail.example.com");
+        drawn(&mut f, &mut gfx, area, 2.0, Some(Part::SignIn));
+        let after = f.rect(Part::SignIn).unwrap();
+        assert!((after.y - before.y).abs() <= 1.0, "{before:?} then {after:?}: the scroll is whole pixels");
+    }
+
+    /// Small turns of a trackpad add up in either direction, the hits follow the card at once,
+    /// and a card that is resized, or its text made larger, still shows the focused part.
+    #[test]
+    fn small_wheel_turns_add_up_and_the_card_follows_focus_through_a_resize() {
+        let area = Rect::new(0.0, 40.0, 520.0, 440.0);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut f = SignIn::new("mail.example.com", "robin@example.com");
+        drawn(&mut f, &mut gfx, area, 1.0, None);
+        let at = |f: &SignIn| f.rect(Part::Sso).map(|r| r.y);
+        let top = f.rect(Part::SignIn).unwrap().y;
+        // down by quarter pixels: whole pixels show only as they add up
+        let mut moved = 0;
+        for _ in 0..8 { if f.wheel(-0.25) { moved += 1; } }
+        assert_eq!(moved, 2, "2 px in eight turns of a quarter");
+        assert_eq!(f.offset(), 2.0);
+        // the hits are where the card is now, before the next draw
+        assert_eq!(f.rect(Part::SignIn).unwrap().y, top - 2.0);
+        assert_eq!(f.part_at(area.cx(), top - 2.0 + 10.0), Some(Part::SignIn));
+        // and back up: 9.5 does not stick at 10
+        f.scroll = 10.0;
+        assert!(!f.wheel(0.5) && f.offset() == 10.0);
+        assert!(f.wheel(0.5) && f.offset() == 9.0, "the half turns added up");
+        assert!(f.take_moved() && !f.take_moved());
+        let _ = at(&f);
+        // the focus in view through a taller window and a larger text size
+        let mut f = SignIn::new("mail.example.com", "robin@example.com");
+        drawn(&mut f, &mut gfx, area, 1.0, Some(Part::CodeLink));
+        for (h, scale) in [(560.0, 1.0), (440.0, 2.0), (330.0, 1.0), (440.0, 1.0)] {
+            let a = Rect::new(0.0, 40.0, 520.0, h);
+            drawn(&mut f, &mut gfx, a, scale, Some(Part::CodeLink));
+            let r = f.rect(Part::CodeLink).unwrap_or_else(|| panic!("{h} at {scale}: not shown"));
+            assert!(r.y >= a.y + 4.0 && r.bottom() <= a.bottom() - 4.0, "{h} at {scale}: {r:?}");
+        }
+    }
+
+    /// Room enough, the card is the mockup's: it does not scroll, shed its logo or move.
+    #[test]
+    fn a_window_with_room_shows_the_whole_card() {
+        let area = Rect::new(0.0, 40.0, 1280.0, 760.0);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for (name, mut f) in states() {
+            drawn(&mut f, &mut gfx, area, 1.0, None);
+            assert_eq!(f.max_scroll, 0.0, "{name}");
+            for part in [Part::SignIn, Part::Sso, Part::CodeLink] {
+                let r = f.rect(part).unwrap_or_else(|| panic!("{name}: {part:?}"));
+                assert!(r.bottom() <= area.bottom(), "{name}: {part:?}");
+            }
+        }
+        // the mockup's card, in terms no font changes: the rows that carry no wrapped text keep
+        // their pitch, the card is centred and holds every control, and it is at least the
+        // mockup's 576 high (a longer message or hint, in another font, makes it taller)
+        let mut f = SignIn::new("mail.example.com", "robin@example.com");
+        drawn(&mut f, &mut gfx, area, 1.0, None);
+        let (b, o, l) = (f.rect(Part::SignIn).unwrap(), f.rect(Part::Sso).unwrap(), f.rect(Part::CodeLink).unwrap());
+        assert!((b.h - 36.0).abs() < 0.01 && (o.h - 32.0).abs() < 0.01);
+        assert!((o.y - b.y - 81.0).abs() < 0.01 && (l.y - o.y - 46.0).abs() < 0.01, "{b:?} {o:?} {l:?}");
+        assert!(f.card.h >= 576.0 - 0.01, "{:?}", f.card);
+        assert!((f.card.cy() - area.cy()).abs() <= 1.0, "centred: {:?} in {area:?}", f.card);
+        for (name, mut f) in states() {
+            drawn(&mut f, &mut gfx, area, 1.0, None);
+            assert!(f.card.y >= area.y + 12.0 - 0.01 && f.card.bottom() <= area.bottom() - 12.0 + 0.01, "{name}: {:?}", f.card);
+            for (part, r) in f.parts.clone() {
+                assert!(r.x >= f.card.x && r.right() <= f.card.right() && r.y >= f.card.y && r.bottom() <= f.card.bottom(), "{name}: {part:?} at {r:?} is outside {:?}", f.card);
+            }
         }
     }
 

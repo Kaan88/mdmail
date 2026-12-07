@@ -3149,6 +3149,7 @@ impl Shell {
                         self.timers.arm(Timer::SigninDiscovery, cx.now());
                     }
                     if self.signin.error { self.signin.error = false; self.signin.status.clear(); }
+                    self.signin.keep_in_view();
                     cx.request_redraw_all();
                 }
                 _ => {}
@@ -3292,6 +3293,8 @@ impl Shell {
             cx.set_ime_focus(if cx.focused() { self.ai_caret() } else { None });
             return;
         }
+        // the sign-in card scrolled or moved: the caret is somewhere else, say so again
+        if self.signin.take_moved() { self.ime = None; }
         let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
         if matches!(want, Some(Fid::Comp(super::composer::Part::Body))) {
             if let Some(area) = body_ime_update(self.comp_caret, rich, rich_has_input) {
@@ -5013,6 +5016,14 @@ impl App for Shell {
                     cx.request_redraw_all();
                 }
                 self.rx.pressed_row = None;
+            }
+            // the sign-in card scrolls in a window too short for it
+            Event::Wheel { dy, .. } if self.signed_out() => {
+                if self.signin.wheel(dy) {
+                    let (px, py) = self.pointer;
+                    self.hover = self.target(cx, px, py);
+                    cx.request_redraw_all();
+                }
             }
             Event::Wheel { dx, dy, .. } => {
                 let (px, py) = self.pointer;
