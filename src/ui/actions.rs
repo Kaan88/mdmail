@@ -67,7 +67,12 @@ pub fn tool_action(t: Tool, flagged: bool, unread: bool, junk: bool) -> Option<D
 /// A mail key (Bulwark's: r reply, R / a reply all, f forward, s star, e archive, # / Delete
 /// delete, u unread, I read, ! spam) as what it asks for.
 pub fn key_do(text: &str) -> Option<Do> {
-    Some(match crate::shortcuts::mail_key_action(text)? {
+    action_do(crate::shortcuts::mail_key_action(text)?)
+}
+
+/// What a mail action of the key table (`shortcuts::Action::Mail`) does.
+pub fn action_do(action: &str) -> Option<Do> {
+    Some(match action {
         "reply" => Do::Compose(Kind::Reply),
         "reply-all" => Do::Compose(Kind::ReplyAll),
         "forward" => Do::Compose(Kind::Forward),

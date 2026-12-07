@@ -472,20 +472,24 @@ impl Shell {
 
     /// A mail key while the ring is on a card: answered or acted on for that message. True: taken.
     pub(super) fn ring_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) -> bool {
-        if mods.ctrl || mods.alt || !settings::bool_pref("singleKeyShortcuts", true) { return false; }
+        if mods.ctrl || mods.alt { return false; }
         let Some((i, id)) = self.ring_card() else { return false };
-        let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
+        // the table's mail keys (single keys only while single-key shortcuts are on)
+        let action = match crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), name, mods) {
+            crate::shortcuts::Action::Mail(a) => a,
+            _ => return false,
+        };
         // the menus the keys open (v moves, l tags) are the ring card's too, as its actions are
-        match crate::shortcuts::mail_key_action(&text) {
-            Some("move-menu") => { self.open_picker_for(cx, vec![id], false); return true; }
-            Some("tag-menu") => {
+        match action {
+            "move-menu" => { self.open_picker_for(cx, vec![id], false); return true; }
+            "tag-menu" => {
                 let r = self.reader.tool_rect(Tool::Tag).unwrap_or_default();
                 self.tag_menu_ids(cx, vec![id], false, (r.x, r.bottom()));
                 return true;
             }
             _ => {}
         }
-        match crate::ui::actions::key_do(&text) {
+        match crate::ui::actions::action_do(action) {
             Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, k, i),
             Some(crate::ui::actions::Do::Mail(a)) => self.card_act(cx, vec![id], &a),
             None => return false,

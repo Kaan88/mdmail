@@ -2963,9 +2963,12 @@ impl Shell {
             KeyName::Char('z') if k.mods.ctrl && !k.mods.shift && !k.repeat => { self.ctrl_z(cx, focused); }
             // Escape on the form that "Add account" opened: back to the account that was shown
             KeyName::Escape if self.signed_out() && self.ov.adding && !self.signin.busy => self.add_account_back(cx),
-            KeyName::Char('/') if plain && focused != Some(Fid::Search) && self.frame(cx).search.is_some() => { self.focus.focus(Fid::Search); self.focus.key_used(); }
-            // Bulwark's "c": a new message (a single key: off with singleKeyShortcuts)
-            KeyName::Char('c') if plain && !k.repeat && settings::bool_pref("singleKeyShortcuts", true) && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail => {
+            // (single keys, as the table resolves them: nothing while single-key shortcuts are off)
+            KeyName::Char('/') if plain && focused != Some(Fid::Search) && self.frame(cx).search.is_some()
+                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::FocusSearch => { self.focus.focus(Fid::Search); self.focus.key_used(); }
+            // Bulwark's "c": a new message
+            KeyName::Char('c') if plain && !k.repeat && focused != Some(Fid::Search) && self.has_folders() && self.composer.is_none() && self.view == RailItem::Mail
+                && crate::shortcuts::resolve_key(crate::shortcuts::Place::Mail, self.key_ctx(), &name, k.mods) == crate::shortcuts::Action::Compose => {
                 self.compose_new(cx, "", "", "", "", "");
             }
             KeyName::Enter if focused == Some(Fid::Search) => self.run_search(cx, true),
@@ -2993,7 +2996,7 @@ impl Shell {
                 }
                 Some(Fid::Reader | Fid::ReaderTool(_) | Fid::AssistantDrawer) => self.reader_key(cx, &name, k.mods),
                 Some(Fid::Sign(p)) => self.sign_key(cx, p, &name),
-                Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name),
+                Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name, k.mods),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
                 Some(Fid::Rail(it)) => match name {
                     KeyName::Enter | KeyName::Space => self.activate(cx, Target::Rail(it)),
@@ -3016,7 +3019,7 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn tree_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName) {
+    fn tree_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
         let area = self.side_parts(self.frame(cx).side).tree;
         let page = self.tree.outline.rows(self.m.row_pitch, area.h, self.tree_scroll).page();
         let key = match name {
@@ -3028,7 +3031,7 @@ impl Shell {
             KeyName::PageDown => outline::Key::PageDown,
             KeyName::Left => outline::Key::Left,
             KeyName::Right => outline::Key::Right,
-            KeyName::Char('*') => outline::Key::ExpandAll,
+            KeyName::Char('*') if crate::shortcuts::resolve_key(crate::shortcuts::Place::Folders, self.key_ctx(), name, mods) == crate::shortcuts::Action::ExpandAll => outline::Key::ExpandAll,
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
@@ -4474,8 +4477,12 @@ fn full_reader_back(view: RailItem, reading: bool, composing: bool) -> bool {
     view == RailItem::Mail && reading && !composing
 }
 
+/// Back to the list: Alt+Left, on a Mac Command+[ (Option+Left moves by word there), from the
+/// toolkit's table (`keys::for_platform`).
 fn reader_back_chord(key: &KeyPress) -> bool {
-    key.name == Some(KeyName::Left) && key.mods == (Mods { alt: true, ..Mods::default() })
+    let Some(name) = &key.name else { return false };
+    // Shift is no part of it (Cmd+Shift+[ is no Back on a Mac)
+    !key.mods.shift && mdshared_ui::keys::parse(mdshared_ui::keys::for_platform("Alt+Left")).is_some_and(|c| c.matches(name, key.mods))
 }
 
 fn responsive_focus(before: Option<Fid>, reader: bool, back: bool, folded: bool) -> Option<Fid> {
@@ -4844,7 +4851,8 @@ impl App for Shell {
                 self.after(cx);
                 return;
             }
-            if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() {
+            // not from the search box: there the key is the text's (Option+Left by word on a Mac)
+            if !assistant_key && self.reader_can_go_back() && reader_back_chord(k) && !self.non_reader_modal() && !self.focus.is_focused(Fid::Search) {
                 if !k.repeat { self.back_to_list(cx); }
                 self.after(cx);
                 return;
@@ -5890,7 +5898,12 @@ mod tests {
     #[test]
     fn reader_back_shortcut_ignores_composer_and_other_views() {
         use super::*;
-        let alt_left = KeyPress { name: Some(KeyName::Left), mods: Mods { alt: true, ..Mods::default() }, text: None, repeat: false };
+        let alt_left = if mdshared_ui::keys::MAC {
+            KeyPress { name: Some(KeyName::Char('[')), mods: Mods { ctrl: true, ..Mods::default() }, text: None, repeat: false }
+        } else {
+            KeyPress { name: Some(KeyName::Left), mods: Mods { alt: true, ..Mods::default() }, text: None, repeat: false }
+        };
+        assert!(!reader_back_chord(&KeyPress { mods: Mods { shift: true, ..alt_left.mods }, ..alt_left.clone() }));
         assert!(reader_back_chord(&alt_left));
         assert!(!reader_back_chord(&KeyPress { mods: Mods::default(), ..alt_left.clone() }));
         assert!(full_reader_back(RailItem::Mail, true, false));

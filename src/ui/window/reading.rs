@@ -1257,34 +1257,34 @@ impl Shell {
         }
     }
 
-    /// A mail key (r, R, a, f, s, e, #, Delete, u, I, !) in the list or the reader. True: taken.
+    /// A mail key (r, R, a, f, s, e, #, Delete, u, I, !, v, l, z, the `g` sequences) in the list
+    /// or the reader, as `shortcuts::resolve` names it: single keys do nothing while
+    /// single-key shortcuts are off. True: taken.
     pub(super) fn mail_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods, from_list: bool) -> bool {
+        use crate::shortcuts::{self as keys, Action};
         if mods.ctrl || mods.alt { return false; }
-        let text = match name { KeyName::Char(c) => c.to_string(), KeyName::Delete => "#".into(), _ => return false };
-        // Bulwark's go-to sequence: g, then i / s / t / d / a (shortcuts::resolve's mail keys)
-        if settings_single_keys() {
-            let ctx = crate::shortcuts::Ctx {
-                has_mail: !self.targets(from_list).is_empty(),
-                single_keys: true, g_pending: self.go_live.take().is_some_and(|t| t.elapsed() < crate::shortcuts::GO_TO_SEQUENCE),
-                ..Default::default()
-            };
-            match crate::shortcuts::resolve(crate::shortcuts::Place::Mail, ctx, &text, mods.shift, false, false) {
-                crate::shortcuts::Action::ArmGo => { self.go_armed = Some(std::time::Instant::now()); return true; }
-                crate::shortcuts::Action::GoTo(to) => { self.go_armed = None; return self.go_to(cx, to); }
-                _ => {}
-            }
-        }
-        match crate::shortcuts::mail_key_action(&text) {
-            Some("tag-menu") => {
+        let ctx = keys::Ctx {
+            has_mail: !self.targets(from_list).is_empty(),
+            g_pending: self.go_live.take().is_some_and(|t| t.elapsed() < keys::GO_TO_SEQUENCE),
+            ..self.key_ctx()
+        };
+        let action = match keys::resolve_key(keys::Place::Mail, ctx, name, mods) {
+            Action::ArmGo => { self.go_armed = Some(std::time::Instant::now()); return true; }
+            Action::GoTo(to) => { self.go_armed = None; return self.go_to(cx, to); }
+            Action::Undo => { self.undo_last(cx); return true; }
+            Action::Mail(a) => a,
+            _ => return false,
+        };
+        match action {
+            "tag-menu" => {
                 let at = if from_list { self.pointer } else { self.reader.tool_rect(Tool::Tag).map(|r| (r.x, r.bottom())).unwrap_or(self.pointer) };
                 self.tag_menu(cx, from_list, at);
                 return true;
             }
-            Some("move-menu") => { self.open_picker(cx, from_list); return true; }
-            Some("undo") => { self.undo_last(cx); return true; }
+            "move-menu" => { self.open_picker(cx, from_list); return true; }
             _ => {}
         }
-        match actions::key_do(&text) {
+        match actions::action_do(action) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a, from_list); }
             None => return false,
@@ -2507,9 +2507,6 @@ impl Shell {
         })
     }
 }
-
-/// Settings > Accessibility > Single-key shortcuts.
-fn settings_single_keys() -> bool { crate::settings::bool_pref("singleKeyShortcuts", true) }
 
 /// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
 /// command then does nothing rather than fall back to the selection.
