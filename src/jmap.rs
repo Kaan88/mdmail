@@ -104,6 +104,26 @@ pub type FakeServer = dyn Fn(&Value) -> R<Vec<Value>> + Send + Sync;
 
 type R<T> = Result<T, String>;
 
+/// The automation's `net off`: every request fails as an unreachable server would, on the real
+/// load path (T1's demo of the connection state). Never set by the app itself.
+#[cfg(not(test))]
+static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// (per test thread, so a test's `net off` never reaches the others running beside it)
+#[cfg(test)]
+thread_local!(static OFFLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// What a request says while the network is simulated off (an unreachable server's words).
+pub const SIMULATED_OFFLINE: &str = "Could not connect to the server (network off by the automation command `net off`).";
+
+#[cfg(not(test))]
+pub fn simulate_offline(on: bool) { OFFLINE.store(on, std::sync::atomic::Ordering::SeqCst); }
+#[cfg(not(test))]
+pub fn offline_simulated() -> bool { OFFLINE.load(std::sync::atomic::Ordering::SeqCst) }
+#[cfg(test)]
+pub fn simulate_offline(on: bool) { OFFLINE.with(|o| o.set(on)); }
+#[cfg(test)]
+pub fn offline_simulated() -> bool { OFFLINE.with(|o| o.get()) }
+
 struct SearchHits {
     ids: std::collections::HashSet<String>,
     complete: bool,
@@ -697,6 +717,7 @@ impl Client {
         if body.len() > max {
             return Err(format!("The request is larger than the server accepts ({} KB).", max / 1000));
         }
+        if offline_simulated() { return Err(SIMULATED_OFFLINE.into()); }
         #[cfg(test)]
         if let Some(f) = &self.fake {
             *attempted = true;
@@ -2968,6 +2989,7 @@ impl Client {
     /// dead connection, so the caller can reconnect. OAuth tokens are renewed on 401.
     pub fn watch(&self, types: &[&str], on_event: &mut dyn FnMut(PushEvent) -> bool) -> R<()> {
         let t = self.url_template("eventSourceUrl").ok_or("No push support.")?;
+        if offline_simulated() { return Err(SIMULATED_OFFLINE.into()); }
         let types = if types.is_empty() { "*".to_string() } else { types.join(",") };
         let url = t.replace("{types}", &pct(&types).replace("%2C", ",")).replace("{closeafter}", "no").replace("{ping}", "30");
         // reqwest's blocking timeout bounds each read, not the whole stream

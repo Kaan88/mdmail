@@ -459,11 +459,26 @@ fn every_reconnect_checks_mail_and_supported_pim_types() {
     }
 }
 
+/// What the push stream tells the window's connection state (`ui::conn`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Link {
+    /// The stream opened: the reconnect loads it brings settle the state.
+    Open,
+    /// A ping or a change while down: the server answers; a retry issues its own loads.
+    Alive,
+    /// The stream dropped with this error.
+    Lost(String),
+}
+
+/// The window is down (`ui::conn`): only then do pings reach it.
+pub static LINK_DOWN: AtomicBool = AtomicBool::new(false);
+
 /// Live updates: listen to the JMAP event stream and hand `on_change` the data types a
 /// StateChange names. The stream is re-opened with exponential backoff (2 s .. 5 min, with
 /// jitter) after it drops or goes silent. A rejected sign-in is final: `on_rejected` runs once
-/// (tell the user to sign in again) and the watcher ends. A new session ends it too.
-pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static) {
+/// (tell the user to sign in again) and the watcher ends. A new session ends it too. `on_link`
+/// hears the stream open (None) and drop with an error (the window's connection state).
+pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::HashSet<String>) + Send + 'static, on_rejected: impl FnOnce() + Send + 'static, on_link: impl Fn(Link) + Send + 'static) {
     let gen = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let live = move || is_current(gen);
     std::thread::spawn(move || {
@@ -476,7 +491,11 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
             let mut opened = false;
             let res = c.watch(&types_wanted, &mut |ev| {
                 if !live() { return false; }
-                if ev == jmap::PushEvent::Open { opened = true; }
+                if ev == jmap::PushEvent::Open { opened = true; on_link(Link::Open); }
+                // while the window is down, the stream that outlived a blip says the server answers
+                else if LINK_DOWN.load(Ordering::SeqCst) && matches!(ev, jmap::PushEvent::Ping | jmap::PushEvent::State(_)) {
+                    on_link(Link::Alive);
+                }
                 match &ev {
                     jmap::PushEvent::Open => crate::device_sync::push(&c, None),
                     jmap::PushEvent::State(state) => crate::device_sync::push(&c, Some(state)),
@@ -502,6 +521,8 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
                 more = false;
                 continue;
             }
+            // the window's connection state hears of a stream lost for want of an answer
+            if let Err(e) = &res { on_link(Link::Lost(e.clone())); }
             if started.elapsed() > std::time::Duration::from_secs(120) { backoff = 2; }
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0);
             let wait = backoff * 1000 + nanos % (backoff * 500);

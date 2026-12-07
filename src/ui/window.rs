@@ -45,6 +45,7 @@ use reading::Pick;
 use searching::SearchUi;
 mod reader_actions;
 mod tag_new;
+mod connection;
 
 #[cfg(test)]
 pub(crate) fn restore_conversation_for_test(client: &Arc<jmap::Client>, plan: crate::mail::ApplyPlan) -> Result<usize, String> {
@@ -326,6 +327,8 @@ pub struct Shell {
     empty_btn: Option<Rect>,
     /// The error pane's "Retry now" and "Try again" buttons, while it is drawn.
     retry_btns: Vec<Rect>,
+    /// Whether the server answers (`ui::conn`, `window/connection.rs`).
+    conn: crate::ui::conn::Conn,
     /// The pane is off and a message took the list's place.
     reading: bool,
     toolbar: ToolbarAt,
@@ -548,6 +551,7 @@ impl Shell {
             forced: states::Forced::Off,
             empty_btn: None,
             retry_btns: Vec::new(),
+            conn: Default::default(),
             reading: false,
             toolbar: ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             searching: None,
@@ -1150,6 +1154,8 @@ impl Shell {
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         crate::smart_compose::forget_session();
+        self.conn.reset();
+        app::LINK_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ai.reset();
         self.ai.open = false;
         self.cancel_folder_drag();
@@ -1473,6 +1479,7 @@ impl Shell {
         });
         let c = client.clone();
         let source = Arc::downgrade(&client);
+        let linked = Arc::downgrade(&client);
         app::watch_push(client, move |types| {
             let Some(source) = source.upgrade() else { return };
             post::hop(move |sh, cx| {
@@ -1484,6 +1491,9 @@ impl Shell {
             });
         }, move || {
             post::hop(move |sh, cx| sh.push_rejected(cx, &c));
+        }, move |link| {
+            let Some(source) = linked.upgrade() else { return };
+            post::hop(move |sh, cx| { if sh.is_live(&source) { sh.push_link(cx, link); } });
         });
         self.stop_runners();
         self.start_runners(cx);
@@ -1646,7 +1656,7 @@ impl Shell {
         let c = client.clone();
         match mail::start_sync(&c) {
             mail::SyncStart::Skip => {}
-            mail::SyncStart::Full => self.reload_list(),
+            mail::SyncStart::Full => { self.reload_list(); }
             mail::SyncStart::Delta(job) => {
                 std::thread::spawn(move || {
                     let res = mail::fetch_delta(&c, &job);
@@ -1655,6 +1665,7 @@ impl Shell {
                         // the open conversation follows (a reply sent elsewhere, a message gone),
                         // fetched again only when the delta touches it
                         let touched = match &res { Ok(Some(d)) => sh.conv_touched(d), _ => true };
+                        if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
                         let (full, again) = mail::sync_landed(&c, job, res);
                         sh.list_changed(cx);
                         if touched { sh.conv_refresh(cx); }
@@ -1665,29 +1676,22 @@ impl Shell {
         }
     }
 
-    /// "Retry now" / "Try again": the folders, the list and the storage are asked for again (a
-    /// live session) and the forced picture goes; a demo session has nothing to ask.
-    fn retry_now(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.forced = states::Forced::Off;
-        self.retry_btns.clear();
-        self.reload_folders_from(false);
-        self.reload_list();
-        self.status = if matches!(self.session, Session::Live { .. }) { "Trying again\u{2026}".into() } else { "Reloaded.".into() };
-        cx.request_redraw_all();
-    }
-
-    fn reload_list(&mut self) {
-        let Session::Live { client, .. } = &self.session else { return };
+    /// The loaded list read again (live session), the rows kept until the answer. False: no
+    /// list to read again (none started).
+    fn reload_list(&mut self) -> bool {
+        let Session::Live { client, .. } = &self.session else { return false };
         let c = client.clone();
-        let Some(job) = mail::start_reload() else { return };
+        let Some(job) = mail::start_reload() else { return false };
         std::thread::spawn(move || {
             let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
+                if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
                 mail::reload_landed(&c, &job, res);
                 sh.list_changed(cx);
             });
         });
+        true
     }
 
     /// A request was answered: when failed writes left the list stale, the list and folders
@@ -1704,6 +1708,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.writes_stale.landed(res.is_ok());
+                if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
                 mail::reload_landed(&c, &job, res);
                 sh.list_changed(cx);
             });
@@ -1765,12 +1770,19 @@ impl Shell {
         std::thread::spawn(move || {
             let load = match mail::fetch_mailboxes(&c, since) {
                 Ok(l) => l,
-                // the full read after failed writes did not go: the counts stay stale
-                Err(_) if full => { post::hop(move |sh, _| { if sh.is_live(&c) { sh.writes_stale.failed(); } }); return; }
-                Err(_) => return,
+                Err(e) => {
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        // the full read after failed writes did not go: the counts stay stale
+                        if full { sh.writes_stale.failed(); }
+                        sh.conn_lost(cx, &e, false);
+                    });
+                    return;
+                }
             };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
+                sh.conn_answered(cx, false);
                 if mail::mailboxes_loaded(&c, load).is_some() { sh.folders_changed(cx); }
                 // the server answers again: a list left wrong by failed writes is read again
                 sh.writes_ok();
@@ -2376,23 +2388,24 @@ impl Shell {
         if let Some(t) = self.toast_at(x, y) { return Some(t); }
         // the mail view's own buttons: only while that view is what is drawn
         let mail = self.view == RailItem::Mail && !self.signed_out();
-        if mail && self.forced == states::Forced::Error {
-            return self.retry_btns.iter().any(|r| r.contains(x, y)).then_some(Target::RetryNow);
-        }
-        if mail && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
+        // the error pane: its buttons; the rail, sidebar and the rest stay live, the list and
+        // reader under it are not there (their last geometry is stale)
+        let pane = mail && self.conn_pane();
+        if pane && self.retry_btns.iter().any(|r| r.contains(x, y)) { return Some(Target::RetryNow); }
+        if mail && !pane && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if !self.auto_sidebar() && self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
-        if mail && !self.list_only() && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
-        if let Some(bar) = self.reader_drawer_bar(&f).filter(|bar| bar.contains(x, y)) {
+        if mail && !pane && !self.list_only() && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
+        if let Some(bar) = self.reader_drawer_bar(&f).filter(|bar| !pane && bar.contains(x, y)) {
             if rp::assistant_drawer_rect(bar).contains(x, y) { return Some(Target::AssistantDrawer); }
             return if self.reader_toolbar() == ToolbarAt::Top { self.reader_toolbar_target(x, y) } else { None };
         }
-        if self.reader_shown() && f.reader.contains(x, y) {
+        if !pane && self.reader_shown() && f.reader.contains(x, y) {
             if let Some(t) = self.reader_toolbar_target(x, y) { return Some(t); }
             if let Some(p) = self.reader.part_at(x, y) { return Some(Target::Part(p)); }
         }
-        if self.list_shown() {
+        if !pane && self.list_shown() {
             if let Some(p) = self.head_at(x, y) { return Some(Target::ListHead(p)); }
             let body = self.list_body(&f);
             if body.contains(x, y) && x < body.right() - 8.0 {
@@ -3567,6 +3580,16 @@ impl Shell {
                 Some(f) if crate::automation::enabled() => { self.forced = f; cx.request_redraw_all(); "ok".into() }
                 _ => "usage: state off|empty|loading|error".into(),
             },
+            // net off|on: every server request (and the demo's list loads) fails as an unreachable
+            // server's would, through the real load path; then F5, "Retry now" (automation only)
+            "net" => match rest.trim() {
+                v @ ("off" | "on") if crate::automation::enabled() => {
+                    crate::jmap::simulate_offline(v == "off");
+                    "ok".into()
+                }
+                "state" => format!("{:?} rows={} pane={} stale={} error={}", self.conn.phase(), self.mlist.rows.len(), self.conn_pane(), self.conn_stale(), self.conn.error()),
+                _ => "usage: net off|on|state".into(),
+            },
             "resize" => match (num(args.next()), num(args.next())) {
                 (Some(w), Some(h)) => {
                     // winit's resize of a maximized window restores it outside the host's guard
@@ -4311,14 +4334,8 @@ impl Shell {
         // box's does), for its shots; the pages keep the window's own focus
         if self.composer.is_some() { let area = self.comp_area(f); self.comp_caret = self.draw_composer(p, area, focused || self.background, hc); }
         if self.composer.is_some() && self.files.picker.is_some() { self.draw_files_picker(p, f, focused); }
-        if self.forced == states::Forced::Error {
-            let bar = Rect::new(f.content.x, f.content.y, f.content.w, 40.0);
-            let retry = states::offline_bar(p, &pal, &m, bar);
-            let host = match &self.session { Session::Live { client, .. } => client.base.split("://").last().unwrap_or("").split('/').next().unwrap_or("").to_string(), _ => "mail.example.com".to_string() };
-            let again = states::error_pane(p, &pal, &m, Rect::new(f.content.x, bar.bottom(), f.content.w, f.content.bottom() - bar.bottom()), &host);
-            self.retry_btns = vec![retry, again];
-            return;
-        }
+        // a failed load with no rows to show: the bar and the error pane, never an empty state
+        if self.conn_pane() { return self.draw_conn_pane(p, f); }
         let (client, owner) = match &self.session {
             Session::Live { client, .. } => (Some(client.clone()), client.state_key()),
             Session::Demo { account } => (None, format!("demo:{account}")),
@@ -4354,6 +4371,7 @@ impl Shell {
                 labels: settings::bool_pref("showToolbarLabels", true),
                 quick_reply: settings::bool_pref("quickReplyEnabled", true),
                     blocked_tools: Vec::new(),
+                idle: self.reader_idle(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
@@ -4378,7 +4396,10 @@ impl Shell {
         let head = Rect::new(f.list.x, f.list.y, f.list.w, m.pane_head);
         p.fill(f.list, pal.page);
         self.draw_list_head(p, head);
-        if !self.selection_bar() {
+        if self.conn_stale() {
+            // the rows are the last ones that loaded: the strip says so, with Retry now
+            self.draw_stale_strip(p, Rect::new(f.list.x, head.bottom(), f.list.w, 28.0));
+        } else if !self.selection_bar() {
             self.draw_chip_row(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
             self.draw_retention_note(p, Rect::new(f.list.x, head.bottom(), f.list.w, 20.0));
         }

@@ -1,7 +1,7 @@
 //! The panes' empty, loading and error states, as the mockups draw them (`shell-empty`,
 //! `shell-loading`, `shell-error`; kit `.empty`, `.skel`, `.noticebar`, `.exp-box`). Plain drawing:
-//! the window decides when (an empty list or reader, a list or message still loading; the error
-//! pane is shown only by the automation command `state error`).
+//! the window decides when (an empty list or reader, a list or message still loading; the bar and
+//! the error pane from the window's connection state, `ui::conn`, or the automation's `state error`).
 
 use super::metrics::Metrics;
 use mdshared_ui::controls::button;
@@ -51,6 +51,8 @@ pub enum Extra<'a> {
     Button { icon: &'a str, label: &'a str },
     /// "j k to move, Enter to open".
     Keys,
+    /// Keys and what they do ("c to write, / to search"): each key's cap, then its words.
+    KeysOf(&'a [(&'a str, &'a str)]),
 }
 
 /// The block a `.empty` draws, centred in `area`: the 64 px tile with its glyph, the 18 px
@@ -59,7 +61,7 @@ pub enum Extra<'a> {
 pub fn empty(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, glyph: &str, tint: Option<Rgb>, heading: &str, text: &str, extra: Extra) -> Option<Rect> {
     let lines = wrap(p, m.text, 320.0, text);
     let text_h = lines.len() as f32 * 18.0;
-    let extra_h = match extra { Extra::None => 0.0, Extra::Button { .. } => 10.0 + 28.0, Extra::Keys => 10.0 + 20.0 };
+    let extra_h = match extra { Extra::None => 0.0, Extra::Button { .. } => 10.0 + 28.0, Extra::Keys | Extra::KeysOf(_) => 10.0 + 20.0 };
     let total = 64.0 + 16.0 + 25.0 + if lines.is_empty() { 0.0 } else { 10.0 + text_h } + extra_h;
     let mut y = (area.cy() - total / 2.0).round();
     let tile = Rect::new((area.cx() - 32.0).round(), y, 64.0, 64.0);
@@ -86,7 +88,13 @@ pub fn empty(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, glyph: &st
         }
         Extra::Keys => {
             y += 10.0;
-            keys(p, pal, m, area.cx(), y);
+            keys(p, pal, m, area.cx(), y, &[("j", true), ("k", true), ("to move,", false), ("Enter", true), ("to open", false)]);
+            None
+        }
+        Extra::KeysOf(list) => {
+            y += 10.0;
+            let parts: Vec<(&str, bool)> = list.iter().flat_map(|&(k, w)| [(k, true), (w, false)]).collect();
+            keys(p, pal, m, area.cx(), y, &parts);
             None
         }
     }
@@ -113,14 +121,13 @@ fn keycap(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, y: f32, label: &s
     w
 }
 
-/// "j k to move, Enter to open", centred on `cx`, the caps 20 high from `y`.
-fn keys(p: &mut Painter, pal: &Palette, m: &Metrics, cx: f32, y: f32) {
+/// A line of keycaps (true) and words, centred on `cx`, the caps 20 high from `y`.
+fn keys(p: &mut Painter, pal: &Palette, m: &Metrics, cx: f32, y: f32, parts: &[(&str, bool)]) {
     let space = 3.5;
-    let parts: [(&str, bool); 5] = [("j", true), ("k", true), ("to move,", false), ("Enter", true), ("to open", false)];
     let width = |p: &mut Painter, (s, cap): (&str, bool)| if cap { (p.measure(Face::Ui, m.text_small, s) + 16.0).max(24.0).round() } else { p.measure(Face::Ui, m.text_small, s) };
-    let total: f32 = parts.iter().map(|&q| width(p, q)).sum::<f32>() + space * 4.0;
+    let total: f32 = parts.iter().map(|&q| width(p, q)).sum::<f32>() + space * parts.len().saturating_sub(1) as f32;
     let mut x = (cx - total / 2.0).round();
-    for (s, cap) in parts {
+    for &(s, cap) in parts {
         if cap { x += keycap(p, pal, m, x, y, s) + space; } else { x += p.text(Face::Ui, m.text_small, x, y + 10.0, s, pal.muted, 300.0) + space; }
     }
 }
@@ -153,36 +160,47 @@ pub fn reader_skeleton(p: &mut Painter, pal: &Palette, area: Rect) {
 }
 
 /// The "Not connected" bar across the top of the content (kit `.noticebar`, the warning colours),
-/// 40 high; returns the "Retry now" button.
-pub fn offline_bar(p: &mut Painter, pal: &Palette, m: &Metrics, bar: Rect) -> Rect {
+/// 40 high (`unreachable`: no answer, else a refusal); returns the "Retry now" button (none while `trying`: the bar says "Trying again...").
+pub fn offline_bar(p: &mut Painter, pal: &Palette, m: &Metrics, bar: Rect, trying: bool, unreachable: bool) -> Option<Rect> {
     // (the mock's --warning-fill, a shade off the palette's `warn_bg`)
     let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
     let line = mix(pal.warn, fill, 0.45);
     p.fill(bar, fill);
     p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), line);
     p.icon(WIFI_OFF, 16.0, bar.x + 24.0, bar.cy(), pal.warn);
-    p.text(Face::Ui, m.text, bar.x + 42.0, bar.cy(), "Not connected. mdmail needs the server to show your mail.", pal.warn, bar.w - 200.0);
+    if trying {
+        p.text(Face::Ui, m.text, bar.x + 42.0, bar.cy(), "Trying again\u{2026}", pal.warn, bar.w - 60.0);
+        return None;
+    }
+    let say = if unreachable { "Not connected. mdmail needs the server to show your mail." } else { "The server could not load this list." };
+    p.text(Face::Ui, m.text, bar.x + 42.0, bar.cy(), say, pal.warn, bar.w - 200.0);
     let w = button::width(p, "Retry now", button::Kind::Secondary);
     let r = Rect::new(bar.right() - 8.0 - w, bar.y + 6.0, w, 28.0);
     button::draw(p, pal, r, "Retry now", button::Kind::Secondary, button::Look::default());
-    r
+    Some(r)
 }
 
 /// The error pane (kit: `.empty` with the error tint, "Try again" and a Details box), centred in
-/// `area`. Returns the "Try again" button; the window wires it (and "Retry now") to the reload.
-pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host: &str) -> Rect {
+/// `area`: `unreachable` says the server gave no answer (else it refused the request), `details`
+/// are the real failure's lines. Returns the "Try again" button (live only with `button`; the
+/// window wires it, and "Retry now", to the reload).
+#[allow(clippy::too_many_arguments)]
+pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host: &str, unreachable: bool, button: bool, details: &[String]) -> Option<Rect> {
     let ink = if pal.dark { mdshared_ui::infobar::DARK_ERROR_INK } else { pal.danger };
-    let text = "Unable to reach the server. Check your internet connection and try again. mdmail tries again in 30 seconds.";
+    let (heading, text) = if unreachable {
+        (format!("Can\u{2019}t reach {host}"), "Unable to reach the server. Check your internet connection and try again. mdmail reconnects by itself when the server answers.")
+    } else {
+        ("Couldn\u{2019}t load your mail".to_string(), "The server answered with an error. Try again, or see the details below.")
+    };
     let lines = wrap(p, m.text, 320.0, text);
-    let details = ["GET https://{host}/.well-known/jmap", "connect timed out after 15 s (attempt 4)", "last success: today 08:41"];
-    let box_h = 40.0 + 8.0 + 3.0 * 16.8 + 8.0;
+    let box_h = 40.0 + 8.0 + details.len() as f32 * 16.8 + 8.0;
     let total = 64.0 + 16.0 + 25.0 + 10.0 + lines.len() as f32 * 18.0 + 10.0 + 28.0 + 20.0 + box_h;
     let mut y = (area.cy() - total / 2.0).round() - 1.0;
     let tile = Rect::new((area.cx() - 32.0).round(), y, 64.0, 64.0);
     p.frame(tile, 16.0, pal.pane, pal.line);
     p.icon(ERROR, 28.0, tile.cx(), tile.cy(), ink);
     y += 64.0 + 16.0;
-    p.text_center(Face::Semibold, 18.0, Rect::new(area.x, y, area.w, 25.0), &format!("Can\u{2019}t reach {host}"), pal.text);
+    p.text_center(Face::Semibold, 18.0, Rect::new(area.x, y, area.w, 25.0), &heading, pal.text);
     y += 25.0 + 10.0;
     for (i, l) in lines.iter().enumerate() {
         p.text_center(Face::Ui, m.text, Rect::new(area.x, y + i as f32 * 18.0, area.w, 18.0), l, pal.muted);
@@ -190,14 +208,31 @@ pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host:
     y += lines.len() as f32 * 18.0 + 10.0;
     let w = button::width_with_icon(p, "Try again", button::Kind::Primary);
     let r = Rect::new((area.cx() - w / 2.0).round(), y, w, 28.0);
-    button::draw_with_icon(p, pal, r, Some(mdshared_ui::glyph::RELOAD), "Try again", button::Kind::Primary, button::Look::default());
+    button::draw_with_icon(p, pal, r, Some(mdshared_ui::glyph::RELOAD), "Try again", button::Kind::Primary, button::Look { disabled: !button, ..Default::default() });
     y += 28.0 + 20.0;
     let bx = Rect::new((area.cx() - 220.0).round(), y, 440.0, box_h);
     p.frame(bx, 6.0, if pal.dark { pal.bar } else { pal.field }, pal.line);
     p.icon(DOWN, 12.0, bx.x + 18.0, bx.y + 20.0, pal.muted);
     p.text(Face::Ui, m.text, bx.x + 38.0, bx.y + 20.0, "Details", pal.text, 200.0);
     for (i, l) in details.iter().enumerate() {
-        p.text(Face::Mono, 12.0, bx.x + 12.0 + 1.0, bx.y + 48.0 + 8.4 + i as f32 * 16.8, &l.replace("{host}", host), pal.muted, bx.w - 24.0);
+        p.text(Face::Mono, 12.0, bx.x + 12.0 + 1.0, bx.y + 48.0 + 8.4 + i as f32 * 16.8, l, pal.muted, bx.w - 24.0);
     }
+    button.then_some(r)
+}
+
+/// A pane's load failure (Calendar, Contacts, Files): `text` centred near the top of `area` and
+/// a "Try again" button under it, the mail view's retry. Returns the button.
+pub fn load_error(p: &mut Painter, pal: &Palette, size: f32, area: Rect, text: &str, hovered: bool) -> Rect {
+    let lines = wrap(p, size, (area.w - 48.0).clamp(120.0, 420.0), text);
+    let block = lines.len() as f32 * 18.0 + 12.0 + 28.0;
+    let mut y = (area.y + (area.h.min(200.0) - block) / 2.0).max(area.y + 8.0).round();
+    for l in &lines {
+        p.text_center(Face::Ui, size, Rect::new(area.x, y, area.w, 18.0), l, pal.muted);
+        y += 18.0;
+    }
+    y += 12.0;
+    let w = button::width_with_icon(p, "Try again", button::Kind::Secondary);
+    let r = Rect::new((area.cx() - w / 2.0).round(), y, w, 28.0);
+    button::draw_with_icon(p, pal, r, Some(mdshared_ui::glyph::RELOAD), "Try again", button::Kind::Secondary, button::Look { hovered, ..Default::default() });
     r
 }

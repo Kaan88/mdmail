@@ -153,6 +153,8 @@ pub enum Hit {
     Col(usize), CheckAll,
     /// The grid (true) or the list switch, the Details button, the Details close button.
     View(bool), Info, CloseDetails,
+    /// The failed load's "Try again".
+    Retry,
 }
 
 /// A row of the sidebar.
@@ -190,6 +192,8 @@ pub struct Page {
     edit_in: FieldInput,
     /// Shown instead of the rows: no file storage, loading, a failed load.
     pub note: Option<String>,
+    /// The note is a failed load: a "Try again" button under it (the window's retry).
+    pub note_retry: bool,
     /// The nodes are on their way: the table shows its skeleton (`skel`: its phase once the load
     /// is due, None before: blank) instead of words.
     pub loading: bool,
@@ -247,7 +251,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, note_retry: false, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -660,6 +664,7 @@ impl Page {
         let h = self.hit(x, y);
         self.pressed = h;
         match h {
+            Some(Hit::Retry) => Act::Refresh,
             Some(Hit::Nav(i)) => { self.nav_at = i; Act::Redraw }
             Some(Hit::Row(i)) => {
                 let Some(row) = self.rows.get(i) else { self.pressed = None; return Act::None };
@@ -909,8 +914,14 @@ impl Page {
         }
         let foot = Rect::new(inner.x, r.bottom() - 52.0, inner.w, 52.0);
         p.fill(Rect::new(r.x, y, r.w, 1.0), pal.line);
-        if let Some(n) = &self.note {
-            p.text_center(Face::Ui, text, Rect::new(inner.x, y, inner.w, (foot.y - y).max(0.0)), n, pal.muted);
+        if let Some(n) = self.note.clone() {
+            let area = Rect::new(inner.x, y, inner.w, (foot.y - y).max(0.0));
+            if self.note_retry {
+                let r = crate::ui::states::load_error(p, pal, text, area, &n, self.hover == Some(Hit::Retry));
+                self.hits.push((Hit::Retry, r));
+            } else {
+                p.text_center(Face::Ui, text, area, &n, pal.muted);
+            }
             self.list_area = Rect::default();
         } else {
             // the column heads
@@ -1041,8 +1052,13 @@ impl Page {
         }
         let foot_h = if self.busy.is_some() || self.selected_keys.len() > 1 { FOOT_H } else { 0.0 };
         let body = Rect::new(main.x, y, main.w, (main.bottom() - foot_h - y).max(0.0));
-        if let Some(n) = &self.note {
-            p.text_center(Face::Ui, text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), n, pal.muted);
+        if let Some(n) = self.note.clone() {
+            if self.note_retry {
+                let r = crate::ui::states::load_error(p, pal, text, body, &n, self.hover == Some(Hit::Retry));
+                self.hits.push((Hit::Retry, r));
+            } else {
+                p.text_center(Face::Ui, text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
+            }
             self.list_area = Rect::default();
         } else if self.grid {
             self.draw_grid(p, pal, body, m);

@@ -224,7 +224,9 @@ impl Shell {
     /// not landed: a skeleton, once it is due).
     pub(super) fn list_flags(&self) -> (bool, bool) {
         let loading = self.forced == states::Forced::Loading || (self.mlist.rows.is_empty() && mail::list_loading());
-        let empty = !loading && (self.mlist.rows.is_empty() || self.forced == states::Forced::Empty);
+        // a failed load is not an empty folder: the error pane shows (`window/connection.rs`)
+        let failed = self.forced == states::Forced::Off && self.conn.down();
+        let empty = !loading && ((self.mlist.rows.is_empty() && !failed) || self.forced == states::Forced::Empty);
         (empty, loading)
     }
 
