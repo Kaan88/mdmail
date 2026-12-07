@@ -120,7 +120,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("birthdayCalendarColor", "text"),
     ("defaultReplyMode", "oneof"), ("hideAccountSwitcher", "bool"),
     // Settings > Appearance > Colour and Shape (src/ui/metrics.rs, window.rs)
-    ("accent", "oneof"), ("accentCustom", "text"), ("cornerRadius", "oneof"), ("menuShadow", "oneof"),
+    ("accent", "oneof"), ("accentCustom", "text"), ("cornerRadius", "oneof"), ("menuShadow", "oneof"), ("backdrop", "oneof"),
     ("emailKeywords", "arr"), (crate::other_addresses::KEY, "arr"), ("sharedCalendarColors", "obj"),
     ("folderIcons", "obj"), ("folderCountModes", "obj"),
     ("preferredIdentityIds", "obj"),

@@ -447,6 +447,8 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         // the accent: the brand's own, Windows', a swatch of the mockups, or a colour typed
         ACCENT_KEY => ACCENTS.iter().map(|(v, l)| (json!(v), *l)).collect(),
         "cornerRadius" => RADII.iter().map(|(v, l)| (json!(v), *l)).collect(),
+        // Windows only: the frame's backdrop (the toolkit's `Backdrop` keys, "off" shown as None)
+        "backdrop" => vec![(json!("mica"), "Mica"), (json!("acrylic"), "Acrylic"), (json!("off"), "None")],
         "menuShadow" => vec![(json!("none"), "None"), (json!("soft"), "Soft"), (json!("normal"), "Normal"), (json!("strong"), "Strong")],
         // Bulwark FONT_SIZES
         "fontSize" => vec![(json!("small"), "Small (87%)"), (json!("medium"), "Normal (100%)"), (json!("large"), "Large (112%)"), (json!("x-large"), "Larger (125%)"),
@@ -671,7 +673,7 @@ const APPEARANCE: [Group; 6] = [
     ("Text & layout", "", &["fontSize", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
     ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
-    ("Shape", "How round the corners are and how much popup menus lift off the page.", &["cornerRadius", "menuShadow"]),
+    ("Shape", "How round the corners are, how much popup menus lift off the page, and on Windows what shows through the window frame.", &["cornerRadius", "menuShadow", "backdrop"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 3] = [
@@ -1432,6 +1434,9 @@ impl Settings {
                     }
                     out.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
                     out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
+                    if cfg!(windows) {
+                        out.push(sel_pref("backdrop", "Window backdrop", "What shows through the title bar, rail and folder pane: Windows 11's Mica or Acrylic, or None for a plain colour. It follows mdmail's theme."));
+                    }
                 }
                 if tab == "composing" {
                     out.push(toggle("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident.", self.bool("sendConfirmation", false)));

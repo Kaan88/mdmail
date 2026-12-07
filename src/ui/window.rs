@@ -2282,8 +2282,25 @@ impl Shell {
                 }
             }
             cx.set_dark(dark);
-            cx.set_backdrop(Backdrop::Mica, &self.col.pal);
             cx.request_redraw_all();
+        }
+        // outside the palette check: a change of Windows' app mode alone can break the match
+        self.apply_backdrop(cx);
+    }
+
+    /// The backdrop Settings > Appearance chose, and the window's own dark/light pinned to
+    /// mdmail's palette. Windows draws Mica and Acrylic in the window's mode, and winit sets that
+    /// mode from Windows' app mode on every setting change; a light palette on dark Mica smears
+    /// its text. A pinned theme is kept by winit through those changes (a "system" theme stays
+    /// unpinned, so the system theme event still comes). Runs at start and on every `set_theme`
+    /// (the system theme event, Settings and the test hooks), palette change or not.
+    fn apply_backdrop(&self, cx: &mut Cx<'_, Msg>) {
+        cx.set_backdrop(backdrop_for(cfg!(windows), &settings::str_pref("backdrop", "mica")), &self.col.pal);
+        #[cfg(windows)]
+        {
+            use winit::window::Theme;
+            let pinned = (self.theme != "system").then_some(if self.col.pal.dark { Theme::Dark } else { Theme::Light });
+            cx.window().set_theme(pinned);
         }
     }
 
@@ -4542,7 +4559,7 @@ impl App for Shell {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
-        cx.set_backdrop(Backdrop::Mica, &self.col.pal);
+        self.apply_backdrop(cx);
         crate::set_dark(self.dark());
         self.sync_light_page();
         self.blink = platform::caret_blink_time();
@@ -5521,6 +5538,26 @@ mod list_menu_key_tests {
         assert_eq!(list_menu_key_target(Some(Fid::RowActions), None), ListMenuKey::Nothing);
         assert_eq!(list_menu_key_target(Some(Fid::Reader), Some(1)), ListMenuKey::Nothing);
         assert_eq!(list_menu_key_target(None, Some(1)), ListMenuKey::Nothing);
+    }
+}
+
+/// The window backdrop for the setting's value ("mica", "acrylic", "off"). Only Windows has the
+/// setting; elsewhere the toolkit's Mica stays as it was.
+fn backdrop_for(windows: bool, pref: &str) -> Backdrop {
+    if windows { Backdrop::parse(pref).unwrap_or(Backdrop::Mica) } else { Backdrop::Mica }
+}
+
+#[cfg(test)]
+mod backdrop_tests {
+    use super::{backdrop_for, Backdrop};
+
+    #[test]
+    fn the_setting_picks_the_backdrop_on_windows_only() {
+        assert_eq!(backdrop_for(true, "mica"), Backdrop::Mica);
+        assert_eq!(backdrop_for(true, "acrylic"), Backdrop::Acrylic);
+        assert_eq!(backdrop_for(true, "off"), Backdrop::Off);
+        assert_eq!(backdrop_for(true, "nonsense"), Backdrop::Mica);
+        assert_eq!(backdrop_for(false, "off"), Backdrop::Mica, "not Windows: unchanged");
     }
 }
 

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- On Windows, the sidebar and title text no longer look smeared when mdmail's theme and Windows' app mode differ (for example a light theme with Windows in dark mode): the window frame now follows mdmail's theme, not Windows'.
+- Windows: Settings > Appearance > Window backdrop chooses Mica (as before), Acrylic or None for the frame behind the title bar, rail and folder pane.
 - Switching folder, message, view or Settings page now changes the screen at once instead of blending the old and new content over each other, which removes the flicker; Reduce motion no longer matters for this.
 - The sign-in screen now fits a small window: it scrolls, keeps the box you are in on screen, and no longer cuts off Sign in, single sign-on or the authenticator link, even with larger text.
 - Menus open faster when HTML messages are on screen: only the messages a menu actually covers pause under it, the rest stay live, their pictures are no longer squeezed when the window changes size, and on Linux covered messages no longer show the words "HTML message".
