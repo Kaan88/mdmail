@@ -22,6 +22,22 @@ pub(super) enum StatusKind {
 pub(super) enum StatusAction {
     /// Do mail action `action` on `ids` again (a mail write failed and the rows are back).
     RetryMail(MailRetry),
+    /// Put a finished change back as it was (a drag that moved something).
+    /// `login` is the account it was made in: Undo does nothing for another one.
+    Undo { login: String, op: UndoOp },
+    /// Restart now: the update that was downloaded is ready.
+    Restart,
+}
+
+/// A change the toast's Undo link reverses, with what it needs to do so.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum UndoOp {
+    /// An event dragged to a new time: move occurrence `id` back to its old start.
+    CalendarMove { id: String, to: chrono::NaiveDateTime, all_day: bool, scope: i32 },
+    /// Folders reordered or moved in the tree: each folder's old `parentId` and `sortOrder`.
+    FolderOrder(Vec<(String, serde_json::Value)>),
+    /// Files moved: the `FileNode/set` of each (account, arguments) that puts it back.
+    FilesMove(Vec<(String, serde_json::Value)>),
 }
 
 /// A mail action to do again: what it was, on which rows, from which folder, for which login.
@@ -40,7 +56,7 @@ pub(super) struct MailRetry {
 impl StatusAction {
     /// The label of the toast's link.
     pub(super) fn label(&self) -> &'static str {
-        match self { StatusAction::RetryMail(_) => "Retry" }
+        match self { StatusAction::RetryMail(_) => "Retry", StatusAction::Undo { .. } => "Undo", StatusAction::Restart => "Restart to update" }
     }
 }
 

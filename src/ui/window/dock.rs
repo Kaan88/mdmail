@@ -16,6 +16,8 @@ pub(super) enum AccountChange {
     Add,
     Repair(Account),
     SignOut,
+    /// Esc or Cancel on a changed editor: nothing more to do once it is saved or discarded.
+    CloseEditor,
 }
 
 struct EditorChange { source: String, editor: EditorKind, change: AccountChange }
@@ -510,6 +512,19 @@ impl Shell {
         Ok(Some(if scope { Ask::DiscardCalendarScope } else { Ask::SaveEditor(editor) }))
     }
 
+    /// Esc or Cancel on an editor with unsaved changes: Save, Discard or Cancel (the account-change question).
+    pub(super) fn ask_close_editor(&mut self, cx: &mut Cx<'_, Msg>, editor: EditorKind) {
+        if self.dock.editor_change.is_some() { return; }
+        self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor, change: AccountChange::CloseEditor });
+        self.ask_open(Ask::SaveEditor(editor));
+        cx.request_redraw_all();
+    }
+
+    /// Whether the editor question is about closing the editor (not changing accounts).
+    pub(super) fn editor_change_is_close(&self) -> bool {
+        self.dock.editor_change.as_ref().is_some_and(|p| matches!(p.change, AccountChange::CloseEditor))
+    }
+
     fn editor_change_source(&self) -> String {
         match &self.session {
             Session::Live { client } => client.state_key(),
@@ -566,6 +581,7 @@ impl Shell {
             AccountChange::Add => self.add_account(cx),
             AccountChange::Repair(account) => self.repair_account_row(cx, &account),
             AccountChange::SignOut => self.sign_out(cx),
+            AccountChange::CloseEditor => {}
         }
     }
 

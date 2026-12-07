@@ -774,6 +774,7 @@ impl Shell {
             Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),
             Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(Op::TaskPatch(id, patch), String::new()),
             Act::Seq(acts) => { for a in acts { self.cal_act(cx, a); } }
+            Act::CloseEditor => self.ask_close_editor(cx, super::folder_menu::EditorKind::Calendar),
             Act::NewTask(text) => {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
                 match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(Op::NewTask(t, d), "Task added.".into()), None => {} }
@@ -878,6 +879,22 @@ impl Shell {
     /// Runs a change: on the server through the write queue, or on the demo's events. The page
     /// shows "Saving..." until it is done; `ok` is the status line after it.
     fn cal_write(&mut self, op: Op, ok: String) {
+        // a drag that moved an event offers Undo (this and following events split a series: none)
+        let undo = match &op {
+            Op::Move { id, scope, .. } if *scope != 1 => self.cal.page.as_ref().and_then(|p| p.occurrence_start(id))
+                .map(|(to, all_day)| UndoOp::CalendarMove { id: id.clone(), to, all_day, scope: *scope }),
+            _ => None,
+        };
+        self.cal_write_with(op, ok, undo);
+    }
+
+    /// Undo of a drag: the occurrence goes back to its old start (this write offers no Undo itself).
+    pub(super) fn cal_undo_move(&mut self, id: String, to: NaiveDateTime, all_day: bool, scope: i32) {
+        self.cal_write_with(Op::Move { id, to, all_day, scope }, "Move undone.".into(), None);
+    }
+
+    fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
+        let undo = undo.map(|u| self.undo_action(u));
         self.cal_bind_notes();
         let note = match (&op, self.cal.page.as_mut()) {
             (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str).map(|text| {
@@ -912,7 +929,7 @@ impl Shell {
                         if sh.is_live(&c) {
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                             let saved = res.is_ok();
-                            sh.cal_written(res, message, save);
+                            sh.cal_written(res, message, save, undo);
                             if save { sh.editor_save_done(cx, super::folder_menu::EditorKind::Calendar, saved); }
                         }
                         cx.request_redraw_all();
@@ -925,7 +942,7 @@ impl Shell {
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
                 let res = res.map(|_| ());
                 if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
-                self.cal_written(res, message, save);
+                self.cal_written(res, message, save, undo);
             }
         }
     }
@@ -954,13 +971,13 @@ impl Shell {
 
     /// A write is done (or failed): the editor closes or says why not after its own save
     /// (`save`), the data is read again.
-    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool) {
+    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool, undo: Option<StatusAction>) {
         if let Some(p) = self.cal.page.as_mut() {
             p.busy = None;
             if save { p.editor_done(res.clone()); }
         }
         match &res {
-            Ok(()) => { if !ok.is_empty() { self.status = Status::success(ok); } }
+            Ok(()) => { if !ok.is_empty() { self.status = match undo { Some(a) => Status::success(ok).with_action(a), None => Status::success(ok) }; } }
             Err(e) => self.status = format!("Could not save the change: {e}").as_error(),
         }
         if matches!(self.session, Session::Live { .. }) {

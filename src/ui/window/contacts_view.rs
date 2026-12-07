@@ -315,7 +315,8 @@ impl Shell {
             Act::Export(id) => self.contacts_export(cx, id),
             Act::Save(j) => { let j = *j; self.contacts_save(cx, j.id, j.orig, j.form, j.fields, j.photo, j.book) }
             Act::Delete(id) => self.ask_open(super::folder_menu::Ask::Contact(id)),
-            Act::Merge(n) => self.contacts_merge(cx, n),
+            Act::Merge(n) => self.contacts_merge_ask(cx, n),
+            Act::CloseEditor => self.ask_close_editor(cx, super::folder_menu::EditorKind::Contact),
             Act::NewGroup(_) | Act::RenameGroup(..) | Act::DeleteGroup(_) | Act::Member { .. } => {}
         }
         cx.request_redraw_all();
@@ -446,7 +447,16 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
+    /// Merging deletes the extra cards for good: the question comes first.
+    fn contacts_merge_ask(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
+        let sets = contacts_x::dupe_groups().len();
+        let sets = if n.is_some() { sets.min(1) } else { sets };
+        if sets == 0 { return; }
+        self.ask_open(super::folder_menu::Ask::MergeContacts { n, sets });
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
         let mut sets = contacts_x::dupe_groups();
         if let Some(i) = n { sets = sets.into_iter().skip(i).take(1).collect(); }
         if sets.is_empty() { return; }

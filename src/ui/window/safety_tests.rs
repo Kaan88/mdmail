@@ -1,0 +1,146 @@
+//! Nothing destructive or hard to reverse happens at one gesture: each such command either asks
+//! first (the Ask dialog) or leaves an Undo on its toast. The table names every one and the line of
+//! the window that gives it its net; a command added without one has to be added here, with its net.
+
+use super::*;
+use super::folder_menu::Ask;
+use std::path::Path;
+
+/// How a command is made safe.
+#[derive(Clone, Copy, Debug)]
+enum Net { Confirm, Undo, Dirty }
+
+/// One destructive command: what it is, where its handler is (`file`, the text that starts it) and
+/// what that handler has to contain: the question it opens or the Undo it offers.
+struct Row { command: &'static str, net: Net, file: &'static str, anchor: &'static str, must: &'static str }
+
+const TABLE: &[Row] = &[
+    Row { command: "Contacts: merge duplicates (one set or all)", net: Net::Confirm, file: "contacts_view.rs", anchor: "fn contacts_merge_ask", must: "Ask::MergeContacts" },
+    Row { command: "Contacts: delete a contact", net: Net::Confirm, file: "contacts_view.rs", anchor: "Act::Delete(id) =>", must: "Ask::Contact" },
+    Row { command: "Calendar: drag an event to a new time", net: Net::Undo, file: "calendar_view.rs", anchor: "fn cal_write(", must: "UndoOp::CalendarMove" },
+    Row { command: "Calendar: delete an event", net: Net::Confirm, file: "../calendar_page.rs", anchor: "pub fn ask_delete", must: "Ask::Delete" },
+    Row { command: "Calendar: unsubscribe from a calendar", net: Net::Confirm, file: "../calendar_page.rs", anchor: "CtxAct::SubRemove(id) =>", must: "Ask::Unsubscribe" },
+    Row { command: "Folders: drag a folder in the tree", net: Net::Undo, file: "folder_menu.rs", anchor: "fn reorder_folder", must: "folder_write_undoable" },
+    Row { command: "Folders: Move to (the picker)", net: Net::Undo, file: "folder_menu.rs", anchor: "fn move_folder", must: "folder_write_undoable" },
+    Row { command: "Folders: delete a folder", net: Net::Confirm, file: "folder_menu.rs", anchor: "FCmd::Delete(id) =>", must: "Ask::Delete" },
+    Row { command: "Files: move by drag or the picker", net: Net::Undo, file: "files_view.rs", anchor: "fn files_move_many", must: "UndoOp::FilesMove" },
+    Row { command: "Files: delete", net: Net::Confirm, file: "files_view.rs", anchor: "Ask::Files(items)", must: "Ask::Files" },
+    Row { command: "Settings: reset all", net: Net::Confirm, file: "settings_view.rs", anchor: "\"backup.reset\" =>", must: "Ask::SettingsReset" },
+    Row { command: "Settings: import", net: Net::Confirm, file: "settings_view.rs", anchor: "\"backup.import\" =>", must: "Ask::SettingsImport" },
+    Row { command: "Event editor: Esc or Cancel with changes", net: Net::Dirty, file: "../calendar_page.rs", anchor: "EdAct::Close if", must: "Act::CloseEditor" },
+    Row { command: "Contact editor: Esc or Cancel with changes", net: Net::Dirty, file: "../contacts_page.rs", anchor: "fn cancel_edit", must: "Act::CloseEditor" },
+    Row { command: "Either editor's close reaches the Save, Discard, Cancel question", net: Net::Dirty, file: "calendar_view.rs", anchor: "Act::CloseEditor =>", must: "ask_close_editor" },
+];
+
+fn read(file: &str) -> String {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/window").join(file);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).replace("\r\n", "\n")
+}
+
+/// The handler: from the anchor to the next item at the same level (or a few lines for a match arm).
+fn handler(text: &str, anchor: &str) -> String {
+    let at = text.find(anchor).unwrap_or_else(|| panic!("the handler `{anchor}` is gone: update the table"));
+    let rest = &text[at..];
+    let end = rest[anchor.len()..].find("\n    fn ").or_else(|| rest[anchor.len()..].find("\n    pub")).map_or(rest.len(), |e| e + anchor.len());
+    rest[..end.min(2500)].to_string()
+}
+
+#[test]
+fn every_destructive_command_asks_or_offers_undo() {
+    for row in TABLE {
+        let body = handler(&read(row.file), row.anchor);
+        assert!(body.contains(row.must), "{} ({:?}): its handler `{}` no longer contains `{}`", row.command, row.net, row.anchor, row.must);
+    }
+    assert!(TABLE.iter().any(|r| matches!(r.net, Net::Confirm)) && TABLE.iter().any(|r| matches!(r.net, Net::Undo)) && TABLE.iter().any(|r| matches!(r.net, Net::Dirty)));
+}
+
+#[test]
+fn the_merge_runs_only_after_its_question_is_answered_yes() {
+    // the one call of the merge itself is the dialog's Yes
+    let mut calls = 0;
+    for file in ["contacts_view.rs", "folder_menu.rs", "dock.rs", "overlays.rs", "toasts.rs", "../window.rs"] {
+        calls += read(file).matches(".contacts_merge(").count();
+    }
+    assert_eq!(calls, 1, "contacts_merge is reached from the confirm dialog only");
+    assert!(read("folder_menu.rs").contains("Ask::MergeContacts { n, .. } => self.contacts_merge(cx, n)"));
+}
+
+#[test]
+fn a_drags_undo_belongs_to_its_account_and_says_undo() {
+    let sh = Shell::new(true);
+    let moved = chrono::NaiveDate::from_ymd_opt(2040, 2, 7).unwrap().and_hms_opt(9, 0, 0).unwrap();
+    for op in [
+        UndoOp::CalendarMove { id: "e".into(), to: moved, all_day: false, scope: 2 },
+        UndoOp::FolderOrder(vec![("f".into(), json!({"parentId": null, "sortOrder": 3}))]),
+        UndoOp::FilesMove(vec![("acc".into(), json!({"update": {"n": {"parentId": null}}}))]),
+    ] {
+        let line = Status::success("Moved").with_action(sh.undo_action(op));
+        assert_eq!(line.action().map(StatusAction::label), Some("Undo"));
+        assert!(matches!(line.action(), Some(StatusAction::Undo { login, .. }) if *login == sh.retry_login()));
+    }
+}
+
+#[test]
+fn the_merge_question_names_what_is_lost() {
+    let sh = Shell::new(true);
+    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { n: None, sets: 3 });
+    assert_eq!(title, "Merge 3 sets of duplicate contacts?");
+    assert!(text.contains("cannot be undone"));
+    assert_eq!(yes, "Merge");
+    let (one, ..) = sh.ask_words(&Ask::MergeContacts { n: Some(0), sets: 1 });
+    assert_eq!(one, "Merge these duplicate contacts?");
+}
+
+#[test]
+fn a_changed_contact_editor_asks_before_it_closes_and_a_clean_one_does_not() {
+    use crate::ui::contacts_page::{Act, Mode, Page};
+    use mdshared_ui::keys::{KeyName, Mods};
+    let mut p = Page::new();
+    p.start_new();
+    assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+    assert!(!p.editing(), "nothing typed: Esc closes it");
+    p.start_new();
+    let Mode::Edit(editor) = &mut p.mode else { panic!("no editor") };
+    editor.notes.set_text("Typed and not saved");
+    assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::CloseEditor);
+    assert!(p.editing(), "the changes are still there until the question is answered");
+}
+
+#[test]
+fn a_changed_event_editor_asks_before_it_closes_and_a_clean_one_does_not() {
+    use crate::ui::calendar_page::Act;
+    use mdshared_ui::keys::{KeyName, Mods};
+    let sh = Shell::new(true);
+    let start = chrono::NaiveDate::from_ymd_opt(2040, 2, 7).unwrap().and_hms_opt(9, 0, 0).unwrap();
+    let event = json!({"id":"e","uid":"e","title":"Old","start":"2040-02-07T09:00:00","duration":"PT1H","calendarIds":{"calendar":true}});
+    let make = || crate::ui::calendar_editor::Editor::edit(event.clone(), "e".into(), None, &[json!({"id":"calendar","name":"Calendar"})], vec![]);
+    let _ = start;
+    let mut page = sh.cal_new_page();
+    page.editor = Some(make());
+    let a = page.key(&KeyName::Escape, Mods::default(), None);
+    assert!(matches!(a, Act::Redraw | Act::None), "{a:?}");
+    assert!(page.editor.is_none(), "nothing changed: Esc closes it");
+    let mut changed = make();
+    changed.set_title("Edited");
+    page.editor = Some(changed);
+    assert!(matches!(page.key(&KeyName::Escape, Mods::default(), None), Act::CloseEditor));
+    assert!(page.editor.is_some(), "the changes are still there until the question is answered");
+}
+
+#[test]
+fn the_selection_bar_names_what_the_button_will_do() {
+    use super::list_head::SelAct;
+    assert_eq!(SelAct::Spam.label_for(true, false), "Report spam");
+    assert_eq!(SelAct::Spam.label_for(true, true), "Not spam", "in Junk the button is Not spam");
+    assert_eq!(SelAct::Read.label_for(true, false), "Mark as read");
+    assert_eq!(SelAct::Read.label_for(false, false), "Mark as unread", "all read: the button marks unread");
+    assert_eq!(SelAct::Archive.label_for(false, true), "Archive");
+}
+
+#[test]
+fn a_folder_drops_undo_writes_back_only_what_the_drop_changed() {
+    let boxes = [json!({"id": "a", "parentId": null, "sortOrder": 1}), json!({"id": "b", "parentId": "a", "sortOrder": 2})];
+    let patches = [("b".to_string(), json!({"parentId": null})), ("a".to_string(), json!({"sortOrder": 5}))];
+    let back = super::folder_menu::old_places(&boxes, &patches);
+    assert_eq!(back, vec![("b".to_string(), json!({"parentId": "a"})), ("a".to_string(), json!({"sortOrder": 1}))]);
+}

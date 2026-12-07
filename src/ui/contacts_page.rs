@@ -123,6 +123,8 @@ pub enum Act {
     Member { group: String, contact: String, on: bool },
     /// Merge duplicate group `n` (None: all of them).
     Merge(Option<usize>),
+    /// Esc or Cancel on an editor with unsaved changes: the window asks Save, Discard or Cancel.
+    CloseEditor,
     ImportPick,
     ImportRun { skip: bool },
     /// Export one contact (None: what the list shows).
@@ -513,6 +515,13 @@ impl Page {
 
     pub fn open_import(&mut self, plan: ImportPlan) { self.mode = Mode::Import(plan); }
 
+    /// Esc or Cancel on the editor: it closes at once, or (changes not saved) asks first.
+    fn cancel_edit(&mut self) -> Act {
+        if self.has_unsaved_changes() { return Act::CloseEditor; }
+        self.mode = Mode::View;
+        Act::Redraw
+    }
+
     pub fn close_editor(&mut self) { if self.editing() { self.mode = Mode::View; } }
 
     pub fn has_unsaved_changes(&mut self) -> bool {
@@ -783,7 +792,7 @@ impl Page {
             Hit::NameOk => self.commit_name(),
             Hit::NameCancel => { self.name_edit = None; self.kb = Kb::List; Act::Redraw }
             Hit::EdSave => self.save(),
-            Hit::EdCancel => { self.mode = Mode::View; Act::Redraw }
+            Hit::EdCancel => self.cancel_edit(),
             Hit::EdKind(i) => match &self.mode { Mode::Edit(ed) => Act::Menu(rect, ed.kind_menu(i).into_iter().map(|(l, c, on)| MenuItem { label: l, cmd: c, checked: on, danger: false, sep: false }).collect()), _ => Act::None },
             Hit::EdRemove(i) => { if let Mode::Edit(ed) = &mut self.mode { ed.remove(i); } Act::Redraw }
             Hit::EdAdd(s) => { if let Mode::Edit(ed) = &mut self.mode { ed.add(s); } Act::Redraw }
@@ -962,7 +971,7 @@ impl Page {
         let _ = typed;
         if let Mode::Edit(ed) = &mut self.mode {
             return match name {
-                KeyName::Escape => { self.mode = Mode::View; Act::Redraw }
+                KeyName::Escape => self.cancel_edit(),
                 KeyName::Enter if mods.ctrl => self.save(),
                 KeyName::Char('s') if mods.ctrl => self.save(),
                 _ => match ed.key(name, mods) { Some(_) => Act::Redraw, None => Act::Unused },

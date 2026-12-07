@@ -36,6 +36,14 @@ impl SelAct {
         }
     }
     pub(super) fn tip_label(self) -> &'static str { self.label() }
+    /// The label with what the action will do now: "Mark as unread" when every selected message is read, "Not spam" in Junk.
+    pub(super) fn label_for(self, unread: bool, junk: bool) -> &'static str {
+        match self {
+            SelAct::Read if !unread => "Mark as unread",
+            SelAct::Spam if junk => "Not spam",
+            _ => self.label(),
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             SelAct::Archive => "Archive", SelAct::Delete => "Delete", SelAct::Read => "Mark as read",
@@ -224,7 +232,7 @@ impl Shell {
                 let ids = self.targets(true);
                 let items: Vec<Item<Pick>> = self.sel_hidden.iter().map(|a| {
                     let cmd = self.sel_cmd(*a, &ids);
-                    Item::new(Pick::Do(cmd.clone()), a.label()).icon(a.icon()).enabled(self.selection_action_allowed(&cmd, &ids))
+                    Item::new(Pick::Do(cmd.clone()), self.sel_label(*a, &ids)).icon(a.icon()).enabled(self.selection_action_allowed(&cmd, &ids))
                 }).collect();
                 self.mail_menu(cx, (rect.right() - 220.0, rect.bottom()), ids, items, true);
                 self.head_menu = Some(part);
@@ -248,6 +256,13 @@ impl Shell {
             }
         }
         cx.request_redraw_all();
+    }
+
+    /// The selection bar button's name for `ids`, as it flips with them (see [`SelAct::label_for`]).
+    pub(super) fn sel_label(&self, a: SelAct, ids: &[String]) -> &'static str {
+        let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
+        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        a.label_for(unread, junk)
     }
 
     /// The mail command of a selection bar action on `ids`.

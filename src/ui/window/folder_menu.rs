@@ -57,6 +57,8 @@ pub enum FCmd {
 pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
+    /// Merge duplicate contacts: set `n` (None: all of them), `sets` of them in all.
+    MergeContacts { n: Option<usize>, sets: usize },
     Files(Vec<(String, bool)>),
     Draft(u64),
     MaskedAddress(u64),
@@ -434,13 +436,26 @@ impl Shell {
         self.folder_write_status(move |c| run(c).map(|()| done), demo_status);
     }
 
+    /// Like [`Self::folder_write`], for a move that can be put back: the toast offers Undo with each
+    /// folder's old place (`undo`: the `Mailbox/set` patches that restore it).
+    pub(super) fn folder_write_undoable(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static, done: String, undo: Vec<(String, Value)>) {
+        let demo_status = done.clone();
+        self.folder_write_status_undo(move |c| run(c).map(|()| done), demo_status, Some(undo));
+    }
+
     fn folder_write_status(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String) {
-        let Session::Live { client, .. } = &self.session else { self.status = demo_status.into(); return };
+        self.folder_write_status_undo(run, demo_status, None);
+    }
+
+    fn folder_write_status_undo(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String, undo: Option<Vec<(String, Value)>>) {
+        let action = undo.filter(|u| !u.is_empty()).map(|u| self.undo_action(UndoOp::FolderOrder(u)));
+        let with_undo = move |s: Status| match action { Some(a) => s.with_action(a), None => s };
+        let Session::Live { client, .. } = &self.session else { self.status = with_undo(Status::success(demo_status)); return };
         let c = client.clone();
         crate::writeq::other(crate::writeq::global(), client, run, move |res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = match res { Ok(status) => Status::success(status), Err(e) => Status::error(format!("Could not change the folder: {e}")) };
+                sh.status = match res { Ok(status) => with_undo(Status::success(status)), Err(e) => Status::error(format!("Could not change the folder: {e}")) };
                 crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
                 if sh.view == RailItem::Settings {
                     sh.settings_server_tab.clear();
@@ -534,13 +549,14 @@ impl Shell {
         if !crate::folders::can_move_folder(&mail::mailboxes(), id, target) { self.status = "The folder cannot go there.".as_warning(); return; }
         let name = self.tree.label(&Key::Folder(id.to_string()));
         let parent = (!target.is_empty()).then(|| target.to_string());
+        let undo = old_places(&mail::mailboxes(), &[(id.to_string(), json!({"parentId": parent}))]);
         mail::patch_mailboxes(|l| { if let Some(m) = l.iter_mut().find(|m| m["id"] == id) { m["parentId"] = json!(parent); } });
         self.folders_changed(cx);
         // the folder shows where it went: its new parent opens
         if let Some(p) = &parent { self.tree.outline.reveal(&Key::Folder(p.clone())); self.tree.outline.expand(&Key::Folder(p.clone())); }
         let where_ = if target.is_empty() { "the top level".to_string() } else { self.tree.label(&Key::Folder(target.to_string())) };
         let id2 = id.to_string();
-        self.folder_write(move |c| c.move_mailbox(&id2, parent.as_deref()), format!("{name} moved to {where_}"));
+        self.folder_write_undoable(move |c| c.move_mailbox(&id2, parent.as_deref()), format!("{name} moved to {where_}"), undo);
     }
 
     // ---------------- the confirm dialog ----------------
@@ -594,7 +610,7 @@ impl Shell {
     }
 
     /// The dialog's words: title, text, the button.
-    fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
+    pub(super) fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
         let folder = |id: &str| self.tree.label(&Key::Folder(id.to_string()));
         match a {
             Ask::Empty { folder: id, ids } => {
@@ -609,6 +625,9 @@ impl Shell {
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))),
                 "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete"),
+            Ask::MergeContacts { sets, .. } => (
+                if *sets == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {sets} sets of duplicate contacts?") },
+                "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
@@ -705,7 +724,7 @@ impl Shell {
                 "Unsaved changes to that contact will be lost.".into(), "Discard"),
             Ask::SaveEditor(editor) => (
                 match editor { EditorKind::Contact => "Save changes to this contact?", EditorKind::Calendar => "Save changes to this event?" }.into(),
-                "Save or discard your changes before changing accounts.".into(), "Save"),
+                (if self.editor_change_is_close() { "Your changes have not been saved." } else { "Save or discard your changes before changing accounts." }).into(), "Save"),
             Ask::DiscardCalendarScope => ("Discard the pending calendar change?".into(),
                 "Cancel to return to the calendar question.".into(), "Discard"),
             Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
@@ -794,6 +813,7 @@ impl Shell {
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
+            Ask::MergeContacts { n, .. } => self.contacts_merge(cx, n),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
@@ -1026,6 +1046,8 @@ impl Shell {
     fn reorder_folder(&mut self, cx: &mut Cx<'_, Msg>, source: String, target: FolderDrop) {
         let boxes = mail::mailboxes();
         let pins = pinned_ids(&boxes);
+        // what each folder the drop changes has now: the toast's Undo writes it back
+        let undo = plan_reorder(&boxes, &pins, &source, &target).map(|patches| old_places(&boxes, &patches)).unwrap_or_default();
         if self.demo {
             let Ok(patches) = plan_reorder(&boxes, &pins, &source, &target) else { return };
             mail::patch_mailboxes(|boxes| for (id, patch) in patches {
@@ -1037,13 +1059,33 @@ impl Shell {
             self.folders_changed(cx);
             if target.zone == "inside" { self.tree.outline.expand(&Key::Folder(target.id.clone())); }
         }
-        self.folder_write(move |c| {
+        self.folder_write_undoable(move |c| {
             let patches = plan_reorder(&c.mailboxes()?, &pins, &source, &target)?;
             let expected = patches.len();
             let (n, bad) = c.update("Mailbox/set", &c.account, patches)?;
             if n == expected { Ok(()) } else if bad.is_empty() { Err("The server did not reorder every folder.".into()) }
             else { Err(bad.join("; ")) }
-        }, "Folder order updated".into());
+        }, "Folder order updated".into(), undo);
+    }
+
+    /// Puts the folders back where they were (the Undo of a drag or a move): each one's `parentId`
+    /// and `sortOrder` as they were before it.
+    pub(super) fn folder_undo_order(&mut self, cx: &mut Cx<'_, Msg>, patches: Vec<(String, Value)>) {
+        if self.demo {
+            mail::patch_mailboxes(|boxes| for (id, patch) in &patches {
+                if let Some(m) = boxes.iter_mut().find(|m| m["id"] == *id) {
+                    if let Some(parent) = patch.get("parentId") { m["parentId"] = parent.clone(); }
+                    if let Some(order) = patch.get("sortOrder") { m["sortOrder"] = order.clone(); }
+                }
+            });
+            self.folders_changed(cx);
+        }
+        self.folder_write(move |c| {
+            let expected = patches.len();
+            let (n, bad) = c.update("Mailbox/set", &c.account, patches)?;
+            if n == expected { Ok(()) } else if bad.is_empty() { Err("The server did not put every folder back.".into()) }
+            else { Err(bad.join("; ")) }
+        }, "Folder move undone".into());
     }
 
     pub(super) fn draw_folder_drop(&self, p: &mut Painter, key: &Key, row: Rect, depth: usize) {
@@ -1318,6 +1360,19 @@ fn pinned_ids(boxes: &[Value]) -> HashSet<String> {
     let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
     boxes.iter().filter_map(|m| m["id"].as_str())
         .filter(|id| pins.contains(&mail::pin_key_of(id))).map(String::from).collect()
+}
+
+/// Each folder a plan changes, with the `parentId` and `sortOrder` it has now (only the keys the plan sets):
+/// the patches that put it back.
+pub(super) fn old_places(boxes: &[Value], patches: &[(String, Value)]) -> Vec<(String, Value)> {
+    patches.iter().filter_map(|(id, patch)| {
+        let m = boxes.iter().find(|m| m["id"] == id.as_str())?;
+        let mut old = serde_json::Map::new();
+        for key in ["parentId", "sortOrder"] {
+            if patch.get(key).is_some() { old.insert(key.into(), m.get(key).cloned().unwrap_or(if key == "sortOrder" { json!(0) } else { Value::Null })); }
+        }
+        Some((id.clone(), Value::Object(old)))
+    }).collect()
 }
 
 fn plan_reorder(boxes: &[Value], pins: &HashSet<String>, id: &str, target: &FolderDrop) -> Result<Vec<(String, Value)>, String> {

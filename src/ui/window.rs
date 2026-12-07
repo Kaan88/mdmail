@@ -30,7 +30,7 @@ mod all_mail_settings;
 mod system;
 mod tips;
 mod status;
-use status::{says, AsStatus, Status};
+use status::{says, AsStatus, Status, StatusAction, UndoOp};
 mod toasts;
 mod undoing;
 mod folder_menu;
@@ -40,6 +40,8 @@ mod copy_account;
 mod textboxes;
 mod thread_web;
 mod winmenu;
+#[cfg(test)]
+mod safety_tests;
 
 use crate::ui::textin::UndoPass;
 use list_head::{HeadPart, SelAct, Tab};
