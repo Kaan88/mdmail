@@ -4196,6 +4196,7 @@ impl Shell {
             if matches!(row.id, Key::Section(_)) {
                 // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
                 if hot { p.rbox(b, 6.0, pal.hover); }
+                if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             } else {
                 pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Target::TreeRow(i)), selected);
                 // the row a right-click or Shift+F10 menu is open for
@@ -4310,6 +4311,7 @@ impl Shell {
             }
             let selected = self.tree.outline.selected() == Some(k);
             self.button_fill(p, r, Target::Strip(i), selected);
+            if self.tree.ctx() == Some(k) { ctxtarget::mark(p, &self.col.pal, r, 6.0); }
             // carried mail over it: the drop target lights up, as in the tree
             let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop-strip:{k:?}").as_str(), self.drop_lit(k));
             if lit > 0.0 { mdshared_ui::dnd::draw_lit(p, &pal, r, lit); }

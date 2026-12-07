@@ -2993,7 +2993,7 @@ impl Page {
     pub fn context_key(&mut self) -> Act {
         if self.modal() { return Act::None; }
         let Some(id) = self.sel.clone() else { return Act::None };
-        let Some(r) = self.rect_of_event(&id) else { return Act::None };
+        let r = self.rect_of_event(&id).unwrap_or(self.content);
         self.context_for(Some(Hit::Event(id)), r.x + (r.w / 2.0).min(80.0), r.cy())
     }
 

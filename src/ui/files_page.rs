@@ -326,8 +326,8 @@ impl Page {
 
     /// What a menu acts on: the row a right click targeted alone (`ctx`), else the selection.
     fn targets(&self) -> Vec<String> {
-        match self.ctx.as_ref().filter(|id| self.rows.iter().any(|r| &r.id == *id)) {
-            Some(id) => vec![id.clone()],
+        match self.ctx.as_ref() {
+            Some(id) => self.rows.iter().filter(|r| &r.id == id).map(|r| r.id.clone()).collect(),
             None => self.selection(),
         }
     }
@@ -1348,6 +1348,7 @@ impl Page {
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
             pane::draw_row_fill(p, pal, rr, hot, hot && self.pressed.is_some(), selected);
+            if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, rr, 5.0); }
             let cy = rr.cy();
             let c0 = cell(&self.table, rr, 0);
             table::draw_check(p, pal, c0, Tick::new(selected));
@@ -1460,6 +1461,7 @@ impl Page {
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
             if selected { p.frame(t, 8.0, pal.on, mix(pal.on, pal.accent, 0.40)); } else if hot { p.rbox(t, 8.0, pal.hover); }
+            if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, t, 8.0); }
             let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, thumb_h);
             if !row.folder { p.frame(th, 6.0, pal.pane, pal.line); }
             let (icon, tint) = row_icon(row, &fs, pal);

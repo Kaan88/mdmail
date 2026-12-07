@@ -807,7 +807,7 @@ impl Page {
         if self.editing() || self.group.is_some() { return Act::None; }
         let Some(i) = self.sel_row() else { return Act::None };
         let Some(id) = self.rows.get(i).map(|r| r.id.clone()) else { return Act::None };
-        let Some(row) = self.rect_of(Hit::ListRow(i)) else { return Act::None };
+        let row = self.rect_of(Hit::ListRow(i)).unwrap_or(self.list_area);
         self.ctx = Some(id.clone());
         let act = self.contact_menu(Rect::new(row.x + 80.0, row.cy(), 0.0, 0.0), &id);
         if matches!(act, Act::None) { self.ctx = None; }
