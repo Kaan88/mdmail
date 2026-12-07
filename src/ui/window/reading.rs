@@ -92,16 +92,20 @@ pub enum Cmd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose { Cover, Shot }
 
-#[cfg(target_os = "macos")]
+/// How far a popup's shadow reaches past its rectangle (logical px): a page under it is parked.
+#[cfg(not(target_os = "macos"))]
+const COVER_SHADOW: f32 = 12.0;
+
+/// What the open popups paint over: their rectangles, or the whole window (`scrim`: a dialog, or
+/// a popup whose rectangle is not known yet). Only the HTML views it meets are parked.
 #[derive(Default, PartialEq)]
 pub(super) struct WebCover {
     scrim: bool,
     rects: Vec<Rect>,
 }
 
-#[cfg(target_os = "macos")]
 impl WebCover {
-    fn is_empty(&self) -> bool { !self.scrim && self.rects.is_empty() }
+    pub(super) fn is_empty(&self) -> bool { !self.scrim && self.rects.is_empty() }
 
     pub(super) fn covers(&self, slot: Rect) -> bool {
         slot.w > 0.0 && slot.h > 0.0 && (self.scrim || self.rects.iter().any(|&r| meets(r, slot)))
@@ -142,8 +146,10 @@ pub struct Rx {
     pub covered: bool,
     /// A popup was open in the last frame.
     pub open_last: bool,
-    #[cfg(target_os = "macos")]
+    /// What the popups cover now (kept while a closed one fades, unless input came: `linger_cut`).
     pub(super) web_cover: WebCover,
+    /// Input arrived while the pages lingered under a closing popup: they come back at once.
+    pub linger_cut: bool,
     #[cfg(target_os = "macos")]
     first_search_edit_place: Option<Place>,
     /// The pages' shows when they were parked (`Shell::page_shows`): one shown again while
@@ -151,6 +157,9 @@ pub struct Rx {
     pub parked_shows: u64,
     /// How the last still was made.
     pub capture: String,
+    /// Stills taken (or asked for) because a popup covered a page, since the start: the probe's
+    /// "cover_captures" (an ordinary menu away from the pages takes none).
+    pub cover_captures: u64,
     pub preview: Option<(u64, Purpose)>,
     /// Screenshots that wait for the page's picture.
     pub shots: Vec<(PathBuf, Sender<String>)>,
@@ -335,9 +344,8 @@ impl Shell {
         if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
     }
 
-    /// AppKit children need only yield the slots an in-window popup actually paints over.
-    #[cfg(target_os = "macos")]
-    fn mac_web_overlays(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
+    /// Native children need only yield the slots an in-window popup actually paints over.
+    fn web_overlays(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
         let popups = self.popups();
         let mut rects = self.menu.as_ref().map_or_else(Vec::new, WinMenu::panel_rects);
         rects.extend(self.sx.cover());
@@ -352,7 +360,25 @@ impl Shell {
             rects.extend(self.files.page.as_ref().and_then(crate::ui::files_page::Page::edit_menu_rect));
         }
         rects.retain(|r| r.w > 0.0 && r.h > 0.0);
-        WebCover { scrim: popups.modal || self.composer_modal(), rects }
+        #[cfg(target_os = "macos")]
+        let scrim = popups.modal || self.composer_modal();
+        // a popup whose rectangle is not known (yet) covers everything, as all popups did before
+        #[cfg(not(target_os = "macos"))]
+        let scrim = {
+            let unknown = self.menu.as_ref().is_some_and(|m| m.panel_rects().iter().all(|r| r.w <= 0.0 || r.h <= 0.0))
+                || (self.search_input.menu_open() && self.search_input.edit_menu_bounds().is_none())
+                || (self.sx.panel_menu_open() && self.sx.edit_menu_rects().next().is_none())
+                || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open() && k.edit_menu_rects().next().is_none()))
+                || (self.signed_out() && popups.field_menu)
+                || self.text_menu_open()
+                || self.ai_settings_popover_open()
+                || (self.ov.centre.is_some() && self.centre_rect_now().w <= 0.0)
+                || (self.file_drop.refusal.is_some() && rects.is_empty());
+            // the popups' shadows reach a little past their rectangles
+            for r in rects.iter_mut() { *r = Rect::new(r.x - COVER_SHADOW, r.y - COVER_SHADOW, r.w + 2.0 * COVER_SHADOW, r.h + 2.0 * COVER_SHADOW); }
+            popups.modal || self.composer_modal() || unknown
+        };
+        WebCover { scrim, rects }
     }
 
     #[cfg(target_os = "macos")]
@@ -373,14 +399,14 @@ impl Shell {
 
     #[cfg(target_os = "macos")]
     pub(super) fn prepare_mac_web_cover(&mut self, p: &mut Painter, w: f32, h: f32) {
-        self.set_mac_web_cover(self.mac_web_overlays(p, w, h));
+        self.set_mac_web_cover(self.web_overlays(p, w, h));
     }
 
     /// Field menus and other overlays can gain their bounds while drawing. Commit the final
     /// geometry before the native placements, and repaint any new placeholders on the next frame.
     #[cfg(target_os = "macos")]
     pub(super) fn finish_mac_web_cover(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, w: f32, h: f32) {
-        let cover = self.mac_web_overlays(p, w, h);
+        let cover = self.web_overlays(p, w, h);
         let open = !cover.is_empty();
         let changed = self.set_mac_web_cover(cover);
         self.rx.open_last = open;
@@ -396,7 +422,7 @@ impl Shell {
     }
 
     /// Capture the last frame before parking a child under an overlay.
-    pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>) {
+    pub(super) fn web_before_draw(&mut self, cx: &mut Cx<'_, Msg>, _p: &mut Painter, _w: f32, _h: f32) {
         #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
         if self.web.as_ref().is_some_and(MailWeb::process_failed) {
             if let Some(web) = self.web.take() { web.forget(cx); }
@@ -408,16 +434,21 @@ impl Shell {
         }
         #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
         self.retire_failed_card_views(cx);
-        // the page is a native child: left in place it would hide a popup and take its pointer
-        // Keep native pages from receiving a press intended to dismiss the Assistant settings.
+        // the page is a native child: left in place it would hide a popup and take its pointer.
+        // Only the pages a popup meets are parked (with their stills); the others stay live.
         #[cfg(not(target_os = "macos"))]
         let covered = {
-            let open = self.popups().any() || self.ai_settings_popover_open() || self.file_drop.refusal.is_some();
-            // Keep the still under a fading popup unless the page has changed since capture.
-            let lingering = !open && self.rx.covered && (self.rx.open_last || self.popup_fading())
-                && self.page_shows() == self.rx.parked_shows;
+            let cover = self.web_overlays(_p, _w, _h);
+            let open = !cover.is_empty();
+            // keep the stills under a fading popup unless the pages changed since capture or
+            // input came for them (`linger_cut`)
+            let lingering = !open && !self.rx.web_cover.is_empty() && (self.rx.open_last || self.popup_fading())
+                && self.page_shows() == self.rx.parked_shows && !self.rx.linger_cut;
+            if open && self.rx.web_cover.is_empty() { self.rx.parked_shows = self.page_shows(); }
             self.rx.open_last = open;
-            open || lingering
+            if open || !lingering { self.rx.linger_cut = false; }
+            if open { self.rx.web_cover = cover; } else if !lingering { self.rx.web_cover = WebCover::default(); }
+            self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot))
         };
         #[cfg(target_os = "macos")]
         let covered = self.mac_reader_covered();
@@ -426,10 +457,10 @@ impl Shell {
 
     fn update_web_cover(&mut self, cx: &mut Cx<'_, Msg>, covered: bool) {
         let can_capture = cx.child_window_capabilities().synchronous_capture;
-        self.reader.web_placeholder = covered && !can_capture;
         let shown = self.rx.place == Some(Place::Shown);
         if covered && !self.rx.covered { self.rx.parked_shows = self.page_shows(); }
         if covered && !self.rx.covered && shown && self.reader.html {
+            self.rx.cover_captures += 1;
             let img = if can_capture { self.web.as_ref().and_then(|w| w.capture(cx)) } else { None };
             match img {
                 Some(i) => {
@@ -450,8 +481,7 @@ impl Shell {
             if !can_capture && matches!(self.rx.preview, Some((_, Purpose::Cover))) { self.rx.preview = None; }
         }
         #[cfg(not(target_os = "macos"))]
-        self.card_stills(cx, covered, self.rx.covered);
-        #[cfg(target_os = "macos")]
+        self.card_stills(cx);
         if !covered && self.rx.covered && !self.card_shots_pending() { self.reader.card_stills = false; }
         self.rx.covered = covered;
     }
@@ -460,9 +490,6 @@ impl Shell {
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
         // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
         // reader's, the cards', the Files preview's) back once nothing fades over them any more
-        #[cfg(not(target_os = "macos"))]
-        let covered = self.rx.covered;
-        #[cfg(target_os = "macos")]
         let covered = !self.rx.web_cover.is_empty();
         if covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
@@ -480,7 +507,7 @@ impl Shell {
             if s.bottom() > top { s.h = (top - s.y).max(0.0); }
         }
         #[cfg(not(target_os = "macos"))]
-        let covered = self.rx.covered;
+        let covered = self.rx.covered || slot.is_some_and(|slot| self.rx.web_cover.covers(slot));
         #[cfg(target_os = "macos")]
         let covered = slot.is_some_and(|slot| self.rx.web_cover.covers(slot));
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), covered);
@@ -2159,7 +2186,8 @@ impl Shell {
             "web": {
                 "made": self.web.is_some(), "page_h": webview::page_height(), "heights": webview::heights(), "page_top": self.reader.page_top, "error": self.rx.web_error, "shell": self.rx.shell_ready, "seq": self.rx.seq, "revealed": self.rx.revealed,
                 "waiting": self.reader.web_waiting, "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
-                "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "focus": self.rx.web_focus,
+                "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "cover_captures": self.rx.cover_captures, "focus": self.rx.web_focus,
+                "cover": { "scrim": self.rx.web_cover.scrim, "rects": self.rx.web_cover.rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>(), "cards": self.reader.covered_cards },
             },
             "remote": st.map(|s| s.1), "images": st.map(|s| s.2), "links_off": st.map(|s| s.3),
             "banners": self.reader.banners.iter().map(|b| json!({"key": b.key, "severity": format!("{:?}", b.severity), "title": b.title, "message": b.message,

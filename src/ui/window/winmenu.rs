@@ -132,7 +132,6 @@ impl WinMenu {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn panel_rects(&self) -> Vec<Rect> {
         match self {
             WinMenu::Flat(menu) => vec![menu.rect()],

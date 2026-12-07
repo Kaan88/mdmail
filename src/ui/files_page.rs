@@ -554,7 +554,6 @@ impl Page {
     /// question, or the move target list. Its menus are the window's.
     pub fn popup_open(&self) -> bool { self.edit.is_some() }
 
-    #[cfg(target_os = "macos")]
     pub fn edit_menu_rect(&self) -> Option<Rect> {
         self.edit.as_ref().and_then(|_| self.edit_in.edit_menu_bounds())
     }

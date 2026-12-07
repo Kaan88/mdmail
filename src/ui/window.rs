@@ -4630,6 +4630,11 @@ impl App for Shell {
             if cancel { self.cancel_account_transition(cx); }
             return;
         }
+        // input while the pages linger under a closing popup's fade: they take it from now on
+        if matches!(event, Event::Press { .. } | Event::Wheel { .. } | Event::Key(_)) && !self.popups().any() && !self.rx.web_cover.is_empty() {
+            self.rx.linger_cut = true;
+            cx.request_redraw_all();
+        }
         let native = self.ai.native_input.take();
         self.ai.input = self.approval_input_time(cx.now(), native);
         if let Event::Action(action) = &event {
@@ -5254,12 +5259,11 @@ impl App for Shell {
         // a popup that just opened over the page: its still first, before the frame is shown
         self.update_card_page_intents(cx.child_window_capabilities().embedding);
         let (w, h) = layout::client_size(cx.window(), cx.size());
+        // the menu's rectangle before the pages are placed: only those it meets are parked
+        if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
         #[cfg(target_os = "macos")]
-        {
-            if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
-            self.prepare_mac_web_cover(p, w, h);
-        }
-        self.web_before_draw(cx);
+        self.prepare_mac_web_cover(p, w, h);
+        self.web_before_draw(cx, p, w, h);
         self.files_before_draw(cx);
         self.refresh_reader_seen_menu();
         // Settings > Accessibility > Reduce motion over the system's wish: the toasts, the chevrons
