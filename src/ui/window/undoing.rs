@@ -195,7 +195,8 @@ impl Shell {
     /// The mark that undoes a mark: done as any action, with no undo of its own. True: sent.
     fn applied_quiet(&mut self, cx: &mut Cx<'_, Msg>, mut p: actions::Planned, ids: &[String]) -> bool {
         p.undo = None;
-        self.applied(cx, p, ids, None)
+        let folder = self.open.clone().unwrap_or_default();
+        self.applied(cx, p, ids, &folder, None)
     }
 
     /// A move undone: the rows back in the list (when it is the one they left), the folder

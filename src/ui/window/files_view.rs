@@ -511,7 +511,7 @@ impl Shell {
         let said = parts.join(" · ");
         // some of it did not go (or was left out): a warning, an error when none of it went
         self.files_done(cx, if errors.is_empty() && skipped == 0 { Status::success(said) }
-            else if trashed + purged == 0 { Status::error(said) } else { Status::warning(said) });
+            else if trashed + purged == 0 && !errors.is_empty() { Status::error(said) } else { Status::warning(said) });
     }
 
     fn files_can_undo(&self) -> bool {

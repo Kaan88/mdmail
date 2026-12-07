@@ -1039,7 +1039,7 @@ impl Shell {
             Ok(a) => a,
             Err(why) => {
                 self.status = if why == super::reader_actions::OTHER_ACCOUNT_FOLDER { Status::error(why) }
-                    else { says::mail_write_failed(why, self.mail_retry(ids.clone(), &asked, expanded, false)) };
+                    else { says::mail_write_failed(why, self.mail_retry(ids.clone(), &asked, folder, expanded, false)) };
                 cx.request_redraw_all();
                 return false;
             }
@@ -1089,7 +1089,7 @@ impl Shell {
             }
             // one undo (and one toast) for the whole selection
             let seq = self.record_undo(undo);
-            for (p, g) in planned { self.applied(cx, p, &g, seq); }
+            for (p, g) in planned { self.applied(cx, p, &g, &folder, seq); }
             cx.request_redraw_all();
             return true;
         }
@@ -1099,7 +1099,7 @@ impl Shell {
         }
         self.status.clear();
         let seq = self.record_undo(p.undo.take());
-        self.applied(cx, p, &ids, seq);
+        self.applied(cx, p, &ids, &folder, seq);
         cx.request_redraw_all();
         true
     }
@@ -1108,7 +1108,7 @@ impl Shell {
     /// entry on the undo stack, forgotten when the write fails (the rows are back already).
     /// True when the write was sent (queued); false: nothing went out, the rows are back and the
     /// status says why.
-    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], seq: Option<u64>) -> bool {
+    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], folder: &str, seq: Option<u64>) -> bool {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan);
         let Session::Live { client } = &self.session else {
@@ -1124,6 +1124,8 @@ impl Shell {
         let (c, deltas, revert, group) = (session.clone(), p.deltas.clone(), p.revert.clone(), ids.to_vec());
         let count_changes = p.count_changes;
         let (retry_action, retry_expanded) = (p.plan.action.clone(), p.plan.expanded);
+        // Retry acts from the folder the action ran from, not the one on screen when the server answers
+        let retry_folder = folder.to_string();
         let queued = super::reader_actions::queue_mail(crate::writeq::global(), &session, &user, ids, p.plan, super::reader_actions::pool_login, move |plan, res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
@@ -1146,14 +1148,14 @@ impl Shell {
                             sh.reload_folders();
                             sh.reload_list();
                             let reasons = plan.failures.iter().take(3).map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n");
-                            sh.status = says::mail_rows_failed(plan.permanent, group.len(), &reasons, sh.mail_retry(failed.clone(), &plan.action, plan.expanded, true));
+                            sh.status = says::mail_rows_failed(plan.permanent, group.len(), &reasons, sh.mail_retry(failed.clone(), &plan.action, &retry_folder, plan.expanded, true));
                         }
                     }
                     Err(e) => {
                         if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
                         sh.write_failed(cx, &deltas, &revert, &e);
                         // a selection split by account: which account's part failed
-                        sh.status = says::mail_write_failed(format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group)), sh.mail_retry(group.clone(), &plan.action, plan.expanded, true));
+                        sh.status = says::mail_write_failed(format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group)), sh.mail_retry(group.clone(), &plan.action, &retry_folder, plan.expanded, true));
                         sh.rx.last = format!("{} failed: {e}", plan.action);
                     }
                 }
@@ -1164,7 +1166,7 @@ impl Shell {
             // a login gone since the change was checked: the rows go back, nothing is sent
             if let Some(seq) = seq { self.undo_failed_group(seq, ids, &p.deltas); }
             self.write_failed(cx, &p.deltas, &p.revert, &e);
-            self.status = says::mail_write_failed(e, self.mail_retry(ids.to_vec(), &retry_action, retry_expanded, true));
+            self.status = says::mail_write_failed(e, self.mail_retry(ids.to_vec(), &retry_action, folder, retry_expanded, true));
             cx.request_redraw_all();
             return false;
         }

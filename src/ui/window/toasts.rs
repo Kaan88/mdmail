@@ -324,8 +324,8 @@ impl Shell {
     pub(super) fn retry_belongs_here(&self, r: &super::status::MailRetry) -> bool { r.login == self.retry_login() }
 
     /// A mail action to offer again from a failure, for the account on screen.
-    pub(super) fn mail_retry(&self, ids: Vec<String>, action: &str, expanded: bool, confirmed: bool) -> super::status::MailRetry {
-        super::status::MailRetry { ids, action: action.to_string(), expanded, folder: self.open.clone().unwrap_or_default(), confirmed, login: self.retry_login() }
+    pub(super) fn mail_retry(&self, ids: Vec<String>, action: &str, folder: &str, expanded: bool, confirmed: bool) -> super::status::MailRetry {
+        super::status::MailRetry { ids, action: action.to_string(), expanded, folder: folder.to_string(), confirmed, login: self.retry_login() }
     }
 
     /// The close button of toast `key`.
