@@ -533,7 +533,7 @@ impl Shell {
             dock: dock::Dock::default(),
             mlist,
             reader: Reader::new(),
-            pane_off: settings::str_pref("mailLayout", "split") == "focus",
+            pane_off: settings::mail_layout_pref() == "focus",
             responsive: layout::Responsive::default(),
             compact_side_open: false,
             forced: states::Forced::Off,

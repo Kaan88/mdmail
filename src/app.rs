@@ -624,14 +624,14 @@ pub fn account_info(st: &Shared) -> settings::Account {
 /// A settings page as shown: its tabs, title and rows. `query` non-empty: search results across
 /// the pages. The server-backed pages (`server_settings`) are bound to the signed-in account
 /// first, so another account's out-of-office data, identities and masked addresses never show.
-pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv: &server_settings::Shared, tab: &str, query: &str, advanced: bool) -> (Vec<crate::ui_types::SettingTab>, String, Vec<crate::ui_types::SettingRow>) {
+pub fn settings_page(p: &settings::Settings, conf: &ai::Config, st: &Shared, srv: &server_settings::Shared, tab: &str, query: &str) -> (Vec<crate::ui_types::SettingTab>, String, Vec<crate::ui_types::SettingRow>) {
     let client = st.lock().unwrap().clone();
     server_settings::set_account(srv, &client.as_ref().map(|c| c.state_key()).unwrap_or_default());
     if let Some(c) = &client { server_settings::claim_client(srv, c); }
     let acc = account_info(st);
-    let tabs = p.tab_models(advanced);
+    let tabs = p.tab_models();
     if !query.trim().is_empty() {
-        return (tabs, format!("Search: {query}"), p.search(query.trim(), conf, &acc, advanced));
+        return (tabs, format!("Search: {query}"), p.search(query.trim(), conf, &acc));
     }
     let rows = p.rows_with(tab, conf, &acc, &mut |part, rows| with_server_rows(p, srv, part, rows));
     (tabs, p.title(tab), rows)

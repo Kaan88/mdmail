@@ -165,14 +165,13 @@ pub struct Lines {
 /// Keys whose value lives in the assistant's file or the keystore (`Settings::set` saves
 /// `ai::Config` for them): never changed from a page built without the keystore.
 pub fn needs_store(key: &str) -> bool {
-    key.starts_with("ai.") || matches!(key, "admin.key" | "desktop.renderMode")
+    key.starts_with("ai.") || key == "admin.key"
 }
 
 /// Keys whose change reaches Windows (`desktop::setting_changed`).
 pub fn needs_system(key: &str) -> bool { key == "desktop.startAtLogin" }
 
-/// The pages shown: Troubleshooting only with advanced settings, the AI and admin pages only
-/// with the keystore.
+/// The pages shown: the AI and admin pages only with the keystore.
 pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
     all.into_iter().filter(|t| store || !matches!(t.id.as_str(), "ai" | "admin")).collect()
 }
@@ -436,9 +435,9 @@ pub struct Page {
 impl Page {
     pub fn new(store: bool, account: settings::Account) -> Page {
         let s = Settings::load();
-        let mut tabs = shown_tabs(s.tab_models(s.bool("showAdvancedSettings", false)), store);
+        let mut tabs = shown_tabs(s.tab_models(), store);
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
-            tabs = s.tab_models(s.bool("showAdvancedSettings", false));
+            tabs = s.tab_models();
             tabs.retain(|tab| tab.id != "admin");
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
@@ -826,7 +825,6 @@ impl Page {
             self.form.show_as_layouts(id, vec![
                 LayoutPreview::new("Split pane", &[1.0, 1.6, 2.2], Some(2)),
                 LayoutPreview::new("Focused list", &[1.0, 3.8], Some(1)),
-                LayoutPreview::new("Reading pane at bottom", &[1.0, 3.8], Some(1)),
             ]);
         }
     }
@@ -2102,7 +2100,7 @@ mod tests {
         let ids = |v: Vec<SettingTab>| v.into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(shown_tabs(all.clone(), false)), ["general", "desktop"]);
         assert_eq!(ids(shown_tabs(all, true)), ["general", "ai", "admin", "desktop"]);
-        assert!(needs_store("ai.key") && needs_store("admin.key") && needs_store("desktop.renderMode"));
+        assert!(needs_store("ai.key") && needs_store("admin.key"));
         assert!(!needs_store("desktop.closeToTray") && !needs_store(crate::notify::PREVIEW_KEY));
         assert!(needs_system("desktop.startAtLogin") && !needs_system("desktop.closeToTray"));
     }
@@ -2444,8 +2442,6 @@ b@x.org
         let s = Settings::with_prefs(Default::default());
         let t = SettingRow { key: "desktop.closeToTray".into(), ..Default::default() };
         assert_eq!(stored_value(&s, &t, &FormValue::Bool(false)), json!(false));
-        let rm = SettingRow { key: "desktop.renderMode".into(), ..Default::default() };
-        assert_eq!(stored_value(&s, &rm, &FormValue::Choice(1)), json!(2));
         assert_eq!(stored_value(&s, &t, &FormValue::Text("x".into())), json!("x"));
     }
 

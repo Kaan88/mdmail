@@ -1106,8 +1106,10 @@ pub fn export_cards() -> Vec<Value> { crate::contacts::shown_cards() }
 const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
 const PRINCIPAL_PROPS: [&str; 7] = ["id", "type", "name", "description", "email", "timeZone", "accounts"];
 
+/// The server's directory is offered when it has the principals capability. (The
+/// `showContactsDirectory` switch is gone; a saved value is ignored.)
 pub fn directory_enabled() -> bool {
-    S.with(|s| s.borrow().has_principals) && crate::settings::bool_pref("showContactsDirectory", true)
+    S.with(|s| s.borrow().has_principals)
 }
 
 pub fn set_has_principals(on: bool) { S.with(|s| s.borrow_mut().has_principals = on); }

@@ -817,7 +817,7 @@ pub fn eml_preview(m: &Value) -> Shown {
 }
 
 fn files_allow_remote() -> bool {
-    crate::trust::loads_on_open(crate::trust::policy(&crate::settings::snapshot(), false), false)
+    crate::trust::loads_on_open(crate::trust::policy(&crate::settings::snapshot()), false)
 }
 
 fn binary_text(bytes: &[u8], mime: &str) -> bool {

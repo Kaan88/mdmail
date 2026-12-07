@@ -34,20 +34,221 @@ fn shown_keys() -> Vec<(String, String, String)> {
     v
 }
 
+// ---------------- a shown row must have a reader that does something with its value ----------------
+
+/// `src` with comments and `#[cfg(test)]` items taken out, so that only code that runs in the
+/// program is left (string contents stay: they are the keys).
+fn strip_code(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+            while i < c.len() && c[i] != '\n' { i += 1; }
+            continue;
+        }
+        if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+            let mut depth = 0;
+            while i < c.len() {
+                if c[i] == '/' && c.get(i + 1) == Some(&'*') { depth += 1; i += 2; }
+                else if c[i] == '*' && c.get(i + 1) == Some(&'/') { depth -= 1; i += 2; if depth == 0 { break; } }
+                else { i += 1; }
+            }
+            continue;
+        }
+        if c[i] == '#' && c[i..].iter().take(12).collect::<String>() == "#[cfg(test)]" {
+            i = skip_item(&c, i + 12);
+            continue;
+        }
+        let end = literal_end(&c, i).unwrap_or(i + 1);
+        out.extend(&c[i..end]);
+        i = end;
+    }
+    out
+}
+
+/// Where the string or character literal that starts at `i` ends, if one starts there.
+fn literal_end(c: &[char], i: usize) -> Option<usize> {
+    // `j` is on the opening quote of a string closed by a quote and `hashes` hashes
+    let quoted = |j: usize, hashes: usize| -> usize {
+        let mut j = j + 1;
+        while j < c.len() {
+            if hashes == 0 && c[j] == '\\' { j += 2; continue; }
+            if c[j] == '"' && (0..hashes).all(|h| c.get(j + 1 + h) == Some(&'#')) { return j + 1 + hashes; }
+            j += 1;
+        }
+        c.len()
+    };
+    let starts_word = i == 0 || !(c[i - 1].is_alphanumeric() || c[i - 1] == '_');
+    match c[i] {
+        '"' => Some(quoted(i, 0)),
+        'r' | 'b' if starts_word => {
+            let mut j = i;
+            if c[j] == 'b' { j += 1; }
+            if c.get(j) == Some(&'"') && j > i { return Some(quoted(j, 0)); }
+            if c.get(j) != Some(&'r') { return None; }
+            j += 1;
+            let hashes = c[j..].iter().take_while(|x| **x == '#').count();
+            (c.get(j + hashes) == Some(&'"')).then(|| quoted(j + hashes, hashes))
+        }
+        '\'' => {
+            if c.get(i + 1) == Some(&'\\') {
+                let mut j = i + 2;
+                while j < c.len() && c[j] != '\'' { j += 1; }
+                Some((j + 1).min(c.len()))
+            } else if c.get(i + 2) == Some(&'\'') { Some(i + 3) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// The end of the item that follows an attribute, from `i`: its `;`, or the `}` that closes its body.
+fn skip_item(c: &[char], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < c.len() {
+        if let Some(end) = literal_end(c, i) { i = end; continue; }
+        if c[i] == '/' && c.get(i + 1) == Some(&'/') { while i < c.len() && c[i] != '\n' { i += 1; } continue; }
+        match c[i] {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => { depth = depth.saturating_sub(1); if depth == 0 && c[i] == '}' { return i + 1; } }
+            ';' if depth == 0 => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    c.len()
+}
+
+/// The program's code (no tests), by path under `src`. The pages that list the rows and the syncs
+/// that copy them are left out: they show or carry a value, they do not use it.
+fn production_code() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() { walk(&p, root, out); continue; }
+            let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            let lists_or_copies = matches!(rel.as_str(), "settings.rs" | "settings_sync.rs" | "ui/settings_page.rs") || rel.starts_with("device_sync/");
+            let test_file = name.ends_with("_tests.rs") || name == "tests.rs";
+            if p.extension().is_some_and(|x| x == "rs") && !lists_or_copies && !test_file {
+                out.push((rel, strip_code(&std::fs::read_to_string(&p).unwrap_or_default())));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut v = vec![];
+    walk(&root, &root, &mut v);
+    v
+}
+
+/// Calls that take a setting's value out of the preferences.
+const READ_CALLS: [&str; 16] = [".bool(", ".str(", ".int(", "flag(", "bool_pref(", "str_pref(", "int_pref(", "flag_pref(",
+    "get_bool(", "get_str(", "get_int(", "default_bool(", ".get(", "toggle(", "num(", "pref("];
+
+/// `ident` as a whole word in `line`.
+fn has_word(line: &str, ident: &str) -> bool {
+    line.match_indices(ident).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + ident.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_') && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// Whether `line` takes the value of `key` from the preferences: the key in quotes (or the name
+/// of a constant that holds it) given to one of [`READ_CALLS`], or used as an index. A line that
+/// only lists the key (a table of names and defaults, `json!({"key": ..})`, a label) is not one.
+fn reads_key(line: &str, key: &str, constants: &[String]) -> bool {
+    let quoted = format!("\"{key}\"");
+    let named = line.contains(&quoted) || constants.iter().any(|c| has_word(line, c) && !line.contains(&format!("const {c}")));
+    named && (READ_CALLS.iter().any(|c| line.contains(c)) || line.contains(&format!("[{quoted}]")) || constants.iter().any(|c| line.contains(&format!("[{c}]"))))
+}
+
+/// Settings read through a function of the preferences code that has no literal at its readers:
+/// the row's key and the helper (see `settings::mail_layout` and `settings::inbox_type`).
+const READ_THROUGH: [(&str, &str); 2] = [("mailLayout", "mail_layout_pref"), ("mvInboxType", "inbox_type")];
+
+/// Rows of Settings > Files: the field of `files_view::FilesSettings` whose value the row sets.
+/// The Files page must use that field when it lists, draws or sorts.
+const FILES_FIELDS: [(&str, &str); 7] = [("defaultViewMode", "grid"), ("showIcons", "show_icons"), ("coloredIcons", "colored_icons"),
+    ("defaultSortKey", "sort_key"), ("defaultSortDir", "sort_dir"), ("showHiddenFiles", "show_hidden"), ("showThumbnails", "show_thumbnails")];
+
+/// Rows that are shown, are saved and come back, and are known not to act yet. Each is a gap in
+/// GAPS.md; `a_known_gap_is_still_a_gap` fails when one starts to act, so the entry goes.
+const KNOWN_GAPS: [&str; 1] = ["files:showIcons"];
+
+/// Why `key` has no reader, or `None` when something uses its value.
+fn unread_reason(code: &[(String, String)], key: &str) -> Option<String> {
+    let (head, tail) = (key.split([':', '.']).next().unwrap_or(key), key.split_once(':').map_or("", |s| s.1));
+    // rows that edit one part of a stored list
+    let key = match head { "workday" => "calendarWorkingDays", "hoverAction" => "hoverActions", _ => key };
+    if key == crate::settings_sync::DISABLED_KEY { return None; }
+    if head == "files" {
+        let field = FILES_FIELDS.iter().find(|f| f.0 == tail).map(|f| f.1)?;
+        let used = code.iter().any(|(rel, text)| rel != "files_view.rs" && text.contains(&format!(".{field}")));
+        return (!used).then(|| format!("nothing outside files_view.rs uses FilesSettings::{field}"));
+    }
+    // a dotted or prefixed key belongs to a page mdmail builds (desktop, assistant, backup, ...)
+    // that reads it by the prefix; its buttons are checked by `every_button_row_has_an_action`
+    if key.contains(['.', ':']) { return None; }
+    let constants: Vec<String> = code.iter().flat_map(|(_, text)| text.lines().filter_map(|l| {
+        let l = l.trim();
+        let rest = l.strip_prefix("pub(crate) const ").or_else(|| l.strip_prefix("pub const ")).or_else(|| l.strip_prefix("const "))?;
+        let (name, value) = rest.split_once(": &str = ")?;
+        (value.trim_end_matches(';').trim() == format!("\"{key}\"")).then(|| name.to_string())
+    })).collect();
+    let helper = READ_THROUGH.iter().find(|r| r.0 == key).map(|r| r.1);
+    let read = code.iter().any(|(_, text)| text.lines().any(|l| reads_key(l, key, &constants) || helper.is_some_and(|h| has_word(l, h))));
+    (!read).then(|| "no code reads its value (it is only listed, defaulted or saved)".to_string())
+}
+
 #[test]
 fn every_shown_row_is_read_somewhere() {
-    let src = sources();
+    let code = production_code();
     let mut unread = vec![];
     for (tab, key, label) in shown_keys() {
-        // rows the page builds from several keys or with a prefix are read by their prefix
-        let head = key.split([':', '.']).next().unwrap_or(&key).to_string();
-        // rows that edit one part of a stored list
-        let key = match head.as_str() { "workday" => "calendarWorkingDays".to_string(), "hoverAction" => "hoverActions".to_string(), _ => key };
-        if key == crate::settings_sync::DISABLED_KEY { continue; }
-        let quoted = [format!("\"{key}\""), format!("\"{head}:"), format!("\"{head}.")];
-        if !quoted.iter().any(|q| src.contains(q.as_str())) { unread.push(format!("{tab}: {key} ({label})")); }
+        if KNOWN_GAPS.contains(&key.as_str()) { continue; }
+        if let Some(why) = unread_reason(&code, &key) { unread.push(format!("{tab}: {key} ({label}): {why}")); }
     }
-    assert!(unread.is_empty(), "rows shown that nothing reads (wire them or add them to NOT_APPLICABLE):\n{}", unread.join("\n"));
+    assert!(unread.is_empty(), "rows shown that nothing acts on (wire them, or remove them from the schema and add the key to settings::removed_key):\n{}", unread.join("\n"));
+}
+
+#[test]
+fn a_known_gap_is_still_a_gap() {
+    let code = production_code();
+    let shown: Vec<String> = shown_keys().into_iter().map(|k| k.1).collect();
+    for key in KNOWN_GAPS {
+        assert!(shown.iter().any(|k| k == key), "{key} is not shown any more: take it out of KNOWN_GAPS");
+        assert!(unread_reason(&code, key).is_some(), "{key} acts now: take it out of KNOWN_GAPS and out of GAPS.md");
+    }
+}
+
+#[test]
+fn the_check_tells_a_reader_from_a_listing() {
+    let code = |src: &str| vec![("x.rs".to_string(), strip_code(src))];
+    // the reader of a row is a call that takes its value
+    assert!(reads_key(r#"let on = p.bool("underlineLinks", false);"#, "underlineLinks", &[]));
+    assert!(reads_key(r#"settings::str_pref("mailLayout", "split") == "focus""#, "mailLayout", &[]));
+    assert!(reads_key(r#"let v = prefs["accent"].as_str();"#, "accent", &[]));
+    assert!(reads_key("settings::str_pref(POLICY_KEY, \"ask\")", "externalContentPolicy", &["POLICY_KEY".into()]));
+    // a table of names and defaults, a serialized value and a label are not
+    assert!(!reads_key(r#"("focusRing", "off"), ("focusAlwaysVisible", "false"),"#, "focusRing", &[]));
+    assert!(!reads_key(r#"json!({"renderMode": self.render_mode, "remoteImages": self.remote_images});"#, "renderMode", &[]));
+    assert!(!reads_key(r#"if let Some(id) = id_of(&self.rows, "mailLayout") {"#, "mailLayout", &[]));
+    assert!(!reads_key("pub const POLICY_KEY: &str = \"externalContentPolicy\";", "externalContentPolicy", &["POLICY_KEY".into()]));
+    // comments and tests are not code
+    let c = code("// p.bool(\"onlyInAComment\", true)\nfn f() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let _ = \"}\"; p.bool(\"onlyInATest\", true); }\n}\nfn g() { p.bool(\"real\", true); }\n");
+    assert!(!c[0].1.contains("onlyInAComment") && !c[0].1.contains("onlyInATest"), "{}", c[0].1);
+    assert!(c[0].1.contains("\"real\""));
+    // a key that nothing but a listing and a test mention has no reader
+    let listed = code("pub const TABLE: &[(&str, &str)] = &[(\"ghostKey\", \"off\")];\n#[cfg(test)]\nfn t() { assert_eq!(s.str(\"ghostKey\", \"\"), \"off\"); }\n");
+    assert!(unread_reason(&listed, "ghostKey").is_some());
+    let used = code("fn f(p: &P) -> bool { p.bool(\"ghostKey\", false) }\n");
+    assert!(unread_reason(&used, "ghostKey").is_none());
+    // a row read through a constant
+    let through = code("pub const GHOST: &str = \"ghostKey\";\nfn f() { let _ = str_pref(GHOST, \"\"); }\n");
+    assert!(unread_reason(&through, "ghostKey").is_none());
+    let only_defined = code("pub const GHOST: &str = \"ghostKey\";\n");
+    assert!(unread_reason(&only_defined, "ghostKey").is_some());
 }
 
 #[test]
@@ -468,4 +669,98 @@ fn every_calendar_view_row_changes_the_calendar_page() {
         }
     }
     assert!(dead.is_empty(), "Settings > Calendar rows that do not change the calendar page:\n{}", dead.join("\n"));
+}
+
+// ---------------- settings that did nothing are gone, and old data that holds them still loads ----------------
+
+fn schema_text() -> String { include_str!("../ui/settings-schema.json").to_string() }
+
+#[test]
+fn removed_settings_have_no_row_no_default_and_no_sync() {
+    let schema = schema_text();
+    let s = Settings::with_prefs(Map::new());
+    let shown: Vec<String> = settings::PAGES.iter().flat_map(|p| page_rows(&s, p.id)).map(|r| r.key).collect();
+    for key in settings::REMOVED_KEYS {
+        assert!(!schema.contains(&format!("\"key\": \"{key}\"")), "{key} is still a schema row");
+        assert!(!shown.iter().any(|k| k == key), "{key} is shown");
+        assert!(!crate::a11y::DEFAULTS.iter().any(|d| d.0 == key), "{key} is still an accessibility default");
+        assert!(!crate::settings_sync::is_synced(key), "{key} still syncs");
+        assert!(!crate::settings_sync::is_preference(key), "{key} is still a known preference of the sync");
+        assert!(!crate::a11y::reset_keys().contains(&key), "{key} is still reset by Reset accessibility settings");
+    }
+    // what stays: the interface layout's Mountain View value (the unread-first Inbox), the spelling
+    // control that the proofreading row stands for, and the Files object
+    assert!(schema.contains("Check spelling and grammar while I type"), "the row that stands for the spelling control");
+    assert!(shown.iter().any(|k| k == "spellCheck"));
+    assert!(!settings::removed_key("interfaceLayout") && !settings::removed_key("proofreading") && !settings::removed_key("filesSettings"));
+    // the dead heading and the cut layout
+    assert!(!schema.contains("Shared with me"));
+    assert!(!schema.contains("Reading pane at bottom") && !schema.contains("\"horizontal\""));
+    let layout = row_on(&s, "appearance", "mailLayout");
+    assert_eq!(layout.options, ["Split pane", "Focused list"]);
+}
+
+#[test]
+fn a_saved_bottom_reading_pane_is_split_pane() {
+    let mut p = Map::new();
+    p.insert("mailLayout".into(), json!("horizontal"));
+    assert_eq!(settings::mail_layout(&p), "split");
+    let s = Settings::with_prefs(p);
+    let r = row_on(&s, "appearance", "mailLayout");
+    assert_eq!(r.options[r.index as usize], "Split pane");
+    p = Map::new();
+    p.insert("mailLayout".into(), json!("focus"));
+    assert_eq!(settings::mail_layout(&p), "focus");
+    assert_eq!(settings::mail_layout(&Map::new()), "split");
+    // the profile's own file: read as Split pane, and everything else in it is kept as it was
+    let scope = settings::CacheScope::new();
+    std::fs::write(scope.file(), json!({"mailLayout": "horizontal", "theme": "light", "focusRing": "thick", "debugMode": true}).to_string()).unwrap();
+    let loaded = Settings::load();
+    assert_eq!(loaded.str("mailLayout", ""), "split");
+    assert_eq!(settings::mail_layout_pref(), "split");
+    assert_eq!(loaded.str("theme", ""), "light");
+    assert_eq!(loaded.prefs["focusRing"], json!("thick"), "an old key is left in the file, not read");
+    // a backup
+    for v in [json!({"app": "mdmail", "settings": {"mailLayout": "horizontal"}}), json!({"mailLayout": "horizontal", "theme": "dark"})] {
+        let mut other = Settings::with_prefs(Map::new());
+        other.import(&v).unwrap();
+        assert_eq!(other.str("mailLayout", ""), "split");
+    }
+}
+
+#[test]
+fn a_backup_that_holds_removed_settings_imports_without_them() {
+    let mut old = Map::new();
+    for key in settings::REMOVED_KEYS { old.insert(key.to_string(), json!(true)); }
+    old.insert("theme".into(), json!("light"));
+    old.insert("interfaceLayout".into(), json!("mountain-view"));
+    old.insert("explicitSettings".into(), json!(["theme", "focusRing", "debugMode"]));
+    for backup in [json!({"app": "mdmail", "version": 1, "settings": old}), Value::Object(old.clone())] {
+        let mut s = Settings::with_prefs(Map::new());
+        let summary = s.import_backup_for(&backup, None).expect("loads without error");
+        assert!(summary.applied);
+        assert!(summary.message().contains(&format!("{} retired settings skipped", settings::REMOVED_KEYS.len())), "{}", summary.message());
+        for key in settings::REMOVED_KEYS { assert!(!s.prefs.contains_key(key), "{key} was taken"); }
+        assert_eq!(s.str("theme", ""), "light");
+        assert_eq!(s.prefs["explicitSettings"], json!(["theme"]));
+        // the one that still means something is kept, and does what it did
+        assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
+        // and what is exported is without them
+        let exported = s.export();
+        for key in settings::REMOVED_KEYS { assert!(exported["settings"].get(key).is_none(), "{key} was exported"); }
+    }
+    // a file of nothing else is still a backup, and imports nothing
+    let mut s = Settings::with_prefs(Map::new());
+    let only = s.import_backup_for(&json!({"focusRing": "thick", "uiStyle": "nordic"}), None).expect("a flat file of old keys is not an error");
+    assert!(!only.applied && only.message().contains("2 retired settings skipped"), "{}", only.message());
+    assert!(s.prefs.is_empty());
+    // a settings file that holds them loads, and a save keeps what else it has
+    let scope = settings::CacheScope::new();
+    std::fs::write(scope.file(), json!({"focusRing": "thick", "proInterface": true, "theme": "warm"}).to_string()).unwrap();
+    let mut loaded = Settings::load();
+    assert_eq!(loaded.str("theme", ""), "warm");
+    loaded.remember("density", json!("compact"));
+    let disk: Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(scope.file()).unwrap()).unwrap();
+    assert_eq!(disk["theme"], json!("warm"));
+    assert_eq!(disk["density"], json!("compact"));
 }

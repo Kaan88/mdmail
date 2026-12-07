@@ -70,8 +70,8 @@ fn part_key(gen: &str, i: usize) -> String { format!("{NS}.part.{gen}.{i}") }
 /// switch them on this computer.
 const DENY: &[&str] = &[
     // the switch, device state
-    DISABLED_KEY, "proInterface", "doNotDisturb",
-    "vacationCalendarBlocks", "pinnedFolders", "subAddressTags", "replyDockShare", "explicitSettings", "debugMode",
+    DISABLED_KEY, "doNotDisturb",
+    "pinnedFolders", "subAddressTags", "replyDockShare", "explicitSettings",
     // the calendar's view (Bulwark keeps viewMode in the device's calendar-storage)
     "calendarViewMode", "protocolOpenMode", "notificationMutes",
     // sends data somewhere, or tells senders something
@@ -113,7 +113,9 @@ enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static 
 const EXTRA: &[(&str, &str)] = &[
     ("theme", "oneof"), ("hoverActions", "hover"), ("hoverActionsMode", "oneof"), ("hoverActionsCorner", "oneof"),
     ("calendarWorkingDays", "days"), ("calendarDayStartHour", "oneof"),
-    ("showAdvancedSettings", "bool"), ("showAccountDot", "bool"),
+    ("showAccountDot", "bool"),
+    // no row; only its Mountain View value still means something (`settings::inbox_type`)
+    (crate::settings::INTERFACE_LAYOUT, "text"),
     ("calendarNarrowWeekAllDays", "bool"), ("spellCheck", "bool"),
     ("birthdayCalendarColor", "text"),
     ("defaultReplyMode", "oneof"), ("hideAccountSwitcher", "bool"),
@@ -1722,7 +1724,7 @@ mod tests {
         let v = validate(&obj(json!({
             "theme": "dark", "density": "compact", "showPreview": false, "firstDayOfWeek": 0, "retentionTrashDays": 30,
             "calendarWorkingDays": [1, 2, 3], "hoverActions": ["delete", "star"], "subAddressDelimiter": "-",
-            "fontSize": "large", "mailTextScale": 1.25, "reduceTransparency": "system", "showRowActionButton": null,
+            "fontSize": "large", "mailTextScale": 1.25, "underlineLinks": true, "showRowActionButton": null,
             // never applied, whatever a server copy says (the plugin keys are an older mdmail's)
             "enabledPlugins": ["evil"], "pluginBindings": {"evil": "C:/x.dll|h"}, "pluginGrants": {"evil": ["net"]}, "plugin:evil": true,
             "settingsSyncDisabled": true, "trustedSenders": ["a@example.test"], "externalContentPolicy": "allow",
@@ -1733,7 +1735,7 @@ mod tests {
             "accounts": [], "windowState": {}, "unknownThing": 1,
         })));
         for k in ["theme", "density", "showPreview", "firstDayOfWeek", "retentionTrashDays", "calendarWorkingDays", "hoverActions",
-            "subAddressDelimiter", "fontSize", "mailTextScale", "reduceTransparency", "showRowActionButton"] {
+            "subAddressDelimiter", "fontSize", "mailTextScale", "underlineLinks", "showRowActionButton"] {
             assert!(v.contains_key(k), "{k} dropped");
         }
         assert_eq!(v.len(), 12, "{v:?}");
@@ -1761,11 +1763,33 @@ mod tests {
     }
 
     #[test]
+    fn removed_settings_in_a_copy_are_ignored_and_never_published() {
+        let mut copy = Map::new();
+        for key in crate::settings::REMOVED_KEYS { copy.insert(key.to_string(), json!("on")); }
+        copy.insert("theme".into(), json!("dark"));
+        // a copy another device wrote with them: only the live setting is taken
+        assert_eq!(validate(&copy), obj(json!({"theme": "dark"})));
+        let mut prefs = obj(json!({"density": "compact", "focusRing": "thick", "proInterface": true}));
+        let (changed, _) = merge(&mut prefs, &copy, &mut Map::new(), &mut Map::new(), 0, "acct", "owner", false);
+        assert_eq!(changed, ["theme"]);
+        assert_eq!(prefs["focusRing"], json!("thick"), "the local value is left alone");
+        assert!(!prefs.contains_key("uiStyle"));
+        // what this device holds of them is never carried to the account, nor kept pending
+        for key in crate::settings::REMOVED_KEYS {
+            assert!(!is_synced(key) && !journal_key(key), "{key}");
+            assert!(!blob_for(&obj(json!({key: "on"})), "acct", "owner").contains_key(key), "{key} pushed");
+        }
+        // the Mountain View interface layout still travels: it decides the unread-first Inbox
+        assert!(is_synced(crate::settings::INTERFACE_LAYOUT));
+        assert!(!is_synced("mailLayoutHorizontal"));
+    }
+
+    #[test]
     fn wrong_types_and_oversized_values_are_dropped() {
         let v = validate(&obj(json!({
             "showPreview": "yes", "theme": "neon", "density": 3, "firstDayOfWeek": "x", "retentionTrashDays": 99999,
             "calendarWorkingDays": [1, 9], "hoverActions": ["delete", "rm -rf"], "subAddressDelimiter": "ab",
-            "timeZone": "z".repeat(MAX_TEXT_CHARS + 1), "folderIcons": [1],
+            "accentCustom": "z".repeat(MAX_TEXT_CHARS + 1), "folderIcons": [1],
             "emailKeywords": (0..MAX_ITEMS + 1).map(|i| json!(i)).collect::<Vec<_>>(), "toastDuration": 10,
         })));
         assert_eq!(v, obj(json!({"toastDuration": 10})));

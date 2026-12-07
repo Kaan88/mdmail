@@ -54,11 +54,6 @@
      "desc": ""
     },
     {
-     "kind": "section",
-     "label": "Shared with me",
-     "desc": "Group and shared accounts you can manage. Select one to edit its filters, vacation responder, calendars, and contacts."
-    },
-    {
      "kind": "info",
      "label": "Your name",
      "desc": "People see this name next to your address when you send them mail.",
@@ -296,24 +291,6 @@
    "rows": [
     {
      "kind": "section",
-     "label": "Getting started",
-     "desc": ""
-    },
-    {
-     "kind": "info",
-     "label": "Introductory tour",
-     "desc": "Replay the guided walkthrough of the interface",
-     "key": ""
-    },
-    {
-     "kind": "toggle",
-     "label": "Show on new devices",
-     "desc": "Replay the welcome banner and tour the first time you sign in on a new device, even if you've already completed them elsewhere",
-     "key": "showOnboardingOnNewDevices",
-     "default": false
-    },
-    {
-     "kind": "section",
      "label": "Language, region & time",
      "desc": "Language, date format, time format, and other regional preferences"
     },
@@ -385,13 +362,6 @@
       ]
      ],
      "default": "24h"
-    },
-    {
-     "kind": "info",
-     "label": "Time zone",
-     "desc": "Show the times of mail and appointments in this time zone. If you don't choose one, your computer's time zone is used.",
-     "key": "timeZone",
-     "default": "auto"
     },
     {
      "kind": "select",
@@ -481,23 +451,6 @@
      ]
     },
     {
-     "kind": "select",
-     "label": "Style",
-     "desc": "Bento puts every panel on its own tile with summary tiles above your mail. Nordic keeps one calm surface with pill buttons and round avatars.",
-     "key": "uiStyle",
-     "default": "bento",
-     "options": [
-      [
-       "bento",
-       "Bento"
-      ],
-      [
-       "nordic",
-       "Nordic"
-      ]
-     ]
-    },
-    {
      "kind": "section",
      "label": "Text & motion",
      "desc": ""
@@ -545,23 +498,6 @@
     },
     {
      "kind": "select",
-     "label": "Interface layout",
-     "desc": "Where search, navigation and toolbars sit",
-     "key": "interfaceLayout",
-     "options": [
-      [
-       "default",
-       "Default"
-      ],
-      [
-       "mountain-view",
-       "Search bar on top"
-      ]
-     ],
-     "default": "default"
-    },
-    {
-     "kind": "select",
      "label": "Mail layout",
      "desc": "Where the message list and the open message go on the screen.",
      "key": "mailLayout",
@@ -573,10 +509,6 @@
       [
        "focus",
        "Focused list"
-      ],
-      [
-       "horizontal",
-       "Reading pane at bottom"
       ]
      ],
      "default": "split"
@@ -611,20 +543,6 @@
      "desc": ""
     },
     {
-     "kind": "select",
-     "label": "Compose button",
-     "desc": "Where the Compose button sits on a computer. Phones always show it over the message list.",
-     "key": "composePlacement",
-     "options": []
-    },
-    {
-     "kind": "toggle",
-     "label": "Account switcher at the top of the sidebar",
-     "desc": "Show the account switcher above the folders. Turn this off to switch accounts with your avatar on the navigation rail.",
-     "key": "sidebarAccountSwitcher",
-     "default": true
-    },
-    {
      "kind": "toggle",
      "label": "Colourful sidebar icons",
      "desc": "Give folder and tag icons colors (blue Inbox, red Spam, green Sent and so on). Turn this off for gray icons.",
@@ -643,13 +561,6 @@
      "label": "Show account header in sidebar",
      "desc": "Show the account name and avatar at the top of the sidebar. When off, switch accounts from the avatar on the navigation rail.",
      "key": "sidebarAccountHead",
-     "default": false
-    },
-    {
-     "kind": "toggle",
-     "label": "Show account avatars on the navigation rail",
-     "desc": "Display individual account circles at the bottom of the navigation rail for quick switching, with a sign-out button below.",
-     "key": "showRailAccountList",
      "default": false
     },
     {
@@ -694,32 +605,8 @@
     },
     {
      "kind": "section",
-     "label": "Experimental",
-     "desc": ""
-    },
-    {
-     "kind": "toggle",
-     "label": "Pro interface (experimental)",
-     "desc": "Desktop-only power-user layout with multi-tab message browsing and cross-account workflows. The standard interface is unaffected; you can switch back at any time.",
-     "key": "proInterface",
-     "default": false
-    },
-    {
-     "kind": "section",
      "label": "Provided by your administrator",
      "desc": "These apps are set up for everyone and cannot be changed."
-    },
-    {
-     "kind": "section",
-     "label": "Sidebar apps",
-     "desc": "Manage custom apps and links in your sidebar"
-    },
-    {
-     "kind": "toggle",
-     "label": "Keep apps loaded",
-     "desc": "Keep inline apps running in the background when switching between them to avoid reloading",
-     "key": "keepAppsLoaded",
-     "default": false
     }
    ]
   },
@@ -861,55 +748,9 @@
      "key": ""
     },
     {
-     "kind": "select",
-     "label": "Focus outline",
-     "desc": "The outline around the button, link or field the keyboard is on.",
-     "key": "focusRing",
-     "options": [
-      [
-       "off",
-       "Off"
-      ],
-      [
-       "normal",
-       "Normal"
-      ],
-      [
-       "thick",
-       "Thick"
-      ],
-      [
-       "extra",
-       "Extra thick"
-      ]
-     ],
-     "default": "off"
-    },
-    {
      "kind": "section",
      "label": "Pointer and touch",
      "desc": ""
-    },
-    {
-     "kind": "select",
-     "label": "Large targets",
-     "desc": "Makes buttons, checkboxes and other controls at least 44 pixels. System turns this on for touch screens.",
-     "key": "largeTargets",
-     "default": "system",
-     "options": [
-      [
-       "system",
-       "System"
-      ],
-      [
-       "on",
-       "On"
-      ],
-      [
-       "off",
-       "Off"
-      ]
-     ]
     },
     {
      "kind": "toggle",
@@ -1060,13 +901,6 @@
      "desc": ""
     },
     {
-     "kind": "toggle",
-     "label": "Visual alerts",
-     "desc": "Flashes the window title slowly when new mail or a reminder arrives, and keeps reminders on screen until you close them.",
-     "key": "visualAlerts",
-     "default": false
-    },
-    {
      "kind": "select",
      "label": "Unread counts",
      "desc": "How folders and the navigation bar show unread mail.",
@@ -1152,13 +986,6 @@
      "default": true
     },
     {
-     "kind": "toggle",
-     "label": "Show the list as columns",
-     "desc": "Draw one-line rows as a table with From, Subject, Date and Size columns under a header.",
-     "key": "listColumns",
-     "default": false
-    },
-    {
      "kind": "select",
      "label": "Inbox type",
      "desc": "Unread first shows your newest unread messages in a section above the rest of the inbox",
@@ -1215,72 +1042,6 @@
      "kind": "section",
      "label": "Quick actions",
      "desc": ""
-    },
-    {
-     "kind": "select",
-     "label": "Swipe right action (mobile)",
-     "desc": "On touch devices, the action performed when you swipe a message to the right in the list.",
-     "key": "swipeRightAction",
-     "options": [
-      [
-       "none",
-       "None"
-      ],
-      [
-       "archive",
-       "Archive"
-      ],
-      [
-       "delete",
-       "Delete"
-      ],
-      [
-       "markRead",
-       "Toggle read"
-      ],
-      [
-       "star",
-       "Star / Unstar"
-      ],
-      [
-       "spam",
-       "Report spam"
-      ]
-     ],
-     "default": "archive"
-    },
-    {
-     "kind": "select",
-     "label": "Swipe left action (mobile)",
-     "desc": "On touch devices, the action performed when you swipe a message to the left in the list.",
-     "key": "swipeLeftAction",
-     "options": [
-      [
-       "none",
-       "None"
-      ],
-      [
-       "archive",
-       "Archive"
-      ],
-      [
-       "delete",
-       "Delete"
-      ],
-      [
-       "markRead",
-       "Toggle read"
-      ],
-      [
-       "star",
-       "Star / Unstar"
-      ],
-      [
-       "spam",
-       "Report spam"
-      ]
-     ],
-     "default": "delete"
     },
     {
      "kind": "section",
@@ -1426,13 +1187,6 @@
        "Custom"
       ]
      ]
-    },
-    {
-     "kind": "toggle",
-     "label": "Apply to all folders",
-     "desc": "When off, the order applies to the Inbox only; other folders stay chronological.",
-     "key": "messageListOrderScope",
-     "default": "inbox"
     }
    ]
   },
@@ -1591,13 +1345,6 @@
      "desc": "While you write, a faint suggestion completes \"Hi\" with the recipients' names and \"Kind regards\" with your name. Press Tab to take it. It is worked out on this device from your recipients and the mail you sent; nothing is sent anywhere.",
      "key": "smartGreetingsEnabled",
      "default": true
-    },
-    {
-     "kind": "toggle",
-     "label": "Right-to-left editing support",
-     "desc": "Adds a direction button to the composer toolbar so you can set paragraphs left-to-right or right-to-left",
-     "key": "rtlEditingSupport",
-     "default": false
     },
     {
      "kind": "section",
@@ -2085,13 +1832,6 @@
      "default": false
     },
     {
-     "kind": "toggle",
-     "label": "Show the directory",
-     "desc": "List the accounts and groups on your mail server under Directory in Contacts",
-     "key": "showContactsDirectory",
-     "default": true
-    },
-    {
      "kind": "info",
      "label": "Import contacts",
      "desc": "Import contacts from a vCard (.vcf) file",
@@ -2288,26 +2028,6 @@
    "group": "bottom",
    "icon": "",
    "rows": []
-  },
-  {
-   "id": "troubleshooting",
-   "label": "Troubleshooting",
-   "group": "bottom",
-   "icon": "",
-   "rows": [
-    {
-     "kind": "section",
-     "label": "Debug mode",
-     "desc": "Enable detailed logging for troubleshooting"
-    },
-    {
-     "kind": "toggle",
-     "label": "Detailed logging",
-     "desc": "Enable detailed logging for troubleshooting",
-     "key": "debugMode",
-     "default": false
-    }
-   ]
   },
   {
    "id": "about",

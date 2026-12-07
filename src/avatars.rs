@@ -68,7 +68,7 @@ impl Access {
             if Arc::ptr_eq(old, &prefs) && *rev == revision && *was_safe == safe { return access.clone(); }
         }
         let flags = Prefs::from_settings(&prefs, safe);
-        let policy = crate::trust::policy(&prefs, false);
+        let policy = crate::trust::policy(&prefs);
         let access = Arc::new(Self {
             prefs: flags,
             policy,

@@ -2,19 +2,13 @@
 //! applied natively: the message
 //! body through CSS (and a hash-allowed script for text sizing) in the reader's HTML.
 
-/// Bulwark ACCESSIBILITY_DEFAULTS (same keys and values as prefs.json stores them).
+/// The accessibility settings mdmail has, with the values prefs.json stores for them (Bulwark's
+/// ACCESSIBILITY_DEFAULTS names). The ones that did nothing here (`settings::removed_key`) are gone.
 pub const DEFAULTS: &[(&str, &str)] = &[
-    ("reduceTransparency", "system"), ("underlineLinks", "false"), ("showColorNames", "false"),
-    ("appFont", "default"),
-    ("readingWidth", "full"), ("readingMask", "false"),
-    ("reduceMotion", "system"), ("pauseAnimatedImages", "system"), ("focusRing", "off"), ("focusAlwaysVisible", "false"),
-    ("singleKeyShortcuts", "true"), ("largeTargets", "system"), ("largeCursor", "false"), ("openOnHover", "true"),
-    ("showRowActionButton", "false"), ("nativeScrollbars", "false"), ("mailViewMode", "html"), ("mailTextScale", "0"),
-    ("mailMinFontSize", "0"), ("mailOverrideStyles", "never"), ("mailFitWidth", "false"), ("readAloudRate", "1"),
-    ("readAloudVoice", ""), ("composeFontFamily", ""), ("composeFontSize", ""), ("toastDuration", "5"),
-    ("confirmDelete", "false"), ("confirmArchive", "false"), ("visualAlerts", "false"), ("unreadCountStyle", "count"),
-    ("doNotDisturb", "false"), ("announceNewMail", "true"), ("announceRowPreview", "false"), ("simpleMode", "false"),
-    ("simpleModePagedList", "false"), ("showAccessibilityButton", "false"),
+    ("underlineLinks", "false"), ("readingWidth", "full"), ("reduceMotion", "system"),
+    ("singleKeyShortcuts", "true"), ("showRowActionButton", "false"), ("mailViewMode", "html"), ("mailTextScale", "0"),
+    ("mailMinFontSize", "0"), ("mailOverrideStyles", "never"), ("mailFitWidth", "false"), ("toastDuration", "5"),
+    ("confirmDelete", "false"), ("confirmArchive", "false"), ("unreadCountStyle", "count"), ("doNotDisturb", "false"),
 ];
 
 /// Keys "Reset accessibility settings" puts back: the page's own settings plus the text size
@@ -35,7 +29,7 @@ pub fn font_scale(size: &str) -> f32 {
 
 /// What Windows reports for the settings left on "System".
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub struct System { pub high_contrast: bool, pub reduce_motion: bool, pub touch: bool }
+pub struct System { pub high_contrast: bool, pub reduce_motion: bool }
 
 #[cfg(windows)]
 mod win {
@@ -44,7 +38,6 @@ mod win {
     #[link(name = "user32")]
     extern "system" {
         fn SystemParametersInfoW(action: u32, param: u32, pv: *mut core::ffi::c_void, ini: u32) -> i32;
-        fn GetSystemMetrics(index: i32) -> i32;
     }
     pub fn high_contrast() -> bool {
         let mut hc = HighContrast { size: std::mem::size_of::<HighContrast>() as u32, flags: 0, scheme: std::ptr::null_mut() };
@@ -55,10 +48,6 @@ mod win {
         let mut on: i32 = 1;
         // SPI_GETCLIENTAREAANIMATION ("Animation effects" in Windows settings)
         unsafe { SystemParametersInfoW(0x1042, 0, &mut on as *mut _ as *mut _, 0) != 0 && on == 0 }
-    }
-    pub fn touch() -> bool {
-        // SM_MAXIMUMTOUCHES
-        unsafe { GetSystemMetrics(95) > 0 }
     }
 }
 
@@ -86,7 +75,7 @@ impl System {
     }
 
     #[cfg(windows)]
-    fn read() -> System { System { high_contrast: win::high_contrast(), reduce_motion: win::animations_off(), touch: win::touch() } }
+    fn read() -> System { System { high_contrast: win::high_contrast(), reduce_motion: win::animations_off() } }
     #[cfg(not(windows))]
     fn read() -> System { System::default() }
 }
@@ -99,16 +88,12 @@ static LAST: std::sync::Mutex<Option<(crate::settings::Snapshot, System, A11y)>>
 pub struct A11y {
     pub more_contrast: bool,
     pub reduce_motion: bool,
-    pub large_targets: bool,
     pub underline_links: bool,
-    /// 0 off, 1 normal, 2 thick, 3 extra
-    pub focus_ring: i32,
     pub single_keys: bool,
     /// seconds a toast stays; 0 = until closed
     pub toast_secs: u64,
     pub confirm_delete: bool,
     pub confirm_archive: bool,
-    pub visual_alerts: bool,
     /// count | dot | hidden
     pub unread_style: String,
     pub plain_view: bool,
@@ -165,14 +150,11 @@ impl A11y {
         A11y {
             more_contrast: sys.high_contrast,
             reduce_motion: toggle(p, "reduceMotion", sys.reduce_motion),
-            large_targets: toggle(p, "largeTargets", sys.touch),
             underline_links: p.bool("underlineLinks", false),
-            focus_ring: match p.str("focusRing", "off").as_str() { "normal" => 1, "thick" => 2, "extra" => 3, _ => 0 },
             single_keys: p.bool("singleKeyShortcuts", true),
             toast_secs: toast_secs(prefs),
             confirm_delete: p.bool("confirmDelete", false),
             confirm_archive: p.bool("confirmArchive", false),
-            visual_alerts: p.bool("visualAlerts", false),
             unread_style: match p.str("unreadCountStyle", "count").as_str() { s @ ("dot" | "hidden") => s.into(), _ => "count".into() },
             plain_view: p.str("mailViewMode", "html") == "plain",
             show_row_action: p.bool("showRowActionButton", false),
@@ -252,19 +234,24 @@ mod tests {
     #[test]
     fn defaults_follow_bulwark() {
         let a = A11y::from(&settings(json!({})), System::default());
-        assert!(!a.more_contrast && !a.reduce_motion && !a.large_targets && !a.underline_links);
-        assert_eq!(a.focus_ring, 0);
+        assert!(!a.more_contrast && !a.reduce_motion && !a.underline_links);
         assert!(a.single_keys);
         assert_eq!(a.toast_secs, 5);
         assert_eq!(a.unread_style, "count");
         assert!(a.mail_script().is_none());
         assert_eq!(a.mail_css(true), "");
         // "system" follows Windows
-        let s = A11y::from(&settings(json!({})), System { high_contrast: true, reduce_motion: true, touch: true });
-        assert!(s.more_contrast && s.reduce_motion && s.large_targets);
-        let off = A11y::from(&settings(json!({"contrast": "normal", "reduceMotion": "off", "largeTargets": "off"})), System { high_contrast: true, reduce_motion: true, touch: true });
-        assert!(off.more_contrast && !off.reduce_motion && !off.large_targets);
-        assert!(DEFAULTS.iter().any(|d| *d == ("focusRing", "off")));
+        let s = A11y::from(&settings(json!({})), System { high_contrast: true, reduce_motion: true });
+        assert!(s.more_contrast && s.reduce_motion);
+        let off = A11y::from(&settings(json!({"contrast": "normal", "reduceMotion": "off"})), System { high_contrast: true, reduce_motion: true });
+        assert!(off.more_contrast && !off.reduce_motion);
+        // the keys that did nothing are no longer defaults, and a file that still holds them is not read for them
+        for key in ["focusRing", "largeTargets", "visualAlerts", "reduceTransparency", "showAccessibilityButton"] {
+            assert!(!DEFAULTS.iter().any(|d| d.0 == key), "{key}");
+            assert!(crate::settings::removed_key(key), "{key}");
+        }
+        let stale = A11y::from(&settings(json!({"focusRing": "thick", "largeTargets": "on", "visualAlerts": true})), System::default());
+        assert_eq!(stale, A11y::from(&settings(json!({})), System::default()));
         assert!(reset_keys().contains(&"fontSize") && !reset_keys().contains(&"doNotDisturb"));
     }
 

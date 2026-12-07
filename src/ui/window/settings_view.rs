@@ -438,7 +438,7 @@ impl Shell {
             }
             "mailLayout" => {
                 // as the automation's `pane`: the reader closes, and opens again beside the list
-                self.pane_off = settings::str_pref("mailLayout", "split") == "focus";
+                self.pane_off = settings::mail_layout_pref() == "focus";
                 self.reading = false;
                 self.close_reader(cx);
                 if !self.pane_off { self.selection_changed(cx); }
