@@ -1632,6 +1632,18 @@ pub fn list_landed_local(generation: u64, page: crate::jmap::ListPage) -> Option
     })
 }
 
+/// A first page that could not be had (the demo's simulated offline load): as [`list_loaded`]'s
+/// failure. False: another list was started meanwhile.
+pub fn list_failed_local(generation: u64) -> bool {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != generation { return false; }
+        l.loading = false;
+        l.emails_mut().clear(); l.total = 0; l.section = 0; l.sync = None;
+        true
+    })
+}
+
 /// How many messages the open list has in all (the server's count), and how many are loaded.
 pub fn list_counts() -> (usize, usize) { LIST.with(|l| { let l = l.borrow(); (l.total, l.emails.len()) }) }
 
