@@ -18,6 +18,7 @@
 //! [`Input`] and a [`Style`], so the rules are unit tested here; `ui/composer.rs` draws the
 //! suggestion and the window's keys take it (Tab, Right at the end of the line) or drop it (Esc,
 //! anything else typed, a caret move).
+// ime: its text areas only measure the body, they are never shown or typed in
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;

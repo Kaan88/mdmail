@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Input methods (Japanese, Chinese, Korean and others) now work in every text box, not only search, the composer and sign-in: Calendar, Contacts, Files, Settings, the search filters, the schedule dialog, the sender override, the new-tag card, the command palette and the shortcuts filter. The candidate window opens at the box (at the caret in multi-line notes). Password boxes still never get one.
+- Reader: dragging a text selection past the top or bottom of a plain-text message or conversation now keeps scrolling and growing the selection while you hold the button; it stops when you let go or move back inside.
 - Scheduled send: a message open in the Scheduled folder now shows "Scheduled for <time>" with Cancel send (asks first, then the message goes back to Drafts), Edit (cancels the send and opens the message in the composer) and Reschedule (the schedule picker, then the release moves to the new time).
 - Files: the Trash now has an Empty trash button (it asks first, then deletes everything in it for good), and Upload folder in the command palette picks a folder and uploads it with its contents.
 - The account menu's Unified inbox entry now turns the unified inbox on or off instead of pointing to Settings; the rail, the open view and Settings no longer show "not built yet" text.

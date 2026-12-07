@@ -1,4 +1,5 @@
 //! The composer's spelling snapshot. Only the worker talks to the dictionary.
+// ime: its text areas only measure the body for the spelling marks, they are never typed in
 use mdshared_ui::{gfx::{Gfx, Painter, Rect, Rgb}, textarea::{Area, TextArea}};
 use std::{ops::Range, sync::{Arc, Condvar, Mutex, OnceLock}};
 

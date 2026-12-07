@@ -353,6 +353,12 @@ impl Panel {
         self.date = 0; self.custom_after = None; self.read = 0; self.attach = false; self.starred = false;
     }
 
+    /// The input method's rectangle: the box with the panel's keyboard (`textin::framed_ime`).
+    pub(super) fn ime_rect(&mut self) -> Option<Rect> {
+        let (f, _, r) = self.focused_field()?;
+        crate::ui::textin::framed_ime(f, r)
+    }
+
     fn focused_field(&mut self) -> Option<(&mut FramedField, &mut FieldInput, Rect)> {
         let (hit, f, i) = match self.focus? { 0 => (PHit::From, &mut self.from, &mut self.from_in), _ => (PHit::Words, &mut self.words, &mut self.words_in) };
         let r = self.geo.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r)?;

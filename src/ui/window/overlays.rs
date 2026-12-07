@@ -224,6 +224,11 @@ impl Shell {
         self.contacts_load(false);
     }
 
+    /// The input method's rectangle while the palette is up: its query box.
+    pub(super) fn palette_ime(&self) -> Option<Rect> {
+        self.ov.pal.as_ref().map(|h| h.w.field_rect()).filter(|r| r.w > 0.0 && r.h > 0.0)
+    }
+
     /// The palette's events. True: taken.
     pub(super) fn palette_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.dismiss_stale_mail_palette(cx) { return true; }

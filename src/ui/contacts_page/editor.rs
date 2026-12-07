@@ -257,6 +257,14 @@ impl Editor {
         self.inputs.iter_mut().any(|inp| inp.f.on_timer(cx, &mut inp.i, inp.r, name).taken())
     }
 
+    /// The input method's rectangle: the box or the notes with the form's keyboard (`textin`).
+    pub fn ime_rect<M: 'static>(&mut self, cx: &mut Cx<'_, M>, text: f32) -> Option<Rect> {
+        match self.kb {
+            Kb::Input(i) => self.inputs.get(i).and_then(|inp| crate::ui::textin::framed_ime(&inp.f, inp.r)),
+            Kb::Notes => { let a = self.notes_area(text, cx.scale())?; crate::ui::textin::area_ime(cx, &mut self.notes, a) }
+        }
+    }
+
     /// A text box's or the notes' edit menu is open.
     pub fn text_menu_open(&self) -> bool { self.inputs.iter().any(|i| i.i.menu_open()) || self.notes.menu_open() }
 

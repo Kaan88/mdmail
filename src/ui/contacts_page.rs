@@ -872,6 +872,18 @@ impl Page {
         any
     }
 
+    /// The input method's rectangle: the box with the page's keyboard (the editor's, the name
+    /// being typed, the group's add box, the search), through the `textin` rule.
+    pub fn ime_rect<M: 'static>(&mut self, cx: &mut Cx<'_, M>, text: f32) -> Option<Rect> {
+        if let Mode::Edit(ed) = &mut self.mode { return ed.ime_rect(cx, text); }
+        match self.kb {
+            Kb::Name => self.name_edit.as_ref().and_then(|(_, f, _)| crate::ui::textin::framed_ime(f, self.name_rect)),
+            Kb::GroupAdd if self.gdata.is_some() => crate::ui::textin::framed_ime(&self.group_add, self.gadd_rect),
+            Kb::Search => crate::ui::textin::framed_ime(&self.search, self.search_rect),
+            _ => None,
+        }
+    }
+
     /// A text box's edit menu is open (it has the pointer).
     pub fn text_menu_open(&self) -> bool {
         self.search_input.menu_open() || self.group_add_input.menu_open() || self.name_edit.as_ref().is_some_and(|(_, _, i)| i.menu_open())

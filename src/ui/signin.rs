@@ -8,6 +8,7 @@
 //!
 //! Not built: "Sign in with an access token" (mdmail has no token sign-in; the mockup's link
 //! waits for one). Single sign-on is built, so its building icon is drawn.
+// ime: Email and Server are reported by `Shell::sync_ime`; the password and the code never are
 use super::icons;
 use super::metrics::Metrics;
 use mdshared_ui::controls::checkbox::{self, State};

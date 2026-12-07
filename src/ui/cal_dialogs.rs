@@ -9,6 +9,7 @@
 //!   once (`feed_guard::precheck`), and every fetch checks again (`cal_extra::fetch_feed`).
 //!
 //! Drawing, hit-testing and keys only; the window runs what [`DAct`] asks.
+// ime: reported through the calendar page's `textin::Fields` (`TextKey::Dlg`, `Shell::page_ime_rect`)
 
 use super::icons;
 use super::metrics::Metrics;

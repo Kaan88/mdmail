@@ -76,6 +76,13 @@ pub struct Dialog {
 fn toolkit_date(date: NaiveDate) -> Date { Date::new(date.year(), date.month() as u8, date.day() as u8).unwrap() }
 
 impl Dialog {
+    /// The input method's rectangle: the box with the dialog's keyboard (`textin::framed_ime`).
+    pub fn ime_rect(&self) -> Option<Rect> {
+        let Control::Field(i) = self.focus else { return None };
+        let f = self.fields.get(i)?;
+        textin::framed_ime(&f.field, f.rect)
+    }
+
     fn new(schedule: Schedule, fields: Vec<Input>, focus: Control) -> Self {
         Self {
             schedule, fields, error: String::new(), focus, keyboard: false,
