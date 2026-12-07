@@ -242,7 +242,7 @@ impl Shell {
             CHit::Settings => {
                 self.ov.centre = None;
                 self.go_view(cx, RailItem::Settings);
-                if let Some(p) = self.settings_page.as_mut() { p.open_id("notifications"); }
+                if let Some(p) = self.settings_page.as_mut() { p.open_id(crate::settings::page::NOTIFICATIONS); }
                 self.settings_server_load();
             }
         }

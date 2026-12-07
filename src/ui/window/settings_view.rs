@@ -128,7 +128,7 @@ impl Shell {
         if let Some(page) = self.settings_page.as_mut() {
             page.find.field_mut().set_text("");
             page.search("");
-            page.open_id("account");
+            page.open_id(crate::settings::page::ACCOUNT);
         }
         self.settings_server_load();
     }
@@ -210,7 +210,7 @@ impl Shell {
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
             page.search("");
-            page.open_id("account");
+            page.open_id(crate::settings::page::ACCOUNT);
         }
         page.managed_accounts = managed_rows(&self.accounts, self.active, page.accounts_only, self.old_signins);
         page.load();
@@ -361,7 +361,7 @@ impl Shell {
                     return;
                 }
                 let ok = r.is_ok();
-                if tab == "account" && ok { sh.load_sender_identities(); }
+                if tab == crate::settings::page::ACCOUNT && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => "Script saved and active.".into(),
                     Ok(()) => "Saved.".into(),
@@ -515,7 +515,11 @@ impl Shell {
     /// Passes each key that differs from `before` through [`Shell::settings_applied`].
     pub(super) fn settings_applied_changes(&mut self, cx: &mut Cx<'_, Msg>, before: &settings::Snapshot) {
         let after = settings::snapshot();
-        for key in settings::changed_keys(before, &after) { self.settings_applied(cx, &key); }
+        for key in settings::changed_keys(before, &after) {
+            // a retention key asks its question only when set on its row, as with a sync
+            if crate::retention::role_of_key(&key).is_some() { continue; }
+            self.settings_applied(cx, &key);
+        }
     }
 
     pub(super) fn settings_reset(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -561,6 +565,7 @@ impl Shell {
 
     /// A background write of the settings file failed: say so, and the page offers a retry.
     pub(crate) fn settings_write_failed(&mut self, cx: &mut Cx<'_, Msg>, error: &str) {
+        if settings::write_failure().is_none() { return; }
         self.status = settings::write_failure_notice(error);
         if let Some(p) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::BACKUP) { p.load(); }
         cx.request_redraw_all();

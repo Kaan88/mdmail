@@ -123,7 +123,7 @@ impl Shell {
     pub(super) fn ai_open_full_settings(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_hide(cx);
         self.go_view(cx, RailItem::Settings);
-        if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
+        if let Some(page) = self.settings_page.as_mut() { page.open_id(crate::settings::page::AI); }
     }
 
     fn ai_activate_setting(&mut self, cx: &mut Cx<'_, Msg>, setting: Setting) {

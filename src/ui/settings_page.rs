@@ -173,7 +173,7 @@ pub fn needs_system(key: &str) -> bool { key == "desktop.startAtLogin" }
 
 /// The pages shown: the AI and admin pages only with the keystore.
 pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
-    all.into_iter().filter(|t| store || !matches!(t.id.as_str(), "ai" | "admin")).collect()
+    all.into_iter().filter(|t| store || !matches!(t.id.as_str(), crate::settings::page::AI)).collect()
 }
 
 /// The id bit of a note row and of a read-only value row (`form_row`): ids no control row has.
@@ -438,7 +438,6 @@ impl Page {
         let mut tabs = shown_tabs(s.tab_models(), store);
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
-            tabs.retain(|tab| tab.id != "admin");
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
@@ -2120,10 +2119,10 @@ mod tests {
 
     #[test]
     fn the_keystore_pages_need_the_keystore() {
-        let all = vec![tab("general"), tab("ai"), tab("admin"), tab("desktop")];
+        let all = vec![tab("general"), tab("ai"), tab("desktop")];
         let ids = |v: Vec<SettingTab>| v.into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(shown_tabs(all.clone(), false)), ["general", "desktop"]);
-        assert_eq!(ids(shown_tabs(all, true)), ["general", "ai", "admin", "desktop"]);
+        assert_eq!(ids(shown_tabs(all, true)), ["general", "ai", "desktop"]);
         assert!(needs_store("ai.key") && needs_store("admin.key"));
         assert!(!needs_store("desktop.closeToTray") && !needs_store(crate::notify::PREVIEW_KEY));
         assert!(needs_system("desktop.startAtLogin") && !needs_system("desktop.closeToTray"));

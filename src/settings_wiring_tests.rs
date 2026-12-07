@@ -793,6 +793,7 @@ fn accessibility_reset_touches_only_what_its_page_is_home_of() {
 
 #[test]
 fn a_reset_reports_every_key_it_changed_and_an_import_only_those_it_moved() {
+    let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
     let _scope = settings::CacheScope::new();
     let mut s = Settings::with_prefs(Map::new());
     s.prefs = serde_json::json!({"theme": "light", "fontSize": "huge", "density": "compact", "mailLayout": "focus"}).as_object().unwrap().clone();

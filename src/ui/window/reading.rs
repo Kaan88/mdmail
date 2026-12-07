@@ -1637,7 +1637,7 @@ impl Shell {
             Cmd::CopyTo(dest) => self.ask_copy_messages(cx, ids, dest, expand),
             Cmd::ManageTags => {
                 self.open_settings(cx);
-                if let Some(pg) = self.settings_page.as_mut() { pg.open_id("organize"); }
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::settings::page::FOLDERS); }
             }
             Cmd::NewTag => { if let Some(l) = live { self.open_tag_new(cx, l, expand); } }
             Cmd::Tag => { if let Some(l) = live { let p = self.pointer; self.tag_menu_ids(cx, l, expand, p); } }
