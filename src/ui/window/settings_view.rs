@@ -1516,6 +1516,8 @@ impl Shell {
         let caret = self.focus.focused() == Some(Fid::Settings);
         anim.group(super::motion_settings::SETTINGS_GROUP);
         if let Some(page) = self.settings_page.as_mut() {
+            // one pane wide: the list and a page take turns (the pane's sidebar, opened by hand, is the list)
+            page.single = self.responsive.single && !side;
             if side { page.draw_page(p, &pal, f.content, &m, caret, anim); } else { page.draw(p, &pal, f.content, &m, caret, anim); }
         }
         anim.ungroup();

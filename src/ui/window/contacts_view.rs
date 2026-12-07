@@ -567,7 +567,8 @@ impl Shell {
         let side = if self.folded() { Rect::default() } else { f.side };
         self.contacts_photo();
         let cols = self.col;
-        if let Some(page) = self.contacts.page.as_mut() { page.draw(p, &cols, side, f.content, &m, on, on_side); }
+        let single = self.responsive.single;
+        if let Some(page) = self.contacts.page.as_mut() { page.single = single; page.draw(p, &cols, side, f.content, &m, on, on_side); }
         if !self.status.is_empty() {
             let pal = self.col.pal;
             let w = (p.measure(Face::Ui, m.text_small, &self.status) + 28.0).min(f.content.w - 24.0);

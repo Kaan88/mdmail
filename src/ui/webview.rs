@@ -652,8 +652,8 @@ mod imp {
     fn lock_file(view: &WebView, file: &Arc<FileView>, ready: Rc<Cell<bool>>) -> windows::core::Result<()> {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             ICoreWebView2Settings3, ICoreWebView2Settings7, ICoreWebView2_18,
-            COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS,
-            COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE,
+            COREWEBVIEW2_PDF_TOOLBAR_ITEMS_BOOKMARKS, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS,
+            COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PAGE_LAYOUT, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PAGE_SELECTOR, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE,
             COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS, COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
         };
         use webview2_com::LaunchingExternalUriSchemeEventHandler;
@@ -668,7 +668,11 @@ mod imp {
             settings.cast::<ICoreWebView2Settings7>()?.SetHiddenPdfToolbarItems(
                 COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE
                 | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE_AS | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN
-                | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS)?;
+                | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS
+                // the preview's own header counts the files ("1 of 2"): the viewer's page counter
+                // and the rest of what the header does not need are hidden, so there is one chrome
+                | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PAGE_SELECTOR | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PAGE_LAYOUT
+                | COREWEBVIEW2_PDF_TOOLBAR_ITEMS_BOOKMARKS)?;
             let mut token = 0;
             let external = LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| {
                 if let Some(args) = args { args.SetCancel(true)?; }

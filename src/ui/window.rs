@@ -645,7 +645,7 @@ impl Shell {
 
     fn list_only(&self) -> bool { self.responsive.list_only(self.pane_off) }
 
-    fn auto_sidebar(&self) -> bool { self.responsive.fold && self.view == RailItem::Mail }
+    fn auto_sidebar(&self) -> bool { self.responsive.fold }
 
     fn base_frame(&self, cx: &Cx<'_, Msg>) -> Frame {
         let (w, h) = layout::client_size(cx.window(), cx.size());
@@ -2525,6 +2525,10 @@ impl Shell {
         if f.side.contains(x, y) && self.has_folders() {
             if self.folded() {
                 let s = layout::strip_parts(f.side, &self.m);
+                if s.unfold.contains(x, y) && self.own_side_drawn() { return Some(Target::Fold); }
+                // a view that draws its own sidebar shows only the unfold button when folded:
+                // Mail's Compose and folder buttons are not there to hit
+                if self.own_side_drawn() { return None; }
                 if s.compose.contains(x, y) { return Some(Target::Compose); }
                 if s.unfold.contains(x, y) { return Some(Target::Fold); }
                 return (0..self.tree.strip().len()).map(|i| (i, self.strip_rect(s.items, i)))
@@ -4319,6 +4323,12 @@ impl Shell {
         self.contacts_owns_side() || (self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on() || self.admin_view()
     }
 
+    /// The view's page draws its own sidebar (Files, Calendar, Admin, Settings; Contacts through
+    /// `contacts_side_drawn`): Mail's strip buttons are not drawn, so they are not hit either.
+    fn own_side_drawn(&self) -> bool {
+        (self.page_draws_side() || (self.view == RailItem::Settings && self.settings_page.is_some())) && !self.signed_out()
+    }
+
     fn draw_sidebar(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
@@ -4329,7 +4339,7 @@ impl Shell {
         if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
         if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
-        if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on() || self.admin_view()) && !self.signed_out() {
+        if self.own_side_drawn() {
             if !self.folded() { return; }
             let s = layout::strip_parts(f.side, &m);
             self.button_fill(p, s.unfold, Target::Fold, false);

@@ -1074,6 +1074,40 @@ mod tests {
         assert_ne!(split, sh.palette_mail_target());
     }
 
+    /// One breakpoint rule for every view: below the fold width the sidebar folds in Calendar,
+    /// Contacts, Files, Settings and Admin as it does in Mail.
+    #[test]
+    fn every_view_folds_its_sidebar_by_the_same_width() {
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        for view in [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files, RailItem::Settings, RailItem::Admin] {
+            sh.view = view;
+            sh.responsive = layout::Responsive::at(1280.0);
+            assert!(!sh.auto_sidebar() && !sh.folded(), "{view:?} wide");
+            sh.responsive = layout::Responsive::at(520.0);
+            assert!(sh.auto_sidebar() && sh.folded(), "{view:?} narrow");
+            sh.compact_side_open = true;
+            assert!(!sh.folded(), "{view:?}: the strip's button opens it");
+            sh.compact_side_open = false;
+        }
+    }
+
+    /// A view that draws its own sidebar has no Mail strip buttons to hit when folded.
+    #[test]
+    fn a_page_view_owns_its_sidebar_strip() {
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.view = RailItem::Mail;
+        assert!(!sh.own_side_drawn(), "Mail's strip is Mail's");
+        sh.view = RailItem::Settings;
+        assert!(!sh.own_side_drawn(), "no page yet");
+        sh.settings_page = Some(crate::ui::settings_page::Page::new(false, crate::settings::Account::default()));
+        assert!(sh.own_side_drawn());
+        sh.view = RailItem::Calendar;
+        sh.cal.page = Some(sh.cal_new_page());
+        assert!(sh.own_side_drawn());
+    }
+
     fn total(p: &RowPlan) -> usize { p.lines.iter().map(|r| r.len()).sum() }
 
     #[test]

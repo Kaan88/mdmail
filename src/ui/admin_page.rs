@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 pub const HEAD_H: f32 = 52.0;
 const PAD: f32 = 16.0;
 const GAP: f32 = 12.0;
+/// The least width a dashboard card is laid out at: a row whose columns would each be narrower stacks them.
+const MIN_CARD_W: f32 = 150.0;
 const CARD_PAD_X: f32 = 14.0;
 const CARD_PAD_Y: f32 = 12.0;
 const ROW_H: f32 = 28.0;
@@ -572,6 +574,8 @@ impl Page {
     }
 
     fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+        // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
+        if side.w <= 0.0 {  return; }
         // the kit's .sidebar: padding 2 / 8 / 10 / 4, inside the 1 px split line
         let x = side.x + 4.0;
         let w = (side.w - 1.0 - 4.0 - 8.0).max(0.0);
@@ -697,19 +701,26 @@ impl Page {
             let total_w: f32 = row.cols.iter().map(|c| c.weight).sum::<f32>().max(0.01);
             let avail = inner_w - GAP * (row.cols.len().saturating_sub(1)) as f32;
             let col_h = |c: &dashboard::DashCol| c.panels.iter().map(|p| p.height as f32).sum::<f32>() + GAP * c.panels.len().saturating_sub(1) as f32;
-            let row_h = row.cols.iter().map(col_h).fold(0.0, f32::max);
+            // a row whose columns would each be narrower than a card can hold stacks them: one
+            // column of cards the page's width (a card's title and figure are never cut to a letter)
+            let stacked = row.cols.len() > 1 && avail / row.cols.len() as f32 > 0.0 && avail / (row.cols.len() as f32) < MIN_CARD_W;
+            let row_h = if stacked { 0.0 } else { row.cols.iter().map(col_h).fold(0.0, f32::max) };
             // each column's edges from the running share, rounded: the last ends at the padding
             let mut acc = 0.0f32;
+            let mut stack_y = y;
             for (ci, c) in row.cols.iter().enumerate() {
-                let x = (body.x + PAD + avail * acc / total_w + GAP * ci as f32).round();
-                acc += c.weight;
-                let x1 = (body.x + PAD + avail * acc / total_w + GAP * ci as f32).round();
-                let w = x1 - x;
-                let mut py = y;
+                let (x, w) = if stacked { ((body.x + PAD).round(), inner_w) } else {
+                    let x = (body.x + PAD + avail * acc / total_w + GAP * ci as f32).round();
+                    acc += c.weight;
+                    let x1 = (body.x + PAD + avail * acc / total_w + GAP * ci as f32).round();
+                    (x, x1 - x)
+                };
+                let mut py = if stacked { stack_y } else { y };
                 let n = c.panels.len();
+                let this_h = if stacked { col_h(c) } else { row_h };
                 for (pi, panel) in c.panels.iter().enumerate() {
                     // a lone panel fills its row (the charts stretch, as the Slint and the mockup do)
-                    let h = if n == 1 { row_h } else { panel.height as f32 };
+                    let h = if n == 1 { this_h } else { panel.height as f32 };
                     let rect = Rect::new(x, py, w, h);
                     py += h + GAP;
                     if rect.bottom() < body.y || rect.y > body.bottom() { continue; }
@@ -722,8 +733,9 @@ impl Page {
                         None => self.draw_panel(p, cols, m, rect, plot, panel, gi),
                     }
                 }
+                if stacked { stack_y = py; }
             }
-            y += row_h + GAP;
+            y = if stacked { stack_y } else { y + row_h + GAP };
         }
         self.content_h = (y + self.scroll - body.y - GAP + PAD).max(0.0);
         p.restore(clip);
