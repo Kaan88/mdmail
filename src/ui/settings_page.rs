@@ -414,7 +414,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), AiSave, LinesSave, LinesCancel }
+enum SetHit { Nav(usize), Back, AiSave, LinesSave, LinesCancel }
 
 /// The settings view's state.
 pub struct Page {
@@ -447,6 +447,13 @@ pub struct Page {
     nav_content: f32,
     /// The chosen page's row is scrolled into view at the next draw.
     nav_reveal: bool,
+    /// The window is one pane wide (`layout::Responsive::single`), set before each draw: the list
+    /// and the page take turns (the list first, a page's Back returns to it).
+    pub single: bool,
+    /// One pane wide: the list shows, not a page.
+    back_list: bool,
+    /// The Back button over a page when one pane wide (after a draw).
+    back: Rect,
     /// The page's title, drawn at the top left.
     pub title: String,
     /// "Search settings" above the list, and whether the keyboard is in it.
@@ -496,7 +503,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
@@ -1046,6 +1053,7 @@ impl Page {
         self.stash_lines();
         if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); }
         self.tab = i;
+        self.back_list = false;
         self.form = Form::new("", vec![]);
         self.load();
         // the list scrolls to it at the next draw, when its height is known
@@ -1396,6 +1404,7 @@ impl Page {
     /// The button at a point: a page in the list, the editor's Save and Cancel, or the AI page's Save.
     fn button_at(&self, x: f32, y: f32) -> Option<SetHit> {
         if let Some(i) = self.nav_at(x, y) { return Some(SetHit::Nav(i)); }
+        if self.single && !self.back_list && self.back.contains(x, y) { return Some(SetHit::Back); }
         if let Some(l) = self.lines.as_ref() {
             return if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
         }
@@ -1405,7 +1414,8 @@ impl Page {
     /// What a released button does.
     fn button_act(&mut self, h: SetHit) -> Act {
         match h {
-            SetHit::Nav(i) => { if i != self.tab { self.open(i); } Act::Redraw }
+            SetHit::Nav(i) => { if i != self.tab || self.back_list { self.open(i); } self.back_list = false; Act::Redraw }
+            SetHit::Back => { self.show_list(); Act::Redraw }
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.close_lines(false),
@@ -1516,6 +1526,7 @@ impl Page {
         if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
         // a page in the list and the AI page's Save act on release over the one the press was on
         if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
+        if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y) {
             self.press.arm(Some(SetHit::AiSave));
             return Act::Redraw;
@@ -1767,9 +1778,41 @@ impl Page {
         p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), &hint, pal.muted, (l.cancel.x - x - 14.0).max(0.0));
     }
 
-    /// The list in `area`'s left column, the page in the rest (the side pane is folded).
+    /// One pane wide: back to the list of pages (what a typed row had is applied first).
+    fn show_list(&mut self) {
+        self.flush_deferred();
+        self.stash_lines();
+        let _ = self.form.key_with_repeat(&KeyName::Escape, Mods::default(), None, false);
+        self.back_list = true;
+        self.back = Rect::default();
+    }
+
+    /// The list in `area`'s left column, the page in the rest (the side pane is folded). One pane
+    /// wide, the list fills `area` or a page does, under a Back button.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics, caret_on: bool, anim: &mut Animator) {
         p.fill(area, pal.page);
+        if self.single {
+            if self.back_list {
+                self.draw_list(p, pal, area, m.text, m.radius, caret_on, anim);
+                // no page shows: its rows must not answer a pointer or a key
+                self.form = Form::new("", vec![]);
+                self.back = Rect::default();
+                return;
+            }
+            self.nav.clear();
+            self.nav_area = Rect::default();
+            self.find_rect = Rect::default();
+            self.find_focus = false;
+            let bar = Rect::new(area.x, area.y, area.w, button::HEIGHT + 16.0);
+            let back = Rect::new(bar.x + 8.0, bar.y + 8.0, button::width_with_icon(p, "Settings", button::Kind::Subtle), button::HEIGHT);
+            self.back = back;
+            let look = button::Look { hovered: false, pressed: self.press.is(&SetHit::Back), ..Default::default() };
+            button::draw_with_icon(p, pal, back, Some(super::icons::CHEV_LEFT), "Settings", button::Kind::Subtle, look);
+            p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), pal.line);
+            let page = Rect::new(area.x, bar.bottom(), area.w, (area.bottom() - bar.bottom()).max(0.0));
+            self.draw_page(p, pal, page, m, caret_on, anim);
+            return;
+        }
         let nav = Rect::new(area.x, area.y, NAV_W.min(area.w * 0.4), area.h);
         p.fill(Rect::new(nav.right() - 1.0, nav.y, 1.0, nav.h), pal.line);
         self.draw_list(p, pal, nav, m.text, m.radius, caret_on, anim);

@@ -452,6 +452,64 @@ fn is_html_ws(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) 
 #[cfg(test)]
 pub fn sanitize_mail_html(html: &str) -> String { sanitize_mail_html_opts(html, false) }
 
+/// Style for a blocked remote picture (`blocked_images`): a quiet box of the size the message
+/// gave it, in both themes, in place of the engine's broken-image glyph and alt text.
+pub const BLOCKED_IMG_CSS: &str = "img[data-blocked]{display:inline-block;box-sizing:border-box;background:rgba(128,128,128,.16)!important;border-radius:2px;color:transparent;font-size:0;overflow:hidden;vertical-align:middle}";
+
+/// `html` with each `<img>` that points at the web (`http:`, `https:` or `//`) made a placeholder
+/// while remote content is blocked: its `src` and `srcset` are kept as `data-blocked-src` and
+/// `data-blocked-srcset`, its `alt` becomes its `aria-label`, and the tag says `data-blocked` (`BLOCKED_IMG_CSS` draws it). The engine
+/// would draw a broken-image glyph on a light box in both themes. A picture with no size of its
+/// own is no box (a spacer stays a spacer). "Show images" shows the message again without this.
+pub fn blocked_images(html: &str) -> std::borrow::Cow<'_, str> {
+    let lower = html.to_ascii_lowercase();
+    let b = html.as_bytes();
+    let mut out = String::new();
+    let mut at = 0;
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<img").map(|k| k + from) {
+        from = i + 4;
+        if !b.get(i + 4).is_some_and(|&c| is_html_ws(c) || c == b'/' || c == b'>') { continue; }
+        // the tag's end: the first `>` outside a quoted value
+        let (mut p, mut quote) = (i + 4, 0u8);
+        while p < b.len() {
+            let c = b[p];
+            if quote != 0 { if c == quote { quote = 0; } } else if c == b'"' || c == b'\'' { quote = c; } else if c == b'>' { break; }
+            p += 1;
+        }
+        if p >= b.len() { break; }
+        let tag = &html[i..p];
+        let tl = &lower[i..p];
+        let remote = |name: &str| {
+            let Some(k) = tl.find(&format!(" {name}=")) else { return false };
+            let v = tl[k + name.len() + 2..].trim_start_matches(['"', '\'']).trim_start();
+            v.starts_with("http:") || v.starts_with("https:") || v.starts_with("//")
+        };
+        if !(remote("src") || remote("srcset")) { from = p; continue; }
+        out.push_str(&html[at..i]);
+        let renamed = tag.replacen("<img", "<img data-blocked=\"1\"", 1);
+        // the alt text is the engine's to draw beside its glyph: it becomes the label the
+        // placeholder is announced by
+        let renamed = rename_attr(&renamed, "alt", "role=\"img\" aria-label");
+        let renamed = rename_attr(&renamed, "srcset", "data-blocked-srcset");
+        out.push_str(&rename_attr(&renamed, "src", "data-blocked-src"));
+        at = p;
+        from = p;
+    }
+    if at == 0 { return std::borrow::Cow::Borrowed(html); }
+    out.push_str(&html[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Attribute `from` of a tag's text (as ` from=` after a space) written as `to`.
+fn rename_attr(tag: &str, from: &str, to: &str) -> String {
+    let lower = tag.to_ascii_lowercase();
+    match lower.find(&format!(" {from}=")) {
+        Some(k) => format!("{} {to}={}", &tag[..k], &tag[k + from.len() + 2..]),
+        None => tag.to_string(),
+    }
+}
+
 /// `sanitize_mail_html`, and with `links_off` (a message reported as phishing, `$phishing`) every
 /// `<a>` and `<area>` also loses its address (`href`, `xlink:href`, and with them `target`,
 /// `rel`, `ping`, `download`), so it cannot be clicked, opened in a new window or reached with
@@ -1181,5 +1239,23 @@ console.log('RESULT'+JSON.stringify({{accepted:accepted,refused:__bb.codes()[0].
         assert!(super::links_off());
         super::set_links_off(false);
         assert!(!super::links_off());
+    }
+}
+
+#[cfg(test)]
+mod blocked_image_tests {
+    use super::blocked_images;
+
+    #[test]
+    fn a_blocked_remote_picture_becomes_a_placeholder_and_the_rest_stay() {
+        let h = "<p><img src=\"data:image/png;base64,AAA\" width=\"9\"> <img width=96 height=48 alt=\"[x]\" src=\"http://e.x/a.png\" srcset=\"//e.x/b.png 2x\"></p><img alt=\"a > b\" src=\"cid:logo\">";
+        let o = blocked_images(h);
+        assert!(o.contains("<img src=\"data:image/png;base64,AAA\" width=\"9\">"), "{o}");
+        assert!(o.contains("data-blocked=\"1\"") && o.contains(" data-blocked-src=\"http://e.x/a.png\"") && o.contains(" data-blocked-srcset=\"//e.x/b.png 2x\""), "{o}");
+        assert_eq!(o.matches("data-blocked=").count(), 1, "{o}");
+        assert!(o.contains("width=96 height=48 role=\"img\" aria-label=\"[x]\""), "the size stays, the alt text is its label: {o}");
+        assert!(!o.contains(" src=\"http"), "{o}");
+        assert!(o.contains("<img alt=\"a > b\" src=\"cid:logo\">"), "a quoted > and a cid: picture are left: {o}");
+        assert!(matches!(blocked_images("<p>x <img src=\"x.png\"></p>"), std::borrow::Cow::Borrowed(_)));
     }
 }

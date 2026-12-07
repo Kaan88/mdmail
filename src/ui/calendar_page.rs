@@ -2206,6 +2206,8 @@ impl Page {
     // ---------------- sidebar ----------------
 
     fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+        // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
+        if side.w <= 0.0 {  return; }
         let s = layout::side_parts(side, m, false, false);
         let label = if self.view == View::Tasks { "New task" } else { "New event" };
         let bw = button::width_with_icon(p, label, button::Kind::Primary) + 10.0;

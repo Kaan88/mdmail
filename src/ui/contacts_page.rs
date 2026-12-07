@@ -57,6 +57,8 @@ pub fn initials_of(name: &str) -> String {
 /// What the pointer can hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
+    /// One pane wide: back from a contact to the list.
+    DetailBack,
     NewContact, SideRow(usize), SideHead(usize), SidePlus(usize),
     Search, SearchClear, SortBtn, MoreBtn, ListRow(usize),
     Email, Edit, More, Star, CopyLine(usize), WriteLine(usize), RetryRead,
@@ -228,6 +230,11 @@ pub struct Page {
     list_row_h: f32,
     detail_scroll: f32,
     side_area: Rect,
+    /// The window is one pane wide (`layout::Responsive::single`), set before each draw: the list
+    /// and a contact take turns.
+    pub single: bool,
+    /// One pane wide: a contact was chosen from the list and shows instead of it.
+    detail_open: bool,
     list_area: Rect,
     detail_area: Rect,
     detail_h: f32,
@@ -253,7 +260,7 @@ impl Page {
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, note_retry: false, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
-            side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
+            side_area: Rect::default(), single: false, detail_open: false, list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
         }
     }
@@ -744,6 +751,7 @@ impl Page {
             Some(Hit::ListRow(i)) => {
                 self.kb = Kb::List;
                 if let Some(id) = self.rows.get(i).map(|r| r.id.clone()) { self.select(&id); }
+                self.detail_open = true;
                 Act::Redraw
             }
             Some(Hit::EdInput(n)) => { if let Mode::Edit(ed) = &mut self.mode { ed.kb = editor::Kb::Input(n); } Act::Redraw }
@@ -761,6 +769,7 @@ impl Page {
         let rect = self.hits.iter().rev().find(|(h, _)| *h == p).map(|x| x.1).unwrap_or_default();
         match p {
             Hit::NewContact => { self.start_new(); Act::Redraw }
+            Hit::DetailBack => { self.detail_open = false; self.kb = Kb::List; Act::Redraw }
             Hit::SideRow(i) | Hit::SideHead(i) => { self.side_at = i; self.open_side(i) }
             Hit::SidePlus(_) => { self.begin_name(NameFor::NewGroup); Act::Redraw }
             Hit::SearchClear => { self.search.field_mut().clear(); contacts::search(""); self.refresh(); Act::Reload }
@@ -1089,13 +1098,38 @@ impl Page {
         self.detail_hidden.clear();
         self.draw_side(p, &pal, side, m, focused_side);
         p.fill(r, pal.page);
-        let list = Rect::new(r.x, r.y, LIST_W.min(r.w * 0.45), r.h);
-        let detail = Rect::new(list.right(), r.y, (r.w - list.w).max(0.0), r.h);
+        let mut list = Rect::new(r.x, r.y, LIST_W.min(r.w * 0.45), r.h);
+        let mut detail = Rect::new(list.right(), r.y, (r.w - list.w).max(0.0), r.h);
+        // one pane wide: the list fills the view, or a contact does under a Back button (no list
+        // when there is none to go back to, or an editor, an import or the contact asked for is open)
+        let mut back = None;
+        if self.single {
+            let detail_shown = self.detail_open || !matches!(self.mode, Mode::View) || (self.rows.is_empty() && self.search.text().is_empty());
+            if detail_shown {
+                if matches!(self.mode, Mode::View) && !self.rows.is_empty() { back = Some(Rect::new(r.x + 8.0, r.y + 8.0, button::width_with_icon(p, "Contacts", button::Kind::Subtle), button::HEIGHT)); }
+                let top = if back.is_some() { button::HEIGHT + 16.0 } else { 0.0 };
+                list = Rect::new(r.x, r.y, 0.0, r.h);
+                detail = Rect::new(r.x, r.y + top, r.w, (r.h - top).max(0.0));
+            } else {
+                list = r;
+                detail = Rect::new(r.right(), r.y, 0.0, r.h);
+            }
+        }
         self.list_row_h = (ROW_H * m.data_row_scale).max(32.0);
-        self.draw_list(p, cols, list, m, focused_main);
-        p.fill(Rect::new(list.right() - 1.0, list.y, 1.0, list.h), pal.line);
+        if list.w > 0.0 {
+            self.draw_list(p, cols, list, m, focused_main);
+            if !self.single { p.fill(Rect::new(list.right() - 1.0, list.y, 1.0, list.h), pal.line); }
+        } else {
+            self.list_area = Rect::default();
+        }
+        if let Some(b) = back {
+            button::draw_with_icon(p, &pal, b, Some(icons::CHEV_LEFT), "Contacts", button::Kind::Subtle, self.look(Hit::DetailBack));
+            self.hits.push((Hit::DetailBack, b));
+            p.fill(Rect::new(r.x, r.y + b.h + 15.0, r.w, 1.0), pal.line);
+        }
         self.detail_area = detail;
-        if let Mode::Edit(ed) = &mut self.mode {
+        if detail.w <= 0.0 {
+        } else if let Mode::Edit(ed) = &mut self.mode {
             ed.draw(p, cols, detail, m, self.hover, &mut self.hits, focused_main);
         } else {
             self.draw_detail(p, cols, detail, m, focused_main);
@@ -1110,6 +1144,8 @@ impl Page {
     fn look(&self, h: Hit) -> button::Look { button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() } }
 
     fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics, focused: bool) {
+        // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
+        if side.w <= 0.0 { self.side_area = Rect::default(); return; }
         let s = layout::side_parts(side, m, false, false);
         // New contact (the accent button where Compose stands)
         let w = (10.0 + 16.0 + 6.0 + p.measure(Face::Semibold, button::TEXT, "New contact") + 24.0 + 10.0).round();
@@ -1309,7 +1345,14 @@ impl Page {
             // the first card's shape, with no words: the real detail takes its place
             if let Some(phase) = self.skel { skeleton::contact_detail(p, cols, x, y, w, phase); }
         } else {
-            p.text_center(Face::Ui, text, Rect::new(r.x, r.y + 60.0, r.w, 40.0), if self.rows.is_empty() { "Add a contact with New contact." } else { "Select a contact." }, pal.muted);
+            if self.rows.is_empty() && self.search.text().is_empty() {
+                let button = crate::ui::states::Extra::Button { icon: icons::PLUS, label: "New contact" };
+                if let Some(b) = crate::ui::states::empty(p, &pal, m, r, icons::CONTACTS, None, "No contacts yet", "Add the people you write to.", button) {
+                    self.hits.push((Hit::NewContact, b));
+                }
+            } else {
+                p.text_center(Face::Ui, text, Rect::new(r.x, r.y + 60.0, r.w, 40.0), if self.rows.is_empty() { "No contact matches." } else { "Select a contact." }, pal.muted);
+            }
         }
         self.detail_h = y + self.detail_scroll - r.y + 24.0;
         self.detail_scroll = self.detail_scroll.min((self.detail_h - r.h).max(0.0));

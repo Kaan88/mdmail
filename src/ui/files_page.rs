@@ -1308,6 +1308,21 @@ impl Page {
     }
 
     /// The table: the head with its check box, the rows.
+    /// An empty folder, trash, list or search: a line, and in an empty folder an Upload button
+    /// (the sidebar's, where a narrow window has folded it away).
+    fn draw_empty(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, text: f32) {
+        let searching = !self.query.trim().is_empty();
+        if !searching && !self.in_trash() && !self.in_list() && !self.pick && self.note.is_none() {
+            let button = super::states::Extra::Button { icon: icons::UPLOAD, label: "Upload" };
+            if let Some(r) = super::states::empty(p, pal, m, area, icons::FOLDER, None, "This folder is empty", "Upload files, or make a folder from New.", button) {
+                self.hits.push((Hit::Tool(Tool::Upload), r));
+            }
+            return;
+        }
+        let line = if searching { "No matching files." } else if self.in_trash() { "The trash is empty." } else { "Nothing here yet." };
+        p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), line, pal.muted);
+    }
+
     fn draw_table(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let (text, small) = (m.text, m.text_small);
         self.table.layout(body.w);
@@ -1327,8 +1342,7 @@ impl Page {
         self.list_area = area;
         if self.loading { if let Some(phase) = self.skel { self.skeleton_rows(p, pal, area, phase); } }
         if self.rows.is_empty() && !self.loading {
-            let empty = if !self.query.trim().is_empty() { "No matching files." } else if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
-            p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
+            self.draw_empty(p, pal, m, area, text);
         }
         let fs = crate::files_view::settings();
         let clip = p.clip(area);
@@ -1432,8 +1446,7 @@ impl Page {
         self.cols = (((usable + GRID_GAP) / (148.0 + GRID_GAP)).floor() as usize).max(1);
         let tw = (usable - (self.cols as f32 - 1.0) * GRID_GAP) / self.cols as f32;
         if self.rows.is_empty() && !self.loading {
-            let empty = if self.in_trash() { "The trash is empty." } else if self.in_list() { "Nothing here yet." } else { "This folder is empty. Upload files or make a folder." };
-            p.text_center(Face::Ui, text, Rect::new(area.x, area.y, area.w, area.h.min(120.0)), empty, pal.muted);
+            self.draw_empty(p, pal, m, area, text);
         }
         let fs = crate::files_view::settings();
         let clip = p.clip(area);
@@ -1553,6 +1566,8 @@ impl Page {
 
     /// The sidebar: Upload, the places, the folder tree, the storage meter.
     fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+        // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
+        if side.w <= 0.0 {  return; }
         let s = layout::side_parts(side, m, false, self.meter.is_some());
         // Upload (the accent button) where Compose stands in the mail view
         let can_upload = !self.in_trash() && !self.in_list() && self.note.is_none();

@@ -645,7 +645,7 @@ impl Shell {
 
     fn list_only(&self) -> bool { self.responsive.list_only(self.pane_off) }
 
-    fn auto_sidebar(&self) -> bool { self.responsive.fold && self.view == RailItem::Mail }
+    fn auto_sidebar(&self) -> bool { self.responsive.fold }
 
     fn base_frame(&self, cx: &Cx<'_, Msg>) -> Frame {
         let (w, h) = layout::client_size(cx.window(), cx.size());
@@ -4320,7 +4320,7 @@ impl Shell {
         if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
         if self.contacts_side_drawn(p, f) { return; }
         // the Files view draws its own sidebar with its page (folded: only the unfold button)
-        if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on() || self.admin_view()) && !self.signed_out() {
+        if ((self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on() || self.admin_view() || (self.view == RailItem::Settings && self.settings_page.is_some())) && !self.signed_out() {
             if !self.folded() { return; }
             let s = layout::strip_parts(f.side, &m);
             self.button_fill(p, s.unfold, Target::Fold, false);

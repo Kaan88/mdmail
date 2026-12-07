@@ -486,7 +486,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
     let (line, ink) = if f.status.is_empty() {
-        ("Use your mail account. mdmail talks to it over JMAP.".to_string(), pal.muted)
+        ("Sign in with your email address. Works with Stalwart mail servers.".to_string(), pal.muted)
     } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
     let s = m.text_scale.max(1.0);
     let cw = (400.0 * s).min(area.w - 32.0).max(260.0);

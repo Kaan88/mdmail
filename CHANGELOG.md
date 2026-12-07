@@ -8,6 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Controls: the mail list's and the folder tree's scrollbars can now be dragged, and a click on the track pages (held, it repeats). Hover and press on the rail, the title-bar buttons, Compose, folder rows, list rows and the reader toolbar fade per control, so moving quickly across several no longer cuts a fade short. Menus open and close with the same drop-and-fade over an HTML message as over the rest of the window, and their rows' hover fades. An HTML message's scrollbar now looks like the window's: thin, no arrow buttons, the theme's colour.
+- Small windows and first use: every view now folds its sidebar away under one rule when the window is narrow (Calendar, Files, Contacts, Settings and Admin now fold like Mail). An empty Contacts screen offers a New contact button. The sign-in line now reads plainly ("Sign in with your email address. Works with Stalwart mail servers."). Remote pictures blocked in a message show as quiet boxes instead of broken-image icons. The Files PDF preview drops the viewer's own page counter and extra toolbar items. A light-theme message whose only background is on a picture or table cell keeps the reader's page colour instead of turning white.
 ## 0.7.0 — 2026-12-08
 
 Quieter account switching, scheduled-send controls, Undo for moves, one right-click rule, input methods everywhere and Settings that keep unsaved text.
