@@ -196,6 +196,21 @@ mod reader_page_tests {
     use super::*;
 
     #[test]
+    fn every_message_page_draws_the_windows_scrollbar() {
+        let prefs = settings::Snapshot::default();
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        for dark in [true, false] {
+            set_dark(dark);
+            for body in ["<p>x</p>", "<pre>x</pre>", "<style>p{color:#333}</style><p>x</p>"] {
+                let (h, _, _) = page(body, false, true, &prefs, &a);
+                assert!(h.contains("::-webkit-scrollbar-button{display:none"), "{h}");
+                assert!(!h.contains("scrollbar-width") && !h.contains("scrollbar-color"), "the standard properties switch the webkit rules off");
+            }
+        }
+        set_dark(true);
+    }
+
+    #[test]
     fn the_body_sits_on_the_page_colour() {
         let prefs = settings::Snapshot::default();
         let a = a11y::A11y::from(&prefs, a11y::System::default());
@@ -627,17 +642,19 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
         "always" => 16,
         _ => if !plain && full_bleed() { 0 } else { 16 },
     };
+    // the page's own scrollbar looks like the window's (V6): thin, no arrows, the theme's thumb
+    let bars = mailview::scrollbar_css(crate::DARK.with(|d| d.get()));
     if themed {
         // plain text, and HTML that sets no colours of its own, take the dark reader's colours
-        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg);
+        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg);
     }
     if recolor {
         // the mail's own dark styles follow the app's theme, not the OS (resolveColorSchemeMedia)
         // and the page is dark, so its scrollbar is too (dark_mail::css paints the canvas)
         let body = dark_mail::resolve_color_scheme_media(body, true);
-        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
+        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
     }
-    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg)
+    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
 }
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;

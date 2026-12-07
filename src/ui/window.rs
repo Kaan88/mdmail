@@ -73,7 +73,7 @@ use super::metrics::{dark_from, Colours, Metrics};
 use super::reader_pane::{self as rp, MarkRead, Reader, Tool, ToolbarAt};
 use super::signin::{self, Attempt, SignIn};
 use super::timers::{refresh_for, Change, Timer, Timers};
-use super::{background, demo, icons, post, shot, skeleton, states, Msg};
+use super::{background, demo, icons, kit, post, shot, skeleton, states, Msg};
 use crate::{app, jmap, mail, settings};
 use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::WinButton;
@@ -90,7 +90,7 @@ use mdshared_ui::outline;
 use mdshared_ui::rows::Nav;
 use mdshared_ui::splitter::{self, Axis, Side, Splitter};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
-use mdshared_ui::{glyph, pane, platform, window_state};
+use mdshared_ui::{glyph, platform, window_state};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -189,6 +189,9 @@ enum Target {
     RetryNow,
 }
 
+/// The kit's key for a target of the window (its hover and press motion).
+fn target_key(t: Target) -> u64 { kit::key(("target", format!("{t:?}"))) }
+
 /// Where the list's rows come from in the demo (the server path keeps its own filter).
 #[derive(Clone, Debug, PartialEq)]
 enum DemoList {
@@ -270,6 +273,11 @@ pub struct Shell {
     shared: crate::Shared,
     tree: FolderTree,
     tree_scroll: f32,
+    /// The folder tree's scrollbar, and the strip it ran in when last drawn (none: no tree).
+    tree_bar: kit::scroll::Scroll,
+    tree_bar_at: Option<Rect>,
+    /// The list's rows as last drawn (none: no rows), for its scrollbar.
+    list_bar_at: Option<Rect>,
     /// The folder whose list is loaded.
     open: Option<String>,
     view: RailItem,
@@ -340,6 +348,10 @@ pub struct Shell {
     /// A pane state the automation command `state` forces for the shots (the mockups' empty,
     /// loading and error panes); `Off` always outside the automation mode.
     forced: states::Forced,
+    /// The kit's running specimen over the content (`specimen on`, automation only).
+    specimen: bool,
+    /// A left press is held over the specimen (its live row shows the press).
+    specimen_down: bool,
     /// The empty list's button, where it was drawn last.
     empty_btn: Option<Rect>,
     /// The error pane's "Retry now" and "Try again" buttons, while it is drawn.
@@ -524,6 +536,9 @@ impl Shell {
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
             tree_scroll: 0.0,
+            tree_bar: kit::scroll::Scroll::new(TREE_BAR_TIMER),
+            tree_bar_at: None,
+            list_bar_at: None,
             open: None,
             view: RailItem::Mail,
             text_view: RailItem::Mail,
@@ -573,6 +588,8 @@ impl Shell {
             responsive: layout::Responsive::default(),
             compact_side_open: false,
             forced: states::Forced::Off,
+            specimen: false,
+            specimen_down: false,
             empty_btn: None,
             retry_btns: Vec::new(),
             conn: Default::default(),
@@ -2596,6 +2613,73 @@ impl Shell {
         self.tree_scroll = rows.reveal(i);
     }
 
+    /// The tree's scrollbar strip and what it scrolls, for the tree drawn in `area`.
+    fn tree_extent(&self, area: Rect) -> kit::scroll::Extent {
+        let content = self.tree.outline.visible().len() as f32 * self.m.row_pitch;
+        kit::scroll::Extent { area: Rect::new(area.right() + 1.0, area.y, 6.0, area.h), content: f64::from(content), view: f64::from(area.h), offset: f64::from(self.tree_scroll) }
+    }
+
+    /// The list's and the tree's scrollbars take the pointer first (V6): a press on a thumb holds
+    /// it and a move drags it, a press on a track pages and repeats while held. True when the
+    /// event was a bar's.
+    fn scrollbars_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.signed_out() || self.popups().any() || self.modal_open() || self.cal_modal() { return false; }
+        // Escape lets go of a held thumb or track
+        if matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) && (self.mlist.bar.holding() || self.tree_bar.holding()) {
+            self.mlist.bar.cancel();
+            self.tree_bar.cancel();
+            cx.request_redraw_all();
+            return true;
+        }
+        // a press for the splitters or a toast over a bar is theirs (a held bar keeps the pointer)
+        if let Some((x, y)) = popup::event_point(event, self.pointer) {
+            let held = self.mlist.bar.holding() || self.tree_bar.holding();
+            if !held && matches!(event, Event::Press { .. } | Event::PointerMove { .. }) {
+                let under = self.toast_rects().any(|r| r.contains(x, y))
+                    || matches!(self.target(cx, x, y), Some(Target::SideGrip | Target::ListGrip));
+                if under { return false; }
+            }
+        }
+        if let Some(body) = self.list_bar_at.filter(|_| self.list_shown()) {
+            let ext = self.mlist.extent(body);
+            let out = self.mlist.bar.event(cx, ext, event, self.list_surface(body));
+            if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
+            if out.taken { return true; }
+        }
+        if let Some(area) = self.tree_bar_at {
+            let ext = self.tree_extent(area);
+            let out = self.tree_bar.event(cx, ext, event, Rect::new(area.x, area.y, area.w + 8.0, area.h));
+            if let Some(o) = out.offset { self.tree_scroll = o as f32; }
+            if out.taken { return true; }
+        }
+        false
+    }
+
+    /// What a scroll of the list draws again: the rows' body (the sticky heading and the bar are
+    /// drawn inside it).
+    fn list_surface(&self, body: Rect) -> Rect {
+        Rect::new(body.x, body.y, body.w, body.h)
+    }
+
+    /// The scrollbars' track repeat (a press held on a track).
+    fn scrollbars_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name == mlist::BAR_TIMER {
+            if let Some(body) = self.list_bar_at {
+                let out = self.mlist.bar.timer(cx, self.mlist.extent(body), name, self.list_surface(body));
+                if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
+            }
+            return true;
+        }
+        if name == TREE_BAR_TIMER {
+            if let Some(area) = self.tree_bar_at {
+                let out = self.tree_bar.timer(cx, self.tree_extent(area), name, Rect::new(area.x, area.y, area.w + 8.0, area.h));
+                if let Some(o) = out.offset { self.tree_scroll = o as f32; }
+            }
+            return true;
+        }
+        false
+    }
+
     fn scroll_tree(&mut self, dy: f32, view: f32) {
         let max = (self.tree.outline.visible().len() as f32 * self.m.row_pitch - view).max(0.0);
         self.tree_scroll = (self.tree_scroll - dy).clamp(0.0, max);
@@ -3687,6 +3771,11 @@ impl Shell {
             "palette" => { self.palette_toggle(cx); "ok".into() }
             "sheet" => { if self.ov.sheet.is_some() { self.ov.sheet = None; } else { self.sheet_open(cx); } cx.request_redraw_all(); "ok".into() }
             "centre" => { self.centre_toggle(cx); "ok".into() }
+            // specimen on|off: every kit control in every state over the content (automation only)
+            "specimen" => match rest.trim() {
+                v @ ("on" | "off") if crate::automation::enabled() => { self.specimen = v == "on"; cx.request_redraw_all(); "ok".into() }
+                _ => "usage: specimen on|off".into(),
+            },
             // state off|empty|loading|error: the mockups' pane states, for the shots (automation only)
             "state" => match states::Forced::parse(rest.trim()) {
                 Some(f) if crate::automation::enabled() => { self.forced = f; cx.request_redraw_all(); "ok".into() }
@@ -4121,9 +4210,11 @@ impl Shell {
         #[cfg(not(target_os = "macos"))]
         {
             let w = f.title.w;
+            let maximized = cx.maximized();
             for (n, b) in [(0, WinButton::Close), (1, WinButton::Max), (2, WinButton::Min)] {
-                let t = Some(Target::Caption(b));
-                chrome::draw_win_button(p, &pal, b, layout::caption(w, n), cx.maximized(), self.hover == t, self.pressed == t);
+                let t = Target::Caption(b);
+                let r = layout::caption(w, n);
+                kit::animate(p, target_key(t), r, self.target_ix(t), |p, h, pr| chrome::draw_win_button(p, &pal, b, r, maximized, h, pr));
             }
             // snap layouts over the maximize button, less the resize band at the top
             let mut max = layout::caption(w, 1);
@@ -4136,10 +4227,14 @@ impl Shell {
         let pal = self.col.pal;
         if on {
             p.rbox(r, self.m.radius, pal.on);
-        } else if self.hover == Some(t) {
-            p.rbox(r, self.m.radius, if self.pressed == Some(t) { pal.press } else { pal.hover });
+        } else {
+            kit::fill(p, target_key(t), r, self.m.radius, pal.hover, pal.press, self.target_ix(t));
         }
     }
+
+    /// The pointer's state on target `t`, for the kit: hovered, and pressed while a press that
+    /// began on it is held over it.
+    fn target_ix(&self, t: Target) -> kit::Ix { kit::Ix::of(self.hover == Some(t), self.pressed == Some(t)) }
 
     /// A count pill at the top right of a square button.
     /// The kit's `.badge`: 18 high, 11 px semibold, 5 of padding, a pill in the accent (`strong`) or
@@ -4193,7 +4288,7 @@ impl Shell {
             let on = it == self.view && (it.is_view() || it == RailItem::Settings)
                 || it == RailItem::Assistant && self.ai_open_intent();
             // the kit's .rail-btn: the hover fill, none for a press (`.rail-btn:hover` only)
-            if on { self.button_fill(p, r, t, true); } else if self.hover == Some(t) { p.rbox(r, self.m.radius, pal.hover); }
+            if on { self.button_fill(p, r, t, true); } else { kit::nav_fill(p, &pal, target_key(t), r, self.m.radius, self.hover == Some(t)); }
             if on {
                 // the kit's .rail-btn.on::before: inside the button's left edge, 12 from its ends
                 p.rbox(Rect::new(r.x, r.y + 12.0, m.mark_bar_w, r.h - 24.0), 1.5, pal.accent);
@@ -4220,6 +4315,7 @@ impl Shell {
         let m = self.m;
         p.fill(f.side, pal.title);
         cx.frost(p, f.side);
+        self.tree_bar_at = None;
         if !self.has_folders() { return; }
         if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
         if self.contacts_side_drawn(p, f) { return; }
@@ -4257,12 +4353,13 @@ impl Shell {
             let b = row_box(r, &m);
             let selected = self.tree.outline.selected() == Some(&row.id);
             let hot = self.hover == Some(Target::TreeRow(i));
+            let rk = kit::key(("tree-row", format!("{:?}", row.id)));
             if matches!(row.id, Key::Section(_)) {
                 // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
-                if hot { p.rbox(b, 6.0, pal.hover); }
+                kit::nav_fill(p, &pal, rk, b, 6.0, hot);
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             } else {
-                pane::draw_row_fill(p, &pal, b, hot, hot && self.pressed == Some(Target::TreeRow(i)), selected);
+                kit::row_fill(p, &pal, rk, b, selected, kit::Ix::of(hot, self.pressed == Some(Target::TreeRow(i))));
                 // the row a right-click or Shift+F10 menu is open for
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             }
@@ -4327,9 +4424,9 @@ impl Shell {
         }
         p.restore(clip);
         // a thin bar while the tree is longer than its area (a wide one under the pointer)
-        if let Some((track, thumb)) = rows.thumb(Rect::new(area.right() + 1.0, area.y, 6.0, area.h)) {
-            mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, area.contains(self.content_pointer().0, self.content_pointer().1));
-        }
+        self.tree_bar_at = Some(area);
+        let near = area.contains(self.content_pointer().0, self.content_pointer().1);
+        self.tree_bar.draw(p, &pal, self.tree_extent(area), near);
         // the fold button on its own row, then the storage meter at the foot
         self.button_fill(p, s.fold, Target::Fold, false);
         p.icon(icons::CHEV_DOUBLE, m.icon, s.fold.cx(), s.fold.cy(), if self.hover == Some(Target::Fold) { pal.text } else { pal.muted });
@@ -4349,7 +4446,7 @@ impl Shell {
     fn draw_compose(&self, p: &mut Painter, r: Rect, icon_only: bool) {
         let pal = self.col.pal;
         // the kit's .btn.accent: --accent-hover is 10% of the popup colour over the accent, --accent-press 20%
-        let fill = if self.hover == Some(Target::Compose) { mix(pal.accent, pal.popup, if self.pressed == Some(Target::Compose) { 0.20 } else { 0.10 }) } else { pal.accent };
+        let fill = kit::tint(target_key(Target::Compose), r, pal.accent, mix(pal.accent, pal.popup, 0.10), mix(pal.accent, pal.popup, 0.20), self.target_ix(Target::Compose));
         p.rbox(r, self.m.radius, fill);
         if icon_only {
             p.icon(icons::EDIT, self.m.icon, r.cx(), r.cy(), pal.on_accent);
@@ -4531,6 +4628,7 @@ impl Shell {
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();
+        self.list_bar_at = (!empty && !loading).then_some(body);
         if !empty && !loading { mlist::draw(p, &self.col, &m, body, &mut self.mlist, &look, senders, pointer_in); }
         // the mockups' loading and empty states (A5): a skeleton of the real rows once the load
         // is due (before that the page stays blank: a fast load never shows one)
@@ -4923,6 +5021,18 @@ impl App for Shell {
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
+        // the specimen takes the pointer over the content while it shows (its live row lights)
+        if self.specimen {
+            let content = self.frame(cx).content;
+            match event {
+                Event::PointerMove { .. } => cx.request_redraw(content),
+                Event::Press { x, y, button: Button::Left, .. } if content.contains(x, y) => { self.specimen_down = true; cx.request_redraw(content); return; }
+                Event::Release { button: Button::Left, .. } if self.specimen_down => { self.specimen_down = false; cx.request_redraw(content); return; }
+                _ => {}
+            }
+        }
+        // the scrollbars of the list and the tree take the pointer before what is under them
+        if self.scrollbars_event(cx, &event) { self.after(cx); return; }
         let popup_owns_pointer = popup::event_point(&event, self.pointer)
             .is_some_and(|(x, y)| self.popups().over(x, y));
         if matches!(event, Event::Press { .. } | Event::PressLost { .. } | Event::Focus(false)) ||
@@ -5306,6 +5416,7 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if self.scrollbars_timer(cx, name) { return; }
         if name == super::reader_pane::EDGE_TIMER {
             if self.reader.edge_tick() {
                 cx.request_redraw_all();
@@ -5519,6 +5630,9 @@ impl App for Shell {
         let _selection = super::selection::frame(cx.high_contrast());
         // a switch draws the old view as it was (input is blocked); only a sign-out shows its card
         if self.signing_out && !self.switching {
+            // nothing of the window's menu outlives the sign-out card
+            self.fx.menu_leaving = None;
+            self.fx.menu_at = None;
             self.draw_account_transition(cx, p, damage);
             return;
         }
@@ -5549,6 +5663,8 @@ impl App for Shell {
         // an open menu stands where this frame draws it before the motion reads its bounds
         #[cfg(not(target_os = "macos"))]
         if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
+        // the kit's frame: every control's hover and press motion (`ui::kit`)
+        kit::begin_frame(cx.now(), cx.anim().animates(), cx.high_contrast());
         // what changed since the last frame is saved to blend from, before this one draws
         self.motion_begin(cx, p, &f);
         self.settings_motion_begin(cx, p, &f);
@@ -5568,9 +5684,11 @@ impl App for Shell {
             };
             signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
         } else {
-            if meets(damage, f.rail) { self.draw_rail(cx, p, &f); }
+            // the rail's and the sidebar's hover fills fade over the Mica chrome (`kit::fill`):
+            // their ink is laid over those fills as the compositor shows them
+            if meets(damage, f.rail) { p.over_chrome_ink(|p| self.draw_rail(cx, p, &f)); }
             if meets(damage, f.side) || meets(damage, f.side_grip) {
-                self.draw_sidebar(cx, p, &f);
+                p.over_chrome_ink(|p| self.draw_sidebar(cx, p, &f));
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
                 if self.auto_sidebar() {
                     p.fill(Rect::new(f.side.right() - layout::SPLIT, f.side.y, layout::SPLIT, f.side.h), pal.line);
@@ -5594,6 +5712,7 @@ impl App for Shell {
                 }
                 self.restore_page_tool();
                 if self.focus.scope() != Some(Fid::WritingCard) { self.declare_focus(&f); }
+                if self.specimen { kit::specimen::draw(p, &pal, f.content, self.pointer, self.pressed.is_some() || self.specimen_down); }
                 self.motion_content(cx, p);
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
@@ -5611,7 +5730,6 @@ impl App for Shell {
                 let d = self.dock_rect(&f);
                 if meets(damage, d) { self.draw_dock(p, d); }
             }
-            self.motion_hover(cx, p);
         }
         // the keyboard's place, when the keyboard was used last (a text box marks its own focus:
         // a second ring around it would double the edge)
@@ -5645,15 +5763,33 @@ impl App for Shell {
         self.draw_writing(p, &pal, Rect::new(0.0, 0.0, w, h));
         if self.focus.scope() == Some(Fid::WritingCard) { self.declare_focus(&f); }
         self.sync_ime(cx);
+        // the window's menu comes and goes with the kit's motion: entering from this frame's pixels
+        // under it, the same over native content and over an HTML message's still (`kit::menu`)
+        let menu_k = kit::key("window-menu");
         if let Some(m) = self.menu.as_mut() {
             // one elevation for every menu, whichever code opened it: the toolkit's own shadow at
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
             let area = Rect::new(0.0, 0.0, w, h);
-            m.draw(p, &pal, area, Self::menu_look(), cx.high_contrast());
+            m.place(p, area, Self::menu_look(), cx.high_contrast());
+            // a menu that replaced another (a right click on another row while one was open)
+            // enters afresh; the same menu filtered, or pushed up from the window's foot, does not
+            let at = m.identity();
+            if self.fx.menu_at.is_some_and(|a| a != at) { kit::menu::restart(menu_k); }
+            self.fx.menu_at = Some(at);
+            let t = kit::menu::presence(menu_k, true, m.presence_bounds());
+            m.draw_motion(p, &pal, area, Self::menu_look(), cx.high_contrast(), t, menu_k);
+            self.fx.menu_leaving = Some(kit::menu::Leaving { levels: m.levels() });
             if let winmenu::WinMenu::Tree(cascade, _) = m {
                 self.folder_picker_input.after_draw(cx, cascade, p, &pal, area);
             }
             self.menu_filter_input.draw_menu(p, &pal, area);
+        }
+        if self.menu.is_none() {
+            self.fx.menu_at = None;
+            if let Some(leaving) = self.fx.menu_leaving.as_mut() {
+                let t = kit::menu::presence(menu_k, false, leaving.bounds());
+                if t > 0.0 { leaving.draw(p, &pal, Rect::new(0.0, 0.0, w, h), t); } else { self.fx.menu_leaving = None; }
+            }
         }
         if self.menu.is_none() { self.draw_search_pop(cx, p, &f); } else { self.sx.geo = None; }
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
@@ -5699,6 +5835,8 @@ impl App for Shell {
         self.finish_mac_web_cover(cx, p, w, h);
         #[cfg(not(target_os = "macos"))]
         self.finish_web_cover(cx, p, w, h);
+        // what the kit still moves is drawn again, at the animator's next frame
+        if let Some((r, at)) = kit::end_frame() { cx.animating(r); cx.anim().wake_at(at); }
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
         self.files_place_preview(cx, p.bmp, damage);
@@ -5723,6 +5861,9 @@ fn menu_key_as_shift_f10(event: Event) -> Event {
         e => e,
     }
 }
+
+/// The host timer of the folder tree's scrollbar repeat.
+const TREE_BAR_TIMER: &str = "mdmail.tree.bar";
 
 /// A held Enter, Space or access key cannot choose a second action in an open menu.
 const FOLDER_PICKER_TIMER: &str = "mdmail.field.folder-picker";
