@@ -1039,6 +1039,20 @@ pub struct Look {
     /// Settings > Composing > Quick reply: the reply bar under a conversation's open message.
     pub quick_reply: bool,
     pub blocked_tools: Vec<Tool>,
+    /// What the pane says with no message in it, from the list's state.
+    pub idle: Idle,
+}
+
+/// The reader with no message, by the list's state (A3: the two panes agree).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Idle {
+    /// Rows to choose from: "Choose a message in the list" and the moving keys.
+    Choose,
+    /// The list is empty: what can be done instead (compose, search, the shortcuts) and their
+    /// keys (`single_keys`: Settings' single-key shortcuts are on).
+    Empty { single_keys: bool },
+    /// The list is still loading: nothing to say yet.
+    Blank,
 }
 
 /// The page's own side margin (main.rs page: messageSpacing auto/always).
@@ -1411,7 +1425,15 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     match rd.shown.clone() {
         Shown::Empty => {
             rd.geo = Geo::default();
-            super::states::empty(p, &pal, m, area, icons::MAIL, None, "No message selected", "Choose a message in the list to read it here.", super::states::Extra::Keys);
+            match look.idle {
+                Idle::Choose => { super::states::empty(p, &pal, m, area, icons::MAIL, None, "No message selected", "Choose a message in the list to read it here.", super::states::Extra::Keys); }
+                Idle::Empty { single_keys } => {
+                    let keys = if single_keys { super::states::Extra::KeysOf(&[("c", "to write,"), ("/", "to search,"), ("?", "for shortcuts")]) }
+                        else { super::states::Extra::KeysOf(&[("Ctrl+N", "to write,"), ("Ctrl+F", "to search,"), ("Ctrl+K", "for commands")]) };
+                    super::states::empty(p, &pal, m, area, icons::MAIL, None, "Nothing to read", "There are no messages here. Write one, or search all your mail.", keys);
+                }
+                Idle::Blank => {}
+            }
             p.restore(clip);
             return;
         }
