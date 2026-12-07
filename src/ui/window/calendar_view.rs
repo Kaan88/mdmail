@@ -889,7 +889,6 @@ impl Shell {
         self.cal_write_with(op, ok, undo);
     }
 
-
     /// Undo of a drag: the occurrence goes back to its old start (this write offers no Undo itself).
     pub(super) fn cal_undo_move(&mut self, id: String, to: NaiveDateTime, all_day: bool, scope: i32) {
         self.cal_write_with(Op::Move { id, to, all_day, scope }, "Move undone.".into(), None);
