@@ -14,21 +14,10 @@ pub struct Config {
     pub prompts: String, // "Name: what to ask" per line
     pub memory_on: bool,
     pub hidden: bool,
-    pub render_mode: i32, // 0 WebView2, 2 plain text (see [`render_mode_of`])
-    pub remote_images: bool,
     /// Only edits of the compatibility key field may write the legacy slot.
     pub key_edited: bool,
     pub key_origin: Option<String>,
 }
-
-/// "Show email content with" as stored (`renderMode`): 0 WebView2, 2 plain text. 1 was the light
-/// renderer (Blitz), which is gone: a file that still says 1 (or anything else) gets WebView2.
-/// The numbers stay as they were, so a settings file reads the same in older builds.
-pub fn render_mode_of(stored: i64) -> i32 { if stored == 2 { 2 } else { 0 } }
-
-/// The settings row's choice (0 WebView2, 1 Plain text) for a mode, and the mode for a choice.
-pub fn render_choice(mode: i32) -> i32 { if mode == 2 { 1 } else { 0 } }
-pub fn render_mode_for_choice(choice: i32) -> i32 { if choice == 1 { 2 } else { 0 } }
 
 pub const DEFAULTS: [(&str, &str); 2] = [
     ("https://api.openai.com/v1", "gpt-4o-mini"),
@@ -82,8 +71,6 @@ impl Config {
             prompts: shared["prompts"].as_str().or_else(|| v["prompts"].as_str()).unwrap_or("").into(),
             memory_on: v["memory"].as_bool().unwrap_or(true),
             hidden: shared["hidden"].as_bool().or_else(|| v["hidden"].as_bool()).unwrap_or(false),
-            render_mode: render_mode_of(v["renderMode"].as_i64().unwrap_or(0)),
-            remote_images: v["remoteImages"].as_bool().unwrap_or(false),
             key_edited: false,
             key_origin: None,
         }
@@ -118,8 +105,7 @@ impl Config {
                 if !v.is_object() { v = json!({}); }
                 let own = json!({"provider": self.provider, "base": self.base, "model": self.model, "lang": self.lang,
                     "showCleanSpam": self.show_clean_spam, "actions": self.actions, "instructions": self.instructions,
-                    "prompts": self.prompts, "memory": self.memory_on, "hidden": self.hidden,
-                    "renderMode": self.render_mode, "remoteImages": self.remote_images});
+                    "prompts": self.prompts, "memory": self.memory_on, "hidden": self.hidden});
                 if let (Some(o), Some(own)) = (v.as_object_mut(), own.as_object()) {
                     for (k, val) in own { o.insert(k.clone(), val.clone()); }
                 }
@@ -174,24 +160,6 @@ fn clean_spam_needs_an_explicit_opt_in() {
 }
 
 #[cfg(test)]
-mod render_mode_tests {
-    use super::*;
-
-    #[test]
-    fn the_light_renderer_setting_reads_as_webview2() {
-        assert_eq!(render_mode_of(0), 0);
-        assert_eq!(render_mode_of(1), 0, "the removed light renderer falls back to WebView2");
-        assert_eq!(render_mode_of(2), 2);
-        assert_eq!(render_mode_of(-4), 0);
-        assert_eq!(render_mode_of(9), 0);
-        // the row has two choices and keeps the stored numbers
-        assert_eq!((render_choice(0), render_choice(2)), (0, 1));
-        assert_eq!((render_mode_for_choice(0), render_mode_for_choice(1)), (0, 2));
-        assert_eq!(render_choice(render_mode_of(1)), 0);
-    }
-}
-
-#[cfg(test)]
 mod save_tests {
     use super::*;
 
@@ -202,14 +170,13 @@ mod save_tests {
         let prev = json!({"assistant": {"version": 2, "claudeLocal": true}, "futureEntry": [1, 2], "model": "old", "renderMode": 2});
         std::fs::write(path(), prev.to_string()).unwrap();
         let mut c = Config::load();
-        assert_eq!(c.render_mode, 2);
         c.model = "new-model".into();
         c.save();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(path()).unwrap()).unwrap();
         assert_eq!(v["assistant"], prev["assistant"]);
         assert_eq!(v["futureEntry"], json!([1, 2]));
         assert_eq!(v["model"], "new-model");
-        assert_eq!(v["renderMode"], 2);
+        assert_eq!(v["renderMode"], 2, "an entry of an older version is left as it was");
         let _ = std::fs::remove_file(path());
     }
 

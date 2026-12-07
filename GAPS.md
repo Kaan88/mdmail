@@ -25,6 +25,20 @@ partial, 54 deferred and 59 wont-do.
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].
 
+## Settings that do part of what they say
+
+A 2026-12-07 audit traced every Settings row to the code that uses it. These rows save, come back
+and act, but fall short of what the label implies. They stay in Settings until wired.
+`settings_wiring_tests::KNOWN_GAPS` lists the one the test can see (Show file icons) and fails when
+it acts, so its entry and this line go together.
+
+| Item | What's missing | Rough size |
+|---|---|---|
+| Unread count on the taskbar icon | Pass the preference to the platform badge path, clear the existing overlay when switched off, and repaint when the toggle changes at a constant unread count. The badge cache currently keys on the count alone. | **S**, about half to one day |
+| Show file icons | Read `show_icons` where list, grid and Details fallback glyphs are drawn. Adjust the list's filename inset and keep the separate thumbnail control effective. | **S**, about half to one day |
+| Files layout default, sort key default, sort direction default | Apply a changed default to an already-open Files page. Update the cached layout, sort, table indicator and listing when the saved defaults change, while preserving in-view choices during ordinary navigation. | **S**, about one day for all three |
+| Remember Files Details visibility | Save the toolbar and close-button choice, and initialize the panel from `filesShowDetails`. Keep temporary opens from search separate from the user's chosen default. | **S**, about half a day |
+
 ## Completed
 
 - **Filterable folder destinations [T-003].** Message Move and Copy to account use the toolkit

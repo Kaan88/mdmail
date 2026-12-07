@@ -567,7 +567,7 @@ impl Shell {
         self.ai_note_link_policy(id, crate::assistant::tools::mail::message_links_off(&m));
         self.ai_note_thread_policy(id, &thread);
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
-        let allow = crate::allow_remote(false, &m);
+        let allow = crate::allow_remote(&m);
         let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();
         let has_html = prepared.html.is_some();
         crate::set_current(Some(crate::current_for(prepared, allow, links_off)), Some((m.clone(), atts)));
@@ -652,7 +652,7 @@ impl Shell {
         }
         if let Some((true, true, false, _)) = crate::current_state() {
             if !self.rx.closed.contains("images") {
-                let o = crate::images_offers(false);
+                let o = crate::images_offers();
                 let mut acts = Vec::new();
                 if o.load_once { acts.push(("show".to_string(), "Show images".to_string(), true)); }
                 if o.trust { acts.push(("trust".to_string(), "Always from this sender".to_string(), true)); }

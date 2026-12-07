@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- "Reading pane at bottom" was removed from Mail layout because it behaved like Split pane; a saved choice of it now shows as Split pane.
+
 ## 0.6.2 — 2026-12-07
 
 Sync between devices now starts on servers that rejected the old settings format.

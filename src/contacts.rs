@@ -177,7 +177,6 @@ fn server_default_book(c: &Client) -> Option<String> {
 
 fn in_filter_x(c: &Value, f: &str, dupes: &std::collections::HashSet<String>) -> bool {
     if f == "dupes:" { return c["id"].as_str().is_some_and(|i| dupes.contains(i)); }
-    if f == "directory:" { return false; }
     in_filter(c, f)
 }
 
@@ -336,9 +335,6 @@ pub struct Fetched {
     pub books: Vec<Value>,
     pub cards: Vec<Value>,
     pub states: Vec<(String, String, String)>,
-    /// The server offers the directory (principals); hand to `contacts_x::set_has_principals` on
-    /// the UI thread.
-    pub has_principals: bool,
     complete: bool,
 }
 
@@ -356,7 +352,6 @@ pub fn fetch(c: &Client) -> Option<Result<Fetched, String>> {
         cards: cards.into_iter().map(|card| namespace(card, &primary, &primary)).collect(),
         complete: states.len() == 2,
         states,
-        has_principals: c.has("urn:ietf:params:jmap:principals"),
     }))
 }
 
@@ -427,8 +422,7 @@ pub fn all_keywords() -> Vec<(String, usize)> {
     })
 }
 
-/// Pick the sidebar selection ("" all, "book:ID", "group:ID", "kw:NAME", "uncat", "dupes:",
-/// "directory:").
+/// Pick the sidebar selection ("" all, "book:ID", "group:ID", "kw:NAME", "uncat", "dupes:").
 pub fn set_filter(f: &str) {
     ST.with(|s| s.borrow_mut().filter = f.to_string());
 }
@@ -461,11 +455,12 @@ pub fn nav_rows() -> (Vec<NavRow>, i32) {
         }
         let uncat = s.cards.iter().filter(|c| keywords(c).is_empty()).count();
         drop(s);
-        // duplicates (Bulwark contact-duplicates-view) and the server directory
+        // duplicates (Bulwark contact-duplicates-view). A server "Directory" row used to follow
+        // it, behind a principals capability check nothing ever set, so it never showed. That
+        // unfinished code was removed (cut, N-002); docs/ARCHIVE.md, "R. Contacts directory",
+        // says how to restore and wire it.
         let dupes = crate::contacts_x::dupe_ids().len();
-        let mut tools_header = "Tools";
-        if dupes > 0 || current_filter() == "dupes:" { v.push(nav("dupes", "", "Duplicates", "\u{E8C8}", dupes, tools_header)); tools_header = ""; }
-        if crate::contacts_x::directory_enabled() { v.push(nav("directory", "", "Directory", "\u{E716}", crate::contacts_x::directory().len(), tools_header)); }
+        if dupes > 0 || current_filter() == "dupes:" { v.push(nav("dupes", "", "Duplicates", "\u{E8C8}", dupes, "Tools")); }
         let kws = all_keywords();
         let ncat = kws.len() + 1;
         for (i, (k, n)) in kws.into_iter().enumerate() {
@@ -482,21 +477,10 @@ pub fn nav_rows() -> (Vec<NavRow>, i32) {
 
 /// The contact list as shown: filtered, searched, ordered (by surname with
 /// sortContactsByLastName) and, with groupContactsByLetter, a letter header on each first row.
-/// Under "directory:" the server directory's entries instead.
 pub fn contact_rows() -> Vec<ContactRow> {
     let p = crate::settings::Settings::load();
     let by_letter = p.bool("groupContactsByLetter", true);
     let by_last = p.bool("sortContactsByLastName", false);
-    if current_filter() == "directory:" {
-        let q = ST.with(|s| s.borrow().query.to_lowercase());
-        return crate::contacts_x::directory().iter().filter(|p| {
-            q.is_empty() || p["name"].as_str().unwrap_or("").to_lowercase().contains(&q) || p["email"].as_str().unwrap_or("").to_lowercase().contains(&q)
-        }).map(|p| {
-            let name = p["name"].as_str().unwrap_or("").to_string();
-            ContactRow { id: format!("dir:{}", p["id"].as_str().unwrap_or("")), initials: initials(&name),
-                color: crate::mail::tint(&name), email: p["email"].as_str().unwrap_or(p["type"].as_str().unwrap_or("")).into(), name, header: String::new() }
-        }).collect();
-    }
     let dupes = crate::contacts_x::dupe_ids();
     ST.with(|s| {
         let s = s.borrow();
@@ -550,13 +534,6 @@ pub fn detail_of(c: &Value) -> ContactDetail {
         birthday: c["anniversaries"].as_object().and_then(|o| o.values().find(|a| a["kind"] == "birth"))
             .and_then(|a| a["date"]["utc"].as_str().or(a["date"].as_str()).map(|d| d[..10.min(d.len())].to_string())).unwrap_or_default(),
     }
-}
-
-/// A directory entry's simple detail (id without the "dir:" prefix).
-pub fn directory_detail(pid: &str) -> ContactDetail {
-    let p = crate::contacts_x::directory().into_iter().find(|p| p["id"] == pid);
-    let name = p.as_ref().and_then(|p| p["name"].as_str()).unwrap_or("").to_string();
-    ContactDetail { initials: initials(&name), name, emails: p.as_ref().and_then(|p| p["email"].as_str()).unwrap_or("").into(), ..Default::default() }
 }
 
 fn split(s: &str) -> Vec<String> {

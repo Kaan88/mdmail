@@ -47,10 +47,8 @@ const EXTRA_PREFS: &[&str] = &[
     "spellingDictionary",
     "filesSettings",
     "filesShowDetails",
-    "showHiddenFiles",
     "subAddressTags",
     "nestedTags",
-    "autoTrustSenders",
     "enableCrossAllView",
     "desktop.closeToTray",
     "desktop.autoUpdate",
@@ -99,7 +97,7 @@ fn pref_section(key: &str) -> &'static str {
     if key.starts_with("calendar")
         || matches!(
             key,
-            "birthdayCalendarColor" | "vacationCalendarBlocks" | "sharedCalendarColors"
+            "birthdayCalendarColor" | "sharedCalendarColors"
         )
     {
         "calendar"
@@ -1027,7 +1025,6 @@ impl Snapshot {
                 changed.push(
                     match field.as_str() {
                         "showCleanSpam" => "spam.showClean",
-                        "renderMode" => "desktop.renderMode",
                         _ => "deviceSync.assistant",
                     }
                     .into(),
@@ -1141,6 +1138,10 @@ fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_crede
         "deviceSync.account",
         "settingsSyncDisabled",
     ] {
+        assert!(!pref_allowed(key), "{key}");
+    }
+    // settings that did nothing: a local file may still hold them, they are never published
+    for key in crate::settings::REMOVED_KEYS {
         assert!(!pref_allowed(key), "{key}");
     }
     // Audit every preference the Inbox transport denied. Account-scoped preferences are

@@ -467,31 +467,31 @@ pub fn identity_addresses() -> Vec<String> {
 }
 
 /// Whether the remote content of message `m` loads when it opens: policy `allow`, or a trusted
-/// sender (Bulwark email-viewer.tsx:3129). `auto_images`: the assistant config's remote-images switch.
-pub fn allow_remote(auto_images: bool, m: &Value) -> bool {
+/// sender (Bulwark email-viewer.tsx:3129).
+pub fn allow_remote(m: &Value) -> bool {
     let prefs = settings::snapshot();
     let from = m["from"][0]["email"].as_str().unwrap_or("");
-    trust::loads_on_open(trust::policy(&prefs, auto_images), trustbook::is_trusted(&prefs, from))
+    trust::loads_on_open(trust::policy(&prefs), trustbook::is_trusted(&prefs, from))
 }
 
 /// What the "remote images blocked" banner offers for the open message.
-pub(crate) fn images_offers(auto_images: bool) -> trust::Offers {
+pub(crate) fn images_offers() -> trust::Offers {
     let prefs = settings::snapshot();
     let (from, forged) = CUR_MSG.with(|x| x.borrow().as_ref().map(|(m, _)| {
         let from = m["from"][0]["email"].as_str().unwrap_or("").to_string();
         let forged = trust::forged(&reader::open_trust(m), &from);
         (from, forged)
     }).unwrap_or_default());
-    trust::offers(trust::policy(&prefs, auto_images), &from, trustbook::is_trusted(&prefs, &from), forged)
+    trust::offers(trust::policy(&prefs), &from, trustbook::is_trusted(&prefs, &from), forged)
 }
 
 /// The policy or the trusted list changed: decide again whether the open message's remote
 /// content loads. True when the page must be drawn again.
-pub(crate) fn redecide_remote(auto_images: bool) -> bool {
+pub(crate) fn redecide_remote() -> bool {
     let Some(m) = CUR_MSG.with(|x| x.borrow().as_ref().map(|(m, _)| m.clone())) else { return false };
-    let decided = allow_remote(auto_images, &m);
+    let decided = allow_remote(&m);
     // under Ask a one-off "Load images" grant for this message stays
-    let ask = trust::policy(&settings::snapshot(), auto_images) == trust::ContentPolicy::Ask;
+    let ask = trust::policy(&settings::snapshot()) == trust::ContentPolicy::Ask;
     CUR.with(|c| c.borrow_mut().as_mut().is_some_and(|c| { let was = c.allow; c.allow = decided || (ask && was); c.remote && was != c.allow }))
 }
 
@@ -534,7 +534,7 @@ pub(crate) fn current_page(prefs: &settings::Snapshot) -> Option<(String, bool, 
 pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &settings::Snapshot) -> (String, bool, String, bool) {
     let a = a11y::A11y::from(prefs, a11y::System::detect());
     let links_off = ui::actions::links_off_at_open(m, false);
-    let cur = current_for(prepared, images || allow_remote(false, m), links_off);
+    let cur = current_for(prepared, images || allow_remote(m), links_off);
     let blocked = cur.remote && !cur.allow;
     // `page` reads the click-time link switch, which is the open message's: set for this page, put back
     let was = mailview::links_off();

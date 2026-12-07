@@ -40,14 +40,11 @@ impl ContentPolicy {
     }
 }
 
-/// The policy in the preferences. A preference never set falls back to the 0.1.x "Load remote
-/// images" switch (`legacy_allow`), so an upgrade keeps what the user chose; an unknown value
-/// is `ask`, the safe default.
-pub fn policy(prefs: &Map<String, Value>, legacy_allow: bool) -> ContentPolicy {
-    match prefs.get(POLICY_KEY) {
-        None => if legacy_allow { ContentPolicy::Allow } else { ContentPolicy::Ask },
-        Some(v) => v.as_str().and_then(ContentPolicy::parse).unwrap_or(ContentPolicy::Ask),
-    }
+/// The policy in the preferences. A preference never set, or an unknown value, is `ask`, the safe
+/// default. The 0.1.x "Load remote images" switch (`remoteImages` in the assistant file) is not
+/// read: nothing used it to decide what loads.
+pub fn policy(prefs: &Map<String, Value>) -> ContentPolicy {
+    prefs.get(POLICY_KEY).and_then(Value::as_str).and_then(ContentPolicy::parse).unwrap_or(ContentPolicy::Ask)
 }
 
 /// The bare, lower-cased address of `Name <a@b>` or `a@b` (Bulwark's `addTrustedSender` parse).
@@ -194,12 +191,13 @@ mod tests {
     fn map(v: Value) -> Map<String, Value> { v.as_object().unwrap().clone() }
     #[test]
     fn policy_reads_bulwark_values_and_falls_back_safely() {
-        assert_eq!(policy(&map(json!({})), false), ContentPolicy::Ask);
-        assert_eq!(policy(&map(json!({})), true), ContentPolicy::Allow);
-        assert_eq!(policy(&map(json!({"externalContentPolicy": "block"})), true), ContentPolicy::Block);
-        assert_eq!(policy(&map(json!({"externalContentPolicy": "allow"})), false), ContentPolicy::Allow);
-        assert_eq!(policy(&map(json!({"externalContentPolicy": "nonsense"})), true), ContentPolicy::Ask);
-        assert_eq!(policy(&map(json!({"externalContentPolicy": 3})), true), ContentPolicy::Ask);
+        assert_eq!(policy(&map(json!({}))), ContentPolicy::Ask);
+        assert_eq!(policy(&map(json!({"externalContentPolicy": "block"}))), ContentPolicy::Block);
+        assert_eq!(policy(&map(json!({"externalContentPolicy": "allow"}))), ContentPolicy::Allow);
+        assert_eq!(policy(&map(json!({"externalContentPolicy": "nonsense"}))), ContentPolicy::Ask);
+        assert_eq!(policy(&map(json!({"externalContentPolicy": 3}))), ContentPolicy::Ask);
+        // a profile that still holds the old switch gets the safe default
+        assert_eq!(policy(&map(json!({"remoteImages": true}))), ContentPolicy::Ask);
         for p in ContentPolicy::ALL { assert_eq!(ContentPolicy::parse(p.as_str()), Some(p)); }
     }
 

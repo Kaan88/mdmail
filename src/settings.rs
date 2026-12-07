@@ -186,6 +186,7 @@ fn fill(cell: &std::sync::Arc<CacheCell>, p: &std::path::Path) -> Snapshot {
     }
     let (mut m, untrusted) = match read { Read::Prefs(m) => (m, false), Read::Damaged => (Map::new(), false), Read::Unusable => (Map::new(), true) };
     drop_plugin_keys(&mut m);
+    legacy_mail_layout(&mut m);
     let migrated = crate::shared_mail::migrate_all_folders(&mut m, None);
     let prefs: Snapshot = std::sync::Arc::new(m);
     *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: migrated, untrusted });
@@ -299,6 +300,21 @@ pub(crate) fn bool_pref(key: &str, default: bool) -> bool { get_bool(&current(),
 /// [`Settings::str`] on the prefs as last saved, without copying them.
 pub(crate) fn str_pref(key: &str, default: &str) -> String { get_str(&current(), key, default) }
 
+/// The mail layout as it applies: `focus` (the message list alone) or `split`. The "Reading pane
+/// at bottom" layout was removed because it behaved like Split pane, so `horizontal`, saved by an
+/// earlier version or synced from another device, and any other value is Split pane.
+pub(crate) fn mail_layout(p: &Map<String, Value>) -> &'static str {
+    if get_str(p, "mailLayout", "split") == "focus" { "focus" } else { "split" }
+}
+
+/// [`mail_layout`] of the prefs as last saved.
+pub(crate) fn mail_layout_pref() -> &'static str { mail_layout(&current()) }
+
+/// A saved `mailLayout` of `horizontal` becomes `split`.
+fn legacy_mail_layout(p: &mut Map<String, Value>) {
+    if p.get("mailLayout").and_then(Value::as_str) == Some("horizontal") { p.insert("mailLayout".into(), json!("split")); }
+}
+
 /// [`Settings::int`] on the prefs as last saved, without copying them.
 #[allow(dead_code)]
 pub(crate) fn int_pref(key: &str, default: i64) -> i64 { get_int(&current(), key, default) }
@@ -378,7 +394,7 @@ pub(crate) fn device_preference(key: &str) -> bool {
             | "birthdayCalendarColor" | "emailTemplates" | "signatures" | "forwardTo" | "forwardEnabled"
             | "retentionConsent" | "calendarSubscriptions" | "calendarReminderHistory" | "phishingReportAddress"
             | "notificationMutes" | "trustedSenders" | "trustedSendersFrom" | "trustedSendersAddressBook"
-            | "autoTrustSenders" | "subAddressTags" | "vacationCalendarBlocks" | "explicitSettings")
+            | "subAddressTags" | "explicitSettings")
     {
         return false;
     }
@@ -427,7 +443,6 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "sendDelaySeconds" => vec![(json!(0), "Off"), (json!(5), "5 seconds"), (json!(10), "10 seconds"), (json!(20), "20 seconds"), (json!(30), "30 seconds")],
         // Bulwark UNREAD_SECTION_SIZES
         "mvUnreadSectionSize" => vec![(json!(5), "5 messages"), (json!(10), "10 messages"), (json!(15), "15 messages"), (json!(20), "20 messages"), (json!(25), "25 messages"), (json!(50), "50 messages")],
-        "composePlacement" => vec![(json!("sidebar"), "In the sidebar"), (json!("rail"), "On the navigation rail"), (json!("floating"), "Floating button")],
         "theme" => vec![(json!("system"), "System"), (json!("light"), "Light"), (json!("dark"), "Dark"), (json!("warm"), "Warm"), (json!("cool"), "Cool")],
         // the accent: the brand's own, Windows', a swatch of the mockups, or a colour typed
         ACCENT_KEY => ACCENTS.iter().map(|(v, l)| (json!(v), *l)).collect(),
@@ -466,31 +481,37 @@ pub const ACCENTS: [(&str, &str); 10] = [
 ];
 const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6, "Soft"), (8, "Default"), (10, "Round"), (12, "Rounder"), (16, "Roundest")];
 
-/// Bulwark settings that mean nothing in this desktop app, so no row shows them (a row that does
-/// nothing is worse than none). Each has the reason. A test keeps every other row with a key
-/// read by some code (`every_shown_row_is_read_somewhere`).
-pub const NOT_APPLICABLE: [(&str, &str); 19] = [
-    ("composePlacement", "the Compose button is in the sidebar; the rail and floating placements are not built"),
-    ("proInterface", "an experimental Bulwark layout"),
+/// Rows of the extracted schema that are left out on purpose, each with the reason. The settings
+/// that meant nothing in this desktop app are gone from the schema itself, with their defaults,
+/// sync entries and backup keys (see [`removed_key`]); only a row that stands in for a working
+/// control stays here. A test keeps every other row with a key read by some code
+/// (`every_shown_row_is_read_somewhere`).
+pub const NOT_APPLICABLE: [(&str, &str); 1] = [
     ("proofreading", "Bulwark's proofreading add-on; 'Underline misspelled words' checks spelling here"),
-    ("debugMode", "no log viewer; crashes are written by the crash guard"),
-    ("rtlEditingSupport", "the composer has no paragraph direction button yet"),
-    ("showOnboardingOnNewDevices", "no introductory tour in the desktop app"),
-    ("uiStyle", "Bulwark's web styles (Bento, Nordic); the look is the Theme and Accent rows"),
-    ("keepAppsLoaded", "the web app's tabs; the apps here are views of one window"),
-    ("swipeRightAction", "touch screens only"),
-    ("swipeLeftAction", "touch screens only"),
-    ("listColumns", "the message list has no table mode yet (needs the toolkit table in the list)"),
-    ("messageListOrderScope", "the list order presets are not offered, so there is no scope to choose"),
-    ("sidebarAccountSwitcher", "the same switch as 'Show account header in sidebar' (sidebarAccountHead)"),
-    ("showRailAccountList", "the rail shows the active account; others switch from its menu"),
-    // v28-settings: rows that showed a choice and changed nothing
-    ("interfaceLayout", "nothing moves with it here; its one effect, Bulwark's unread-first Inbox, is the Inbox type row"),
-    ("visualAlerts", "no visual alert is built (no flashing title, no reminder that stays)"),
-    ("focusRing", "the focus outline is the toolkit's, shown while the keyboard is used; it has no setting yet"),
-    ("largeTargets", "control sizes are fixed by the toolkit; there is no larger set yet"),
-    // contacts_x keeps the directory's reader (RFC 9670 principals) for when the list is built
-    ("showContactsDirectory", "the Contacts view has no Directory list yet (parity N-002, waiting for the owner)"),
+];
+
+/// Settings that an earlier version showed or stored and that no longer do anything. Nothing
+/// offers, defaults, syncs or reads them any more. A settings file, a backup or an Inbox or Files
+/// sync payload that still holds one loads as before and the value is ignored (a backup counts it
+/// with the retired settings it skips); a sync never publishes it again.
+pub(crate) fn removed_key(key: &str) -> bool { REMOVED_KEYS.contains(&key) }
+
+/// The keys [`removed_key`] knows.
+pub(crate) const REMOVED_KEYS: [&str; 42] = [
+    // accessibility keys of Bulwark that were imported, defaulted and synced but never read
+    "reduceTransparency", "showColorNames", "appFont", "readingMask", "pauseAnimatedImages",
+    "focusRing", "focusAlwaysVisible", "largeTargets", "largeCursor", "openOnHover",
+    "nativeScrollbars", "readAloudRate", "readAloudVoice", "composeFontFamily", "composeFontSize",
+    "visualAlerts", "announceNewMail", "announceRowPreview", "simpleMode", "simpleModePagedList",
+    "showAccessibilityButton",
+    // rows that were hidden because the feature is cut or does not exist on the desktop
+    "uiStyle", "proInterface", "debugMode", "keepAppsLoaded", "showOnboardingOnNewDevices",
+    "rtlEditingSupport", "listColumns", "messageListOrderScope", "swipeLeftAction", "swipeRightAction",
+    "sidebarAccountSwitcher", "showRailAccountList", "showContactsDirectory",
+    // the Compose button's place, the app-wide time zone (the OS zone is used), the advanced switch
+    "composePlacement", "timeZone", "showAdvancedSettings",
+    // old copies: the assistant file's reader switches, and top-level aliases of other settings
+    "renderMode", "remoteImages", "showHiddenFiles", "autoTrustSenders", "vacationCalendarBlocks",
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
@@ -557,13 +578,18 @@ pub const HOME: [(&str, &str); 6] = [
 
 fn home_elsewhere(key: &str, tab: &str) -> bool { HOME.iter().any(|(k, h)| *k == key && *h != tab) }
 
+/// Bulwark's interface layout. It has no row and moves nothing here; a profile that chose its
+/// Mountain View value keeps the unread-first Inbox ([`inbox_type`]), so the key is still read,
+/// imported and synced.
+pub(crate) const INTERFACE_LAYOUT: &str = "interfaceLayout";
+
 /// The Inbox type as it applies: chosen, or Bulwark's unread-first Inbox for a profile that chose
 /// its Mountain View layout (the only thing that layout changed here), else the plain Inbox.
 pub fn inbox_type(p: &Map<String, Value>) -> &'static str {
     match p.get("mvInboxType").and_then(Value::as_str) {
         Some("unread-first") => "unread-first",
         Some(_) => "default",
-        None if get_str(p, "interfaceLayout", "default") == "mountain-view" => "unread-first",
+        None if get_str(p, INTERFACE_LAYOUT, "default") == "mountain-view" => "unread-first",
         None => "default",
     }
 }
@@ -573,7 +599,7 @@ pub fn inbox_type(p: &Map<String, Value>) -> &'static str {
 /// ("unread-first") for everyone, which here would turn the unread-first Inbox on in every layout.
 pub fn migrate_inbox_type(state: &mut Map<String, Value>) {
     if !state.contains_key("mvInboxType") { return; }
-    let mountain = state.get("interfaceLayout").and_then(Value::as_str) == Some("mountain-view");
+    let mountain = state.get(INTERFACE_LAYOUT).and_then(Value::as_str) == Some("mountain-view");
     let chosen = state.get("explicitSettings").and_then(|v| v.as_array()).is_some_and(|a| a.iter().any(|x| x == "mvInboxType"));
     if !mountain && !chosen { state.remove("mvInboxType"); }
 }
@@ -897,7 +923,7 @@ impl Settings {
             .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
         let scope = crate::mail::folder_scope();
         let mut prefs = self.prefs.clone();
-        prefs.retain(|key, _| !key.starts_with("deviceSync."));
+        prefs.retain(|key, _| !key.starts_with("deviceSync.") && !removed_key(key));
         let login = crate::mail::view_login();
         for key in LOGIN_LIST_KEYS {
             if let Some(list) = login_list(self.prefs.get(key), &login) {
@@ -940,7 +966,7 @@ impl Settings {
             drop_plugin_keys(&mut o);
             let kinds = self.known_kinds();
             let known = o.keys().filter(|k| kinds.contains_key(k.as_str()) || crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) || LOGIN_LIST_KEYS.contains(&k.as_str())).count();
-            if !o.contains_key("explicitSettings") && known == 0 && !o.keys().any(|key| retired_key(key)) { return Err(not_export()); }
+            if !o.contains_key("explicitSettings") && known == 0 && !o.keys().any(|key| retired_key(key) || removed_key(key)) { return Err(not_export()); }
             o
         };
         let mut imported = obj;
@@ -949,12 +975,14 @@ impl Settings {
         // Bulwark's own export: a `false` it never recorded as chosen means "not decided" (on),
         // and a `default` tone it never recorded as chosen was the old default before Involved
         if v["app"] != "mdmail" && v["app"] != "barbican" { crate::trustbook::migrate_book_default(&mut imported); crate::notify::migrate_sound_default(&mut imported); migrate_inbox_type(&mut imported); }
+        // the Reading pane at bottom layout became Split pane
+        legacy_mail_layout(&mut imported);
         let before = imported.len();
-        imported.retain(|key, _| !retired_key(key));
+        imported.retain(|key, _| !retired_key(key) && !removed_key(key));
         let retired = before - imported.len();
         if retired > 0 {
             if let Some(explicit) = imported.get_mut("explicitSettings").and_then(Value::as_array_mut) {
-                explicit.retain(|key| !key.as_str().is_some_and(retired_key));
+                explicit.retain(|key| !key.as_str().is_some_and(|key| retired_key(key) || removed_key(key)));
                 if explicit.is_empty() { imported.remove("explicitSettings"); }
             }
         }
@@ -1051,7 +1079,7 @@ impl Settings {
             }
             let ok = match kinds.get(&k).map(String::as_str) {
                 // the keys kept with the AI key: never from a file
-                _ if k.starts_with("ai.") || k.starts_with("deviceSync.") || matches!(k.as_str(), "admin.key" | "spam.showClean" | "desktop.renderMode") => false,
+                _ if k.starts_with("ai.") || k.starts_with("deviceSync.") || matches!(k.as_str(), "admin.key" | "spam.showClean") => false,
                 // state without a settings row, kept so an export and import round trip keeps it:
                 // tags, pinned folders, calendar colours
                 _ if k == "emailKeywords" => v.as_array().is_some_and(|a| a.iter().all(|t| t["id"].is_string())),
@@ -1060,6 +1088,8 @@ impl Settings {
                 _ if k == "sharedCalendarColors" => v.is_object(),
                 _ if k == crate::identities::KEY_PREFERRED => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
+                // no row any more; only its Mountain View value still means something (`inbox_type`)
+                _ if k == INTERFACE_LAYOUT => v.is_string(),
                 _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
                 _ if k == crate::shared_mail::ALL_FOLDERS => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
@@ -1108,7 +1138,7 @@ impl Settings {
         PAGES.iter().map(|p| (p.id.to_string(), p.label.to_string(), p.group.to_string(), String::new(), 0)).collect()
     }
 
-    pub fn tab_models(&self, _advanced: bool) -> Vec<SettingTab> {
+    pub fn tab_models(&self) -> Vec<SettingTab> {
         let mut v = vec![];
         let mut last = String::new();
         for (id, label, group, icon, indent) in self.tab_list() {
@@ -1170,7 +1200,7 @@ impl Settings {
                             .map(|o| (o[0].clone(), o[1].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default(),
                     };
                     if opts.is_empty() { continue; }
-                    let cur = if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else {
+                    let cur = if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else if key == "mailLayout" { json!(mail_layout(&self.prefs)) } else {
                         self.prefs.get(key).cloned().or_else(|| r.get("default").cloned())
                             .unwrap_or(if key == "theme" { json!("dark") } else { Value::Null })
                     };
@@ -1433,7 +1463,7 @@ impl Settings {
                 if tab == "privacy" {
                     out.insert(0, row("section", "", "Remote content", "Images and other content loaded from the internet can tell senders when you read their mail."));
                     // Bulwark externalContentPolicy (stores/settings-store.ts:444): ask / block / allow
-                    let policy = crate::trust::policy(&self.prefs, cfg.remote_images);
+                    let policy = crate::trust::policy(&self.prefs);
                     out.insert(1, select(crate::trust::POLICY_KEY, "Remote content", "Ask: blocked until you load a message's images or trust its sender. Always block: only trusted senders load. Always load: never blocked.",
                         &crate::trust::ContentPolicy::ALL.map(|p| p.label()), crate::trust::ContentPolicy::ALL.iter().position(|p| *p == policy).unwrap_or(0) as i32));
                     // Bulwark trustedSendersAddressBook (default on): the list lives in the server's
@@ -1493,10 +1523,9 @@ impl Settings {
         match layout(tab) { Some(spec) => regroup(rows, spec), None => rows }
     }
 
-    pub fn search(&self, q: &str, cfg: &Config, acc: &Account, advanced: bool) -> Vec<SettingRow> {
+    pub fn search(&self, q: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
         let q = q.to_lowercase();
         let mut out = vec![];
-        let _ = advanced;
         for (id, label, ..) in self.tab_list() {
             let hits: Vec<SettingRow> = self.rows(&id, cfg, acc).into_iter()
                 .filter(|r| r.kind != "section" && (r.label.to_lowercase().contains(&q) || r.desc.to_lowercase().contains(&q)))
@@ -1545,7 +1574,6 @@ impl Settings {
             "admin.key" => { crate::admin::set_key(value.as_str().unwrap_or("")); return; }
             "ai.lang" => cfg.lang = value.as_str().unwrap_or("").into(),
             "spam.showClean" => { Config::save_show_clean_spam(value.as_bool().unwrap_or(false)); return; }
-            "desktop.renderMode" => cfg.render_mode = crate::ai::render_mode_of(value.as_i64().unwrap_or(0)),
             // Bulwark's list is an array of lower-cased addresses; the page edits it as text
             "trustedSenders" => {
                 let list = crate::trust::parse_list(value.as_str().unwrap_or(""));
@@ -1634,8 +1662,6 @@ impl Settings {
 
     /// Value to store for a select row's chosen index.
     pub(crate) fn select_value(&self, key: &str, index: i32) -> Value {
-        // the row's choices are WebView2 and Plain text; the stored numbers are 0 and 2 (ai.rs)
-        if key == "desktop.renderMode" { return json!(crate::ai::render_mode_for_choice(index)); }
         if key.starts_with("ai.") || key.starts_with("desktop.") { return json!(index); }
         if key == crate::trust::POLICY_KEY { return crate::trust::ContentPolicy::ALL.get(index as usize).map_or(Value::Null, |p| json!(p.as_str())); }
         if let Some(o) = option_override(key) { return o.get(index as usize).map(|x| x.0.clone()).unwrap_or(Value::Null); }
@@ -2547,7 +2573,7 @@ mod bad_file_tests {
         let s = Settings::with_prefs(Default::default());
         let acc = Account { email: "a@example.org".into(), server: "s".into(), auth: "Basic".into(), ..Account::default() };
         let bad = |t: &str| super::unresolved(t) || (t.contains('{') && t.contains('}'));
-        for tab in s.tab_models(true) {
+        for tab in s.tab_models() {
             for r in s.rows(&tab.id, &crate::ai::Config::default(), &acc) {
                 for t in [&r.label, &r.desc, &r.text].into_iter().chain(r.options.iter()) {
                     assert!(!bad(t), "{} / {}: {t:?}", tab.id, r.label);

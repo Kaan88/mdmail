@@ -106,6 +106,21 @@ Remove the mail and events timeline, related links, chooser and new-contact shor
 
 Parity rows: `G-011`. Restore with `git revert 56d4c71` and reconcile later edits in the affected files.
 
+### R. Contacts directory
+
+Remove the server directory browser's code (owner, 2026-12-07; N-002 is cut). It was never wired, so no user ever saw it. `set_has_principals` had no caller and nothing read `Fetched.has_principals`, so `directory_enabled()` was always false and the "Directory" row in `nav_rows` never appeared. `src/ui/contacts_page.rs` (the sidebar build, around lines 323-346) has no `"directory"` arm, `set_filter("directory:")` was never called, and nothing called `load_directory` or `set_directory`, so the directory list was always empty. Nothing in the editor, composer or Assistant used it either.
+
+Deleted, from `src/contacts_x.rs`: the capability check (`directory_enabled`, `set_has_principals`), `fetch_directory` and `load_directory` (`Principal/query` with `Principal/get`, falling back to `Principal/get` without ids when the server refuses the query), `set_directory`, `directory` and `directory_loaded`, `principal_card`, `principal_subtitle`, `directory_entry` and `add_from_directory`, and the state that held the list. From `src/contacts.rs`: `Fetched.has_principals` (set from `c.has("urn:ietf:params:jmap:principals")`), the `directory` row in `nav_rows`, the `directory:` filter in `contact_rows` and `in_filter_x` (rows with ids `dir:ID`), and `directory_detail`. From `src/reader_live_tests.rs`: the `load_directory` call, a live `Principal/query` check in the Stalwart parity test that no longer runs. The old `showContactsDirectory` switch (default on, read by `directory_enabled`) was removed earlier with the other dead settings; a saved value is ignored.
+
+Parity rows: `N-002`, `S-showContactsDirectory`. The code as it was is in `b726ca48` (`git show b726ca48:src/contacts_x.rs`). The removal is the commit titled "Remove the Contacts Directory entry". Reverting it brings back the code, but the feature was never finished, so it still has to be wired:
+
+1. Call `contacts_x::set_has_principals` with the fetched `Fetched.has_principals` on the UI thread when a contacts load lands.
+2. Add a `"directory"` arm to the sidebar build in `src/ui/contacts_page.rs` (a `Side::Row` with filter `directory:`), and handle selecting it in `open_side` and `side_selected`.
+3. Call `load_directory` off the UI thread and `set_directory` on it (once, when `directory_loaded()` is false).
+4. Handle `dir:ID` rows: show `directory_detail` (or `principal_card` and `principal_subtitle`) in the detail pane, and wire an "Add to contacts" action to `add_from_directory`.
+5. Optionally put the `showContactsDirectory` toggle back: a row in `ui/settings-schema.json` (Contacts, after "Sort by last name"), remove it from `settings::REMOVED_KEYS`, and make `directory_enabled()` read it again (default on). Without it the directory shows whenever the server has the capability.
+6. Restore the live `Principal/query` check in `reader_live_tests.rs`.
+
 ## Restoring one group
 
 A three-way simulation after merging main at `ca55834` found that C, K, L, N and P revert without a textual conflict. Main added new conflict paths for E, J and Q. B, D and G already conflicted in files that main also changed. I now also conflicts in the parity file, where the owner confirmed G-049 stays active.

@@ -25,8 +25,8 @@
 //!
 //! Deferred to M12 (the reader settings are being reworked in parallel, and `ai.rs` still runs
 //! the assistant until then):
-//! * moving the reader settings `show_clean_spam`, `render_mode` and `remote_images` out of
-//!   `ai::Config` (they are not assistant settings and have no place here);
+//! * moving the reader setting `show_clean_spam` out of `ai::Config` (it is not an assistant
+//!   setting and has no place here);
 //! * deleting the earlier key's entry [`OLD_SECRET`] once `ai.rs` is gone (the migration only
 //!   reads it).
 use super::anthropic::{self, ModelInfo};
@@ -688,12 +688,13 @@ pub(crate) fn sync_settings() -> Result<Value, String> {
     Ok(file.get("assistant").cloned().unwrap_or_else(|| migrate(&file, "").to_value()))
 }
 
-pub(crate) const SYNC_DESKTOP: &[&str] = &["showCleanSpam", "renderMode", "remoteImages"];
+/// The reader settings kept in this file that sync. `renderMode` and `remoteImages` were two more;
+/// nothing reads them, so they stay in an old file untouched and a copy from another device
+/// that still carries them is ignored.
+pub(crate) const SYNC_DESKTOP: &[&str] = &["showCleanSpam"];
 
 fn sync_desktop_values(file: &Value) -> Value {
-    json!({"showCleanSpam": file["showCleanSpam"].as_bool().unwrap_or(false),
-        "renderMode": crate::ai::render_mode_of(file["renderMode"].as_i64().unwrap_or_default()),
-        "remoteImages": file["remoteImages"].as_bool().unwrap_or(false)})
+    json!({"showCleanSpam": file["showCleanSpam"].as_bool().unwrap_or(false)})
 }
 
 pub(crate) fn sync_desktop() -> Result<Value, String> {
@@ -715,8 +716,7 @@ pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<
     for (name, expected, value) in updates {
         if SYNC_DESKTOP.contains(&name.as_str()) {
             if desktop[name] != *expected { continue; }
-            let val = if name == "renderMode" { json!(crate::ai::render_mode_of(value.as_i64().unwrap_or_default())) }
-                else { json!(value.as_bool().unwrap_or(false)) };
+            let val = json!(value.as_bool().unwrap_or(false));
             if val != *expected { file[name] = val.clone(); desktop_changed = true; }
             applied.push((name.clone(), val));
             continue;
@@ -809,7 +809,7 @@ const OLD_OPENAI_MODEL: &str = "gpt-4o-mini";
 /// | `lang` | `translateTo` |
 /// | `instructions`, `prompts` | as they are |
 /// | `memory`, `hidden` | as they are (mdmail's extras) |
-/// | `showCleanSpam`, `renderMode`, `remoteImages` | none: reader settings, left where they are |
+/// | `showCleanSpam` | none: a reader setting, left where it is (as are the old `renderMode` and `remoteImages`) |
 ///
 /// The key keeps the origin its entry is bound to (never one from the file): see [`key_check`].
 pub fn migrate(old: &Value, old_key: &str) -> Settings {
