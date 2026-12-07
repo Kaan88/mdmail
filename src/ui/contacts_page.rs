@@ -1627,6 +1627,7 @@ mod tests {
 
     #[test]
     fn a_hover_over_contact_rows_draws_the_rows_not_the_window() {
+        let _prefs = crate::settings::CacheScope::new();
         use crate::ui::fx::Redraw;
         load();
         let mut page = Page::new();

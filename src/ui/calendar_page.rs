@@ -3237,6 +3237,7 @@ mod tests {
 
     #[test]
     fn a_hover_in_the_calendar_draws_the_controls_it_moves_between_and_a_dialog_the_window() {
+        let _prefs = crate::settings::CacheScope::new();
         use crate::ui::fx::Redraw;
         let mut page = page();
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);

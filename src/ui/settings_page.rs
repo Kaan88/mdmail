@@ -462,6 +462,12 @@ impl Page {
         (0..self.form.rows().len()).find(|&i| self.form.rect_of_row(i).contains(x, y))
     }
 
+    /// What besides row values a click can change: the focused row, the focus ring, the
+    /// multi-line editor, an open dropdown. A click that leaves it as it was drew only its rows.
+    pub fn click_state(&self) -> (Option<u32>, bool, bool, bool) {
+        (self.form.focus_id(), self.kb, self.lines.is_some(), self.dropdown_open())
+    }
+
     /// The form's rows now, copied.
     pub fn form_rows(&self) -> Vec<Row> { self.form.rows().to_vec() }
 

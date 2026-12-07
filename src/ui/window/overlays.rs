@@ -244,6 +244,8 @@ impl Shell {
         let before = h.w.query().to_string();
         // where the card (and its edit menu) stood before the event
         let was = palette_bounds(&h.w);
+        // an edit menu that opens with this event has no bounds before it (and none to name)
+        let menu_was = h.w.edit_menu_open();
         // the query box has a field's whole mouse editing and its edit menu (the toolkit's
         // pointer route, measured with the window's own Gfx)
         let Some(gfx) = cx.gfx() else { return true };
@@ -309,12 +311,13 @@ impl Shell {
         // (more or fewer rows), is all that is drawn again; the dim over the window is there
         let (w, h) = cx.size();
         let title_h = self.m.title_h;
+        let now_menu = self.ov.pal.as_ref().is_some_and(|host| host.w.edit_menu_open());
         let now = self.ov.pal.as_mut().map(|host| {
             host.w.layout(Rect::new(0.0, 0.0, w, h * 0.875), title_h);
             palette_bounds(&host.w)
         });
         match (was, now) {
-            (a, Some(b)) if !leaves => cx.request_redraw(crate::ui::fx::union(a, b)),
+            (a, Some(b)) if !leaves && (menu_was || !now_menu) => cx.request_redraw(crate::ui::fx::union(a, b)),
             _ => cx.request_redraw_all(),
         }
         true

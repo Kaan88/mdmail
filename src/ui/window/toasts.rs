@@ -231,6 +231,8 @@ impl Shell {
             Some(Target::ToastClose(k)) => Some((k, ToastHit::Close)),
             _ => None,
         };
+        // the stack's motion is its own group, so what else moves in the window can be told apart
+        anim.group("toasts");
         let placed = toast_stack(p, &pal, page, &mut self.toasts.stack, anim, "toasts", hover);
         self.comp.undo_link = None;
         let undo_key = if self.undo_offered() { self.toasts.key } else { None };
@@ -244,9 +246,21 @@ impl Shell {
                 }
             }
         }
-        // the stack moves in its own rectangle: the next frame of its motion draws only there
-        // (named every frame a toast is drawn; naming costs nothing while nothing animates)
-        if let Some(r) = toast_envelope(placed.iter().map(|(_, t)| t.presence_bounds())) { cx.animating(r); }
+        anim.ungroup();
+        // the stack moves in its own rectangle: the next frame of its motion draws only there.
+        // Named while it moves (its place changed, or the animator says its group is in flight)
+        let tag = mdshared_ui::anim::Id::new("toasts");
+        let rects = |v: &[(u64, RichToast)]| v.iter().map(|(k, t)| (*k, t.rect)).collect::<Vec<_>>();
+        let moving = rects(&placed) != rects(&self.toasts.hits) || anim.group_deadlines().iter().any(|&(g, _)| g == tag);
+        if moving {
+            if let Some(r) = toast_envelope(placed.iter().map(|(_, t)| t.presence_bounds())) { cx.animating(r); }
+            // other motion in the window that names nothing (a chevron turning, a drop target's fade)
+            // would stall under the strip: then the whole window, as before
+            if cx.anim().ungrouped_deadline().is_some() {
+                let (w, h) = cx.size();
+                cx.animating(Rect::new(0.0, 0.0, w, h));
+            }
+        }
         self.toasts.hits = placed;
     }
 

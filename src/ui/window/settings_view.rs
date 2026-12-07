@@ -405,12 +405,8 @@ impl Shell {
         self.settings_server_load();
         if local && self.status.is_empty() && self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out() {
             let f = self.frame(cx);
-            // a toggle or a choice that changed its own row alone: that row
-            let changed = self.settings_changed_rows().or_else(|| {
-                // a press that changed nothing but how a row looks: the rows the pointer touched
-                let page = self.settings_page.as_ref()?;
-                super::motion_settings::hot_damage(&self.sfx.hot, page, self.settings_side(), f.side, std::time::Instant::now())
-            });
+            // a toggle or a choice that changed the value of its own row alone: that row
+            let changed = self.settings_changed_rows();
             cx.request_redraw(match changed {
                 Some(row) => row,
                 None => if self.settings_side() { crate::ui::fx::union(f.side, f.content) } else { f.content },

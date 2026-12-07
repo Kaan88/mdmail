@@ -24,7 +24,7 @@ pub(super) struct SettingsFx {
     /// the next frames draw, instead of the whole view.
     pub(super) hot: Hot,
     /// The form's rows just before the last press or release, to find which one it changed.
-    rows_before: Option<Vec<sp_row::Row>>,
+    rows_before: Option<(Vec<sp_row::Row>, (Option<u32>, bool, bool, bool))>,
 }
 
 /// How long after the last input the view's motion is taken to be its (a hover fade is 90 ms, a
@@ -136,7 +136,10 @@ impl Shell {
         hot.touch(now);
         // a press or release can change a row's value: keep the rows as they stand, to see which did
         if matches!(event, Event::Press { button: Button::Left, .. } | Event::Release { button: Button::Left, .. }) {
-            if matches!(event, Event::Press { .. }) { self.sfx.rows_before = Some(page.form_rows()); }
+            if matches!(event, Event::Press { .. }) { self.sfx.rows_before = Some((page.form_rows(), page.click_state())); }
+        } else {
+            // only the click that made the act is compared: a key's act draws the content
+            self.sfx.rows_before = None;
         }
         let hot = &mut self.sfx.hot;
         let key = (page.tab_id().to_string(), page.scroll_key(split));
@@ -164,10 +167,12 @@ impl Shell {
     }
 
     /// The rows the last press or release changed, when that is all it changed: their rectangles.
-    pub(super) fn settings_changed_rows(&self) -> Option<Rect> {
-        let before = self.sfx.rows_before.as_ref()?;
-        let page = self.settings_page.as_ref().filter(|p| !p.dropdown_open())?;
-        let at = value_changes(before, page.form_rows_ref())?;
+    pub(super) fn settings_changed_rows(&mut self) -> Option<Rect> {
+        let (before, state) = self.sfx.rows_before.take()?;
+        let page = self.settings_page.as_ref()?;
+        // a popup, the multi-line editor or the focus ring involved: not only rows
+        if page.click_state() != state || state.2 || state.3 { return None; }
+        let at = value_changes(&before, page.form_rows_ref())?;
         if at.is_empty() { return None; }
         let rects: Vec<Rect> = at.into_iter().map(|i| page.row_rect(i)).collect();
         hot_rect(&rects)
@@ -193,7 +198,7 @@ impl Shell {
 /// when the input is known to have touched rows alone: their rectangles (and the page list at the
 /// side while its hover fades). None when anything else may move, and the content is drawn.
 pub(super) fn hot_damage(hot: &Hot, page: &Page, split: bool, side: Rect, now: Instant) -> Option<Rect> {
-    if !hot.active(now) || hot.full || page.dropdown_open() { return None; }
+    if !hot.active(now) || hot.full || page.dropdown_open() || page.lines.is_some() { return None; }
     if hot.key.as_ref() != Some(&(page.tab_id().to_string(), page.scroll_key(split))) { return None; }
     let body = page.body_rect();
     let mut rects: Vec<Rect> = hot.rows.iter().map(|&i| page.row_rect(i)).filter(|r| r.w > 0.0 && r.h > 0.0 && meets(*r, body)).collect();
