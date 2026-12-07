@@ -2288,19 +2288,18 @@ impl Shell {
         self.apply_backdrop(cx);
     }
 
-    /// The backdrop Settings > Appearance chose, and the window's own dark/light pinned to
-    /// mdmail's palette. Windows draws Mica and Acrylic in the window's mode, and winit sets that
-    /// mode from Windows' app mode on every setting change; a light palette on dark Mica smears
-    /// its text. A pinned theme is kept by winit through those changes (a "system" theme stays
-    /// unpinned, so the system theme event still comes). Runs at start and on every `set_theme`
-    /// (the system theme event, Settings and the test hooks), palette change or not.
+    /// The backdrop Settings > Appearance chose, and the window's dark/light held at mdmail's
+    /// palette. Windows draws Mica and Acrylic in the window's DWM dark mode, and winit sets that
+    /// from Windows' app mode on every setting change without remembering a theme: a light
+    /// palette on dark Mica smears its text. `platform::win::hold_window_mode` puts mdmail's
+    /// mode back after winit's handler (a "system" theme follows Windows, so nothing is held).
+    /// Runs at start and on every `set_theme` (the system theme event, Settings and the test
+    /// hooks), palette change or not; the window's focus reasserts it too.
     fn apply_backdrop(&self, cx: &mut Cx<'_, Msg>) {
         cx.set_backdrop(backdrop_for(cfg!(windows), &settings::str_pref("backdrop", "mica")), &self.col.pal);
         #[cfg(windows)]
-        {
-            use winit::window::Theme;
-            let pinned = (self.theme != "system").then_some(if self.col.pal.dark { Theme::Dark } else { Theme::Light });
-            cx.window().set_theme(pinned);
+        if let Some(h) = window_hwnd(cx.window()) {
+            crate::platform::win::hold_window_mode(h, (self.theme != "system").then_some(self.col.pal.dark));
         }
     }
 
@@ -5077,7 +5076,13 @@ impl App for Shell {
                 self.pressed = None;
                 cx.request_redraw_all();
             }
-            Event::Focus(_) | Event::Scale(_) => cx.request_redraw_all(),
+            Event::Focus(_) | Event::Scale(_) => {
+                #[cfg(windows)]
+                if matches!(event, Event::Focus(true)) {
+                    if let Some(h) = window_hwnd(cx.window()) { crate::platform::win::reassert_window_mode(h); }
+                }
+                cx.request_redraw_all()
+            }
             Event::Resize { .. } => {}
             Event::Theme { dark } => {
                 self.system_dark = Some(dark);
@@ -5539,6 +5544,12 @@ mod list_menu_key_tests {
         assert_eq!(list_menu_key_target(Some(Fid::Reader), Some(1)), ListMenuKey::Nothing);
         assert_eq!(list_menu_key_target(None, Some(1)), ListMenuKey::Nothing);
     }
+}
+
+#[cfg(windows)]
+fn window_hwnd(w: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(h) => Some(h.hwnd.get()), _ => None }
 }
 
 /// The window backdrop for the setting's value ("mica", "acrylic", "off"). Only Windows has the
