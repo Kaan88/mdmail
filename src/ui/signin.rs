@@ -106,6 +106,8 @@ pub struct SignIn {
     shape: (f32, bool, bool, f32),
     /// The card moved on the screen since the window last asked (the input method's caret).
     moved: bool,
+    /// The card as drawn last (for the tests: every part lies inside it).
+    card: Rect,
 }
 
 impl Default for SignIn {
@@ -125,7 +127,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -539,6 +541,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     }
     f.anchor = look.focus.zip(local(look.focus, &plan, f.sso_busy)).map(|(part, r)| (part, r.y));
     f.view = if scrolls { c.inset(1.0) } else { area };
+    f.card = c;
     crate::ui::elevation::mid(p, c, 8.0, pal.dark);
     p.frame(c, 8.0, pal.popup, pal.popup_line);
     let clip = scrolls.then(|| p.clip(c.inset(1.0)));
@@ -821,13 +824,23 @@ mod tests {
                 assert!(r.bottom() <= area.bottom(), "{name}: {part:?}");
             }
         }
-        // the mockup's card: 576 high, the Sign in button 36 high at 54 under the code row's place
+        // the mockup's card, in terms no font changes: the rows that carry no wrapped text keep
+        // their pitch, the card is centred and holds every control, and it is at least the
+        // mockup's 576 high (a longer message or hint, in another font, makes it taller)
         let mut f = SignIn::new("mail.example.com", "robin@example.com");
         drawn(&mut f, &mut gfx, area, 1.0, None);
-        let (b, e) = (f.rect(Part::SignIn).unwrap(), f.rect(Part::Field(Field::Email)).unwrap());
-        assert!((b.h - 36.0).abs() < 0.01);
-        let top = ((area.y + area.h / 2.0) - 288.0).round();
-        assert!((e.y - (top + 108.0 + 32.0 + 20.0)).abs() < 1.0, "{e:?} under a card at {top}");
+        let (b, o, l) = (f.rect(Part::SignIn).unwrap(), f.rect(Part::Sso).unwrap(), f.rect(Part::CodeLink).unwrap());
+        assert!((b.h - 36.0).abs() < 0.01 && (o.h - 32.0).abs() < 0.01);
+        assert!((o.y - b.y - 81.0).abs() < 0.01 && (l.y - o.y - 46.0).abs() < 0.01, "{b:?} {o:?} {l:?}");
+        assert!(f.card.h >= 576.0 - 0.01, "{:?}", f.card);
+        assert!((f.card.cy() - area.cy()).abs() <= 1.0, "centred: {:?} in {area:?}", f.card);
+        for (name, mut f) in states() {
+            drawn(&mut f, &mut gfx, area, 1.0, None);
+            assert!(f.card.y >= area.y + 12.0 - 0.01 && f.card.bottom() <= area.bottom() - 12.0 + 0.01, "{name}: {:?}", f.card);
+            for (part, r) in f.parts.clone() {
+                assert!(r.x >= f.card.x && r.right() <= f.card.right() && r.y >= f.card.y && r.bottom() <= f.card.bottom(), "{name}: {part:?} at {r:?} is outside {:?}", f.card);
+            }
+        }
     }
 
     #[test]
