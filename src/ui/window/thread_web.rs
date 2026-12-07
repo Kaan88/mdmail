@@ -959,7 +959,7 @@ impl Shell {
         if !card_input_current(&ev, show, live_show) { return; }
         match ev {
             WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
-            WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); }
+            WebEvent::Shell => { w.shell = true; w.web.shell_loaded(); cx.request_redraw_all(); }
             // the page fades in over the card's skeleton, as the open message's does (v29-list)
             WebEvent::Ready(n) => { let fade = cx.anim().animates(); w.web.reveal(n, fade); }
             WebEvent::Revealed(n) => {
@@ -1070,6 +1070,7 @@ impl Shell {
                 let id = w.owner.clone().unwrap_or_default();
                 if let (Some(m), Some(prep)) = (self.reader.cards.get(&id).and_then(|b| b.msg.clone()), self.rx.cards.prepared.get(&id).cloned()) {
                     let (html, script, page_bg, blocked) = crate::page_for(&m, prep, self.rx.cards.images.contains(&id), &prefs);
+                    w.web.set_background(&bg);
                     w.seq = w.web.reshow(&html, script, &page_bg);
                     w.bg = bg.clone();
                     if let Some(b) = self.reader.cards.get_mut(&id) { b.images_blocked = blocked; }
@@ -1183,7 +1184,8 @@ impl Shell {
                     let covered = self.reader.covered_cards.contains(&s.id) || self.rx.web_cover.covers(s.slot);
                     #[cfg(target_os = "macos")]
                     let covered = self.rx.web_cover.covers(s.slot);
-                    let p = webview::placement(s.slot, true, covered);
+                    // not on screen before its shell page loaded: nothing of it has drawn (R4)
+                    let p = webview::placement(s.slot, w.shell, covered);
                     w.web.place(cx, s.slot, p);
                     p
                 }

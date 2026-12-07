@@ -28,6 +28,9 @@ pub(super) struct FilePreview {
     use_web: bool,
     start_web: bool,
     navigation_posted: bool,
+    /// The preview's own frame (its dark stage, "Loading preview…") was on screen before the view
+    /// came over it: never a native view over the Files list behind (R5).
+    shell_presented: bool,
     web_error: Option<String>,
     still: Option<crate::ui_types::Raster>,
     covered_still: Option<crate::ui_types::Raster>,
@@ -113,9 +116,10 @@ impl FilePreview {
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
             Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
-                // white until WebView2 draws, for a PDF too: WebView2's first frame of a PDF is a
-                // light one, which a grey placeholder showed as a flash (v32-flicker captures)
-                p.fill(body, [255, 255, 255]);
+                // the stage colour, the view's own background too (`webview::FILE_STAGE_BG`): the
+                // view shows it until the document has drawn, so nothing light flashes (R5)
+                p.fill(body, crate::ui::webview::rgb_of(crate::ui::webview::FILE_STAGE_BG));
+                p.text_center(Face::Ui, 14.0, body, "Loading preview…", pal.muted);
                 if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { crate::ui::reader_pane::draw_still(p, still.as_raw(), still.width(), still.height(), body); }
             }
             Some(Shown::Doc { body: html, head, cut, .. }) => {
@@ -246,7 +250,7 @@ impl Shell {
         let seq = self.files.preview_seq;
         let sub = model::preview_sub(&name, &mime, size);
         self.files.preview = Some(FilePreview {
-            login, key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false,
+            login, key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
             web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
             fallback_text: None, text_draw_us: 0, shot: None,
             scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false, hits: vec![], pressed: None,
@@ -512,6 +516,14 @@ impl Shell {
             // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
             // Only from a draw call that drew the whole slot (the frame may come in pieces): else
             // the view waits where it was for a frame that draws the slot
+            // coming on screen: the preview's own frame was presented first (R5)
+            if place == Place::Shown && self.files.preview_web_place != Place::Shown {
+                if let Some(p) = self.files.preview.as_mut().filter(|p| !p.shell_presented) {
+                    p.shell_presented = true;
+                    place = self.files.preview_web_place;
+                    cx.request_redraw(slot);
+                }
+            }
             if cx.child_window_capabilities().reveal && place == Place::Shown && self.files.preview_web_place != Place::Shown {
                 let whole = damage.x <= slot.x + 0.5 && damage.y <= slot.y + 0.5 && damage.right() >= slot.right() - 0.5 && damage.bottom() >= slot.bottom() - 0.5;
                 if whole { web.prime_show(slot, cx.scale(), bmp); } else { place = self.files.preview_web_place; cx.request_redraw(slot); }
@@ -663,7 +675,7 @@ impl Shell {
             login: self.rec_account(),
             key: "automation-fixture".into(), name: label, sub: crate::human_size(meta.len()),
             order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
-            use_web: false, start_web: false, navigation_posted: false, web_error: None,
+            use_web: false, start_web: false, navigation_posted: false, shell_presented: false, web_error: None,
             still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(), fallback_text: None,
             text_draw_us: 0, shot: None, scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false,
             hits: vec![], pressed: None,

@@ -160,11 +160,14 @@ impl MailWeb {
             tag: Cell::new(tag),
             ..Input::default()
         });
+        // until the page has drawn, WebKitGTK shows this (white otherwise: R4, R5)
+        let initial_bg = if file_kind.is_some() { super::FILE_STAGE_BG.to_string() } else { crate::mailview::reader_bg() };
         let builder = WebViewBuilder::new()
             .with_incognito(true)
             .with_visible(false)
             .with_focused(false)
             .with_devtools(false)
+            .with_background_color(super::rgba_of(&initial_bg))
             .with_autoplay(false)
             .with_download_started_handler(|_, _| false)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
@@ -463,6 +466,10 @@ impl MailWeb {
         if seq == self.seq() {
             self.script(&format!("window.__bb.reveal({seq},{fade})"));
         }
+    }
+    /// What the view shows before its page has drawn (a theme change: the new page colour).
+    pub fn set_background(&self, bg: &str) {
+        let _ = self.view.set_background_color(super::rgba_of(bg));
     }
     pub fn blank(&mut self, bg: &str) {
         self.next_show();

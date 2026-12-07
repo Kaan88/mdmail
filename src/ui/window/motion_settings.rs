@@ -1,8 +1,7 @@
-//! Motion that belongs to Settings and to a theme change: the dropdown menu's fade as it opens
-//! and goes, the content cross-fading when the theme changes colours, and the status line's
-//! presence. Another Settings page, another contact, Files folder or Calendar date is on screen in
+//! Motion that belongs to Settings: the dropdown menu's fade as it opens and goes, and the
+//! status line's presence. A theme change is one frame (window and pages together, R3). Another Settings page, another contact, Files folder or Calendar date is on screen in
 //! the first frame, with no blend (`design/MOTION.md`). The timings and curves are `ui/fx.rs`'s
-//! (the same `Slot`s, `THEME_MS`/`POPUP_MS`), the knobs, the segments, the hover fills and the
+//! (the same `Slot`s, `POPUP_MS`), the knobs, the segments, the hover fills and the
 //! nav indicator are the toolkit's and `settings_page.rs`'s own (`Form::draw_animated`,
 //! `fluent::MOVE`). Reduced motion (the animator's policy) begins nothing.
 use super::*;
@@ -14,24 +13,19 @@ pub(super) const SETTINGS_GROUP: &str = "settings";
 pub(super) struct SettingsFx {
     /// The page body, while a dropdown's menu opens or goes.
     menu: Slot,
-    /// The content region, when the theme's colours change (not the frosted title row, rail and side pane: their Mica key changes with the theme, so a snapshot of them would go black; they follow the backdrop's own switch).
-    theme: Slot,
     /// The view shown and how far its pages are scrolled, as of the last frame.
     scroll: Option<(RailItem, bool, f32, f32)>,
     tab: Option<String>,
     menu_open: bool,
-    colours: Option<[Rgb; 4]>,
 }
 
 impl SettingsFx {
     pub(super) fn new() -> SettingsFx {
         SettingsFx {
             menu: Slot::new("fx-settings-menu", fx::POPUP_MS),
-            theme: Slot::new("fx-theme", fx::THEME_MS),
             scroll: None,
             tab: None,
             menu_open: false,
-            colours: None,
         }
     }
 }
@@ -39,13 +33,8 @@ impl SettingsFx {
 impl Shell {
     /// At the start of a frame (after `motion_begin`): what Settings or the theme changed.
     pub(super) fn settings_motion_begin(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, f: &Frame) {
-        let pal = self.col.pal;
-        let colours = [pal.page, pal.accent, pal.text, pal.title];
-        let was = self.sfx.colours.replace(colours);
-        // the whole window blends from the old colours to the new (a hard flip otherwise)
-        if was.is_some_and(|c| c != colours) {
-            self.sfx.theme.begin(cx.anim(), p, f.content);
-        }
+        // a theme change is one frame: the window and its pages change together (R3), so no
+        // blend of the old bitmap lingers over a page already in the new colours
         let on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         if on {
             let hc = cx.high_contrast();
@@ -90,11 +79,6 @@ impl Shell {
     /// After the content (with the other blends): the dropdown menu's.
     pub(super) fn settings_motion_content(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         if let Some(r) = self.sfx.menu.finish(cx.anim(), p) { cx.animating(r); }
-    }
-
-    /// The end of the frame, over everything: the theme's blend.
-    pub(super) fn settings_motion_end(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
-        if let Some(r) = self.sfx.theme.finish(cx.anim(), p) { cx.animating(r); }
     }
 
     /// Settings' own drawing wants frames while something of it moves: the content and the list.

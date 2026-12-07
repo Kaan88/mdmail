@@ -144,6 +144,10 @@ pub struct Rx {
     pub links: Vec<String>,
     /// A popup covers the page (it is parked, its still drawn), or one that closed still fades.
     pub covered: bool,
+    /// A theme change waits for the open page (R3): it was sent the new colours, and the window
+    /// keeps the old ones until that page is revealed (or `THEME_HOLD_TIMER` runs out), so the
+    /// page and the reader around it change together. The colours and darkness to apply.
+    pub theme_hold: Option<(crate::ui::metrics::Colours, bool)>,
     /// A popup was open in the last frame.
     pub open_last: bool,
     /// What the popups cover now (kept while a closed one fades, unless input came: `linger_cut`).
@@ -212,7 +216,7 @@ impl Shell {
     fn web_ok(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.web.is_none() && self.rx.web_error.is_none() {
             match MailWeb::create(cx) {
-                Ok(w) => self.web = Some(w),
+                Ok(w) => { self.web = Some(w); self.rx.shell_ready = false; }
                 Err(e) => self.rx.web_error = Some(e),
             }
         }
@@ -233,12 +237,16 @@ impl Shell {
             WebEvent::Shell => {
                 self.rx.shell_ready = true;
                 if let Some(w) = self.web.as_mut() { w.shell_loaded(); }
+                // the view may go on screen now (`place_web`)
+                cx.request_redraw_all();
             }
-            WebEvent::Ready(n) => { let fade = cx.anim().animates(); if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
+            // a page in new theme colours swaps in at once: the window's colours change with it
+            WebEvent::Ready(n) => { let fade = cx.anim().animates() && self.rx.theme_hold.is_none(); if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
             WebEvent::Revealed(n) => {
                 if n == self.rx.seq {
                     self.rx.revealed = n;
                     self.reader.web_waiting = false;
+                    self.end_theme_hold(cx);
                     cx.request_redraw_all();
                 }
             }
@@ -461,6 +469,7 @@ impl Shell {
         #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
         if self.web.as_ref().is_some_and(MailWeb::process_failed) {
             if let Some(web) = self.web.take() { web.forget(cx); }
+            self.rx.shell_ready = false;
             self.reader.html = false;
             self.reader.web_waiting = false;
             self.rx.web_error = Some(format!("{} stopped while displaying this message.", webview::ENGINE));
@@ -534,7 +543,9 @@ impl Shell {
         self.apply_timers(cx);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
-        let on = shown && self.reader.html && self.reader.is_ready();
+        // not on screen before its shell page loaded: until then the reader's own colour shows
+        // in the slot, not a native view that has drawn nothing yet (R4)
+        let on = shown && self.reader.html && self.reader.is_ready() && self.rx.shell_ready;
         let mut slot = if on { self.reader.web_slot() } else { None };
         // the status line over the foot of the content stays readable
         if let (Some(s), false) = (slot.as_mut(), self.status.is_empty()) {
@@ -2220,7 +2231,7 @@ impl Shell {
             "html": self.reader.html,
             "web": {
                 "made": self.web.is_some(), "page_h": webview::page_height(), "heights": webview::heights(), "page_top": self.reader.page_top, "error": self.rx.web_error, "shell": self.rx.shell_ready, "seq": self.rx.seq, "revealed": self.rx.revealed,
-                "waiting": self.reader.web_waiting, "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
+                "waiting": self.reader.web_waiting, "theme_hold": self.rx.theme_hold.is_some(), "conv": self.reader.conv.is_some(), "covered": self.rx.covered, "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
                 "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "cover_captures": self.rx.cover_captures, "focus": self.rx.web_focus,
                 "cover": { "scrim": self.rx.web_cover.scrim, "rects": self.rx.web_cover.rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>(), "cards": self.reader.covered_cards },
             },
