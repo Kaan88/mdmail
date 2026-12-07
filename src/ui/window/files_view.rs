@@ -920,7 +920,7 @@ impl Shell {
         if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
         let act = match *event {
             Event::PointerMove { x, y } => {
-                if page.pointer_move(x, y) { cx.request_redraw_all(); }
+                { let d = page.pointer_move_redraw(x, y); super::redraw_for(cx, d); }
                 // the picker is modal over the content
                 let mine = area.contains(x, y) || (picker && f.content.contains(x, y));
                 if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }

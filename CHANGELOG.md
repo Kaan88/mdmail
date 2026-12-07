@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- A toast, a Settings switch or a hover over a row in Calendar, Contacts or Files now redraws only the part of the window that changes, and typing in the command palette or moving in the shortcuts sheet only that card, so large windows keep up and the screen no longer flickers on big monitors.
 - On Windows, the sidebar and title text no longer look smeared when mdmail's theme and Windows' app mode differ (for example a light theme with Windows in dark mode): the window frame now follows mdmail's theme, not Windows'.
 - Windows: Settings > Appearance > Window backdrop chooses Mica (as before), Acrylic or None for the frame behind the title bar, rail and folder pane.
 - HTML messages and file previews no longer flash white before they appear, and when you switch between light and dark the message changes colour together with the rest of the window instead of a moment later.

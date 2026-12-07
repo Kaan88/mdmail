@@ -456,6 +456,30 @@ impl Page {
         self.tabs.iter().position(|t| t.id == "backup")
     }
 
+    /// The form row under `x, y` (inside the scrolling body), as the index `row_rect` takes.
+    pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.form.body_rect().contains(x, y) { return None; }
+        (0..self.form.rows().len()).find(|&i| self.form.rect_of_row(i).contains(x, y))
+    }
+
+    /// What besides row values a click can change: the focused row, the focus ring, the
+    /// multi-line editor, an open dropdown. A click that leaves it as it was drew only its rows.
+    pub fn click_state(&self) -> (Option<u32>, bool, bool, bool) {
+        (self.form.focus_id(), self.kb, self.lines.is_some(), self.dropdown_open())
+    }
+
+    /// The form's rows now, copied.
+    pub fn form_rows(&self) -> Vec<Row> { self.form.rows().to_vec() }
+
+    /// The form's rows now.
+    pub fn form_rows_ref(&self) -> &[Row] { self.form.rows() }
+
+    /// Row `i` of the form as last drawn, scrolling included.
+    pub fn row_rect(&self, i: usize) -> Rect { self.form.rect_of_row(i) }
+
+    /// The form's scrolling body as last drawn, and its scrollbar's strip at the right edge.
+    pub fn body_rect(&self) -> Rect { self.form.body_rect() }
+
     /// Whether a dropdown's menu or a colour picker is open (the form says; only the menu's fade reads it).
     pub fn dropdown_open(&self) -> bool { self.form.popup_open() }
 

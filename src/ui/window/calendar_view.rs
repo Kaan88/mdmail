@@ -1513,7 +1513,7 @@ impl Shell {
                 return false;
             }
             Event::PointerMove { x, y } => {
-                if page.pointer_move(x, y) { cx.request_redraw_all(); }
+                { let d = page.pointer_move_redraw(x, y); super::redraw_for(cx, d); }
                 // Event hover preview: the delay runs on a timer (`peek_fire` when it is over)
                 if let Some(ms) = page.take_peek_arm() { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }
                 let Some(page) = self.cal.page.as_mut() else { return false };

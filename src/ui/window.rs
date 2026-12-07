@@ -425,6 +425,15 @@ fn union(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
 }
 
+/// Asks for what a pointer move changed (`fx::Redraw`): its rectangle, or the whole window.
+fn redraw_for(cx: &mut Cx<'_, Msg>, d: crate::ui::fx::Redraw) {
+    match d {
+        crate::ui::fx::Redraw::Nothing => {}
+        crate::ui::fx::Redraw::Rect(r) => cx.request_redraw(r),
+        crate::ui::fx::Redraw::Whole => cx.request_redraw_all(),
+    }
+}
+
 /// What the search field's text asks of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SearchStep {
@@ -3433,7 +3442,16 @@ impl Shell {
                 "ok".into()
             }
             // says `rest` on the status line, so as a toast (the toasts' probes)
-            "toast" if !rest.is_empty() => { self.status = rest.into(); cx.request_redraw_all(); "ok".into() }
+            "toast" if !rest.is_empty() => {
+                self.status = rest.into();
+                // a line said and nothing else: the strip the toasts stand in, as a window does when the line has no other effect
+                if self.files_has_preview() || self.signed_out() { cx.request_redraw_all(); } else {
+                    let f = self.frame(cx);
+                    let (w, h) = cx.size();
+                    cx.request_redraw(toasts::toast_zone(self.toast_page(&f, w, h)));
+                }
+                "ok".into()
+            }
             "toast" => "usage: toast TEXT".into(),
             // the background window's caret blinks (it is steady there, for steady screenshots)
             "caret-blink" => { self.caret_blink_bg = rest.trim() == "on"; cx.request_redraw_all(); format!("caret-blink {}", self.caret_blink_bg) }
@@ -4055,6 +4073,11 @@ impl Shell {
                 p.rbox(Rect::new(c.0 - 3.5, c.1 - 3.5, 7.0, 7.0), 3.5, pal.accent);
             }
         }
+    }
+
+    /// The open view draws its own sidebar with its page.
+    fn page_draws_side(&self) -> bool {
+        self.contacts_owns_side() || (self.view == RailItem::Files && self.files.page.is_some()) || self.cal_on() || self.admin_view()
     }
 
     fn draw_sidebar(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
@@ -4937,8 +4960,8 @@ impl App for Shell {
                 }
                 // the scrollbars widen under the pointer
                 let (lx, ly) = self.last_move;
-                if self.list_body(&f).contains(x, y) != self.list_body(&f).contains(lx, ly) { cx.request_redraw(f.list); }
-                if f.reader.contains(x, y) != f.reader.contains(lx, ly) { cx.request_redraw(f.reader); }
+                if self.list_shown() && self.list_body(&f).contains(x, y) != self.list_body(&f).contains(lx, ly) { cx.request_redraw(f.list); }
+                if self.reader_shown() && f.reader.contains(x, y) != f.reader.contains(lx, ly) { cx.request_redraw(f.reader); }
                 self.last_move = (x, y);
                 let over_clear = f.search.and_then(|r| self.search.clear_rect(r)).is_some_and(|c| c.contains(x, y));
                 if over_clear != self.over_clear { self.over_clear = over_clear; cx.request_redraw_all(); }
@@ -5225,9 +5248,16 @@ impl App for Shell {
             // the preview's wait or its grace ran out; a grace may hand over to another event's wait
             Some(Timer::CalImportResult) => self.cal_check_import_results(cx, true),
             Some(Timer::CalPeek) => {
-                let (changed, arm) = match self.cal.page.as_mut() { Some(p) => (p.peek_fire(), p.take_peek_arm()), None => (false, None) };
+                let (changed, arm, redraw) = match self.cal.page.as_mut() {
+                    Some(p) => {
+                        let card = p.peek_rect();
+                        let changed = p.peek_fire();
+                        (changed, p.take_peek_arm(), if changed { p.peek_redraw(card) } else { crate::ui::fx::Redraw::Nothing })
+                    }
+                    None => (false, None, crate::ui::fx::Redraw::Nothing),
+                };
                 if let Some(ms) = arm { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }
-                if changed { cx.request_redraw_all(); }
+                if changed { redraw_for(cx, redraw); }
             }
             Some(Timer::Tip) => self.tip_tick(cx),
             // the typing paused: the search runs (Enter runs it at once and keeps it in the history)
@@ -5390,7 +5420,10 @@ impl App for Shell {
                 }
             }
             let assistant_bar = self.reader_drawer_bar(&f);
-            if meets(damage, f.mail_area()) || assistant_bar.is_some_and(|bar| meets(damage, bar)) {
+            // Contacts, Files, Calendar and Admin draw their own sidebar with the page (`draw_content`):
+            // damage in the sidebar alone must reach the page, or the sidebar is drawn empty
+            let page_side = meets(damage, f.side) && !self.settings_side() && !self.folded() && !self.signed_out() && self.page_draws_side();
+            if meets(damage, f.mail_area()) || page_side || assistant_bar.is_some_and(|bar| meets(damage, bar)) {
                 let (focused, hc) = (cx.focused(), cx.high_contrast());
                 self.draw_content(p, &f, damage, focused, hc, cx.anim());
                 if let Some(Fid::ListHead(part)) = self.focus.focused() {
@@ -5431,7 +5464,7 @@ impl App for Shell {
         self.refresh_files_preview_undo();
         let mut toast_page = self.toast_page(&f, w, h);
         let preview = self.files_has_preview();
-        if !preview { self.draw_toasts(p, cx.anim(), toast_page); }
+        if !preview { self.draw_toasts(cx, p, toast_page); }
         let transfer = self.draw_transfer(cx, p);
         // the tooltip, every control's (`window/tips.rs`): over the content and the toasts, under
         // the dialogs, menus and popups (none shows while one is open)
@@ -5440,7 +5473,7 @@ impl App for Shell {
         self.draw_files_overlays(p, &f, toast_height);
         if preview {
             toast_page.h -= self.files_toast_offset();
-            self.draw_toasts(p, cx.anim(), toast_page);
+            self.draw_toasts(cx, p, toast_page);
         }
         self.draw_modals(cx, p, damage);
         self.draw_folder_rename(cx, p);

@@ -247,7 +247,7 @@ impl Shell {
         if page.route(cx, event, keyed_now, text) { return true; }
         let act = match *event {
             Event::PointerMove { x, y } => {
-                if page.pointer_move(x, y) { cx.request_redraw_all(); }
+                { let d = page.pointer_move_redraw(x, y); super::redraw_for(cx, d); }
                 return area.contains(x, y);
             }
             Event::Press { x, y, button: Button::Left, .. } if area.contains(x, y) => page.press(x, y),
