@@ -83,8 +83,10 @@ pub struct SignIn {
     /// The line under the title: what went wrong, or "Continue in your browser…".
     pub status: String,
     pub error: bool,
-    /// Where the parts were drawn last (hits): what shows of them, in the window.
+    /// Where the parts were drawn last (hits), whole, at the offset `drawn`: what shows of them
+    /// now is `placed`, so a wheel turn moves the hits before the next draw.
     parts: Vec<(Part, Rect)>,
+    drawn: f32,
     /// How far the card's content is scrolled (a window too short for it), the furthest it
     /// goes, and the part of the window it shows in.
     scroll: f32,
@@ -98,6 +100,12 @@ pub struct SignIn {
     /// grows or shrinks (the server found, a longer message), the card moves with it, so the
     /// part stays where the eye left it.
     anchor: Option<(Part, f32)>,
+    /// The card's place (left edge, content top) and what its scrolling stands on (card height,
+    /// scrolling, shed, text size) at the last draw.
+    placed_at: (f32, f32),
+    shape: (f32, bool, bool, f32),
+    /// The card moved on the screen since the window last asked (the input method's caret).
+    moved: bool,
 }
 
 impl Default for SignIn {
@@ -117,7 +125,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None }
+        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -293,21 +301,34 @@ impl SignIn {
 
     pub fn part_at(&self, x: f32, y: f32) -> Option<Part> {
         // the show button lies over the password field: it comes first
-        self.parts.iter().find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
+        self.parts.iter().find(|(_, r)| self.placed(*r).is_some_and(|r| r.contains(x, y))).map(|(p, _)| *p)
+    }
+
+    /// The scroll in whole pixels: what is drawn, and what the hits follow.
+    fn offset(&self) -> f32 { self.scroll.round() }
+
+    /// `r` (as drawn) where it is now, as much of it as shows in the window.
+    fn placed(&self, r: Rect) -> Option<Rect> {
+        within(Rect::new(r.x, r.y + self.drawn - self.offset(), r.w, r.h), self.view)
     }
 
     /// A wheel turn (winit's sign: positive `dy` scrolls up) over the form; true when the card moved.
+    /// The scroll keeps its fraction (a trackpad's small turns add up); the card moves by whole pixels.
     pub fn wheel(&mut self, dy: f32) -> bool {
-        let to = (self.scroll - dy).clamp(0.0, self.max_scroll).round();
-        let moved = to != self.scroll;
-        self.scroll = to;
+        let before = self.offset();
+        self.scroll = (self.scroll - dy).clamp(0.0, self.max_scroll);
+        let moved = self.offset() != before;
+        self.moved |= moved;
         moved
     }
+
+    /// Whether the card moved on the screen since this was last asked.
+    pub fn take_moved(&mut self) -> bool { std::mem::take(&mut self.moved) }
 
     /// The text of the focused part changed: bring it into view at the next draw.
     pub fn keep_in_view(&mut self) { self.revealed = None; }
 
-    pub fn rect(&self, part: Part) -> Option<Rect> { self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r) }
+    pub fn rect(&self, part: Part) -> Option<Rect> { self.parts.iter().find(|(p, _)| *p == part).and_then(|(_, r)| self.placed(*r)) }
 }
 
 fn discovery_domain(email: &str) -> Option<&str> {
@@ -494,6 +515,12 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         if look.focus == Some(part) { f.scroll += r.y - was; }
     }
     f.scroll = f.scroll.clamp(0.0, max);
+    // the card's height, its mode or the text size changed: the focused part is brought into view again
+    let shape = (c.h, scrolls, plan.logo.is_none(), s);
+    if shape != f.shape {
+        f.shape = shape;
+        f.revealed = None;
+    }
     // a failure is shown at the top of the card: bring it into view; the focus then stays
     if (f.status.as_str(), f.error) != (f.seen.0.as_str(), f.seen.1) {
         if f.error && !f.status.is_empty() { f.scroll = 0.0; f.revealed = look.focus; }
@@ -510,19 +537,20 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
             f.scroll = f.scroll.clamp(0.0, max);
         }
     }
-    f.scroll = f.scroll.round();
     f.anchor = look.focus.zip(local(look.focus, &plan, f.sso_busy)).map(|(part, r)| (part, r.y));
     f.view = if scrolls { c.inset(1.0) } else { area };
     crate::ui::elevation::mid(p, c, 8.0, pal.dark);
     p.frame(c, 8.0, pal.popup, pal.popup_line);
     let clip = scrolls.then(|| p.clip(c.inset(1.0)));
-    let (x, oy) = (c.x + 32.0, c.y - f.scroll);
+    let (x, oy) = (c.x + 32.0, c.y - f.offset());
+    if (x, oy) != f.placed_at {
+        f.placed_at = (x, oy);
+        f.moved = true;
+    }
+    f.drawn = f.offset();
     let at = |r: Rect| Rect::new(r.x + x, r.y + oy, r.w, r.h);
     f.parts.clear();
-    let view = f.view;
-    for (part, r) in plan.parts(f.sso_busy) {
-        if let Some(r) = within(at(r), view) { f.parts.push((part, r)); }
-    }
+    for (part, r) in plan.parts(f.sso_busy) { f.parts.push((part, at(r))); }
     let focused = |part: Part| look.focus == Some(part);
     if let Some(y) = plan.logo {
         p.icon(icons::MAIL, 20.0, x + 10.0, oy + y, pal.accent);
@@ -597,7 +625,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     if scrolls && max > 0.0 {
         // a thin thumb at the card's right edge while the content runs on (the settings list's)
         let h = (c.h * c.h / content_h).max(24.0);
-        let y = c.y + (c.h - h) * (f.scroll / max).clamp(0.0, 1.0);
+        let y = c.y + (c.h - h) * (f.offset() / max).clamp(0.0, 1.0);
         p.rbox(Rect::new(c.right() - 6.0, y, 3.0, h), 1.5, pal.muted);
     }
     if let Some(hint) = look.demo_hint.filter(|_| c.bottom() + 28.0 <= area.bottom()) {
@@ -743,6 +771,41 @@ mod tests {
         drawn(&mut f, &mut gfx, area, 2.0, Some(Part::SignIn));
         let after = f.rect(Part::SignIn).unwrap();
         assert!((after.y - before.y).abs() <= 1.0, "{before:?} then {after:?}: the scroll is whole pixels");
+    }
+
+    /// Small turns of a trackpad add up in either direction, the hits follow the card at once,
+    /// and a card that is resized, or its text made larger, still shows the focused part.
+    #[test]
+    fn small_wheel_turns_add_up_and_the_card_follows_focus_through_a_resize() {
+        let area = Rect::new(0.0, 40.0, 520.0, 440.0);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut f = SignIn::new("mail.example.com", "robin@example.com");
+        drawn(&mut f, &mut gfx, area, 1.0, None);
+        let at = |f: &SignIn| f.rect(Part::Sso).map(|r| r.y);
+        let top = f.rect(Part::SignIn).unwrap().y;
+        // down by quarter pixels: whole pixels show only as they add up
+        let mut moved = 0;
+        for _ in 0..8 { if f.wheel(-0.25) { moved += 1; } }
+        assert_eq!(moved, 2, "2 px in eight turns of a quarter");
+        assert_eq!(f.offset(), 2.0);
+        // the hits are where the card is now, before the next draw
+        assert_eq!(f.rect(Part::SignIn).unwrap().y, top - 2.0);
+        assert_eq!(f.part_at(area.cx(), top - 2.0 + 10.0), Some(Part::SignIn));
+        // and back up: 9.5 does not stick at 10
+        f.scroll = 10.0;
+        assert!(!f.wheel(0.5) && f.offset() == 10.0);
+        assert!(f.wheel(0.5) && f.offset() == 9.0, "the half turns added up");
+        assert!(f.take_moved() && !f.take_moved());
+        let _ = at(&f);
+        // the focus in view through a taller window and a larger text size
+        let mut f = SignIn::new("mail.example.com", "robin@example.com");
+        drawn(&mut f, &mut gfx, area, 1.0, Some(Part::CodeLink));
+        for (h, scale) in [(560.0, 1.0), (440.0, 2.0), (330.0, 1.0), (440.0, 1.0)] {
+            let a = Rect::new(0.0, 40.0, 520.0, h);
+            drawn(&mut f, &mut gfx, a, scale, Some(Part::CodeLink));
+            let r = f.rect(Part::CodeLink).unwrap_or_else(|| panic!("{h} at {scale}: not shown"));
+            assert!(r.y >= a.y + 4.0 && r.bottom() <= a.bottom() - 4.0, "{h} at {scale}: {r:?}");
+        }
     }
 
     /// Room enough, the card is the mockup's: it does not scroll, shed its logo or move.

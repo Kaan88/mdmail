@@ -3293,6 +3293,8 @@ impl Shell {
             cx.set_ime_focus(if cx.focused() { self.ai_caret() } else { None });
             return;
         }
+        // the sign-in card scrolled or moved: the caret is somewhere else, say so again
+        if self.signin.take_moved() { self.ime = None; }
         let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
         if matches!(want, Some(Fid::Comp(super::composer::Part::Body))) {
             if let Some(area) = body_ime_update(self.comp_caret, rich, rich_has_input) {
