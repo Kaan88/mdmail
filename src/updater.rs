@@ -121,7 +121,7 @@ fn set(status: Status, target: Option<&str>, notes: Option<&str>) {
 }
 
 /// Tests: the updater is in this state (what a check, a download or a failure leaves).
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) fn set_state_for_test(status: Status, target: &str) { set(status, Some(target), None); }
 
 // Only the test binary can use a loopback server in place of GitHub.

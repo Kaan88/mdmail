@@ -1455,6 +1455,7 @@ pub(super) fn server_queue(job: Box<dyn FnOnce() + Send>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)] // the updater state is injectable only in the Windows updater (unix has its own)
     #[test]
     fn the_updater_callback_reloads_the_open_about_page_in_every_state() {
         use super::*;
