@@ -391,13 +391,13 @@ impl Shell {
             "fl:new-folder" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::NewFolder); }
             "fl:trash" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }
             "fl:refresh" => self.files_tool(cx, crate::ui::files_page::Tool::Refresh),
-            "cal:new" => self.cal_key(cx, KeyName::Char('c')),
+            "cal:new" => self.cal_shortcut(cx, keys::Action::NewEvent),
             "cal:task" if self.cal_on() => self.cal_act(cx, crate::ui::calendar_page::Act::NewTaskButton),
-            "cal:tasks" => self.cal_key(cx, KeyName::Char('l')),
-            "cal:today" => self.cal_key(cx, KeyName::Char('t')),
-            "cal:view0" => self.cal_key(cx, KeyName::Char('d')),
-            "cal:view1" => self.cal_key(cx, KeyName::Char('w')),
-            "cal:view2" => self.cal_key(cx, KeyName::Char('m')),
+            "cal:tasks" => self.cal_shortcut(cx, keys::Action::CalView(4)),
+            "cal:today" => self.cal_shortcut(cx, keys::Action::Cal("today")),
+            "cal:view0" => self.cal_shortcut(cx, keys::Action::CalView(0)),
+            "cal:view1" => self.cal_shortcut(cx, keys::Action::CalView(1)),
+            "cal:view2" => self.cal_shortcut(cx, keys::Action::CalView(2)),
             "cal:refresh" => self.cal_key(cx, KeyName::F(5)),
             "cal:search" => { if self.cal_on() { self.focus.focus(Fid::Search); self.focus.key_used(); } }
             "go:mail" => self.go_view(cx, RailItem::Mail),
@@ -550,6 +550,14 @@ impl Shell {
         }
     }
 
+    /// A palette command of the Calendar screen: the page's action of the shortcut table (which
+    /// acts whatever the single-key setting: the palette is no single key).
+    fn cal_shortcut(&mut self, cx: &mut Cx<'_, Msg>, a: keys::Action) {
+        if !self.cal_on() { return; }
+        let act = match self.cal.page.as_mut() { Some(p) => p.shortcut(a), None => return };
+        self.cal_act(cx, act);
+    }
+
     /// A palette command of the Calendar screen: the page's own key, as if typed on it.
     fn cal_key(&mut self, cx: &mut Cx<'_, Msg>, name: KeyName) {
         if !self.cal_on() { return; }
@@ -577,36 +585,31 @@ impl Shell {
         self.act(cx, self.targets(from_list), action, from_list);
     }
 
-    /// What `shortcuts::resolve` is told about the window.
-    fn key_ctx(&self) -> keys::Ctx {
+    /// What `shortcuts::resolve` is told about the window: the one context every key of the
+    /// window is resolved with (the chords here, the list's and the reader's keys in
+    /// `window/reading.rs`), so the single-key setting and the text-field rule apply to all.
+    pub(super) fn key_ctx(&self) -> keys::Ctx {
         keys::Ctx {
             has_mail: !self.targets(self.mail_commands_use_list()).is_empty(),
-            single_keys: settings::bool_pref("singleKeyShortcuts", true),
+            single_keys: keys::single_keys_on(),
             tasks_enabled: settings::bool_pref("enableCalendarTasks", true),
+            // the search box (or the assistant's prompt) has the keyboard
+            typing: matches!(self.focus.focused(), Some(Fid::Search | Fid::Assistant)),
+            mac: mdshared_ui::keys::MAC,
             ..Default::default()
         }
     }
 
-    /// The key as `resolve` takes it (the text with shift applied).
-    fn key_text(name: &KeyName) -> Option<String> {
-        Some(match name {
-            KeyName::Char(c) => c.to_string(),
-            KeyName::F(5) => keys::F5.into(),
-            KeyName::F(9) => keys::F9.into(),
-            _ => return None,
-        })
-    }
-
     /// Chords and the refresh keys, before any field has the key: Ctrl+K, Ctrl+1..4, Ctrl+N,
     /// Alt+Shift+A, F5 and F9 in Mail, and the mail chords (Ctrl+R, Ctrl+Shift+R, Ctrl+F, Ctrl+U,
-    /// Ctrl+Q) on the visible mail target. True: taken.
+    /// Ctrl+Q) on the visible mail target. While the search box has the keyboard only the
+    /// app-level chords act (`resolve`'s text-field rule). True: taken.
     pub(super) fn chord_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = &k.name else { return false };
         if self.signed_out() || self.ov.modal() || self.modal_open() || self.cal_modal() || k.repeat { return false; }
         if !(k.mods.ctrl || k.mods.alt || matches!(name, KeyName::F(5 | 9))) { return false; }
-        let Some(text) = Self::key_text(name) else { return false };
         let mail = self.view == RailItem::Mail;
-        match keys::resolve(self.key_place(), self.key_ctx(), &text, k.mods.shift, k.mods.ctrl, k.mods.alt) {
+        match keys::resolve_key(self.key_place(), self.key_ctx(), name, k.mods) {
             keys::Action::Palette => { if self.menu.is_none() { self.palette_toggle(cx); } }
             keys::Action::A11y => self.palette_command(cx, "a11y"),
             keys::Action::GoApp(n) => self.go_view(cx, [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files][n.min(3)]),
@@ -635,8 +638,8 @@ impl Shell {
     pub(super) fn late_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = &k.name else { return false };
         if self.signed_out() || self.ov.modal() || self.modal_open() || self.cal_modal() || k.mods.ctrl || k.mods.alt { return false; }
-        let Some(text) = Self::key_text(name) else { return false };
-        if keys::resolve(self.key_place(), self.key_ctx(), &text, k.mods.shift, false, false) == keys::Action::Help {
+        if !matches!(name, KeyName::Char(_)) { return false; }
+        if keys::resolve_key(self.key_place(), self.key_ctx(), name, k.mods) == keys::Action::Help {
             self.sheet_open(cx);
             return true;
         }

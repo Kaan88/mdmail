@@ -1801,6 +1801,22 @@ impl Page {
         }
     }
 
+    /// A Calendar action of the shortcut table (a key resolved by `shortcuts::resolve`, or the
+    /// palette's command of the same name).
+    pub fn shortcut(&mut self, a: crate::shortcuts::Action) -> Act {
+        use crate::shortcuts::Action;
+        match a {
+            Action::Cal(to) => self.nav(to),
+            Action::CalView(0) => { self.set_view(View::Day); Act::Range }
+            Action::CalView(1) => { self.set_view(View::Week); Act::Range }
+            Action::CalView(2) => { self.set_view(View::Month); Act::Range }
+            Action::CalView(3) => { self.set_view(View::Agenda); Act::Range }
+            Action::CalView(4) if self.tasks_enabled => { self.set_view(View::Tasks); Act::Range }
+            Action::NewEvent => self.new_event(),
+            _ => Act::Unused,
+        }
+    }
+
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
         if let Some(a) = self.dlg_key(name, mods, typed, false) { return a; }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { let a = ed.key(name, mods, typed, self.today); return self.editor_act(a); } }
@@ -1884,18 +1900,13 @@ impl Page {
         }
         if mods.ctrl || mods.alt { return Act::Unused; }
         match name {
-            KeyName::Char(c) => match c.to_ascii_lowercase() {
-                't' => self.nav("today"),
-                'j' | 'n' => self.nav("next"),
-                'k' | 'p' => self.nav("prev"),
-                'd' => { self.set_view(View::Day); Act::Range }
-                'w' => { self.set_view(View::Week); Act::Range }
-                'm' => { self.set_view(View::Month); Act::Range }
-                'a' => { self.set_view(View::Agenda); Act::Range }
-                'l' if self.tasks_enabled => { self.set_view(View::Tasks); Act::Range }
-                'c' => self.new_event(),
-                _ => Act::Unused,
-            },
+            // the page's single keys, as the shortcut table resolves them (nothing while
+            // single-key shortcuts are off)
+            KeyName::Char(_) => {
+                use crate::shortcuts as keys;
+                let ctx = keys::Ctx { single_keys: keys::single_keys_on(), tasks_enabled: self.tasks_enabled, mac: mdshared_ui::keys::MAC, ..Default::default() };
+                self.shortcut(keys::resolve_key(keys::Place::Calendar, ctx, name, mods))
+            }
             KeyName::Enter => match self.sel.clone() { Some(id) => Act::Edit(id), None => Act::Unused },
             KeyName::Delete => match self.sel.clone() { Some(id) => self.ask_delete(id), None => Act::Unused },
             KeyName::F(5) => Act::Refresh,

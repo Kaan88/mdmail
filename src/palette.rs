@@ -181,6 +181,8 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
         v.push(c);
     }
     v.push(cmd("sign-out", acct, I_SIGNOUT, &x.accounts.iter().find(|(login, _)| *login == x.account).map_or_else(|| "Sign out".into(), |(_, label)| format!("Sign out of {label}")), ""));
+    // the hints as this platform binds and prints them (Cmd and Option symbols on a Mac)
+    for c in &mut v { if !c.shortcut.is_empty() { c.shortcut = crate::shortcuts::display(&c.shortcut); } }
     v
 }
 

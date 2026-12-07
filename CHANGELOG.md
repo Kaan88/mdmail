@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- With Settings > Accessibility > Single-key shortcuts off, no letter or symbol key acts any more: e, #, r, s, u, !, v, l, / and the other mail keys, and Calendar's t, d, w, m, a, l and c, used to act anyway. Chords (Ctrl+R and the like), Enter, Delete, the arrows and the command palette still work.
+- While you type in the search box, Ctrl+R, Ctrl+Shift+R, Ctrl+U, Ctrl+Q, Ctrl+Shift+G, F5 and F9 no longer act on the selected message, and Alt+Left no longer leaves the message; Ctrl+K, Ctrl+N, Ctrl+Shift+M and Ctrl+1 to 4 still work there.
+- On a Mac, Mark as read is Cmd+Shift+U (Cmd+Q quits), the accessibility options are Option+Cmd+A (Option+Shift+A types a letter) and Back to the list is Cmd+[ (Option+Left moves by word); the shortcuts sheet, tooltips and command palette show the Mac's ⌘, ⌥ and ⇧ symbols.
+- The shortcuts sheet now lists only keys that work and every key that does: it adds Back to the list, F6, Tab, Shift+F10 and the folder keys F2 and *, and notes that Space opens a message when the reading pane is off.
 - Turning off "Unread count on the taskbar icon" now also removes the number from the taskbar icon, the tray and the Dock; it used to hide it only in the window title.
 - Files: "Show file icons" now hides the icons in the list and grid, and the layout, sort and sort order you choose in Settings apply to an open Files view at once instead of the next time Files opens.
 - Files: the Details panel now stays open or closed the way you left it.

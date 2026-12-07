@@ -1035,7 +1035,9 @@ impl Page {
             KeyName::Delete => {
                 if let (Some(d), None) = (&self.detail, &self.group) { Act::Delete(d.id.clone()) } else { Act::None }
             }
-            KeyName::Char('/') => { self.kb = Kb::Search; Act::Redraw }
+            // a single key: nothing while single-key shortcuts are off
+            KeyName::Char('/') if crate::shortcuts::resolve_key(crate::shortcuts::Place::Contacts,
+                crate::shortcuts::Ctx { single_keys: crate::shortcuts::single_keys_on(), ..Default::default() }, name, mods) == crate::shortcuts::Action::FocusSearch => { self.kb = Kb::Search; Act::Redraw }
             KeyName::F(5) => Act::Refetch,
             _ => Act::Unused,
         }
