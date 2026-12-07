@@ -949,10 +949,11 @@ impl Shell {
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..)) {
             let owner = self.rx.cards.webs.iter().find(|w| w.tag == tag).and_then(|w| w.owner.as_ref());
-            if self.rx.covered || owner.is_none_or(|id| {
+            if self.rx.covered || self.popups().any() || owner.is_none_or(|id| {
                 self.body_page_slot(&crate::ui::body_menu::BodyPage::Card(id.clone())).is_none()
             }) { return; }
         }
+        if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.tag == tag) else { return };
         let live_show = (w.owner.is_some() && w.seq == w.web.seq()).then_some(w.seq);
         if !card_input_current(&ev, show, live_show) { return; }
@@ -1217,8 +1218,15 @@ impl Shell {
     /// synchronous capture (WebKitGTK) the page is asked for its own picture.
     #[cfg(not(target_os = "macos"))]
     pub(super) fn card_stills(&mut self, cx: &mut Cx<'_, Msg>) {
-        let can_capture = cx.child_window_capabilities().synchronous_capture;
         let now: Vec<String> = self.reader.card_slots.iter().filter(|c| self.rx.web_cover.covers(c.slot)).map(|c| c.id.clone()).collect();
+        self.card_cover_pictures(Some(cx), &now);
+        self.reader.covered_cards = now;
+    }
+
+    /// Each card page in `now` that was not covered before takes its picture: captured (with
+    /// `cx` and a synchronous capture), else asked of the page (WebKitGTK, WKWebView).
+    pub(super) fn card_cover_pictures(&mut self, cx: Option<&mut Cx<'_, Msg>>, now: &[String]) {
+        let cx = cx.filter(|cx| cx.child_window_capabilities().synchronous_capture);
         let mut asked = Vec::new();
         for w in self.rx.cards.webs.iter_mut() {
             let Some(owner) = w.owner.as_ref() else { continue };
@@ -1226,7 +1234,7 @@ impl Shell {
             let Some(b) = self.reader.cards.get_mut(owner) else { continue };
             // a still from an earlier cover may show another state of the page
             b.still = None;
-            match if can_capture { w.web.capture(cx) } else { None } {
+            match cx.as_deref().and_then(|cx| w.web.capture(cx)) {
                 Some(img) => {
                     // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
                     w.web.prime(&img);
@@ -1240,7 +1248,6 @@ impl Shell {
         }
         self.rx.cards.shots.extend(asked);
         if now.is_empty() { self.rx.cards.shots.retain(|_, r| !r.cover); }
-        self.reader.covered_cards = now;
     }
 
     /// The shows of the open message's page and of the card pages, as one number: it changes

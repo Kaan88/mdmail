@@ -4996,7 +4996,10 @@ impl App for Shell {
                     _ => {}
                 }
             }
-            Event::ChildFocus(child) => self.child_focus(cx, child.is_some()),
+            Event::ChildFocus(child) => {
+                if child.is_some() { self.page_took_pointer(cx); }
+                self.child_focus(cx, child.is_some());
+            }
             Event::Release { x, y, button: Button::Left } => {
                 if self.side.release() | self.list.release() {
                     self.timers.arm(Timer::SaveLayout, cx.now());
@@ -5426,6 +5429,8 @@ impl App for Shell {
         self.capture_shots(cx, p, damage, w, h);
         #[cfg(target_os = "macos")]
         self.finish_mac_web_cover(cx, p, w, h);
+        #[cfg(not(target_os = "macos"))]
+        self.finish_web_cover(cx, p, w, h);
         // the HTML view in its slot (shown, parked under a popup, hidden)
         self.place_web(cx, &f);
         self.files_place_preview(cx, p.bmp, damage);

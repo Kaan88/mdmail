@@ -94,7 +94,7 @@ pub enum Purpose { Cover, Shot }
 
 /// How far a popup's shadow reaches past its rectangle (logical px): a page under it is parked.
 #[cfg(not(target_os = "macos"))]
-const COVER_SHADOW: f32 = 12.0;
+const COVER_SHADOW: f32 = 18.0;
 
 /// What the open popups paint over: their rectangles, or the whole window (`scrim`: a dialog, or
 /// a popup whose rectangle is not known yet). Only the HTML views it meets are parked.
@@ -226,7 +226,8 @@ impl Shell {
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..))
-            && (self.rx.covered || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
+            && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
+        if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         match ev {
             WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
             WebEvent::Shell => {
@@ -368,6 +369,7 @@ impl Shell {
             let unknown = self.menu.as_ref().is_some_and(|m| m.panel_rects().iter().all(|r| r.w <= 0.0 || r.h <= 0.0))
                 || (self.search_input.menu_open() && self.search_input.edit_menu_bounds().is_none())
                 || (self.sx.panel_menu_open() && self.sx.edit_menu_rects().next().is_none())
+                || self.sx.panel.as_ref().is_some_and(|panel| panel.rect.w <= 0.0 || panel.rect.h <= 0.0)
                 || (self.view == RailItem::Mail && self.composer.as_ref().is_some_and(|k| k.any_menu_open() && k.edit_menu_rects().next().is_none()))
                 || (self.signed_out() && popups.field_menu)
                 || self.text_menu_open()
@@ -393,6 +395,8 @@ impl Shell {
         let covered_cards = self.reader.card_slots.iter().filter(|card| self.rx.web_cover.covers(card.slot))
             .map(|card| card.id.clone()).collect::<Vec<_>>();
         changed |= self.reader.covered_cards != covered_cards;
+        // the newly covered cards ask for their own pictures (WKWebView: no synchronous capture)
+        self.card_cover_pictures(None, &covered_cards);
         self.reader.covered_cards = covered_cards;
         changed
     }
@@ -419,6 +423,37 @@ impl Shell {
     #[cfg(target_os = "macos")]
     fn mac_reader_covered(&self) -> bool {
         self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot))
+    }
+
+    /// A press in a live page while a light popup (a menu, the Filters panel, the centre) is open
+    /// closes the popup, as a press outside it in the window does; the press is used up.
+    pub(super) fn page_took_pointer(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if !self.popups().any() { return false; }
+        let mut closed = false;
+        if self.menu.is_some() { self.menu = None; closed = true; }
+        if self.sx.panel.is_some() { self.close_filters(cx); closed = true; }
+        if self.ov.centre.is_some() { self.ov.centre = None; closed = true; }
+        if closed { cx.request_redraw_all(); }
+        closed
+    }
+
+    /// After drawing: popups that gained (or changed) their rectangles while drawing (a menu's
+    /// first frame, the Filters panel) cover the pages they meet now, on this frame's slots, before
+    /// the pages are placed; the stills show from the next frame.
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn finish_web_cover(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, w: f32, h: f32) {
+        let cover = self.web_overlays(p, w, h);
+        if cover.is_empty() || cover == self.rx.web_cover { return; }
+        if self.rx.web_cover.is_empty() { self.rx.parked_shows = self.page_shows(); }
+        self.rx.open_last = true;
+        self.rx.linger_cut = false;
+        self.rx.web_cover = cover;
+        let covered = self.reader.web_slot().is_some_and(|slot| self.rx.web_cover.covers(slot));
+        let cards = self.reader.covered_cards.clone();
+        let was = self.rx.covered;
+        self.update_web_cover(cx, covered);
+        // only a change of what is covered is drawn again (no loop when the two passes differ)
+        if was != covered || cards != self.reader.covered_cards { cx.request_redraw_all(); }
     }
 
     /// Capture the last frame before parking a child under an overlay.
