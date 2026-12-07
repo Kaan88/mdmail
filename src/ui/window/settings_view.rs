@@ -478,6 +478,10 @@ impl Shell {
             k if k.starts_with("tag.") => self.folders_changed(cx),
             "unifiedCrossAccount" if mail::showing_unified() => self.reload_list(),
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
+            // Settings > Files: an open Files page follows (its layout, order, icons, hidden files)
+            k if k.starts_with("files:") => {
+                for page in [self.files.page.as_mut(), self.files.picker.as_mut()].into_iter().flatten() { page.settings_changed(k); }
+            }
             // what a list row shows: the rows are built again from the same messages
             k if LIST_KEYS.contains(&k) => {
                 self.mlist.rebuild(mail::list_rows());

@@ -247,7 +247,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: true, grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: pick || crate::ui::layout::load().files_details.unwrap_or(true), grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -483,6 +483,25 @@ impl Page {
             MenuEntry { checked: on(SortKey::Size), ..MenuEntry::new(Tool::SortSize, "Size") },
             MenuEntry { sep: true, ..MenuEntry::new(Tool::Refresh, "Refresh") },
         ]
+    }
+
+    /// The Details panel's state is kept for the next start (not the composer's picker's).
+    fn save_details(&self) { if !self.pick { crate::ui::layout::save_files_details(self.details); } }
+
+    /// A Settings > Files row changed while the page is open: the layout and the order follow
+    /// at once (the icons, thumbnails and hidden files are read at every draw and refresh).
+    pub fn settings_changed(&mut self, key: &str) {
+        let fs = crate::files_view::settings();
+        match key.strip_prefix("files:").unwrap_or(key) {
+            "defaultViewMode" => { if self.grid != fs.grid { self.grid = fs.grid; self.scroll = 0.0; } }
+            "defaultSortKey" | "defaultSortDir" => {
+                self.sort = (fs.sort_key, fs.sort_dir);
+                let col = match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE };
+                self.table.set_sort(Some(Sort { column: col, descending: fs.sort_dir == Dir::Desc }));
+            }
+            _ => {}
+        }
+        self.refresh();
     }
 
     /// Sorts by a key: a second ask for the same key turns the order round.
@@ -732,8 +751,8 @@ impl Page {
             }
             Hit::CheckAll => { self.select_all(); Act::Redraw }
             Hit::View(grid) => { self.grid = grid; self.scroll = 0.0; Act::Redraw }
-            Hit::Info => { self.details = !self.details; Act::Redraw }
-            Hit::CloseDetails => { self.details = false; Act::Redraw }
+            Hit::Info => { self.details = !self.details; self.save_details(); Act::Redraw }
+            Hit::CloseDetails => { self.details = false; self.save_details(); Act::Redraw }
             Hit::EditOk => self.commit_edit(),
             Hit::EditCancel => { self.edit = None; Act::Redraw }
             _ => Act::None,
@@ -1270,11 +1289,13 @@ impl Page {
             table::draw_check(p, pal, c0, Tick::new(selected));
             let c1 = cell(&self.table, rr, 1);
             let (icon, tint) = row_icon(row, &fs, pal);
-            if !fs.show_thumbnails || !draw_thumb(&mut self.thumbs, p, &row.id, Rect::new(c1.x + 9.0, cy - 9.0, 18.0, 18.0)) {
+            // "Show file icons" off: the name starts where the icon did
+            let lead = if fs.show_icons { 16.0 + 8.0 } else { 0.0 };
+            if fs.show_icons && (!fs.show_thumbnails || !draw_thumb(&mut self.thumbs, p, &row.id, Rect::new(c1.x + 9.0, cy - 9.0, 18.0, 18.0))) {
                 p.icon(icon, 16.0, c1.x + 10.0 + 8.0, cy, tint);
             }
             let tc = if row.cut { pal.faint } else { pal.text };
-            p.text(Face::Ui, text, c1.x + 10.0 + 16.0 + 8.0, cy - 1.0, &row.name, tc, (c1.w - 10.0 - 16.0 - 8.0 - 10.0).max(0.0));
+            p.text(Face::Ui, text, c1.x + 10.0 + lead, cy - 1.0, &row.name, tc, (c1.w - 10.0 - lead - 10.0).max(0.0));
             let c2 = cell(&self.table, rr, 2);
             p.text(Face::Ui, text, c2.x + 10.0, cy - 1.0, &row.modified, pal.muted, (c2.w - 20.0).max(0.0));
             let c3 = cell(&self.table, rr, 3);
@@ -1378,7 +1399,7 @@ impl Page {
             if !row.folder { p.frame(th, 6.0, pal.pane, pal.line); }
             let (icon, tint) = row_icon(row, &fs, pal);
             if !fs.show_thumbnails || !draw_thumb(&mut self.thumbs, p, &row.id, th.inset(1.0)) {
-                p.icon(icon, 40.0, th.cx(), th.cy(), tint);
+                if fs.show_icons { p.icon(icon, 40.0, th.cx(), th.cy(), tint); }
             }
             if selected || hot { table::draw_check(p, pal, Rect::new(t.x + 6.0, t.y + 6.0, 32.0, 32.0), Tick::new(selected)); }
             let ny = th.bottom() + 6.0 + name_line / 2.0;
@@ -1708,6 +1729,32 @@ mod tests {
         assert!(r.w * r.h < 0.25 * (w * h) as f32, "{r:?}");
         // over the same row again nothing changes
         assert_eq!(page.pointer_move_redraw(b.cx() + 1.0, b.cy()), Redraw::Nothing);
+    }
+
+    #[test]
+    fn settings_apply_live_and_the_details_panel_is_remembered() {
+        let _prefs = crate::settings::CacheScope::new();
+        load();
+        let mut page = Page::new(false);
+        assert!(page.details && !page.grid);
+        let mut prefs = serde_json::Map::new();
+        crate::files_view::set_field(&mut prefs, "files:defaultViewMode", &json!("grid"));
+        crate::files_view::set_field(&mut prefs, "files:defaultSortKey", &json!("size"));
+        crate::files_view::set_field(&mut prefs, "files:defaultSortDir", &json!("desc"));
+        crate::settings::set_pref(crate::files_view::SETTINGS_KEY, prefs[crate::files_view::SETTINGS_KEY].clone());
+        page.settings_changed("files:defaultViewMode");
+        page.settings_changed("files:defaultSortKey");
+        assert!(page.grid);
+        assert_eq!(page.sort, (SortKey::Size, Dir::Desc));
+        page.details = true;
+        page.save_details();
+        page.details = false;
+        page.save_details();
+        assert!(!Page::new(false).details, "closed stays closed");
+        assert!(Page::new(true).details, "the picker is not remembered");
+        page.details = true;
+        page.save_details();
+        assert!(Page::new(false).details);
     }
 
     #[test]
