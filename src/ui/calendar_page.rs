@@ -213,6 +213,8 @@ enum Hit {
     DetailsEdit, DetailsMore, PreviewSplit(String), KeepOriginalSplit(String), OpenSplitSeries(String), Rsvp(usize), RsvpNote,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
+    /// The failed load's "Try again".
+    Retry,
     /// A day's marker of the events above (true) or below the shown hours; the gutter's switch
     /// between the set hours and the whole day.
     Hidden(NaiveDate, bool), AllHours,
@@ -345,6 +347,8 @@ pub struct Page {
     pub task_counts: Vec<i32>,
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
+    /// The note is a failed load: a "Try again" button under it (the window's retry).
+    pub note_retry: bool,
     pub recurrence_limited: bool,
     pub month_days: Option<std::sync::Arc<std::collections::HashMap<NaiveDate, Vec<usize>>>>,
     pub(super) split_review: Vec<crate::cal_editor::SplitNotice>,
@@ -575,7 +579,7 @@ impl Page {
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
-            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
+            cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, note_retry: false, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
@@ -1370,6 +1374,7 @@ impl Page {
         self.task_focus = matches!(h, Some(Hit::TaskAdd));
         self.rsvp_focus = matches!(h, Some(Hit::RsvpNote));
         match h {
+            Some(Hit::Retry) => Act::Refresh,
             Some(Hit::Resize(id, top)) => {
                 self.sel = Some(id.clone());
                 if clicks >= 2 { self.pressed = None; return Act::Edit(id); }
@@ -1955,7 +1960,12 @@ impl Page {
             self.draw_loading(p, pal, body);
             p.restore(clip);
         } else if let Some(n) = self.note.clone() {
-            p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
+            if self.note_retry {
+                let r = crate::ui::states::load_error(p, pal, m.text, body, &n, self.hover == Some(Hit::Retry));
+                self.hits.push((Hit::Retry, r));
+            } else {
+                p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
+            }
         } else {
             let clip = p.clip(body);
             let notice_h = self.recurrence_notice_height().min(body.h);

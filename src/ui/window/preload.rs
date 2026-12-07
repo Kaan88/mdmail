@@ -65,11 +65,19 @@ impl Shell {
                 self.demo_list = demo_list;
                 let lat = demo_latency();
                 let key = demo_key(account, &load.filter, load.collapse);
-                if lat.is_zero() {
+                if crate::jmap::offline_simulated() {
+                    // the automation's `net off`: the demo's load fails as the server's would
+                    if mail::list_failed_local(load.generation) {
+                        self.conn_failed(cx, crate::jmap::SIMULATED_OFFLINE, true);
+                        self.list_landed(cx);
+                    }
+                } else if lat.is_zero() {
                     mail::list_landed_local(load.generation, make());
+                    self.conn_answered(cx, true);
                     self.list_landed(cx);
                 } else if let Some((page, _)) = cacheable.then(|| listcache::with(|c| c.get(&key))).flatten() {
                     mail::list_landed_local(load.generation, page);
+                    self.conn_answered(cx, true);
                     self.list_landed(cx);
                 } else {
                     let gen = load.generation;
@@ -78,7 +86,7 @@ impl Shell {
                         std::thread::sleep(lat);
                         let page = make();
                         if cacheable { listcache::with(|c| c.put_if(epoch, key, page.clone(), 0)); }
-                        post::hop(move |sh, cx| { if mail::list_landed_local(gen, page).is_some() { sh.list_landed(cx); } });
+                        post::hop(move |sh, cx| { if mail::list_landed_local(gen, page).is_some() { sh.conn_answered(cx, true); sh.list_landed(cx); } });
                     });
                 }
             }
@@ -104,10 +112,15 @@ impl Shell {
                     if cacheable { if let Ok((p, s)) = &res { listcache::with(|l| l.put_if(epoch, key, p.clone(), *s)); } }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
+                        // the window's connection state: a cached page behind a failed refresh
+                        // stays, marked stale; a first page that failed shows the error pane
+                        // (only for the list still open: a late answer for one left says nothing of it)
+                        if mail::list_generation() == load.generation {
+                            match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_failed(cx, e, true) }
+                        }
                         if shown {
                             if mail::list_refreshed(&c, load.generation, res) { sh.list_changed(cx); }
-                        } else if let Some(r) = mail::list_loaded(&c, load.generation, res) {
-                            if let Err(e) = r { sh.status = format!("Could not load the list: {e}"); }
+                        } else if mail::list_loaded(&c, load.generation, res).is_some() {
                             sh.list_landed(cx);
                         }
                     });

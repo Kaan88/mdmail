@@ -783,7 +783,8 @@ impl Shell {
 
     /// The height the chip row takes under the results' head (0 without chips).
     pub(super) fn chip_row_h(&self) -> f32 {
-        if self.searching.is_some() && !self.result_chips().is_empty() { 28.0 }
+        if self.conn_stale() { 28.0 }
+        else if self.searching.is_some() && !self.result_chips().is_empty() { 28.0 }
         else if self.retention_note().is_some() { 28.0 } else { 0.0 }
     }
 
