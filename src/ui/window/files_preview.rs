@@ -77,7 +77,11 @@ impl FilePreview {
         let head = Rect::new(r.x, r.y, r.w, 52.0);
         let stage = Rect::new(r.x, head.bottom(), r.w, (r.h - head.h).max(1.0));
         // a dark scrim over the dark theme, the page's own colour over the light one
-        if pal.dark { p.fill_a(window, [0, 0, 0], 0.94); } else { p.fill_a(window, pal.page, 0.94); }
+        // (the title row is dimmed less: it stays readable, and its buttons are still the window's)
+        let bar = Rect::new(0.0, 0.0, window.w, r.y);
+        for (area, a) in [(bar, 0.6), (r, 0.94)] {
+            if pal.dark { p.fill_a(area, [0, 0, 0], a); } else { p.fill_a(area, pal.page, a); }
+        }
         p.icon(icons::IMAGE, 16.0, r.x + 26.0, head.cy(), pal.text);
         let pos = self.order.iter().position(|key| key == &self.key).map_or(1, |i| i + 1);
         let position = format!("{pos} of {} · {}", self.order.len(), self.sub);

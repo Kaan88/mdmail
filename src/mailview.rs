@@ -470,43 +470,90 @@ pub fn blocked_images(html: &str) -> std::borrow::Cow<'_, str> {
     while let Some(i) = lower[from..].find("<img").map(|k| k + from) {
         from = i + 4;
         if !b.get(i + 4).is_some_and(|&c| is_html_ws(c) || c == b'/' || c == b'>') { continue; }
-        // the tag's end: the first `>` outside a quoted value
-        let (mut p, mut quote) = (i + 4, 0u8);
-        while p < b.len() {
-            let c = b[p];
-            if quote != 0 { if c == quote { quote = 0; } } else if c == b'"' || c == b'\'' { quote = c; } else if c == b'>' { break; }
-            p += 1;
-        }
-        if p >= b.len() { break; }
-        let tag = &html[i..p];
-        let tl = &lower[i..p];
-        let remote = |name: &str| {
-            let Some(k) = tl.find(&format!(" {name}=")) else { return false };
-            let v = tl[k + name.len() + 2..].trim_start_matches(['"', '\'']).trim_start();
+        let Some((attrs, end)) = tag_attrs(html, i + 4) else { break };
+        let remote = attrs.iter().any(|a| (a.name == "src" || a.name == "srcset") && {
+            let v = a.value(html).to_ascii_lowercase();
             v.starts_with("http:") || v.starts_with("https:") || v.starts_with("//")
-        };
-        if !(remote("src") || remote("srcset")) { from = p; continue; }
+        });
+        if !remote { from = end; continue; }
         out.push_str(&html[at..i]);
-        let renamed = tag.replacen("<img", "<img data-blocked=\"1\"", 1);
-        // the alt text is the engine's to draw beside its glyph: it becomes the label the
-        // placeholder is announced by
-        let renamed = rename_attr(&renamed, "alt", "role=\"img\" aria-label");
-        let renamed = rename_attr(&renamed, "srcset", "data-blocked-srcset");
-        out.push_str(&rename_attr(&renamed, "src", "data-blocked-src"));
-        at = p;
-        from = p;
+        // rebuilt attribute by attribute: only an attribute's own name is renamed, so a value that
+        // happens to contain ` alt=` or ` src=` is left alone; the alt text becomes a new, escaped
+        // aria-label (the engine would draw it beside its glyph)
+        out.push_str("<img data-blocked=\"1\"");
+        if let Some(alt) = attrs.iter().find(|a| a.name == "alt") {
+            let l = alt.value(html).replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+            out.push_str(&format!(" role=\"img\" aria-label=\"{l}\""));
+        }
+        let mut cur = i + 4;
+        for a in &attrs {
+            out.push_str(&html[cur..a.start]);
+            cur = a.end;
+            match a.name.as_str() {
+                "alt" => {}
+                "src" | "srcset" => { out.push_str("data-blocked-"); out.push_str(&html[a.start..a.end]); }
+                _ => out.push_str(&html[a.start..a.end]),
+            }
+        }
+        out.push_str(&html[cur..end]);
+        at = end;
+        from = end;
     }
     if at == 0 { return std::borrow::Cow::Borrowed(html); }
     out.push_str(&html[at..]);
     std::borrow::Cow::Owned(out)
 }
 
-/// Attribute `from` of a tag's text (as ` from=` after a space) written as `to`.
-fn rename_attr(tag: &str, from: &str, to: &str) -> String {
-    let lower = tag.to_ascii_lowercase();
-    match lower.find(&format!(" {from}=")) {
-        Some(k) => format!("{} {to}={}", &tag[..k], &tag[k + from.len() + 2..]),
-        None => tag.to_string(),
+/// One attribute of a start tag as written: its lowercase name, where it starts and ends (value
+/// included) and where its name ends.
+struct TagAttr { name: String, start: usize, name_end: usize, end: usize }
+
+impl TagAttr {
+    /// The value without its quotes (empty for none), as written.
+    fn value<'a>(&self, html: &'a str) -> &'a str {
+        let rest = html[self.name_end..self.end].trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
+        let Some(v) = rest.strip_prefix('=') else { return "" };
+        let v = v.trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
+        match v.chars().next() {
+            Some(q @ ('"' | '\'')) => v[1..].strip_suffix(q).unwrap_or(&v[1..]),
+            _ => v,
+        }
+    }
+}
+
+/// The attributes of the start tag whose name ends at `from`, split as the HTML tokenizer does
+/// (as `sanitize_pass` does), and the index of the `>` that ends the tag. `None` when the text
+/// ends first.
+fn tag_attrs(s: &str, from: usize) -> Option<(Vec<TagAttr>, usize)> {
+    let b = s.as_bytes();
+    let mut attrs = Vec::new();
+    let mut p = from;
+    loop {
+        while p < b.len() && (is_html_ws(b[p]) || b[p] == b'/') { p += 1; }
+        if p >= b.len() { return None; }
+        if b[p] == b'>' { return Some((attrs, p)); }
+        let start = p;
+        p += 1;
+        while p < b.len() && !is_html_ws(b[p]) && b[p] != b'/' && b[p] != b'>' && b[p] != b'=' { p += 1; }
+        let name_end = p;
+        let name = s.get(start..p).unwrap_or("").to_ascii_lowercase();
+        let mut q = p;
+        while q < b.len() && is_html_ws(b[q]) { q += 1; }
+        if q < b.len() && b[q] == b'=' {
+            q += 1;
+            while q < b.len() && is_html_ws(b[q]) { q += 1; }
+            if q < b.len() && (b[q] == b'"' || b[q] == b'\'') {
+                let quote = b[q];
+                q += 1;
+                while q < b.len() && b[q] != quote { q += 1; }
+                if q >= b.len() { return None; }
+                q += 1;
+            } else {
+                while q < b.len() && !is_html_ws(b[q]) && b[q] != b'>' { q += 1; }
+            }
+            p = q;
+        }
+        attrs.push(TagAttr { name, start, name_end, end: p });
     }
 }
 
@@ -1253,9 +1300,27 @@ mod blocked_image_tests {
         assert!(o.contains("<img src=\"data:image/png;base64,AAA\" width=\"9\">"), "{o}");
         assert!(o.contains("data-blocked=\"1\"") && o.contains(" data-blocked-src=\"http://e.x/a.png\"") && o.contains(" data-blocked-srcset=\"//e.x/b.png 2x\""), "{o}");
         assert_eq!(o.matches("data-blocked=").count(), 1, "{o}");
-        assert!(o.contains("width=96 height=48 role=\"img\" aria-label=\"[x]\""), "the size stays, the alt text is its label: {o}");
+        assert!(o.contains("width=96 height=48") && o.contains("role=\"img\" aria-label=\"[x]\""), "the size stays, the alt text is its label: {o}");
         assert!(!o.contains(" src=\"http"), "{o}");
         assert!(o.contains("<img alt=\"a > b\" src=\"cid:logo\">"), "a quoted > and a cid: picture are left: {o}");
         assert!(matches!(blocked_images("<p>x <img src=\"x.png\"></p>"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    /// ` alt=` or ` src=` inside another attribute's quoted value is that value's text, not an
+    /// attribute: nothing is spliced there, so no quote is added and nothing the sanitizer
+    /// stripped comes back as an attribute.
+    #[test]
+    fn attribute_names_inside_a_quoted_value_are_left_alone() {
+        let h = "<img title=\"x alt= z name=createElement w src=\" src=\"http://e.x/a.png\" alt=\"a \"b\" <c\">";
+        let o = blocked_images(h);
+        assert!(o.contains("title=\"x alt= z name=createElement w src=\""), "the title is as written: {o}");
+        assert!(o.contains(" data-blocked-src=\"http://e.x/a.png\""), "{o}");
+        assert_eq!(o.matches("data-blocked-src").count(), 1, "{o}");
+        // the alt text is one escaped value: no attribute comes of it
+        let h = "<img src=\"http://e.x/a.png\" alt='x\" onerror=\"y'>";
+        let o = blocked_images(h);
+        assert!(o.contains("aria-label=\"x&quot; onerror=&quot;y\""), "{o}");
+        // a name without a value and an alt-less picture
+        assert!(blocked_images("<img src=http://e.x/a.png>").contains("data-blocked-src=http://e.x/a.png"));
     }
 }

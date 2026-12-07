@@ -1092,6 +1092,22 @@ mod tests {
         }
     }
 
+    /// A view that draws its own sidebar has no Mail strip buttons to hit when folded.
+    #[test]
+    fn a_page_view_owns_its_sidebar_strip() {
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        sh.view = RailItem::Mail;
+        assert!(!sh.own_side_drawn(), "Mail's strip is Mail's");
+        sh.view = RailItem::Settings;
+        assert!(!sh.own_side_drawn(), "no page yet");
+        sh.settings_page = Some(crate::ui::settings_page::Page::new(false, crate::settings::Account::default()));
+        assert!(sh.own_side_drawn());
+        sh.view = RailItem::Calendar;
+        sh.cal.page = Some(sh.cal_new_page());
+        assert!(sh.own_side_drawn());
+    }
+
     fn total(p: &RowPlan) -> usize { p.lines.iter().map(|r| r.len()).sum() }
 
     #[test]

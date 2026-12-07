@@ -383,6 +383,7 @@ impl Page {
     fn open_side(&mut self, i: usize) -> Act {
         match self.side.get(i).cloned() {
             Some(Side::Row { filter, .. }) => {
+                self.detail_open = false;
                 if let Mode::Edit(_) = self.mode { self.mode = Mode::View; }
                 if let Some(g) = filter.strip_prefix("group:") {
                     contacts::set_filter("");
@@ -932,7 +933,7 @@ impl Page {
                 _ => {}
             }
         }
-        if !self.editing() {
+        if !self.editing() && self.search_rect.w > 0.0 {
             let r = self.search_rect;
             match self.search.on_event_pass(cx, &mut self.search_input, r, keyed && self.kb == Kb::Search, event) {
                 FieldOutcome::Focus => { self.kb = Kb::Search; cx.request_redraw_all(); return true; }
@@ -1120,7 +1121,9 @@ impl Page {
             self.draw_list(p, cols, list, m, focused_main);
             if !self.single { p.fill(Rect::new(list.right() - 1.0, list.y, 1.0, list.h), pal.line); }
         } else {
+            // no list on screen: its search box takes no pointer and no keys
             self.list_area = Rect::default();
+            self.search_rect = Rect::default();
         }
         if let Some(b) = back {
             button::draw_with_icon(p, &pal, b, Some(icons::CHEV_LEFT), "Contacts", button::Kind::Subtle, self.look(Hit::DetailBack));
@@ -1345,13 +1348,13 @@ impl Page {
             // the first card's shape, with no words: the real detail takes its place
             if let Some(phase) = self.skel { skeleton::contact_detail(p, cols, x, y, w, phase); }
         } else {
-            if self.rows.is_empty() && self.search.text().is_empty() {
+            if self.rows.is_empty() && self.search.text().is_empty() && self.group.is_none() && contacts::current_filter().is_empty() {
                 let button = crate::ui::states::Extra::Button { icon: icons::PLUS, label: "New contact" };
                 if let Some(b) = crate::ui::states::empty(p, &pal, m, r, icons::CONTACTS, None, "No contacts yet", "Add the people you write to.", button) {
                     self.hits.push((Hit::NewContact, b));
                 }
             } else {
-                p.text_center(Face::Ui, text, Rect::new(r.x, r.y + 60.0, r.w, 40.0), if self.rows.is_empty() { "No contact matches." } else { "Select a contact." }, pal.muted);
+                p.text_center(Face::Ui, text, Rect::new(r.x, r.y + 60.0, r.w, 40.0), if self.rows.is_empty() { if self.search.text().is_empty() { "No contacts here." } else { "No contact matches." } } else { "Select a contact." }, pal.muted);
             }
         }
         self.detail_h = y + self.detail_scroll - r.y + 24.0;
@@ -1846,6 +1849,7 @@ mod saved_read_tests {
         p.release(row.cx(), row.cy());
         paint(&mut p);
         let back = p.rect_of(Hit::DetailBack).expect("a Back button over the contact");
+        assert_eq!(p.search_rect.w, 0.0, "the hidden list's search box takes no pointer: it would sit under Back");
         assert!(p.rect_of(Hit::ListRow(0)).is_none() && p.detail_area.w > 400.0, "the contact is the view's width");
         p.press(back.cx(), back.cy());
         p.release(back.cx(), back.cy());

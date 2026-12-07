@@ -452,6 +452,11 @@ pub struct Page {
     pub single: bool,
     /// One pane wide: the list shows, not a page.
     back_list: bool,
+    /// The list showed one pane wide and the page's rows were put away (applied, the open editor
+    /// stashed, the form emptied): the page's rows are read again when a page shows.
+    list_wiped: bool,
+    /// The last draw was one pane wide: narrowing from two panes starts at the list.
+    drew_single: bool,
     /// The Back button over a page when one pane wide (after a draw).
     back: Rect,
     /// The page's title, drawn at the top left.
@@ -503,7 +508,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: false, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
@@ -1054,6 +1059,7 @@ impl Page {
         if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); }
         self.tab = i;
         self.back_list = false;
+        self.list_wiped = false;
         self.form = Form::new("", vec![]);
         self.load();
         // the list scrolls to it at the next draw, when its height is known
@@ -1791,11 +1797,18 @@ impl Page {
     /// wide, the list fills `area` or a page does, under a Back button.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics, caret_on: bool, anim: &mut Animator) {
         p.fill(area, pal.page);
+        if self.single && !self.drew_single { self.back_list = true; }
+        self.drew_single = self.single;
         if self.single {
             if self.back_list {
                 self.draw_list(p, pal, area, m.text, m.radius, caret_on, anim);
-                // no page shows: its rows must not answer a pointer or a key
-                self.form = Form::new("", vec![]);
+                // no page shows: its rows must not answer a pointer or a key. What was typed is
+                // applied and an open editor put aside first (the window narrowed under it).
+                if !self.list_wiped {
+                    self.show_list();
+                    self.form = Form::new("", vec![]);
+                    self.list_wiped = true;
+                }
                 self.back = Rect::default();
                 return;
             }
@@ -1813,6 +1826,8 @@ impl Page {
             self.draw_page(p, pal, page, m, caret_on, anim);
             return;
         }
+        // the window widened over the list: the page it had is back
+        if self.list_wiped { self.list_wiped = false; self.back_list = false; self.load(); }
         let nav = Rect::new(area.x, area.y, NAV_W.min(area.w * 0.4), area.h);
         p.fill(Rect::new(nav.right() - 1.0, nav.y, 1.0, nav.h), pal.line);
         self.draw_list(p, pal, nav, m.text, m.radius, caret_on, anim);
@@ -2509,6 +2524,15 @@ mod tests {
         p.single = false;
         paint(&mut p);
         assert!(p.nav_rect(privacy).is_some_and(|r| r.w < 250.0) && p.form.body_rect().w > 0.0);
+        assert!(!p.form.rows().is_empty(), "widening over the list brings the page back, not an empty one");
+        // narrowing over an open page shows the list, applying what was typed and putting the
+        // open editor away; the page's rows answer nothing until a page is chosen
+        p.single = true;
+        paint(&mut p);
+        assert!(p.nav_rect(privacy).is_some() && p.form.rows().is_empty() && p.lines.is_none());
+        p.single = false;
+        paint(&mut p);
+        assert!(!p.form.rows().is_empty());
     }
 
     #[test]
