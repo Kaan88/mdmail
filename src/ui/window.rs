@@ -2260,32 +2260,70 @@ impl Shell {
         crate::mailview::set_light_page(&light_page_hex(&self.col))
     }
 
+    /// The theme's colours (or, while a page holds them, the wait for it), then the window's
+    /// backdrop and dark/light mode for the colours the window really has now: a hold that
+    /// defers the colours defers the mode, which `apply_theme_colours` sets with them. Runs
+    /// whether or not the colours changed (a change of Windows' app mode alone).
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.set_theme_colours(cx);
+        self.apply_backdrop(cx);
+    }
+
+    fn set_theme_colours(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
         let colours = Self::colours_for(&self.theme, self.system_dark);
         self.apply_shape();
         cx.request_redraw_all();
-        if colours.pal != self.col.pal {
-            self.col = colours;
-            let page_changed = self.sync_light_page();
-            if crate::set_dark(dark) || page_changed {
-                // the page carries the theme's colours (main.rs page): the open message is shown
-                // again in the new ones where it was scrolled to, an empty view takes the new page colour
-                match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
-                    Some((html, script, bg)) => if let Some(w) = self.web.as_mut() {
-                        self.rx.seq = w.reshow(&html, script, &bg);
-                        self.reader.web_waiting = true;
-                        // a still parked under a popup was the old theme: the page shows again
-                        if !self.rx.covered { self.reader.show_still = false; }
-                    },
-                    None => if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); },
-                }
+        // the same colours asked for again while they wait for the page: the hold goes on
+        if self.rx.theme_hold.as_ref().is_some_and(|(c, d)| c.pal == colours.pal && *d == dark) { return; }
+        // a second switch before the first settled: the newest colours win
+        let held = self.rx.theme_hold.take().is_some();
+        if colours.pal == self.col.pal && !held { return; }
+        let page_changed = crate::mailview::set_light_page(&light_page_hex(&colours));
+        let mut hold = false;
+        let page_restyled = crate::set_dark(dark) || page_changed;
+        // only the window's colours changed (an accent) while a page still restyles: wait for it too
+        if held && !page_restyled && colours.pal != self.col.pal { hold = true; }
+        if page_restyled {
+            // the page carries the theme's colours (main.rs page): the open message is shown
+            // again in the new ones where it was scrolled to, an empty view takes the new page colour
+            let bg = crate::mailview::reader_bg();
+            if let Some(w) = self.web.as_ref() { w.set_background(&bg); }
+            // a page on screen in a single message's reader holds the window's colours until it
+            // has drawn in the new ones (R3); a conversation's cards take the window's card fill,
+            // so they follow the window as before
+            let live = self.rx.place == Some(crate::ui::webview::Place::Shown) && !self.rx.covered && self.reader.conv.is_none() && self.reader_shown();
+            match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
+                Some((html, script, page_bg)) => if let Some(w) = self.web.as_mut() {
+                    self.rx.seq = w.reshow(&html, script, &page_bg);
+                    self.reader.web_waiting = true;
+                    // a still parked under a popup was the old theme: the page shows again
+                    if !self.rx.covered { self.reader.show_still = false; }
+                    hold = live && colours.pal != self.col.pal;
+                },
+                None => if let Some(w) = self.web.as_mut() { w.blank(&bg); },
             }
-            cx.set_dark(dark);
-            cx.request_redraw_all();
         }
-        // outside the palette check: a change of Windows' app mode alone can break the match
+        if hold {
+            self.rx.theme_hold = Some((colours, dark));
+            cx.timer_at(THEME_HOLD_TIMER, cx.now() + THEME_HOLD);
+        } else {
+            self.apply_theme_colours(cx, colours, dark);
+        }
+    }
+
+    /// The window takes the theme's colours (the pages have theirs already: `set_theme`).
+    fn apply_theme_colours(&mut self, cx: &mut Cx<'_, Msg>, colours: Colours, dark: bool) {
+        cx.cancel_timer(THEME_HOLD_TIMER);
+        self.col = colours;
+        cx.set_dark(dark);
         self.apply_backdrop(cx);
+        cx.request_redraw_all();
+    }
+
+    /// The page in the new colours was revealed, or it took too long: the window follows.
+    pub(super) fn end_theme_hold(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some((colours, dark)) = self.rx.theme_hold.take() { self.apply_theme_colours(cx, colours, dark); }
     }
 
     /// The backdrop Settings > Appearance chose, and the window's dark/light held at mdmail's
@@ -3450,7 +3488,8 @@ impl Shell {
                 self.theme = rest.into();
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
-                format!("dark {}", self.dark())
+                // the theme asked for, also while the window waits for the page (`theme_hold`)
+                format!("dark {}", self.rx.theme_hold.as_ref().map_or(self.dark(), |(c, _)| c.pal.dark))
             }
             "theme" => "usage: theme light|dark|system|warm|cool".into(),
             "hover" | "click" | "rclick" | "down" | "up" => match (num(args.next()), num(args.next())) {
@@ -5109,6 +5148,10 @@ impl App for Shell {
             self.tick_writing(cx);
             return;
         }
+        if name == THEME_HOLD_TIMER {
+            self.end_theme_hold(cx);
+            return;
+        }
         if name == files_view::FILES_CLEAR_TIMER {
             self.files_clear_timeout(cx);
             return;
@@ -5425,7 +5468,6 @@ impl App for Shell {
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         if self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
         self.draw_text_menus(p, w, h);
-        self.settings_motion_end(cx, p);
         let faded_popup = self.motion_end(cx, p, &f);
         if f.assistant.w > 0.0 && f.assistant.h > 0.0 {
             let popups = self.popups();
@@ -5524,6 +5566,11 @@ pub(super) fn is_shift_f10(k: &KeyPress) -> bool { k.name == Some(KeyName::F(10)
 fn body_ime_update(caret: Option<Rect>, rich: bool, rich_has_input: bool) -> Option<Option<Rect>> {
     if rich { Some(caret.filter(|_| rich_has_input)) } else { caret.map(Some) }
 }
+
+/// How long a theme change waits for the open page to draw in its new colours (R3) before the
+/// window changes without it. The page takes about 135 ms (audit R3).
+const THEME_HOLD: std::time::Duration = std::time::Duration::from_millis(300);
+const THEME_HOLD_TIMER: &str = "mdmail.theme-hold";
 
 fn light_page_hex(col: &Colours) -> String {
     let p = if col.pal.dark { crate::ui::metrics::branded(false).page } else { col.pal.page };

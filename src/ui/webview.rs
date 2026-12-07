@@ -298,6 +298,29 @@ pub fn frame_navigation_allowed(url: &str) -> bool {
     matches!(url.trim().to_ascii_lowercase().as_str(), "about:srcdoc" | "about:blank")
 }
 
+/// The colour under the Files preview's page until the document has drawn: the host fills the
+/// slot with it and the view's own background is it (R5). A page draws on `mailview::FILE_BG`
+/// (white); WebView2's PDF viewer draws a #e6e6e6 frame first (then its own dark backdrop under
+/// the white pages), so a PDF waits on that colour and its first frame is no flash.
+pub const PDF_STAGE_BG: &str = "#e6e6e6";
+
+/// `PDF_STAGE_BG` for a PDF, the page's own white for a document.
+pub fn file_stage_bg(pdf: bool) -> &'static str { if pdf { PDF_STAGE_BG } else { crate::mailview::FILE_BG } }
+
+/// `#rrggbb` (a page colour, `mailview::reader_bg`) as RGB; a mid dark grey for anything else.
+pub fn rgb_of(hex: &str) -> [u8; 3] {
+    let h = hex.trim().trim_start_matches('#');
+    let byte = |i: usize| h.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
+    match (h.len() >= 6, byte(0), byte(2), byte(4)) {
+        (true, Some(r), Some(g), Some(b)) => [r, g, b],
+        _ => [32, 32, 32],
+    }
+}
+
+/// The view's own background (what shows before its page has drawn): opaque `hex`.
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
+fn rgba_of(hex: &str) -> (u8, u8, u8, u8) { let [r, g, b] = rgb_of(hex); (r, g, b, 255) }
+
 /// What view `tag` said goes to the window: the reader's own view is 0, a conversation card's
 /// page has its own number (`window/thread_web.rs`).
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
@@ -762,6 +785,7 @@ mod imp {
             let ipc_show = card_show.clone();
             let key_show = card_show.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
+            let initial_bg = if file.is_some() { super::PDF_STAGE_BG.to_string() } else { crate::mailview::reader_bg() };
             let builder = WebViewBuilder::new_with_web_context(&mut ctx);
             let builder = if let Some(content) = file.clone() {
                 builder.with_https_scheme(true).with_custom_protocol("mdmail-file".into(), move |_, req| file_response(&content, req))
@@ -808,6 +832,8 @@ mod imp {
                 .with_visible(false)
                 .with_focused(false)
                 .with_devtools(false)
+                // until the page has drawn, WebView2 shows this (white otherwise: R4, R5)
+                .with_background_color(super::rgba_of(&initial_bg))
                 .with_bounds(wry::Rect { position: LogicalPosition::new(-4000.0, -4000.0).into(), size: LogicalSize::new(100.0, 100.0).into() })
                 .with_ipc_handler(move |req: wry::http::Request<String>| {
                     let tag = if let Some(file) = &ipc_file {
@@ -997,6 +1023,9 @@ mod imp {
         pub fn reveal(&mut self, n: u64, fade: bool) {
             if n == self.seq { let _ = self.view.evaluate_script(&format!("window.__bb.reveal({n},{fade})")); }
         }
+
+        /// What the view shows before its page has drawn (a theme change: the new page colour).
+        pub fn set_background(&self, bg: &str) { let _ = self.view.set_background_color(super::rgba_of(bg)); }
 
         /// The view shows nothing.
         pub fn blank(&mut self, bg: &str) {
@@ -1193,6 +1222,7 @@ impl MailWeb {
     pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reveal(&mut self, _n: u64, _fade: bool) {}
     pub fn blank(&mut self, _bg: &str) {}
+    pub fn set_background(&self, _bg: &str) {}
     pub fn scroll(&self, _key: &str) {}
     pub fn seq(&self) -> u64 { 0 }
     pub fn script(&self, _js: &str) {}
@@ -1209,6 +1239,17 @@ impl MailWeb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_colour_reads_as_the_views_background() {
+        assert_eq!(rgb_of("#202020"), [0x20, 0x20, 0x20]);
+        assert_eq!(rgb_of("#FBFBFB"), [0xfb, 0xfb, 0xfb]);
+        assert_eq!(rgb_of(file_stage_bg(true)), [0xe6, 0xe6, 0xe6]);
+        assert_eq!(rgb_of(file_stage_bg(false)), [0xff, 0xff, 0xff]);
+        // never white for something unexpected: a dark grey
+        assert_eq!(rgb_of("rgb(1,2,3)"), [32, 32, 32]);
+        assert_eq!(rgb_of("#12"), [32, 32, 32]);
+    }
 
     #[test]
     fn external_drop_converts_the_child_event_point_at_high_dpi() {
