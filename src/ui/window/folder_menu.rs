@@ -102,8 +102,23 @@ pub enum SettingsLeave { Rail(crate::ui::layout::RailItem), Close, Quit }
 pub enum AfterSave { Leave(SettingsLeave), Account }
 
 impl Ask {
-    fn default_choice(&self) -> crate::ui::confirm::Choice {
-        crate::ui::confirm::Choice::Cancel
+    fn default_choice(&self) -> crate::ui::confirm::Choice { self.tone().default_choice() }
+
+    /// The action's role (V3): red only for delete, discard, empty and remove; a dangerous
+    /// question that is not a deletion keeps Cancel as its accented default (D8); an ordinary
+    /// one puts the accent and the default on its action.
+    pub(super) fn tone(&self) -> crate::ui::confirm::Tone {
+        use crate::ui::confirm::Tone::{Careful, Destructive, Plain};
+        match self {
+            Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
+            | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SettingsDelete { .. }
+            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) => Destructive,
+            Ask::Mail { action, permanent, .. } => if permanent.is_empty() && action == "archive" { Plain } else { Destructive },
+            Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
+            Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
+            | Ask::SettingsReset | Ask::A11yReset | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
+            | Ask::FolderRole { .. } | Ask::AfterFolderExport { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } => Careful,
+        }
     }
 }
 
@@ -128,6 +143,8 @@ pub struct FolderUi {
     ask_hover: Option<AskHit>,
     ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
+    /// The question on screen, kept until its exit has played (`dialog::Shown`).
+    pub(super) ask_shown: crate::ui::dialog::Shown,
     pub rename: Option<(Naming, Rename)>,
     /// Leaving Settings asked about unsaved edits: where it was going, and the account the page
     /// belongs to.
@@ -899,24 +916,34 @@ impl Shell {
     }
 
     fn draw_folder_ask(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        use crate::ui::confirm;
         self.fm.ask_hits.clear();
-        let Some(a) = self.fm.ask.clone() else { return };
-        let (title, text, yes) = self.ask_words(&a);
         let (w, h) = cx.size();
+        let win = Rect::new(0.0, 0.0, w, h);
+        let key = crate::ui::kit::key("folder-ask");
+        let Some(a) = self.fm.ask.clone() else {
+            let _ = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, None, Default::default());
+            return;
+        };
+        let (title, text, yes) = self.ask_words(&a);
         // pressed only while the pointer is still over it
         let press = self.fm.ask_press.armed().copied().filter(|h| self.fm.ask_hover == Some(*h));
         if matches!(a, Ask::SaveEditor(_)) {
             let hover = match self.fm.ask_hover { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
             let pressed = match press { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
-            let hits = crate::ui::confirm::draw_save(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-                self.m.text, &title, &text, hover, pressed, self.fm.save_focus);
-            self.fm.ask_hits.extend(hits.map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
+            let d = confirm::save_dialog(&title, &text);
+            let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), confirm::save_look(hover, pressed, self.fm.save_focus));
+            self.fm.ask_hits.extend(confirm::save_hits(&rects).into_iter().map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
         }
-        let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
-        self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
+        let d = confirm::dialog(&title, &text, yes, a.tone());
+        let look = confirm::look(self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
+        let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), look);
+        if let [cancel, ok] = rects[..] { self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)]; }
     }
+
+    /// A closed question is still fading out (the pages stay parked under it).
+    pub(super) fn ask_leaving(&self) -> bool { self.fm.ask.is_none() && self.fm.ask_shown.leaving() }
 
     // ---------------- events ----------------
 
@@ -955,13 +982,14 @@ impl Shell {
                 }
                 Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
                     use crate::ui::confirm::SaveChoice;
-                    let choice = match k.name {
-                        Some(KeyName::Tab) => { self.fm.save_focus = self.fm.save_focus.step(k.mods.shift); None }
-                        Some(KeyName::Left | KeyName::Up) => { self.fm.save_focus = self.fm.save_focus.step(true); None }
-                        Some(KeyName::Right | KeyName::Down) => { self.fm.save_focus = self.fm.save_focus.step(false); None }
-                        Some(KeyName::Enter | KeyName::Space) if !k.repeat => Some(self.fm.save_focus),
-                        Some(KeyName::Escape) => Some(SaveChoice::Cancel),
-                        _ => None,
+                    use crate::ui::dialog::Key as DKey;
+                    let order = [SaveChoice::Cancel, SaveChoice::Discard, SaveChoice::Save];
+                    let at = order.iter().position(|c| *c == self.fm.save_focus).unwrap_or(0);
+                    let d = crate::ui::confirm::save_dialog("", "");
+                    let choice = match k.name.as_ref().and_then(|name| d.on_key(at, name, k.mods.shift, k.repeat)) {
+                        Some(DKey::Move(i)) => { self.fm.save_focus = order[i]; None }
+                        Some(DKey::Answer(i)) => Some(order[i]),
+                        None => None,
                     };
                     if let (Some(choice), Ask::SaveEditor(editor)) = (choice, a) {
                         self.fm.ask = None;
@@ -1451,6 +1479,89 @@ fn undoable(mut r: Rename) -> Rename { r.field_mut().set_undo(true); r }
 mod careful_tests {
     use super::*;
     use crate::ui::confirm::{Choice, Key};
+
+    /// V3's table: every sidebar question instantiated through the dialog builder, with its
+    /// button order and heights, what Enter and Escape answer, and red only on delete, discard,
+    /// empty and remove.
+    #[test]
+    fn every_question_has_its_roles_order_and_keys() {
+        use crate::ui::confirm::{self, Tone};
+        use crate::ui::dialog::{Key as DKey, Role};
+        let sh = Shell::new(true);
+        let login = || crate::login_store::LoginId::from_entry(&json!({"user": "ann@example.com", "loginId": "k"}));
+        let dest = crate::copymsg::Dest { place: crate::copymsg::Place { login: "k".into(), account: "a".into() }, mailbox: "m".into() };
+        let mail = |action: &str, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>| Ask::Mail { ids: vec!["m1".into(), "m2".into()], action: action.into(), generation: 0, card: false, permanent, conversations: None };
+        // (question, tone, Enter at the default focus runs the action)
+        let table: Vec<(Ask, Tone)> = vec![
+            (Ask::Empty { folder: "t".into(), ids: Arc::from([]) }, Tone::Destructive),
+            (Ask::Delete("f".into()), Tone::Destructive),
+            (Ask::TagDelete("work".into()), Tone::Destructive),
+            (Ask::Contact("c".into()), Tone::Destructive),
+            (Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] }, Tone::Careful),
+            (Ask::Files(vec![("n".into(), false)]), Tone::Destructive),
+            (Ask::Files(vec![("n".into(), true)]), Tone::Destructive),
+            (Ask::Draft(1), Tone::Destructive),
+            (Ask::MaskedAddress(1), Tone::Plain),
+            (Ask::SendWithoutRecovery { gen: 0, key: 0, at: None }, Tone::Careful),
+            (Ask::RepeatUnconfirmedSend, Tone::Careful),
+            (Ask::Recovered(vec!["d".into()]), Tone::Destructive),
+            (Ask::RemoveLogin { login: login(), count: 0 }, Tone::Destructive),
+            (Ask::RemoveOldSignIns, Tone::Destructive),
+            (Ask::LoseSettings { login: login(), count: 1 }, Tone::Careful),
+            (Ask::SettingsDelete { key: "k".into(), title: "Delete this rule?".into(), body: "It goes.", epoch: 0, rule_state: None }, Tone::Destructive),
+            (Ask::SettingsReset, Tone::Careful),
+            (Ask::CancelSend { row: "r".into(), submission: "s".into() }, Tone::Careful),
+            (Ask::A11yReset, Tone::Careful),
+            (Ask::SettingsImport, Tone::Plain),
+            (Ask::ClaudeExecutable("claude.exe".into()), Tone::Careful),
+            (Ask::OpenLink("mailto:bob@example.com".into()), Tone::Careful),
+            (Ask::FolderRole { role: "inbox".into(), target: None, assignments: vec![], label: "Inbox".into() }, Tone::Careful),
+            (Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "archive", summary: String::new() }, Tone::Careful),
+            (Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "delete", summary: String::new() }, Tone::Careful),
+            (mail("archive", vec![]), Tone::Plain),
+            (mail("delete", vec![]), Tone::Destructive),
+            (mail("delete", vec![("m1".into(), None), ("m2".into(), None)]), Tone::Destructive),
+            (mail("delete", vec![("m1".into(), None)]), Tone::Destructive),
+            (Ask::CopyConversation { ids: vec!["m1".into()], dest, generation: 0, conversations: 1 }, Tone::Plain),
+            (Ask::BlockSender { id: "m".into(), sender: "spam@example.com".into(), rule: json!({}) }, Tone::Careful),
+            (Ask::ReplaceContact { name: "A".into(), address: "a@example.com".into() }, Tone::Destructive),
+            (Ask::DiscardCalendarScope, Tone::Destructive),
+            (Ask::Retention { account: "k".into(), label: "ann".into(), role: "trash".into(), folder: "t".into(), days: 30, revision: 0 }, Tone::Careful),
+        ];
+        let red_words = ["delete", "discard", "empty", "remove", "trash"];
+        let mut bmp = mdshared_text::Bitmap::new(1000, 700);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let win = Rect::new(0.0, 0.0, 1000.0, 700.0);
+        for (ask, tone) in table {
+            assert_eq!(ask.tone(), tone, "{ask:?}");
+            let (title, body, action) = sh.ask_words(&ask);
+            let d = confirm::dialog(&title, &body, action, tone);
+            assert_eq!(d.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Cancel", action], "{ask:?}");
+            let red = d.buttons.iter().any(|b| b.role == Role::Destructive);
+            let named = red_words.iter().any(|w| title.to_lowercase().contains(w) || action.to_lowercase().contains(w));
+            assert_eq!(red, tone == Tone::Destructive, "{ask:?}");
+            if red { assert!(named, "red without a deletion: {title} / {action}"); }
+            // Cancel left of the action, both right-aligned, one height
+            let r = d.draw(&mut p, &mdshared_ui::theme::LIGHT, win, 14.0, Default::default(), 1.0, 0);
+            assert!(r[0].right() < r[1].x && r[1].x > 500.0, "{ask:?}");
+            assert!(r.iter().all(|r| r.h == crate::ui::tokens::BTN_H));
+            // focus starts where the tone says; Enter answers it, Escape answers Cancel
+            let focus = d.default_focus();
+            assert_eq!(focus, if tone == Tone::Plain { 1 } else { 0 }, "{ask:?}");
+            assert_eq!(confirm::Choice::from_index(focus), ask.default_choice());
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, false), Some(DKey::Answer(focus)));
+            assert_eq!(d.on_key(1, &KeyName::Escape, false, false), Some(DKey::Answer(0)));
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, true), None);
+        }
+        // the unsaved-changes question: Cancel, Discard (red), Save (the accent)
+        let d = confirm::save_dialog("Save changes to this contact?", "");
+        assert_eq!(d.buttons.iter().map(|b| (b.role, b.label.as_str())).collect::<Vec<_>>(),
+            [(Role::Cancel, "Cancel"), (Role::Destructive, "Discard"), (Role::Primary, "Save")]);
+        assert_eq!(d.default_focus(), 0);
+        assert_eq!(d.on_key(2, &KeyName::Escape, false, false), Some(DKey::Answer(0)));
+        assert_eq!(d.on_key(0, &KeyName::Tab, true, false), Some(DKey::Move(2)));
+    }
 
     #[test]
     fn deleting_a_tag_explains_that_keywords_remain() {

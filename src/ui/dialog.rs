@@ -1,0 +1,216 @@
+//! The dialog builder (V3): one card with a title, a body and buttons declared by role. Every
+//! confirmation draws through it, so a dialog's look, button order, focus and keys are decided
+//! here and nowhere else.
+//!
+//! - **Roles.** `Primary` (the accent, the default), `Secondary` (plain), `Destructive` (red: only
+//!   delete, discard, empty and remove), `Cancel` (plain; Escape answers it) and `SafeDefault`
+//!   (the Cancel of a dangerous question drawn as the accent and focused first, D8).
+//! - **Order.** Left to right: the cancel, secondaries, the destructive, the primary; all on the
+//!   right of the footer.
+//! - **Keys.** Tab and Shift+Tab go round; the arrows step without wrapping; Enter or Space (not a
+//!   repeat) answers the focused button; Escape answers the cancel and does nothing else.
+//! - **Focus.** It starts on the cancel when the dialog has a destructive or safe-default button,
+//!   else on the primary.
+//! - **Motion.** A dialog comes and goes with the kit's presence ([`presence`]): the scrim and
+//!   card fade in from this frame's pixels under them, and a closed dialog is drawn from its copy
+//!   ([`Dialog`] is plain data) until its exit has played. Its buttons' hover and press fade on the
+//!   kit's animator.
+use crate::ui::kit::{self, Ix};
+use crate::ui::tokens as tk;
+use mdshared_ui::anim::document::DIALOG;
+use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
+use mdshared_ui::keys::KeyName;
+use mdshared_ui::overlay;
+use mdshared_ui::theme::Palette;
+use mdshared_ui::focus;
+
+/// What a button is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role { Primary, Secondary, Destructive, Cancel, SafeDefault }
+
+impl Role {
+    /// The look of the role.
+    pub fn kit(self) -> kit::Role {
+        match self {
+            Role::Primary | Role::SafeDefault => kit::Role::Primary,
+            Role::Secondary | Role::Cancel => kit::Role::Secondary,
+            Role::Destructive => kit::Role::Danger,
+        }
+    }
+    fn rank(self) -> u8 {
+        match self { Role::Cancel | Role::SafeDefault => 0, Role::Secondary => 1, Role::Destructive => 2, Role::Primary => 3 }
+    }
+    fn cancels(self) -> bool { matches!(self, Role::Cancel | Role::SafeDefault) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Button { pub role: Role, pub label: String }
+
+/// A dialog: what it says and the buttons it offers, in the order they stand (left to right).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dialog {
+    pub title: String,
+    pub body: String,
+    pub buttons: Vec<Button>,
+    pub width: f32,
+}
+
+/// What the keyboard did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key { Move(usize), Answer(usize) }
+
+/// How the buttons are being used this frame (by index).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Look { pub hover: Option<usize>, pub pressed: Option<usize>, pub focus: Option<usize> }
+
+impl Dialog {
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Dialog {
+        Dialog { title: title.into(), body: body.into(), buttons: Vec::new(), width: 420.0 }
+    }
+
+    /// Adds a button; buttons stand by role, whatever order they were declared in.
+    pub fn button(mut self, role: Role, label: impl Into<String>) -> Dialog {
+        self.buttons.push(Button { role, label: label.into() });
+        self.buttons.sort_by_key(|b| b.role.rank());
+        self
+    }
+
+    /// The button with `role`, by index.
+    pub fn find(&self, role: Role) -> Option<usize> { self.buttons.iter().position(|b| b.role == role) }
+
+    /// The button Escape answers.
+    pub fn cancel(&self) -> Option<usize> { self.buttons.iter().position(|b| b.role.cancels()) }
+
+    /// Where focus starts: on the cancel of a dangerous question, else on the primary.
+    pub fn default_focus(&self) -> usize {
+        let careful = self.buttons.iter().any(|b| matches!(b.role, Role::Destructive | Role::SafeDefault));
+        let first = if careful { self.cancel() } else { self.find(Role::Primary) };
+        first.or_else(|| self.cancel()).unwrap_or(0)
+    }
+
+    /// The keyboard at `focus`: `back` is Shift.
+    pub fn on_key(&self, focus: usize, key: &KeyName, back: bool, repeat: bool) -> Option<Key> {
+        let n = self.buttons.len();
+        if n == 0 { return None; }
+        let focus = focus.min(n - 1);
+        Some(match key {
+            KeyName::Tab => Key::Move(if back { (focus + n - 1) % n } else { (focus + 1) % n }),
+            KeyName::Left | KeyName::Up => Key::Move(focus.saturating_sub(1)),
+            KeyName::Right | KeyName::Down => Key::Move((focus + 1).min(n - 1)),
+            KeyName::Escape => Key::Answer(self.cancel()?),
+            KeyName::Enter | KeyName::Space if !repeat => Key::Answer(focus),
+            _ => return None,
+        })
+    }
+
+    /// The card and the footer's top, for a window `win` and text size `font`.
+    fn card(&self, p: &mut Painter, win: Rect, font: f32) -> (Rect, f32, f32) {
+        let base = overlay::dialog_card(self.width, 0.0, win.w, win.h);
+        let width = base.w - 2.0 * overlay::DIALOG_PAD;
+        let title_size = 17.0 * font / super::metrics::Metrics::DEFAULT.text;
+        let title_extra = ((title_size - 17.0) * 1.25).max(0.0);
+        let body_h = p.paragraph_height_wrapped(Face::Ui, font, width, &self.body, Wrap::Anywhere).max(20.0);
+        let height = 56.0 + title_extra + body_h + 20.0 + overlay::DIALOG_FOOTER;
+        let c = overlay::dialog_card(self.width, height, win.w, win.h);
+        (Rect::new(c.x + win.x, c.y + win.y, c.w, c.h), title_size, title_extra)
+    }
+
+    /// The buttons' rectangles, by index, given the footer's rectangle.
+    fn place(&self, p: &mut Painter, foot: Rect) -> Vec<Rect> {
+        let y = foot.y + (overlay::DIALOG_FOOTER - tk::BTN_H) / 2.0;
+        let mut right = foot.right() - overlay::DIALOG_PAD;
+        let mut out = vec![Rect::default(); self.buttons.len()];
+        for (i, b) in self.buttons.iter().enumerate().rev() {
+            let w = overlay::dialog_button_w(p, &b.label);
+            out[i] = Rect::new(right - w, y, w, tk::BTN_H);
+            right = out[i].x - 8.0;
+        }
+        out
+    }
+
+    /// Draws the dialog over `win` at presence `t` (0 to 1); returns the buttons' rectangles by
+    /// index (empty when it is not there at all).
+    pub fn draw(&self, p: &mut Painter, pal: &Palette, win: Rect, font: f32, look: Look, t: f32, key: u64) -> Vec<Rect> {
+        if t <= 0.0 { return Vec::new(); }
+        let ground = (t < 1.0).then(|| p.snapshot(win));
+        p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
+        let (card, title_size, title_extra) = self.card(p, win, font);
+        let foot = super::elevation::dialog_card(p, pal, card);
+        let x = card.x + overlay::DIALOG_PAD;
+        let width = card.w - 2.0 * overlay::DIALOG_PAD;
+        p.text(Face::Semibold, title_size, x, card.y + 34.0 + title_extra / 2.0, &self.title, pal.text, width);
+        let body_y = card.y + 56.0 + title_extra;
+        let clip = p.clip(Rect::new(x, body_y, width, (foot.y - body_y - 8.0).max(0.0)));
+        p.paragraph_wrapped(Face::Ui, font, x, body_y, width, &self.body, pal.text, Wrap::Anywhere);
+        p.restore(clip);
+        let rects = self.place(p, foot);
+        for (i, (b, r)) in self.buttons.iter().zip(&rects).enumerate() {
+            let ix = Ix::of(look.hover == Some(i), look.pressed == Some(i));
+            kit::button(p, pal, kit::key((key, i, &b.label)), *r, None, &b.label, b.role.kit(), ix);
+            if look.focus == Some(i) { focus::draw_ring(p, pal, *r, 6.0); }
+        }
+        if let Some(g) = ground { p.fade(&g, t); }
+        rects
+    }
+}
+
+/// How present the dialog `key` is, 0 to 1: it enters by the toolkit's dialog entrance and
+/// leaves by its exit; at once outside a frame, under high contrast or with motion off.
+pub fn presence(key: u64, shown: bool, win: Rect) -> f32 {
+    kit::presence(key, shown, DIALOG.enter, DIALOG.exit, win)
+}
+
+/// Starts `key`'s presence over (another dialog replaced it).
+pub fn restart(key: u64) { kit::menu::restart(key); }
+
+/// A dialog that stays on screen after it closed, until its exit has played.
+#[derive(Clone, Debug, Default)]
+pub struct Shown {
+    last: Option<Dialog>,
+}
+
+impl Shown {
+    /// Draws `open` (the dialog now open, if any) at its presence; a dialog that just closed is
+    /// drawn from its copy, fading out. Returns the open dialog's button rectangles.
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, font: f32, key: u64, open: Option<&Dialog>, look: Look) -> Vec<Rect> {
+        match open {
+            Some(d) => {
+                if self.last.as_ref().is_some_and(|l| l.title != d.title) { restart(key); }
+                self.last = Some(d.clone());
+                let t = presence(key, true, win);
+                d.draw(p, pal, win, font, look, t, key)
+            }
+            None => {
+                if let Some(d) = self.last.as_ref() {
+                    let t = presence(key, false, win);
+                    if t > 0.0 { d.draw(p, pal, win, font, Look::default(), t, key); } else { self.last = None; }
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// A closed dialog is still fading out.
+    pub fn leaving(&self) -> bool { self.last.is_some() }
+
+    /// Forget the copy (the window's content was swapped under it).
+    pub fn clear(&mut self) { self.last = None; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buttons_stand_by_role_and_focus_starts_safe() {
+        let d = Dialog::new("t", "b").button(Role::Destructive, "Delete").button(Role::Cancel, "Cancel");
+        assert_eq!(d.buttons[0].label, "Cancel");
+        assert_eq!(d.default_focus(), 0);
+        let d = Dialog::new("t", "b").button(Role::Primary, "Copy").button(Role::Cancel, "Cancel");
+        assert_eq!(d.default_focus(), 1);
+        assert_eq!(d.on_key(1, &KeyName::Escape, false, false), Some(Key::Answer(0)));
+        assert_eq!(d.on_key(1, &KeyName::Enter, false, true), None);
+        assert_eq!(d.on_key(0, &KeyName::Tab, true, false), Some(Key::Move(1)));
+        assert_eq!(d.on_key(0, &KeyName::Left, false, false), Some(Key::Move(0)));
+    }
+}

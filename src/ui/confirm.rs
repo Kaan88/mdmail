@@ -1,10 +1,9 @@
-//! The ordinary confirmation card: Cancel, then the named action on the right.
-use crate::ui::tokens as tk;
-use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
-use mdshared_ui::controls::button;
-use mdshared_ui::overlay;
+//! The ordinary confirmation and the unsaved-changes question, as dialogs of the builder
+//! (`ui::dialog`): Cancel, then the named action on the right, in its tone's role.
+use super::dialog::{Dialog, Look, Role};
+use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::theme::Palette;
-use mdshared_ui::{focus, keys::KeyName};
+use mdshared_ui::keys::KeyName;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Choice { #[default] Cancel, Action }
@@ -13,6 +12,8 @@ pub enum Choice { #[default] Cancel, Action }
 pub enum Key { Move(Choice), Answer(Choice) }
 
 impl Choice {
+    /// The choice of a confirmation dialog's button (0: Cancel, 1: the action).
+    pub fn from_index(i: usize) -> Choice { if i == 1 { Choice::Action } else { Choice::Cancel } }
     pub fn on_key(self, key: &KeyName, repeat: bool) -> Option<Key> {
         use Choice::{Action, Cancel};
         Some(match key {
@@ -37,62 +38,62 @@ impl SaveChoice {
     }
 }
 
-/// Returns the Cancel and action hit rectangles, in that order.
+/// How careful a confirmation is: which role its action has (V3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    /// Delete, discard, empty, remove: the action is red; focus starts on Cancel.
+    Destructive,
+    /// A dangerous question that is not a deletion: Cancel is the accent and the default (D8).
+    Careful,
+    /// An ordinary question: the action is the accent and the default.
+    Plain,
+}
+
+impl Tone {
+    /// Where focus starts.
+    pub fn default_choice(self) -> Choice { if self == Tone::Plain { Choice::Action } else { Choice::Cancel } }
+}
+
+/// The confirmation as a dialog: Cancel is button 0, the action button 1.
+pub fn dialog(title: &str, body: &str, action: &str, tone: Tone) -> Dialog {
+    let (cancel, act) = match tone {
+        Tone::Destructive => (Role::Cancel, Role::Destructive),
+        Tone::Careful => (Role::SafeDefault, Role::Secondary),
+        Tone::Plain => (Role::Cancel, Role::Primary),
+    };
+    Dialog::new(title, body).button(cancel, "Cancel").button(act, action)
+}
+
+/// The unsaved-changes question: Cancel, Discard, Save (buttons 0, 1, 2).
+pub fn save_dialog(title: &str, body: &str) -> Dialog {
+    Dialog::new(title, body).button(Role::Cancel, "Cancel").button(Role::Destructive, "Discard").button(Role::Primary, "Save")
+}
+
+fn index(c: Choice) -> usize { if c == Choice::Action { 1 } else { 0 } }
+
+fn save_index(c: SaveChoice) -> usize { match c { SaveChoice::Cancel => 0, SaveChoice::Discard => 1, SaveChoice::Save => 2 } }
+
+/// The look of a confirmation's buttons: hover and press (`true`: the action), focus.
+pub fn look(hover: Option<bool>, pressed: Option<bool>, focused: Choice) -> Look {
+    let at = |b: bool| if b { 1 } else { 0 };
+    Look { hover: hover.map(at), pressed: pressed.map(at), focus: Some(index(focused)) }
+}
+
+/// The look of the unsaved-changes question's buttons.
+pub fn save_look(hover: Option<SaveChoice>, pressed: Option<SaveChoice>, focused: SaveChoice) -> Look {
+    Look { hover: hover.map(save_index), pressed: pressed.map(save_index), focus: Some(save_index(focused)) }
+}
+
+/// Draws a confirmation at once (no presence); returns the Cancel and action hit rectangles.
 pub fn draw(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str,
-    action: &str, hover: Option<bool>, pressed: Option<bool>, focused: Choice) -> (Rect, Rect) {
-    let foot = draw_card(p, pal, win, font, title, body);
-    let y = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-    let aw = overlay::dialog_button_w(p, action);
-    let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - aw, y, aw, tk::BTN_H);
-    let cw = overlay::dialog_button_w(p, "Cancel");
-    let cancel = Rect::new(ok.x - 8.0 - cw, y, cw, tk::BTN_H);
-    overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, hover == Some(false), pressed == Some(false));
-    if action == "Archive" {
-        overlay::draw_dialog_button(p, pal, ok, action, true, hover == Some(true), pressed == Some(true));
-    } else {
-        button::draw(p, pal, ok, action, button::Kind::Destructive,
-            button::Look { hovered: hover == Some(true), pressed: pressed == Some(true), ..Default::default() });
-    }
-    focus::draw_ring(p, pal, if focused == Choice::Action { ok } else { cancel }, 6.0);
-    (cancel, ok)
+    action: &str, tone: Tone, hover: Option<bool>, pressed: Option<bool>, focused: Choice) -> (Rect, Rect) {
+    let r = dialog(title, body, action, tone).draw(p, pal, win, font, look(hover, pressed, focused), 1.0, crate::ui::kit::key(("confirm", title)));
+    (r[0], r[1])
 }
 
-fn draw_card(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str) -> Rect {
-    p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
-    let base = overlay::dialog_card(420.0, 0.0, win.w, win.h);
-    let width = base.w - 2.0 * overlay::DIALOG_PAD;
-    let title_size = 17.0 * font / super::metrics::Metrics::DEFAULT.text;
-    let title_extra = ((title_size - 17.0) * 1.25).max(0.0);
-    let body_top = 56.0 + title_extra;
-    let body_h = p.paragraph_height_wrapped(Face::Ui, font, width, body, Wrap::Anywhere).max(20.0);
-    let height = body_top + body_h + 20.0 + overlay::DIALOG_FOOTER;
-    let c = overlay::dialog_card(420.0, height, win.w, win.h);
-    let card = Rect::new(c.x + win.x, c.y + win.y, c.w, c.h);
-    let foot = super::elevation::dialog_card(p, pal, card);
-    let x = card.x + overlay::DIALOG_PAD;
-    p.text(Face::Semibold, title_size, x, card.y + 34.0 + title_extra / 2.0, title, pal.text, width);
-    let body_y = card.y + body_top;
-    let clip = p.clip(Rect::new(x, body_y, width, (foot.y - body_y - 8.0).max(0.0)));
-    p.paragraph_wrapped(Face::Ui, font, x, body_y, width, body, pal.text, Wrap::Anywhere);
-    p.restore(clip);
-    foot
-}
-
-pub fn draw_save(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str,
-    hover: Option<SaveChoice>, pressed: Option<SaveChoice>, focused: SaveChoice) -> [(SaveChoice, Rect); 3] {
-    use SaveChoice::{Cancel, Discard, Save};
-    let foot = draw_card(p, pal, win, font, title, body);
-    let y = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-    let mut right = foot.right() - overlay::DIALOG_PAD;
-    [(Save, "Save", button::Kind::Primary), (Discard, "Discard", button::Kind::Destructive), (Cancel, "Cancel", button::Kind::Secondary)]
-        .map(|(choice, label, kind)| {
-            let w = overlay::dialog_button_w(p, label);
-            let rect = Rect::new(right - w, y, w, 32.0);
-            right = rect.x - 8.0;
-            button::draw(p, pal, rect, label, kind, button::Look { hovered: hover == Some(choice), pressed: pressed == Some(choice), ..Default::default() });
-            if focused == choice { focus::draw_ring(p, pal, rect, 6.0); }
-            (choice, rect)
-        })
+/// The unsaved-changes buttons' rectangles from the dialog's.
+pub fn save_hits(rects: &[Rect]) -> Vec<(SaveChoice, Rect)> {
+    [SaveChoice::Cancel, SaveChoice::Discard, SaveChoice::Save].into_iter().zip(rects.iter().copied()).collect()
 }
 
 #[cfg(test)]

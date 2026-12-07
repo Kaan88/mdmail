@@ -35,7 +35,8 @@ struct Keys {
     scroll: u64,
     reader: (u8, Option<String>),
     /// A dialog, a text box's edit menu, another light popup (the search's, the centre). The
-    /// window's menu is the kit's (`kit::menu`).
+    /// window's menu is the kit's (`kit::menu`), and the sidebar's question is the dialog
+    /// builder's (`ui::dialog`): both come and go with their own presence.
     overlay: (bool, bool, bool),
     /// The list head is the selection bar (check mode).
     selbar: bool,
@@ -255,7 +256,7 @@ impl Shell {
             ids: h.finish(),
             scroll: s.finish(),
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
-            overlay: (pops.modal || self.cal_modal(), pops.field_menu, pops.menu.is_some() && self.menu.is_none()),
+            overlay: (self.slot_modal() || self.cal_modal(), pops.field_menu, pops.menu.is_some() && self.menu.is_none()),
             selbar: self.list_shown() && self.selection_bar(),
             head_of: (self.open.clone(), self.searching.clone()),
         }
@@ -505,7 +506,7 @@ impl Shell {
     }
 
     /// A popup's fade (in or out) is running (`web_before_draw` keeps the pages parked under it).
-    pub(super) fn popup_fading(&self) -> bool { self.fx.popup.running() || self.fx.menu_leaving.is_some() }
+    pub(super) fn popup_fading(&self) -> bool { self.fx.popup.running() || self.fx.menu_leaving.is_some() || self.ask_leaving() }
 
     /// The skeletons' phase: the pulse sampled every `PULSE_MS` (about 20 frames a second, a slow
     /// breath needs no more), the next sample asked for as a wake-up, not as a continuous

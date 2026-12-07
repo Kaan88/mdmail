@@ -8,6 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Controls: the mail list's and the folder tree's scrollbars can now be dragged, and a click on the track pages (held, it repeats). Hover and press on the rail, the title-bar buttons, Compose, folder rows, list rows and the reader toolbar fade per control, so moving quickly across several no longer cuts a fade short. Menus open and close with the same drop-and-fade over an HTML message as over the rest of the window, and their rows' hover fades. An HTML message's scrollbar now looks like the window's: thin, no arrow buttons, the theme's colour.
+- Dialogs: confirmations are no longer red unless they delete, discard, empty or remove. Ordinary questions (Copy, Archive, Create address, Choose file) put the accent and Enter on their action; risky ones that delete nothing (Send another copy, Open this link, Turn on, Reset, Block sender) keep Cancel as the highlighted default. The sidebar's and Settings' confirmations fade in and out, and their buttons' hover fades.
 ## 0.7.0 — 2026-12-08
 
 Quieter account switching, scheduled-send controls, Undo for moves, one right-click rule, input methods everywhere and Settings that keep unsaved text.
