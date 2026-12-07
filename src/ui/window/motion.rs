@@ -1,13 +1,18 @@
-//! Finding what changed between two frames and moving it: the view and layout cross-fade, the
-//! list when its rows change (another folder, a row gone, the skeleton giving way), the reader
-//! when it takes another message, popups and dialogs coming and going, hover states, and the
-//! skeleton's gate and pulse. The motions are in `ui/fx.rs`; the toolkit's animator does the
-//! timing and keeps the window asleep when nothing moves.
+//! Finding what changed between two frames and moving the parts of it that are a control's own
+//! motion: rows closing their gap, the tab underline, the avatar-to-check turn, new mail sliding
+//! in, the list head swapping to the selection bar, popups and dialogs coming and going, hover
+//! states, and the skeleton's gate and pulse. The motions are in `ui/fx.rs`; the toolkit's
+//! animator does the timing and keeps the window asleep when nothing moves.
+//!
+//! Content does not move: another folder, another message, another view or layout (sidebar,
+//! panes, composer) is on screen in the first frame after the input, as with Reduce motion. No
+//! region is blended from the last frame's pixels over it (`design/MOTION.md`).
 //!
 //! Changes are found at the start of a frame by comparing a few cheap keys with the last frame's
-//! (no event handler knows about any of this), the region's old pixels are saved, the frame
-//! draws the new state as always, and `finish` blends. A scroll is never animated (the rows
-//! moved but are the same ones), and a window whose motion is off or reduced begins nothing.
+//! (no event handler knows about any of this); for a hover, a popup and the list head the
+//! region's old pixels are saved, the frame draws the new state as always, and `finish` blends.
+//! A scroll is never animated (the rows moved but are the same ones), and a window whose motion
+//! is off or reduced begins nothing.
 use super::*;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -29,23 +34,18 @@ struct Keys {
     ids: u64,
     scroll: u64,
     reader: (u8, Option<String>),
-    /// The reader's scroll offset (a scrolled message is the same message: no blend over it).
-    reader_scroll: u64,
     hover: Option<Target>,
     overlay: (bool, bool, bool),
     /// The list head is the selection bar (check mode).
     selbar: bool,
-    /// What the list's head names (the folder or the search): another one fades with the rows,
-    /// so the head never shows the new name over the old rows.
+    /// What the list's head names (the folder or the search): another one swaps with the rows
+    /// and does not fade (the head's own blend is only the selection bar coming and going).
     head_of: (Option<String>, Option<String>),
 }
 
 pub(super) struct Fx {
-    view: Slot,
-    list: Slot,
     /// The list's head (the selection bar coming and going).
     head: Slot,
-    reader: Slot,
     hover: [Slot; 2],
     hover_next: usize,
     popup: Slot,
@@ -91,10 +91,7 @@ pub(super) struct Fx {
 impl Fx {
     pub(super) fn new() -> Fx {
         Fx {
-            view: Slot::new("fx-view", fx::VIEW_MS),
-            list: Slot::new("fx-list", fx::LIST_MS),
             head: Slot::new("fx-head", fx::HEAD_MS),
-            reader: Slot::new("fx-reader", fx::READER_MS),
             hover: [Slot::new("fx-hover-a", fx::HOVER_MS), Slot::new("fx-hover-b", fx::HOVER_MS)],
             hover_next: 0,
             popup: Slot::new("fx-popup", fx::POPUP_MS),
@@ -249,7 +246,6 @@ impl Shell {
             list,
             ids: h.finish(),
             scroll: s.finish(),
-            reader_scroll: { let mut s = DefaultHasher::new(); let (x, y) = self.reader.scroll.offset(); x.to_bits().hash(&mut s); y.to_bits().hash(&mut s); s.finish() },
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
             hover: self.hover,
             overlay: (pops.modal || self.cal_modal(), pops.field_menu, pops.menu.is_some()),
@@ -328,10 +324,16 @@ impl Shell {
             let known = if self.searching.is_none() { self.fx.shapes.get(&self.shape_key()).cloned() } else { None };
             let unread_first = mail::list_unread_first().is_some();
             self.fx.list_shape = known.unwrap_or_else(|| mail::default_shape(crate::settings::flag_pref("groupListByDate"), unread_first));
-            // a list that showed rows a moment ago (another folder) gets its skeleton under the
-            // fade at once, so no blank page sits between the old rows and the new ones; only a
-            // list that was empty to begin with (the first load) waits for `SHOW_AFTER`
+            // a list that showed rows a moment ago (another folder) gets its skeleton at once, so
+            // no blank page sits where the old rows were; only a list that was empty to begin
+            // with (the first load) waits for `SHOW_AFTER`
             if self.fx.last.as_ref().is_some_and(|l| l.list >= 2) { self.fx.list_since = now.checked_sub(skeleton::SHOW_AFTER); }
+        }
+        // likewise a reader that showed a message a moment ago (another message not yet loaded)
+        // gets its skeleton at once, so no blank body sits where the old message was
+        if reader_on && self.fx.reader_since.is_none() {
+            let was = self.fx.last.as_ref().is_some_and(|l| l.reader.0 == 2 && l.reader.1 != self.reader.guard.current().map(String::from));
+            if was { self.fx.reader_since = now.checked_sub(skeleton::SHOW_AFTER); }
         }
         let forced = self.forced == states::Forced::Loading;
         let due = |since: &mut Option<Instant>, on: bool, anim: &mut mdshared_ui::anim::Animator| -> bool {
@@ -386,9 +388,8 @@ impl Shell {
             self.fx.shapes.insert(k, s);
         }
         // rows taken out of a list that showed rows (archive, delete): the gap they leave closes
-        // as a layout animation, the rows below sliding up, not a cross-fade of the old pixels
+        // as a layout animation, the rows below sliding up
         let mut removal = false;
-        let mut clamped = false;
         let replaced = self.mlist.take_replaced();
         if self.fx.last.as_ref().is_none_or(|l| l.ids != keys.ids) {
             let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.list_key()).collect();
@@ -410,10 +411,8 @@ impl Shell {
             }
             if fresh_none && !self.fx.gaps.is_empty() { self.fx.gaps.clear(); self.mlist.set_gaps(Vec::new()); }
             // a removal that moved the scroll (the list was at the bottom and got shorter) moved
-            // every row above it: no gap can show that, the list cross-fades
+            // every row above it: no gap can show that, the rows swap in one frame
             if removal && self.mlist.scroll() != self.fx.scroll_px {
-                removal = false;
-                clamped = true;
                 self.fx.gaps.clear();
                 self.mlist.set_gaps(Vec::new());
             }
@@ -449,11 +448,20 @@ impl Shell {
             }
         }
         if last == keys { return; }
-        let body = fx::union(f.side, f.content);
-        let (list_shown, reader_shown, list_r) = (self.list_shown(), self.reader_shown(), self.list_body(f));
+        let (list_shown, reader_shown) = (self.list_shown(), self.reader_shown());
         let (w, h) = cx.size();
-        // a popup or dialog coming or going: a menu's own rectangle, or the whole window
-        if last.overlay != keys.overlay {
+        // content swaps in this frame (another view or layout, folder, rows, message): nothing
+        // is blended over it, and a hover blend or the head's would ghost the old pixels
+        let moved = last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view || last.admin_page != keys.admin_page;
+        let scrolled = last.scroll != keys.scroll;
+        let swapped = moved
+            || (list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled)))
+            || (reader_shown && last.reader != keys.reader);
+        if swapped { self.fx.popup.cancel(cx.anim()); }
+        // a popup or dialog coming or going: a menu's own rectangle, or the whole window (not in
+        // the frame its action swaps the content, a palette pick or a search submit: the dialog
+        // leaves with the old content and would fade over the new one)
+        if last.overlay != keys.overlay && !swapped {
             let menu_only = !keys.overlay.0 && !last.overlay.0 && !keys.overlay.1 && !last.overlay.1;
             let r = match (menu_only, menu_now.or(menu_before)) {
                 (true, Some(m)) => inflate(fx::union(m, menu_before.unwrap_or(m)), 14.0),
@@ -466,42 +474,20 @@ impl Shell {
             let over_page = self.over_live_page(r) || self.over_card_page(r);
             if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
-        if last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view || last.admin_page != keys.admin_page {
-            let anim = cx.anim();
-            self.fx.view.begin(anim, p, body);
-            self.fx.list.cancel(anim);
-            self.fx.head.cancel(anim);
-            self.fx.reader.cancel(anim);
-            for s in self.fx.hover.iter_mut() { s.cancel(anim); }
-            return;
+        if swapped || scrolled {
+            // scrolled pixels are new ones too: a running blend would ghost the old rows over them
+            for s in self.fx.hover.iter_mut() { s.cancel(cx.anim()); }
         }
-        let scrolled = last.scroll != keys.scroll && !clamped;
-        if scrolled {
-            // scrolled pixels are new ones: a running blend would ghost the old rows over them
-            let anim = cx.anim();
-            self.fx.list.cancel(anim);
-            for s in self.fx.hover.iter_mut() { s.cancel(anim); }
+        if moved || last.head_of != keys.head_of {
+            // another folder or search names its head with its rows, in one frame
+            self.fx.head.cancel(cx.anim());
         }
-        if last.reader_scroll != keys.reader_scroll && last.reader == keys.reader {
-            // the same message scrolled: its new pixels are not the old ones
-            self.fx.reader.cancel(cx.anim());
-        }
+        if moved { return; }
         // the head swaps to the selection bar (and back) in place, at its own height
-        if list_shown && last.selbar != keys.selbar {
+        if list_shown && last.selbar != keys.selbar && last.head_of == keys.head_of {
             self.fx.head.begin(cx.anim(), p, Rect::new(f.list.x, f.list.y, f.list.w, self.m.pane_head));
         }
-        let mut other = false;
-        if list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled && !removal)) {
-            // another folder or search: its head fades with its rows (a tab keeps its glide)
-            let r = if last.head_of != keys.head_of && last.selbar == keys.selbar { f.list } else { list_r };
-            self.fx.list.begin(cx.anim(), p, r);
-            other = true;
-        }
-        if reader_shown && last.reader != keys.reader {
-            self.fx.reader.begin(cx.anim(), p, f.reader);
-            other = true;
-        }
-        if last.hover != keys.hover && !other && !scrolled && !self.fx.list.running() && !self.fx.view.running() {
+        if last.hover != keys.hover && !swapped && !scrolled {
             for t in [last.hover, keys.hover].into_iter().flatten() {
                 if matches!(t, Target::Title | Target::SideGrip | Target::ListGrip | Target::Part(_) | Target::Sign(_) | Target::Comp(_) | Target::Head) { continue; }
                 let Some(r) = self.target_rect(cx, t) else { continue };
@@ -544,12 +530,9 @@ impl Shell {
         skeleton::PULSE.at(Duration::from_millis(tick * step))
     }
 
-    /// After the content is drawn (and before anything over it): the regions' blends.
+    /// After the content is drawn (and before anything over it): the list head's blend.
     pub(super) fn motion_content(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
-        let anim = cx.anim();
-        let fx = &mut self.fx;
-        let run: Vec<Rect> = [&mut fx.list, &mut fx.head, &mut fx.reader, &mut fx.view].into_iter().filter_map(|s| s.finish(anim, p)).collect();
-        for r in run { cx.animating(r); }
+        if let Some(r) = self.fx.head.finish(cx.anim(), p) { cx.animating(r); }
     }
 
     /// After the rail, the sidebar and the content: the hover fades (a row of the tree, a rail

@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Switching folder, message, view or Settings page now changes the screen at once instead of blending the old and new content over each other, which removes the flicker; Reduce motion no longer matters for this.
 - "Reading pane at bottom" was removed from Mail layout because it behaved like Split pane; a saved choice of it now shows as Split pane.
 
 ## 0.6.2 — 2026-12-07
