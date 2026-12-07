@@ -1239,8 +1239,8 @@ impl Page {
             let on = focused && self.kb == Kb::Name;
             if let Some((_, f, _)) = self.name_edit.as_mut() { crate::ui::fieldstyle::draw_framed(p, &pal, fr, f, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, fr)); }
             self.hits.push((Hit::NameField, fr));
-            let okr = Rect::new(fr.right() + 8.0, fr.y + 1.0, ok_w, tk::BTN_H_SMALL);
-            let cr = Rect::new(okr.right() + 8.0, okr.y, cn_w, tk::BTN_H_SMALL);
+            let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, tk::BTN_H);
+            let cr = Rect::new(okr.right() + 8.0, okr.y, cn_w, tk::BTN_H);
             button::draw(p, &pal, okr, "OK", button::Kind::Primary, self.look(Hit::NameOk));
             button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, self.look(Hit::NameCancel));
             self.hits.push((Hit::NameOk, okr));
@@ -1328,7 +1328,7 @@ impl Page {
         }
         let tx = av.right() + 18.0;
         let scale = m.text_scale.max(1.0);
-        p.text(Face::Semibold, tk::TEXT_STAT * m.text_scale, tx, y + 18.0 * scale, &d.name, pal.text, x + w - tx);
+        p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, y + 18.0 * scale, &d.name, pal.text, x + w - tx);
         if !d.subtitle.is_empty() { p.text(Face::Ui, text, tx, y + 42.0 * scale, &d.subtitle, pal.muted, x + w - tx); }
         let chip_h = 22.0 * scale;
         let mut cx_ = tx;
@@ -1472,7 +1472,7 @@ impl Page {
         p.rbox(av, tk::RADIUS_TILE_LG, cols.tile(&g.name));
         p.icon(icons::PEOPLE, 24.0, av.cx(), av.cy(), tk::INK_WHITE);
         let sub = format!("{} member{}{}", g.members.len(), if g.members.len() == 1 { "" } else { "s" }, if g.book.is_empty() { String::new() } else { format!(" \u{b7} {}", g.book) });
-        p.text(Face::Semibold, tk::TEXT_STAT, av.right() + 16.0, y + 18.0, &g.name, pal.text, x + w - av.right() - 16.0);
+        p.text(Face::Semibold, tk::TEXT_PAGE_TITLE, av.right() + 16.0, y + 18.0, &g.name, pal.text, x + w - av.right() - 16.0);
         p.text(Face::Ui, text, av.right() + 16.0, y + 42.0, &sub, pal.muted, x + w - av.right() - 16.0);
         y = av.bottom() + 16.0;
         let mut actions = Vec::new();
@@ -1531,7 +1531,7 @@ impl Page {
     fn draw_dupes(&mut self, p: &mut Painter, cols: &Colours, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
         let pal = cols.pal;
         let (text, small) = (m.text, m.text_small);
-        p.text(Face::Semibold, tk::TEXT_STAT, x, y + 16.0, "Duplicates", pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_PAGE_TITLE, x, y + 16.0, "Duplicates", pal.text, w);
         y += 40.0;
         if self.dupes.is_empty() {
             p.text(Face::Ui, text, x, y + 10.0, "No duplicate contacts found.", pal.muted, w);

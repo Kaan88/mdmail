@@ -1467,7 +1467,7 @@ impl Page {
         if !fs.show_thumbnails || !self.draw_thumb(p, &row.id, prev.inset(1.0)) { p.icon(icon, 48.0, prev.cx(), prev.cy(), tint); }
         y = prev.bottom() + 14.0;
         let name_line = 18.0 * m.text_scale.max(1.0);
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE * m.text_scale, x, y + name_line / 2.0, &row.name, pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_SECTION * m.text_scale, x, y + name_line / 2.0, &row.name, pal.text, w);
         y += name_line + 14.0;
         // the actions: Open, Download, more
         let open_w = p.measure(Face::Semibold, button::TEXT, "Open") + 24.0;
