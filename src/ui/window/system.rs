@@ -60,7 +60,7 @@ impl Shell {
     // ---------------- the badge ----------------
 
     fn unread_total(&self) -> i64 {
-        if !self.has_folders() { return 0; }
+        if !self.has_folders() || !settings::bool_pref("faviconUnreadBadge", true) { return 0; }
         let own = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
         let others = match &self.session {
             Session::Demo { account } => (0..demo::accounts().len()).filter(|i| i != account).map(demo::inbox_unread).sum(),
