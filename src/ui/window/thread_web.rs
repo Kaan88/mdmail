@@ -38,6 +38,8 @@ fn plan_card_pages<'a>(mut ready: Vec<String>, owners: impl Iterator<Item = &'a 
 struct CardPreview {
     owner: String,
     show: u64,
+    /// Asked for a popup over the card (no screenshot waits for it).
+    cover: bool,
 }
 
 impl CardPreview {
@@ -947,10 +949,11 @@ impl Shell {
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..)) {
             let owner = self.rx.cards.webs.iter().find(|w| w.tag == tag).and_then(|w| w.owner.as_ref());
-            if self.rx.covered || owner.is_none_or(|id| {
+            if self.rx.covered || self.popups().any() || owner.is_none_or(|id| {
                 self.body_page_slot(&crate::ui::body_menu::BodyPage::Card(id.clone())).is_none()
             }) { return; }
         }
+        if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         let Some(w) = self.rx.cards.webs.iter_mut().find(|w| w.tag == tag) else { return };
         let live_show = (w.owner.is_some() && w.seq == w.web.seq()).then_some(w.seq);
         if !card_input_current(&ev, show, live_show) { return; }
@@ -976,7 +979,7 @@ impl Shell {
                         b.still = Some((img.width(), img.height(), img.into_raw()));
                     }
                 }
-                self.card_shots_flush(cx);
+                if request.cover { cx.request_redraw_all(); } else { self.card_shots_flush(cx); }
             }
             // a card page's link follows that message's own state (reported as phishing: off)
             WebEvent::Link(url) => { let off = w.web.links_off(); self.follow_link_with(cx, &url, off); }
@@ -1177,7 +1180,7 @@ impl Shell {
                 (Some(s), Some(_)) => {
                     if (s.top - w.at).abs() >= 0.5 { w.web.at(s.top); w.at = s.top; }
                     #[cfg(not(target_os = "macos"))]
-                    let covered = self.rx.covered;
+                    let covered = self.reader.covered_cards.contains(&s.id) || self.rx.web_cover.covers(s.slot);
                     #[cfg(target_os = "macos")]
                     let covered = self.rx.web_cover.covers(s.slot);
                     let p = webview::placement(s.slot, true, covered);
@@ -1210,23 +1213,41 @@ impl Shell {
         }
     }
 
-    /// A popup just opened over the card pages: each takes its still first (as the open
-    /// message's page does), so it can be parked under the popup. `gone`: the popup went.
+    /// The card pages a popup now meets: each newly covered one takes its still first (as the open
+    /// message's page does), so it can be parked under the popup; the others stay live. Without a
+    /// synchronous capture (WebKitGTK) the page is asked for its own picture.
     #[cfg(not(target_os = "macos"))]
-    pub(super) fn card_stills(&mut self, cx: &mut Cx<'_, Msg>, now_covered: bool, was_covered: bool) {
-        if now_covered && !was_covered {
-            for w in &self.rx.cards.webs {
-                if !cx.child_window_capabilities().synchronous_capture { break; }
-                if w.place != Some(Place::Shown) { continue; }
-                if let (Some(img), Some(b)) = (w.web.capture(cx), w.owner.as_ref().and_then(|o| self.reader.cards.get_mut(o))) {
+    pub(super) fn card_stills(&mut self, cx: &mut Cx<'_, Msg>) {
+        let now: Vec<String> = self.reader.card_slots.iter().filter(|c| self.rx.web_cover.covers(c.slot)).map(|c| c.id.clone()).collect();
+        self.card_cover_pictures(Some(cx), &now);
+        self.reader.covered_cards = now;
+    }
+
+    /// Each card page in `now` that was not covered before takes its picture: captured (with
+    /// `cx` and a synchronous capture), else asked of the page (WebKitGTK, WKWebView).
+    pub(super) fn card_cover_pictures(&mut self, cx: Option<&mut Cx<'_, Msg>>, now: &[String]) {
+        let cx = cx.filter(|cx| cx.child_window_capabilities().synchronous_capture);
+        let mut asked = Vec::new();
+        for w in self.rx.cards.webs.iter_mut() {
+            let Some(owner) = w.owner.as_ref() else { continue };
+            if w.place != Some(Place::Shown) || !now.contains(owner) || self.reader.covered_cards.contains(owner) { continue; }
+            let Some(b) = self.reader.cards.get_mut(owner) else { continue };
+            // a still from an earlier cover may show another state of the page
+            b.still = None;
+            match cx.as_deref().and_then(|cx| w.web.capture(cx)) {
+                Some(img) => {
                     // the window's own pixels under the page, before the host parks it (`MailWeb::prime`)
                     w.web.prime(&img);
                     b.still = Some(img);
                 }
+                None => if let Ok(n) = w.web.preview() {
+                    asked.push(((w.tag, n), CardPreview { owner: owner.clone(), show: w.seq, cover: true }));
+                },
             }
-            self.reader.card_stills = true;
+            self.rx.cover_captures += 1;
         }
-        if !now_covered && was_covered && self.rx.cards.shots.is_empty() { self.reader.card_stills = false; }
+        self.rx.cards.shots.extend(asked);
+        if now.is_empty() { self.rx.cards.shots.retain(|_, r| !r.cover); }
     }
 
     /// The shows of the open message's page and of the card pages, as one number: it changes
@@ -1248,26 +1269,26 @@ impl Shell {
         for w in self.rx.cards.webs.iter_mut() {
             let Some(owner) = w.owner.as_ref().filter(|_| w.place == Some(Place::Shown)) else { continue };
             if let Ok(n) = w.web.preview() {
-                self.rx.cards.shots.insert((w.tag, n), CardPreview { owner: owner.clone(), show: w.seq });
+                self.rx.cards.shots.insert((w.tag, n), CardPreview { owner: owner.clone(), show: w.seq, cover: false });
             }
         }
-        if !self.rx.cards.shots.is_empty() { self.reader.card_stills = true; }
-        !self.rx.cards.shots.is_empty()
+        if self.card_shots_pending() { self.reader.card_stills = true; }
+        self.card_shots_pending()
     }
 
     /// Every picture a screenshot waited for is in: the shot goes (once the open page's has too).
     fn card_shots_flush(&mut self, cx: &mut Cx<'_, Msg>) {
-        if !self.rx.cards.shots.is_empty() || self.rx.preview.is_some() { cx.request_redraw_all(); return; }
+        if self.card_shots_pending() || self.rx.preview.is_some() { cx.request_redraw_all(); return; }
         self.shots.append(&mut self.rx.shots);
         if !self.timers.is_armed(Timer::Shot) { self.timers.arm(Timer::Shot, cx.now()); }
         cx.request_redraw_all();
     }
 
     /// The screenshots were written: the card pages show themselves again.
-    pub(super) fn card_shots_done(&mut self) { if !self.rx.covered { self.reader.card_stills = false; } }
+    pub(super) fn card_shots_done(&mut self) { self.reader.card_stills = false; }
 
     /// Whether a card picture is still on its way for a screenshot.
-    pub(super) fn card_shots_pending(&self) -> bool { !self.rx.cards.shots.is_empty() }
+    pub(super) fn card_shots_pending(&self) -> bool { self.rx.cards.shots.values().any(|r| !r.cover) }
 
     // ---------------- motion ----------------
 
@@ -1467,7 +1488,7 @@ mod tests {
 
     #[test]
     fn card_preview_belongs_to_the_original_owner_and_show() {
-        let request = CardPreview { owner: "original".into(), show: 3 };
+        let request = CardPreview { owner: "original".into(), show: 3, cover: false };
         assert!(request.matches(Some("original"), 3));
         assert!(!request.matches(Some("new"), 3));
         assert!(!request.matches(Some("original"), 4));

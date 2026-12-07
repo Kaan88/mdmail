@@ -554,7 +554,7 @@ pub struct Reader {
     pub card_page_w: f32,
     /// The cards' pages show their stills (a popup over them, a screenshot).
     pub card_stills: bool,
-    #[cfg(target_os = "macos")]
+    /// The cards whose pages a popup covers (parked, their stills drawn).
     pub covered_cards: Vec<String>,
     /// The card whose text is being selected (None: the open message's).
     pub sel_card: Option<String>,
@@ -567,8 +567,6 @@ pub struct Reader {
     /// The page's picture, drawn in the slot while the view is parked (a popup, a screenshot).
     pub still: Option<(u32, u32, Vec<u8>)>,
     pub show_still: bool,
-    /// A covered native child with no synchronous capture.
-    pub web_placeholder: bool,
     /// The page is not on screen yet (loading): the slot says so.
     pub web_waiting: bool,
     /// The body's skeleton phase while it shows (`window/motion.rs`: a load shows one only once
@@ -624,7 +622,6 @@ impl Reader {
             card_slots: Vec::new(),
             card_page_w: 0.0,
             card_stills: false,
-            #[cfg(target_os = "macos")]
             covered_cards: Vec::new(),
             sel_card: None,
             reveal_new: None,
@@ -632,7 +629,6 @@ impl Reader {
             scroll_from: None,
             still: None,
             show_still: false,
-            web_placeholder: false,
             web_waiting: false,
             skeleton: None,
         }
@@ -1823,23 +1819,40 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     s.restore(p);
     // the page's still while the view is parked (a popup over it, a screenshot)
+    // (none yet, a picture on its way: the slot keeps the pane's colour)
     if let (true, Some(slot), Some((iw, ih, px))) = (web && rd.show_still, rd.geo.web, rd.still.as_ref()) {
-        p.image(px, *iw, *ih, slot, 0.0, 1.0);
-    } else if let (true, Some(slot)) = (web && rd.web_placeholder, rd.geo.web) {
-        p.text_center(Face::Ui, 13.0, slot, "HTML message", pal.muted);
+        draw_still(p, px, *iw, *ih, slot);
     }
     // and the other cards' pages
     for cs in &rd.card_slots {
-        #[cfg(target_os = "macos")]
-        let covered = rd.covered_cards.contains(&cs.id);
-        #[cfg(not(target_os = "macos"))]
-        let covered = rd.card_stills && rd.web_placeholder;
-        if !rd.card_stills && !covered { continue; }
-        if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { p.image(px, *iw, *ih, cs.slot, 0.0, 1.0); }
-        else if covered { p.text_center(Face::Ui, 13.0, cs.slot, "HTML message", pal.muted); }
+        if !rd.card_stills && !rd.covered_cards.contains(&cs.id) { continue; }
+        if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { draw_still(p, px, *iw, *ih, cs.slot); }
     }
     p.restore(clip);
     mdshared_ui::scrollarea::draw_bars(p, &pal, view, &rd.scroll, look.pointer_in);
+}
+
+/// A page's still in its slot, never stretched: at its own size (device px), top-left, clipped
+/// to the slot (the layout may have changed under a popup). A picture made at another density
+/// (more than a third off the slot's width) is fitted to the width, keeping its shape.
+pub fn draw_still(p: &mut Painter, px: &[u8], iw: u32, ih: u32, slot: Rect) {
+    let r = still_rect(slot, iw, ih, p.scale);
+    let clip = p.clip(slot);
+    p.image(px, iw, ih, r, 0.0, 1.0);
+    p.restore(clip);
+}
+
+/// Where [`draw_still`] puts a picture of `iw` × `ih` device px.
+pub fn still_rect(slot: Rect, iw: u32, ih: u32, scale: f32) -> Rect {
+    if iw == 0 || ih == 0 || slot.w <= 0.0 { return Rect::new(slot.x, slot.y, 0.0, 0.0); }
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let (w, h) = (iw as f32 / scale, ih as f32 / scale);
+    if (w - slot.w).abs() > slot.w / 3.0 {
+        let k = slot.w / iw as f32;
+        Rect::new(slot.x, slot.y, slot.w, ih as f32 * k)
+    } else {
+        Rect::new(slot.x, slot.y, w, h)
+    }
 }
 
 /// What shows under a card brought into view: the gap and the reply bar.
@@ -2260,6 +2273,22 @@ fn settle_scroll(rd: &mut Reader, view_h: f32, content_h: f32) {
 
 #[cfg(test)]
 mod tests {
+    /// A still is never stretched: a slot resized under a popup keeps the picture's own size.
+    #[test]
+    fn a_still_keeps_its_shape_when_the_slot_changes() {
+        use super::*;
+        let slot = Rect::new(10.0, 20.0, 400.0, 300.0);
+        assert_eq!(still_rect(slot, 800, 600, 2.0), Rect::new(10.0, 20.0, 400.0, 300.0));
+        // narrower and shorter slot (a panel opened beside it): same size, clipped by the caller
+        let narrow = Rect::new(10.0, 20.0, 320.0, 200.0);
+        assert_eq!(still_rect(narrow, 800, 600, 2.0), Rect::new(10.0, 20.0, 400.0, 300.0));
+        // a picture at another density is fitted to the width, its shape kept
+        let r = still_rect(slot, 400, 300, 2.0);
+        assert_eq!((r.w, r.h), (400.0, 300.0));
+        let r = still_rect(slot, 1600, 1000, 1.0);
+        assert!((r.w / r.h - 1.6).abs() < 1e-4);
+    }
+
     #[test]
     fn reader_overflow_preserves_reply_and_orders_the_remaining_actions() {
         use super::*;

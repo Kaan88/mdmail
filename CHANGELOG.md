@@ -9,6 +9,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Switching folder, message, view or Settings page now changes the screen at once instead of blending the old and new content over each other, which removes the flicker; Reduce motion no longer matters for this.
 - The sign-in screen now fits a small window: it scrolls, keeps the box you are in on screen, and no longer cuts off Sign in, single sign-on or the authenticator link, even with larger text.
+- Menus open faster when HTML messages are on screen: only the messages a menu actually covers pause under it, the rest stay live, their pictures are no longer squeezed when the window changes size, and on Linux covered messages no longer show the words "HTML message".
 - "Reading pane at bottom" was removed from Mail layout because it behaved like Split pane; a saved choice of it now shows as Split pane.
 
 ## 0.6.2 — 2026-12-07

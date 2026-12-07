@@ -116,7 +116,7 @@ impl FilePreview {
                 // white until WebView2 draws, for a PDF too: WebView2's first frame of a PDF is a
                 // light one, which a grey placeholder showed as a flash (v32-flicker captures)
                 p.fill(body, [255, 255, 255]);
-                if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { p.image(still.as_raw(), still.width(), still.height(), body, 0.0, 1.0); }
+                if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { crate::ui::reader_pane::draw_still(p, still.as_raw(), still.width(), still.height(), body); }
             }
             Some(Shown::Doc { body: html, head, cut, .. }) => {
                 let text = self.fallback_text.get_or_insert_with(|| model::doc_text(html, head.as_ref()));
@@ -361,6 +361,8 @@ impl Shell {
     pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
         if event.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
         if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
+        if matches!(event, WebEvent::Input) && self.page_took_pointer(cx) { return; }
+        if matches!(event, WebEvent::Link(_)) && self.popups().any() { return; }
         match event {
             WebEvent::Key { name, mods, repeat: false }
                 if webview::preview_undo_key(&name, mods) && self.preview_undo_is_latest(self.files_undo_at()) => { self.undo_last(cx); }
@@ -433,18 +435,9 @@ impl Shell {
         self.view == RailItem::Files && self.files.preview.is_some()
     }
 
-    #[cfg(target_os = "macos")]
+    /// A popup meets the preview's slot (or one that closed still fades over it: `web_before_draw`
+    /// keeps the cover until the fade is done, v32-flicker).
     fn files_preview_covered(&self, slot: Rect) -> bool { self.rx.web_cover.covers(slot) }
-
-    #[cfg(not(target_os = "macos"))]
-    fn files_preview_covered(&self, slot: Rect) -> bool {
-        let popups = self.popups();
-        // parked last frame and a popup that closed still fades out (`rx.covered`, see
-        // `web_before_draw`): it stays parked under its still until the fade is done (v32-flicker)
-        let lingering = !popups.any() && self.rx.covered && self.files.preview_web_place == Place::Parked;
-        self.file_drop.refusal.is_some() || lingering || popups.modal || popups.field_menu || popups.menu.is_some_and(|menu| menu == Rect::default()
-            || (slot.x < menu.right() && menu.x < slot.right() && slot.y < menu.bottom() && menu.y < slot.bottom()))
-    }
 
     fn files_capture_cover(&mut self, cx: &mut Cx<'_, Msg>, covered: bool) {
         let Some(preview) = self.files.preview.as_mut() else { return; };

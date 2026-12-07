@@ -1927,7 +1927,6 @@ impl Composer {
             || self.find.as_ref().is_some_and(|f| f.1.menu_open())
     }
 
-    #[cfg(target_os = "macos")]
     pub fn edit_menu_rects(&self) -> impl Iterator<Item = Rect> + '_ {
         self.fields.iter().chain(self.over.iter().flat_map(|over| over.iter()))
             .filter_map(|(_, input)| input.edit_menu_bounds())
