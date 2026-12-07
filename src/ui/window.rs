@@ -858,8 +858,18 @@ impl Shell {
     }
 
     fn begin_account_transition(&mut self, cx: &mut Cx<'_, Msg>, status: String) -> Option<u64> {
+        self.begin_account_transition_keeping(cx, status, false)
+    }
+
+    /// `keep_settings`: the shown account stays (another login is being removed), so Settings
+    /// and its drafts are left as they are.
+    fn begin_account_transition_keeping(&mut self, cx: &mut Cx<'_, Msg>, status: String, keep_settings: bool) -> Option<u64> {
         if !self.prepare_account_change(cx) { return None; }
-        self.leave_settings();
+        if !keep_settings {
+            // what was typed in Settings belongs to the account being left
+            self.drop_settings_drafts();
+            self.leave_settings();
+        }
         if self.ai.open { self.ai_suspend(cx); }
         self.menu = None;
         self.pressed = None;
@@ -1277,6 +1287,7 @@ impl Shell {
     fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }
+        self.drop_settings_drafts();
         self.leave_settings();
         match &self.session {
             Session::Demo { .. } => self.sign_in_needed(cx, String::new()),
@@ -2717,6 +2728,11 @@ impl Shell {
                 if i == RailItem::Mail { self.close_offline_accounts(cx); }
                 return;
             }
+        }
+        // leaving Settings (or opening it afresh) with unsaved edits asks first
+        if let Target::Rail(i) = t {
+            if i.is_view()
+                && !self.settings_may_leave(folder_menu::SettingsLeave::Rail(i), false) { return; }
         }
         match t {
             Target::Caption(WinButton::Close) => self.close_window(cx),

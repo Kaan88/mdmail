@@ -87,7 +87,15 @@ pub enum Ask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorKind { Contact, Calendar }
+pub enum EditorKind { Contact, Calendar, Settings }
+
+/// Where leaving Settings was going when it asked about unsaved edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsLeave { Rail(crate::ui::layout::RailItem), Close, Quit }
+
+/// What waits for Settings' writes after Save: leaving, or the account change asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSave { Leave(SettingsLeave), Account }
 
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice {
@@ -117,6 +125,14 @@ pub struct FolderUi {
     ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
+    /// Leaving Settings asked about unsaved edits: where it was going, and the account the page
+    /// belongs to.
+    pub(super) settings_leave: Option<(SettingsLeave, Option<String>)>,
+    /// Settings writes running on workers, whether one failed since the last Save, and what
+    /// goes on when they are all done.
+    pub(super) settings_writes: usize,
+    pub(super) settings_write_failed: bool,
+    pub(super) settings_after: Option<AfterSave>,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
@@ -585,6 +601,8 @@ impl Shell {
         self.fm.ask_focus = a.default_choice();
         self.fm.save_focus = Default::default();
         self.fm.claude_reply = None;
+        // a new question replaces the Settings one: its answer must not leave later
+        self.fm.settings_leave = None;
         self.fm.ask = Some(a);
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
@@ -703,8 +721,11 @@ impl Shell {
                 "Future messages from this sender will go to Junk.".into(), "Block sender"),
             Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
                 "Unsaved changes to that contact will be lost.".into(), "Discard"),
+            Ask::SaveEditor(EditorKind::Settings) => ("Save your changes to Settings?".into(),
+                if self.fm.settings_leave.is_some() { "Save or discard what you typed before leaving Settings." }
+                else { "Save or discard what you typed in Settings before changing accounts." }.into(), "Save"),
             Ask::SaveEditor(editor) => (
-                match editor { EditorKind::Contact => "Save changes to this contact?", EditorKind::Calendar => "Save changes to this event?" }.into(),
+                match editor { EditorKind::Contact => "Save changes to this contact?", _ => "Save changes to this event?" }.into(),
                 "Save or discard your changes before changing accounts.".into(), "Save"),
             Ask::DiscardCalendarScope => ("Discard the pending calendar change?".into(),
                 "Cancel to return to the calendar question.".into(), "Discard"),
