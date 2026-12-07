@@ -177,7 +177,7 @@ impl Lines {
 
     /// A secret shown or typed in Settings (an app password, a two-step secret, a private key):
     /// never kept as a draft after Settings is left.
-    pub fn secret(&self) -> bool { self.key.starts_with("server.sec.") }
+    pub fn secret(&self) -> bool { self.key.starts_with("server.sec.") && self.key != "server.sec.pk.key" }
 }
 
 /// Line ends as the editor keeps them: a CRLF script or message is not "changed" on opening.

@@ -858,10 +858,18 @@ impl Shell {
     }
 
     fn begin_account_transition(&mut self, cx: &mut Cx<'_, Msg>, status: String) -> Option<u64> {
+        self.begin_account_transition_keeping(cx, status, false)
+    }
+
+    /// `keep_settings`: the shown account stays (another login is being removed), so Settings
+    /// and its drafts are left as they are.
+    fn begin_account_transition_keeping(&mut self, cx: &mut Cx<'_, Msg>, status: String, keep_settings: bool) -> Option<u64> {
         if !self.prepare_account_change(cx) { return None; }
-        // what was typed in Settings belongs to the account being left
-        self.drop_settings_drafts();
-        self.leave_settings();
+        if !keep_settings {
+            // what was typed in Settings belongs to the account being left
+            self.drop_settings_drafts();
+            self.leave_settings();
+        }
         if self.ai.open { self.ai_suspend(cx); }
         self.menu = None;
         self.pressed = None;

@@ -1134,6 +1134,23 @@ mod tests {
     }
 
     #[test]
+    fn removing_another_login_keeps_settings_drafts() {
+        let shell = shell_with_settings_draft();
+        let login = |key: &str| crate::oauth::LoginId::from_entry(&json!({"loginId": key, "user": key, "server": "s"}));
+        assert_eq!(login("other@example.test").key, "other@example.test");
+        assert!(shell.removal_keeps_settings(&login("other@example.test")));
+        assert!(!shell.removal_keeps_settings(&login(&shell.rec_account())), "removing the shown login drops them");
+        // the removal passes it on, so neither the drafts nor Settings are left
+        let view = include_str!("settings_view.rs");
+        let remove = view.split("fn remove_login_confirmed").nth(1).unwrap().split("std::thread::spawn").next().unwrap();
+        assert!(remove.contains("removal_keeps_settings(login)") && remove.contains("begin_account_transition_keeping("), "{remove}");
+        let window = include_str!("../window.rs");
+        let begin = window.split("fn begin_account_transition_keeping").nth(1).unwrap().split("self.menu = None").next().unwrap();
+        assert!(begin.contains("if !keep_settings {"), "{begin}");
+        assert!(shell.settings_page.as_ref().unwrap().has_unsaved());
+    }
+
+    #[test]
     fn quits_from_outside_never_ask_about_settings_drafts() {
         // Hub's installer signal (Msg::Quit), an installed update and the unix update restart
         // quit at once; only the user's own quit (window close, tray Quit) asks

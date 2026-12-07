@@ -339,6 +339,10 @@ impl Shell {
             self.settings_act(cx, a);
         }
         if let Some(p) = self.settings_page.as_mut() { p.end_save(); }
+        // a read started for a draft's page landed (or will) while another page was shown:
+        // the page shown now is read again, and a later visit to that page reads it too
+        self.settings_server_tab.clear();
+        self.settings_server_load();
         if self.settings_page.as_ref().is_some_and(|p| p.ai_dirty()) {
             let back = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
             if let Some(p) = self.settings_page.as_mut() { p.open_id(crate::settings::page::AI); }
@@ -347,13 +351,17 @@ impl Shell {
                 if let Some(p) = self.settings_page.as_mut() { p.open_id(&back); }
             }
         }
-        self.settings_saved_state()
+        self.settings_saved_state(cx, true)
     }
 
-    fn settings_saved_state(&mut self) -> Option<bool> {
-        if self.fm.settings_write_failed || self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) {
-            self.status = "Some settings could not be saved. Your text is still there.".as_warning();
-            self.view = RailItem::Settings;
+    /// Whether the Save went through. `show`: a failure brings Settings back (not after a wait,
+    /// when the user may have moved on).
+    fn settings_saved_state(&mut self, cx: &mut Cx<'_, Msg>, show: bool) -> Option<bool> {
+        let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
+        if self.fm.settings_write_failed || kept {
+            self.status = if kept { "Some settings could not be saved. Your text is still there." }
+                else { "Some settings could not be saved on the server. Check them in Settings." }.as_warning();
+            if show && self.view != RailItem::Settings { self.set_view(cx, RailItem::Settings); }
             return Some(false);
         }
         if self.fm.settings_writes > 0 { return None; }
@@ -370,7 +378,7 @@ impl Shell {
         if !ok { self.fm.settings_write_failed = true; }
         if self.fm.settings_writes > 0 { return; }
         let Some(after) = self.fm.settings_after.take() else { return };
-        let saved = self.settings_saved_state() == Some(true);
+        let saved = self.settings_saved_state(cx, false) == Some(true);
         match after {
             super::folder_menu::AfterSave::Leave(then) => {
                 if saved { self.settings_continue(cx, then); }
@@ -526,13 +534,19 @@ impl Shell {
         // script, so a later one must not reach the server first
         let parts = sp::server_parts(&tab);
         self.settings_write_started();
+        // the write is counted done when this goes, even if the job panics
+        struct WriteEnds { ok: bool }
+        impl Drop for WriteEnds {
+            fn drop(&mut self) { let ok = self.ok; post::hop(move |sh, cx| sh.settings_write_done(cx, ok)); }
+        }
+        let mut ends = WriteEnds { ok: false };
         server_queue(Box::new(move || {
             let r = job(&c, &srv);
             // what the server has now
             load_parts(&parts, &c, &srv);
-            let ok = r.is_ok();
+            ends.ok = r.is_ok();
             post::hop(move |sh, cx| {
-                sh.settings_write_done(cx, ok && sh.is_live(&c));
+                if !sh.is_live(&c) { sh.fm.settings_write_failed = true; }
                 if !sh.is_live(&c) {
                     if let (Some(p), Some((_, save))) = (sh.settings_page.as_mut(), script) {
                         if p.finish_script_save(&save, None) {
@@ -1076,7 +1090,9 @@ impl Shell {
     }
 
     pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
-        let Some(gen) = self.begin_account_transition(cx, "Checking for pending settings changes…".into()) else { return; };
+        // removing an account that is not the one shown leaves Settings and its drafts alone
+        let keep = self.removal_keeps_settings(login);
+        let Some(gen) = self.begin_account_transition_keeping(cx, "Checking for pending settings changes…".into(), keep) else { return; };
         let login = login.clone();
         std::thread::spawn(move || {
             let count = crate::settings_sync::flush_before_removal(&login.key, Duration::from_secs(5));
@@ -1091,6 +1107,12 @@ impl Shell {
                 cx.request_redraw_all();
             });
         });
+    }
+
+    /// Removing `login` leaves the shown account (and Settings' drafts for it) as they are.
+    pub(super) fn removal_keeps_settings(&self, login: &crate::oauth::LoginId) -> bool {
+        let shown = self.rec_account();
+        !shown.is_empty() && login.key != shown
     }
 
     pub(super) fn finish_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
