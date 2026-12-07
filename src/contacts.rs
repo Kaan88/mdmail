@@ -455,9 +455,10 @@ pub fn nav_rows() -> (Vec<NavRow>, i32) {
         }
         let uncat = s.cards.iter().filter(|c| keywords(c).is_empty()).count();
         drop(s);
-        // duplicates (Bulwark contact-duplicates-view). The server Directory entry that followed it
-        // was removed (cut, N-002): a "Directory" nav row shown when the account's session has
-        // urn:ietf:params:jmap:principals. See docs/ARCHIVE.md, "R. Contacts directory".
+        // duplicates (Bulwark contact-duplicates-view). A server "Directory" row used to follow
+        // it, behind a principals capability check nothing ever set, so it never showed. That
+        // unfinished code was removed (cut, N-002); docs/ARCHIVE.md, "R. Contacts directory",
+        // says how to restore and wire it.
         let dupes = crate::contacts_x::dupe_ids().len();
         if dupes > 0 || current_filter() == "dupes:" { v.push(nav("dupes", "", "Duplicates", "\u{E8C8}", dupes, "Tools")); }
         let kws = all_keywords();
