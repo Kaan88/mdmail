@@ -148,6 +148,9 @@ pub struct Hit {
     /// Asked for from the keyboard (Shift+F10, the Menu key): at the selection, not the pointer.
     pub keyboard: bool,
     pub selection: String,
+    /// The selection exactly as selected (joiners and direction marks kept, capped at
+    /// [`MAX_SEL`]): what Copy puts on the clipboard. `selection` is for labels and previews.
+    pub raw: String,
     /// The selection was cut at [`MAX_SEL`].
     pub cut: bool,
     pub link: Option<Link>,
@@ -162,7 +165,7 @@ pub struct Hit {
 impl Hit {
     /// A hit in the native text body (a plain-text message the reader draws itself).
     pub fn text(selection: &str, keyboard: bool) -> Hit {
-        Hit { selection: take_chars(selection, MAX_SEL), cut: selection.chars().count() > MAX_SEL, keyboard, ..Hit::default() }
+        Hit { selection: take_chars(selection, MAX_SEL), raw: take_chars(selection, MAX_SEL), cut: selection.chars().count() > MAX_SEL, keyboard, ..Hit::default() }
     }
 
     /// Whether anything is selected (not only white space).
@@ -299,6 +302,7 @@ fn read(v: &Value, partial: bool) -> Option<Hit> {
         y: num("y"),
         keyboard: flag("k"),
         selection: clean_text(sel, MAX_SEL),
+        raw: take_chars(sel, MAX_SEL),
         cut: flag("tr") || sel.chars().count() > MAX_SEL,
         link,
         link_text,
@@ -794,6 +798,12 @@ mod tests {
         assert!(h.cut);
         let h = parse(&rep(",\"sel\":\"a\\u0000b\\u001bc\\nd\"")).unwrap();
         assert_eq!(h.selection, "abc\nd");
+        // Copy takes the selection as selected: joiners and direction marks stay
+        let h = parse(&rep(",\"sel\":\"A\\ud83d\\udc69\\u200d\\ud83d\\udd2cB \\u200fx\\u200c\\u0301\\t\\n\"")).unwrap();
+        assert_eq!(h.raw, "A\u{1F469}\u{200D}\u{1F52C}B \u{200F}x\u{200C}\u{301}\t\n");
+        assert_eq!(h.selection, "A\u{1F469}\u{1F52C}B x\u{301}\t\n");
+        let long = "\u{200D}".repeat(MAX_SEL + 5);
+        assert_eq!(Hit::text(&long, false).raw.chars().count(), MAX_SEL);
         assert_eq!(search_query("  say \"hi\"\n there "), Some("\"say hi there\"".into()));
         assert_eq!(search_query(" \n "), None);
         assert_eq!(short("one two three four", 9), "one two\u{2026}");
