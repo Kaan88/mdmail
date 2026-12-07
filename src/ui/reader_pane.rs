@@ -535,6 +535,8 @@ pub struct Reader {
     /// the edge scroll ([`Reader::edge_tick`]) scrolls toward it. None when no drag, and
     /// after a release or another message.
     drag_at: Option<(f32, f32)>,
+    /// The edge scroll's timer is set ([`EDGE_TIMER`]): a move while it runs does not set it again.
+    pub edge_armed: bool,
     /// The body shows in the HTML view (else as text).
     pub html: bool,
     pub banners: Vec<BannerView>,
@@ -623,6 +625,7 @@ impl Reader {
             me_name: String::new(),
             selecting: false,
             drag_at: None,
+            edge_armed: false,
             html: false,
             banners: Vec::new(),
             unsub_tip: None,
@@ -669,7 +672,10 @@ impl Reader {
     }
 
     fn reset_extras(&mut self) {
+        // another message: a drag of the old one ends (nothing scrolls the new one)
         self.drag_at = None;
+        self.selecting = false;
+        self.edge_armed = false;
         self.source_mode = false;
         self.quote_at = None;
         self.quote_open = false;
@@ -954,6 +960,7 @@ impl Reader {
         let was = self.selecting;
         self.selecting = false;
         self.drag_at = None;
+        self.edge_armed = false;
         match self.sel_card.as_ref().and_then(|id| self.cards.get_mut(id)) {
             Some(b) => b.text.release(),
             None => self.body.release(),

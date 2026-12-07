@@ -245,11 +245,22 @@ pub fn framed_ime(f: &FramedField, r: Rect) -> Option<Rect> {
     (r.w > 0.0 && r.h > 0.0 && !f.field().is_secret()).then(|| f.text_rect(r))
 }
 
-/// The caret of a text area drawn in `area`, measured with the window's own Gfx (the area's text
-/// rectangle when there is none to measure with). None for an area not drawn yet.
+thread_local! {
+    /// The last caret `area_ime` measured, with the area it was in: the sync after a frame has no
+    /// Gfx to measure with, and keeps that caret rather than falling back to the whole box.
+    static AREA_CARET: std::cell::Cell<Option<(Rect, Rect)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The caret of a text area drawn in `area`, measured with the window's own Gfx. Without one (the
+/// sync at the end of a frame) the caret last measured in the same area, else the area's text
+/// rectangle. None for an area not drawn yet.
 pub fn area_ime<M: 'static>(cx: &mut Cx<'_, M>, ta: &mut mdshared_ui::textarea::TextArea, area: mdshared_ui::textarea::Area) -> Option<Rect> {
     if area.rect.w <= 0.0 || area.rect.h <= 0.0 { return None; }
-    Some(cx.gfx().and_then(|g| ta.caret_rect(g, area)).unwrap_or(area.rect))
+    if let Some(c) = cx.gfx().and_then(|g| ta.caret_rect(g, area)) {
+        AREA_CARET.with(|l| l.set(Some((area.rect, c))));
+        return Some(c);
+    }
+    Some(AREA_CARET.with(|l| l.get()).filter(|(a, _)| *a == area.rect).map_or(area.rect, |(_, c)| c))
 }
 
 /// The input method's rectangle for the page's field with the keyboard ([`Fields::text_focus`]):

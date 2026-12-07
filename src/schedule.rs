@@ -109,11 +109,37 @@ pub fn chosen(preset: Option<DateTime<Local>>, date: &str, time: &str, max: u64,
     validate(when, now, max, filled)
 }
 
-/// The Scheduled view's banner for the open message: "Scheduled to send at …" (empty when it is
-/// not a scheduled message).
+/// The Scheduled view's banner for the open message: "Scheduled for …" (empty when it is not a
+/// scheduled message).
 pub fn banner_text(m: Option<&serde_json::Value>) -> String {
     m.filter(|m| m["submissionId"].is_string()).and_then(|m| m["receivedAt"].as_str())
-        .map(|s| format!("Scheduled to send at {}", label_rfc3339(s, h12()))).unwrap_or_default()
+        .map(|s| format!("Scheduled for {}", label_rfc3339(s, h12()))).unwrap_or_default()
+}
+
+/// What the banner of a scheduled message offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act { Cancel, Edit, Reschedule }
+
+impl Act {
+    /// The banner action id.
+    pub fn id(self) -> &'static str {
+        match self { Act::Cancel => "cancel", Act::Edit => "edit", Act::Reschedule => "reschedule" }
+    }
+    pub fn from_id(id: &str) -> Option<Act> {
+        [Act::Cancel, Act::Edit, Act::Reschedule].into_iter().find(|a| a.id() == id)
+    }
+    pub fn label(self) -> &'static str {
+        match self { Act::Cancel => "Cancel send", Act::Edit => "Edit", Act::Reschedule => "Reschedule" }
+    }
+}
+
+/// The reader's banner for list row `row` open in folder `folder`: its title and actions (id,
+/// label, enabled). None unless the Scheduled view is open on a held send.
+pub fn reader_banner(folder: Option<&str>, row: Option<&serde_json::Value>) -> Option<(String, Vec<(String, String, bool)>)> {
+    if folder != Some("__scheduled") { return None; }
+    let title = banner_text(row);
+    if title.is_empty() { return None; }
+    Some((title, [Act::Cancel, Act::Edit, Act::Reschedule].into_iter().map(|a| (a.id().to_string(), a.label().to_string(), true)).collect()))
 }
 
 /// The submission of scheduled message `id` and its release time.

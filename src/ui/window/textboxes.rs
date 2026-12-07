@@ -84,12 +84,13 @@ impl Shell {
         match self.view {
             RailItem::Calendar if self.cal_on() && (focused == Some(Fid::Calendar) || self.cal.modal()) => {
                 let page = self.cal.page.as_mut()?;
-                if let Some(ed) = page.editor.as_mut().filter(|e| e.notes_focused()) {
+                if page.has_ask_pub() { return None; }
+                if let Some(ed) = page.editor.as_mut().filter(|e| e.notes_focused() && !e.busy && !e.overlay_open()) {
                     let a = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
                     return textin::area_ime(cx, &mut ed.notes, a);
                 }
-                if page.editor.is_none() {
-                    if let Some(tp) = page.task_panel.as_mut().filter(|t| t.notes_focused()) {
+                if page.editor.is_none() && page.dlg.is_none() && page.view == crate::ui::calendar_page::View::Tasks {
+                    if let Some(tp) = page.task_panel.as_mut().filter(|t| t.notes_focused() && !t.overlay_open()) {
                         let a = Area::new(tp.notes_rect, Face::Ui, 13.0, scale);
                         return textin::area_ime(cx, &mut tp.notes, a);
                     }
@@ -105,7 +106,7 @@ impl Shell {
                 let page = self.settings_page.as_mut()?;
                 if page.find_focus { return textin::framed_ime(&page.find, page.find_rect); }
                 if let Some(a) = page.lines_area(text, scale) {
-                    if let Some(l) = page.lines.as_mut() { return textin::area_ime(cx, &mut l.area, a); }
+                    if let Some(l) = page.lines.as_mut().filter(|l| !l.secret()) { return textin::area_ime(cx, &mut l.area, a); }
                 }
                 let id = page.form.focused_text_id()?;
                 let rows = page.form.rows();

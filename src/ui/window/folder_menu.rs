@@ -68,6 +68,8 @@ pub enum Ask {
     LoseSettings { login: crate::oauth::LoginId, count: usize },
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
+    /// Cancelling the held send of list row `row` (its `submission`).
+    CancelSend { row: String, submission: String },
     A11yReset,
     SettingsImport,
     ClaudeExecutable(String),
@@ -612,7 +614,7 @@ impl Shell {
     }
 
     /// The dialog's words: title, text, the button.
-    fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
+    pub(super) fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
         let folder = |id: &str| self.tree.label(&Key::Folder(id.to_string()));
         match a {
             Ask::Empty { folder: id, ids } => {
@@ -647,6 +649,7 @@ impl Shell {
             }
             Ask::MaskedAddress(_) => ("Create a masked address?".into(),
                 "Mail sent to the new address will be delivered to your account.".into(), "Create address"),
+            Ask::CancelSend { .. } => ("Cancel this scheduled send?".into(), "The message will not be sent. It goes back to Drafts.".into(), "Cancel send"),
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
             Ask::Recovered(ids) => (
                 if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
@@ -851,6 +854,7 @@ impl Shell {
                     None => self.status = "The list changed. Check the selection and try again.".as_warning(),
                 }
             }
+            Ask::CancelSend { row, submission } => self.cancel_send_confirmed(cx, row, submission),
             Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
         }
         cx.request_redraw_all();

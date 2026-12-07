@@ -4,6 +4,7 @@ use super::{bool_, json as show, obj, records, str_, Ctx, Outcome, Risk, Tool};
 use crate::{filters_x as rules, server_settings as server, sieve, vacation};
 use serde_json::{json, Value};
 
+const MAX_ROWS: usize = 8;
 const SIEVE: &str = "urn:ietf:params:jmap:sieve";
 const VACATION: &str = "urn:ietf:params:jmap:vacationresponse";
 use crate::settings::ASSISTANT_TOGGLES;
@@ -33,14 +34,21 @@ pub(super) fn tools() -> Vec<Tool> {
                 "forward": {"type": ["object", "null"], "properties": {"enabled": bool_(""), "to": p(), "keepCopy": bool_("")}, "required": ["enabled", "to", "keepCopy"]}
             }), &[]), confirm, prepare_vacation, set_vacation),
         read("list_filters", "List the current account's mail filter rules and their ids.", obj(json!({}), &[]), list_filters),
-        write("add_filter_rule", "Add one rule using the Settings rule editor's condition and action types.",
+        write("add_filter_rule", "Add one filter. For several conditions or actions give `conditions` and `actions` arrays and `match` (all = every condition, any = at least one); e.g. from X or subject contains Y, then move to a folder and mark read. For a single condition and action the flat field/action arguments still work. The user reviews and approves it before it is saved.",
             obj(json!({
-                "name": p(), "field": {"type": "string", "enum": rules::FIELDS.map(|f| f.0)},
+                "name": p(), "match": {"type": "string", "enum": ["all", "any"], "description": "How several conditions combine. Default all."},
+                "conditions": {"type": "array", "minItems": 1, "maxItems": MAX_ROWS, "items": obj(json!({
+                    "field": {"type": "string", "enum": rules::FIELDS.map(|f| f.0)}, "comparator": p(), "value": p(), "header": p()}), &["field"])},
+                "actions": {"type": "array", "minItems": 1, "maxItems": MAX_ROWS, "items": obj(json!({
+                    "action": {"type": "string", "enum": rules::ACTS.map(|f| f.0)},
+                    "action_value": str_("For move/copy give a folder path or id. For forwarding an email address. For add_label a tag. For reject the message."),
+                    "keepCopy": bool_("Keep a local copy when forwarding.")}), &["action"])},
+                "field": {"type": "string", "enum": rules::FIELDS.map(|f| f.0)},
                 "comparator": p(), "value": p(), "header": p(), "action": {"type": "string", "enum": rules::ACTS.map(|f| f.0)},
                 "action_value": str_("For move/copy give a folder path or id. For forwarding give an email address."),
                 "keepCopy": bool_("Keep a local copy when forwarding."), "stop": bool_(""), "includeSpam": bool_(""),
                 "from_date": p(), "to_date": p()
-            }), &["name", "field", "action"]), confirm, prepare_add, save_filter),
+            }), &["name"]), confirm, prepare_add, save_filter),
         write("remove_filter_rule", "Remove a filter rule by id or unambiguous name from list_filters.",
             obj(json!({"id": p(), "name": p()}), &[]), confirm, prepare_remove, save_filter),
         write("change_setting", "Change a display preference that appears in Settings.",
@@ -82,31 +90,17 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
     if parsed.locked { return Err("The script was edited by hand. Open the Settings script editor to change it.".into()); }
     let mut list = parsed.metadata["rules"].as_array().cloned().unwrap_or_default();
     let rule = if add {
-        let field = str_arg(a, "field");
-        let kind = str_arg(a, "action");
-        if !rules::FIELDS.iter().any(|f| f.0 == field) || !crate::sieve::action_offered(kind, &script.extensions)
-            || !rules::ACTS.iter().any(|action| action.0 == kind) {
-            return Err("Use a condition and action available in the Settings filter editor.".into());
-        }
-        let value = str_arg(a, "action_value").trim();
+        let (conds, mut acts, any) = parse_rows(a, &script.extensions)?;
         let mut folders = vec![];
-        let mut mailbox = String::new();
-        if matches!(kind, "move" | "copy") {
+        for act in acts.iter_mut().filter(|x| matches!(x.kind.as_str(), "move" | "copy")) {
             let all = ctx.folders.get(ctx)?;
             let local: Vec<_> = all.iter().filter(|f| f.login == t.login && f.account == t.client.account_for("urn:ietf:params:jmap:mail")).cloned().collect();
-            let selected = mail::folder_or_throw(&local, value)?;
-            mailbox = selected.id.clone();
+            let selected = mail::folder_or_throw(&local, &act.value)?;
+            act.mailbox = selected.id.clone();
             let path = selected.path.strip_prefix('/').unwrap_or(&selected.path).to_owned();
-            folders.push((mailbox.clone(), path));
+            if !folders.iter().any(|f: &(String, String)| f.0 == act.mailbox) { folders.push((act.mailbox.clone(), path)); }
         }
-        let cmp = a["comparator"].as_str().filter(|s| !s.is_empty())
-            .unwrap_or_else(|| rules::comparators(field).first().copied().unwrap_or("any"));
-        if field != "all" && !rules::comparators(field).contains(&cmp) {
-            return Err("This comparison is unavailable for the selected field.".into());
-        }
-        let cond = rules::Cond { field: field.into(), cmp: cmp.into(), value: str_arg(a, "value").into(), header: str_arg(a, "header").into() };
-        let act = rules::Act { kind: kind.into(), value: value.into(), mailbox, keep_copy: a["keepCopy"] == true };
-        let rule = rules::build_rule(&Value::Null, None, str_arg(a, "name"), false, &[cond], &[act], &folders,
+        let rule = rules::build_rule(&Value::Null, None, str_arg(a, "name"), any, &conds, &acts, &folders,
             a["stop"] == true, a["includeSpam"] == true, str_arg(a, "from_date"), str_arg(a, "to_date"))?;
         list.push(rule.clone());
         rule
@@ -122,18 +116,64 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
     };
     let text = script.render_rules(&parsed, &list)?;
     let verb = if add { "Add" } else { "Remove" };
-    let effect = match str_arg(a, "action") {
-        "forward" if add => " This changes where your mail goes.",
-        "discard" if add => " This silently discards matching mail.",
-        "reject" if add => " This rejects matching mail and can send a rejection response.",
-        _ => "",
-    };
-    let message = format!("{verb} filter “{}” on {}. {effect}", str_arg(&rule, "name"), describe_account(&t));
+    let kinds: Vec<&str> = if add { rule["actions"].as_array().into_iter().flatten().filter_map(|x| x["type"].as_str()).collect() } else { vec![] };
+    let effect: String = [("forward", " This changes where your mail goes."), ("discard", " This silently discards matching mail."),
+        ("reject", " This rejects matching mail and can send a rejection response.")]
+        .iter().filter(|(k, _)| kinds.contains(k)).map(|x| x.1).collect();
+    let message = format!("{verb} filter “{}” on {}.{effect}", str_arg(&rule, "name"), describe_account(&t));
     let details = format!("{}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
     a["_target"] = records::pin(&t);
     a["_script"] = json!({"state": script.state, "before": script.text, "after": text, "rule": rule["id"], "add": add});
     a["_details"] = json!(details);
     Ok(message)
+}
+
+/// The conditions, actions and match mode a proposal asks for: the `conditions` / `actions`
+/// arrays, or the older flat fields as a single row each. Folders are resolved by the caller.
+fn parse_rows(a: &Value, ext: &[String]) -> Result<(Vec<rules::Cond>, Vec<rules::Act>, bool), String> {
+    let unavailable = "Use a condition and action available in the Settings filter editor.";
+    let rows = |key: &str, flat_keys: &[&str], flat: Value| -> Result<Vec<Value>, String> {
+        match a.get(key).filter(|v| !v.is_null()) {
+            Some(Value::Array(v)) if !v.is_empty() && v.len() <= MAX_ROWS => {
+                let flat_used = flat_keys.iter().any(|k| match &a[*k] { Value::Null => false, Value::String(s) => !s.is_empty(), Value::Bool(b) => *b, _ => true });
+                if flat_used { return Err(format!("Give either {key} or the single-row fields ({}), not both.", flat_keys.join("/"))); }
+                Ok(v.clone())
+            }
+            Some(Value::Array(_)) => Err(format!("Give between 1 and {MAX_ROWS} {key}.")),
+            Some(_) => Err(format!("{key} must be an array.")),
+            None => Ok(vec![flat]),
+        }
+    };
+    let flat_cond = json!({"field": a["field"], "comparator": a["comparator"], "value": a["value"], "header": a["header"]});
+    let flat_act = json!({"action": a["action"], "action_value": a["action_value"], "keepCopy": a["keepCopy"]});
+    let mut conds = vec![];
+    for c in rows("conditions", &["field", "comparator", "value", "header"], flat_cond)? {
+        let field = str_arg(&c, "field");
+        if !rules::FIELDS.iter().any(|f| f.0 == field) { return Err(unavailable.into()); }
+        let cmp = c["comparator"].as_str().filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rules::comparators(field).first().copied().unwrap_or("any"));
+        if field != "all" && !rules::comparators(field).contains(&cmp) {
+            return Err("This comparison is unavailable for the selected field.".into());
+        }
+        conds.push(rules::Cond { field: field.into(), cmp: cmp.into(), value: str_arg(&c, "value").into(), header: str_arg(&c, "header").into() });
+    }
+    let mut acts = vec![];
+    for x in rows("actions", &["action", "action_value", "keepCopy"], flat_act)? {
+        let kind = str_arg(&x, "action");
+        if !rules::ACTS.iter().any(|action| action.0 == kind) || !sieve::action_offered(kind, ext) { return Err(unavailable.into()); }
+        acts.push(rules::Act { kind: kind.into(), value: str_arg(&x, "action_value").trim().into(), mailbox: String::new(), keep_copy: x["keepCopy"] == true });
+    }
+    let kinds: Vec<&str> = acts.iter().map(|x| x.kind.as_str()).collect();
+    if kinds.iter().position(|k| *k == "stop").is_some_and(|i| i + 1 != kinds.len()) {
+        return Err("\"Don't apply later filters\" must be the last action.".into());
+    }
+    let rejects = kinds.iter().filter(|k| **k == "reject").count();
+    if rejects > 1 || (rejects == 1 && kinds.iter().any(|k| matches!(*k, "move" | "copy" | "keep" | "forward"))) {
+        return Err("Reject cannot be combined with another delivery action or a second reject.".into());
+    }
+    let any = match &a["match"] { Value::Null => false, Value::String(m) if m.is_empty() || m == "all" => false, Value::String(m) if m == "any" => true,
+        _ => return Err("match must be all or any.".into()) };
+    Ok((conds, acts, any))
 }
 
 fn sieve_diff(old: &str, new: &str) -> String {
@@ -359,3 +399,119 @@ fn remember(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
 #[cfg(test)]
 #[path = "extras_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod combined_filter_tests {
+    use super::*;
+
+    fn ext() -> Vec<String> { ["fileinto", "mailbox", "mailboxid", "imap4flags", "copy"].iter().map(|s| s.to_string()).collect() }
+
+    fn proposal() -> Value {
+        json!({"name": "Invoices", "match": "any",
+            "conditions": [{"field": "from", "comparator": "contains", "value": "billing@x.test"},
+                           {"field": "subject", "comparator": "contains", "value": "invoice"}],
+            "actions": [{"action": "move", "action_value": "Bills"}, {"action": "mark_read"}]})
+    }
+
+    #[test]
+    fn the_tool_schema_offers_combined_rows_and_requires_only_a_name() {
+        let tool = tools().into_iter().find(|t| t.name == "add_filter_rule").unwrap();
+        let props = &tool.parameters["properties"];
+        assert_eq!(props["match"]["enum"], json!(["all", "any"]));
+        assert_eq!(props["conditions"]["type"], "array");
+        assert_eq!(props["actions"]["items"]["properties"]["action"]["enum"][0], "move");
+        assert!(props["field"].is_object() && props["action"].is_object(), "the flat form keeps working");
+        assert_eq!(tool.parameters["required"], json!(["name"]));
+        assert!(matches!(tool.risk, Risk::Confirm));
+    }
+
+    #[test]
+    fn several_conditions_and_actions_parse_in_order_with_the_match_mode() {
+        let (conds, acts, any) = parse_rows(&proposal(), &ext()).unwrap();
+        assert!(any);
+        assert_eq!(conds.iter().map(|c| c.field.as_str()).collect::<Vec<_>>(), ["from", "subject"]);
+        assert_eq!(acts.iter().map(|a| (a.kind.as_str(), a.value.as_str())).collect::<Vec<_>>(), [("move", "Bills"), ("mark_read", "")]);
+    }
+
+    #[test]
+    fn the_flat_form_is_one_condition_and_one_action_matching_all() {
+        let (conds, acts, any) = parse_rows(&json!({"name": "n", "field": "subject", "value": "x", "action": "star"}), &ext()).unwrap();
+        assert!(!any && conds.len() == 1 && acts.len() == 1 && conds[0].cmp == "contains");
+    }
+
+    #[test]
+    fn mixing_arrays_with_flat_fields_and_odd_action_orders_are_refused() {
+        let mut a = proposal();
+        a["field"] = json!("from");
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("not both"));
+        let mut a = proposal();
+        a["action"] = json!("star");
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("not both"));
+        let mut a = proposal();
+        a["conditions"] = json!("from x");
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("array"));
+        let mut a = proposal();
+        a["match"] = json!(true);
+        assert!(parse_rows(&a, &ext()).is_err());
+        let mut a = proposal();
+        a["actions"] = json!([{"action": "stop"}, {"action": "mark_read"}]);
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("last"));
+        a["actions"] = json!([{"action": "mark_read"}, {"action": "stop"}]);
+        assert!(parse_rows(&a, &ext()).is_ok());
+        let rx: Vec<String> = vec!["reject".into()];
+        let mut a = proposal();
+        a["actions"] = json!([{"action": "reject", "action_value": "no"}, {"action": "move", "action_value": "Bills"}]);
+        assert!(parse_rows(&a, &rx).unwrap_err().contains("Reject"));
+        a["actions"] = json!([{"action": "reject", "action_value": "no"}, {"action": "reject", "action_value": "no"}]);
+        assert!(parse_rows(&a, &rx).is_err());
+        a["actions"] = json!([{"action": "mark_read"}, {"action": "reject", "action_value": "no"}]);
+        assert!(parse_rows(&a, &rx).is_ok());
+    }
+
+    #[test]
+    fn bad_rows_are_refused() {
+        let mut a = proposal();
+        a["match"] = json!("some");
+        assert!(parse_rows(&a, &ext()).is_err());
+        let mut a = proposal();
+        a["actions"] = json!([]);
+        assert!(parse_rows(&a, &ext()).is_err());
+        let mut a = proposal();
+        a["actions"][1] = json!({"action": "reject", "action_value": "no"});
+        assert!(parse_rows(&a, &ext()).is_err(), "reject needs the server extension");
+        let mut a = proposal();
+        a["conditions"][0]["comparator"] = json!("greater_than");
+        assert!(parse_rows(&a, &ext()).is_err());
+    }
+
+    fn built() -> Value {
+        let (conds, mut acts, any) = parse_rows(&proposal(), &ext()).unwrap();
+        acts[0].mailbox = "mb1".into();
+        rules::build_rule(&Value::Null, None, "Invoices", any, &conds, &acts, &[("mb1".into(), "Bills".into())], false, false, "", "").unwrap()
+    }
+
+    #[test]
+    fn the_approval_summary_names_every_condition_and_action() {
+        let rule = built();
+        let s = rules::summary(&rule);
+        assert!(s.contains("From contains billing@x.test or Subject contains invoice"), "{s}");
+        assert!(s.contains("Move to folder Bills, Mark as read"), "{s}");
+    }
+
+    #[test]
+    fn the_combined_filter_round_trips_through_sieve_and_reopens_in_the_editor() {
+        let rule = built();
+        let text = sieve::generate_meta(&json!({"version": 1, "rules": [rule.clone()]}), "", &ext());
+        assert!(text.contains("anyof(header :contains \"From\" \"billing@x.test\", header :contains \"Subject\" \"invoice\")"), "{text}");
+        assert!(text.contains("fileinto") && text.contains("Seen"), "{text}");
+        let parsed = sieve::parse(&text);
+        assert!(!parsed.locked);
+        let back = &parsed.metadata["rules"][0];
+        assert_eq!(back["matchType"], "any");
+        assert_eq!(back["conditions"], rule["conditions"]);
+        assert_eq!(back["actions"], rule["actions"]);
+        let folders = vec![("mb1".to_string(), "Bills".to_string())];
+        let (c, a) = rules::editor_rows(back, &folders);
+        assert_eq!((c.len(), a.len()), (2, 2));
+    }
+}
