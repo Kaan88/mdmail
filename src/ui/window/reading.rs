@@ -742,6 +742,7 @@ impl Shell {
                 v.push(BannerView { key: "images".into(), severity: Severity::Warning, title: "Remote images are blocked".into(), message: message.into(), actions: acts, closable: true });
             }
         }
+        if let Some(b) = self.scheduled_banner() { v.push(b); }
         for b in crate::reader::current_banners() {
             if self.rx.closed.contains(&b.id) { continue; }
             let (severity, title, message, actions) = actions::bar_of(&b);
@@ -790,6 +791,7 @@ impl Shell {
             ("source", "save") => self.save_eml(cx),
             ("source", "close") => { self.close_reader_source(cx); }
             ("trunc", "full") => self.load_full(cx, &id),
+            ("scheduled", a) => { let a = a.to_string(); self.scheduled_action(cx, &a); }
             _ => self.status = format!("{label}: not available here.").as_warning(),
         }
         self.refresh_banners();

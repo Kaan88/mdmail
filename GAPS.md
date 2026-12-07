@@ -43,7 +43,6 @@ planned, or delete it:
 - Sign-out leftover sweep, mailto registration repair, whole-account mail export, export an event
   as .ics, Files cut/copy/paste and Duplicate, Contacts category rename and delete, rename an
   attachment, at-a-glance tiles, system notices.
-- Scheduled send cancel, edit and reschedule (`schedule.rs`): the scheduled-send lane.
 - Settings keys read with no row: `showAccountDot`, `birthdayCalendarColor`,
   `calendarNarrowWeekAllDays`.
 
