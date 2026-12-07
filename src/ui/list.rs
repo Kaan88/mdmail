@@ -139,6 +139,14 @@ impl MessageList {
     pub fn set_ctx(&mut self, id: Option<String>) { self.ctx = id; }
     pub fn ctx_row(&self) -> Option<usize> { self.ctx.as_deref().and_then(|id| self.index_of(id)) }
 
+    /// The ids a context menu acts on: the targeted row alone, else the selection.
+    pub fn menu_targets(&self) -> Vec<String> {
+        match self.ctx_row() {
+            Some(r) => self.rows.get(r).map(|m| vec![m.id.clone()]).unwrap_or_default(),
+            None => self.sel.iter().filter_map(|i| self.rows.get(i).map(|r| r.id.clone())).collect(),
+        }
+    }
+
     /// A right press on row `r`: a row of the selection targets the selection (the cursor goes to
     /// it); any other row is targeted alone and the selection stays as it is (nothing opens).
     pub fn context_press(&mut self, r: usize) {
@@ -779,7 +787,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         else if st.ctx { pal.hover }
         else { base };
     // the row a context menu is open for (outside the selection): outlined, the reader untouched
-    if st.ctx { p.frame(b, m.radius, fill, mix(pal.page, pal.accent, 0.6)); } else if fill != pal.page { p.rbox(b, m.radius, fill); }
+    if st.ctx { p.frame(b, m.radius, fill, super::ctxtarget::mark_color(&pal)); } else if fill != pal.page { p.rbox(b, m.radius, fill); }
     if on {
         let inset = if dense { (b.h / 2.0 - 6.0).max(4.0) } else { 10.0 };
         p.rbox(Rect::new(b.x, b.y + inset, 3.0, b.h - 2.0 * inset), 1.5, pal.accent);
@@ -1194,6 +1202,22 @@ mod tests {
         assert_eq!(l.ctx_row(), None);
     }
 
+
+    /// The probe of the one right-click rule (`ctxtarget`), the same three steps in each list:
+    /// select A, right-click B (B alone is the target, the selection stays), then right-click inside
+    /// a two-row selection (the selection is the target).
+    #[test]
+    fn context_probe_mail_list() {
+        let mut l = list(&[("", 6)], 600.0);
+        let id = |l: &MessageList, r: usize| l.rows[r].id.clone();
+        l.click(0, Mods::default());
+        l.context_press(2);
+        assert_eq!(l.menu_targets(), vec![id(&l, 2)], "B alone");
+        assert_eq!(l.sel.iter().collect::<Vec<_>>(), vec![0], "A stays selected");
+        l.click(1, Mods { ctrl: true, ..Mods::default() });
+        l.context_press(1);
+        assert_eq!(l.menu_targets(), vec![id(&l, 0), id(&l, 1)], "the selection");
+    }
     #[test]
     fn a_right_press_targets_its_row_and_leaves_the_selection() {
         let mut l = list(&[("", 6)], 600.0);

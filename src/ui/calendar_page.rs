@@ -1909,6 +1909,7 @@ impl Page {
             }
             KeyName::Enter => match self.sel.clone() { Some(id) => Act::Edit(id), None => Act::Unused },
             KeyName::Delete => match self.sel.clone() { Some(id) => self.ask_delete(id), None => Act::Unused },
+            KeyName::F(10) if crate::shortcuts::resolve_key(crate::shortcuts::Place::Calendar, Default::default(), name, mods) == crate::shortcuts::Action::ContextMenu => self.context_key(),
             KeyName::F(5) => Act::Refresh,
             KeyName::Left | KeyName::PageUp if self.view != View::Tasks => self.nav("prev"),
             KeyName::Right | KeyName::PageDown if self.view != View::Tasks => self.nav("next"),
@@ -2527,7 +2528,8 @@ impl Page {
     /// Light event colors is off: no bar, the text on the colour).
     fn draw_block(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics) {
         let c = self.color_of_occ(o);
-        let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
+        let sel = self.sel.as_deref() == Some(o.id.as_str());
+        let ctx = self.ctx_target(&o.id);
         let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == o.id);
         let (bg, ink) = self.event_ink(pal, c);
         if sel { crate::ui::elevation::mid(p, r, 4.0, pal.dark); }
@@ -2554,6 +2556,7 @@ impl Page {
             p.text(Face::Ui, m.text_caption, tx, r.y + 3.0 + title_line + caption_line / 2.0, &sub, sub_ink, w);
         }
         p.restore(clip);
+        if ctx { super::ctxtarget::mark(p, pal, r, 4.0); }
         self.hits.push((Hit::Event(o.id.clone()), r));
     }
 
@@ -2572,7 +2575,8 @@ impl Page {
     fn draw_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics, month: bool) {
         let caption = m.text_caption.min((r.h - 2.0) / 1.38);
         let c = self.color_of_occ(o);
-        let sel = self.sel.as_deref() == Some(o.id.as_str()) || self.ctx_target(&o.id);
+        let sel = self.sel.as_deref() == Some(o.id.as_str());
+        let ctx = self.ctx_target(&o.id);
         let one_day_timed = !o.all_day && o.kind == 0 && o.end - o.start < Duration::days(1) && (o.end - Duration::seconds(1)).date() <= o.start.date();
         let style = if month && one_day_timed { self.month_style } else { 0 };
         if style != 0 {
@@ -2588,6 +2592,7 @@ impl Page {
             }
             let ink = if style == 1 { readable_tint(c, pal.text, &[pal.page, mix(pal.page, pal.text, 0.03), pal.hover]) } else { pal.text };
             p.text(Face::Semibold, caption, x, r.cy(), &o.title, ink, (r.right() - x - 4.0).max(0.0));
+        if ctx { super::ctxtarget::mark(p, pal, r, 4.0); }
             self.hits.push((Hit::Event(o.id.clone()), r));
             return;
         }
@@ -2611,6 +2616,7 @@ impl Page {
             }
         }
         p.text(Face::Ui, caption, x, r.cy(), &o.title, text_ink, (r.right() - x - 4.0).max(0.0));
+        if ctx { super::ctxtarget::mark(p, pal, r, 4.0); }
         self.hits.push((Hit::Event(o.id.clone()), r));
     }
 
@@ -2796,7 +2802,7 @@ impl Page {
             let sel = self.sel.as_deref() == Some(r.id.as_str());
             let hot = self.hover == Some(Hit::Row(r.id.clone()));
             if sel { p.rbox(row, 5.0, pal.on); } else if hot { p.rbox(row, 5.0, pal.hover); }
-            if self.ctx_target(&r.id) { p.outline(row.inset(0.5), 5.0, mix(pal.page, pal.accent, 0.6)); }
+            if self.ctx_target(&r.id) { super::ctxtarget::mark(p, pal, row, 5.0); }
             p.text(Face::Ui, m.text_small, row.x + 12.0, row.y + 16.0 * scale, &r.time, pal.muted, 92.0);
             let c = self.occ(&r.id).and_then(|o| self.ev_colors.get(&o.base)).copied().unwrap_or([r.color.red(), r.color.green(), r.color.blue()]);
             p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 17.0 * scale - 5.0, 10.0, 10.0), 5.0, c);
@@ -2980,7 +2986,18 @@ impl Page {
     /// A right click at `x`, `y`: the menu of the event there or of the empty slot or day there.
     /// The event is outlined as the menu's target (`ctx_for`); the selection and the details stay
     /// as they are (a right click opens nothing).
-    pub fn context(&mut self, x: f32, y: f32) -> Act {
+    pub fn context(&mut self, x: f32, y: f32) -> Act { self.context_for(None, x, y) }
+
+    /// Shift+F10 or the Menu key: the selected event's menu beside it, targeted as a right click
+    /// on it (the event outlined while the menu is open; the selection stays).
+    pub fn context_key(&mut self) -> Act {
+        if self.modal() { return Act::None; }
+        let Some(id) = self.sel.clone() else { return Act::None };
+        let Some(r) = self.rect_of_event(&id) else { return Act::None };
+        self.context_for(Some(Hit::Event(id)), r.x + (r.w / 2.0).min(80.0), r.cy())
+    }
+
+    fn context_for(&mut self, forced: Option<Hit>, x: f32, y: f32) -> Act {
         if self.modal() { return Act::None; }
         // a right click on the preview's card is one on its event
         let on_card = self.peek.clone().filter(|_| self.peek_rect.is_some_and(|r| r.contains(x, y)));
@@ -2988,7 +3005,7 @@ impl Page {
         self.menu = None;
         self.ctx = None;
         self.ctx_for = None;
-        let target = match on_card { Some(id) => Some(Hit::Event(id)), None => self.hit(x, y) };
+        let target = match (forced, on_card) { (Some(h), _) => Some(h), (None, Some(id)) => Some(Hit::Event(id)), (None, None) => self.hit(x, y) };
         let (items, act): (Vec<MarkedItem<CtxAct>>, Act) = match target {
             Some(Hit::Event(id)) | Some(Hit::Row(id)) => {
                 self.ctx_for = Some(id.clone());
@@ -3607,6 +3624,34 @@ mod tests {
         assert_eq!(labels, ["Open", "Duplicate\u{2026}"]);
     }
 
+
+    /// The probe of the one right-click rule: select A, right-click B (the menu is B's, the
+    /// selection stays A), right-click A (A's menu); Shift+F10 opens A's menu beside it.
+    #[test]
+    fn context_probe_calendar() {
+        let mut p = with_event(None);
+        let mut b = p.occs[0].clone();
+        b.id = "f".into();
+        b.base = "f".into();
+        p.occs.push(b);
+        p.hits = vec![(Hit::Event("e".into()), Rect::new(10.0, 10.0, 100.0, 40.0)), (Hit::Event("f".into()), Rect::new(10.0, 60.0, 100.0, 40.0))];
+        assert!(matches!(p.context(50.0, 80.0), Act::Redraw));
+        assert!(p.ctx_target("f") && !p.ctx_target("e"));
+        assert_eq!(p.sel.as_deref(), Some("e"), "A stays selected");
+
+
+        let Some(Act::Edit(id)) = p.ctx_pick("Edit") else { panic!("edit") };
+        assert_eq!(id, "f", "B alone");
+        p.close_ctx();
+        p.context(50.0, 30.0);
+        assert!(p.ctx_target("e"));
+        let Some(Act::Edit(id)) = p.ctx_pick("Edit") else { panic!("edit") };
+        assert_eq!(id, "e");
+        p.close_ctx();
+        let shift = Mods { shift: true, ..Mods::default() };
+        p.key(&KeyName::F(10), shift, None);
+        assert!(p.ctx_open() && p.ctx_target("e"));
+    }
     #[test]
     fn a_right_click_targets_the_event_and_opens_nothing() {
         let mut p = with_event(Some("needs-action"));

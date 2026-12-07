@@ -9,6 +9,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Files: the Trash now has an Empty trash button (it asks first, then deletes everything in it for good), and Upload folder in the command palette picks a folder and uploads it with its contents.
 - The account menu's Unified inbox entry now turns the unified inbox on or off instead of pointing to Settings; the rail, the open view and Settings no longer show "not built yet" text.
+- Right-click now follows one rule in the mail list, the folder tree, Contacts, Calendar and Files: an item outside the selection gets its menu alone (the selection and the open item stay as they are), an item inside the selection acts on the whole selection, and the item the menu is open for wears one outline mark in all five. Files used to select the row you right-clicked. Shift+F10 or the Menu key now opens a menu on the focused folder, contact, event and file.
 
 - With Settings > Accessibility > Single-key shortcuts off, no letter or symbol key acts any more: e, #, r, s, u, !, v, l, / and the other mail keys, and Calendar's t, d, w, m, a, l and c, used to act anyway. Chords (Ctrl+R and the like), Enter, Delete, the arrows and the command palette still work.
 - While you type in the search box, Ctrl+R, Ctrl+Shift+R, Ctrl+U, Ctrl+Q, Ctrl+Shift+G, F5 and F9 no longer act on the selected message, and Alt+Left no longer leaves the message; Ctrl+K, Ctrl+N, Ctrl+Shift+M, Ctrl+1 to 4, Ctrl+Shift+F (search filters) and the accessibility options still work there.

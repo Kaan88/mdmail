@@ -163,7 +163,25 @@ impl Shell {
         self.tree_menu_key(cx, key, at);
     }
 
+    /// The right-click or Shift+F10 menu of tree row `key`; the row is marked while it is open.
     pub(super) fn tree_menu_key(&mut self, cx: &mut Cx<'_, Msg>, key: Key, at: (f32, f32)) {
+        self.tree.set_ctx(None);
+        self.tree_menu_open(cx, key.clone(), at);
+        if self.menu.is_some() { self.tree.set_ctx(Some(key)); }
+    }
+
+    /// Shift+F10 or the Menu key with the keyboard on the tree: the selected row's menu beside it.
+    pub(super) fn tree_context_key(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        let Some(key) = self.tree.outline.selected().cloned() else { return false };
+        let area = self.side_parts(self.frame(cx).side).tree;
+        let Some(i) = self.tree.outline.visible().iter().position(|r| r.id == key) else { return false };
+        let Some(rect) = self.tree.outline.rect(area, self.m.row_pitch, self.tree_scroll, i) else { return false };
+        self.tree_menu_key(cx, key, (rect.x + 80.0_f32.min(rect.w / 2.0), rect.cy()));
+        cx.request_redraw_all();
+        true
+    }
+
+    fn tree_menu_open(&mut self, cx: &mut Cx<'_, Msg>, key: Key, at: (f32, f32)) {
         let login = mail::view_login();
         let f = |c: FCmd| Pick::Folder(login.clone(), c);
         // rows that open their choices beside them (the Import and Export formats): (row, choices)
