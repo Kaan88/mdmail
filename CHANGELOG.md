@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Copy in the right-click menu of an HTML message now copies exactly what you selected, including joiners (a family or scientist emoji) and left-to-right or right-to-left marks; it used to drop them. Selecting text in a plain-text message after changing Message text size now follows the text you see, and Shift with the arrow keys, Home or End extends or shrinks a selection in the reader.
 - A toast, a Settings switch or a hover over a row in Calendar, Contacts or Files now redraws only the part of the window that changes, and typing in the command palette or moving in the shortcuts sheet only that card, so large windows keep up and the screen no longer flickers on big monitors.
 - On Windows, the sidebar and title text no longer look smeared when mdmail's theme and Windows' app mode differ (for example a light theme with Windows in dark mode): the window frame now follows mdmail's theme, not Windows'.
 - Windows: Settings > Appearance > Window backdrop chooses Mica (as before), Acrylic or None for the frame behind the title bar, rail and folder pane.
