@@ -169,7 +169,8 @@ impl Shell {
         } else { None };
         // not loaded and nothing to say: the list shows its skeleton, not words
         let loading = note.is_none() && !self.contacts.loaded;
-        if let Some(p) = self.contacts.page.as_mut() { p.note = note; p.loading = loading; p.refresh(); }
+        let retry = !self.contacts.none && note.is_some();
+        if let Some(p) = self.contacts.page.as_mut() { p.note = note; p.note_retry = retry; p.loading = loading; p.refresh(); }
     }
 
     /// A change went through (or failed): the status, then the contacts read again (the demo's are

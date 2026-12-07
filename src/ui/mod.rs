@@ -67,6 +67,7 @@ mod selection;
 pub mod signin;
 pub mod skeleton;
 pub mod states;
+pub mod conn;
 pub mod textin;
 pub mod timers;
 pub mod tips;

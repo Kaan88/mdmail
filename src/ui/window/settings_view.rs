@@ -476,7 +476,7 @@ impl Shell {
             | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" => self.folders_changed(cx),
             // the Email tags section: a tag's name or colour changed (the page saved it)
             k if k.starts_with("tag.") => self.folders_changed(cx),
-            "unifiedCrossAccount" if mail::showing_unified() => self.reload_list(),
+            "unifiedCrossAccount" if mail::showing_unified() => { self.reload_list(); }
             "faviconUnreadBadge" | "unreadBadgeAllAccounts" => { cx.set_title(&mail::window_title()); self.update_badge(cx); }
             // what a list row shows: the rows are built again from the same messages
             k if LIST_KEYS.contains(&k) => {

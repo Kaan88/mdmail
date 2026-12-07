@@ -479,6 +479,7 @@ impl Shell {
         let note = if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
             else if let Some(e) = self.cal.error.clone().filter(|_| !self.cal.loaded) { Some(format!("Could not load the calendar: {e}")) }
             else { None };
+        let retry = !self.cal.no_calendar && note.is_some();
         let loading = !self.cal.no_calendar && !self.cal.has_events() && self.cal.error.is_none();
         let prefs = calendar::cal_prefs();
         self.cal.prefs = Some(prefs.clone());
@@ -486,6 +487,7 @@ impl Shell {
         let mock = demo::mockups();
         let Some(page) = self.cal.page.as_mut() else { return };
         page.note = note;
+        page.note_retry = retry;
         page.split_review.clone_from(&self.cal.split_review);
         page.loading = loading;
         let pending = page.apply_prefs(&prefs, mock);

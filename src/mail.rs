@@ -1632,6 +1632,18 @@ pub fn list_landed_local(generation: u64, page: crate::jmap::ListPage) -> Option
     })
 }
 
+/// A first page that could not be had (the demo's simulated offline load): as [`list_loaded`]'s
+/// failure. False: another list was started meanwhile.
+pub fn list_failed_local(generation: u64) -> bool {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.generation != generation { return false; }
+        l.loading = false;
+        l.emails_mut().clear(); l.total = 0; l.section = 0; l.sync = None;
+        true
+    })
+}
+
 /// How many messages the open list has in all (the server's count), and how many are loaded.
 pub fn list_counts() -> (usize, usize) { LIST.with(|l| { let l = l.borrow(); (l.total, l.emails.len()) }) }
 
@@ -1849,6 +1861,16 @@ pub enum SyncStart {
 }
 
 pub struct SyncJob { filter: Value, states: SyncStates, generation: u64, seq: u64, removals: u64, collapse: bool, loaded: Vec<Value> }
+
+impl SyncJob {
+    /// The list this sync was begun for (`list_generation`).
+    pub fn generation(&self) -> u64 { self.generation }
+}
+
+impl ReloadJob {
+    /// The list this reload was begun for (`list_generation`).
+    pub fn generation(&self) -> u64 { self.generation }
+}
 
 /// Bring the loaded list up to date (after push or an action): only what changed
 /// (Email/queryChanges, Email/changes, Thread/changes) when the states allow it, else a reload.

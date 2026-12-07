@@ -260,10 +260,12 @@ impl Shell {
         } else { None };
         // not loaded and nothing to say: the table shows its skeleton, not words
         let loading = note.is_none() && !self.files.loaded;
+        let retry = !self.files.no_storage && note.is_some();
         let quota = self.files.quota.clone();
         let raw = self.files.quota_raw;
         for p in [self.files.page.as_mut(), self.files.picker.as_mut()].into_iter().flatten() {
             p.note = note.clone();
+            p.note_retry = retry;
             p.loading = loading;
             p.quota = quota.clone();
             p.meter = raw;

@@ -867,7 +867,7 @@ impl Shell {
     }
 
     pub(super) fn reader_drawer_on(&self) -> bool {
-        self.assistant_rail_on() && self.reader_shown() && self.forced != states::Forced::Error
+        self.assistant_rail_on() && self.reader_shown() && !self.conn_pane()
     }
 
     pub(super) fn reader_drawer_bar(&self, f: &Frame) -> Option<Rect> {
