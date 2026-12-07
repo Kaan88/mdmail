@@ -5,6 +5,7 @@
 //!
 //! Drawing, hit-testing and keys only; the window makes the tag (`Shell::tag_new_create`).
 use super::*;
+use crate::ui::press::{Press, Pressed};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::overlay;
 use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit, FieldInput, TextField};
@@ -20,11 +21,17 @@ pub struct TagNew {
     pub login: String,
     /// The picker was opened from the list (the tag goes back to the list's menu, not the reader's).
     pub expand: bool,
+    /// The button a press is on, until the release (it acts only if released on it).
+    pub press: Press<TagHit>,
 }
+
+/// What a press on the card can be on: the buttons, or the dimmed window around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagHit { Create, Cancel, Outside }
 
 impl TagNew {
     pub fn new(ids: Vec<String>, expand: bool, login: String) -> TagNew {
-        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand, login }
+        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand, login, press: Press::new() }
     }
 
     /// The name typed, without the spaces around it.
@@ -98,8 +105,9 @@ impl Shell {
             ("A slash nests the tag: Work/Clients sits under Work.", pal.muted)
         } else { (t.error.as_str(), pal.danger) };
         p.text(Face::Ui, m.text_small, x, g.field.bottom() + 16.0, note, ink, w);
-        overlay::draw_dialog_button(p, &pal, g.cancel, "Cancel", false, hot(g.cancel), false);
-        overlay::draw_dialog_button(p, &pal, g.create, "Create", true, hot(g.create), false);
+        let armed = t.press.armed().copied();
+        overlay::draw_dialog_button(p, &pal, g.cancel, "Cancel", false, hot(g.cancel), armed == Some(TagHit::Cancel) && hot(g.cancel));
+        overlay::draw_dialog_button(p, &pal, g.create, "Create", true, hot(g.create), armed == Some(TagHit::Create) && hot(g.create));
     }
 
     /// The card's events: the field, its buttons, Enter to make the tag and Escape to give it up.
@@ -129,11 +137,24 @@ impl Shell {
                 cx.set_cursor(if g.field.contains(x, y) { Cursor::Text } else { Cursor::Default });
             }
         }
-        match event {
-            Event::Press { x, y, button: Button::Left, .. } => {
-                if g.create.contains(*x, *y) { self.tag_new_create(cx); }
-                else if g.cancel.contains(*x, *y) || !g.card.contains(*x, *y) { self.tag_new_close(cx); }
+        // a button acts on release over the one the press was on; a press elsewhere is not one
+        let at = |x: f32, y: f32| if g.create.contains(x, y) { Some(TagHit::Create) }
+            else if g.cancel.contains(x, y) { Some(TagHit::Cancel) }
+            else if !g.card.contains(x, y) { Some(TagHit::Outside) } else { None };
+        if let Some(t) = self.rx.tag_new.as_mut() {
+            if t.press.escape(event) { cx.request_redraw_all(); return true; }
+            if let Some(act) = t.press.event(event, at) {
+                cx.request_redraw_all();
+                match act {
+                    Pressed::Fire(TagHit::Create) => self.tag_new_create(cx),
+                    Pressed::Fire(TagHit::Cancel | TagHit::Outside) => self.tag_new_close(cx),
+                    _ => {}
+                }
+                return true;
             }
+        }
+        match event {
+            Event::Press { button: Button::Left, .. } => {}
             Event::Press { x, y, button: Button::Right, .. } if !g.card.contains(*x, *y) => self.tag_new_close(cx),
             Event::Key(k) => match k.name {
                 Some(KeyName::Escape) => self.tag_new_close(cx),
@@ -171,7 +192,7 @@ impl Shell {
                 let label = defs.iter().find(|d| d.id == id).map(|d| d.label.clone()).unwrap_or_else(|| id.clone());
                 self.rx.tag_new = None;
                 self.folders_changed(cx);
-                self.status = format!("Tag created: {label}");
+                self.status = format!("Tag created: {label}").into();
                 self.act(cx, ids, &format!("tag:{id}"), expand);
             }
             Err(e) => t.error = e,

@@ -176,7 +176,7 @@ impl Shell {
             Act::None | Act::Unused => {}
             Act::Redraw => {}
             Act::Load => self.admin_load(),
-            Act::Say(s) => self.status = s,
+            Act::Say(s) => self.status = s.as_warning(),
             Act::RangeMenu(r) => {
                 let now = self.admin.page.as_ref().map_or(1, |p| p.range);
                 let items: Vec<MarkedItem<Pick>> = crate::dashboard::RANGES.iter().enumerate()
@@ -202,7 +202,7 @@ impl Shell {
     fn admin_delete(&mut self, id: String) {
         match &self.session {
             Session::Demo { .. } => {
-                self.status = if demo_admin::delete_queued(&id) { "Message deleted from the queue".into() } else { "That message is no longer in the queue.".into() };
+                self.status = if demo_admin::delete_queued(&id) { "Message deleted from the queue".into() } else { "That message is no longer in the queue.".as_warning() };
                 if let Some(p) = self.admin.page.as_mut() { p.queue_n = Some(demo_admin::queue_len()); p.sel = None; }
                 self.admin_load();
             }
@@ -212,7 +212,7 @@ impl Shell {
                     let res = crate::admin::delete_queued(&c, &id);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.status = match res { Ok(()) => "Message deleted from the queue".into(), Err(e) => format!("Could not delete the message: {e}") };
+                        sh.status = match res { Ok(()) => Status::success("Message deleted from the queue"), Err(e) => Status::error(format!("Could not delete the message: {e}")) };
                         // the queue is read again even when the view was left meanwhile, so a
                         // deleted row never stays on it
                         if let Some(p) = sh.admin.page.as_mut() { p.sel = None; }
@@ -286,6 +286,12 @@ impl Shell {
                 // the I-beam over the action form's fields
                 if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }
                 return mine;
+            }
+            // Escape, a lost press or focus let go of a held button without acting
+            Event::Key(ref k) if k.name == Some(KeyName::Escape) && page.cancel_press() => { cx.request_redraw_all(); return true; }
+            Event::PressLost { .. } | Event::Focus(false) => {
+                if page.cancel_press() { cx.request_redraw_all(); return true; }
+                return false;
             }
             Event::Press { x, y, button: Button::Left, clicks } if modal || area.contains(x, y) => {
                 self.status.clear();

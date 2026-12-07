@@ -378,7 +378,7 @@ impl Page {
         let mut v = vec![];
         if self.in_trash() {
             if sel.is_some() { v.extend([Tool::Restore, Tool::Delete]); }
-            if !self.rows.is_empty() { v.push(Tool::EmptyTrash); }
+            if !files::trashed_keys().is_empty() { v.push(Tool::EmptyTrash); }
         } else {
             if !self.in_list() { v.extend([Tool::Upload, Tool::NewFolder]); }
             if file { v.push(Tool::Download); }
@@ -439,7 +439,7 @@ impl Page {
                 Act::MovePicker(keys, targets)
             }
             (Tool::EmptyTrash, _) if self.in_trash() => {
-                let all: Vec<String> = self.rows.iter().map(|r| r.id.clone()).collect();
+                let all = files::trashed_keys();
                 if all.is_empty() { Act::Say("The trash is already empty.".into()) } else { Act::DeleteMany(all) }
             }
             (Tool::Delete, _) if !keys.is_empty() => Act::DeleteMany(keys),

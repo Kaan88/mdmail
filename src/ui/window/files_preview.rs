@@ -380,7 +380,7 @@ impl Shell {
             }
             WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. }))) => {
                 match webview::link_action(&url, false) {
-                    LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}"),
+                    LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}").into(),
                     LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, &url, false); }
                     _ => self.follow_link_with(cx, &url, false),
                 }

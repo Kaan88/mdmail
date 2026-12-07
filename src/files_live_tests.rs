@@ -61,7 +61,7 @@ fn check_account(client: &Client, user: &str) {
         let job = transfer::Job::Files(vec![path.clone()]);
         let choices = [(name.clone(), choice)].into_iter().collect();
         let target = transfer::upload_target(&job, &folder, &choices).unwrap();
-        let status = transfer::run_upload(client, &target, job, &choices);
+        let (status, _) = transfer::run_upload(client, &target, job, &choices);
         if choice == transfer::Choice::Skip { assert!(status.contains("1 skipped"), "{status}"); }
         else { assert_eq!(status, "Uploaded 1 file"); }
         store(fetch_nodes(client).expect("read after upload"));

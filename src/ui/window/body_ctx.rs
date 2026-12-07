@@ -364,7 +364,7 @@ impl Shell {
             self.body.native = false;
             self.body.refocus = false;
             self.body.last = "stale".into();
-            self.status = "The message changed: open the menu again.".into();
+            self.status = "The message changed: open the menu again.".as_warning();
             return cx.request_redraw_all();
         }
         self.body.at.take();
@@ -378,7 +378,7 @@ impl Shell {
                 self.body_copy(&hit.raw, note);
             }
             BodyCmd::ReplyQuote => {
-                let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".into(); return cx.request_redraw_all() };
+                let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".as_info(); return cx.request_redraw_all() };
                 crate::compose::quote_only_next(Some(&hit.selection));
                 let id = match &page { BodyPage::Reader => self.reader.guard.current().unwrap_or("").to_string(), BodyPage::Card(id) => id.clone() };
                 self.compose_answer_in(cx, Kind::Reply, &id, &m, false);
@@ -419,7 +419,7 @@ impl Shell {
                 }
             }
             BodyCmd::CopyLink => if let Some(Link::Web(u)) = &link {
-                if links_off { self.status = "The links of this message are turned off.".into(); } else { self.body_copy(u, None); }
+                if links_off { self.status = "The links of this message are turned off.".as_warning(); } else { self.body_copy(u, None); }
             },
             BodyCmd::CopyLinkText => self.body_copy(&hit.link_text, None),
             BodyCmd::CopyAddress => if let Some(Link::Mail { address, .. }) = &link { self.body_copy(address, None); },
@@ -440,7 +440,7 @@ impl Shell {
         if text.is_empty() { return; }
         let ok = bm::copy_text(text);
         self.body.last = if ok { format!("copied {} chars", text.chars().count()) } else { "copy failed".into() };
-        self.status = if ok { note.unwrap_or_else(|| "Copied".into()) } else { "Could not copy to the clipboard.".into() };
+        self.status = if ok { note.unwrap_or_else(|| "Copied".into()).into() } else { "Could not copy to the clipboard.".as_error() };
     }
 
     /// Copy image, Save image as: an inline picture's bytes, or a remote one fetched on a worker
@@ -449,7 +449,7 @@ impl Shell {
     fn body_image(&mut self, page: &BodyPage, hit: &Hit, save: bool) {
         let Some(img) = hit.image.clone() else { return };
         if !bm::image_ready(&img, self.body_page_remote(page)) {
-            self.status = "This picture is not loaded: its remote content is blocked.".into();
+            self.status = "This picture is not loaded: its remote content is blocked.".as_warning();
             self.body.last = "image blocked".into();
             return;
         }
@@ -457,7 +457,7 @@ impl Shell {
         let done = move |sh: &mut Shell, res: Result<(Vec<u8>, &'static str), String>| {
             sh.body.fetch = None;
             if sh.status == FETCHING { sh.status.clear(); }
-            let (bytes, ext) = match res { Ok(b) => b, Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not get the picture: {e}"); return; } };
+            let (bytes, ext) = match res { Ok(b) => b, Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not get the picture: {e}").as_error(); return; } };
             if save { sh.body_save_image(&src, bytes, ext); } else { sh.body_copy_image(bytes); }
         };
         match &img.src {
@@ -470,7 +470,7 @@ impl Shell {
                 let id = self.body_page_msg_id(page);
                 self.body.fetch = Some((n, id.clone()));
                 self.body.last = "fetching the picture".into();
-                self.status = FETCHING.into();
+                self.status = FETCHING.as_info();
                 let page = page.clone();
                 std::thread::spawn(move || {
                     let r = bm::fetch_image(&u);
@@ -493,8 +493,8 @@ impl Shell {
             let res = crate::platform::save_from_internet(&path, &bytes).map(|()| format!("Saved {}", path.display())).map_err(|e| e.to_string());
             post::hop(move |sh, cx| {
                 match res {
-                    Ok(said) => { sh.body.last = said.to_lowercase(); sh.status = said; }
-                    Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not save the picture: {e}"); }
+                    Ok(said) => { sh.body.last = said.to_lowercase(); sh.status = said.into(); }
+                    Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not save the picture: {e}").as_error(); }
                 }
                 cx.request_redraw_all();
             });
@@ -507,7 +507,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 match res {
                     Ok(()) => { sh.body.last = "image copied".into(); sh.status = "Image copied".into(); }
-                    Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not copy the picture: {e}"); }
+                    Err(e) => { sh.body.last = format!("image failed: {e}"); sh.status = format!("Could not copy the picture: {e}").as_error(); }
                 }
                 cx.request_redraw_all();
             });

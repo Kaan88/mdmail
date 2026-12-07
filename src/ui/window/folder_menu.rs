@@ -20,6 +20,7 @@ use mdshared_ui::submenu::MarkedNode;
 use crate::dnd::{self as mdnd, MailDrop};
 use crate::ui::folder_tree::{self, Section};
 use folder_tree::PENDING;
+use crate::ui::press::Pressed;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
@@ -111,6 +112,7 @@ pub struct FolderUi {
     ask_focus: crate::ui::confirm::Choice,
     save_focus: crate::ui::confirm::SaveChoice,
     ask_hover: Option<AskHit>,
+    ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
     gfx: Gfx,
@@ -277,7 +279,7 @@ impl Shell {
     /// A sidebar menu's choice.
     pub(super) fn folder_cmd(&mut self, cx: &mut Cx<'_, Msg>, login: &str, c: FCmd) {
         if !same_folder_login(login, &mail::view_login()) {
-            self.status = "The account changed. Open the folder menu again.".into();
+            self.status = "The account changed. Open the folder menu again.".as_warning();
             return cx.request_redraw_all();
         }
         self.rx.last = format!("folder {c:?}");
@@ -307,7 +309,7 @@ impl Shell {
                 self.folders_changed(cx);
             }
             FCmd::Empty(id) => self.ask_empty(cx, id),
-            FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".into(),
+            FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".as_warning(),
             FCmd::Delete(id) => self.ask_open(Ask::Delete(id)),
             FCmd::TagDelete(id) => self.ask_open(Ask::TagDelete(id)),
             FCmd::Pin(id) => {
@@ -387,7 +389,7 @@ impl Shell {
                 let mut defs = crate::tags::defs();
                 if let Err(e) = crate::tags::rename(&mut defs, &id, &name) { if let Some((_, f)) = self.fm.rename.as_mut() { f.refuse(e); } return; }
                 crate::tags::save(&defs);
-                self.status = format!("Tag renamed to {name}");
+                self.status = format!("Tag renamed to {name}").into();
             }
             Naming::Folder(id) => {
                 let parent = mail::mailboxes().iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["parentId"].as_str().map(String::from));
@@ -408,7 +410,7 @@ impl Shell {
                     self.fm.demo_next += 1;
                     let id = format!("demo-new-{}", self.fm.demo_next);
                     mail::patch_mailboxes(|l| l.push(json!({"id": id, "name": name, "parentId": parent, "role": null, "totalEmails": 0, "unreadEmails": 0, "sortOrder": 50, "isSubscribed": true})));
-                    self.status = done;
+                    self.status = done.into();
                 }
             }
         }
@@ -431,12 +433,12 @@ impl Shell {
     }
 
     fn folder_write_status(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String) {
-        let Session::Live { client, .. } = &self.session else { self.status = demo_status; return };
+        let Session::Live { client, .. } = &self.session else { self.status = demo_status.into(); return };
         let c = client.clone();
         crate::writeq::other(crate::writeq::global(), client, run, move |res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = match res { Ok(status) => status, Err(e) => format!("Could not change the folder: {e}") };
+                sh.status = match res { Ok(status) => Status::success(status), Err(e) => Status::error(format!("Could not change the folder: {e}")) };
                 crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
                 if sh.view == RailItem::Settings {
                     sh.settings_server_tab.clear();
@@ -464,9 +466,9 @@ impl Shell {
                             l.push(json!({"id": id, "name": name, "parentId": parent, "role": null, "totalEmails": 0, "unreadEmails": 0, "sortOrder": 0, "isSubscribed": true, "myRights": {"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "mayRename": true, "mayDelete": true, "mayCreateChild": true}}));
                         });
                         sh.folders_changed(cx);
-                        sh.status = done;
+                        sh.status = done.into();
                     }
-                    Err(e) => sh.status = format!("Could not create the folder: {e}"),
+                    Err(e) => sh.status = format!("Could not create the folder: {e}").as_error(),
                 }
                 crate::ctxmenu::folders_changed(&c.username);
                 sh.reload_folders_from(true);
@@ -527,7 +529,7 @@ impl Shell {
     /// The picker's choice for a folder: it moves there (`TOP`: to the top level).
     pub(super) fn move_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str, to: &str) {
         let target = if to == TOP { "" } else { to };
-        if !crate::folders::can_move_folder(&mail::mailboxes(), id, target) { self.status = "The folder cannot go there.".into(); return; }
+        if !crate::folders::can_move_folder(&mail::mailboxes(), id, target) { self.status = "The folder cannot go there.".as_warning(); return; }
         let name = self.tree.label(&Key::Folder(id.to_string()));
         let parent = (!target.is_empty()).then(|| target.to_string());
         mail::patch_mailboxes(|l| { if let Some(m) = l.iter_mut().find(|m| m["id"] == id) { m["parentId"] = json!(parent); } });
@@ -557,7 +559,7 @@ impl Shell {
         let c = client.clone();
         self.fm.empty_request += 1;
         let request = self.fm.empty_request;
-        self.status = "Checking messages to delete…".into();
+        self.status = "Checking messages to delete…".as_info();
         std::thread::spawn(move || {
             let snapshot = c.empty_mailbox_snapshot(&folder);
             post::hop(move |sh, cx| {
@@ -568,7 +570,7 @@ impl Shell {
                         sh.status.clear();
                         sh.ask_open(Ask::Empty { folder, ids: ids.into() });
                     }
-                    Err(error) => sh.status = format!("Could not check messages to delete: {error}"),
+                    Err(error) => sh.status = format!("Could not check messages to delete: {error}").as_error(),
                 }
                 cx.request_redraw_all();
             });
@@ -585,6 +587,7 @@ impl Shell {
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
         self.fm.ask_hover = None;
+        self.fm.ask_press.cancel();
         self.fm.ask_hits.clear();
     }
 
@@ -718,7 +721,7 @@ impl Shell {
         if matches!(a, Ask::Delete(_) | Ask::TagDelete(_) | Ask::Empty { .. } | Ask::FolderRole { .. } | Ask::AfterFolderExport { .. })
             && !same_folder_login(&self.fm.ask_login, &mail::view_login())
         {
-            self.status = "The account changed. Open the folder menu again.".into();
+            self.status = "The account changed. Open the folder menu again.".as_warning();
             return cx.request_redraw_all();
         }
         if let Ask::Retention { account, role, folder, days, revision, .. } = a {
@@ -781,7 +784,7 @@ impl Shell {
                         if let Some(p) = self.settings_page.as_mut() { p.load(); }
                         self.folders_changed(cx);
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => self.status = e.as_error(),
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
@@ -801,7 +804,7 @@ impl Shell {
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
             Ask::CopyConversation { ids, dest, generation, .. } => {
                 if generation == mail::list_generation() { self.copy_messages(cx, ids, dest); }
-                else { self.status = "The list changed. Check the selection and try again.".into(); }
+                else { self.status = "The list changed. Check the selection and try again.".as_warning(); }
             }
             Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
             Ask::ReplaceContact { name, address } => self.open_sender_contact(cx, &name, &address),
@@ -816,7 +819,7 @@ impl Shell {
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
                     Some(ids) => { self.act_with_confirm(cx, ids, &action, true, conversations.is_some()); }
-                    None => self.status = "The list changed. Check the selection and try again.".into(),
+                    None => self.status = "The list changed. Check the selection and try again.".as_warning(),
                 }
             }
             Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
@@ -829,15 +832,18 @@ impl Shell {
         let Some(a) = self.fm.ask.clone() else { return };
         let (title, text, yes) = self.ask_words(&a);
         let (w, h) = cx.size();
+        // pressed only while the pointer is still over it
+        let press = self.fm.ask_press.armed().copied().filter(|h| self.fm.ask_hover == Some(*h));
         if matches!(a, Ask::SaveEditor(_)) {
             let hover = match self.fm.ask_hover { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
+            let pressed = match press { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
             let hits = crate::ui::confirm::draw_save(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-                self.m.text, &title, &text, hover, self.fm.save_focus);
+                self.m.text, &title, &text, hover, pressed, self.fm.save_focus);
             self.fm.ask_hits.extend(hits.map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
         }
         let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false, self.fm.ask_focus);
+            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
     }
 
@@ -857,15 +863,25 @@ impl Shell {
                     let h = hit(self, *x, *y);
                     if h != self.fm.ask_hover { self.fm.ask_hover = h; cx.request_redraw_all(); }
                 }
-                Event::Press { x, y, button: Button::Left, clicks: 1 } => match hit(self, *x, *y) {
-                    Some(AskHit::Yes) => self.ask_answer(cx, true),
-                    Some(AskHit::No) => self.ask_answer(cx, false),
-                    Some(AskHit::SaveEditor(choice)) => if let Ask::SaveEditor(editor) = a {
-                        self.fm.ask = None;
-                        self.answer_editor_change(cx, editor, choice);
-                    },
-                    None => {}
-                },
+                // Escape while a button is held only lets go of it
+                Event::Key(_) if self.fm.ask_press.escape(event) => {}
+                // a button answers on release over the one it was pressed on
+                Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
+                    let hits = self.fm.ask_hits.clone();
+                    let at = |x: f32, y: f32| hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
+                    let pressed = self.fm.ask_press.event(event, at);
+                    let lost = matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none();
+                    match pressed {
+                        Some(Pressed::Fire(AskHit::Yes)) => self.ask_answer(cx, true),
+                        Some(Pressed::Fire(AskHit::No)) => self.ask_answer(cx, false),
+                        Some(Pressed::Fire(AskHit::SaveEditor(choice))) => if let Ask::SaveEditor(editor) = a {
+                            self.fm.ask = None;
+                            self.answer_editor_change(cx, editor, choice);
+                        },
+                        _ => {}
+                    }
+                    if lost { return false; }
+                }
                 Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
                     use crate::ui::confirm::SaveChoice;
                     let choice = match k.name {
@@ -886,7 +902,7 @@ impl Shell {
                     Some(crate::ui::confirm::Key::Answer(choice)) => self.ask_answer(cx, choice == crate::ui::confirm::Choice::Action),
                     _ => {}
                 },
-                Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
             }
             cx.request_redraw_all();
@@ -1118,7 +1134,7 @@ impl Shell {
         // unified row of another login or a shared account) are not moved there (Copy to account
         // copies them); a tag is a keyword and goes to each message's own account
         if matches!(target, MailDrop::Folder(_)) && ids.iter().any(|i| mail::foreign(i)) {
-            self.status = super::reader_actions::OTHER_ACCOUNT_FOLDER.into();
+            self.status = super::reader_actions::OTHER_ACCOUNT_FOLDER.as_warning();
             self.rx.last = "drop refused: another account".into();
             return;
         }
@@ -1126,7 +1142,7 @@ impl Shell {
         match mdnd::mail_drop_action(&target, &msgs) {
             Some((action, ids)) => { self.act(cx, ids, &action, true); }
             None => {
-                if let MailDrop::Folder(f) = &target { self.status = format!("Already in {}", self.tree.label(&Key::Folder(f.clone()))); }
+                if let MailDrop::Folder(f) = &target { self.status = format!("Already in {}", self.tree.label(&Key::Folder(f.clone()))).as_info(); }
             }
         }
     }

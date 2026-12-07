@@ -181,6 +181,9 @@ fn trash_subtree(s: &State) -> HashSet<String> {
     }
 }
 
+/// The keys of everything the trash holds, whatever the screen's filters hide.
+pub fn trashed_keys() -> Vec<String> { ST.with(|s| trashed_items(&s.borrow()).iter().map(|t| key(&t.0)).collect()) }
+
 /// What the trash holds: (item, its batch key if any, deleted at ms, the folder it came from).
 fn trashed_items(s: &State) -> Vec<(Value, Option<String>, Option<i64>, Option<String>)> {
     let Some(t) = trash_folder(s) else { return vec![] };

@@ -456,7 +456,7 @@ pub fn target_for(keep: bool, file_name: &str, parent: &str, boxes: &mut Vec<Val
 
 /// Import selected files on the caller's worker. Report message count and byte percentage.
 pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], keep_folders: bool,
-    cancel: &AtomicBool, mut progress: impl FnMut(usize, u64)) -> Result<String, String> {
+    cancel: &AtomicBool, mut progress: impl FnMut(usize, u64)) -> Result<(String, bool), String> {
     if !may_add(c, mailbox)? { return Err("You can't add messages to this folder.".into()); }
     let total_bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>().max(1);
     let (mut unreadable, mut too_big, mut done_bytes) = (0usize, 0usize, 0u64);
@@ -497,16 +497,17 @@ pub fn import_files(c: &Client, mailbox: &str, files: &[std::path::PathBuf], kee
         acc.errors.extend(o.errors);
     }
     if cancelled {
-        return Ok(format!("Import cancelled. {}", summary(acc.imported, acc.already,
-            acc.errors.len() + unreadable + too_big, acc.errors.first().map(String::as_str))));
+        let failed = acc.errors.len() + unreadable + too_big;
+        return Ok((format!("Import cancelled. {}", summary(acc.imported, acc.already, failed, acc.errors.first().map(String::as_str))), true));
     }
     if found.get() == 0 && unreadable + too_big == 0 && acc.errors.is_empty() {
-        return Ok("No messages found in those files.".into());
+        return Ok(("No messages found in those files.".into(), false));
     }
     if too_big > 0 { acc.errors.push("A file is too large to be one message.".into()); }
     let failed = acc.errors.len() + unreadable;
     let msg = summary(acc.imported, acc.already, failed, acc.errors.first().map(String::as_str));
-    Ok(msg)
+    // `true`: something was not imported
+    Ok((msg, failed > 0))
 }
 
 /// "Imported 12 messages", with what was skipped or went wrong when something was.

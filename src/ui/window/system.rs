@@ -125,7 +125,7 @@ impl Shell {
             let plans = match crate::retention::scan(&c, &prefs, now) {
                 Ok(p) => p,
                 Err(e) if e == crate::retention::CLOCK_REFUSED => {
-                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.status = e; cx.request_redraw_all(); } });
+                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.status = e.as_error(); cx.request_redraw_all(); } });
                     return;
                 }
                 Err(_) => return,
@@ -148,8 +148,8 @@ impl Shell {
             match res {
                 // nothing went (nothing due, or a passing reason): quiet
                 Ok(d) if d.deleted == 0 => return,
-                Ok(d) => { sh.status = crate::retention::said(&p, &d); sh.reload_folders(); sh.sync_list(); }
-                Err(e) => sh.status = format!("Old mail in {} could not be deleted: {e}", p.name),
+                Ok(d) => { sh.status = { let said = crate::retention::said(&p, &d); if d.stopped.is_some() { said.as_warning() } else { said.into() } }; sh.reload_folders(); sh.sync_list(); }
+                Err(e) => sh.status = format!("Old mail in {} could not be deleted: {e}", p.name).as_error(),
             }
             cx.request_redraw_all();
         });
@@ -174,7 +174,7 @@ impl Shell {
         let Some((account, label)) = self.retention_account() else { return };
         if crate::retention::consent().get(&crate::retention::consent_key(&account, role)) == Some(&days) { return; }
         if let Err(e) = crate::retention::set_consent(Some(&account), role, None) {
-            self.status = format!("Could not clear retention consent: {e}");
+            self.status = format!("Could not clear retention consent: {e}").as_error();
             return cx.request_redraw_all();
         }
         self.ask_retention(cx, account, label, role, days);
@@ -191,7 +191,7 @@ impl Shell {
         if let (Some(revision), Some(folder)) = (crate::retention::role_revision(), mail::role_id(role)) {
             self.ask_open(super::folder_menu::Ask::Retention { account, label, role: role.to_string(), folder, days, revision });
         } else {
-            self.status = "The folder for this role is not available yet. Try turning retention on again when it loads.".into();
+            self.status = "The folder for this role is not available yet. Try turning retention on again when it loads.".as_warning();
         }
         cx.request_redraw_all();
     }
@@ -201,7 +201,7 @@ impl Shell {
     pub(super) fn retention_answer(&mut self, cx: &mut Cx<'_, Msg>, account: String, role: String, folder: String, days: i64, revision: u64, yes: bool) {
         let name = crate::retention::name_of(&role);
         if !yes || self.retention_account().is_none_or(|(a, _)| a != account) {
-            self.status = format!("Nothing is deleted from {name}. Its note offers this again.");
+            self.status = format!("Nothing is deleted from {name}. Its note offers this again.").as_warning();
         } else {
             let confirm = move |role: &str| {
                 if crate::retention::days_for(&settings::Settings::load(), role) != days {
@@ -226,12 +226,12 @@ impl Shell {
                             sh.retention_at = None;
                             sh.retention_check();
                         }
-                        sh.status = result.map_or_else(|e| e, |_| status);
+                        sh.status = match result { Ok(_) => Status::success(status), Err(e) => Status::error(e) };
                         cx.request_redraw_all();
                     });
                 });
             } else {
-                self.status = confirm(&role).map_or_else(|e| e, |_| status);
+                self.status = match confirm(&role) { Ok(_) => Status::success(status), Err(e) => Status::error(e) };
             }
         }
         cx.request_redraw_all();
@@ -262,13 +262,13 @@ impl Shell {
             if let Some(Launch::Link(_)) = self.launches.front() {
                 if self.composer.is_some() { return; }
                 if !self.has_folders() {
-                    if self.signed_out() { self.status = "Sign in to open the link.".into(); }
+                    if self.signed_out() { self.status = "Sign in to open the link.".as_warning(); }
                     return;
                 }
             }
             #[cfg(target_os = "macos")]
             if matches!(self.launches.front(), Some(Launch::NativeNotification(..))) && !self.has_folders() {
-                if self.signed_out() { self.status = "Sign in to open the notification.".into(); }
+                if self.signed_out() { self.status = "Sign in to open the notification.".as_warning(); }
                 return;
             }
             match self.launches.pop_front() {
@@ -414,7 +414,7 @@ impl Shell {
             self.status = match action {
                 "archive" => "Not archived yet: press Archive to archive this message.",
                 _ => "Not deleted yet: press Delete to delete this message.",
-            }.into();
+            }.as_warning();
         }
         self.desk.note(format!("{action} asked in the window"));
     }
@@ -426,11 +426,11 @@ impl Shell {
         let other = "That message belongs to another account. Click the notification to switch to it.";
         match &self.session {
             Session::Live { client, .. } => {
-                if let Err(e) = desktop::mail_action(client, &r, button) { self.status = e.into(); return; }
+                if let Err(e) = desktop::mail_action(client, &r, button) { self.status = e.as_error(); return; }
             }
             Session::Demo { account } => {
                 let own = Some(self.demo_login(*account));
-                if r.account.is_some() && r.account != own { self.status = other.into(); return; }
+                if r.account.is_some() && r.account != own { self.status = other.as_warning(); return; }
             }
             // signed out: the buttons do nothing
             _ => return,
@@ -454,11 +454,11 @@ impl Shell {
                         Ok(()) => { mail::settle(&revert, true); sh.writes_ok(); sh.reload_folders(); sh.sync_list(); }
                         Err(e) => {
                             sh.write_failed(cx, &deltas, &revert, &e);
-                            sh.status = format!("Could not {}: {e}", plan.action);
+                            sh.status = format!("Could not {}: {e}", plan.action).as_error();
                             // the window may be closed: the failure is told where the button was
                             let how = crate::app::NewMailPrefs::of(&settings::Settings::load());
                             if how.enabled && !how.dnd {
-                                notify::show(notify::Note { id: "action:failed".into(), group: "mail:failed".into(), title: "mdmail".into(), body: sh.status.clone(),
+                                notify::show(notify::Note { id: "action:failed".into(), group: "mail:failed".into(), title: "mdmail".into(), body: sh.status.text().to_string(),
                                     context: String::new(), actions: vec![], sound: false, tone: Default::default() });
                             }
                         }
@@ -489,10 +489,10 @@ impl Shell {
         };
         match notify::plan_account(&r, &current, &signed_in) {
             notify::AccountPlan::Here => self.open_here(cx, r, false),
-            notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".into(),
+            notify::AccountPlan::Missing => self.status = "That message belongs to an account that is not signed in.".as_warning(),
             notify::AccountPlan::Switch(login) => match self.accounts.iter().position(|row| row.login.key == login) {
                 Some(i) => self.switch_account(cx, i, Some(r)),
-                None => self.status = "That message belongs to an account that is not signed in.".into(),
+                None => self.status = "That message belongs to an account that is not signed in.".as_warning(),
             },
         }
     }
@@ -553,7 +553,7 @@ impl Shell {
         let plan = notify::plan_mail_open(r, v, at);
         // the folder comes back whole: a tab goes back to All
         if let Some(f) = &plan.folder { self.tab = Tab::All; self.open_folder(cx, f); }
-        if let Some(n) = plan.notice { self.status = n.into(); }
+        if let Some(n) = plan.notice { self.status = n.as_info(); }
         if plan.open {
             // opened once its row is there, so it is marked read as a click would
             if mail::list_loading() { self.desk.open_when_listed = Some(r.id.clone()); } else { self.show_message(cx, &r.id); }
@@ -701,13 +701,13 @@ impl Shell {
         let target = reminder_target(login);
         if !missed.is_empty() {
             let rows = missed.iter().map(|d| reminders::missed_row(d).0).collect::<Vec<_>>().join(", ");
-            self.status = format!("{}: {rows}", desk::missed_title(missed.len()));
+            self.status = format!("{}: {rows}", desk::missed_title(missed.len())).into();
             self.note_centre(login, notices::Kind::Calendar, notices::Level::Info, &desk::missed_title(missed.len()), &rows, &target);
             if let Some(n) = desk::missed_note(missed, dnd) { notify::show(hide(n)); }
         }
         for d in show {
             let title = if d.title.is_empty() { "(no title)" } else { d.title.as_str() };
-            self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now));
+            self.status = format!("Reminder: {title} ({})", reminders::when_label(d, now)).into();
             self.note_centre(login, notices::Kind::Calendar, notices::Level::Info, title, &reminders::when_label(d, now), &target);
             if let Some(n) = desk::reminder_note(d, owner, dnd, sound, tone, now) { notify::show_reminder(hide(n), d); }
         }
@@ -752,16 +752,16 @@ impl Shell {
                 let found = self.runner_of(owner).is_some_and(|(_, r)| desk::snooze_reminder(Some(r), owner, key, mins, now_ms()));
                 if !demo && !found {
                     self.desk.note("reminder of another account: ignored");
-                    self.status = other.into();
+                    self.status = other.as_warning();
                     return;
                 }
-                self.status = format!("Reminder put off by {mins} minutes.");
+                self.status = format!("Reminder put off by {mins} minutes.").into();
                 self.reminder_tick(cx);
             }
             None => {
                 self.show_main(cx);
                 let Some((login, due)) = self.runner_of(owner).map(|(u, r)| (u, r.dismiss(key))) else {
-                    if demo { self.open_calendar(); } else { self.status = other.into(); }
+                    if demo { self.open_calendar(); } else { self.status = other.as_warning(); }
                     return;
                 };
                 match (login, due) {
@@ -769,7 +769,7 @@ impl Shell {
                     (None, None) => self.open_calendar(),
                     (Some(user), d) => {
                         let title = d.map(|d| if d.title.is_empty() { "(no title)".to_string() } else { d.title }).unwrap_or_default();
-                        self.status = format!("{title}: a reminder of {user}. Switch to that account to see it in its calendar.");
+                        self.status = format!("{title}: a reminder of {user}. Switch to that account to see it in its calendar.").into();
                     }
                 }
             }
@@ -802,7 +802,7 @@ impl Shell {
             self.toast_activated(cx, notify::Activation {
                 action: "open".into(), context: notify::inbox_context(&self.demo_login(index)),
             });
-            return Some(self.status.clone());
+            return Some(self.status.text().to_string());
         }
         Some(match (cmd, rest) {
             ("desk", _) => json!({

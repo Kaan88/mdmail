@@ -29,6 +29,8 @@ mod settings_view;
 mod all_mail_settings;
 mod system;
 mod tips;
+mod status;
+use status::{says, AsStatus, Status};
 mod toasts;
 mod undoing;
 mod folder_menu;
@@ -171,6 +173,8 @@ enum Target {
     RetryUndoSend(u64),
     /// The Undo link of a mail action's toast (its entry on the undo stack).
     UndoMail(u64),
+    /// The action link of the status line's toast (Retry).
+    StatusAction,
     /// The close button of a toast (its key).
     ToastClose(u64),
     /// A part of the list's head or selection bar.
@@ -307,7 +311,7 @@ pub struct Shell {
     /// The automation asked the background window to blink its caret (`caret-blink on`).
     caret_blink_bg: bool,
     shots: Vec<(PathBuf, Sender<String>)>,
-    status: String,
+    status: status::Status,
     file_drop: file_drop::DropUi,
     /// The status line's text as toasts (`window/toasts.rs`).
     toasts: toasts::Toasts,
@@ -466,7 +470,7 @@ enum OpenMode { Activate, LayoutPreview }
 impl Shell {
     pub(crate) fn oauth_storage_warning(&mut self, cx: &mut Cx<'_, Msg>, key: &str, warning: &str) {
         if self.accounts.iter().any(|account| account.login.key == key) {
-            self.status = warning.into();
+            self.status = warning.as_warning();
             cx.request_redraw_all();
         }
     }
@@ -541,7 +545,7 @@ impl Shell {
             blink: None,
             caret_blink_bg: false,
             shots: Vec::new(),
-            status: String::new(),
+            status: status::Status::empty(),
             file_drop: file_drop::DropUi::default(),
             toasts: toasts::Toasts::new(),
             tips: tips::Tips::default(),
@@ -906,7 +910,7 @@ impl Shell {
         let (card, cancel) = self.transition_card(cx.size());
         super::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
-        let label = if self.switching { self.switch_status.as_str() } else { self.status.as_str() };
+        let label = if self.switching { self.switch_status.as_str() } else { self.status.text() };
         p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), label, pal.text);
         if self.switching {
             button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look::default());
@@ -936,11 +940,11 @@ impl Shell {
             self.sign_in_needed(cx, message);
         } else if self.ov.adding {
             self.add_account_back(cx);
-            self.status = message;
+            self.status = message.as_info();
         } else if matches!(self.session, Session::SignIn(_)) {
             self.signin.landed(Err(message));
         } else {
-            self.status = message;
+            self.status = message.as_info();
         }
         self.drain_launches(cx);
         cx.request_redraw_all();
@@ -962,7 +966,7 @@ impl Shell {
                     app::Startup::NeedsAttention => {
                         sh.sign_in_needed(cx, "A saved account needs attention.".into());
                         sh.manage_accounts(cx);
-                        if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) { sh.status = note; }
+                        if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) { sh.status = note.as_info(); }
                     }
                     app::Startup::Unreadable(msg) => {
                         let msg = crate::fresh_start::take_notice(&crate::config_dir()).map_or_else(|| msg.clone(), |note| format!("{msg}\n{note}"));
@@ -995,7 +999,7 @@ impl Shell {
                 sh.finish_account_transition();
                 if let Some(index) = index {
                     if sh.demo_switch_error(index) {
-                        sh.status = format!("Couldn't open {}: Mailbox/get failed (fixture)", account.name);
+                        sh.status = says::open_failed(&account.name, "Mailbox/get failed (fixture)");
                         cx.request_redraw_all();
                         return;
                     }
@@ -1021,7 +1025,7 @@ impl Shell {
                 post::hop(move |sh, cx| {
                     if !app::is_attempt(gen) { return; }
                     sh.finish_account_transition();
-                    sh.status = format!("{} needs to sign in again. Open Manage accounts.", account.name);
+                    sh.status = says::sign_in_again(&account.name);
                     cx.request_redraw_all();
                 });
             }
@@ -1068,6 +1072,8 @@ impl Shell {
     /// may be saved or sent through another).
     fn drop_composer(&mut self, cx: &mut Cx<'_, Msg>) {
         self.flush_calendar_task(cx);
+        // a Retry belongs to the account it was said in
+        if self.status.action().is_some() { self.status.clear(); }
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if let Some(mut c) = self.composer.take() {
@@ -1220,7 +1226,7 @@ impl Shell {
     fn restore_rejected_editors(&mut self, login: &str) -> Option<RailItem> {
         let Some(saved) = self.rejected_editors.remove(login) else {
             if !self.rejected_editors.is_empty() {
-                self.status = "Unsaved contact or event changes are waiting in the original account.".into();
+                self.status = "Unsaved contact or event changes are waiting in the original account.".as_warning();
             }
             return None;
         };
@@ -1250,7 +1256,7 @@ impl Shell {
 
     fn end_rejected_session(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.write_open_composer_recovery() {
-            self.status = format!("The server turned the saved sign-in down. {}", crate::recovery::WRITE_FAILED);
+            self.status = format!("The server turned the saved sign-in down. {}", crate::recovery::WRITE_FAILED).as_error();
             return cx.request_redraw_all();
         }
         self.suspend_rejected_editors();
@@ -1279,16 +1285,16 @@ impl Shell {
                 // the wipe and the keychain take a while: a worker does them, the UI thread hears
                 if self.signing_out { return; }
                 self.signing_out = true;
-                self.status = "Signing out\u{2026}".into();
+                self.status = "Signing out\u{2026}".as_info();
                 let (st, srv) = (self.shared.clone(), self.srv.clone());
                 std::thread::spawn(move || {
                     let out = app::sign_out(&st, &srv, Some(&login));
                     post::hop(move |sh, cx| {
                         sh.signing_out = false;
                         match out {
-                            Some(status) if sh.shared.lock().unwrap_or_else(|e| e.into_inner()).is_some() => sh.status = status,
+                            Some(status) if sh.shared.lock().unwrap_or_else(|e| e.into_inner()).is_some() => sh.status = status.as_warning(),
                             Some(status) => sh.sign_in_needed(cx, status),
-                            None => sh.status = "The sign-out did not apply: the session changed meanwhile.".into(),
+                            None => sh.status = "The sign-out did not apply: the session changed meanwhile.".as_warning(),
                         }
                         cx.request_redraw_all();
                     });
@@ -1336,7 +1342,7 @@ impl Shell {
         };
         let label = crate::restore::who(user, server);
         let Some(gen) = self.begin_account_transition(cx, format!("Switching to {label}…")) else {
-            self.signin.landed(Err(self.status.clone()));
+            self.signin.landed(Err(self.status.text().to_string()));
             return;
         };
         if self.demo {
@@ -1390,7 +1396,7 @@ impl Shell {
                         let message = format!("Couldn't open {label}: {error}");
                         if sh.ov.adding {
                             sh.add_account_back(cx);
-                            sh.status = message;
+                            sh.status = message.as_error();
                         } else {
                             sh.signin.landed_for(id, Err(message));
                         }
@@ -1446,7 +1452,7 @@ impl Shell {
         crate::unified::set_active(client.clone());
         crate::settings_sync::begin(client.clone());
         crate::device_sync::active(Some(client.clone()));
-        if let Some(notice) = s.notice { self.status = notice; }
+        if let Some(notice) = s.notice { self.status = notice.as_warning(); }
         self.pim_reconnect_pending.clear();
         self.load_sender_identities();
         self.contacts_load(false);
@@ -1651,7 +1657,7 @@ impl Shell {
             mail::MoreLanded::Rebuild => self.list_changed(cx),
         }
         if let Some(error) = error {
-            self.status = error;
+            self.status = error.as_error();
             cx.request_redraw_all();
         }
     }
@@ -2030,7 +2036,7 @@ impl Shell {
         let revision = self.rx.cards.read_pending(id).then(|| self.reader.guard.revision());
         if let Some(error) = self.shared_action_error(&[id.to_string()], "read", self.open.as_deref().unwrap_or(mail::CONV)) {
             self.restore_failed_card_read(id, revision);
-            if revision.is_some() { self.status = error.into(); cx.request_redraw_all(); }
+            if revision.is_some() { self.status = error.as_warning(); cx.request_redraw_all(); }
             return;
         }
         // the folder counts follow at once (they did not before U5)
@@ -2063,7 +2069,7 @@ impl Shell {
                         Err(e) => {
                             sh.write_failed(cx, &deltas, &revert, &e);
                             sh.restore_failed_card_read(&marked_id, revision);
-                            sh.status = format!("Could not mark the message read: {e}");
+                            sh.status = format!("Could not mark the message read: {e}").as_error();
                         }
                     }
                     cx.request_redraw_all();
@@ -2502,7 +2508,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::StatusAction | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -2749,6 +2755,7 @@ impl Shell {
             Target::Undo => { self.undo_send(cx); }
             Target::RetryUndoSend(key) => self.retry_undo_send(cx, key),
             Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
+            Target::StatusAction => self.run_status_action(cx),
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => {
@@ -3512,7 +3519,7 @@ impl Shell {
                 match sub {
                     "open" => { let ids = self.targets(false); self.open_tag_new(cx, ids, false); format!("tagnew open ({})", self.rx.tag_new.as_ref().map_or(0, |t| t.ids.len())) }
                     "name" => { if let Some(t) = self.rx.tag_new.as_mut() { t.field.set_text(arg); } format!("name {arg}") }
-                    "create" => { self.tag_new_create(cx); self.status.clone() }
+                    "create" => { self.tag_new_create(cx); self.status.text().to_string() }
                     "cancel" => { self.tag_new_close(cx); "ok".into() }
                     _ => "usage: tagnew open|name TEXT|create|cancel".into(),
                 }
@@ -3746,7 +3753,7 @@ impl Shell {
             "switching": self.switching.then_some(self.switch_status.as_str()),
             "pending_launches": self.launches.len(),
             "contacts_loading": self.contacts.loading,
-            "status": match &self.session { Session::SignIn(s) if self.status.is_empty() => s.clone(), _ => self.status.clone() },
+            "status": match &self.session { Session::SignIn(s) if self.status.is_empty() => s.clone(), _ => self.status.text().to_string() },
             "size": [w, h],
             "scale": cx.scale(),
             "dark": self.dark(),
@@ -4552,7 +4559,7 @@ fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, la
             let app::RestoreFailure { message, attention, retry } = failure;
             sh.finish_account_transition();
             if let Some(label) = &label {
-                sh.status = format!("Couldn't open {label}: {message}");
+                sh.status = says::open_failed(&label, &message);
             } else {
                 if retry { app::restore_retry_for(v.clone()); }
                 let note = crate::fresh_start::take_notice(&crate::config_dir());
@@ -4569,8 +4576,8 @@ fn restore_worker(v: Value, source: Option<crate::secrets::Source>, gen: u64, la
             Ok((session, load, saved)) => {
                 sh.commit_account_view(cx, session, load, saved);
                 if let Some(note) = crate::fresh_start::take_notice(&crate::config_dir()) {
-                    if sh.status.is_empty() { sh.status = note; }
-                    else { sh.status.push_str(&format!(" {note}")); }
+                    if sh.status.is_empty() { sh.status = note.as_info(); }
+                    else { sh.status.append(&format!(" {note}")); }
                 }
             }
             Err(failure) => fail(sh, cx, failure),
@@ -4623,7 +4630,7 @@ impl App for Shell {
                 vec![cancel]
             } else { Vec::new() };
             let focused = children.first().copied().unwrap_or(root);
-            let title = if self.switching { &self.switch_status } else { &self.status };
+            let title = if self.switching { self.switch_status.as_str() } else { self.status.text() };
             tree.add(root, a11y::window(title, cx.scale(), children));
             return focused;
         }

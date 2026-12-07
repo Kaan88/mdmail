@@ -8,6 +8,7 @@
 //! an Undo link too ("3 messages archived · Undo", the mockups' "Moved to Archive"), for its own
 //! entry on the undo stack (`window/undoing.rs`), and only the newest such toast stays up.
 use super::*;
+use super::status::{Status, StatusAction, StatusKind};
 use mdshared_ui::anim::Animator;
 use mdshared_ui::overlay::{toast_stack, toast_stack_new, RichToast, Toast, ToastHit};
 use mdshared_ui::slider;
@@ -60,6 +61,8 @@ pub(super) struct Toasts {
     hits: Vec<(u64, RichToast)>,
     /// The status line's toast has no end time (Notification duration "Until I close them").
     endless: bool,
+    /// The status line's toast has an action link.
+    actioned: bool,
     /// The status line just set is a mail action's: its undo entry and the toast's glyph.
     undo_next: Option<(u64, &'static str)>,
     /// The mail action toasts up: (toast key, undo entry).
@@ -70,15 +73,17 @@ pub(super) struct Toasts {
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None }
+        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None }
     }
 
     /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
     /// was cleared or when it had no end time (it would stay for good under the new one); else it
     /// keeps its time. `endless`: the new toast has no end time.
     fn status_changed(&mut self, next: Option<(Toast, Option<Instant>)>, endless: bool) {
+        // a toast with an action link goes when something else is said: its link would answer the wrong line
+        let actioned = std::mem::take(&mut self.actioned);
         if let Some(k) = self.key.take() {
-            if next.is_none() || self.endless { self.stack.hide(k); }
+            if next.is_none() || self.endless || actioned { self.stack.hide(k); }
         }
         self.endless = false;
         if let Some((toast, until)) = next {
@@ -112,18 +117,17 @@ const WARN: &str = "M8 2.2l6.2 10.9a.6 .6 0 0 1-.5 .9H2.3a.6 .6 0 0 1-.5-.9zM8 6
 
 /// A status line's toast: the sending toast with its Undo link and seconds left (`undo`), else
 /// the text with a check or a warning, and a close button when `closable`.
-fn status_toast_of(text: &str, undo: Option<u32>, err: bool, closable: bool) -> Toast {
-    let t = Toast::new(text.to_string());
+fn status_toast_of(status: &Status, undo: Option<u32>, closable: bool) -> Toast {
+    let t = Toast::new(status.text().to_string());
     if let Some(secs) = undo { return t.glyph(crate::ui::icons::SEND).action("Undo").countdown(Some(secs)); }
-    t.glyph(if err { WARN } else { crate::ui::icons::CHECK_CIRCLE }).closable(closable)
+    let glyph = match status.kind() {
+        StatusKind::Info => crate::ui::icons::INFO,
+        StatusKind::Success => crate::ui::icons::CHECK_CIRCLE,
+        StatusKind::Warning | StatusKind::Error => WARN,
+    };
+    let t = t.glyph(glyph).closable(closable);
+    match status.action() { Some(a) => t.action(a.label()), None => t }
 }
-
-/// Whether a status line says something went wrong (the words the shell's messages use).
-fn is_error(text: &str) -> bool {
-    ["Could not", "could not", "No answer", "not available", "did not", "Nothing saved", "failed", "Failed", "error", "Error", "refused", "Send or close", "cannot be dropped"]
-        .iter().any(|w| text.contains(w))
-}
-
 impl Shell {
     /// Tells the stack of a change of the status line, counts the Undo toast down, ticks the stack
     /// and asks for a wake when the next toast is due to go.
@@ -136,20 +140,20 @@ impl Shell {
         self.toasts.undo_keys.retain(|(k, _)| stack.current().any(|(c, _)| c == *k));
         // the same words again ("Message archived" twice) are a new action: a new toast
         if self.status != self.toasts.seen || mail_undo.is_some() {
-            self.toasts.seen = self.status.clone();
+            self.toasts.seen = self.status.text().to_string();
             // an Undo toast does not stay when something else is said
             if !undo { self.hide_undo_toast(); }
             if let (Some((seq, glyph)), false) = (mail_undo, self.status.is_empty()) {
                 // one mail Undo toast at a time: the newest (Ctrl+Z still reaches the older ones);
                 // it keeps its own 8 s whatever Notification duration says
                 for (k, _) in std::mem::take(&mut self.toasts.undo_keys) { self.toasts.stack.hide(k); }
-                let toast = Toast::new(self.status.clone()).glyph(glyph).action("Undo").closable(true);
+                let toast = Toast::new(self.status.text().to_string()).glyph(glyph).action("Undo").closable(true);
                 self.toasts.status_changed(Some((toast, Some(now + UNDO_SHOWS))), false);
                 if let Some(k) = self.toasts.key { self.toasts.undo_keys.push((k, seq)); }
             } else {
                 // the line was cleared (Escape): its toast goes; said again: the old one keeps its
                 // time, or goes when it had none
-                let err = is_error(&self.status);
+                let err = self.status.is_problem();
                 let next = (!self.status.is_empty()).then(|| {
                     let secs = crate::a11y::toast_secs(&settings::Settings::load().prefs);
                     let until = if undo { None } else { toast_shows(secs, err).map(|d| now + d) };
@@ -160,6 +164,7 @@ impl Shell {
                 // an ordinary toast with no end time gives way to the next line
                 let endless = !err && next.as_ref().is_some_and(|(_, until)| !undo && until.is_none());
                 self.toasts.status_changed(next, endless);
+                self.toasts.actioned = self.status.action().is_some() && self.toasts.key.is_some();
             }
         } else if undo {
             // the countdown moves in place
@@ -198,7 +203,7 @@ impl Shell {
     /// The toast for the status line now; `closable` gives it a close button (a problem, or a
     /// toast with no end time).
     fn status_toast(&self, undo: bool, closable: bool) -> Toast {
-        status_toast_of(&self.status, undo.then(|| self.undo.as_ref().map(|u| u.until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32).unwrap_or(0)), is_error(&self.status), closable)
+        status_toast_of(&self.status, undo.then(|| self.undo.as_ref().map(|u| u.until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32).unwrap_or(0)), closable)
     }
 
     /// The Undo toast goes when its offer is over.
@@ -228,6 +233,7 @@ impl Shell {
             Some(Target::RetryUndoSend(submission)) => self.toasts.send_restore_toast
                 .filter(|(id, _)| *id == submission).map(|(_, key)| (key, ToastHit::Action)),
             Some(Target::UndoMail(seq)) => self.toasts.undo_key(seq).map(|k| (k, ToastHit::Action)),
+            Some(Target::StatusAction) => self.toasts.key.map(|k| (k, ToastHit::Action)),
             Some(Target::ToastClose(k)) => Some((k, ToastHit::Close)),
             _ => None,
         };
@@ -279,6 +285,7 @@ impl Shell {
                     if let Some((id, _)) = self.toasts.send_restore_toast.filter(|(_, toast)| toast == key) {
                         return Some(Target::RetryUndoSend(id));
                     }
+                    if Some(*key) == self.toasts.key && self.status.action().is_some() { return Some(Target::StatusAction); }
                     if let Some((_, seq)) = self.toasts.undo_keys.iter().find(|(toast, _)| toast == key) {
                         return Some(Target::UndoMail(*seq));
                     }
@@ -288,6 +295,37 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// The status toast's action link was pressed: its line goes and the action runs again (the
+    /// run says its own line).
+    pub(super) fn run_status_action(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(action) = self.status.action().cloned() else { return };
+        // its toast goes with its line: a new try says its own
+        match self.toasts.key { Some(k) => self.close_toast(k), None => self.status.clear() }
+        match action {
+            StatusAction::RetryMail(r) => {
+                if !self.retry_belongs_here(&r) {
+                    self.status = Status::warning("Switch back to that account to try again.");
+                    return cx.request_redraw_all();
+                }
+                self.act_in(cx, r.ids, &r.action, &r.folder, r.confirmed, r.expanded);
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// The login of the account on screen ("" when none is live): what a Retry belongs to.
+    pub(super) fn retry_login(&self) -> String {
+        match &self.session { Session::Live { client, .. } => client.login_key().to_owned(), _ => String::new() }
+    }
+
+    /// Whether Retry may run `r`: its rows belong to the account on screen.
+    pub(super) fn retry_belongs_here(&self, r: &super::status::MailRetry) -> bool { r.login == self.retry_login() }
+
+    /// A mail action to offer again from a failure, for the account on screen.
+    pub(super) fn mail_retry(&self, ids: Vec<String>, action: &str, folder: &str, expanded: bool, confirmed: bool) -> super::status::MailRetry {
+        super::status::MailRetry { ids, action: action.to_string(), expanded, folder: folder.to_string(), confirmed, login: self.retry_login() }
     }
 
     /// The close button of toast `key`.
@@ -330,7 +368,7 @@ impl Shell {
     }
 
     pub(super) fn toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::ToastClose(_));
+        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::StatusAction | Target::ToastClose(_));
         let pressed = self.pressed.filter(|&t| toast_target(t));
         match *event {
             Event::Press { x, y, button: Button::Left, .. } => {
@@ -446,15 +484,15 @@ mod tests {
         let show = |t: &mut Toasts, text: &str| {
             let until = toast_shows(0, false).map(|d| now + d);
             assert!(until.is_none());
-            t.status_changed(Some((status_toast_of(text, None, false, until.is_none()), until)), until.is_none());
+            t.status_changed(Some((status_toast_of(&Status::from(text), None, until.is_none()), until)), until.is_none());
         };
         show(&mut t, "Saving\u{2026}");
         show(&mut t, "Saved.");
         t.stack.tick(now + Duration::from_secs(5));
         let shown: Vec<&Toast> = t.stack.current().map(|(_, x)| x).collect();
         assert_eq!(shown.len(), 1, "the toast of Saving… went when Saved. replaced it");
-        assert_eq!(shown[0], &status_toast_of("Saved.", None, false, true));
-        assert_ne!(shown[0], &status_toast_of("Saved.", None, false, false), "it has its close button");
+        assert_eq!(shown[0], &status_toast_of(&Status::from("Saved."), None, true));
+        assert_ne!(shown[0], &status_toast_of(&Status::from("Saved."), None, false), "it has its close button");
         // with an end time an ordinary toast keeps it and has no close button; a problem stays 12 s at least
         assert_eq!(toast_shows(5, false), Some(Duration::from_secs(5)));
         assert_eq!(toast_shows(5, true), Some(TOAST_ERROR_SHOWS));
@@ -463,7 +501,7 @@ mod tests {
         t.status_changed(None, false);
         assert_eq!(t.stack.current().count(), 0);
         // a problem with no end time is kept when the next line comes (endless is false for it)
-        let err = status_toast_of("Could not save", None, true, true);
+        let err = status_toast_of(&Status::error("Could not save"), None, true);
         t.status_changed(Some((err.clone(), toast_shows(0, true).map(|d| now + d))), false);
         show(&mut t, "Saved.");
         t.stack.tick(now + Duration::from_secs(5));
@@ -472,11 +510,74 @@ mod tests {
         assert_eq!(texts, ["Could not save", "Saved."]);
     }
 
+fn mail_retry(ids: Vec<String>, action: &str, expanded: bool) -> super::super::status::MailRetry {        super::super::status::MailRetry { ids, action: action.into(), expanded, folder: String::new(), confirmed: true, login: "a@example.test".into() }    }
+    /// Every failure T2 names renders as a warning (a problem with the warning glyph), whatever its words.
+    #[test]
+    fn each_listed_failure_wears_the_warning_glyph() {
+        use super::super::status::says;
+        let ids = vec!["a".to_string()];
+        let cases = [
+            says::file_open_failed("report.pdf", "the server said no"),
+            says::open_failed("Work", "Mailbox/get failed"),
+            says::mail_write_failed(super::super::reader_actions::not_connected("bob@example.test"), mail_retry(ids.clone(), "archive", false)),
+            says::mail_rows_failed(true, 3, "a: refused", mail_retry(ids.clone(), "delete", false)),
+            says::mail_rows_failed(false, 3, "a: refused", mail_retry(ids.clone(), "move", false)),
+            says::sign_in_again("Work"),
+            says::mail_write_failed("Could not archive: offline".into(), mail_retry(ids, "archive", false)),
+            Status::error("Could not save task notes: offline"),
+        ];
+        for s in cases {
+            assert!(s.is_problem(), "{}", s.text());
+            let warn = Status::warning(s.text().to_string());
+            let warn = match s.action() { Some(a) => warn.with_action(a.clone()), None => warn };
+            assert_eq!(status_toast_of(&s, None, true), status_toast_of(&warn, None, true), "{}", s.text());
+            assert_ne!(status_toast_of(&s, None, true), status_toast_of(&Status::success(s.text().to_string()), None, true), "{}", s.text());
+        }
+    }
+
+    #[test]
+    fn mail_write_failures_offer_retry_and_skipped_ones_are_a_warning() {
+        use super::super::status::says;
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let s = says::mail_write_failed("Could not archive: offline".into(), mail_retry(ids.clone(), "archive", true));
+        assert_eq!(s.kind(), StatusKind::Error);
+        assert_eq!(s.action(), Some(&StatusAction::RetryMail(mail_retry(ids.clone(), "archive", true))));
+        assert_eq!(s.action().map(StatusAction::label), Some("Retry"));
+        let skipped = says::mail_rows_failed(true, 3, "", mail_retry(ids.clone(), "delete", false));
+        assert_eq!(skipped.kind(), StatusKind::Warning);
+        assert!(skipped.contains("2 of 3 messages were skipped"));
+        assert!(skipped.action().is_some());
+        assert_eq!(says::mail_rows_failed(false, 3, "", mail_retry(ids, "move", false)).kind(), StatusKind::Error);
+        assert_eq!(says::sign_in_again("Work").kind(), StatusKind::Warning);
+    }
+
+    #[test]
+    fn a_retry_does_not_run_for_another_account_and_its_toast_goes_when_something_else_is_said() {
+        let shell = Shell::new(true);
+        let mut r = mail_retry(vec!["a".into()], "archive", false);
+        r.login = "bob@example.test".into();
+        assert!(!shell.retry_belongs_here(&r), "bare ids of one account must not act on another");
+        r.login = shell.retry_login();
+        assert!(shell.retry_belongs_here(&r));
+        // an actioned toast does not stay under another line: its link would answer the wrong thing
+        let now = Instant::now();
+        let mut t = Toasts::new();
+        let failed = Status::error("Could not archive").with_action(StatusAction::RetryMail(mail_retry(vec!["a".into()], "archive", false)));
+        t.status_changed(Some((status_toast_of(&failed, None, true), None)), false);
+        t.actioned = true;
+        t.status_changed(Some((status_toast_of(&Status::from("Saved."), None, true), None)), false);
+        t.stack.tick(now + Duration::from_secs(5));
+        let texts: Vec<&str> = t.stack.current().map(|(_, x)| x.text()).collect();
+        assert_eq!(texts, ["Saved."]);
+    }
+
     #[test]
     fn errors_are_told_from_the_rest() {
-        assert!(is_error("Could not load the list: timeout"));
-        assert!(is_error("Switching to another saved account is not available while mail is moving."));
-        assert!(!is_error("Message sent."));
-        assert!(!is_error("Event saved to Work"));
+        let toast = |s: Status| status_toast_of(&s, None, true);
+        assert_eq!(toast(Status::warning("x")), toast(Status::error("x")), "both wear the warning glyph");
+        assert_ne!(toast(Status::warning("x")), toast(Status::success("x")));
+        assert_ne!(toast(Status::info("x")), toast(Status::success("x")));
+        let retry = StatusAction::RetryMail(mail_retry(vec!["a".into()], "archive", false));
+        assert_ne!(toast(Status::error("x").with_action(retry)), toast(Status::error("x")), "Retry is on the toast");
     }
 }

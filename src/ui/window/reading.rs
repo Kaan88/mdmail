@@ -13,6 +13,7 @@ use crate::ui::actions::{self, Do, Draft, Kind, RiskyAsk, RiskyPress, ThumbGuard
 use crate::ui::reader_pane::{BannerView, Part};
 use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use crate::reader::{Banner, Step};
+use crate::ui::press::Pressed;
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
 
@@ -112,6 +113,10 @@ impl WebCover {
     }
 }
 
+/// The buttons of the "Open anyway?" question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskyHit { Cancel, Open }
+
 /// The reader's U5 state in the window.
 #[derive(Default)]
 pub struct Rx {
@@ -178,6 +183,10 @@ pub struct Rx {
     pub place: Option<Place>,
     /// "Open anyway?" about a risky attachment, while it is up.
     pub risky: Option<RiskyAsk>,
+    /// The risky question's button a press is on, until the release.
+    pub risky_press: crate::ui::press::Press<RiskyHit>,
+    /// The composer placeholder's Close (or the dimmed window), armed by a press.
+    pub draft_press: crate::ui::press::Press<()>,
     /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
     /// a real message's body parts, so a delivered mail can be shown in the demo window.
     pub demo_body: Option<Value>,
@@ -308,7 +317,7 @@ impl Shell {
         match webview::link_action(url, off) {
             LinkAct::Browser(u) if self.demo => {
                 self.rx.links.push(format!("browser {u}"));
-                self.status = format!("Demo: this would open in the browser: {u}");
+                self.status = format!("Demo: this would open in the browser: {u}").into();
             }
             LinkAct::Browser(u) => { self.rx.links.push(format!("browser {u}")); crate::oauth::open_browser(&u); }
             LinkAct::Compose(u) => {
@@ -318,7 +327,7 @@ impl Shell {
             LinkAct::Calendar(u) => self.choose_protocol(cx, u),
             LinkAct::Refuse => {
                 self.rx.links.push(format!("refused {url}"));
-                if off { self.status = "The links of this message are turned off.".into(); }
+                if off { self.status = "The links of this message are turned off.".as_warning(); }
             }
         }
         cx.request_redraw_all();
@@ -326,7 +335,7 @@ impl Shell {
 
     pub(super) fn follow_assistant_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str, off: bool) {
         self.follow_link_with(cx, url, off);
-        if off { self.status = "Links are off because this chat read flagged mail.".into(); }
+        if off { self.status = "Links are off because this chat read flagged mail.".as_warning(); }
     }
 
     /// Shows the open body (`main.rs current_page`: sanitised, its CSP, remote content by the
@@ -762,11 +771,11 @@ impl Shell {
                 if crate::allow_images_now() { self.show_page(); }
                 self.rx.closed.insert("images".into());
                 if self.demo {
-                    self.status = format!("Demo: images from {from} would load from now on (not remembered).");
+                    self.status = format!("Demo: images from {from} would load from now on (not remembered).").into();
                 } else {
                     let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                     let on = crate::trustbook::setting_on(&settings::snapshot());
-                    let done: crate::trustbook::Finished = Arc::new(|msg: Option<String>| { post::hop(move |sh, cx| { if let Some(t) = msg { sh.status = t; } cx.request_redraw_all(); }); });
+                    let done: crate::trustbook::Finished = Arc::new(|msg: Option<Result<String, String>>| { post::hop(move |sh, cx| { if let Some(t) = msg { sh.status = match t { Ok(t) => Status::success(t), Err(t) => Status::warning(t) }; } cx.request_redraw_all(); }); });
                     crate::trustbook::trust_sender(done, c, from, on);
                 }
             }
@@ -777,11 +786,11 @@ impl Shell {
             ("unsub", "confirm") => self.unsubscribe(cx, &id),
             ("mdn", "send") => self.on_server(&id, Banner::Receipt, "Read receipt sent.", |login, owner, m| crate::mdn::send(login, owner, m, false)),
             ("mdn", "ignore") => crate::reader::ignore_receipt(),
-            ("source", "copy") => { self.status = if crate::platform::copy_text(&crate::reader::source_text()) { "Source copied.".into() } else { "Could not copy source.".into() }; }
+            ("source", "copy") => { self.status = if crate::platform::copy_text(&crate::reader::source_text()) { "Source copied.".into() } else { "Could not copy source.".as_error() }; }
             ("source", "save") => self.save_eml(cx),
             ("source", "close") => { self.close_reader_source(cx); }
             ("trunc", "full") => self.load_full(cx, &id),
-            _ => self.status = format!("{label}: not available here."),
+            _ => self.status = format!("{label}: not available here.").as_warning(),
         }
         self.refresh_banners();
         cx.request_redraw_all();
@@ -798,7 +807,7 @@ impl Shell {
         let Session::Live { .. } = &self.session else {
             crate::reader::set_banner_step(id, b, Step::Done(format!("{done} (Demo: nothing was sent.)")));
             // a finished unsubscribe is said as a toast: its banner is gone
-            if matches!(b, Banner::Unsubscribe) { self.status = format!("{done} (Demo: nothing was sent.)"); }
+            if matches!(b, Banner::Unsubscribe) { self.status = format!("{done} (Demo: nothing was sent.)").into(); }
             self.rx.last.push_str(" (demo)");
             return;
         };
@@ -816,7 +825,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if receipt_owner.is_some_and(|scope| sh.row_client(&id).is_none_or(|client| client.state_key() != scope)) { return; }
                 let ok = res.is_ok();
-                if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone(); }
+                if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone().into(); }
                 let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
                 let open = crate::reader::set_banner_step(&id, b, s);
                 if open { sh.refresh_banners(); cx.request_redraw_all(); }
@@ -920,7 +929,7 @@ impl Shell {
         for row in partial {
             let id = row["id"].as_str().unwrap_or("").to_string();
             let Some(c) = self.row_client(&id) else {
-                self.status = "That conversation's account is no longer connected.".into();
+                self.status = "That conversation's account is no longer connected.".as_warning();
                 cx.request_redraw_all();
                 return true;
             };
@@ -928,7 +937,7 @@ impl Shell {
             let filter = row.get("__conversationFilter").cloned().unwrap_or_else(|| list_filter.clone());
             jobs.push((id, thread, filter, c));
         }
-        self.status = "Checking conversation members…".into();
+        self.status = "Checking conversation members…".as_info();
         cx.request_redraw_all();
         std::thread::spawn(move || {
             let result = jobs.into_iter().map(|(id, thread, filter, c)| {
@@ -956,7 +965,7 @@ impl Shell {
                     }
                     Err(error) => error,
                 };
-                sh.status = error;
+                sh.status = error.as_error();
                 cx.request_redraw_all();
             });
         });
@@ -1026,7 +1035,7 @@ impl Shell {
             else if confirmed { action.to_string() } else { mail::resolve_toggle(&ids, action) };
         let ids = if from_rows { mail::action_ids(&ids) } else { ids };
         if let Some(error) = self.resolved_shared_action_error(&ids, &action, folder) {
-            self.status = error.into();
+            self.status = error.as_warning();
             cx.request_redraw_all();
             return false;
         }
@@ -1038,7 +1047,8 @@ impl Shell {
         let action = match self.write_plan(&ids, &action) {
             Ok(a) => a,
             Err(why) => {
-                self.status = why;
+                self.status = if why == super::reader_actions::OTHER_ACCOUNT_FOLDER { Status::error(why) }
+                    else { says::mail_write_failed(why, self.mail_retry(ids.clone(), &asked, folder, expanded, false)) };
                 cx.request_redraw_all();
                 return false;
             }
@@ -1088,7 +1098,7 @@ impl Shell {
             }
             // one undo (and one toast) for the whole selection
             let seq = self.record_undo(undo);
-            for (p, g) in planned { self.applied(cx, p, &g, seq); }
+            for (p, g) in planned { self.applied(cx, p, &g, &folder, seq); }
             cx.request_redraw_all();
             return true;
         }
@@ -1098,7 +1108,7 @@ impl Shell {
         }
         self.status.clear();
         let seq = self.record_undo(p.undo.take());
-        self.applied(cx, p, &ids, seq);
+        self.applied(cx, p, &ids, &folder, seq);
         cx.request_redraw_all();
         true
     }
@@ -1107,7 +1117,7 @@ impl Shell {
     /// entry on the undo stack, forgotten when the write fails (the rows are back already).
     /// True when the write was sent (queued); false: nothing went out, the rows are back and the
     /// status says why.
-    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], seq: Option<u64>) -> bool {
+    pub(super) fn applied(&mut self, cx: &mut Cx<'_, Msg>, p: actions::Planned, ids: &[String], folder: &str, seq: Option<u64>) -> bool {
         self.rx.last = format!("{} {} ok", p.plan.action, ids.join(","));
         self.after_local(cx, &p.plan);
         let Session::Live { client } = &self.session else {
@@ -1122,6 +1132,9 @@ impl Shell {
         // the server as they were made, and a mark-read on opening goes first
         let (c, deltas, revert, group) = (session.clone(), p.deltas.clone(), p.revert.clone(), ids.to_vec());
         let count_changes = p.count_changes;
+        let (retry_action, retry_expanded) = (p.plan.action.clone(), p.plan.expanded);
+        // Retry acts from the folder the action ran from, not the one on screen when the server answers
+        let retry_folder = folder.to_string();
         let queued = super::reader_actions::queue_mail(crate::writeq::global(), &session, &user, ids, p.plan, super::reader_actions::pool_login, move |plan, res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
@@ -1144,18 +1157,14 @@ impl Shell {
                             sh.reload_folders();
                             sh.reload_list();
                             let reasons = plan.failures.iter().take(3).map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n");
-                            sh.status = if plan.permanent {
-                                format!("{} of {} messages were skipped. {reasons}", failed.len(), group.len())
-                            } else {
-                                format!("{} of {} messages could not be changed. {reasons}", failed.len(), group.len())
-                            };
+                            sh.status = says::mail_rows_failed(plan.permanent, group.len(), &reasons, sh.mail_retry(failed.clone(), &plan.action, &retry_folder, plan.expanded, true));
                         }
                     }
                     Err(e) => {
                         if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
                         sh.write_failed(cx, &deltas, &revert, &e);
                         // a selection split by account: which account's part failed
-                        sh.status = format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group));
+                        sh.status = says::mail_write_failed(format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group)), sh.mail_retry(group.clone(), &plan.action, &retry_folder, plan.expanded, true));
                         sh.rx.last = format!("{} failed: {e}", plan.action);
                     }
                 }
@@ -1166,7 +1175,7 @@ impl Shell {
             // a login gone since the change was checked: the rows go back, nothing is sent
             if let Some(seq) = seq { self.undo_failed_group(seq, ids, &p.deltas); }
             self.write_failed(cx, &p.deltas, &p.revert, &e);
-            self.status = e;
+            self.status = says::mail_write_failed(e, self.mail_retry(ids.to_vec(), &retry_action, folder, retry_expanded, true));
             cx.request_redraw_all();
             return false;
         }
@@ -1211,18 +1220,18 @@ impl Shell {
     /// else the list's.
     fn compose_for(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, ids: Vec<String>) {
         let [id] = ids.as_slice() else {
-            self.status = "Select one message to reply or forward.".into();
+            self.status = "Select one message to reply or forward.".as_info();
             return;
         };
         let m = self.rx.msg.as_deref().filter(|m| m["id"] == id.as_str()).cloned().or_else(|| mail::email(id));
-        let Some(m) = m else { self.status = "Open a message to answer it.".into(); return; };
+        let Some(m) = m else { self.status = "Open a message to answer it.".as_info(); return; };
         self.compose_answer(cx, kind, id, &m);
     }
 
     /// A toolbar button.
     pub(super) fn reader_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
         if let Some(error) = self.shared_tool_error(t) {
-            self.status = error.into();
+            self.status = error.as_warning();
             return cx.request_redraw_all();
         }
         let cur = self.targets(false);
@@ -1508,7 +1517,7 @@ impl Shell {
     pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
         if let Some(error) = self.shared_action_error(&ids, "tag", self.open.as_deref().unwrap_or(mail::CONV)) {
-            self.status = error.into();
+            self.status = error.as_warning();
             return cx.request_redraw_all();
         }
         let items = self.tag_rows(&ids, from_list);
@@ -1712,13 +1721,13 @@ impl Shell {
     pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
         if ids.is_empty() || (!expand && !self.reader_shown()) { return; }
         if let Some(error) = self.shared_action_error(&ids, "move", self.open.as_deref().unwrap_or(mail::CONV)) {
-            self.status = error.into();
+            self.status = error.as_warning();
             return cx.request_redraw_all();
         }
         let picker = match self.message_move_picker(&ids) {
             Ok(Some(picker)) => picker,
             Ok(None) => return self.picker_after_folders(cx, ids, expand),
-            Err(error) => { self.status = error; return cx.request_redraw_all(); }
+            Err(error) => { self.status = error.as_warning(); return cx.request_redraw_all(); }
         };
         let owner = if expand { PickerOwner::Other } else { PickerOwner::Reader };
         let anchor = self.reader.tool_rect(Tool::Move).unwrap_or_else(|| {
@@ -1741,7 +1750,7 @@ impl Shell {
         let (Ok(c), Some(key), Session::Live { client, .. }) = (self.write_client(&ids), crate::unified::row_source_key(&ids[0]), &self.session) else { return };
         let session = client.clone();
         let reader = self.command_reader_id().map(String::from);
-        self.status = "Reading that account's folders\u{2026}".into();
+        self.status = "Reading that account's folders\u{2026}".as_info();
         cx.request_redraw_all();
         std::thread::spawn(move || {
             let res = crate::unified::mailboxes_of(&c, &c.account);
@@ -1753,7 +1762,7 @@ impl Shell {
                         sh.status.clear();
                         if expand || reader.as_deref() == sh.command_reader_id() { sh.open_picker_for(cx, ids, expand); }
                     }
-                    Err(e) => { sh.status = format!("Could not read that account's folders: {e}"); cx.request_redraw_all(); }
+                    Err(e) => { sh.status = format!("Could not read that account's folders: {e}").as_error(); cx.request_redraw_all(); }
                 }
             });
         });
@@ -1801,7 +1810,7 @@ impl Shell {
             p.text(Face::Ui, m.text, panel.x + 96.0, y, if v.is_empty() { "\u{2014}" } else { v }, pal.text, panel.w - 116.0);
             y += 28.0;
         }
-        button::draw(p, &pal, close, "Close", button::Kind::Primary, button::Look { hovered: close.contains(self.pointer.0, self.pointer.1), ..Default::default() });
+        button::draw(p, &pal, close, "Close", button::Kind::Primary, button::Look { hovered: close.contains(self.pointer.0, self.pointer.1), pressed: self.rx.draft_press.is(&()) && close.contains(self.pointer.0, self.pointer.1), ..Default::default() });
     }
 
     /// The picker and the composer placeholder over the window (after the content, before the menu).
@@ -1844,14 +1853,15 @@ impl Shell {
         p.text(Face::Semibold, m.text, panel.x + 20.0, panel.y + 62.0, &q.name, pal.text, wide);
         p.text(Face::Ui, m.text, panel.x + 20.0, panel.y + 88.0, "This kind of file can run a program on this computer.", pal.text, wide);
         p.text(Face::Ui, m.text_small, panel.x + 20.0, panel.y + 110.0, "Open it only when you know the sender and expected the file.", pal.muted, wide);
-        for (r, label, kind, on) in [(cancel, "Cancel", button::Kind::Primary, !q.on_open), (open, "Open anyway", button::Kind::Secondary, q.on_open)] {
-            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), ..Default::default() });
+        for (r, label, kind, on, on_open_btn) in [(cancel, "Cancel", button::Kind::Primary, !q.on_open, false), (open, "Open anyway", button::Kind::Secondary, q.on_open, true)] {
+            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), pressed: self.rx.risky_press.is(&if on_open_btn { RiskyHit::Open } else { RiskyHit::Cancel }) && r.contains(self.pointer.0, self.pointer.1), ..Default::default() });
             if on { focus::draw_ring(p, &pal, r, m.radius); }
         }
     }
 
     /// Takes the question down (answered, expired, or another message).
     pub(super) fn risky_close(&mut self) {
+        self.rx.risky_press.cancel();
         if self.rx.risky.take().is_some() { self.timers.cancel(Timer::Risky); }
     }
 
@@ -1875,12 +1885,23 @@ impl Shell {
         if self.rx.code.is_some() { return self.code_event(cx, event); }
         if self.rx.risky.is_some() {
             match event {
-                // a press beside the buttons does nothing: the second click of a double click lands there
-                Event::Press { x, y, clicks, .. } => {
+                // a button answers on release over the one it was pressed on; a press beside the buttons
+                // does nothing (the second click of a double click lands there, and one too soon after
+                // the question showed arms nothing)
+                Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
                     let (_, cancel, open) = self.risky_geo(cx);
-                    if cancel.contains(*x, *y) { self.risky_close(); }
-                    else if open.contains(*x, *y) { self.risky_answer(cx, *clicks); }
+                    let ready = self.rx.risky.as_ref().is_some_and(|q| matches!(q.press(cx.now(), 1), RiskyPress::Open));
+                    let at = |x: f32, y: f32| if cancel.contains(x, y) { Some(RiskyHit::Cancel) } else if ready && open.contains(x, y) { Some(RiskyHit::Open) } else { None };
+                    let pressed = self.rx.risky_press.event(event, at);
+                    let lost = matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none();
+                    match pressed {
+                        Some(Pressed::Fire(RiskyHit::Cancel)) => self.risky_close(),
+                        Some(Pressed::Fire(RiskyHit::Open)) => self.risky_answer(cx, 1),
+                        _ => {}
+                    }
+                    if lost { return false; }
                 }
+                Event::Key(_) if self.rx.risky_press.escape(event) => {}
                 Event::PointerMove { .. } => {}
                 Event::Key(k) => {
                     let on_open = self.rx.risky.as_ref().is_some_and(|q| q.on_open);
@@ -1892,7 +1913,7 @@ impl Shell {
                         _ => {}
                     }
                 }
-                Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
             }
             cx.request_redraw_all();
@@ -1901,10 +1922,16 @@ impl Shell {
         if self.rx.draft.is_some() {
             let (panel, close) = self.draft_geo(cx);
             match event {
-                Event::Press { x, y, .. } if close.contains(*x, *y) || !panel.contains(*x, *y) => { self.rx.draft = None; }
-                Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; }
+                Event::Key(_) if self.rx.draft_press.escape(event) => {}
+                Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
+                    let at = |x: f32, y: f32| (close.contains(x, y) || !panel.contains(x, y)).then_some(());
+                    let pressed = self.rx.draft_press.event(event, at);
+                    if matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none() { return false; }
+                    if let Some(Pressed::Fire(())) = pressed { self.rx.draft = None; self.rx.draft_press.cancel(); }
+                }
+                Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; self.rx.draft_press.cancel(); }
                 Event::PointerMove { .. } => {}
-                Event::Key(_) | Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                Event::Key(_) | Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
             }
             cx.request_redraw_all();
@@ -2029,13 +2056,13 @@ impl Shell {
         match &self.session {
             Session::Live { .. } => {
                 // through the open message's own login and account
-                let Some(c) = self.reader_client() else { self.status = format!("Could not open {name}: that account is not connected."); return cx.request_redraw_all(); };
+                let Some(c) = self.reader_client() else { self.status = says::file_open_failed(&name, "that account is not connected."); return cx.request_redraw_all(); };
                 std::thread::spawn(move || {
                     let res = Self::att_bytes(Some(&c), &a).and_then(|b| write(b, &name));
                     post::hop(move |sh, cx| {
                         match res {
                             Ok(path) => { crate::oauth::open_browser(&path.to_string_lossy()); sh.rx.last = format!("opened {}", path.display()); }
-                            Err(e) => { sh.status = format!("Could not open {name}: {e}"); sh.rx.last = format!("open failed: {e}"); }
+                            Err(e) => { sh.status = says::file_open_failed(&name, &e); sh.rx.last = format!("open failed: {e}"); }
                         }
                         cx.request_redraw_all();
                     });
@@ -2044,7 +2071,7 @@ impl Shell {
             _ => {
                 let res = Self::att_bytes(None, &a).and_then(|b| write(b, &name));
                 self.rx.last = match res { Ok(p) => format!("open {} (demo: written, not opened)", p.display()), Err(e) => format!("open failed: {e}") };
-                self.status = format!("Demo: {name} was written to the mail temp folder; it is not opened.");
+                self.status = format!("Demo: {name} was written to the mail temp folder; it is not opened.").into();
             }
         }
         cx.request_redraw_all();
@@ -2065,12 +2092,12 @@ impl Shell {
         let Some(path) = crate::automation::save_file(&name, "File", &exts) else { self.rx.last = "save cancelled".into(); return };
         // through the open message's own login and account
         let c = match &self.session { Session::Live { .. } => self.reader_client(), _ => None };
-        if c.is_none() && matches!(self.session, Session::Live { .. }) { self.status = format!("Could not save {name}: that account is not connected."); return cx.request_redraw_all(); }
+        if c.is_none() && matches!(self.session, Session::Live { .. }) { self.status = format!("Could not save {name}: that account is not connected.").as_error(); return cx.request_redraw_all(); }
         std::thread::spawn(move || {
             let res = Self::att_bytes(c.as_deref(), &a).and_then(|b| crate::platform::save_from_internet(&path, &b).map_err(|e| e.to_string()));
             post::hop(move |sh, cx| {
                 sh.rx.last = match &res { Ok(()) => format!("saved {}", path.display()), Err(e) => format!("save failed: {e}") };
-                sh.status = match res { Ok(()) => format!("Saved {}", path.display()), Err(e) => format!("Could not save {name}: {e}") };
+                sh.status = match res { Ok(()) => Status::success(format!("Saved {}", path.display())), Err(e) => Status::error(format!("Could not save {name}: {e}")) };
                 cx.request_redraw_all();
             });
         });
@@ -2094,13 +2121,13 @@ impl Shell {
             match res {
                 Ok(()) => {
                     sh.rx.last = format!("saved {}", shown);
-                    sh.status = format!("Saved {}", shown);
+                    sh.status = format!("Saved {}", shown).into();
                     if let Some(a) = crate::dlnames::post_export().filter(|_| same) {
                         sh.rx.last.push_str(&format!(" then {a}"));
                         sh.act_in(cx, vec![id], a, &folder, false, false);
                     }
                 }
-                Err(e) => { sh.rx.last = format!("save failed: {e}"); sh.status = format!("The message could not be saved as a file: {e}"); }
+                Err(e) => { sh.rx.last = format!("save failed: {e}"); sh.status = format!("The message could not be saved as a file: {e}").as_error(); }
             }
             cx.request_redraw_all();
         };
@@ -2134,10 +2161,10 @@ impl Shell {
         let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { self.rx.last = "save cancelled".into(); return };
         match &self.session {
             Session::Live { .. } => {
-                let Some(c) = self.reader_client() else { self.status = "Nothing could be downloaded: that account is not connected.".into(); return cx.request_redraw_all(); };
+                let Some(c) = self.reader_client() else { self.status = "Nothing could be downloaded: that account is not connected.".as_error(); return cx.request_redraw_all(); };
                 std::thread::spawn(move || {
                     let said = crate::reader::download_all_to(&c, &atts, &path);
-                    post::hop(move |sh, cx| { sh.rx.last = format!("download all: {said}"); sh.status = said; cx.request_redraw_all(); });
+                    post::hop(move |sh, cx| { sh.rx.last = format!("download all: {}", said.as_ref().unwrap_or_else(|e| e)); sh.status = match said { Ok(t) => Status::success(t), Err(t) => Status::error(t) }; cx.request_redraw_all(); });
                 });
             }
             _ => {
@@ -2411,7 +2438,7 @@ impl Shell {
                 self.compose(cx, k, false);
                 format!("ok {}", self.rx.last)
             }
-            "draft" if rest == "close" => { self.rx.draft = None; cx.request_redraw_all(); "ok".into() }
+            "draft" if rest == "close" => { self.rx.draft = None; self.rx.draft_press.cancel(); cx.request_redraw_all(); "ok".into() }
             "banner" => {
                 let (key, act) = (args.next().unwrap_or(""), args.next().unwrap_or(""));
                 let found = self.reader.banners.iter().enumerate().find(|(_, b)| b.key == key)
