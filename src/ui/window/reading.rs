@@ -2508,8 +2508,6 @@ impl Shell {
     }
 }
 
-/// Settings > Accessibility > Single-key shortcuts.
-
 /// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
 /// command then does nothing rather than fall back to the selection.
 pub(super) fn permanent_confirmations(groups: &[(String, Vec<String>)], action: &str)

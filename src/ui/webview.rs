@@ -241,6 +241,9 @@ pub fn accel_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<(KeyName
         0x25 if alt && !ctrl && !shift => KeyName::Left,
         0x70..=0x7B => KeyName::F((vk - 0x6F) as u8),
         0x2E if ctrl || shift || alt => KeyName::Delete,
+        // Cmd+[ is Back to the list on a Mac (VK_OEM_4 / VK_OEM_6)
+        0xDB if ctrl && !alt && !shift => KeyName::Char('['),
+        0xDD if ctrl && !alt && !shift => KeyName::Char(']'),
         0x41..=0x5A | 0x30..=0x39 if ctrl && !alt => {
             let c = char::from_u32(vk)?.to_ascii_lowercase();
             if matches!(c, 'c' | 'a' | 'x' | 'v' | 'z' | 'y') { return None; }
@@ -1318,6 +1321,8 @@ mod tests {
         assert_eq!(accel_key(0x1B, false, false, false), Some((KeyName::Escape, Mods::default())));
         assert_eq!(accel_key(0x25, false, false, true), Some((KeyName::Left, Mods { alt: true, ..Mods::default() })));
         assert!(file_accel_key(0x25, false, false, true, false).is_none());
+        assert_eq!(accel_key(0xDB, true, false, false), Some((KeyName::Char('['), Mods { ctrl: true, ..Mods::default() })));
+        assert_eq!(accel_key(0xDB, true, true, false), None);
         assert_eq!(accel_key(0x52, true, true, false), Some((KeyName::Char('r'), Mods { ctrl: true, shift: true, ..Mods::default() })));
         for editing in [0x43, 0x41, 0x58, 0x56, 0x5A, 0x59] { assert_eq!(accel_key(editing, true, false, false), None); }
         assert_eq!(accel_key(0x52, false, false, false), None, "a plain letter is the page's (it posts the shortcut itself)");

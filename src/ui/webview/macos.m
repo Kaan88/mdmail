@@ -17,6 +17,8 @@ static uint32_t accelerator(NSEvent *event) {
         case NSDeleteFunctionKey: return 0x2e;
         case NSLeftArrowFunctionKey: return 0x25;
         case NSRightArrowFunctionKey: return 0x27;
+        case '[': return 0xdb;
+        case ']': return 0xdd;
         default: return 0;
     }
 }

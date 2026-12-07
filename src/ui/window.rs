@@ -4478,7 +4478,8 @@ fn full_reader_back(view: RailItem, reading: bool, composing: bool) -> bool {
 /// toolkit's table (`keys::for_platform`).
 fn reader_back_chord(key: &KeyPress) -> bool {
     let Some(name) = &key.name else { return false };
-    mdshared_ui::keys::parse(mdshared_ui::keys::for_platform("Alt+Left")).is_some_and(|c| c.matches(name, key.mods))
+    // Shift is no part of it (Cmd+Shift+[ is no Back on a Mac)
+    !key.mods.shift && mdshared_ui::keys::parse(mdshared_ui::keys::for_platform("Alt+Left")).is_some_and(|c| c.matches(name, key.mods))
 }
 
 fn responsive_focus(before: Option<Fid>, reader: bool, back: bool, folded: bool) -> Option<Fid> {
@@ -5894,7 +5895,12 @@ mod tests {
     #[test]
     fn reader_back_shortcut_ignores_composer_and_other_views() {
         use super::*;
-        let alt_left = KeyPress { name: Some(KeyName::Left), mods: Mods { alt: true, ..Mods::default() }, text: None, repeat: false };
+        let alt_left = if mdshared_ui::keys::MAC {
+            KeyPress { name: Some(KeyName::Char('[')), mods: Mods { ctrl: true, ..Mods::default() }, text: None, repeat: false }
+        } else {
+            KeyPress { name: Some(KeyName::Left), mods: Mods { alt: true, ..Mods::default() }, text: None, repeat: false }
+        };
+        assert!(!reader_back_chord(&KeyPress { mods: Mods { shift: true, ..alt_left.mods }, ..alt_left.clone() }));
         assert!(reader_back_chord(&alt_left));
         assert!(!reader_back_chord(&KeyPress { mods: Mods::default(), ..alt_left.clone() }));
         assert!(full_reader_back(RailItem::Mail, true, false));

@@ -196,14 +196,14 @@ mod tests {
             assert!(c.key_with(true).is_some(), "{c:?} has no row with a key on the sheet");
         }
         assert_eq!(Cmd::Archive.key_with(true).as_deref(), Some("E"));
-        assert_eq!(Cmd::GoApp(1).key_with(true).as_deref(), Some("Ctrl+2"));
-        assert_eq!(Cmd::Send.key_with(true).as_deref(), Some("Ctrl+Enter"));
+        assert_eq!(Cmd::GoApp(1).key_with(true).as_deref(), Some(crate::shortcuts::keycap("Ctrl + 2").as_str()));
+        assert_eq!(Cmd::Send.key_with(true).as_deref(), Some(crate::shortcuts::keycap("Ctrl + Enter").as_str()));
         // the calendar's view segments, Tasks on l
         assert_eq!(Cmd::CalView(0).key_with(true).as_deref(), Some("D"));
         assert_eq!(Cmd::CalView(4).key_with(true).as_deref(), Some("L"));
         // single keys off: a single-key command has no key to name
         assert_eq!(Cmd::Archive.key_with(false), None);
-        assert_eq!(Cmd::Reply.key_with(false).as_deref(), Some("Ctrl+R"));
+        assert_eq!(Cmd::Reply.key_with(false).as_deref(), Some(crate::shortcuts::keycap("Ctrl + R").as_str()));
     }
 
     #[test]

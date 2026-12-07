@@ -70,9 +70,11 @@ pub struct Ctx {
 pub fn single_keys_on() -> bool { crate::settings::bool_pref("singleKeyShortcuts", true) }
 
 /// The key text `resolve` takes for a toolkit key, if it is one the table knows.
-pub fn key_text(name: &mdshared_ui::keys::KeyName) -> Option<String> {
+pub fn key_text(name: &mdshared_ui::keys::KeyName, shift: bool) -> Option<String> {
     use mdshared_ui::keys::KeyName as K;
     Some(match name {
+        // a letter with Shift is its capital (Shift+R is reply all, Shift+I mark as unread)
+        K::Char(c) if shift && c.is_ascii_lowercase() => c.to_ascii_uppercase().to_string(),
         K::Char(c) => c.to_string(),
         K::Enter => "\n".into(),
         K::Escape => ESC.into(),
@@ -87,7 +89,7 @@ pub fn key_text(name: &mdshared_ui::keys::KeyName) -> Option<String> {
 
 /// `resolve` for a toolkit key press.
 pub fn resolve_key(place: Place, ctx: Ctx, name: &mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> Action {
-    match key_text(name) {
+    match key_text(name, mods.shift) {
         // the Mac's Control key is no shortcut modifier here: such a key is not the table's
         Some(t) if !mods.control => resolve(place, ctx, &t, mods.shift, mods.ctrl, mods.alt),
         _ => Action::Pass,
@@ -159,10 +161,12 @@ pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bo
     if ctrl && !shift && !alt && l == "n" && place == Place::Mail { return Compose; }
     if ctrl && !shift && !alt && l == "n" && place == Place::Calendar && !ctx.editor_open { return NewEvent; }
     if ctrl && !shift && !alt { if let Some(n) = go_digit(l) { return GoApp(n); } }
-    // a text field has the keyboard: every other key is the field's
-    if ctx.typing { return Pass; }
     // Alt+Shift+A types Å on a Mac: Option+Command+A there
     if if ctx.mac { ctrl && alt && !shift } else { alt && shift && !ctrl } && l == "a" { return A11y; }
+    // the search filters open from the search box too
+    if ctrl && shift && !alt && l == "f" && place == Place::Mail { return SearchFilters; }
+    // a text field has the keyboard: every other key is the field's
+    if ctx.typing { return Pass; }
     // F5 / F9 refresh Mail; the other pages refresh on their own F5 (their `key`)
     if !ctrl && !alt && (t == F5 || t == F9) && place == Place::Mail { return Refresh; }
     // a printable key with no Ctrl or Alt is a single-key shortcut, off with the setting
@@ -596,22 +600,22 @@ mod tests {
     #[test]
     fn tooltips_read_their_keys_from_the_sheet() {
         assert_eq!(tip_key(0, "Archive", None, true).as_deref(), Some("E"));
-        assert_eq!(tip_key(0, "Reply", None, true).as_deref(), Some("Ctrl+R"));
-        assert_eq!(tip_key(0, "Reply all", None, true).as_deref(), Some("Ctrl+Shift+R"));
+        assert_eq!(tip_key(0, "Reply", None, true).as_deref(), Some(keycap("Ctrl + R").as_str()));
+        assert_eq!(tip_key(0, "Reply all", None, true).as_deref(), Some(keycap("Ctrl + Shift + R").as_str()));
         assert_eq!(tip_key(0, "Delete", None, true).as_deref(), Some("Del"));
         assert_eq!(tip_key(0, "Star / Unstar", None, true).as_deref(), Some("S"));
         // single keys off: the next alternative that is not one, or none
         assert_eq!(tip_key(0, "Archive", None, false), None);
-        assert_eq!(tip_key(0, "Mark as unread", None, false).as_deref(), Some("Ctrl+U"));
+        assert_eq!(tip_key(0, "Mark as unread", None, false).as_deref(), Some(keycap("Ctrl + U").as_str()));
         // one row, four keys: the rail's buttons pick theirs
         let row = "Go to Mail, Calendar, Contacts or Files";
-        assert_eq!(tip_key(0, row, Some(2), true).as_deref(), Some("Ctrl+3"));
+        assert_eq!(tip_key(0, row, Some(2), true).as_deref(), Some(keycap("Ctrl + 3").as_str()));
         // the keys every app shares are found from any tab
-        assert_eq!(tip_key(3, "Open the command palette", None, true).as_deref(), Some("Ctrl+K"));
+        assert_eq!(tip_key(3, "Open the command palette", None, true).as_deref(), Some(keycap("Ctrl + K").as_str()));
         assert_eq!(tip_key(1, "Go to today", None, true).as_deref(), Some("T"));
         assert_eq!(tip_key(0, "No such row", None, true), None);
         assert_eq!(keycap("g \u{2192} i"), "G then I");
-        assert_eq!(keycap("Shift + \u{2193}"), "Shift+\u{2193}");
+        if !mdshared_ui::keys::MAC { assert_eq!(keycap("Shift + \u{2193}"), "Shift+\u{2193}"); }
     }
 
     #[test]
@@ -802,14 +806,16 @@ mod tests {
     fn typing_keeps_only_the_app_chords() {
         let c = Ctx { typing: true, ..ctx() };
         for (t, shift, ctrl, alt) in [("r", false, true, false), ("R", true, true, false), ("u", false, true, false), ("q", false, true, false),
-            ("G", true, true, false), ("f", false, true, false), ("F", true, true, false), ("z", false, true, false),
-            (F5, false, false, false), (F9, false, false, false), ("A", true, false, true), ("e", false, false, false), ("/", false, false, false), ("?", true, false, false)] {
+            ("G", true, true, false), ("f", false, true, false), ("z", false, true, false),
+            (F5, false, false, false), (F9, false, false, false), ("e", false, false, false), ("/", false, false, false), ("?", true, false, false)] {
             assert_eq!(resolve(Place::Mail, c, t, shift, ctrl, alt), Action::Pass, "{t:?} ctrl {ctrl}");
         }
         assert_eq!(resolve(Place::Mail, c, "k", false, true, false), Action::Palette);
         assert_eq!(resolve(Place::Mail, c, "n", false, true, false), Action::Compose);
         assert_eq!(resolve(Place::Mail, c, "M", true, true, false), Action::Compose);
         assert_eq!(resolve(Place::Mail, c, "2", false, true, false), Action::GoApp(1));
+        assert_eq!(resolve(Place::Mail, c, "F", true, true, false), Action::SearchFilters);
+        assert_eq!(resolve(Place::Mail, c, "A", true, false, true), Action::A11y);
     }
 
     /// The Mac's bindings: Cmd+Q is Quit, Option+Shift+A types; the sheet says what acts.
@@ -881,7 +887,7 @@ mod tests {
         assert_eq!(resolve(Place::Mail, Ctx { has_mail: false, ..c }, "G", true, true, false), Action::Pass);
         assert_eq!(resolve(Place::Mail, c, "f", false, true, false), Action::FocusSearch);
         assert_eq!(resolve(Place::Mail, c, "F", true, true, false), Action::SearchFilters);
-        assert_eq!(tip_key(0, "Forward", None, false).as_deref(), Some("Ctrl+Shift+G"));
+        assert_eq!(tip_key(0, "Forward", None, false).as_deref(), Some(keycap("Ctrl + Shift + G").as_str()));
     }
 
     #[test]
