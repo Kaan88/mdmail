@@ -13,6 +13,7 @@
 //!
 //! Copy waits for two verified presents and the system's double-click interval.
 //! Queued input and releases without a fresh press cannot confirm Copy.
+use crate::ui::tokens as tk;
 use crate::code_preview::{Look, Preview};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::host::{Button, Presented};
@@ -404,7 +405,7 @@ impl CodeDialog {
     /// muted lines in the text colour, framed instead of only tinted.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, hc: bool) {
         let muted = if hc { pal.text } else { pal.muted };
-        p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
         if self.cell <= 0.0 { self.cell = p.measure(Face::Mono, FONT, "0").max(1.0); }
         let warning = self.preview.warning();
         // the mockup's card (docs/mockups/mail-code-preview.html): 760 x 520, smaller in a smaller window
@@ -416,30 +417,30 @@ impl CodeDialog {
         let pad = overlay::DIALOG_PAD;
         let x = card.x + pad;
         let w = card.w - 2.0 * pad;
-        p.text(Face::Semibold, 17.0, x, card.y + 34.0, TITLE, pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, TITLE, pal.text, w);
         let failed = self.confirmation_failed();
         let summary = self.preview.summary();
         let summary = if failed { format!("{PRESENT_FAILURE}\n{summary}") } else { summary };
-        let summary_h = p.paragraph_height(Face::Ui, 13.0, w, &summary);
-        p.paragraph(Face::Ui, 13.0, x, card.y + 60.0 - 8.0, w, &summary, if failed { pal.text } else { muted });
+        let summary_h = p.paragraph_height(Face::Ui, tk::TEXT, w, &summary);
+        p.paragraph(Face::Ui, tk::TEXT, x, card.y + 60.0 - 8.0, w, &summary, if failed { pal.text } else { muted });
         let mut y = card.y + 76.0 + (summary_h - 16.0).max(0.0);
         if let Some(text) = &warning {
             // wrapped, never cut: the band grows with it
-            let th = p.paragraph_height(Face::Semibold, 12.5, w - 20.0, text);
+            let th = p.paragraph_height(Face::Semibold, tk::TEXT_SECONDARY, w - 20.0, text);
             let r = Rect::new(x, y, w, (th + 12.0).max(28.0).round());
-            if hc { p.frame(r, 5.0, pal.warn_bg, pal.text); } else { p.rbox(r, 5.0, pal.warn_bg); }
-            p.paragraph(Face::Semibold, 12.5, r.x + 10.0, r.y + (r.h - th) / 2.0, r.w - 20.0, text, pal.text);
+            if hc { p.frame(r, tk::RADIUS, pal.warn_bg, pal.text); } else { p.rbox(r, tk::RADIUS, pal.warn_bg); }
+            p.paragraph(Face::Semibold, tk::TEXT_SECONDARY, r.x + 10.0, r.y + (r.h - th) / 2.0, r.w - 20.0, text, pal.text);
             y += r.h + 8.0;
         }
         let legend = if self.preview.non_ascii == 0 { LEGEND.into() } else {
             let toggle = if self.show_points { "Hide" } else { "Show" };
             format!("{LEGEND}\nPlain underline for ASCII with combining marks   F2 {toggle} code points")
         };
-        let legend_h = p.paragraph_height(Face::Ui, 12.0, w, &legend);
-        p.paragraph(Face::Ui, 12.0, x, y, w, &legend, muted);
+        let legend_h = p.paragraph_height(Face::Ui, tk::TEXT_SMALL, w, &legend);
+        p.paragraph(Face::Ui, tk::TEXT_SMALL, x, y, w, &legend, muted);
         y += legend_h.max(16.0) + 6.0;
         let frame = Rect::new(x, y, w, (foot.y - 16.0 - y).max(LINE_H * 2.0));
-        p.frame(frame, 6.0, pal.field, if hc { pal.text } else { pal.line });
+        p.frame(frame, tk::RADIUS_CARD, pal.field, if hc { pal.text } else { pal.line });
         let digits = self.preview.rows.last().map(|r| r.last).unwrap_or(1).to_string().len().max(2);
         let gw = (digits as f32 * self.cell + 20.0).round();
         let gutter = Rect::new(frame.x + 1.0, frame.y + 1.0, gw, frame.h - 2.0);
@@ -497,7 +498,7 @@ impl CodeDialog {
                     }
                     Look::Space | Look::Tab => {
                         // in high contrast a white-space mark is boxed, so a typed "→" or "·" differs
-                        if hc { p.frame(Rect::new(sx, cy - 8.0, sw, 16.0), 3.0, pal.field, pal.text); }
+                        if hc { p.frame(Rect::new(sx, cy - 8.0, sw, 16.0), tk::RADIUS_XS, pal.field, pal.text); }
                         if s.look == Look::Tab && sw < self.cell {
                             p.fill(Rect::new(sx, cy - 0.5, sw, 1.0), muted);
                         } else {
@@ -506,7 +507,7 @@ impl CodeDialog {
                     }
                     Look::Hidden => {
                         let r = Rect::new(sx, cy - 8.0, sw, 16.0);
-                        if hc { p.frame(r, 3.0, pal.warn_bg, pal.text); } else { p.rbox(r, 3.0, pal.warn_bg); }
+                        if hc { p.frame(r, tk::RADIUS_XS, pal.warn_bg, pal.text); } else { p.rbox(r, tk::RADIUS_XS, pal.warn_bg); }
                         p.text(Face::Mono, FONT, sx, cy, &s.text, if hc { pal.text } else { pal.warn }, f32::INFINITY);
                     }
                 }
@@ -522,13 +523,13 @@ impl CodeDialog {
             let right = LEFT + laid.rows[i] - ox;
             if right > code.w - 4.0 {
                 let m = Rect::new(code.right() - 16.0, cy - 9.0, 14.0, 18.0);
-                p.rbox(m, 3.0, pal.accent);
-                p.text_center(Face::Semibold, 13.0, m, "\u{203a}", pal.on_accent);
+                p.rbox(m, tk::RADIUS_XS, pal.accent);
+                p.text_center(Face::Semibold, tk::TEXT, m, "\u{203a}", pal.on_accent);
             }
             if ox > 4.0 && !r.segs.is_empty() {
                 let m = Rect::new(code.x + 2.0, cy - 9.0, 14.0, 18.0);
-                p.rbox(m, 3.0, pal.accent);
-                p.text_center(Face::Semibold, 13.0, m, "\u{2039}", pal.on_accent);
+                p.rbox(m, tk::RADIUS_XS, pal.accent);
+                p.text_center(Face::Semibold, tk::TEXT, m, "\u{2039}", pal.on_accent);
             }
         }
         p.restore(rclip);
@@ -537,11 +538,11 @@ impl CodeDialog {
         // Copy keeps its primary styling. The keyboard starts on Cancel.
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
         let copy_w = overlay::dialog_button_w(p, "Copy");
-        let copy = Rect::new(foot.right() - pad - copy_w, by, copy_w, 32.0);
+        let copy = Rect::new(foot.right() - pad - copy_w, by, copy_w, tk::BTN_H);
         let cancel_w = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(copy.x - 8.0 - cancel_w, by, cancel_w, 32.0);
+        let cancel = Rect::new(copy.x - 8.0 - cancel_w, by, cancel_w, tk::BTN_H);
         if !failed {
-            p.text(Face::Ui, 12.0, x, foot.y + overlay::DIALOG_FOOTER / 2.0,
+            p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y + overlay::DIALOG_FOOTER / 2.0,
                 "Copy puts exactly this text on the clipboard.", muted, (cancel.x - 12.0 - x).max(0.0));
         }
         overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::Cancel), self.pressed == Some(Hit::Cancel));

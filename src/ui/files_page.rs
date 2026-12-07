@@ -9,6 +9,7 @@
 //! mode: the same folders, files get a check box, and the footer has Cancel and Attach (n); it
 //! keeps its own folder, so the Files view's place is left alone (Bulwark).
 
+use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::icons;
 use super::layout;
@@ -31,7 +32,6 @@ use super::textin::{self, Field, Slot};
 /// The measured sizes of the mockups' Files screens (docs/mockups/files-*.html).
 const CAL_H: f32 = 52.0;
 const DETAILS_W: f32 = 300.0;
-const BTN_H: f32 = 32.0;
 const COL_CHECK: u32 = 0;
 const COL_NAME: u32 = 1;
 const COL_MODIFIED: u32 = 2;
@@ -948,10 +948,10 @@ impl Page {
         for (i, (_, name)) in self.crumbs.iter().enumerate() {
             let face = if i == last { Face::Semibold } else { Face::Ui };
             let w = p.measure(face, text, name).min((head.right() - x).max(0.0));
-            let cr = Rect::new(x - 4.0, head.cy() - 13.0, w + 8.0, 26.0);
+            let crumb = Rect::new(x - 4.0, head.cy() - 13.0, w + 8.0, 26.0);
             if i != last {
-                if self.hover == Some(Hit::Crumb(i)) { p.rbox(cr, 4.0, pal.hover); }
-                self.hits.push((Hit::Crumb(i), cr));
+                if self.hover == Some(Hit::Crumb(i)) { p.rbox(crumb, tk::RADIUS_SM, pal.hover); }
+                self.hits.push((Hit::Crumb(i), crumb));
             }
             p.text(face, text, x, head.cy(), name, if i == last { pal.text } else { pal.muted }, w);
             x += w + 6.0;
@@ -968,13 +968,13 @@ impl Page {
             p.text(Face::Ui, small, row.x, row.cy(), label, pal.muted, 90.0);
             let ok_w = button::width(p, "OK", button::Kind::Primary);
             let cancel_w = button::width(p, "Cancel", button::Kind::Secondary);
-            let fr = Rect::new(row.x + 96.0, row.cy() - 15.0, (row.w - 96.0 - ok_w - cancel_w - 24.0).clamp(60.0, 420.0), 30.0);
+            let fr = Rect::new(row.x + 96.0, row.cy() - tk::FIELD_H / 2.0, (row.w - 96.0 - ok_w - cancel_w - 24.0).clamp(60.0, 420.0), tk::FIELD_H);
             crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
             self.hits.push((Hit::Field, fr));
-            let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, 30.0);
+            let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, tk::BTN_H);
             button::draw(p, pal, okr, "OK", button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::EditOk), ..Default::default() });
             self.hits.push((Hit::EditOk, okr));
-            let cr = Rect::new(okr.right() + 8.0, fr.y, cancel_w, 30.0);
+            let cr = Rect::new(okr.right() + 8.0, fr.y, cancel_w, tk::BTN_H);
             button::draw(p, pal, cr, "Cancel", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::EditCancel), ..Default::default() });
             self.hits.push((Hit::EditCancel, cr));
             y = row.bottom();
@@ -1010,8 +1010,8 @@ impl Page {
                     while area.y + i as f32 * ROW_H < area.bottom() {
                         let rr = Rect::new(area.x, area.y + i as f32 * ROW_H, area.w, ROW_H);
                         let mut ix = rr.x + 10.0;
-                        if self.pick { p.rbox(Rect::new(ix, rr.cy() - 8.0, 16.0, 16.0), 3.0, c); ix += 28.0; }
-                        p.rbox(Rect::new(ix, rr.cy() - 7.5, 16.0, 15.0), 4.0, c);
+                        if self.pick { p.rbox(Rect::new(ix, rr.cy() - 8.0, 16.0, 16.0), tk::RADIUS_XS, c); ix += 28.0; }
+                        p.rbox(Rect::new(ix, rr.cy() - 7.5, 16.0, 15.0), tk::RADIUS_SM, c);
                         let nw = ((size_x - name_x - 8.0).max(0.0)) * [0.55, 0.4, 0.7, 0.35, 0.6][i % 5];
                         skeleton::bar(p, c, name_x, rr.cy(), nw, 10.0);
                         skeleton::bar(p, c, size_x + size_w - 36.0, rr.cy(), 36.0, 10.0);
@@ -1030,12 +1030,12 @@ impl Page {
                 let rr = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H);
                 if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
                 let picked = self.pick && self.picked.contains(&row.id);
-                if self.sel == Some(i) { p.rbox(rr, 4.0, pal.selection); } else if self.hover == Some(Hit::Row(i)) || self.hover == Some(Hit::Check(i)) { p.rbox(rr, 4.0, pal.hover); }
+                if self.sel == Some(i) { p.rbox(rr, tk::RADIUS_SM, pal.selection); } else if self.hover == Some(Hit::Row(i)) || self.hover == Some(Hit::Check(i)) { p.rbox(rr, tk::RADIUS_SM, pal.hover); }
                 let mut ix = rr.x + 10.0;
                 if self.pick {
                     let cb = Rect::new(ix, rr.cy() - 8.0, 16.0, 16.0);
                     if !row.folder {
-                        if picked { p.rbox(cb, 3.0, pal.accent); p.icon(icons::CHECK, 12.0, cb.cx(), cb.cy(), pal.on_accent); } else { p.frame(cb, 3.0, pal.field, pal.muted); }
+                        if picked { p.rbox(cb, tk::RADIUS_XS, pal.accent); p.icon(icons::CHECK, 12.0, cb.cx(), cb.cy(), pal.on_accent); } else { p.frame(cb, tk::RADIUS_XS, pal.field, pal.muted); }
                         self.hits.push((Hit::Row(i), rr));
                         self.hits.push((Hit::Check(i), cb.inset(-4.0)));
                     } else {
@@ -1065,13 +1065,13 @@ impl Page {
         let attach = if self.picked.is_empty() { "Attach".into() } else { format!("Attach ({})", self.picked.len()) };
         let aw = button::width(p, &attach, button::Kind::Primary);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
-        let ar = Rect::new(foot.right() - aw, foot.cy() - 15.0, aw, 30.0);
-        let cr = Rect::new(ar.x - 8.0 - cw, ar.y, cw, ar.h);
-        let label_w = (cr.x - foot.x - 12.0).max(0.0);
+        let ar = Rect::new(foot.right() - aw, foot.cy() - tk::BTN_H / 2.0, aw, tk::BTN_H);
+        let cancel_r = Rect::new(ar.x - 8.0 - cw, ar.y, cw, ar.h);
+        let label_w = (cancel_r.x - foot.x - 12.0).max(0.0);
         let count_y = if self.quota.is_some() { foot.cy() - 8.0 } else { foot.cy() };
         p.text(Face::Ui, small, foot.x, count_y, &left, pal.muted, label_w);
         if let Some(q) = &self.quota { p.text(Face::Ui, small, foot.x, foot.cy() + 8.0, q, pal.muted, label_w); }
-        for (tool, rect, label, kind) in [(Tool::Cancel, cr, "Cancel", button::Kind::Secondary), (Tool::Attach, ar, &attach, button::Kind::Primary)] {
+        for (tool, rect, label, kind) in [(Tool::Cancel, cancel_r, "Cancel", button::Kind::Secondary), (Tool::Attach, ar, &attach, button::Kind::Primary)] {
             let hit = Hit::Tool(tool);
             let disabled = tool == Tool::Attach && (self.picked.is_empty() || self.busy.is_some());
             let look = button::Look { hovered: self.hover == Some(hit), pressed: self.pressed == Some(hit), disabled, ..Default::default() };
@@ -1106,13 +1106,13 @@ impl Page {
             p.text(Face::Ui, small, row.x, row.cy(), label, pal.muted, 90.0);
             let ok_w = button::width(p, "OK", button::Kind::Primary);
             let cancel_w = button::width(p, "Cancel", button::Kind::Secondary);
-            let fr = Rect::new(row.x + 96.0, row.cy() - 15.0, (row.w - 96.0 - ok_w - cancel_w - 24.0).clamp(60.0, 420.0), 30.0);
+            let fr = Rect::new(row.x + 96.0, row.cy() - tk::FIELD_H / 2.0, (row.w - 96.0 - ok_w - cancel_w - 24.0).clamp(60.0, 420.0), tk::FIELD_H);
             crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
             self.hits.push((Hit::Field, fr));
-            let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, 30.0);
+            let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, tk::BTN_H);
             button::draw(p, pal, okr, "OK", button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::EditOk), ..Default::default() });
             self.hits.push((Hit::EditOk, okr));
-            let cr = Rect::new(okr.right() + 8.0, fr.y, cancel_w, 30.0);
+            let cr = Rect::new(okr.right() + 8.0, fr.y, cancel_w, tk::BTN_H);
             button::draw(p, pal, cr, "Cancel", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::EditCancel), ..Default::default() });
             self.hits.push((Hit::EditCancel, cr));
             y = row.bottom();
@@ -1137,12 +1137,12 @@ impl Page {
             p.fill(Rect::new(main.x, foot.y, main.w, 1.0), pal.line);
             if let Some(fraction) = self.zip_progress {
                 let button_w = button::width(p, "Cancel", button::Kind::Secondary);
-                let cancel = Rect::new(foot.right() - button_w, foot.y + 2.0, button_w, foot.h - 4.0);
+                let cancel = Rect::new(foot.right() - button_w, foot.y + 1.0, button_w, tk::BTN_H_SMALL);
                 let bar = Rect::new(foot.x, foot.bottom() - 4.0, (cancel.x - foot.x - 10.0).max(0.0), 3.0);
                 let hit = Hit::Tool(Tool::Cancel);
                 p.text(Face::Ui, small, foot.x, foot.cy() - 2.0, b, pal.muted, bar.w);
-                p.rbox(bar, 1.5, pal.line);
-                p.rbox(Rect::new(bar.x, bar.y, bar.w * fraction.clamp(0.0, 1.0), 3.0), 1.5, pal.accent);
+                p.rbox(bar, tk::RADIUS_BAR, pal.line);
+                p.rbox(Rect::new(bar.x, bar.y, bar.w * fraction.clamp(0.0, 1.0), 3.0), tk::RADIUS_BAR, pal.accent);
                 button::draw(p, pal, cancel, "Cancel", button::Kind::Secondary, button::Look {
                     hovered: self.hover == Some(hit), pressed: self.pressed == Some(hit), ..Default::default()
                 });
@@ -1201,12 +1201,12 @@ impl Page {
         let image = dnd::Image { rect: card.inset(-24.0), opacity: img.opacity };
         let under = dnd::begin_image(p, &image);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
-        p.frame(card, 8.0, pal.popup, pal.popup_line);
+        p.frame(card, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         p.icon(icons::FOLDER, m.icon, card.x + 16.0, card.cy(), pal.accent);
         p.text(Face::Ui, m.text, card.x + 32.0, card.cy(), &label, pal.text, width);
         if badge > 0.0 {
             let count = Rect::new(card.right() - 29.0, card.cy() - 10.0, 21.0, 20.0);
-            p.rbox(count, 10.0, pal.accent);
+            p.rbox(count, tk::RADIUS_CHIP, pal.accent);
             p.text_center(Face::Semibold, m.text_small, count, &keys.len().to_string(), pal.on_accent);
         }
         dnd::end_image(p, &under, &image);
@@ -1218,10 +1218,10 @@ impl Page {
         let cy = head.cy();
         // the right side, from the end: padding 12, gap 6
         let mut x = head.right() - 12.0;
-        let sq = BTN_H;
+        let sq = tk::BTN_H;
         let info = Rect::new(x - sq, cy - sq / 2.0, sq, sq);
         x = info.x - 6.0;
-        let seg = Rect::new(x - 66.0, cy - 14.0, 66.0, 28.0);
+        let seg = Rect::new(x - 66.0, cy - 14.0, 66.0, tk::BTN_H_SMALL);
         x = seg.x - 6.0;
         let sort = Rect::new(x - sq, cy - sq / 2.0, sq, sq);
         x = sort.x - 6.0;
@@ -1236,14 +1236,14 @@ impl Page {
         } else { 0 };
         let mut more = None;
         if can_make && shown < widths.len() {
-            let br = Rect::new(x - sq, cy - sq / 2.0, sq, sq);
+            let more_r = Rect::new(x - sq, cy - sq / 2.0, sq, sq);
             let mut items = Vec::new();
             if shown == 0 {
                 items.extend([MenuEntry::new(Tool::NewFolder, "New folder"), MenuEntry::new(Tool::NewFile, "New text file")]);
             }
             items.push(MenuEntry::new(Tool::Upload, "Upload"));
-            self.toolbar_more = Some((br, items));
-            more = Some(br);
+            self.toolbar_more = Some((more_r, items));
+            more = Some(more_r);
             x -= sq + 6.0;
         }
         let mut actions = Vec::new();
@@ -1257,13 +1257,13 @@ impl Page {
         for (i, (_, name)) in self.crumbs.iter().enumerate() {
             let face = if i == last { Face::Semibold } else { Face::Ui };
             let w = p.measure(face, m.text_title, name).min((limit - cx - 12.0).max(0.0));
-            let cr = Rect::new(cx, cy - 14.0, w + 12.0, 28.0);
+            let crumb = Rect::new(cx, cy - 14.0, w + 12.0, tk::BTN_H_SMALL);
             if i != last {
-                if self.hover == Some(Hit::Crumb(i)) { p.rbox(cr, 5.0, pal.hover); }
-                self.hits.push((Hit::Crumb(i), cr));
+                if self.hover == Some(Hit::Crumb(i)) { p.rbox(crumb, tk::RADIUS, pal.hover); }
+                self.hits.push((Hit::Crumb(i), crumb));
             }
             p.text(face, m.text_title, cx + 6.0, cy - 1.0, name, if i == last { pal.text } else { pal.text }, w);
-            cx = cr.right() + 2.0;
+            cx = crumb.right() + 2.0;
             if i != last {
                 p.icon(icons::CHEV_RIGHT, 12.0, cx + 6.0, cy, pal.faint);
                 cx += 14.0;
@@ -1292,16 +1292,16 @@ impl Page {
         button::draw_with_icon(p, pal, sort, Some(if self.sort.1 == Dir::Desc { icons::SORT_DESC } else { icons::SORT }), "", button::Kind::Subtle, look(self, h));
         self.hits.push((h, sort));
         // the grid / list switch
-        p.frame(seg, 6.0, pal.popup, pal.popup_line);
+        p.frame(seg, tk::RADIUS_CARD, pal.popup, pal.popup_line);
         for (k, (grid, icon)) in [(true, icons::GRID), (false, icons::LIST)].into_iter().enumerate() {
             let cell = Rect::new(seg.x + 1.0 + k as f32 * 32.0, seg.y + 1.0, 32.0, seg.h - 2.0);
             let on = self.grid == grid;
-            if on { p.rbox(cell, 5.0, pal.accent); } else if self.hover == Some(Hit::View(grid)) { p.rbox(cell, 5.0, pal.hover); }
+            if on { p.rbox(cell, tk::RADIUS, pal.accent); } else if self.hover == Some(Hit::View(grid)) { p.rbox(cell, tk::RADIUS, pal.hover); }
             p.icon(icon, 14.0, cell.cx(), cell.cy(), if on { pal.on_accent } else { pal.text });
             self.hits.push((Hit::View(grid), cell));
         }
         // Details
-        if self.details { p.rbox(info, 5.0, if self.hover == Some(Hit::Info) { mix(pal.on, pal.text, 0.06) } else { pal.on }); }
+        if self.details { p.rbox(info, tk::RADIUS, if self.hover == Some(Hit::Info) { mix(pal.on, pal.text, 0.06) } else { pal.on }); }
         let h = Hit::Info;
         button::draw_with_icon(p, pal, info, Some(icons::INFO), "", button::Kind::Subtle, if self.details { button::Look::default() } else { look(self, h) });
         self.hits.push((h, info));
@@ -1386,7 +1386,7 @@ impl Page {
             let rr = Rect::new(area.x + 4.0, area.y + 4.0 + i as f32 * self.list_pitch(), area.w - 8.0, self.list_row_h);
             let cy = rr.cy() - 1.0;
             let c1 = self.table.cell(head, 1);
-            p.rbox(Rect::new(c1.x + 10.0, cy - 8.0, 16.0, 16.0), 4.0, c);
+            p.rbox(Rect::new(c1.x + 10.0, cy - 8.0, 16.0, 16.0), tk::RADIUS_SM, c);
             skeleton::bar(p, c, c1.x + 10.0 + 24.0, cy, ((c1.w - 44.0) * [0.55, 0.4, 0.7, 0.35, 0.6][i % 5]).max(0.0), 10.0);
             let c2 = self.table.cell(head, 2);
             skeleton::bar(p, c, c2.x + 10.0, cy, (c2.w - 20.0).max(0.0) * 0.7, 10.0);
@@ -1446,7 +1446,7 @@ impl Page {
                     let t = Rect::new(area.x + 16.0 + col as f32 * (tw + GRID_GAP), area.y + 12.0 + line as f32 * (TILE_H + GRID_GAP), tw, TILE_H);
                     if t.y > area.bottom() { break; }
                     let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, thumb_h);
-                    p.rbox(th, 6.0, c);
+                    p.rbox(th, tk::RADIUS_CARD, c);
                     let ny = th.bottom() + 6.0 + name_line / 2.0;
                     skeleton::bar(p, c, t.x + 9.0, ny, (t.w - 18.0) * [0.7, 0.5, 0.6][i % 3], 10.0);
                     skeleton::bar(p, c, t.x + 9.0, ny + name_line / 2.0 + 6.0 + caption_line / 2.0, (t.w - 18.0) * 0.45, 8.0);
@@ -1460,10 +1460,10 @@ impl Page {
             if t.bottom() < area.y || t.y > area.bottom() { continue; }
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
-            if selected { p.frame(t, 8.0, pal.on, mix(pal.on, pal.accent, 0.40)); } else if hot { p.rbox(t, 8.0, pal.hover); }
-            if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, t, 8.0); }
+            if selected { p.frame(t, tk::RADIUS_POPUP, pal.on, mix(pal.on, pal.accent, 0.40)); } else if hot { p.rbox(t, tk::RADIUS_POPUP, pal.hover); }
+            if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, t, tk::RADIUS_POPUP); }
             let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, thumb_h);
-            if !row.folder { p.frame(th, 6.0, pal.pane, pal.line); }
+            if !row.folder { p.frame(th, tk::RADIUS_CARD, pal.pane, pal.line); }
             let (icon, tint) = row_icon(row, &fs, pal);
             if !fs.show_thumbnails || !draw_thumb(&mut self.thumbs, p, &row.id, th.inset(1.0)) {
                 if fs.show_icons { p.icon(icon, 40.0, th.cx(), th.cy(), tint); }
@@ -1506,12 +1506,12 @@ impl Page {
         let mut y = head.bottom();
         // the preview: the type's icon on the pane colour
         let prev = Rect::new(x, y, w, 150.0);
-        p.frame(prev, 8.0, pal.pane, pal.line);
+        p.frame(prev, tk::RADIUS_POPUP, pal.pane, pal.line);
         let (icon, tint) = row_icon(&row, &fs, pal);
         if !fs.show_thumbnails || !self.draw_thumb(p, &row.id, prev.inset(1.0)) { p.icon(icon, 48.0, prev.cx(), prev.cy(), tint); }
         y = prev.bottom() + 14.0;
         let name_line = 18.0 * m.text_scale.max(1.0);
-        p.text(Face::Semibold, 15.0 * m.text_scale, x, y + name_line / 2.0, &row.name, pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_SECTION * m.text_scale, x, y + name_line / 2.0, &row.name, pal.text, w);
         y += name_line + 14.0;
         // the actions: Open, Download, more
         let open_w = p.measure(Face::Semibold, button::TEXT, "Open") + 24.0;
@@ -1521,7 +1521,7 @@ impl Page {
         for (t, bw, kind, icon) in acts {
             if trash && t != Tool::More { continue; }
 
-            let br = Rect::new(bx, y, bw, 28.0);
+            let br = Rect::new(bx, y, bw, tk::BTN_H_SMALL);
             let h = Hit::Tool(t);
             let look = button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() };
             if icon.is_empty() { button::draw(p, pal, br, "Open", kind, look); } else { button::draw_with_icon(p, pal, br, Some(icon), "", kind, look); }
@@ -1611,20 +1611,20 @@ impl Page {
             let ty = bar.y - 6.0 - 9.0;
             let (text, frac) = crate::glance::quota_meter(Some(quota));
             let label = if self.separate_quota { "Files storage" } else { "Storage" };
-            p.text(Face::Ui, 12.0, meter.x, ty, label, pal.muted, 85.0);
-            p.text_right(Face::Ui, 12.0, meter.right(), ty, &text, pal.muted);
+            p.text(Face::Ui, tk::TEXT_SMALL, meter.x, ty, label, pal.muted, 85.0);
+            p.text_right(Face::Ui, tk::TEXT_SMALL, meter.right(), ty, &text, pal.muted);
             if frac >= 0.0 {
-                p.rbox(bar, 2.0, mix(pal.line, pal.text, 0.18));
-                if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, pal.accent); }
+                p.rbox(bar, tk::RADIUS_TRACK, mix(pal.line, pal.text, 0.18));
+                if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), tk::RADIUS_TRACK, pal.accent); }
             }
         }
     }
 
     /// The Folders section's head: a chevron and the title.
     fn draw_section(&mut self, p: &mut Painter, pal: &Palette, b: Rect) {
-        if self.hover == Some(Hit::NavHead) { p.rbox(b, 6.0, pal.hover); }
+        if self.hover == Some(Hit::NavHead) { p.rbox(b, tk::RADIUS_CARD, pal.hover); }
         glyph_chevron(p, b.x + 16.0, b.cy(), 12.0, self.side_open, pal.muted);
-        p.text(Face::Semibold, 12.0, b.x + 30.0, b.cy() - 2.0, "Folders", pal.muted, b.w - 40.0);
+        p.text(Face::Semibold, tk::TEXT_SMALL, b.x + 30.0, b.cy() - 2.0, "Folders", pal.muted, b.w - 40.0);
         self.hits.push((Hit::NavHead, b));
     }
 
@@ -1682,14 +1682,15 @@ fn row_icon(row: &FileRow, fs: &crate::files_view::FilesSettings, pal: &Palette)
 
 /// The colour of a file type's icon (the mockups' `.fc-*`).
 pub fn file_tint(name: &str) -> Rgb {
-    match file_icon(name) {
-        i if i == icons::PDF => [0xc4, 0x31, 0x4b],
-        i if i == icons::SHEET => [0x49, 0x82, 0x05],
-        i if i == icons::IMAGE => [0x87, 0x64, 0xb8],
-        i if i == icons::ZIP => [0x98, 0x6f, 0x0b],
-        i if i == icons::VIDEO => [0xca, 0x50, 0x10],
-        _ => [0x0f, 0x6c, 0xbd],
-    }
+    use tk::FileKind::*;
+    tk::file_colour(match file_icon(name) {
+        i if i == icons::PDF => Pdf,
+        i if i == icons::SHEET => Sheet,
+        i if i == icons::IMAGE => Image,
+        i if i == icons::ZIP => Archive,
+        i if i == icons::VIDEO => Video,
+        _ => Other,
+    })
 }
 
 /// "6 items".

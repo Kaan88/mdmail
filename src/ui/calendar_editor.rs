@@ -13,6 +13,7 @@
 //! video call" (the mockup draws it, but nothing in the app or the server says what link it
 //! would add, so it would do nothing).
 
+use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::calendar_page::Act;
 use super::icons;
@@ -673,7 +674,7 @@ impl Editor {
     fn draw_cust(&mut self, p: &mut Painter, pal: &Palette, win: Rect, focused: bool) {
         let labels = self.labels();
         let Some(mut c) = self.cust.take() else { return };
-        p.fill_a(win, [0, 0, 0], if pal.dark { 0.35 } else { 0.2 });
+        p.fill_a(win, tk::SCRIM, tk::scrim_nested_alpha(pal.dark));
         let rows = 2 + usize::from(c.unit == 1 || c.unit == 2);
         let body_h = 24.0 + 24.0 + rows as f32 * (ROW + GAP) + 8.0;
         let c0 = overlay::dialog_card(CUST_W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
@@ -683,10 +684,10 @@ impl Editor {
         let foot = crate::ui::elevation::dialog_card(p, pal, card);
         let x0 = card.x + overlay::DIALOG_PAD;
         let mut y = card.y + overlay::DIALOG_PAD;
-        p.text(Face::Semibold, 15.0, x0, y + 10.0, "Custom repeat", pal.text, card.w);
+        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x0, y + 10.0, "Custom repeat", pal.text, card.w);
         y += 36.0;
         // every N unit
-        p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "Repeat every", pal.text, 100.0);
+        p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "Repeat every", pal.text, 100.0);
         let nr = Rect::new(x0 + 96.0, y, 64.0, ROW);
         crate::ui::fieldstyle::draw_framed(p, pal, nr, &mut c.n, field::Look { focused: c.focus == CFoc::N, ..Default::default() }, crate::ui::caret::on(c.focus == CFoc::N && focused, nr));
         self.hits.push((EHit::CN, nr));
@@ -695,25 +696,25 @@ impl Editor {
         self.dropdown(p, pal, Rect::new(nr.right() + 8.0, y, 130.0, ROW), &unit_label, EHit::CUnit, None);
         y += ROW + GAP;
         if c.unit == 1 {
-            p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "On", pal.text, 90.0);
+            p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "On", pal.text, 90.0);
             for i in 0..7 {
                 let r = Rect::new(x0 + 96.0 + i as f32 * 36.0, y, 32.0, ROW);
                 let on = c.days[i];
                 let hot = self.hover == Some(EHit::CDay(i));
-                if on { p.rbox(r, 16.0, pal.accent); } else { p.frame(r, 16.0, if hot { pal.hover } else { pal.field }, mix(pal.line, pal.text, 0.3)); }
-                p.text_center(Face::Semibold, 12.0, r, DAY_LETTERS[i], if on { pal.on_accent } else { pal.text });
+                if on { p.rbox(r, r.h / 2.0, pal.accent); } else { p.frame(r, r.h / 2.0, if hot { pal.hover } else { pal.field }, mix(pal.line, pal.text, 0.3)); }
+                p.text_center(Face::Semibold, tk::TEXT_SMALL, r, DAY_LETTERS[i], if on { pal.on_accent } else { pal.text });
                 self.hits.push((EHit::CDay(i), r));
             }
             y += ROW + GAP;
         } else if c.unit == 2 {
-            p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "On", pal.text, 90.0);
+            p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "On", pal.text, 90.0);
             let d = c.start.date();
             let label = if c.nth { format!("The {} {}", nth_name(nth_of(d)), d.format("%A")) } else { format!("Day {}", d.day()) };
             self.dropdown(p, pal, Rect::new(x0 + 96.0, y, 220.0, ROW), &label, EHit::CMonth, None);
             y += ROW + GAP;
         }
         // ends
-        p.text(Face::Ui, 13.0, x0, y + ROW / 2.0, "Ends", pal.text, 90.0);
+        p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "Ends", pal.text, 90.0);
         self.dropdown(p, pal, Rect::new(x0 + 96.0, y, 130.0, ROW), ENDS[c.ends.min(2)], EHit::CEnds, None);
         let ex = x0 + 96.0 + 130.0 + 8.0;
         if c.ends == 1 {
@@ -721,18 +722,18 @@ impl Editor {
             datepicker::draw(p, pal, self.until_r, &mut c.until, &labels, datepicker::Look { date_focused: c.focus == CFoc::Until && focused, ring: true, ..Default::default() });
             self.hits.push((EHit::CUntil, self.until_r));
         } else if c.ends == 2 {
-            let cr = Rect::new(ex, y, 64.0, ROW);
-            crate::ui::fieldstyle::draw_framed(p, pal, cr, &mut c.count, field::Look { focused: c.focus == CFoc::Count, ..Default::default() }, crate::ui::caret::on(c.focus == CFoc::Count && focused, cr));
-            self.hits.push((EHit::CCount, cr));
+            let count_r = Rect::new(ex, y, 64.0, ROW);
+            crate::ui::fieldstyle::draw_framed(p, pal, count_r, &mut c.count, field::Look { focused: c.focus == CFoc::Count, ..Default::default() }, crate::ui::caret::on(c.focus == CFoc::Count && focused, count_r));
+            self.hits.push((EHit::CCount, count_r));
             let k = Cust::number(&c.count, 9999);
-            p.text(Face::Ui, 13.0, cr.right() + 8.0, y + ROW / 2.0, if k == 1 { "time" } else { "times" }, pal.text, 60.0);
+            p.text(Face::Ui, tk::TEXT, count_r.right() + 8.0, y + ROW / 2.0, if k == 1 { "time" } else { "times" }, pal.text, 60.0);
         }
         // the footer
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
         let sw = overlay::dialog_button_w(p, "Done");
-        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, 32.0);
+        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, tk::BTN_H);
         let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
+        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, tk::BTN_H);
         overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(EHit::CCancel), self.pressed == Some(EHit::CCancel));
         overlay::draw_dialog_button(p, pal, save, "Done", true, self.hover == Some(EHit::CDone), self.pressed == Some(EHit::CDone));
         self.hits.push((EHit::CCancel, cancel));
@@ -1177,7 +1178,7 @@ impl Editor {
         let n_rows = self.rows.len().max(1);
         let body_h = 24.0 + 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + NOTES_H + 24.0
             + if self.grant_revoked || self.error.is_some() { 24.0 } else { 0.0 };
-        p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
         let c0 = overlay::dialog_card(W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
         let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
         let foot = crate::ui::elevation::dialog_card(p, pal, card);
@@ -1201,7 +1202,7 @@ impl Editor {
         datepicker::draw(p, pal, self.start_r, &mut self.start, &labels, datepicker::Look { date_focused: self.focus == Foc::StartDate && focused, time_focused: self.focus == Foc::StartTime && focused, ring, ..Default::default() });
         self.hits.push((EHit::Start, self.start_r));
         x = self.start_r.right() + 10.0;
-        p.text(Face::Ui, 13.0, x, y + ROW / 2.0, "to", pal.muted, 20.0);
+        p.text(Face::Ui, tk::TEXT, x, y + ROW / 2.0, "to", pal.muted, 20.0);
         x += 26.0;
         self.end_r = Rect::new(x, y, pick_w, ROW);
         datepicker::draw(p, pal, self.end_r, &mut self.end, &labels, datepicker::Look { date_focused: self.focus == Foc::EndDate && focused, time_focused: self.focus == Foc::EndTime && focused, ring, ..Default::default() });
@@ -1209,10 +1210,10 @@ impl Editor {
         // all day: right-aligned when it fits, else under
         let tg = Rect::new((card.right() - overlay::DIALOG_PAD - 40.0 - 66.0).max(self.end_r.right() + 12.0), y + 6.0, toggle::TOGGLE_W, toggle::TOGGLE_H);
         toggle::draw_toggle(p, pal, tg, &self.all_day, toggle::Look { hovered: self.hover == Some(EHit::AllDay), ..Default::default() });
-        p.text(Face::Ui, 13.0, tg.right() + 8.0, y + ROW / 2.0, "All day", pal.text, 60.0);
+        p.text(Face::Ui, tk::TEXT, tg.right() + 8.0, y + ROW / 2.0, "All day", pal.text, 60.0);
         self.hits.push((EHit::AllDay, Rect::new(tg.x, y, tg.w + 70.0, ROW)));
         let hint = if self.all_day.on() { String::new() } else { match &self.tz { Some(z) if z.as_str() != crate::platform::local_tz() => format!("{z} · {}", ce::your_time(self.start_dt(), self.end_dt(), false, z)), _ => String::new() } };
-        if !hint.is_empty() { p.text(Face::Ui, 12.0, x0 + 32.0, y + ROW + 8.0, &hint, pal.muted, 520.0); }
+        if !hint.is_empty() { p.text(Face::Ui, tk::TEXT_SMALL, x0 + 32.0, y + ROW + 8.0, &hint, pal.muted, 520.0); }
         y += ROW + GAP;
         // repeat and reminders
         self.icon_row(p, pal, x0, y, icons::RELOAD);
@@ -1228,7 +1229,7 @@ impl Editor {
                 let label = reminders::row_label(&self.rows[i].row);
                 self.dropdown(p, pal, Rect::new(bx + 32.0, ry, 220.0, ROW), &label, EHit::Reminder(i), None);
                 let xr = Rect::new(bx + 32.0 + 224.0, ry, 28.0, ROW);
-                if self.hover == Some(EHit::RemoveReminder(i)) { p.rbox(xr.inset(2.0), 5.0, pal.hover); }
+                if self.hover == Some(EHit::RemoveReminder(i)) { p.rbox(xr.inset(2.0), tk::RADIUS, pal.hover); }
                 p.icon(icons::CROSS, 12.0, xr.cx(), xr.cy(), pal.muted);
                 self.hits.push((EHit::RemoveReminder(i), xr));
                 if i == 0 {
@@ -1254,17 +1255,17 @@ impl Editor {
         // notes
         self.icon_row(p, pal, x0, y, icons::DOC);
         let nr = Rect::new(x0 + 32.0, y, iw - 32.0, NOTES_H);
-        p.frame(nr, 6.0, pal.field, if self.focus == Foc::Notes && focused { pal.accent } else { mix(pal.line, pal.text, 0.3) });
+        p.frame(nr, tk::RADIUS_CARD, pal.field, if self.focus == Foc::Notes && focused { pal.accent } else { mix(pal.line, pal.text, 0.3) });
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
         let colors = AreaColors::from_palette(pal);
         let on = self.focus == Foc::Notes && focused;
-        self.notes.draw_highlighted(p, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), &colors, crate::ui::selection::highlight(pal, false), on, super::caret::on(on, nr));
-        self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, 13.0, p.scale), false);
+        self.notes.draw_highlighted(p, Area::new(self.notes_rect, Face::Ui, tk::TEXT, p.scale), &colors, crate::ui::selection::highlight(pal, false), on, super::caret::on(on, nr));
+        self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, tk::TEXT, p.scale), false);
         self.hits.push((EHit::Notes, nr));
         y = nr.bottom() + GAP;
         let error = if self.grant_revoked { Some(GRANT_REVOKED) } else { self.error.as_deref() };
         if let Some(e) = error {
-            p.text(Face::Ui, m.text_small, x0, y + 8.0, e, if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger }, iw);
+            p.text(Face::Ui, m.text_small, x0, y + 8.0, e, tk::danger_ink(pal), iw);
         }
         // the footer
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
@@ -1280,9 +1281,9 @@ impl Editor {
         self.dropdown(p, pal, Rect::new(fx, by + 2.0, 140.0, 28.0), fb, EHit::FreeBusy, None);
         let label = self.send_label();
         let sw = overlay::dialog_button_w(p, label);
-        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, 32.0);
+        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, tk::BTN_H);
         let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
+        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, tk::BTN_H);
         overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(EHit::Cancel), self.pressed == Some(EHit::Cancel));
         if self.can_save() {
             overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(EHit::Save), self.pressed == Some(EHit::Save));
@@ -1315,18 +1316,18 @@ impl Editor {
             let mut r = Rect::new(fr.x, fr.bottom() + 2.0, fr.w.min(380.0), h);
             if r.bottom() > self.area.bottom() - 8.0 { r.y = (fr.y - h - 2.0).max(8.0); }
             crate::ui::elevation::mid(p, r, 8.0, pal.dark);
-            p.frame(r, 8.0, pal.popup, pal.popup_line);
+            p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
             for (i, s) in self.sug.clone().iter().enumerate() {
                 let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 40.0, r.w - 8.0, 40.0);
-                if self.hover == Some(EHit::Sugg(i)) || i == self.sug_at { p.rbox(row, 5.0, pal.hover); }
+                if self.hover == Some(EHit::Sugg(i)) || i == self.sug_at { p.rbox(row, tk::RADIUS, pal.hover); }
                 let sr = crate::chips::suggestion_row(s);
                 let av = Rect::new(row.x + 8.0, row.cy() - 14.0, 28.0, 28.0);
-                p.rbox(av, 14.0, mix(pal.on, pal.accent, 0.3));
-                p.text_center(Face::Semibold, 11.0, av, &sr.initials, pal.text);
-                if sr.detail.is_empty() { p.text(Face::Ui, 13.0, av.right() + 10.0, row.cy(), &sr.name, pal.text, row.right() - av.right() - 18.0); }
+                p.rbox(av, tk::RADIUS_PILL, mix(pal.on, pal.accent, 0.3));
+                p.text_center(Face::Semibold, tk::TEXT_LABEL, av, &sr.initials, pal.text);
+                if sr.detail.is_empty() { p.text(Face::Ui, tk::TEXT, av.right() + 10.0, row.cy(), &sr.name, pal.text, row.right() - av.right() - 18.0); }
                 else {
-                    p.text(Face::Ui, 13.0, av.right() + 10.0, row.cy() - 8.0, &sr.name, pal.text, row.right() - av.right() - 18.0);
-                    p.text(Face::Ui, 11.5, av.right() + 10.0, row.cy() + 9.0, &sr.detail, pal.muted, row.right() - av.right() - 18.0);
+                    p.text(Face::Ui, tk::TEXT, av.right() + 10.0, row.cy() - 8.0, &sr.name, pal.text, row.right() - av.right() - 18.0);
+                    p.text(Face::Ui, tk::TEXT_CAPTION, av.right() + 10.0, row.cy() + 9.0, &sr.detail, pal.muted, row.right() - av.right() - 18.0);
                 }
                 self.hits.push((EHit::Sugg(i), row));
             }
