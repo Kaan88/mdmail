@@ -84,6 +84,12 @@ impl Shell {
         FieldArea::new(g.field, FieldHit { area: text, face: Face::Ui, size: self.m.text, scale })
     }
 
+    /// The input method's rectangle: the name field's text, while the card is up.
+    pub(super) fn tag_new_ime(&self, cx: &Cx<'_, Msg>) -> Option<Rect> {
+        let g = self.tag_new_geo(cx)?;
+        Some(self.tag_new_area(&g, cx.scale()).text().area)
+    }
+
     pub(super) fn draw_tag_new(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         let Some(g) = self.tag_new_geo(cx) else { return };
         let pal = self.col.pal;

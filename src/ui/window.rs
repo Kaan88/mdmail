@@ -279,6 +279,8 @@ pub struct Shell {
     over_clear: bool,
     /// The text field the input method is pointed at.
     ime: Option<Fid>,
+    /// A page's or an overlay's box has the input method (`page_ime_rect`).
+    page_ime: bool,
     /// A sign-out is running on its worker.
     signing_out: bool,
     /// Failed mail writes left the list and folders possibly wrong (`writeq::Stale`).
@@ -524,6 +526,7 @@ impl Shell {
             sx: SearchUi::new(),
             over_clear: false,
             ime: None,
+            page_ime: false,
             signing_out: false,
             writes_stale: Default::default(),
             focus: Focus::new(),
@@ -3409,7 +3412,18 @@ impl Shell {
         }
         // the sign-in card scrolled or moved: the caret is somewhere else, say so again
         if self.signin.take_moved() { self.ime = None; }
-        let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
+        // a box of an overlay or a page (`page_ime_rect`): its caret is asked every time (the
+        // host drops a rectangle it already has), and it gives way when the keyboard leaves it
+        if cx.focused() {
+            if let Some(area) = self.page_ime_rect(cx) {
+                self.ime = None;
+                self.page_ime = true;
+                cx.set_ime_focus(Some(area));
+                return;
+            }
+        }
+        if std::mem::take(&mut self.page_ime) { self.ime = None; cx.set_ime_focus(None); }
+        let want = self.focus.focused().filter(|f| matches!(f, Fid::Search | Fid::Comp(super::composer::Part::Field(_) | super::composer::Part::Body | super::composer::Part::Find | super::composer::Part::OverName | super::composer::Part::OverAddr) | Fid::Sign(signin::Part::Field(signin::Field::Email | signin::Field::Server))) && cx.focused());
         if matches!(want, Some(Fid::Comp(super::composer::Part::Body))) {
             if let Some(area) = body_ime_update(self.comp_caret, rich, rich_has_input) {
                 self.ime = want;
@@ -3422,6 +3436,10 @@ impl Shell {
             Some(Fid::Search) => self.frame(cx).search.map(|r| self.search.text_rect(r)),
             Some(Fid::Comp(super::composer::Part::Field(f))) => self.composer.as_ref().and_then(|k| k.rect(super::composer::Part::Field(f)).map(|r| k.fields[f as usize].0.text_rect(r))),
             Some(Fid::Comp(super::composer::Part::Find)) => self.composer.as_ref().and_then(|k| Some(k.find.as_ref()?.0.text_rect(k.rect(super::composer::Part::Find)?))),
+            Some(Fid::Comp(p @ (super::composer::Part::OverName | super::composer::Part::OverAddr))) => self.composer.as_ref().and_then(|k| {
+                let i = usize::from(p == super::composer::Part::OverAddr);
+                crate::ui::textin::framed_ime(&k.over.as_ref()?.get(i)?.0, k.parts_rect(p))
+            }),
             Some(Fid::Comp(_)) => None,
             Some(Fid::Sign(p @ signin::Part::Field(f))) => self.signin.rect(p).map(|r| self.signin.fields[f as usize].0.text_rect(r)),
             _ => None,
@@ -5008,7 +5026,13 @@ impl App for Shell {
                     if self.list.drag(f.mail_area(), Axis::Horizontal, x, y) { cx.request_redraw_all(); }
                 }
                 // a selection being dragged out in the reader's body
-                if self.reader.selecting && self.reader.drag(x, y) { cx.request_redraw(f.reader); }
+                let edge_was = self.reader.edge_step() != 0.0;
+                if self.reader.selecting && self.reader.drag(x, y) {
+                    cx.request_redraw(f.reader);
+                    // out past the top or bottom: the edge scroll runs until the pointer is back or
+                    // let go (armed once: a move while it runs does not put the next tick off)
+                    if !edge_was && self.reader.edge_step() != 0.0 { cx.timer_at(super::reader_pane::EDGE_TIMER, cx.now() + super::reader_pane::EDGE_TICK); }
+                }
                 let t = self.target(cx, x, y);
                 // the pointer onto or off an avatar (same row): its check affordance comes or goes
                 let av = match t { Some(Target::ListRow(r)) if self.mlist.on_avatar(self.list_body(&f), r, x, y) => Some(r), _ => None };
@@ -5223,6 +5247,13 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        if name == super::reader_pane::EDGE_TIMER {
+            if self.reader.edge_tick() {
+                cx.request_redraw_all();
+                cx.timer_at(name, cx.now() + super::reader_pane::EDGE_TICK);
+            }
+            return;
+        }
         if name == file_drop::REFUSAL_TIMER {
             if self.file_drop.refusal.take().is_some() { cx.request_redraw_all(); }
             return;

@@ -63,6 +63,67 @@ impl Shell {
         true
     }
 
+    /// The input method's rectangle for a text box outside the fixed list in `sync_ime` (the
+    /// search, the composer, sign-in, the dialogs and the Assistant): the palette's query, the
+    /// new-tag card, the shortcuts sheet's filter, and the box with the keyboard on the shown
+    /// page (Calendar, Files and its picker, Contacts, Settings, Admin). One rule for all of
+    /// them (`textin::ime_rect`, `framed_ime`, `area_ime`): the caret's box, never a secret.
+    pub(super) fn page_ime_rect(&mut self, cx: &mut Cx<'_, Msg>) -> Option<Rect> {
+        let scale = cx.scale();
+        let text = self.m.text;
+        if self.ov.pal.is_some() { return self.palette_ime(); }
+        if self.rx.tag_new.is_some() { return self.tag_new_ime(cx); }
+        if let Some(s) = self.ov.sheet.as_mut() { return textin::ime_rect(s, scale); }
+        if let Some(p) = self.sx.panel.as_mut() { return p.ime_rect(); }
+        let focused = self.focus.focused();
+        if self.view == RailItem::Mail {
+            if let Some(p) = self.files.picker.as_mut() { return textin::ime_rect(p, scale); }
+            if let Some(d) = self.composer.as_ref().and_then(|c| c.dialog.as_ref()) { return d.ime_rect(); }
+            return None;
+        }
+        match self.view {
+            RailItem::Calendar if self.cal_on() && (focused == Some(Fid::Calendar) || self.cal.modal()) => {
+                let page = self.cal.page.as_mut()?;
+                if let Some(ed) = page.editor.as_mut().filter(|e| e.notes_focused()) {
+                    let a = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
+                    return textin::area_ime(cx, &mut ed.notes, a);
+                }
+                if page.editor.is_none() {
+                    if let Some(tp) = page.task_panel.as_mut().filter(|t| t.notes_focused()) {
+                        let a = Area::new(tp.notes_rect, Face::Ui, 13.0, scale);
+                        return textin::area_ime(cx, &mut tp.notes, a);
+                    }
+                }
+                textin::ime_rect(page, scale)
+            }
+            RailItem::Files if focused == Some(Fid::Files) || self.files.picker.is_some() => {
+                if let Some(p) = self.files.picker.as_mut() { return textin::ime_rect(p, scale); }
+                textin::ime_rect(self.files.page.as_mut()?, scale)
+            }
+            RailItem::Contacts if focused == Some(Fid::Contacts) => self.contacts.page.as_mut()?.ime_rect(cx, text),
+            RailItem::Settings if focused == Some(Fid::Settings) => {
+                let page = self.settings_page.as_mut()?;
+                if page.find_focus { return textin::framed_ime(&page.find, page.find_rect); }
+                if let Some(a) = page.lines_area(text, scale) {
+                    if let Some(l) = page.lines.as_mut() { return textin::area_ime(cx, &mut l.area, a); }
+                }
+                let id = page.form.focused_text_id()?;
+                let rows = page.form.rows();
+                let i = rows.iter().position(|r| r.id() == Some(id))?;
+                if matches!(rows[i], mdshared_ui::settings::Row::Text { secret: true, .. }) { return None; }
+                Some(page.form.control_rect(i)).filter(|r| r.w > 0.0 && r.h > 0.0)
+            }
+            _ if self.admin_view() && (focused == Some(Fid::Admin) || self.admin_modal()) => {
+                let page = self.admin.page.as_mut()?;
+                if let Some((ta, r, true)) = page.message_area() {
+                    return textin::area_ime(cx, ta, Area::new(r, Face::Ui, 13.0, scale));
+                }
+                textin::ime_rect(page, scale)
+            }
+            _ => None,
+        }
+    }
+
     /// The pages' text boxes' edit menus, over everything the window drew (the menus of the
     /// search, the composer and sign-in are drawn where they were).
     pub(super) fn draw_text_menus(&mut self, p: &mut Painter, w: f32, h: f32) {

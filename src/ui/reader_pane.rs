@@ -497,6 +497,10 @@ struct Geo {
     card_bodies: Vec<(String, Rect)>,
 }
 
+/// The reader's edge scroll timer (a selection drag held past the view's top or bottom) and its period.
+pub const EDGE_TIMER: &str = "mdmail.reader.edge";
+pub const EDGE_TICK: std::time::Duration = std::time::Duration::from_millis(30);
+
 pub struct Reader {
     pub guard: OpenGuard,
     pub mark: PendingMark,
@@ -527,6 +531,10 @@ pub struct Reader {
     /// The signed-in account's display name (the quick reply bar's avatar).
     pub me_name: String,
     pub selecting: bool,
+    /// Where the pointer was last seen in a selection drag: held past the view's top or bottom,
+    /// the edge scroll ([`Reader::edge_tick`]) scrolls toward it. None when no drag, and
+    /// after a release or another message.
+    drag_at: Option<(f32, f32)>,
     /// The body shows in the HTML view (else as text).
     pub html: bool,
     pub banners: Vec<BannerView>,
@@ -614,6 +622,7 @@ impl Reader {
             many_unread: true,
             me_name: String::new(),
             selecting: false,
+            drag_at: None,
             html: false,
             banners: Vec::new(),
             unsub_tip: None,
@@ -660,6 +669,7 @@ impl Reader {
     }
 
     fn reset_extras(&mut self) {
+        self.drag_at = None;
         self.source_mode = false;
         self.quote_at = None;
         self.quote_open = false;
@@ -896,6 +906,7 @@ impl Reader {
 
     pub fn drag(&mut self, x: f32, y: f32) -> bool {
         if !self.selecting { return false; }
+        self.drag_at = Some((x, y));
         let Some((cx, cy)) = self.scroll.viewport().to_content_clamped(self.geo.view, x, y) else { return false };
         if let Some(id) = self.sel_card.clone() {
             let Some(r) = self.geo.card_bodies.iter().find(|(i, _)| *i == id).map(|(_, r)| *r) else { return false };
@@ -908,9 +919,41 @@ impl Reader {
         true
     }
 
+    /// How far one tick of the edge scroll moves the view: negative while a selection drag is
+    /// held above the view, positive below it, faster the farther out (4 to 48 px a tick); 0
+    /// with no drag, the pointer inside the view, or no more to scroll that way.
+    pub fn edge_step(&self) -> f32 {
+        if !self.selecting { return 0.0; }
+        let Some((_, y)) = self.drag_at else { return 0.0 };
+        let v = self.geo.view;
+        if v.h <= 0.0 { return 0.0; }
+        let d = if y < v.y { y - v.y } else if y >= v.bottom() { y - v.bottom() + 1.0 } else { return 0.0 };
+        let oy = self.scroll.offset().1 as f32;
+        let max = self.scroll.max().1 as f32;
+        if (d < 0.0 && oy <= 0.0) || (d > 0.0 && oy >= max) { return 0.0; }
+        (d.abs() * 0.5 + 4.0).min(48.0).copysign(d)
+    }
+
+    /// A tick of the edge scroll ([`EDGE_TIMER`]): the view moves by [`edge_step`](Self::edge_step) and the
+    /// selection follows the held pointer onto the text scrolled in. False when there was nothing
+    /// to do (the timer stops).
+    pub fn edge_tick(&mut self) -> bool {
+        let step = self.edge_step();
+        let Some((x, y)) = self.drag_at.filter(|_| step != 0.0) else { return false };
+        let off = (self.scroll.offset().1 as f32 + step).clamp(0.0, self.scroll.max().1 as f32);
+        self.anchor = None;
+        self.open_scroll = false;
+        self.reveal_new = None;
+        self.scroll_goal = None;
+        self.scroll.set_offset((0.0, f64::from(off)));
+        self.drag(x, y);
+        true
+    }
+
     pub fn release(&mut self) -> bool {
         let was = self.selecting;
         self.selecting = false;
+        self.drag_at = None;
         match self.sel_card.as_ref().and_then(|id| self.cards.get_mut(id)) {
             Some(b) => b.text.release(),
             None => self.body.release(),
@@ -2491,6 +2534,71 @@ mod tests {
         assert_ne!(base, k(1.5, 500.0, Face::Ui, 14.0, 90));
         assert_ne!(base, k(1.0, 499.0, Face::Ui, 14.0, 90));
         assert_ne!(base, k(1.0, 500.0, Face::Ui, 14.0, 91));
+    }
+
+    /// A selection drag held below the view scrolls the reader on each tick and the selection
+    /// grows onto the text scrolled in; back inside, or let go, the ticks do nothing (the timer
+    /// stops). Above the view it scrolls back up, and stops at the top (I5).
+    #[test]
+    fn a_drag_held_past_the_edge_scrolls_and_grows_the_selection() {
+        use super::*;
+        use mdshared_ui::keys::Mods;
+        let mut rd = Reader::new();
+        let text: String = (0..200).map(|i| format!("line {i}
+")).collect();
+        rd.body.set_text(&text);
+        rd.shown = Shown::Ready;
+        let mut bmp = mdshared_text::Bitmap::new(400, 400);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = Colours::new(false).pal;
+        rd.geo.lines = seltext::lines(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &pal, 300.0, Face::Ui, 14.0, &rd.body);
+        rd.body.set_lines(&rd.geo.lines);
+        let h = rd.geo.lines.last().map(|l| l.y + l.height).unwrap();
+        rd.geo.view = Rect::new(0.0, 0.0, 300.0, 200.0);
+        rd.geo.body = Rect::new(0.0, 0.0, 300.0, h);
+        rd.geo.content_h = h;
+        rd.scroll.set_view((300.0, 200.0));
+        rd.scroll.set_content((300.0, f64::from(h)));
+        let off = |rd: &Reader| rd.scroll.offset().1;
+        let len = |rd: &Reader| rd.body.selected_text().len();
+
+        assert!(rd.press(10.0, 5.0, Mods::default(), 1));
+        assert!(rd.drag(10.0, 150.0));
+        assert_eq!(rd.edge_step(), 0.0, "inside the view: no edge scroll");
+        assert!(!rd.edge_tick());
+        let inside = len(&rd);
+        assert!(inside > 0);
+
+        assert!(rd.drag(10.0, 260.0));
+        assert!(rd.edge_step() > 0.0, "below the view: it scrolls down");
+        let mut last = (off(&rd), len(&rd));
+        for _ in 0..5 {
+            assert!(rd.edge_tick());
+            let now = (off(&rd), len(&rd));
+            assert!(now.0 > last.0 && now.1 > last.1, "each tick scrolls and the selection grows: {last:?} -> {now:?}");
+            last = now;
+        }
+
+        // back inside the view: the next tick does nothing
+        assert!(rd.drag(10.0, 100.0));
+        assert!(!rd.edge_tick());
+        assert_eq!(off(&rd), last.0);
+
+        // above: it scrolls back up and stops at the top
+        assert!(rd.drag(10.0, -100.0));
+        assert!(rd.edge_step() < 0.0);
+        let mut ticks = 0;
+        while rd.edge_tick() { ticks += 1; assert!(ticks < 1000); }
+        assert_eq!(off(&rd), 0.0);
+
+        // let go below the view: nothing scrolls on
+        assert!(rd.drag(10.0, 260.0));
+        assert!(rd.edge_step() > 0.0);
+        assert!(rd.release());
+        let (o, n) = (off(&rd), len(&rd));
+        assert_eq!(rd.edge_step(), 0.0);
+        assert!(!rd.edge_tick());
+        assert_eq!((off(&rd), len(&rd)), (o, n), "released: the selection and the view stay");
     }
 
     /// Shift with an arrow, Home or End refines a selection that exists; without one, or without

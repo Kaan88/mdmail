@@ -238,6 +238,35 @@ pub fn cursor<F: Fields + ?Sized>(page: &mut F, x: f32, y: f32) -> Option<mdshar
     (over || slots.iter().any(|s| s.input.is_dragging())).then_some(Cursor::Text)
 }
 
+/// Where an input method's candidate window goes for a one-line framed field drawn in `r`: its
+/// text rectangle (as the search, the composer and sign-in report it). None for a field not drawn
+/// yet or a secret: an input method must not see (or keep) a password.
+pub fn framed_ime(f: &FramedField, r: Rect) -> Option<Rect> {
+    (r.w > 0.0 && r.h > 0.0 && !f.field().is_secret()).then(|| f.text_rect(r))
+}
+
+/// The caret of a text area drawn in `area`, measured with the window's own Gfx (the area's text
+/// rectangle when there is none to measure with). None for an area not drawn yet.
+pub fn area_ime<M: 'static>(cx: &mut Cx<'_, M>, ta: &mut mdshared_ui::textarea::TextArea, area: mdshared_ui::textarea::Area) -> Option<Rect> {
+    if area.rect.w <= 0.0 || area.rect.h <= 0.0 { return None; }
+    Some(cx.gfx().and_then(|g| ta.caret_rect(g, area)).unwrap_or(area.rect))
+}
+
+/// The input method's rectangle for the page's field with the keyboard ([`Fields::text_focus`]):
+/// None when no field has it, it is not drawn, or it is a secret. Every page that routes its
+/// boxes through this module reports its caret through this one rule (I4).
+pub fn ime_rect<F: Fields + ?Sized>(page: &mut F, scale: f32) -> Option<Rect> {
+    let k = page.text_focus()?;
+    let slots = page.text_slots();
+    let s = slots.iter().find(|s| s.key == k)?;
+    if s.r.w <= 0.0 || s.r.h <= 0.0 { return None; }
+    match &s.field {
+        Field::Framed(f) => framed_ime(f, s.r),
+        Field::Token(tf, lay) => (!tf.field().is_secret()).then(|| lay.input_area(s.r, scale).text().area),
+        Field::Bare(f, hit) => (!f.is_secret()).then(|| if hit.area.w > 0.0 { hit.area } else { s.r }),
+    }
+}
+
 /// Ends every drag and closes every menu (the page is left): true when a menu closed.
 pub fn cancel_inputs<F: Fields + ?Sized>(page: &mut F) -> bool {
     let mut any = false;
@@ -388,6 +417,81 @@ mod tests {
         assert!(!has("let f = FramedField::new().with_placeholder(\".with_undo()\");"), "a string");
         assert!(!has("let f = FramedField::default();\nlet g = FramedField::new().with_undo();"), "the next field's undo is not this one's");
         assert!(!has("S { a: FramedField::new(), b: FramedField::new().with_undo() }"), "the next field in a struct literal");
+    }
+
+    /// A page of three boxes: a framed one, a bare one and a secret.
+    struct Three { framed: FramedField, bare: TextField, secret: FramedField, ins: [FieldInput; 3], focus: Option<u8> }
+
+    impl Fields for Three {
+        type Key = u8;
+        fn text_at(&self, _: f32, _: f32) -> Option<u8> { None }
+        fn text_focus(&self) -> Option<u8> { self.focus }
+        fn text_slots(&mut self) -> Vec<Slot<'_, u8>> {
+            let [a, b, c] = &mut self.ins;
+            let hit = mdshared_ui::textfield::FieldHit { area: Rect::new(12.0, 40.0, 80.0, 20.0), face: mdshared_ui::gfx::Face::Ui, size: 13.0, scale: 1.0 };
+            vec![
+                Slot { key: 0, field: Field::Framed(&mut self.framed), input: a, r: Rect::new(10.0, 10.0, 200.0, 28.0) },
+                Slot { key: 1, field: Field::Bare(&mut self.bare, hit), input: b, r: Rect::new(10.0, 40.0, 100.0, 20.0) },
+                Slot { key: 2, field: Field::Framed(&mut self.secret), input: c, r: Rect::new(10.0, 70.0, 200.0, 28.0) },
+            ]
+        }
+        fn text_edited(&mut self, _: u8) {}
+        fn text_menu_open(&self) -> bool { false }
+    }
+
+    /// Every box of a page that routes through this module reports a rectangle for the input
+    /// method while it has the keyboard (its text, inside its frame); none when no box has the
+    /// keyboard, and never a secret (I4).
+    #[test]
+    fn the_box_with_the_keyboard_reports_its_caret_to_the_input_method() {
+        let mut secret = FramedField::new().with_undo();
+        secret.field_mut().set_secret(true);
+        let mut bare = TextField::new();
+        bare.set_undo(true);
+        let mut page = Three { framed: FramedField::new().with_undo(), bare, secret, ins: [input("mdmail.field.t0"), input("mdmail.field.t1"), input("mdmail.field.t2")], focus: None };
+        assert_eq!(ime_rect(&mut page, 1.0), None, "no box has the keyboard");
+        page.focus = Some(0);
+        let r = ime_rect(&mut page, 1.0).expect("the framed box");
+        let frame = Rect::new(10.0, 10.0, 200.0, 28.0);
+        assert!(r.w > 0.0 && r.x >= frame.x && r.right() <= frame.right() && r.y >= frame.y && r.bottom() <= frame.bottom(), "{r:?} inside {frame:?}");
+        assert_eq!(Some(r), framed_ime(&page.framed, frame));
+        page.focus = Some(1);
+        assert_eq!(ime_rect(&mut page, 1.0), Some(Rect::new(12.0, 40.0, 80.0, 20.0)), "a bare box: its text rectangle");
+        page.focus = Some(2);
+        assert_eq!(ime_rect(&mut page, 1.0), None, "a secret is never the input method's");
+        assert_eq!(framed_ime(&page.framed, Rect::default()), None, "a box not drawn yet");
+    }
+
+    /// Every source file that makes a text box (a one-line field, a token field, a text area or
+    /// a field's input) reports its caret to the input method (`ime_rect`, `framed_ime`,
+    /// `area_ime`, an `..._ime(` of its own, `set_ime_focus`, or a `textin::Fields` impl that
+    /// `Shell::page_ime_rect` asks), or says in a `// ime:` line where it is reported or why it
+    /// never is. A new box without one fails here (I4).
+    #[test]
+    fn every_text_box_reports_its_caret() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() { walk(&p, out); } else if p.extension().is_some_and(|x| x == "rs") { out.push(p); }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let makes = ["textin::input(", "FieldInput::new(", "TextArea::new(", "TextArea::with_text(", "FramedField::new(", "FramedField::default(", "TextField::new(", "TextField::default(", "TokenField::new("];
+        let reports = ["ime_rect", "framed_ime", "area_ime", "set_ime_focus", "ime_area", "_ime(", "// ime: ", "Fields for "];
+        let mut missing = Vec::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let code = code_only(&text);
+            if !makes.iter().any(|m| code.contains(m)) { continue; }
+            if !reports.iter().any(|r| text.contains(r)) { missing.push(f.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap_or(&f).display().to_string()); }
+        }
+        assert!(missing.is_empty(), "text boxes with no input method caret: {missing:?}");
+        // the pages' and overlays' boxes are all asked by the one window rule
+        let shell = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/window/textboxes.rs")).unwrap();
+        for page in ["palette_ime", "tag_new_ime", "ov.sheet", "sx.panel", "c.dialog", "files.picker", "cal.page", "files.page", "contacts.page", "settings_page", "admin.page", "focused_text_id", "lines_area", "find_rect"] {
+            assert!(shell.contains(page), "page_ime_rect does not ask {page}");
+        }
     }
 
     #[test]

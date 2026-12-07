@@ -6,6 +6,7 @@
 //!
 //! Assistant setup keeps edits in memory until Save. The background mockup can draw the
 //! setup page without opening the keystore or running a provider check.
+// ime: the find box, the form's text rows and the lines editor are reported by `Shell::page_ime_rect`
 
 use crate::settings::{self, Settings};
 use crate::ui_types::{SettingRow, SettingTab};
