@@ -107,7 +107,7 @@ impl Shell {
     pub(super) fn remove_old_signins(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.old_signins || self.account_transition_active() { return; }
         self.signing_out = true;
-        self.status = "Removing old saved sign-ins…".into();
+        self.status = "Removing old saved sign-ins…".as_info();
         cx.request_redraw_all();
         std::thread::spawn(|| {
             let removed = crate::oauth::remove_old_signins();
@@ -117,7 +117,7 @@ impl Shell {
                     sh.old_signins = false;
                     sh.refresh_account_rows();
                 }
-                sh.status = if removed { "Old saved sign-ins removed." } else { "Could not remove all old saved sign-ins. Try again." }.into();
+                sh.status = if removed { "Old saved sign-ins removed.".into() } else { "Could not remove all old saved sign-ins. Try again.".as_error() };
                 cx.request_redraw_all();
             });
         });
@@ -128,7 +128,7 @@ impl Shell {
         if let Some(page) = self.settings_page.as_mut() {
             page.find.field_mut().set_text("");
             page.search("");
-            page.open_id("account");
+            page.open_id(crate::settings::page::ACCOUNT);
         }
         self.settings_server_load();
     }
@@ -210,7 +210,7 @@ impl Shell {
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
             page.search("");
-            page.open_id("account");
+            page.open_id(crate::settings::page::ACCOUNT);
         }
         page.managed_accounts = managed_rows(&self.accounts, self.active, page.accounts_only, self.old_signins);
         page.load();
@@ -260,7 +260,7 @@ impl Shell {
         for a in acts {
             match a {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
-                Act::Say(t) => self.status = t,
+                Act::Say(t) => self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() },
                 Act::Applied(key) if key.starts_with("tag.rename:") => {
                     let rows = mail::folder_rows();
                     let tags = mail::tag_rows();
@@ -337,11 +337,11 @@ impl Shell {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
-        if tab == "general" && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+        if tab == crate::settings::page::GENERAL && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
             std::thread::spawn(|| {
                 crate::protocol_links::refresh_calendar_status();
                 post::hop(|sh, cx| {
-                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
                     cx.request_redraw_all();
                 });
             });
@@ -366,13 +366,13 @@ impl Shell {
     /// again. The demo has no server: it says so.
     fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<(String, Arc<()>)>) {
         let Session::Live { client, .. } = &self.session else {
-            self.status = "Not in the demo: this is saved on the server.".into();
+            self.status = "Not in the demo: this is saved on the server.".as_warning();
             if let (Some(p), Some((_, save))) = (self.settings_page.as_mut(), script) { p.finish_script_save(&save, None); }
             return;
         };
         let (c, srv) = (client.clone(), self.srv.clone());
         let tab = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
-        self.status = "Saving\u{2026}".into();
+        self.status = "Saving\u{2026}".as_info();
         // one write at a time, in the order made: two filter changes each rebuild the whole Sieve
         // script, so a later one must not reach the server first
         let parts = sp::server_parts(&tab);
@@ -384,19 +384,19 @@ impl Shell {
                 if !sh.is_live(&c) {
                     if let (Some(p), Some((_, save))) = (sh.settings_page.as_mut(), script) {
                         if p.finish_script_save(&save, None) {
-                            sh.status = "The session changed before the save could be confirmed.".into();
+                            sh.status = "The session changed before the save could be confirmed.".as_warning();
                             cx.request_redraw_all();
                         }
                     }
                     return;
                 }
                 let ok = r.is_ok();
-                if tab == "account" && ok { sh.load_sender_identities(); }
+                if tab == crate::settings::page::ACCOUNT && ok { sh.load_sender_identities(); }
                 sh.status = match r {
-                    Ok(()) if script.is_some() => "Script saved and active.".into(),
-                    Ok(()) => "Saved.".into(),
-                    Err(e) if e.starts_with("Not saved:") => e,
-                    Err(e) => format!("Not saved: {e}"),
+                    Ok(()) if script.is_some() => Status::success("Script saved and active."),
+                    Ok(()) => Status::success("Saved."),
+                    Err(e) if e.starts_with("Not saved:") => Status::error(e),
+                    Err(e) => Status::error(format!("Not saved: {e}")),
                 };
                 if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) {
                     if let Some((text, save)) = script {
@@ -425,11 +425,11 @@ impl Shell {
                 local = key != "admin.key" && !self.settings_applied(cx, &key);
             }
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
-            Act::Say(s) => self.status = s,
+            Act::Say(s) => self.status = if s == sp::SERVER_WAIT { s.as_info() } else { s.as_warning() },
             Act::Button(key) => self.settings_button(cx, &key),
             Act::IdentAction { key, asks } => {
                 self.settings_button(cx, &key);
-                if asks { self.status = "Open the menu and choose Delete again to delete this address.".into(); }
+                if asks { self.status = "Open the menu and choose Delete again to delete this address.".as_info(); }
             }
         }
         self.settings_server_load();
@@ -450,14 +450,20 @@ impl Shell {
     pub(crate) fn finish_update_install(&mut self, cx: &mut Cx<'_, Msg>, result: Result<(), String>) {
         match result {
             Ok(()) => self.quit(cx),
-            Err(e) => { self.status = e; self.refresh_update_settings(cx); }
+            Err(e) => { self.status = e.as_error(); self.refresh_update_settings(cx); }
         }
     }
 
     pub(crate) fn refresh_update_settings(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "about") {
-            page.load();
-            cx.request_redraw_all();
+        if self.reload_update_page() { cx.request_redraw_all(); }
+    }
+
+    /// The updater's state changed: the About & backup page, when it is open, reads its rows again.
+    /// Whether it did.
+    pub(crate) fn reload_update_page(&mut self) -> bool {
+        match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::BACKUP) {
+            Some(page) => { page.load(); true }
+            None => false,
         }
     }
 
@@ -524,14 +530,15 @@ impl Shell {
 
     /// After an import or a reset: what the window read at start follows, and the page is read
     /// again (its rows and its list).
-    fn settings_reapply(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn settings_reapply(&mut self, cx: &mut Cx<'_, Msg>, before: &settings::Snapshot) {
         self.refresh_assistant_rail();
         // Start with Windows follows the new value (a live session only: never from a test run)
         if self.settings_page.as_ref().is_some_and(|p| p.store) {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
-            if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
+            if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e.as_error(); }
         }
-        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "enableCalendarTasks"] { self.settings_applied(cx, key); }
+        // every setting the change moved takes effect as if it had been picked on its row
+        self.settings_applied_changes(cx, before);
         if !mail::list_filter().is_null() && mail::list_collapsed() != mail::collapse_threads(&mail::list_filter()) {
             self.settings_applied(cx, "disableThreading");
         }
@@ -539,10 +546,63 @@ impl Shell {
         if self.settings_page.is_some() { self.open_settings(cx); }
     }
 
+    /// Passes each key that differs from `before` through [`Shell::settings_applied`].
+    pub(super) fn settings_applied_changes(&mut self, cx: &mut Cx<'_, Msg>, before: &settings::Snapshot) {
+        let after = settings::snapshot();
+        for key in settings::changed_keys(before, &after) {
+            // a retention key asks its question only when set on its row, as with a sync
+            if crate::retention::role_of_key(&key).is_some() { continue; }
+            self.settings_applied(cx, &key);
+        }
+    }
+
     pub(super) fn settings_reset(&mut self, cx: &mut Cx<'_, Msg>) {
+        let before = settings::snapshot();
         settings::with_live(|s| s.reset());
-        self.settings_reapply(cx);
+        self.settings_reapply(cx, &before);
         self.status = "Every setting is back to its default.".into();
+    }
+
+    /// Accessibility > Reset: only the settings that page is the home of.
+    pub(super) fn a11y_reset(&mut self, cx: &mut Cx<'_, Msg>) {
+        let before = settings::snapshot();
+        // Settings::set saves the prefs and returns before the assistant's config
+        settings::with_live(|s| s.set("a11y.reset", Value::Null, &mut crate::ai::Config::default()));
+        self.settings_applied_changes(cx, &before);
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        self.status = "Accessibility settings are back to their defaults.".into();
+        cx.request_redraw_all();
+    }
+
+    /// Backup > Import settings, once confirmed: a mdmail export or Bulwark's own, merged into the
+    /// settings and applied at once.
+    pub(super) fn settings_import(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
+        let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| "This file is not a settings export.".to_string()));
+        let before = settings::snapshot();
+        let done = read.and_then(|v| settings::with_live(|s| s.import_backup(&v)));
+        self.status = match done {
+            Ok(summary) => {
+                if summary.applied { self.settings_reapply(cx, &before); }
+                if summary.left_out() { Status::warning(summary.message()) } else { Status::success(summary.message()) }
+            }
+            Err(e) => Status::error(format!("Not imported: {e}")),
+        };
+    }
+
+    /// A notice from the settings store (the status line).
+    pub(crate) fn settings_notice(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {
+        self.status = text.into();
+        cx.request_redraw_all();
+    }
+
+    /// A background write of the settings file failed: say so, and the page offers a retry.
+    pub(crate) fn settings_write_failed(&mut self, cx: &mut Cx<'_, Msg>, error: &str) {
+        if settings::write_failure().is_none() { return; }
+        self.status = Status::error(settings::write_failure_notice(error));
+        if let Some(p) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::BACKUP) { p.load(); }
+        cx.request_redraw_all();
     }
 
     pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, rule_state: Option<String>) {
@@ -557,14 +617,14 @@ impl Shell {
                 return;
             }
         }
-        self.status = "The settings changed. Check the item and try again.".into();
+        self.status = "The settings changed. Check the item and try again.".as_warning();
         cx.request_redraw_all();
     }
 
     /// A row's button.
     fn open_rule_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         let Some(page) = self.settings_page.as_ref() else { return };
-        if page.waits_for_key(key) { self.status = sp::SERVER_WAIT.into(); return; }
+        if page.waits_for_key(key) { self.status = sp::SERVER_WAIT.as_info(); return; }
         let Some((editor, choices)) = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .and_then(|cache| crate::rule_settings::folder_choices(&cache, key)) else { return };
         let anchor = page.row_rect_for_key(key).unwrap_or_else(|| Rect::new(self.pointer.0, self.pointer.1, 0.0, 0.0));
@@ -578,7 +638,7 @@ impl Shell {
 
     pub(super) fn settings_rule_folder(&mut self, cx: &mut Cx<'_, Msg>, key: &str, editor: &Arc<()>, folder: &str) {
         if self.view != RailItem::Settings { return; }
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "rules") else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES) else { return };
         let changed = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .is_some_and(|mut cache| crate::rule_settings::choose_folder(&mut cache, key, editor, folder));
         if changed { page.load(); cx.request_redraw_all(); }
@@ -592,13 +652,13 @@ impl Shell {
         if matches!(key, "deviceSync.unlock" | "deviceSync.rotate") {
             let Some(page) = self.settings_page.as_mut().filter(|page| page.store) else { return; };
             let passphrase = page.take_sync_passphrase();
-            if passphrase.is_empty() { self.status = "Enter a sync passphrase first.".into(); }
+            if passphrase.is_empty() { self.status = "Enter a sync passphrase first.".as_warning(); }
             else if key == "deviceSync.rotate" { crate::device_sync::change_passphrase(passphrase); }
             else { crate::device_sync::submit_passphrase(passphrase); }
             return;
         }
         if let Some(result) = self.settings_page.as_mut().and_then(|p| p.edit_other_addresses(key)) {
-            self.status = result.err().unwrap_or_default();
+            self.status = match result { Ok(_) => Status::empty(), Err(e) => Status::error(e) };
             cx.request_redraw_all();
             return;
         }
@@ -606,8 +666,8 @@ impl Shell {
             crate::settings::TAG_NEW_CREATE => {
                 let Some(page) = self.settings_page.as_mut() else { return };
                 self.status = match page.create_tag() {
-                    Ok(_) => "Tag created".into(),
-                    Err(e) => e,
+                    Ok(_) => Status::success("Tag created"),
+                    Err(e) => Status::error(e),
                 };
                 self.folders_changed(cx);
                 cx.request_redraw_all();
@@ -625,10 +685,10 @@ impl Shell {
                         sh.status = match result {
                             Ok(true) => {
                                 sh.recovery_offer(cx);
-                                "Draft is available in the selected account's Recover drafts.".into()
+                                Status::success("Draft is available in the selected account's Recover drafts.")
                             }
-                            Ok(false) => "This draft or destination changed. Reopen Manage accounts.".into(),
-                            Err(error) => format!("Could not restore the draft: {error}"),
+                            Ok(false) => Status::warning("This draft or destination changed. Reopen Manage accounts."),
+                            Err(error) => Status::error(format!("Could not restore the draft: {error}")),
                         };
                         sh.refresh_account_rows();
                         cx.request_redraw_all();
@@ -657,15 +717,15 @@ impl Shell {
             k if k.starts_with("ai.") => self.assistant_settings_button(cx, k),
             k if let Some(id) = k.strip_prefix("chat.view.") => {
                 if let Some(page) = self.settings_page.as_mut() {
-                    if let Err(error) = page.open_chat_history(id) { self.status = error; }
+                    if let Err(error) = page.open_chat_history(id) { self.status = error.as_error(); }
                     cx.request_redraw_all();
                 }
             }
             k if k.starts_with("memory.delete") => {
                 if let Some(page) = self.settings_page.as_mut() {
                     self.status = match page.delete_memory(k) {
-                        Ok(()) => "Deleted assistant memory.".into(),
-                        Err(e) => format!("Could not delete assistant memory: {e}"),
+                        Ok(()) => Status::success("Deleted assistant memory."),
+                        Err(e) => Status::error(format!("Could not delete assistant memory: {e}")),
                     };
                     cx.request_redraw_all();
                 }
@@ -678,7 +738,7 @@ impl Shell {
             k if k.starts_with("server.rule.action.folder:") => self.open_rule_folder_picker(cx, k),
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let Some(page) = self.settings_page.as_mut() else { return };
-                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.into(); return; }
+                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.as_info(); return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);
                 if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
@@ -689,43 +749,37 @@ impl Shell {
                 if let Some(job) = job { self.settings_server_job(job, None); }
             }
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
-            "a11y.reset" => {
-                // Settings::set saves the prefs and returns before the assistant's config
-                settings::with_live(|s| s.set(key, Value::Null, &mut crate::ai::Config::default()));
+            "a11y.reset" => self.ask_open(super::folder_menu::Ask::A11yReset),
+            "settings.retry" => {
+                self.status = match settings::retry_save() {
+                    Ok(()) => Status::success("Settings saved."),
+                    Err(e) => Status::error(settings::write_failure_notice(&e)),
+                };
                 if let Some(p) = self.settings_page.as_mut() { p.load(); }
-                self.status = "Accessibility settings are back to their defaults.".into();
+                cx.request_redraw_all();
             }
             // Backup > Export settings: a JSON file (the AI key is not in it: it is in the keystore)
             "backup.export" => {
                 let text = serde_json::to_string_pretty(&settings::Settings::load().export()).unwrap_or_default();
                 self.status = match crate::automation::save_file("mdmail-settings.json", "Settings", &["json"]) {
                     Some(path) => match std::fs::write(&path, text) {
-                        Ok(()) => format!("Settings saved to {}.", path.display()),
-                        Err(e) => format!("Could not save the settings: {e}"),
+                        Ok(()) => Status::success(format!("Settings saved to {}.", path.display())),
+                        Err(e) => Status::error(format!("Could not save the settings: {e}")),
                     },
-                    None => String::new(),
+                    None => Status::empty(),
                 };
             }
             // Backup > Import settings: a mdmail export or Bulwark's own; applied at once
-            "backup.import" => {
-                let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
-                let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())
-                    .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| "This file is not a settings export.".to_string()));
-                let done = read.and_then(|v| settings::with_live(|s| s.import_backup(&v)));
-                self.status = match done {
-                    Ok(summary) => {
-                        if summary.applied { self.settings_reapply(cx); }
-                        summary.message()
-                    }
-                    Err(e) => format!("Not imported: {e}"),
-                };
-            }
+            "backup.import" => self.ask_open(super::folder_menu::Ask::SettingsImport),
             "backup.reset" => self.ask_open(super::folder_menu::Ask::SettingsReset),
             // About > Refresh cached data (cachedata.rs): sender pictures, brand answers, bodies
             "cache.refresh" => {
                 let r = crate::cachedata::refresh(&crate::account_data_dir());
                 self.reload_folders();
-                self.status = r.summary();
+                // the contacts and calendars too, as the row says (the ones not opened yet load when they are)
+                self.contacts_reload_if_open();
+                if self.cal.loaded || self.cal.loading { self.cal_load(true); }
+                self.status = if r.left_alone() { Status::warning(r.summary()) } else { Status::success(r.summary()) };
             }
             // Privacy > Refresh sender icons: the pictures only
             "avatars.refresh" => {
@@ -733,16 +787,16 @@ impl Shell {
                 self.status = if r.kept.is_empty() {
                     "Sender icons refreshed.".into()
                 } else {
-                    "Some cached sender icons could not be removed.".into()
+                    "Some cached sender icons could not be removed.".as_warning()
                 };
                 cx.request_redraw_all();
             }
             // Privacy > Save changes: the trusted-senders lines typed against the address book
             "trusted.save" => {
                 let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
-                let done: crate::trustbook::Finished = Arc::new(|msg: Option<String>| {
+                let done: crate::trustbook::Finished = Arc::new(|msg: Option<Result<String, String>>| {
                     post::hop(move |sh, cx| {
-                        sh.status = msg.clone().unwrap_or_else(|| "Trusted senders saved.".into());
+                        sh.status = match msg.clone() { Some(Ok(t)) => Status::success(t), Some(Err(t)) => Status::warning(t), None => Status::success("Trusted senders saved.") };
                         if let Some(p) = sh.settings_page.as_mut() { p.load(); }
                         cx.request_redraw_all();
                     });
@@ -760,43 +814,43 @@ impl Shell {
             "mailapp.calendar" | "mailapp.calendar.remove" => {
                 if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
                     let remove = key.ends_with(".remove");
-                    self.status = if remove { "Removing registration…" } else { "Registering calendar links…" }.into();
+                    self.status = if remove { "Removing registration…" } else { "Registering calendar links…" }.as_info();
                     std::thread::spawn(move || {
                         static REGISTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
                         let _guard = REGISTER.lock().unwrap_or_else(|e| e.into_inner());
                         let result = if remove { crate::protocol_links::unregister_calendar() }
                             else { crate::protocol_links::register_calendar() };
                         post::hop(move |sh, cx| {
-                            sh.status = result.unwrap_or_else(|e| e);
-                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                            sh.status = match result { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
+                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
                             cx.request_redraw_all();
                         });
                     });
                 } else {
-                    self.status = "Calendar link registration is unavailable in this session.".into();
+                    self.status = "Calendar link registration is unavailable in this session.".as_warning();
                 }
             }
             // Composing > Default mail app
             "mailapp.register" | "mailapp.unregister" => {
                 let r = if key == "mailapp.register" { crate::mailto::register_default() } else { crate::mailto::unregister() };
                 crate::mailto::refresh_default();
-                self.status = r.unwrap_or_else(|e| e);
+                self.status = match r { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
                 if let Some(p) = self.settings_page.as_mut() { p.load(); }
             }
             // About > Updates (the default profile only)
             "desktop.update.check" => {
                 if crate::updater::enabled() { crate::updater::check(true); }
-                else { self.status = crate::updater::NOT_THIS_PROFILE.into(); }
+                else { self.status = crate::updater::NOT_THIS_PROFILE.as_warning(); }
                 self.refresh_update_settings(cx);
             }
             #[cfg(windows)]
             "desktop.update.later" => {
-                if let Err(e) = crate::updater::approve_next_start() { self.status = e; }
+                if let Err(e) = crate::updater::approve_next_start() { self.status = e.as_error(); }
                 self.refresh_update_settings(cx);
             }
             "desktop.update.download" => crate::platform::open_url(&crate::updater::download_page()),
             "desktop.update.restart" => {
-                if let Err(e) = crate::updater::install_now() { self.status = e; }
+                if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
                 self.refresh_update_settings(cx);
             }
             k if k.starts_with("server.") => {
@@ -810,7 +864,7 @@ impl Shell {
                 if let Some((title, body, epoch, rule_state)) = prompt {
                     self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch, rule_state });
                 } else if waiting {
-                    self.status = sp::SERVER_WAIT.into();
+                    self.status = sp::SERVER_WAIT.as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
                     self.settings_server_job(job, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
@@ -819,7 +873,7 @@ impl Shell {
             }
             _ => {
                 let label = self.settings_page.as_ref().and_then(|p| p.rows.iter().find(|r| r.key == key).map(|r| r.label.clone())).unwrap_or_else(|| key.to_string());
-                self.status = format!("{label}: not built yet (U8).");
+                self.status = format!("{label}: not built yet (U8).").as_warning();
             }
         }
     }
@@ -853,7 +907,7 @@ impl Shell {
             Ok(0) => self.remove_login_confirmed(cx, login),
             Ok(count) => self.ask_open(super::folder_menu::Ask::RemoveLogin { login: login.clone(), count }),
             Err(error) => {
-                self.status = format!("Could not check local drafts: {error}");
+                self.status = format!("Could not check local drafts: {error}").as_error();
                 cx.request_redraw_all();
             }
         }
@@ -870,7 +924,7 @@ impl Shell {
                 match count {
                     Ok(0) => sh.finish_remove_login(cx, &login),
                     Ok(count) => sh.ask_open(super::folder_menu::Ask::LoseSettings { login, count }),
-                    Err(e) => sh.status = format!("Could not check pending settings changes: {e}"),
+                    Err(e) => sh.status = format!("Could not check pending settings changes: {e}").as_error(),
                 }
                 cx.request_redraw_all();
             });
@@ -879,7 +933,7 @@ impl Shell {
 
     pub(super) fn finish_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
         let Some(i) = self.accounts.iter().position(|account| &account.login == login) else {
-            self.status = "This account changed; reopen Manage accounts.".into();
+            self.status = "This account changed; reopen Manage accounts.".as_warning();
             cx.request_redraw_all();
             return;
         };
@@ -890,7 +944,7 @@ impl Shell {
         }
         if !self.prepare_account_change(cx) { return; }
         self.signing_out = true;
-        self.status = format!("Removing {}…", account.name);
+        self.status = format!("Removing {}…", account.name).as_info();
         self.other_reminders.remove(&account.login.key);
         std::thread::spawn(move || {
             let result = app::remove_saved_login(&account.login);
@@ -904,9 +958,9 @@ impl Shell {
                         sh.signin.manage_accounts = sh.old_signins || !sh.accounts.is_empty();
                         sh.refresh_account_rows();
                         sh.recovery_offer(cx);
-                        "Account removed from this device.".into()
+                        Status::success("Account removed from this device.")
                     }
-                    Err(e) => e,
+                    Err(e) => Status::error(e),
                 };
                 cx.request_redraw_all();
             });
@@ -914,9 +968,9 @@ impl Shell {
     }
 
     fn assistant_settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "ai") else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::AI) else { return };
         if !page.store {
-            self.status = "Assistant setup is unavailable in this session.".into();
+            self.status = "Assistant setup is unavailable in this session.".as_warning();
             cx.request_redraw_all();
             return;
         }
@@ -999,7 +1053,7 @@ impl Shell {
                 let timer = format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}");
                 page.set_ai_feedback(key, &e, Some(false));
                 cx.timer_at(&timer, cx.now() + ASSISTANT_FEEDBACK_LIFE);
-                if page.tab_id() == "ai" { page.load(); }
+                if page.tab_id() == crate::settings::page::AI { page.load(); }
                 cx.request_redraw_all();
                 return;
             }
@@ -1008,7 +1062,7 @@ impl Shell {
             cx.timer_at(&format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}"), cx.now() + ASSISTANT_FEEDBACK_LIFE);
         }
         page.set_ai_feedback(key, &message, ok);
-        if page.tab_id() == "ai" { page.load(); }
+        if page.tab_id() == crate::settings::page::AI { page.load(); }
         cx.request_redraw_all();
     }
 
@@ -1300,7 +1354,7 @@ impl Shell {
                     "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
                     _ => r.text.clone(),
                 }, r.label)).collect::<Vec<_>>().join(" | "),
-            "ai-key-shown" if page.tab_id() == "ai" => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
+            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
@@ -1422,7 +1476,7 @@ pub(super) fn server_queue(job: Box<dyn FnOnce() + Send>) {
                 // a job that panics is reported; the worker goes on with the next one
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
                     post::hop(|sh, cx| {
-                        sh.status = "A server change failed with an internal error: it was not saved.".into();
+                        sh.status = "A server change failed with an internal error: it was not saved.".as_error();
                         cx.request_redraw_all();
                     });
                 }
@@ -1435,6 +1489,31 @@ pub(super) fn server_queue(job: Box<dyn FnOnce() + Send>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)] // the updater state is injectable only in the Windows updater (unix has its own)
+    #[test]
+    fn the_updater_callback_reloads_the_open_about_page_in_every_state() {
+        use super::*;
+        use crate::updater::Status;
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = settings::CacheScope::new();
+        let mut sh = Shell::new(true);
+        let mut page = Page::new(false, settings::Account::default());
+        // "about" is the old name of the page the updater's row is on
+        assert!(page.open_id("about"));
+        assert_eq!(page.tab_id(), settings::page::BACKUP);
+        sh.settings_page = Some(page);
+        // (a test run is never the default profile, so the row itself is a note here; the callback's
+        // reaching the open page is what is pinned)
+        for status in [Status::Checking, Status::UpToDate, Status::Available, Status::Ready, Status::Error("offline".into()), Status::Idle] {
+            crate::updater::set_state_for_test(status.clone(), "9.9.9");
+            assert!(sh.reload_update_page(), "{status:?}: the open page is read again");
+        }
+        crate::updater::set_state_for_test(Status::Idle, "");
+        // another page open: nothing to read again
+        sh.settings_page.as_mut().unwrap().open_id("composing");
+        assert!(!sh.reload_update_page());
+    }
+
     #[test]
     fn escape_dismisses_an_armed_menu_before_clearing_status() {
         use super::*;

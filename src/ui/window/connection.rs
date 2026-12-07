@@ -65,11 +65,11 @@ impl Shell {
             Session::Live { .. } => {
                 self.reload_folders_from(false);
                 if !self.reload_list() { self.relist(cx); }
-                self.status = "Trying again\u{2026}".into();
+                self.status = "Trying again\u{2026}".as_info();
             }
             Session::Demo { .. } if crate::jmap::offline_simulated() => {
                 // the demo's load path fails as the server's would, a turn later
-                self.status = "Trying again\u{2026}".into();
+                self.status = "Trying again\u{2026}".as_info();
                 post::hop(|sh, cx| sh.conn_failed(cx, crate::jmap::SIMULATED_OFFLINE, true));
             }
             Session::Demo { .. } => { self.relist(cx); self.status = "Reloaded.".into(); }
@@ -101,7 +101,7 @@ impl Shell {
         match link {
             Link::Open if self.conn.phase() == Phase::Offline => {
                 self.conn.retry();
-                self.status = "Trying again\u{2026}".into();
+                self.status = "Trying again\u{2026}".as_info();
                 cx.request_redraw_all();
             }
             Link::Alive if self.conn.phase() == Phase::Offline => self.retry_now(cx),

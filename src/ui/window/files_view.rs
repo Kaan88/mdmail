@@ -277,7 +277,7 @@ impl Shell {
 
     /// A change went through (or failed): the status, then the storage read again (the demo's
     /// nodes are already changed).
-    fn files_done(&mut self, cx: &mut Cx<'_, Msg>, said: String) {
+    fn files_done(&mut self, cx: &mut Cx<'_, Msg>, said: Status) {
         if let Some(p) = self.files.page.as_mut() { p.busy = None; }
         self.status = said;
         if matches!(self.session, Session::Live { .. }) { self.files_load(true); } else { self.files_refresh(); }
@@ -286,16 +286,16 @@ impl Shell {
 
     /// Runs a FileNode/set (account, arguments) off the UI thread, or on the demo's nodes.
     fn files_set(&mut self, cx: &mut Cx<'_, Msg>, plan: Option<(String, Value)>, ok: String) {
-        let Some((acc, args)) = plan else { return self.files_done(cx, "That item is no longer there.".into()) };
+        let Some((acc, args)) = plan else { return self.files_done(cx, Status::warning("That item is no longer there.")) };
         match &self.session {
             Session::Live { client, .. } => {
                 let c = client.clone();
                 std::thread::spawn(move || {
                     let res = files::node_set(&c, &acc, args);
-                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, res.map(|_| ok).unwrap_or_else(|e| format!("Failed: {e}"))); } });
+                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, match res { Ok(_) => Status::success(ok), Err(e) => Status::error(format!("Failed: {e}")) }); } });
                 });
             }
-            _ => { demo_set(&args); self.files_done(cx, ok); }
+            _ => { demo_set(&args); self.files_done(cx, Status::success(ok)); }
         }
     }
 
@@ -308,7 +308,7 @@ impl Shell {
             Act::Menu(anchor, entries) => return self.files_menu(cx, anchor, entries, None),
             Act::SelectionMenu(anchor, entries, selection) =>
                 return self.files_menu(cx, anchor, entries, Some(Arc::new(selection))),
-            Act::Say(s) => self.status = s,
+            Act::Say(s) => self.status = s.as_warning(),
             Act::Refresh => { self.status.clear(); self.files_load(true); }
             Act::Upload => self.files_upload(cx),
             Act::Download(k) => self.files_download(cx, &login, &k),
@@ -324,14 +324,14 @@ impl Shell {
                 let (acc, blob, mime) = (files::acc_of(&n), n["blobId"].as_str().unwrap_or("").to_string(), files::mime(&n));
                 match &self.session {
                     // a type Windows runs is never opened from here: saved only
-                    _ if crate::platform::risky_attachment(&name) => self.status = format!("{name} could run code: download it instead."),
+                    _ if crate::platform::risky_attachment(&name) => self.status = format!("{name} could run code: download it instead.").as_warning(),
                     _ if crate::automation::enabled() => {
                         files::note_recent(&login, &k);
-                        self.status = format!("Automation: external open requested for {name}.");
+                        self.status = format!("Automation: external open requested for {name}.").into();
                     }
                     Session::Live { client, .. } => {
                         files::note_recent(&login, &k);
-                        self.status = format!("Opening {name}\u{2026}");
+                        self.status = format!("Opening {name}\u{2026}").as_info();
                         let c = client.clone();
                         std::thread::spawn(move || {
                             let res = open_copy(&name, |out| c.download_to(&acc, &blob, &name, &mime, out).map(|_| ()));
@@ -339,7 +339,7 @@ impl Shell {
                                 if !sh.is_live(&c) { return; }
                                 match res {
                                     Ok(p) => { crate::oauth::open_browser(&p.to_string_lossy()); sh.status.clear(); }
-                                    Err(e) => sh.status = format!("Could not open {name}: {e}"),
+                                    Err(e) => sh.status = says::file_open_failed(&name, &e),
                                 }
                                 cx.request_redraw_all();
                             });
@@ -347,14 +347,14 @@ impl Shell {
                     }
                     _ => {
                         let res = open_copy(&name, |out| out.write_all(&demo::blob_bytes(&blob, &name)).map_err(|e| e.to_string()));
-                        self.status = match res { Ok(_) => format!("Demo: {name} was written to the temp folder; it is not opened."), Err(e) => format!("Could not open {name}: {e}") };
+                        self.status = match res { Ok(_) => Status::success(format!("Demo: {name} was written to the temp folder; it is not opened.")), Err(e) => says::file_open_failed(&name, &e) };
                     }
                 }
             }
             Act::NewFolder(name) => {
                 let cwd = self.files.page.as_ref().map(|p| p.cwd.clone()).unwrap_or_default();
                 match files::new_folder_plan(&cwd, &name) {
-                    Err(e) => self.status = e,
+                    Err(e) => self.status = e.as_error(),
                     Ok((draft, acc, parent, name)) => {
                         let node = if draft { json!({"@type": "Directory", "parentId": parent, "name": name}) } else { json!({"parentId": parent, "name": name}) };
                         let ok = format!("Made the folder {name}");
@@ -410,7 +410,7 @@ impl Shell {
         let keys = files::top_level_selection(keys);
         let plans: Option<Vec<_>> = keys.iter().map(|key| files::move_plan(key, to)).collect();
         let Some(plans) = plans.filter(|p| !p.is_empty()) else {
-            self.status = "That folder can no longer accept the selection.".into();
+            self.status = "That folder can no longer accept the selection.".as_warning();
             return;
         };
         self.files_run_plans(cx, plans, "Moving items…", "Moved");
@@ -435,7 +435,7 @@ impl Shell {
     pub(super) fn files_delete(&mut self, cx: &mut Cx<'_, Msg>, items: Vec<(String, bool)>) {
         if self.files.page.as_ref().is_none_or(|p| p.busy.is_some()) { return; }
         if items.iter().any(|(key, permanent)| files::node(key).is_none() || files::deletes_permanently(key) != *permanent) {
-            self.status = "The selection changed. Review it and try again.".into();
+            self.status = "The selection changed. Review it and try again.".as_warning();
             return;
         }
         let total = items.len();
@@ -510,7 +510,10 @@ impl Shell {
         if let Some(error) = errors.first() { parts.push(format!("Failed to delete {} ({error})", count(errors.len()))); }
         let skipped = requested.saturating_sub(attempted);
         if skipped > 0 { parts.push(format!("Skipped {}", count(skipped))); }
-        self.files_done(cx, parts.join(" · "));
+        let said = parts.join(" · ");
+        // some of it did not go (or was left out): a warning, an error when none of it went
+        self.files_done(cx, if errors.is_empty() && skipped == 0 { Status::success(said) }
+            else if trashed + purged == 0 && !errors.is_empty() { Status::error(said) } else { Status::warning(said) });
     }
 
     fn files_can_undo(&self) -> bool {
@@ -538,7 +541,7 @@ impl Shell {
             (node["parentId"] == batch).then(|| files::restore_plan(&key)).flatten()
         }).collect();
         if plans.len() != total {
-            self.status = "The deleted items changed. Check Trash before restoring them.".into();
+            self.status = "The deleted items changed. Check Trash before restoring them.".as_warning();
             cx.request_redraw_all();
             return;
         }
@@ -576,16 +579,16 @@ impl Shell {
     pub(super) fn files_upload_paths(&mut self, cx: &mut Cx<'_, Msg>, cwd: String, paths: Vec<std::path::PathBuf>) {
         let Some(page) = self.files.page.as_ref() else { return };
         if page.busy.is_some() || page.popup_open() {
-            self.status = "Wait until Files is ready to upload.".into();
+            self.status = "Wait until Files is ready to upload.".as_warning();
             return cx.request_redraw_all();
         }
         if self.files.no_storage {
-            self.status = "Files storage is unavailable.".into();
+            self.status = "Files storage is unavailable.".as_warning();
             return cx.request_redraw_all();
         }
         if files::virtual_label(&cwd).is_some() || cwd == files::TRASH_LOC
             || (!cwd.is_empty() && files::node(&cwd).is_none_or(|n| !files::is_dir(&n) || files::is_trashed(&cwd))) {
-            self.status = "Open a folder in Files to upload there.".into();
+            self.status = "Open a folder in Files to upload there.".as_warning();
             return cx.request_redraw_all();
         }
         let job = transfer::Job::Files(paths);
@@ -622,7 +625,7 @@ impl Shell {
             .map(|n| (files::raw_id(n), n["blobId"].clone(), n["modified"].clone()));
         if question.asking.choices.iter().any(|(name, choice)| *choice == transfer::Choice::Replace
             && version(&question.original, name) != version(&existing, name)) {
-            self.files_done(cx, "An existing file changed. Start the upload again to review the conflict.".into());
+            self.files_done(cx, Status::warning("An existing file changed. Start the upload again to review the conflict."));
             return;
         }
         self.files_run_upload(cx, &question.cwd, question.job, question.asking.choices);
@@ -668,20 +671,20 @@ impl Shell {
 
     fn files_run_upload(&mut self, cx: &mut Cx<'_, Msg>, cwd: &str, job: transfer::Job, choices: std::collections::HashMap<String, transfer::Choice>) {
         if !cwd.is_empty() && files::node(cwd).is_none_or(|n| !files::is_dir(&n) || files::is_trashed(cwd)) {
-            self.files_done(cx, "The upload folder is no longer available.".into());
+            self.files_done(cx, Status::warning("The upload folder is no longer available."));
             return;
         }
         let target = match transfer::upload_target(&job, cwd, &choices) {
             Ok(target) => target,
-            Err(error) => { self.files_done(cx, error); return; }
+            Err(error) => { self.files_done(cx, Status::error(error)); return; }
         };
         let names: Vec<_> = transfer::incoming(&job).into_iter().map(|item| item.name).collect();
         self.files_busy(format!("Uploading {}…", if names.len() == 1 { names[0].clone() } else { format!("{} files", names.len()) }));
         if let Session::Live { client, .. } = &self.session {
             let c = client.clone();
             std::thread::spawn(move || {
-                let said = transfer::run_upload(&c, &target, job, &choices);
-                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, said); } });
+                let (said, problem) = transfer::run_upload(&c, &target, job, &choices);
+                post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, if problem { Status::warning(said) } else { Status::success(said) }); } });
             });
         } else if let transfer::Job::Files(paths) = job {
             let mut changes = 0;
@@ -715,7 +718,7 @@ impl Shell {
             if !skipped.is_empty() {
                 report.push_str(&format!(", {} skipped ({})", skipped.len(), skipped.join(", ")));
             }
-            self.files_done(cx, report);
+            self.files_done(cx, if skipped.is_empty() { Status::success(report) } else { Status::warning(report) });
         }
     }
 
@@ -727,13 +730,13 @@ impl Shell {
             let c = client.clone();
             let (name, draft, acc, parent) = match transfer::new_file_plan(&c, &cwd, name) {
                 Ok(plan) => plan,
-                Err(error) => { self.status = error; return; }
+                Err(error) => { self.status = error.as_error(); return; }
             };
             if let Some(page) = self.files.page.as_mut() { page.edit = None; }
             self.files_busy(format!("Creating {name}…"));
             std::thread::spawn(move || {
                 let result = transfer::create_new_file(&c, draft, &acc, parent.as_deref(), &name);
-                let message = result.map(|_| format!("Created {name}")).unwrap_or_else(|e| format!("Could not create {name}: {e}"));
+                let message = match result { Ok(_) => Status::success(format!("Created {name}")), Err(e) => Status::error(format!("Could not create {name}: {e}")) };
                 post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, message); } });
             });
         } else {
@@ -741,7 +744,7 @@ impl Shell {
             if let Some(page) = self.files.page.as_mut() { page.edit = None; }
             let name = transfer::numbered_name(name, &transfer::taken_names(&files::children(&cwd)));
             demo_set(&json!({"create": {"text": {"@type": "File", "parentId": parent, "name": name, "blobId": "demo-empty-text", "size": 0, "mediaType": "text/plain"}}}));
-            self.files_done(cx, format!("Created {name}"));
+            self.files_done(cx, Status::success(format!("Created {name}")));
         }
     }
 
@@ -749,7 +752,7 @@ impl Shell {
         let folder = self.files.page.as_ref().and_then(|page| page.crumbs.last()).map_or("", |crumb| crumb.1.as_str());
         let (plan, name) = match transfer::zip_of(&files::top_level_selection(keys), folder) {
             Ok(plan) => plan,
-            Err(error) => { self.status = error; return; }
+            Err(error) => { self.status = error.as_error(); return; }
         };
         let name = download_name(&name);
         let Some(path) = crate::automation::save_file(&name, "ZIP archive", &["zip"]) else { return };
@@ -774,7 +777,7 @@ impl Shell {
                 });
             };
             let message = if let Some(client) = client {
-                transfer::download_zip(&client, &plan, &path, &name, &job, &mut progress).0
+                transfer::download_zip(&client, &plan, &path, &name, &job, &mut progress)
             } else {
                 let mut fetch = |f: &transfer::ZipFile, out: &mut dyn std::io::Write| {
                     if f.blob == "demo-zip-stream" {
@@ -794,16 +797,16 @@ impl Shell {
                     Ok(data.len() as u64)
                 };
                 match transfer::save_zip(&plan, &path, &job, &mut fetch, &mut progress) {
-                    Ok(()) => format!("Saved {name}"),
-                    Err(_) if job.cancelled() => "Download cancelled".into(),
-                    Err(e) => format!("Could not save {name}: {e}"),
+                    Ok(()) => (format!("Saved {name}"), false),
+                    Err(_) if job.cancelled() => ("Download cancelled".into(), false),
+                    Err(e) => (format!("Could not save {name}: {e}"), true),
                 }
             };
             post::hop(move |sh, cx| {
                 if !sh.files_same_zip(&job) { return; }
                 sh.files.zip_job = None;
                 if let Some(page) = sh.files.page.as_mut() { page.zip_progress = None; }
-                sh.files_done(cx, message);
+                sh.files_done(cx, if message.1 { Status::error(message.0) } else { Status::success(message.0) });
             });
         });
     }
@@ -837,12 +840,12 @@ impl Shell {
                 if let Some(p) = self.files.page.as_mut() { p.busy = Some(format!("Downloading {name}\u{2026}")); }
                 std::thread::spawn(move || {
                     let res = save_blob(&c, &acc, &blob, &name, &mime, &path);
-                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, res.map(|_| format!("Saved {}", path.display())).unwrap_or_else(|e| format!("Could not save {name}: {e}"))); } });
+                    post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, match res { Ok(_) => Status::success(format!("Saved {}", path.display())), Err(e) => Status::error(format!("Could not save {name}: {e}")) }); } });
                 });
             }
             _ => {
                 let res = crate::platform::save_from_internet(&path, &demo_file_bytes(&blob, source_name));
-                self.status = match res { Ok(()) => format!("Saved {}", path.display()), Err(e) => format!("Could not save {name}: {e}") };
+                self.status = match res { Ok(()) => Status::success(format!("Saved {}", path.display())), Err(e) => Status::error(format!("Could not save {name}: {e}")) };
                 if let Some(p) = self.files.page.as_mut() { p.busy = None; }
             }
         }
@@ -1012,7 +1015,7 @@ impl Shell {
                 Event::Key(k) if !k.repeat => match k.name {
                     Some(KeyName::Escape) => {
                         self.files.upload = None;
-                        self.files_done(cx, "Upload cancelled".into());
+                        self.files_done(cx, Status::info("Upload cancelled"));
                         return true;
                     }
                     Some(KeyName::Tab) => {
@@ -1278,7 +1281,7 @@ impl Shell {
         let label = if self.files_has_preview() {
             if !undo { return; }
             "Items moved to Trash"
-        } else if undo && self.status.is_empty() { "Items moved to Trash" } else { self.status.as_str() };
+        } else if undo && self.status.is_empty() { "Items moved to Trash" } else { self.status.text() };
         let pal = self.col.pal;
         let m = self.m;
         let trailing = if undo { 62.0 } else { 32.0 };
@@ -1425,11 +1428,15 @@ fn native_enter_held() -> bool {
     { false }
 }
 
-fn operation_result(verb: &str, total: usize, errors: &[String]) -> String {
+fn operation_result(verb: &str, total: usize, errors: &[String]) -> Status {
     let done = total.saturating_sub(errors.len());
     match errors.first() {
-        None => format!("{verb} {done} {}", if done == 1 { "item" } else { "items" }),
-        Some(error) => format!("{verb} {done} of {total} items ({error})"),
+        None => Status::success(format!("{verb} {done} {}", if done == 1 { "item" } else { "items" })),
+        // some went: a warning; none did: an error
+        Some(error) => {
+            let said = format!("{verb} {done} of {total} items ({error})");
+            if done == 0 { Status::error(said) } else { Status::warning(said) }
+        }
     }
 }
 

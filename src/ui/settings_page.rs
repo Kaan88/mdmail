@@ -173,7 +173,7 @@ pub fn needs_system(key: &str) -> bool { key == "desktop.startAtLogin" }
 
 /// The pages shown: the AI and admin pages only with the keystore.
 pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
-    all.into_iter().filter(|t| store || !matches!(t.id.as_str(), "ai" | "admin")).collect()
+    all.into_iter().filter(|t| store || !matches!(t.id.as_str(), crate::settings::page::AI)).collect()
 }
 
 /// The id bit of a note row and of a read-only value row (`form_row`): ids no control row has.
@@ -376,6 +376,10 @@ const OTHER_ADDRESS_INPUT: &str = "other-address.input";
 const OTHER_ADDRESS_ADD: &str = "other-address.add";
 const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
+/// The page's hand-hit buttons: they act on release over the one the press was on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetHit { Nav(usize), AiSave, LinesSave, LinesCancel }
+
 /// The settings view's state.
 pub struct Page {
     pub tabs: Vec<SettingTab>,
@@ -438,6 +442,8 @@ pub struct Page {
     pub ai_check: Option<(String, crate::assistant::sse::Cancel, std::sync::Arc<()>)>,
     pub(super) ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
     ai_save: Rect,
+    /// The page list entry or button a press is on, until the release.
+    press: crate::ui::press::Press<SetHit>,
     sync_passphrase: zeroize::Zeroizing<String>,
 }
 
@@ -447,12 +453,11 @@ impl Page {
         let mut tabs = shown_tabs(s.tab_models(), store);
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
-            tabs.retain(|tab| tab.id != "admin");
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![], refreshed: None,
-            ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), sync_passphrase: Default::default() };
+            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
+            ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -549,7 +554,7 @@ impl Page {
     pub fn tab_id(&self) -> &str { self.tabs.get(self.tab).map(|t| t.id.as_str()).unwrap_or("") }
 
     fn config(&self) -> crate::ai::Config {
-        if self.store && self.tab_id() != "ai" { crate::ai::Config::load() } else { crate::ai::Config::load_local() }
+        if self.store && self.tab_id() != crate::settings::page::AI { crate::ai::Config::load() } else { crate::ai::Config::load_local() }
     }
 
     /// (Re)reads the page's rows from the settings, keeping the form's scroll and focus when the
@@ -692,7 +697,7 @@ impl Page {
     pub(super) fn edit_other_addresses(&mut self, key: &str) -> Option<Result<(), String>> {
         let add = key == OTHER_ADDRESS_ADD;
         let address = if add { &self.other_address_input } else { key.strip_prefix(OTHER_ADDRESS_REMOVE)? };
-        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == "account");
+        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == crate::settings::page::ACCOUNT);
         let result = login.ok_or_else(|| "Sign in to manage your other addresses.".to_string())
             .and_then(|login| crate::other_addresses::edit(login, address, add));
         if result.is_ok() {
@@ -751,7 +756,7 @@ impl Page {
         Ok(id)
     }
 
-    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai")
+    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
             .ok_or("Assistant memory is unavailable here.")?;
         let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
         crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
@@ -760,7 +765,7 @@ impl Page {
     }
 
     pub(super) fn open_chat_history(&mut self, id: &str) -> Result<(), String> {
-        let login = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai").ok_or("Chat history is unavailable here.")?;
+        let login = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI).ok_or("Chat history is unavailable here.")?;
         let chat = crate::assistant::chat_archive::list(login).map_err(|err| err.to_string())?.into_iter()
             .find(|chat| chat["id"] == id).ok_or("This transcript was removed.")?;
         let transcript = chat["messages"].as_array().into_iter().flatten().filter_map(|message| {
@@ -925,7 +930,7 @@ impl Page {
         self.ai_form = None;
         self.hide_ai_keys();
         self.ai_feedback.clear();
-        if self.tab_id() == "ai" {
+        if self.tab_id() == crate::settings::page::AI {
             self.lines = None;
             self.rows.clear();
             self.reset_form();
@@ -950,7 +955,7 @@ impl Page {
         // An earlier result timer may fire while another check of the same row is running.
         if !self.ai_feedback.get(key).is_some_and(|(_, result)| result.is_some()) { return false; }
         self.ai_feedback.remove(key);
-        if self.tab_id() == "ai" {
+        if self.tab_id() == crate::settings::page::AI {
             if let Some(index) = self.rows.iter().position(|r| ai::key_test(&r.key).unwrap_or(&r.key) == key) {
                 self.form.set_status(index as u32, None);
             }
@@ -1019,7 +1024,7 @@ impl Page {
             self.load();
             return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
         }
-        if r.key.starts_with("ai.") && self.tab_id() == "ai" {
+        if r.key.starts_with("ai.") && self.tab_id() == crate::settings::page::AI {
             let resets_key = match (&r.key[..], &v) {
                 ("ai.openaiBaseUrl" | "ai.anthropicBaseUrl", FormValue::Text(text)) => r.text != text.trim().trim_end_matches('/'),
                 _ => false,
@@ -1194,12 +1199,30 @@ impl Page {
         true
     }
 
-    /// A press while the editor is open: its buttons (the text area takes its own presses).
+    /// The button at a point: a page in the list, the editor's Save and Cancel, or the AI page's Save.
+    fn button_at(&self, x: f32, y: f32) -> Option<SetHit> {
+        if let Some(i) = self.nav_at(x, y) { return Some(SetHit::Nav(i)); }
+        if let Some(l) = self.lines.as_ref() {
+            return if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
+        }
+        (self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y)).then_some(SetHit::AiSave)
+    }
+
+    /// What a released button does.
+    fn button_act(&mut self, h: SetHit) -> Act {
+        match h {
+            SetHit::Nav(i) => { if i != self.tab { self.open(i); } Act::Redraw }
+            SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
+            SetHit::LinesSave => self.close_lines(true),
+            SetHit::LinesCancel => self.close_lines(false),
+        }
+    }
+
+    /// A press while the editor is open: its buttons arm (the text area takes its own presses).
     pub fn lines_press(&mut self, x: f32, y: f32) -> Act {
         let Some(l) = self.lines.as_ref() else { return Act::None };
-        if l.save.contains(x, y) { return self.close_lines(true); }
-        if l.cancel.contains(x, y) { return self.close_lines(false); }
-        Act::None
+        let h = if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
+        if self.press.arm(h).is_some() { Act::Redraw } else { Act::None }
     }
 
     /// The editor's text area as the toolkit wants it.
@@ -1229,6 +1252,8 @@ impl Page {
     }
 
     pub fn key_with_repeat(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Act {
+        // Escape while a button is held only lets go of it
+        if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
         if self.lines.is_some() {
             return match key {
                 KeyName::Escape if !repeat => self.close_lines(false),
@@ -1237,12 +1262,12 @@ impl Page {
                 _ => Act::Unused,
             };
         }
-        if !repeat && self.tab_id() == "ai" && mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S'))
+        if !repeat && self.tab_id() == crate::settings::page::AI && mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S'))
             && (!self.dropdown_open() || self.form.close_combo()) {
             self.flush_deferred();
             return Act::Button(ai::SAVE.into());
         }
-        if self.tab_id() == "ai" && !self.dropdown_open() {
+        if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() {
             if !repeat && self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space) {
                 self.flush_deferred();
                 return Act::Button(ai::SAVE.into());
@@ -1279,7 +1304,7 @@ impl Page {
         } else { mods };
         let mut o = self.form.key_with_repeat(key, mods, typed, repeat);
         // the form's Close button is not shown: Tab goes past it
-        if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != "ai" { o = self.form.key_with_repeat(key, mods, typed, repeat); }
+        if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != crate::settings::page::AI { o = self.form.key_with_repeat(key, mods, typed, repeat); }
         // the page is not a dialog: Escape does not leave it
         if o == Outcome::Closed { o = Outcome::Unused; }
         let a = self.outcome(o);
@@ -1295,14 +1320,13 @@ impl Page {
     /// selects (edge scrolling: `Form::text_scroll_deadline`). `None` is the click-only route.
     pub fn press_with(&mut self, x: f32, y: f32, mods: Mods, clicks: u8, ptr: TextPtr<'_>) -> Act {
         if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
-        if let Some(i) = self.nav_at(x, y) {
-            if i != self.tab { self.open(i); }
+        // a page in the list and the AI page's Save act on release over the one the press was on
+        if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
+        if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y) {
+            self.press.arm(Some(SetHit::AiSave));
             return Act::Redraw;
         }
-        if self.tab_id() == "ai" && !self.dropdown_open() && self.ai_save.contains(x, y) {
-            self.flush_deferred();
-            return Act::Button(ai::SAVE.into());
-        }
+        self.press.cancel();
         // a press beside the card closes an open dropdown, never the view: the card is the page
         self.kb = false;
         let o = match ptr {
@@ -1318,6 +1342,10 @@ impl Page {
 
     /// The release on the route of [`press_with`](Self::press_with).
     pub fn release_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> Act {
+        if self.press.armed().is_some() {
+            let at = self.button_at(x, y);
+            return match self.press.release(at) { Some(h) => self.button_act(h), None => Act::Redraw };
+        }
         if self.lines.is_some() { return Act::None; }
         let o = match ptr {
             Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
@@ -1327,8 +1355,10 @@ impl Page {
     }
 
     pub(super) fn cancel_pointer(&mut self) -> Act {
+        let held = self.press.cancel();
         let outcome = self.form.cancel();
-        self.finish_pointer(outcome)
+        let a = self.finish_pointer(outcome);
+        if held && a == Act::None { Act::Redraw } else { a }
     }
 
     fn finish_pointer(&mut self, outcome: Outcome) -> Act {
@@ -1521,7 +1551,7 @@ impl Page {
             l.save = Rect::default();
             l.cancel = Rect::new(x + w - width, by, width, button::HEIGHT);
             button::draw(p, pal, l.cancel, "Done", button::Kind::Secondary,
-                button::Look { hovered: l.hover == Some(false), ..Default::default() });
+                button::Look { hovered: l.hover == Some(false), pressed: l.hover == Some(false) && self.press.is(&SetHit::LinesCancel), ..Default::default() });
             return;
         }
         let chat = l.key.starts_with("chat.view.");
@@ -1533,7 +1563,8 @@ impl Page {
         let cw = button::width(p, cancel, button::Kind::Secondary);
         l.cancel = Rect::new(l.save.x - 8.0 - cw, by, cw, button::HEIGHT);
         let hover = l.hover;
-        let look = |on: bool| button::Look { hovered: hover == Some(on), disabled: l.saving.is_some(), ..Default::default() };
+        let held = self.press.armed().copied();
+        let look = |on: bool| button::Look { hovered: hover == Some(on), pressed: hover == Some(on) && held == Some(if on { SetHit::LinesSave } else { SetHit::LinesCancel }), disabled: l.saving.is_some(), ..Default::default() };
         button::draw(p, pal, l.cancel, cancel, button::Kind::Secondary, look(false));
         button::draw(p, pal, l.save, save, button::Kind::Primary, look(true));
         let hint = if chat { String::new() } else if l.key == "ai.instructions" {
@@ -1636,10 +1667,11 @@ impl Page {
         if i == self.tab && self.pinned_tab() == Some(i) { p.rbox(r, radius, pal.on); p.rbox(Rect::new(r.x + 4.0, r.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent); }
         // the hover fill fades in and out (`document::HOVER`)
         let want = self.hover == Some(i) && i != self.tab;
+        let fill = if want && self.press.is(&SetHit::Nav(i)) { pal.press } else { pal.hover };
         let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        p.rbox_a_over_chrome(r, radius, pal.hover, h);
+        p.rbox_a_over_chrome(r, radius, fill, h);
         p.over_chrome_ink(|p| {
             p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
             p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
@@ -1671,12 +1703,12 @@ impl Page {
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
         let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
-        if self.tab_id() == "ai" {
+        if self.tab_id() == crate::settings::page::AI {
             body.h = (body.h - 52.0).max(0.0);
             p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
             let rect = Rect::new(body.x, body.bottom() + 10.0, 72.0, button::HEIGHT);
             self.ai_save = rect;
-            button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look::default());
+            button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look { pressed: self.press.is(&SetHit::AiSave), ..Default::default() });
             if self.kb && !self.find_focus && self.form.focus_on_close() {
                 mdshared_ui::focus::draw_ring(p, pal, rect, 5.0);
             }
@@ -1691,7 +1723,7 @@ impl Page {
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
         // the colours of the segments and drop-downs follow the theme (no new layout)
         let mut style = form_style(Some(pal));
-        if self.tab_id() == "ai" { style.card_fill = Some(pal.popup); }
+        if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
         // the focused text row's caret (the find box has its own), redrawn alone
         let want = caret_on && !self.find_focus && self.focused_text_row().is_some();
@@ -1830,6 +1862,50 @@ mod tests {
         assert_eq!(page.release(button.cx(), button.cy()), Act::Button("server.ident.edit:i2".into()));
         assert!(page.pending.is_none());
         assert!(matches!(page.take_deferred().as_slice(), [Act::Say(message)] if message.contains("delimiter")));
+    }
+
+    #[test]
+    fn a_page_in_the_list_opens_on_release_over_it_only() {
+        let mut page = Page::new(false, settings::Account::default());
+        let other = (0..page.tabs.len()).find(|&i| i != page.tab).unwrap();
+        page.nav = vec![(other, Rect::new(0.0, 0.0, 100.0, 30.0))];
+        let plain = Mods::default();
+        // press, drag off, release: nothing opens
+        assert_eq!(page.press(5.0, 5.0, plain, 1), Act::Redraw);
+        assert_ne!(page.tab, other, "a press alone opens nothing");
+        assert_eq!(page.release(500.0, 500.0), Act::Redraw);
+        assert_ne!(page.tab, other);
+        // Escape and a lost press let go
+        page.press(5.0, 5.0, plain, 1);
+        assert_eq!(page.key(&KeyName::Escape, plain, None), Act::Redraw);
+        page.release(5.0, 5.0);
+        assert_ne!(page.tab, other);
+        page.press(5.0, 5.0, plain, 1);
+        assert_eq!(page.cancel_pointer(), Act::Redraw);
+        page.release(5.0, 5.0);
+        assert_ne!(page.tab, other);
+        // press and release over it opens it
+        page.press(5.0, 5.0, plain, 1);
+        page.release(6.0, 6.0);
+        assert_eq!(page.tab, other);
+    }
+
+    #[test]
+    fn the_editors_buttons_act_on_release_over_them() {
+        let mut page = Page::new(false, settings::Account::default());
+        page.lines = Some(Lines { key: "k".into(), tab: page.tab_id().to_string(), label: "L".into(), desc: String::new(),
+            area: TextArea::new(), script_before: None, saving: None, rect: Rect::default(),
+            save: Rect::new(0.0, 0.0, 80.0, 30.0), cancel: Rect::new(100.0, 0.0, 80.0, 30.0), hover: None });
+        let plain = Mods::default();
+        // Cancel: press, drag off onto Save, release: the editor stays
+        page.press(110.0, 5.0, plain, 1);
+        assert!(page.lines.is_some(), "a press alone closes nothing");
+        assert_eq!(page.release(5.0, 5.0), Act::Redraw);
+        assert!(page.lines.is_some());
+        // press and release on Cancel closes it
+        page.press(110.0, 5.0, plain, 1);
+        page.release(112.0, 6.0);
+        assert!(page.lines.is_none());
     }
 
     #[test]
@@ -2135,10 +2211,10 @@ mod tests {
 
     #[test]
     fn the_keystore_pages_need_the_keystore() {
-        let all = vec![tab("general"), tab("ai"), tab("admin"), tab("desktop")];
+        let all = vec![tab("general"), tab("ai"), tab("desktop")];
         let ids = |v: Vec<SettingTab>| v.into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(shown_tabs(all.clone(), false)), ["general", "desktop"]);
-        assert_eq!(ids(shown_tabs(all, true)), ["general", "ai", "admin", "desktop"]);
+        assert_eq!(ids(shown_tabs(all, true)), ["general", "ai", "desktop"]);
         assert!(needs_store("ai.key") && needs_store("admin.key"));
         assert!(!needs_store("desktop.closeToTray") && !needs_store(crate::notify::PREVIEW_KEY));
         assert!(needs_system("desktop.startAtLogin") && !needs_system("desktop.closeToTray"));

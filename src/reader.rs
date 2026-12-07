@@ -781,7 +781,8 @@ pub fn source_raw() -> Option<Arc<Vec<u8>>> {
 /// Download every listed attachment into one zip at `path` (Bulwark handleDownloadAllAttachments;
 /// blocking): a failed attachment is left out and counted, the rest still bundle. Returns what
 /// to tell the user.
-pub fn download_all_to(c: &Client, atts: &[Value], path: &std::path::Path) -> String {
+/// `Ok`: all of it was saved; `Err`: why not, or what was left out.
+pub fn download_all_to(c: &Client, atts: &[Value], path: &std::path::Path) -> Result<String, String> {
     let names = crate::zip::unique_names(&atts.iter().map(crate::attachments::copy_name).collect::<Vec<_>>(), "attachment");
     let mut entries = vec![];
     // each winmail.dat is downloaded and decoded once for all of its files
@@ -797,9 +798,9 @@ pub fn download_all_to(c: &Client, atts: &[Value], path: &std::path::Path) -> St
     };
     let file = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
     match res {
-        Ok(()) if omitted > 0 => format!("Saved {file}. {omitted} attachment{} could not be added.", if omitted == 1 { "" } else { "s" }),
-        Ok(()) => format!("Saved {file}"),
-        Err(e) => format!("Could not download the attachments: {e}"),
+        Ok(()) if omitted > 0 => Err(format!("Saved {file}. {omitted} attachment{} could not be added.", if omitted == 1 { "" } else { "s" })),
+        Ok(()) => Ok(format!("Saved {file}")),
+        Err(e) => Err(format!("Could not download the attachments: {e}")),
     }
 }
 

@@ -1,5 +1,6 @@
 //! Folder import/export and the follow-up on the exact messages written to disk.
 use super::*;
+use crate::ui::press::{Press, Pressed};
 use super::folder_menu::{Ask, FCmd};
 use crate::mailexport::{self, MsgRef};
 use mdshared_ui::controls::button;
@@ -20,6 +21,7 @@ pub(super) struct Job {
     cancel: Arc<AtomicBool>,
     progress: Option<(usize, usize)>,
     hover: bool,
+    press: Press<()>,
 }
 
 impl Job {
@@ -51,11 +53,11 @@ pub(super) fn progress_for(cancel: &Arc<AtomicBool>) -> impl FnMut(usize, usize)
 impl Shell {
     pub(super) fn start_transfer(&mut self, kind: JobKind) -> Option<Arc<AtomicBool>> {
         if self.fm.transfer.is_some() {
-            self.status = "A mail transfer is already running.".into();
+            self.status = "A mail transfer is already running.".as_warning();
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.fm.transfer = Some(Job { kind, cancel: cancel.clone(), progress: None, hover: false });
+        self.fm.transfer = Some(Job { kind, cancel: cancel.clone(), progress: None, hover: false, press: Press::new() });
         Some(cancel)
     }
 
@@ -94,7 +96,7 @@ impl Shell {
         };
         p.text(Face::Ui, self.m.text, card.x + 12.0, cancel.cy(), &text, pal.text, (cancel.x - card.x - 20.0).max(0.0));
         button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look {
-            hovered: job.hover, disabled: !job.cancellable(), ..Default::default()
+            hovered: job.hover, pressed: job.press.is(&()) && job.hover, disabled: !job.cancellable(), ..Default::default()
         });
         if self.focus.ring_visible(Fid::TransferCancel) { focus::draw_ring(p, &pal, cancel, 6.0); }
         let bar = Rect::new(card.x + 12.0, card.bottom() - 15.0, (card.w - 24.0).max(0.0), 4.0);
@@ -104,21 +106,32 @@ impl Shell {
 
     pub(super) fn transfer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.fm.transfer.is_none() { return false; }
+        let button = self.transfer_button(cx);
+        let card = self.transfer_card(cx);
+        let Some(job) = self.fm.transfer.as_mut() else { return false };
+        // Cancel answers on release over the button the press was on
+        let live = job.cancellable();
+        if job.press.escape(event) { cx.request_redraw_all(); return true; }
         match event {
-            Event::Press { x, y, button: Button::Left, clicks: 1 } if self.transfer_button(cx).contains(*x, *y) => {
-                self.focus.focus(Fid::TransferCancel);
-                self.focus.pointer_used();
+            Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
+                let act = job.press.event(event, |x, y| (live && button.contains(x, y)).then_some(()));
+                match act {
+                    Some(Pressed::Armed(())) => { self.focus.focus(Fid::TransferCancel); self.focus.pointer_used(); }
+                    Some(Pressed::Fire(())) => { self.cancel_transfer(); }
+                    _ => {}
+                }
+                if act.is_some() { cx.request_redraw_all(); return true; }
+                // a press on the card is not the window's
+                return matches!(event, Event::Press { x, y, .. } if card.contains(*x, *y));
             }
             Event::Key(k) if self.focus.focused() == Some(Fid::TransferCancel) &&
                 matches!(k.name, Some(KeyName::Enter | KeyName::Space)) => {
                 if k.repeat { return true; }
+                job.press.cancel();
             }
-            Event::Press { x, y, .. } if self.transfer_card(cx).contains(*x, *y) => return true,
             Event::PointerMove { x, y } => {
-                let hover = self.transfer_button(cx).contains(*x, *y);
-                if let Some(job) = self.fm.transfer.as_mut() {
-                    if job.hover != hover { job.hover = hover; cx.request_redraw_all(); }
-                }
+                let hover = button.contains(*x, *y);
+                if job.hover != hover { job.hover = hover; cx.request_redraw_all(); }
                 return false;
             }
             _ => return false,
@@ -129,7 +142,7 @@ impl Shell {
     }
 
     pub(super) fn preview_transfer(&mut self, kind: JobKind) {
-        self.fm.transfer = Some(Job { kind, cancel: Arc::new(AtomicBool::new(false)), hover: false,
+        self.fm.transfer = Some(Job { kind, cancel: Arc::new(AtomicBool::new(false)), hover: false, press: Press::new(),
             progress: Some((8, if matches!(kind, JobKind::Import) { 40 } else { 20 })) });
     }
 
@@ -210,16 +223,16 @@ impl Shell {
                     Ok((out, ids)) => {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let summary = mailexport::summary(&out, &name);
-                        sh.status = summary.clone();
+                        sh.status = if out.failed > 0 { summary.clone().as_warning() } else { summary.clone().into() };
                         if let Some(action) = after.filter(|_| !ids.is_empty()) {
                             if sh.fm.ask.is_none() {
                                 sh.ask_open(Ask::AfterFolderExport { folder: id, ids, action, summary });
                             } else {
-                                sh.status.push_str(". After export was skipped because another confirmation is open.");
+                                sh.status.append(". After export was skipped because another confirmation is open.");
                             }
                         }
                     }
-                    Err(e) => sh.status = format!("Could not export: {e}"),
+                    Err(e) => sh.status = format!("Could not export: {e}").as_error(),
                 }
             });
         });
@@ -231,11 +244,11 @@ impl Shell {
         if files.is_empty() { return; }
         if files.iter().any(|p| !p.extension().and_then(|x| x.to_str()).is_some_and(|x|
             matches!(x.to_ascii_lowercase().as_str(), "eml" | "mbox" | "mbx" | "mbs"))) {
-            self.status = "Choose .eml or .mbox files to import.".into();
+            self.status = "Choose .eml or .mbox files to import.".as_warning();
             return;
         }
         let Session::Live { client, .. } = &self.session else {
-            self.status = "Sign in to import messages into a folder.".into();
+            self.status = "Sign in to import messages into a folder.".as_warning();
             return;
         };
         let c = client.clone();
@@ -247,7 +260,11 @@ impl Shell {
                 if !sh.finish_transfer(&cancel) { return; }
                 cx.request_redraw_all();
                 if !sh.is_live(&c) { return; }
-                sh.status = res.unwrap_or_else(|e| format!("Could not import: {e}"));
+                sh.status = match res {
+                    Ok((said, false)) => Status::success(said),
+                    Ok((said, true)) => Status::warning(said),
+                    Err(e) => Status::error(format!("Could not import: {e}")),
+                };
                 sh.reload_folders_from(true);
                 sh.sync_list();
             });
@@ -264,15 +281,15 @@ impl Shell {
         }
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
-        self.status = "Moving saved messages…".into();
+        self.status = "Moving saved messages…".as_info();
         crate::writeq::other(crate::writeq::global(), client,
             move |c| mailexport::move_saved(c, &folder, &ids, role),
             move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     sh.status = match res {
-                        Ok(n) => format!("{summary}. {n} moved to {}.", if role == "trash" { "Trash" } else { "Archive" }),
-                        Err(e) => format!("{summary}. Could not finish moving messages: {e}"),
+                        Ok(n) => Status::success(format!("{summary}. {n} moved to {}.", if role == "trash" { "Trash" } else { "Archive" })),
+                        Err(e) => Status::error(format!("{summary}. Could not finish moving messages: {e}")),
                     };
                     sh.reload_folders_from(true);
                     sh.sync_list();

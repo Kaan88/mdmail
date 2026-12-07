@@ -31,7 +31,7 @@ impl Shell {
     pub(super) fn open_global_contact(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         self.open_contacts(cx);
         if let Some(page) = self.contacts.page.as_mut() {
-            if page.editing() { self.status = "Save or close the contact you’re editing first.".into(); }
+            if page.editing() { self.status = "Save or close the contact you’re editing first.".as_warning(); }
             else { page.select(id); }
         }
     }
@@ -160,6 +160,11 @@ impl Shell {
         self.contacts_refresh();
     }
 
+    /// Reads the contacts from the server again when they were read (or are being read) before.
+    pub(super) fn contacts_reload_if_open(&mut self) {
+        if self.contacts.loaded || self.contacts.loading { self.contacts_load(true); }
+    }
+
     /// The page reads the held contacts again.
     fn contacts_refresh(&mut self) {
         let note = if self.contacts.none {
@@ -175,18 +180,20 @@ impl Shell {
 
     /// A change went through (or failed): the status, then the contacts read again (the demo's are
     /// already changed).
-    fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) {
+    fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) { self.contacts_done_as(cx, said.into(), select) }
+
+    fn contacts_done_as(&mut self, cx: &mut Cx<'_, Msg>, said: Status, select: Option<String>) {
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
         }
-        self.status = said;
+        self.status = said.into();
         if matches!(self.session, Session::Live { .. }) { self.contacts_load(true); } else { self.contacts_refresh(); }
         if let (Some(id), Some(p)) = (select, self.contacts.page.as_mut()) { p.select(&id); }
         cx.request_redraw_all();
     }
 
     fn contacts_card_written(&mut self, cx: &mut Cx<'_, Msg>, said: String, id: &str, select: bool) {
-        self.status = said;
+        self.status = said.into();
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
             p.await_saved_read(id);
@@ -292,10 +299,10 @@ impl Shell {
             Act::ClearSearch => { self.search.clear(); }
             Act::Refetch => self.contacts_load(true),
             Act::RetryRead => self.contacts_read_saved(),
-            Act::Say(s) => self.status = s,
+            Act::Say(s) => self.status = s.as_warning(),
             Act::Copy(t) => { mail::copy_to_clipboard(&t); self.status = "Copied".into(); }
             Act::Write(to) => {
-                if to.is_empty() { self.status = "That contact has no email address.".into(); } else {
+                if to.is_empty() { self.status = "That contact has no email address.".as_warning(); } else {
                     self.view = RailItem::Mail;
                     self.compose_new(cx, &to.join(", "), "", "", "", "");
                 }
@@ -364,7 +371,7 @@ impl Shell {
                             }
                             Err(e) => {
                                 if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; }
-                                sh.status = if e == contacts_x::CONTACT_CHANGED { e } else { format!("Could not save: {e}") };
+                                sh.status = if e == contacts_x::CONTACT_CHANGED { e.as_warning() } else { format!("Could not save: {e}").as_error() };
                                 sh.editor_save_done(cx, super::folder_menu::EditorKind::Contact, false);
                                 cx.request_redraw_all();
                             }
@@ -377,7 +384,7 @@ impl Shell {
                 let mut patch = match contacts_x::build_card(orig.as_ref(), &form, &fields) {
                     Ok(p) => p,
                     Err(e) => {
-                        self.status = e;
+                        self.status = e.as_error();
                         self.editor_save_done(cx, super::folder_menu::EditorKind::Contact, false);
                         return;
                     }
@@ -435,7 +442,7 @@ impl Shell {
 
     fn contacts_failed(&mut self, cx: &mut Cx<'_, Msg>, said: String) {
         if let Some(p) = self.contacts.page.as_mut() { p.busy = None; }
-        self.status = said;
+        self.status = said.as_error();
         cx.request_redraw_all();
     }
 
@@ -476,7 +483,7 @@ impl Shell {
     pub(super) fn contacts_import_paths(&mut self, files: &[std::path::PathBuf]) {
         match contacts_x::read_import(files) {
             Ok(plan) => { if let Some(p) = self.contacts.page.as_mut() { p.open_import(plan); } }
-            Err(e) => self.status = e,
+            Err(e) => self.status = e.as_error(),
         }
     }
 
@@ -490,7 +497,7 @@ impl Shell {
                     let res = contacts_x::import_cards(&c, &plan.cards, &plan.dupes, skip, None);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.contacts_done(cx, contacts_x::import_message(&res), None);
+                        sh.contacts_done_as(cx, import_status(&res), None);
                     });
                 });
             }
@@ -525,16 +532,16 @@ impl Shell {
 
     fn contacts_failed_or_done(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>) {
         if let Some(p) = self.contacts.page.as_mut() { p.busy = None; }
-        self.status = res.unwrap_or_else(|e| e);
+        self.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
         cx.request_redraw_all();
     }
 
     fn contacts_pick_photo(&mut self) {
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
-        let Ok(bytes) = std::fs::read(&files[0]) else { self.status = "Could not read that file.".into(); return };
+        let Ok(bytes) = std::fs::read(&files[0]) else { self.status = "Could not read that file.".as_error(); return };
         match contacts_x::shrink_photo(&bytes) {
             Ok((mime, jpg)) => { if let Some(p) = self.contacts.page.as_mut() { p.photo_picked(mime, jpg); } }
-            Err(e) => self.status = e,
+            Err(e) => self.status = e.as_error(),
         }
     }
 
@@ -629,6 +636,16 @@ impl Shell {
 
 /// Applies a ContactCard/set to the held contacts (the demo has no server): cards to create,
 /// (id, patch) to update (a patch key with a slash is a path, null removes), ids to destroy.
+/// How an import ended: all in, some left out (a warning, an error when none went in), or none.
+fn import_status(res: &Result<(usize, Vec<String>), String>) -> Status {
+    let said = contacts_x::import_message(res);
+    match res {
+        Ok((_, bad)) if bad.is_empty() => Status::success(said),
+        Ok((0, _)) | Err(_) => Status::error(said),
+        Ok(_) => Status::warning(said),
+    }
+}
+
 fn demo_set(create: Vec<Value>, update: Vec<(String, Value)>, destroy: Vec<String>) {
     let books = contacts::books();
     let mut all = contacts::cards();

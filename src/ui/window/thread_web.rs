@@ -921,14 +921,14 @@ impl Shell {
                 if self.rx.cards.draft.as_deref() == Some(id) {
                     self.rx.cards.draft = None;
                     if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft(cx, &m); }
-                    else { self.status = "This draft opens from the Drafts folder.".into(); }
+                    else { self.status = "This draft opens from the Drafts folder.".as_warning(); }
                 }
                 if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, id, &m); }
                 self.refresh_quick_who();
             }
             Err(e) => {
                 if let Some(b) = self.reader.cards.get_mut(id) { b.failed(e.clone()); }
-                if self.rx.cards.then.as_ref().is_some_and(|(t, _)| t == id) { self.rx.cards.then = None; self.status = format!("Could not load the message: {e}"); }
+                if self.rx.cards.then.as_ref().is_some_and(|(t, _)| t == id) { self.rx.cards.then = None; self.status = format!("Could not load the message: {e}").as_error(); }
                 if self.rx.cards.draft.as_deref() == Some(id) { self.rx.cards.draft = None; }
             }
         }

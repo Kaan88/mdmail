@@ -50,6 +50,9 @@ pub struct Report {
 }
 
 impl Report {
+    /// Something was in use and left alone.
+    pub fn left_alone(&self) -> bool { !self.kept.is_empty() }
+
     /// The line the page shows: what went, and anything left alone.
     pub fn summary(&self) -> String {
         match self.kept.len() {

@@ -783,7 +783,7 @@ impl Shell {
     }
 
     pub(super) fn copy_code(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {
-        self.status = if crate::platform::copy_text(text) { "Code copied.".into() } else { "Could not copy the code.".into() };
+        self.status = if crate::platform::copy_text(text) { "Code copied.".into() } else { "Could not copy the code.".as_error() };
         cx.request_redraw_all();
     }
 
@@ -811,7 +811,7 @@ impl Shell {
                 self.rx.code = Some(d);
                 self.popup_opened(cx);
             }
-            Err(why) => self.status = why,
+            Err(why) => self.status = why.as_warning(),
         }
         cx.request_redraw_all();
     }
@@ -822,7 +822,7 @@ impl Shell {
     fn code_answer(&mut self, cx: &mut Cx<'_, Msg>, answer: crate::ui::code_dialog::Answer) {
         let Some(d) = self.rx.code.take() else { return };
         if answer == crate::ui::code_dialog::Answer::Copy {
-            self.status = if crate::platform::copy_exact(&d.preview.text) { d.preview.copied() } else { "Could not copy the code.".into() };
+            self.status = if crate::platform::copy_exact(&d.preview.text) { d.preview.copied().into() } else { "Could not copy the code.".as_error() };
         }
         self.rx.last = format!("copy code {answer:?} {}", d.preview.text.len());
         // the keyboard back to the page only when it had it, the reader still has the window's
@@ -895,7 +895,7 @@ impl Shell {
                     sh.status.clear();
                     sh.refresh_banners();
                 }
-                Err(e) => sh.status = format!("Could not read message source: {e}"),
+                Err(e) => sh.status = format!("Could not read message source: {e}").as_error(),
             }
             cx.request_redraw_all();
         };
@@ -904,7 +904,7 @@ impl Shell {
                 let Some(blob) = m["blobId"].as_str().map(String::from) else { return };
                 let Some(c) = row else { return };
                 let session = client.clone();
-                self.status = "Loading message source…".into();
+                self.status = "Loading message source…".as_info();
                 std::thread::spawn(move || {
                     let res = c.download(&blob, "message.eml", "message/rfc822")
                         .map(|raw| (String::from_utf8_lossy(&raw).into_owned(), Arc::new(raw)));
@@ -967,7 +967,7 @@ impl Shell {
                     sh.status.clear();
                     sh.mail_menu_w(cx, at, vec![id], items, 230.0, false);
                 }
-                Err(e) => sh.status = format!("Could not read Files folders: {e}"),
+                Err(e) => sh.status = format!("Could not read Files folders: {e}").as_error(),
             }
             cx.request_redraw_all();
         };
@@ -975,7 +975,7 @@ impl Shell {
             done(self, cx, Ok(("demo".into(), false, vec![("projects".into(), "Projects".into(), 0)])));
         } else if let Session::Live { client, .. } = &self.session {
             let c = client.clone();
-            self.status = "Loading Files folders…".into();
+            self.status = "Loading Files folders…".as_info();
             std::thread::spawn(move || {
                 let result = reader::load_files(&c);
                 post::hop(move |sh, cx| if sh.is_live(&c) { done(sh, cx, result); });
@@ -988,15 +988,15 @@ impl Shell {
         if self.demo { self.status = "Saved to Files (demo).".into(); return; }
         let Session::Live { client, .. } = &self.session else { return };
         // read through the message's own login and account, filed in the active login's Files
-        let Some(from) = self.row_client(id) else { self.status = "Could not save to Files: that account is not connected.".into(); return };
+        let Some(from) = self.row_client(id) else { self.status = "Could not save to Files: that account is not connected.".as_error(); return };
         let c = client.clone();
-        self.status = "Saving to Files…".into();
+        self.status = "Saving to Files…".as_info();
         std::thread::spawn(move || {
             let res = reader::save_to_files(&c, &from, &file, (&account, draft), parent.as_deref());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 if res.is_ok() { sh.files_load(true); }
-                sh.status = match res { Ok(()) => "Saved to Files.".into(), Err(e) => format!("Could not save to Files: {e}") };
+                sh.status = match res { Ok(()) => Status::success("Saved to Files."), Err(e) => Status::error(format!("Could not save to Files: {e}")) };
                 cx.request_redraw_all();
             });
         });
@@ -1019,7 +1019,7 @@ impl Shell {
     pub(super) fn reader_rules(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         use mdshared_ui::submenu::{FolderRow, MarkedNode};
         use quick_rules::Preset;
-        let Some(subject) = self.rules_subject(id) else { self.status = "No filters are available for this sender.".into(); return; };
+        let Some(subject) = self.rules_subject(id) else { self.status = "No filters are available for this sender.".as_warning(); return; };
         let apply = |p| Pick::Do(Cmd::SaveRule(quick_rules::preset_rule(&p, &subject, &quick_rules::new_id())));
         let folders = reader::folder_rows();
         let move_rule = |kind, label| {
@@ -1051,8 +1051,8 @@ impl Shell {
     }
 
     pub(super) fn ask_block_sender(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(subject) = self.rules_subject(id) else { self.status = "No filters are available for this sender.".into(); return; };
-        let Some(junk) = reader::junk_folder() else { self.status = "No Junk folder is available.".into(); return; };
+        let Some(subject) = self.rules_subject(id) else { self.status = "No filters are available for this sender.".as_warning(); return; };
+        let Some(junk) = reader::junk_folder() else { self.status = "No Junk folder is available.".as_warning(); return; };
         let rule = quick_rules::preset_rule(&quick_rules::Preset::Block(junk), &subject, &quick_rules::new_id());
         self.ask_open(Ask::BlockSender { id: id.into(), sender: quick_rules::sender_name(&subject), rule });
         cx.request_redraw_all();
@@ -1060,15 +1060,15 @@ impl Shell {
 
     pub(super) fn save_reader_rule(&mut self, cx: &mut Cx<'_, Msg>, id: &str, rule: Value) {
         if self.rules_subject(id).is_none() { return; }
-        if self.demo { self.status = format!("Filter saved (demo): {}", rule["name"].as_str().unwrap_or_default()); return; }
+        if self.demo { self.status = format!("Filter saved (demo): {}", rule["name"].as_str().unwrap_or_default()).into(); return; }
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
-        self.status = "Saving filter…".into();
+        self.status = "Saving filter…".as_info();
         super::settings_view::server_queue(Box::new(move || {
             let res = quick_rules::save(&c, &rule);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = res.unwrap_or_else(|e| format!("Could not save the filter: {e}"));
+                sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(format!("Could not save the filter: {e}")) };
                 sh.settings_server_load();
                 cx.request_redraw_all();
             });

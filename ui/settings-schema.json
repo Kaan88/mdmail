@@ -946,7 +946,7 @@
     {
      "kind": "button",
      "label": "Reset accessibility settings",
-     "desc": "Puts every setting on this page back to its default, or to the one your organisation set. Shared settings such as conversation view stay as they are.",
+     "desc": "Puts the settings on this page back to their defaults. Settings shown on other pages (text size, conversation view, delete and archive confirmations) and Do not disturb are not changed.",
      "key": "a11y.reset",
      "text": "Reset"
     }

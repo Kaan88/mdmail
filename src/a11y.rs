@@ -11,12 +11,13 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("confirmDelete", "false"), ("confirmArchive", "false"), ("unreadCountStyle", "count"), ("doNotDisturb", "false"),
 ];
 
-/// Keys "Reset accessibility settings" puts back: the page's own settings plus the text size
-/// and plain-text font it shows. Do not disturb is shared with Notifications and stays.
+/// Keys "Reset accessibility settings" puts back: the settings this page is the home of. A
+/// setting the page borrows from another ([`crate::settings::HOME`]: conversation view, the delete
+/// and archive confirmations) and Do not disturb (shared with Notifications) stay as they are.
 pub fn reset_keys() -> Vec<&'static str> {
-    let mut v: Vec<&str> = DEFAULTS.iter().map(|d| d.0).filter(|k| *k != "doNotDisturb").collect();
-    v.extend(["fontSize", "plainTextFont"]);
-    v
+    DEFAULTS.iter().map(|d| d.0)
+        .filter(|k| *k != "doNotDisturb" && !crate::settings::HOME.iter().any(|(home, _)| home == k))
+        .collect()
 }
 
 /// Bulwark FONT_SIZE_SCALE.
@@ -252,7 +253,7 @@ mod tests {
         }
         let stale = A11y::from(&settings(json!({"focusRing": "thick", "largeTargets": "on", "visualAlerts": true})), System::default());
         assert_eq!(stale, A11y::from(&settings(json!({})), System::default()));
-        assert!(reset_keys().contains(&"fontSize") && !reset_keys().contains(&"doNotDisturb"));
+        assert!(!reset_keys().contains(&"fontSize") && reset_keys().contains(&"underlineLinks") && !reset_keys().contains(&"doNotDisturb"));
     }
 
     #[test]

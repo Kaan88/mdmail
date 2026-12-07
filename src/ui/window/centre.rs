@@ -9,6 +9,7 @@
 //! `deliver_reminders`, `notices::record_kind`). The bell's dot is "any entry unread".
 
 use super::*;
+use crate::ui::press::Pressed;
 use crate::notify;
 use crate::notices::{self, Entry, Kind, Level};
 use mdshared_ui::menu::Item as MItem;
@@ -30,6 +31,8 @@ pub(super) struct Centre {
     scroll: f32,
     hits: Vec<(CHit, Rect)>,
     hover: Option<CHit>,
+    /// The control a press is on, until the release.
+    press: crate::ui::press::Press<CHit>,
     /// The entry the keyboard is on (Tab, arrows; Enter or Space presses it).
     kfocus: Option<CHit>,
     rect: Rect,
@@ -131,7 +134,7 @@ impl Shell {
 
     fn centre_interact(&mut self, ids: &[String], action: notices::Interaction) {
         let save = !matches!(self.session, Session::Demo { .. });
-        if let Err(e) = notices::interact(self.centre_login(), ids, action, save) { self.status = format!("Could not save notifications: {e}"); }
+        if let Err(e) = notices::interact(self.centre_login(), ids, action, save) { self.status = format!("Could not save notifications: {e}").as_error(); }
     }
 
     /// An entry for the centre from the shell (the demo keeps them in memory only).
@@ -170,7 +173,7 @@ impl Shell {
         if self.ov.centre.is_some() { self.ov.centre = None; return cx.request_redraw_all(); }
         if self.signed_out() || self.ov.modal() { return; }
         self.menu = None;
-        self.ov.centre = Some(Centre { filter: 0, scroll: 0.0, hits: vec![], hover: None, kfocus: None, rect: Rect::default(), list: Rect::default(), content_h: 0.0 });
+        self.ov.centre = Some(Centre { filter: 0, scroll: 0.0, hits: vec![], hover: None, press: Default::default(), kfocus: None, rect: Rect::default(), list: Rect::default(), content_h: 0.0 });
         cx.request_redraw_all();
     }
 
@@ -242,7 +245,7 @@ impl Shell {
             CHit::Settings => {
                 self.ov.centre = None;
                 self.go_view(cx, RailItem::Settings);
-                if let Some(p) = self.settings_page.as_mut() { p.open_id("notifications"); }
+                if let Some(p) = self.settings_page.as_mut() { p.open_id(crate::settings::page::NOTIFICATIONS); }
                 self.settings_server_load();
             }
         }
@@ -280,7 +283,7 @@ impl Shell {
         let at = |hits: &[(CHit, Rect)], x: f32, y: f32| hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         match event {
             Event::Key(k) => match k.name {
-                Some(KeyName::Escape) => { self.ov.centre = None; }
+                Some(KeyName::Escape) => { if !c.press.cancel() { self.ov.centre = None; } }
                 Some(KeyName::Char('k' | 'K')) if k.mods.ctrl => { self.ov.centre = None; return false; }
                 Some(KeyName::Tab | KeyName::Up | KeyName::Down) if !k.mods.ctrl && !k.mods.alt => {
                     let back = matches!(k.name, Some(KeyName::Up)) || (matches!(k.name, Some(KeyName::Tab)) && k.mods.shift);
@@ -302,20 +305,23 @@ impl Shell {
                 if h != c.hover { c.hover = h; cx.request_redraw_all(); }
                 return c.rect.contains(*x, *y);
             }
-            Event::Press { x, y, button: Button::Left, .. } => {
-                if !c.rect.contains(*x, *y) {
+            Event::Press { x, y, button: Button::Left, .. } if !c.rect.contains(*x, *y) => {
                     // a press beside the card closes it (as a menu does) and is not the window's
                     self.ov.centre = None;
                     cx.request_redraw_all();
                     return true;
-                }
-                if let Some(h) = at(&c.hits, *x, *y) {
-                    c.kfocus = None;
-                    self.centre_hit(cx, h);
+            }
+            // a control acts on release over the one the press was on
+            Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
+                let inside = match event { Event::Press { x, y, .. } | Event::Release { x, y, .. } => c.rect.contains(*x, *y), _ => false };
+                let (press, hits) = (&mut c.press, &c.hits);
+                match press.event_with(event, |x, y| at(hits, x, y), |h| matches!(h, CHit::Dismiss(_))) {
+                    Some(Pressed::Armed(_)) => { c.kfocus = None; }
+                    Some(Pressed::Fire(h)) => { self.centre_hit(cx, h); }
+                    Some(Pressed::Cancelled) => {}
+                    None => return inside,
                 }
             }
-            Event::Press { x, y, .. } => return c.rect.contains(*x, *y),
-            Event::Release { x, y, .. } => return c.rect.contains(*x, *y),
             Event::Wheel { dy, .. } => {
                 if !c.rect.contains(self.pointer.0, self.pointer.1) { return false; }
                 c.scroll = (c.scroll - *dy).clamp(0.0, (c.content_h - c.list.h).max(0.0));
@@ -342,6 +348,8 @@ impl Shell {
         c.rect = card;
         c.hits.clear();
         let hov = |c: &Centre, h: &CHit| c.hover.as_ref() == Some(h);
+        // a control held down under the pointer shows pressed
+        let shade = |c: &Centre, h: &CHit| if c.press.is(h) && hov(c, h) { pal.press } else { pal.hover };
         crate::ui::elevation::mid(p, card, 10.0, pal.dark);
         p.frame(card, 10.0, pal.popup, pal.popup_line);
         // the head: title, the unread count, Mark all read, More
@@ -349,13 +357,13 @@ impl Shell {
         p.fill(Rect::new(card.x + 1.0, card.y + HEAD_H, card.w - 2.0, px), pal.popup_line);
         p.text(Face::Semibold, 14.0, card.x + 16.0, card.y + HEAD_H / 2.0, "Notifications", pal.text, 150.0);
         let more = Rect::new(card.right() - 10.0 - 28.0, card.y + (HEAD_H - 28.0) / 2.0, 28.0, 28.0);
-        if hov(c, &CHit::More) { p.rbox(more, m.radius, pal.hover); }
+        if hov(c, &CHit::More) { p.rbox(more, m.radius, shade(c, &CHit::More)); }
         p.icon(icons::MORE, m.icon, more.cx(), more.cy(), pal.muted);
         c.hits.push((CHit::More, more));
         let mw = p.measure(Face::Ui, 13.0, "Mark all read") + 20.0;
         let mark = Rect::new(more.x - 4.0 - mw, more.y, mw, 28.0);
         if unread > 0 {
-            if hov(c, &CHit::MarkAll) { p.rbox(mark, m.radius, pal.hover); }
+            if hov(c, &CHit::MarkAll) { p.rbox(mark, m.radius, shade(c, &CHit::MarkAll)); }
             p.text_center(Face::Ui, 13.0, mark, "Mark all read", pal.text);
             c.hits.push((CHit::MarkAll, mark));
         }
@@ -368,7 +376,7 @@ impl Shell {
         let mut x = seg.x;
         for (i, l) in LABELS.iter().enumerate() {
             let r = Rect::new(x, seg.y, widths[i], seg.h);
-            if i == c.filter { p.rbox(r.inset(1.0), 5.0, pal.on); } else if hov(c, &CHit::Filter(i)) { p.rbox(r.inset(1.0), 5.0, pal.hover); }
+            if i == c.filter { p.rbox(r.inset(1.0), 5.0, pal.on); } else if hov(c, &CHit::Filter(i)) { p.rbox(r.inset(1.0), 5.0, shade(c, &CHit::Filter(i))); }
             p.text_center(if i == c.filter { Face::Semibold } else { Face::Ui }, 13.0, r, l, pal.text);
             c.hits.push((CHit::Filter(i), r));
             x += widths[i];
@@ -378,7 +386,7 @@ impl Shell {
         p.fill(Rect::new(foot.x, foot.y, foot.w, px), pal.popup_line);
         let dw = p.measure(Face::Ui, 13.0, "Do not disturb") + 20.0 + 36.0;
         let dr = Rect::new(foot.x + 9.0, foot.y + 8.0, dw, 28.0);
-        if hov(c, &CHit::Dnd) { p.rbox(dr, m.radius, pal.hover); }
+        if hov(c, &CHit::Dnd) { p.rbox(dr, m.radius, shade(c, &CHit::Dnd)); }
         p.text(Face::Ui, 13.0, dr.x + 10.0, dr.cy(), "Do not disturb", pal.text, dw);
         // the switch: a pill, on in the accent
         let sw = Rect::new(dr.right() - 10.0 - 28.0, dr.cy() - 8.0, 28.0, 16.0);
@@ -389,7 +397,7 @@ impl Shell {
         let sl = "Notification settings";
         let sw_ = p.measure(Face::Ui, 13.0, sl) + 20.0 + 22.0;
         let sr = Rect::new(foot.right() - 9.0 - sw_, foot.y + 8.0, sw_, 28.0);
-        if hov(c, &CHit::Settings) { p.rbox(sr, m.radius, pal.hover); }
+        if hov(c, &CHit::Settings) { p.rbox(sr, m.radius, shade(c, &CHit::Settings)); }
         p.icon(icons::GEAR, 14.0, sr.x + 18.0, sr.cy(), pal.muted);
         p.text(Face::Ui, 13.0, sr.x + 32.0, sr.cy(), sl, pal.text, sr.w - 36.0);
         c.hits.push((CHit::Settings, sr));
@@ -432,7 +440,7 @@ impl Shell {
                     let dismiss = CHit::Dismiss(id);
                     let row_hovered = hov(c, &hit) || hov(c, &dismiss);
                     let show_dismiss = row_hovered || c.kfocus.as_ref() == Some(&dismiss);
-                    if row_hovered { p.rbox(ir, m.radius, pal.hover); }
+                    if row_hovered { p.rbox(ir, m.radius, shade(c, &hit)); }
                     if !e.read { p.rbox(Rect::new(ir.x + 3.0, ir.y + 15.0, 6.0, 6.0), 3.0, pal.accent); }
                     // the tile: an avatar for mail, an icon for the rest
                     let t = Rect::new(ir.x + 12.0, ir.y + 10.0, 32.0, 32.0);

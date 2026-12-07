@@ -144,7 +144,7 @@ impl Shell {
         } else {
             let (accepted, rejected) = regular_paths(paths);
             if !rejected.is_empty() {
-                self.status = rejected;
+                self.status = rejected.as_warning();
                 cx.request_redraw_all();
                 if accepted.is_empty() { return None; }
                 self.sync_toasts(cx);
@@ -159,7 +159,7 @@ impl Shell {
             let other;
             (paths, other) = import_paths(paths, ext);
             if other {
-                self.status = GUIDE.into();
+                self.status = GUIDE.as_info();
                 if paths.is_empty() { cx.request_redraw_all(); return None; }
                 self.sync_toasts(cx);
             }
@@ -169,7 +169,7 @@ impl Shell {
             Destination::Parked(id) => self.compose_attach_paths(cx, Some(id), paths),
             Destination::NewMessage => {
                 // Refuse a batch with no regular files before opening a blank draft.
-                if let Err(error) = check_new_attachments(&paths) { self.status = format!("Not attached: {error}"); }
+                if let Err(error) = check_new_attachments(&paths) { self.status = format!("Not attached: {error}").as_warning(); }
                 else {
                     self.compose_new(cx, "", "", "", "", "");
                     self.compose_attach_paths(cx, None, paths);
@@ -178,7 +178,7 @@ impl Shell {
             Destination::Folder(cwd) => self.files_upload_paths(cx, cwd, paths),
             Destination::Calendar => {
                 if paths.len() > 1 {
-                    self.status = "Calendar reviews one file at a time.".into();
+                    self.status = "Calendar reviews one file at a time.".as_warning();
                     self.sync_toasts(cx);
                 }
                 if let Some(path) = paths.into_iter().next() { self.cal_import_path(path); }
@@ -186,9 +186,9 @@ impl Shell {
             Destination::Contacts => {
                 if self.contacts.page.as_ref().is_some_and(|p| matches!(p.mode, crate::ui::contacts_page::Mode::View) && p.name_edit.is_none()) {
                     self.contacts_import_paths(&paths);
-                } else { self.status = "Finish what you're doing in Contacts before importing.".into(); }
+                } else { self.status = "Finish what you're doing in Contacts before importing.".as_warning(); }
             }
-            Destination::Guide => self.status = GUIDE.into(),
+            Destination::Guide => self.status = GUIDE.as_info(),
         }
         cx.request_redraw_all();
         None

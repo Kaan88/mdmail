@@ -299,12 +299,12 @@ impl Shell {
 
     pub(super) fn open_calendar_link(&mut self, feed: Option<&str>, file: Option<std::path::PathBuf>) {
         if self.cal.modal() {
-            self.status = "Finish the open calendar editor before opening another link.".into();
+            self.status = "Finish the open calendar editor before opening another link.".as_warning();
             return;
         }
         self.open_calendar();
         if self.cal.no_calendar {
-            self.status = "This account has no calendar support.".into();
+            self.status = "This account has no calendar support.".as_warning();
         } else if let Some(feed) = feed {
             use crate::ui::cal_dialogs::{Dialog, Dlg, SubDlg};
             if let Some(page) = &mut self.cal.page {
@@ -325,7 +325,7 @@ impl Shell {
     pub(super) fn open_global_event(&mut self, id: &str, date: &str) {
         self.open_calendar();
         if let Some(page) = self.cal.page.as_mut() {
-            if page.editor.is_some() { self.status = "Save or close the event you’re editing first.".into(); return; }
+            if page.editor.is_some() { self.status = "Save or close the event you’re editing first.".as_warning(); return; }
             if let Ok(day) = NaiveDate::parse_from_str(date, "%Y-%m-%d") {
                 page.anchor = day;
                 page.set_view(cp::View::Day);
@@ -348,7 +348,7 @@ impl Shell {
         if self.view != RailItem::Calendar || !self.cal.loaded || self.cal.expansion.is_some() { return; }
         let Some(id) = self.cal.search_event.take() else { return };
         if !self.select_calendar_occurrence(&id, false) {
-            if let Err(error) = self.cal_open_editor(calendar::base_id(&id)) { self.status = error; }
+            if let Err(error) = self.cal_open_editor(calendar::base_id(&id)) { self.status = error.as_warning(); }
         }
     }
 
@@ -368,7 +368,7 @@ impl Shell {
     }
 
     /// Reads the calendars and events (once, or `again`), then shows them.
-    fn cal_load(&mut self, again: bool) {
+    pub(super) fn cal_load(&mut self, again: bool) {
         match &self.session {
             // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the calendar comes after it, as a server's would
             Session::Demo { account } if !self.cal.loaded && !super::preload::demo_latency().is_zero() => {
@@ -470,7 +470,7 @@ impl Shell {
     pub(super) fn cal_split_recovery(&mut self, result: cal_editor::SplitRecovery) {
         self.cal.split_review = result.review;
         if let Some(page) = self.cal.page.as_mut() { page.split_review.clone_from(&self.cal.split_review); }
-        if let Some(error) = result.error { self.status = error; }
+        if let Some(error) = result.error { self.status = error.as_error(); }
     }
 
     pub(super) fn cal_sync(&mut self) {
@@ -689,10 +689,10 @@ impl Shell {
         }
         match act {
             Act::None | Act::Redraw | Act::Unused => {}
-            Act::Say(t) => self.status = t,
+            Act::Say(t) => self.status = t.as_warning(),
             Act::Range => self.cal_expand(),
             Act::Refresh => {
-                self.status = REREAD.into();
+                self.status = REREAD.as_info();
                 // Bulwark refreshCalendar: the subscriptions too, every one of them
                 if !self.cal_feeds(Some(String::new())) { self.cal_load(true); }
             }
@@ -706,15 +706,15 @@ impl Shell {
             Act::SubscribeRun { .. } if self.cal.feeds_busy => {
                 if let Some(g) = self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()) { g.failed(FEEDS_BUSY.into()); }
             }
-            Act::SubEdit(_) | Act::Unsubscribe(_) if self.cal.feeds_busy => self.status = FEEDS_BUSY.into(),
+            Act::SubEdit(_) | Act::Unsubscribe(_) if self.cal.feeds_busy => self.status = FEEDS_BUSY.as_warning(),
             Act::SubscribeRun { id, url, name, color, interval } => self.cal_subscribe_run(id, url, name, color, interval),
-            Act::SubRefresh(_) if self.cal.feeds_busy => self.status = "The web calendars are being read already.".into(),
+            Act::SubRefresh(_) if self.cal.feeds_busy => self.status = "The web calendars are being read already.".as_warning(),
             Act::SubRefresh(cal) => {
                 let sub = self.cal.sub_recs.iter().find(|s| s["calendarId"] == cal.as_str()).and_then(|s| s["id"].as_str()).map(String::from);
                 match sub {
                     // the line says so only while it runs (`cal_feeds` says how it went)
-                    Some(id) => if self.cal_feeds(Some(id)) { self.status = REREAD.into(); },
-                    None => self.status = if matches!(self.session, Session::Demo { .. }) { "Demo: the web calendar would be read again.".into() } else { "This calendar has no subscription here.".into() },
+                    Some(id) => if self.cal_feeds(Some(id)) { self.status = REREAD.as_info(); },
+                    None => self.status = if matches!(self.session, Session::Demo { .. }) { "Demo: the web calendar would be read again.".into() } else { "This calendar has no subscription here.".as_warning() },
                 }
             }
             Act::SubEdit(cal) => {
@@ -733,8 +733,8 @@ impl Shell {
                 }
                 self.cal_expand();
             }
-            Act::New(s, e, all_day) => if let Err(t) = self.cal_open_new(s, e, all_day) { self.status = t; },
-            Act::Edit(id) => if let Err(t) = self.cal_open_editor(&id) { self.status = t; },
+            Act::New(s, e, all_day) => if let Err(t) = self.cal_open_new(s, e, all_day) { self.status = t.as_warning(); },
+            Act::Edit(id) => if let Err(t) = self.cal_open_editor(&id) { self.status = t.as_warning(); },
             Act::PreviewSplit(uid) => self.cal_preview_split(uid),
             Act::ConfirmSplit(uid, plan) => self.cal_resolve_split(&uid, plan.map_or(SplitDecision::DemoFinish, SplitDecision::Finish)),
             Act::KeepOriginalSplit(uid) => self.cal_resolve_split(&uid, SplitDecision::Keep),
@@ -784,7 +784,7 @@ impl Shell {
                 self.cal_expand();
             }
             Act::Rsvp(..) => {}
-            Act::Duplicate(id) => if let Err(t) = self.cal_open_duplicate(&id) { self.status = t; },
+            Act::Duplicate(id) => if let Err(t) = self.cal_open_duplicate(&id) { self.status = t.as_warning(); },
             Act::SetCalendar(id, cal) => {
                 let id = calendar::base_id(&id);
                 if let Some(event) = self.cal.events.iter().find(|event| event["id"] == id) {
@@ -822,7 +822,7 @@ impl Shell {
                         Ok(_) => {}
                         Err(error) => {
                             if let Some(refresh) = refresh { shell.cal_split_recovery(refresh); }
-                            shell.status = error;
+                            shell.status = error.as_error();
                         }
                     }
                     cx.request_redraw_all();
@@ -851,7 +851,7 @@ impl Shell {
                 post::hop(move |shell, cx| {
                     if !shell.is_live(&client) { return; }
                     shell.cal.split_review_busy = false;
-                    shell.status = match result { Ok(message) | Err(message) => message };
+                    shell.status = match result { Ok(message) => Status::success(message), Err(message) => Status::error(message) };
                     shell.cal_split_recovery(recovery);
                     shell.cal_load(true);
                     cx.request_redraw_all();
@@ -861,10 +861,10 @@ impl Shell {
             self.cal.split_review.retain(|split| split.uid != uid);
             if let Some(page) = self.cal.page.as_mut() { page.split_review.clone_from(&self.cal.split_review); }
             self.status = match decision {
-                SplitDecision::Keep if !notice.can_finish => "The new series was changed elsewhere. Both series were left as they are.",
-                SplitDecision::Keep => "Original series kept.",
-                _ => "Split finished.",
-            }.into();
+                SplitDecision::Keep if !notice.can_finish => Status::warning("The new series was changed elsewhere. Both series were left as they are."),
+                SplitDecision::Keep => Status::success("Original series kept."),
+                _ => Status::success("Split finished."),
+            };
         }
     }
 
@@ -930,14 +930,22 @@ impl Shell {
         }
     }
 
+    /// The status line's tie for task `id`'s notes in `login`: one write, many tries.
+    fn note_status_key(login: &str, id: &str) -> String { format!("note:{login}:{id}") }
+
     fn cal_note_finished(&mut self, login: &str, (id, text, ticket): (String, String, u64), res: &Result<(), String>) {
         let Some(notes) = self.cal.notes_by_login.get(login) else { return };
         let failed_baseline = notes.borrow_mut().finish(&id, ticket, res.is_ok().then_some(text.as_str()));
+        let key = Self::note_status_key(login, &id);
+        // a save that went through answers the failure of this note's earlier try, and nothing else
+        if res.is_ok() { self.status.clear_answered(&key, ticket); }
         if self.cal_notes_login().as_deref() != Some(login) { return; }
         if let Err(error) = res {
             if let Some(acknowledged) = failed_baseline {
                 if let Some(page) = self.cal.page.as_mut() { page.show_note_failure(&id, &acknowledged); }
-                self.status = format!("Could not save task notes: {error}");
+                if !self.status.answers_newer(&key, ticket) {
+                    self.status = Status::error(format!("Could not save task notes: {error}")).tied(key, ticket);
+                }
             }
         } else if let Some(event) = Arc::make_mut(&mut self.cal.events).iter_mut().find(|event| event["id"] == id) {
             event["description"] = json!(text);
@@ -952,8 +960,8 @@ impl Shell {
             if save { p.editor_done(res.clone()); }
         }
         match &res {
-            Ok(()) => { if !ok.is_empty() { self.status = ok; } }
-            Err(e) => self.status = format!("Could not save the change: {e}"),
+            Ok(()) => { if !ok.is_empty() { self.status = Status::success(ok); } }
+            Err(e) => self.status = format!("Could not save the change: {e}").as_error(),
         }
         if matches!(self.session, Session::Live { .. }) {
             if res.is_ok() {
@@ -1045,12 +1053,12 @@ impl Shell {
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // Bulwark MAX_FILE_SIZE (10 MB) and its .ics / .ical / .ifb check
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if !matches!(ext.as_str(), "ics" | "ical" | "ifb" | "icalendar") { self.status = "Choose an iCalendar file (.ics).".into(); return; }
+        if !matches!(ext.as_str(), "ics" | "ical" | "ifb" | "icalendar") { self.status = "Choose an iCalendar file (.ics).".as_warning(); return; }
         let targets = self.cal_import_targets();
-        if targets.is_empty() { self.status = "There is no calendar of yours to import into.".into(); return; }
+        if targets.is_empty() { self.status = "There is no calendar of yours to import into.".as_warning(); return; }
         let Some(fmt) = self.cal.page.as_ref().map(|p| p.fmt.clone()) else { return };
         let live = self.cal_live();
-        self.status = "Reading the calendar file\u{2026}".into();
+        self.status = "Reading the calendar file\u{2026}".as_info();
         // the file (up to 10 MB) is read on a worker, and the server reads its events there too
         std::thread::spawn(move || {
             let res = import_file(&path).and_then(|bytes| parse_import(live.as_deref(), bytes))
@@ -1063,7 +1071,7 @@ impl Shell {
                         p.menu_close();
                         p.show_import(review);
                     },
-                    Err(e) => sh.status = e,
+                    Err(e) => sh.status = e.as_error(),
                 }
                 cx.request_redraw_all();
             });
@@ -1127,13 +1135,14 @@ impl Shell {
                         match res {
                             Ok(r) => {
                                 let summary = cal_extra::import_summary(&r);
+                                let problem = !r.failed.is_empty();
                                 if d.retain_failures(&picked, &target, r, finished) {
                                     sh.cal_arm_import_check(cx, Duration::ZERO);
                                     sh.cal_load(true);
                                     sh.fetch_reminders(cx, true);
                                     cx.request_redraw_all();
                                 } else {
-                                    sh.cal_dialog_done(cx, Ok(summary));
+                                    sh.cal_dialog_done_with(cx, Ok(summary), problem);
                                 }
                             }
                             Err(e) => sh.cal_dialog_done(cx, Err(e)),
@@ -1215,11 +1224,14 @@ impl Shell {
 
     /// An import or a subscription finished: done closes the dialog and reads the calendar
     /// again, a failure stays in the dialog.
-    fn cal_dialog_done(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>) {
+    fn cal_dialog_done(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>) { self.cal_dialog_done_with(cx, res, false) }
+
+    /// `problem`: something of it was refused, so the line is a warning.
+    fn cal_dialog_done_with(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>, problem: bool) {
         match res {
             Ok(msg) => {
                 if let Some(p) = self.cal.page.as_mut() { p.dlg = None; }
-                self.status = msg;
+                self.status = if problem { Status::warning(msg) } else { Status::success(msg) };
                 if matches!(self.session, Session::Live { .. }) { self.cal_load(true); self.fetch_reminders(cx, true); } else { self.cal_sync(); }
             }
             Err(e) => { if let Some(g) = self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()) { g.failed(e); } }
@@ -1256,7 +1268,7 @@ impl Shell {
                 }
                 let msg = format!("Demo: subscribed to {name} (no feed is read in the demo).{}", if warn { format!(" Warning: {}", crate::feed_guard::PLAIN_HTTP_WARNING) } else { String::new() });
                 if let Some(p) = self.cal.page.as_mut() { p.dlg = None; }
-                self.status = msg;
+                self.status = Status::success(msg);
                 self.cal_sync();
             }
         }
@@ -1267,20 +1279,20 @@ impl Shell {
         let sub = self.cal.sub_recs.iter().find(|s| s["calendarId"] == cal.as_str()).and_then(|s| s["id"].as_str()).map(String::from);
         match (self.cal_live(), sub) {
             (Some(c), Some(id)) => {
-                self.status = "Unsubscribing\u{2026}".into();
+                self.status = "Unsubscribing\u{2026}".as_info();
                 self.cal.feeds_busy = true;
                 std::thread::spawn(move || {
                     let res = cal_extra::remove_subscription(&c, &id);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         sh.cal.feeds_busy = false;
-                        sh.status = match res { Ok(()) => "Unsubscribed.".into(), Err(e) => format!("Could not unsubscribe: {e}") };
+                        sh.status = match res { Ok(()) => Status::success("Unsubscribed."), Err(e) => Status::error(format!("Could not unsubscribe: {e}")) };
                         sh.cal_load(true);
                         cx.request_redraw_all();
                     });
                 });
             }
-            (Some(_), None) => self.status = "This calendar has no subscription here.".into(),
+            (Some(_), None) => self.status = "This calendar has no subscription here.".as_warning(),
             (None, _) => {
                 self.cal.cals.retain(|c| c["id"] != cal.as_str());
                 self.cal.subs.retain(|s| *s != cal);
@@ -1311,7 +1323,7 @@ impl Shell {
         std::thread::spawn(move || {
             // a timed run asks the file which are due now (another run may have refreshed them
             // since the calendar's last read); one the user asked for reads each one named
-            let msgs: Vec<String> = if timed { cal_extra::refresh_subscriptions(&c, "").into_iter().collect() }
+            let msgs: Vec<Result<String, String>> = if timed { cal_extra::refresh_subscriptions(&c, "").into_iter().collect() }
                 else { ids.iter().filter_map(|id| cal_extra::refresh_subscriptions(&c, id)).collect() };
             let now = chrono::Utc::now().timestamp_millis();
             post::hop(move |sh, cx| {
@@ -1321,9 +1333,9 @@ impl Shell {
                 // goes through, so the next tick does not read them again at once
                 for s in sh.cal.sub_recs.iter_mut().filter(|s| s["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i))) { s["lastRefreshed"] = json!(now); }
                 // a refresh the user asked for says how it went; a timed one only when it failed
-                let failed: Vec<&String> = msgs.iter().filter(|m| !m.contains(" refreshed (")).collect();
+                let failed: Vec<&String> = msgs.iter().filter_map(|m| m.as_ref().err()).collect();
                 if which.is_some() || !failed.is_empty() {
-                    let said = if failed.is_empty() { msgs.join("; ") } else { failed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ") };
+                    let said = if failed.is_empty() { Status::success(msgs.iter().filter_map(|m| m.as_ref().ok().map(String::as_str)).collect::<Vec<_>>().join("; ")) } else { Status::warning(failed.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("; ")) };
                     if !said.is_empty() { sh.status = said; }
                 }
                 if sh.cal.loaded || sh.cal.loading || which.is_some() { sh.cal_load(true); }
@@ -1894,6 +1906,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::status::StatusKind;
 
     fn fixture_client(name: &str, password: &str) -> jmap::Client {
         crate::live_stalwart::connect(name, password)
@@ -2183,6 +2196,62 @@ mod tests {
         shell.cal_note_finished("demo:0", ("same-task-id".into(), "Keep Alice's text".into(), latest), &Ok(()));
         install(&mut shell, 0);
         assert_eq!(shell.cal.page.as_ref().unwrap().panel_summary().unwrap()["notes"], "From server");
+    }
+
+    fn note_shell() -> Shell {
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        shell.cal.page = Some(shell.cal_new_page());
+        shell.cal_bind_notes();
+        let page = shell.cal.page.as_mut().unwrap();
+        let mut item = cal_extra::TaskItem { id: "task".into(), ..Default::default() };
+        item.form.title = "Task".into();
+        item.form.notes = "From server".into();
+        page.tasks = vec![item];
+        page.select_task(Some("task".into()));
+        shell
+    }
+
+    fn submit_note(shell: &mut Shell, text: &str) -> u64 {
+        shell.cal.page.as_mut().unwrap().note_submitted("task", text, "From server")
+    }
+
+    #[test]
+    fn a_note_retry_that_succeeds_clears_the_note_error_and_only_that() {
+        let mut shell = note_shell();
+        let first = submit_note(&mut shell, "Draft one");
+        shell.cal_note_finished("demo:0", ("task".into(), "Draft one".into(), first), &Err("offline".into()));
+        assert_eq!(shell.status.kind(), StatusKind::Error);
+        assert!(shell.status.contains("Could not save task notes: offline"));
+        // the retry is a new try of the same write: its success answers the error
+        let retry = submit_note(&mut shell, "Draft one");
+        shell.cal_note_finished("demo:0", ("task".into(), "Draft one".into(), retry), &Ok(()));
+        assert!(shell.status.is_empty(), "no stale error after a successful retry: {:?}", shell.status.text());
+        // an unrelated error said meanwhile stays when a note save goes through
+        let second = submit_note(&mut shell, "Draft two");
+        shell.cal_note_finished("demo:0", ("task".into(), "Draft two".into(), second), &Err("offline".into()));
+        shell.status = Status::error("Could not copy to the clipboard.");
+        let third = submit_note(&mut shell, "Draft two");
+        shell.cal_note_finished("demo:0", ("task".into(), "Draft two".into(), third), &Ok(()));
+        assert_eq!(shell.status.text(), "Could not copy to the clipboard.");
+        assert_eq!(shell.status.kind(), StatusKind::Error);
+    }
+
+    #[test]
+    fn out_of_order_note_completions_keep_the_newest_line() {
+        let mut shell = note_shell();
+        let old = submit_note(&mut shell, "Old");
+        let new = submit_note(&mut shell, "New");
+        // the older write finishing late (failed or not) says nothing over the newer one
+        shell.cal_note_finished("demo:0", ("task".into(), "Old".into(), old), &Err("slow".into()));
+        assert!(shell.status.is_empty());
+        shell.cal_note_finished("demo:0", ("task".into(), "New".into(), new), &Err("offline".into()));
+        assert!(shell.status.contains("offline"));
+        shell.cal_note_finished("demo:0", ("task".into(), "Old".into(), old), &Ok(()));
+        assert!(shell.status.contains("offline"), "an older success does not answer a newer failure");
+        shell.cal_note_finished("demo:0", ("task".into(), "New".into(), new), &Ok(()));
+        assert!(shell.status.is_empty());
     }
 
     #[test]

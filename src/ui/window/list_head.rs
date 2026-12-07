@@ -131,7 +131,7 @@ impl Shell {
         let Session::Live { client } = &self.session else { return };
         if let Some(account) = account {
             if let Err(error) = crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter) {
-                self.status = error.into();
+                self.status = error.as_warning();
                 return cx.request_redraw_all();
             }
         }
@@ -139,7 +139,7 @@ impl Shell {
         let account_is_shared = account.is_some();
         let scoped = account.map(|a| Arc::new(client.scoped(a)));
         let writer = scoped.as_ref().unwrap_or(client);
-        self.status = "Marking as read\u{2026}".into();
+        self.status = "Marking as read\u{2026}".as_info();
         crate::writeq::other(crate::writeq::global(), writer, move |c| {
             if account_is_shared { crate::shared_mail::mark_read_by_query(c, filter) }
             else { crate::ctxmenu::mark_read_by_query(c, filter) }
@@ -147,8 +147,8 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&session) { return; }
                 sh.status = match res {
-                    Ok(n) => marked_note(n),
-                    Err(e) => format!("Could not mark them as read: {e}"),
+                    Ok(n) => marked_note(n).into(),
+                    Err(e) => format!("Could not mark them as read: {e}").as_error(),
                 };
                 sh.reload_folders_from(false);
                 sh.reload_list();
@@ -184,7 +184,7 @@ impl Shell {
                 let n = ids.len();
                 // refused (a login of those rows is not connected): the reason stays on screen
                 if n > 0 && !self.act(cx, ids, "read!", true) { return; }
-                self.status = marked_note(n);
+                self.status = marked_note(n).into();
             }
         }
         cx.request_redraw_all();
