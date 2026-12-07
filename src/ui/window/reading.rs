@@ -1863,13 +1863,14 @@ impl Shell {
         let dlg = risky_dialog(panel.w);
         let hot = |r: Rect| r.contains(self.pointer.0, self.pointer.1);
         let (cancel, open) = self.rx.risky_rects.get().unwrap_or_default();
-        let look = Look {
+        let look = Look { disabled: 0,
             hover: if hot(cancel) { Some(0) } else if hot(open) { Some(1) } else { None },
             pressed: if self.rx.risky_press.is(&RiskyHit::Cancel) && hot(cancel) { Some(0) } else if self.rx.risky_press.is(&RiskyHit::Open) && hot(open) { Some(1) } else { None },
             focus: Some(usize::from(q.on_open)),
         };
-        let (fr, _) = dlg.frame(p, &pal, Rect::new(0.0, 0.0, w, h), crate::ui::metrics::Metrics::DEFAULT.text, look, 1.0, crate::ui::kit::key("risky-attachment"));
+        let (fr, _) = dlg.frame(p, &pal, Rect::new(0.0, 0.0, w, h), m.text, look, 1.0, crate::ui::kit::key("risky-attachment"));
         self.rx.risky_rects.set(Some((fr.buttons[0], fr.buttons[1])));
+        dlg.finish(p, &pal, &fr);
         let c = fr.content;
         p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &q.name, pal.text, c.w);
         p.text(Face::Ui, m.text, c.x, c.y + 32.0, "This kind of file can run a program on this computer.", pal.text, c.w);

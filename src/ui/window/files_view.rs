@@ -27,7 +27,7 @@ struct UploadQuestion {
 /// left of them. Escape is not one of its buttons: it gives the whole upload up.
 pub(super) fn conflict_dialog(name: &str, w: f32) -> crate::ui::dialog::Dialog {
     use crate::ui::dialog::{Dialog, Role};
-    Dialog::new(format!("{name} already exists."), "").width(w).content(376.0 - 56.0 - 20.0 - mdshared_ui::overlay::DIALOG_FOOTER)
+    Dialog::new(format!("{name} already exists."), "").no_escape().width(w).content(376.0 - 56.0 - 20.0 - mdshared_ui::overlay::DIALOG_FOOTER)
         .button(Role::Cancel, "Skip").button(Role::SafeDefault, "Keep both").button(Role::Secondary, "Replace")
 }
 
@@ -1193,7 +1193,7 @@ impl Shell {
         // what is there, so it is a plain button; Skip stands left of them
         let name = &conflict.name;
         let dlg = conflict_dialog(name, w);
-        let look = crate::ui::dialog::Look {
+        let look = crate::ui::dialog::Look { disabled: 0,
             // the buttons as the last frame placed them
             hover: question.hits.iter().find(|(_, r)| r.contains(self.pointer.0, self.pointer.1)).and_then(|(c, _)| match c { ConflictButton::Skip => Some(0), ConflictButton::Keep => Some(1), ConflictButton::Replace => Some(2), ConflictButton::All => None }),
             pressed: question.pressed.and_then(|c| match c { ConflictButton::Skip => Some(0), ConflictButton::Keep => Some(1), ConflictButton::Replace => Some(2), ConflictButton::All => None }),
@@ -1245,6 +1245,7 @@ impl Shell {
             p.text(Face::Ui, 13.0, x + 24.0, all.cy(), &format!("Do this for all {remaining} conflicts"), pal.text, all.w - 24.0);
             question.hits.push((ConflictButton::All, all));
         }
+        dlg.finish(p, pal, &fr);
         for (choice, r) in [ConflictButton::Skip, ConflictButton::Keep, ConflictButton::Replace].into_iter().zip(fr.buttons.iter().copied()) {
             question.hits.push((choice, r));
         }

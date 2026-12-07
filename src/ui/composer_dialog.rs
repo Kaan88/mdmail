@@ -72,6 +72,8 @@ pub struct Dialog {
     window: Rect,
     pointer: (f32, f32),
     title: &'static str,
+    /// When it came up (an ordinary question takes no Enter for a moment).
+    opened: std::time::Instant,
 }
 
 /// The scheduling question as a dialog of the builder: an ordinary one, Cancel then the action in
@@ -98,6 +100,7 @@ impl Dialog {
             pressed: None, hover: None, parts: Vec::new(), stops: Vec::new(),
             picker_rect: Rect::default(), window: Rect::default(), pointer: (0.0, 0.0),
             title: "Schedule send",
+            opened: std::time::Instant::now(),
         }
     }
 
@@ -259,7 +262,7 @@ impl Dialog {
                     if let CalendarOutcome::Picked(date) = self.schedule.calendar.key(k, key.mods, MONDAY) { self.select_date(date); }
                     return Action::Stay;
                 }
-                if !key.repeat && matches!(k, KeyName::Enter | KeyName::Space) && !matches!(self.focus, Control::Field(_)) {
+                if !key.repeat && matches!(k, KeyName::Enter | KeyName::Space) && !matches!(self.focus, Control::Field(_)) && self.opened.elapsed() >= super::dialog::SETTLE {
                     return self.act(self.focus);
                 }
             }
@@ -272,7 +275,7 @@ impl Dialog {
         self.window = window;
         let dlg = schedule_dialog(self.title(), window.w);
         let at = |c: Option<Control>| match c { Some(Control::Cancel) => Some(0), Some(Control::Confirm) => Some(1), _ => None };
-        let look = super::dialog::Look { hover: at(self.hover), pressed: at(self.pressed), focus: at(self.keyboard.then_some(self.focus)) };
+        let look = super::dialog::Look { disabled: 0, hover: at(self.hover), pressed: at(self.pressed), focus: at(self.keyboard.then_some(self.focus)) };
         let (frame, _) = dlg.frame(p, pal, window, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("schedule-dialog"));
         let foot = frame.foot;
         let x = frame.content.x;
@@ -307,6 +310,7 @@ impl Dialog {
         }
         self.register(Control::Confirm, frame.buttons[1], true);
         self.register(Control::Cancel, frame.buttons[0], true);
+        dlg.finish(p, pal, &frame);
         for f in self.fields.iter_mut().filter(|f| f.rect.w > 0.0) {
             f.input.draw_menu(p, pal, window);
         }

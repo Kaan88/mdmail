@@ -58,12 +58,18 @@ pub struct Dialog {
     pub content_h: f32,
     /// Drawn over another dialog or sheet: the lighter scrim.
     pub nested: bool,
+    /// Escape answers the cancel (false: the window handles Escape itself).
+    pub escapes: bool,
 }
 
 /// A dialog's chrome drawn: the card, the area left for its own content (under the title, above
 /// the footer), the footer and the buttons' rectangles by index.
 #[derive(Clone, Debug, Default)]
-pub struct Frame { pub card: Rect, pub content: Rect, pub foot: Rect, pub buttons: Vec<Rect> }
+pub struct Frame { pub card: Rect, pub content: Rect, pub foot: Rect, pub buttons: Vec<Rect>, look: Look, key: u64 }
+
+/// How long a plain question takes no key after it comes up (a key meant for what was there
+/// before must not answer it).
+pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What the keyboard did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,11 +77,12 @@ pub enum Key { Move(usize), Answer(usize) }
 
 /// How the buttons are being used this frame (by index).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Look { pub hover: Option<usize>, pub pressed: Option<usize>, pub focus: Option<usize> }
+pub struct Look { pub hover: Option<usize>, pub pressed: Option<usize>, pub focus: Option<usize>, /// Buttons (by index, bit i) that cannot be pressed: drawn dimmed.
+    pub disabled: u32 }
 
 impl Dialog {
     pub fn new(title: impl Into<String>, body: impl Into<String>) -> Dialog {
-        Dialog { title: title.into(), body: body.into(), buttons: Vec::new(), width: 420.0, content_h: 0.0, nested: false }
+        Dialog { title: title.into(), body: body.into(), buttons: Vec::new(), width: 420.0, content_h: 0.0, nested: false, escapes: true }
     }
 
     /// Adds a button; buttons stand by role, whatever order they were declared in.
@@ -93,6 +100,10 @@ impl Dialog {
 
     /// Over another dialog or sheet: the lighter scrim.
     pub fn nested(mut self) -> Dialog { self.nested = true; self }
+
+    /// Escape is not one of the buttons' answers: the window takes it (the upload conflict, where
+    /// it gives the whole upload up).
+    pub fn no_escape(mut self) -> Dialog { self.escapes = false; self }
 
     /// The button with `role`, by index.
     pub fn find(&self, role: Role) -> Option<usize> { self.buttons.iter().position(|b| b.role == role) }
@@ -117,11 +128,14 @@ impl Dialog {
             KeyName::Tab => Key::Move(if back { (focus + n - 1) % n } else { (focus + 1) % n }),
             KeyName::Left | KeyName::Up => Key::Move(focus.saturating_sub(1)),
             KeyName::Right | KeyName::Down => Key::Move((focus + 1).min(n - 1)),
-            KeyName::Escape => Key::Answer(self.cancel()?),
+            KeyName::Escape if self.escapes => Key::Answer(self.cancel()?),
             KeyName::Enter | KeyName::Space if !repeat => Key::Answer(focus),
             _ => return None,
         })
     }
+
+    /// The height the title adds at text size `font` (0 at the default size).
+    pub fn title_extra(font: f32) -> f32 { ((17.0 * font / super::metrics::Metrics::DEFAULT.text - 17.0) * 1.25).max(0.0) }
 
     /// The room above the content: the title's, or just the padding for a dialog with no title
     /// (the editors, whose first row is the title field).
@@ -168,12 +182,17 @@ impl Dialog {
         let body_y = card.y + self.head(title_extra);
         let content = Rect::new(x, body_y, width, (foot.y - body_y - 8.0).max(0.0));
         let rects = self.place(p, foot);
-        for (i, (b, r)) in self.buttons.iter().zip(&rects).enumerate() {
-            let ix = Ix::of(look.hover == Some(i), look.pressed == Some(i));
-            kit::button(p, pal, kit::key((key, i, &b.label)), *r, None, &b.label, b.role.kit(), ix);
-            if look.focus == Some(i) { focus::draw_ring(p, pal, *r, 6.0); }
+        (Frame { card, content, foot, buttons: rects, look, key }, ground)
+    }
+
+    /// Draws the buttons of a frame, after the caller's content (so content that does not fit a
+    /// short window never covers them).
+    pub fn finish(&self, p: &mut Painter, pal: &Palette, f: &Frame) {
+        for (i, (b, r)) in self.buttons.iter().zip(&f.buttons).enumerate() {
+            let ix = Ix { disabled: f.look.disabled >> i & 1 == 1, ..Ix::of(f.look.hover == Some(i), f.look.pressed == Some(i)) };
+            kit::button(p, pal, kit::key((f.key, i, &b.label)), *r, None, &b.label, b.role.kit(), ix);
+            if f.look.focus == Some(i) { focus::draw_ring(p, pal, *r, 6.0); }
         }
-        (Frame { card, content, foot, buttons: rects }, ground)
     }
 
     /// Draws the dialog over `win` at presence `t` (0 to 1); returns the buttons' rectangles by
@@ -186,6 +205,7 @@ impl Dialog {
             p.paragraph_wrapped(Face::Ui, font, f.content.x, f.content.y, f.content.w, &self.body, pal.text, Wrap::Anywhere);
             p.restore(clip);
         }
+        self.finish(p, pal, &f);
         if let Some(g) = ground { p.fade(&g, t); }
         f.buttons
     }

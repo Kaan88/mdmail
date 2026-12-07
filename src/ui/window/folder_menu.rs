@@ -1604,7 +1604,7 @@ mod careful_tests {
             ("custom repeat", calendar_editor::custom_repeat_dialog(3), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Done")], "Done", Some("Cancel")),
             ("event editor", calendar_editor::event_dialog(300.0, "Save"), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Save")], "Save", Some("Cancel")),
             ("upload conflict", files_view::conflict_dialog("a.txt", 480.0),
-                vec![(Role::Cancel, "Skip"), (Role::SafeDefault, "Keep both"), (Role::Secondary, "Replace")], "Keep both", Some("Skip")),
+                vec![(Role::Cancel, "Skip"), (Role::SafeDefault, "Keep both"), (Role::Secondary, "Replace")], "Keep both", None), // Escape gives the whole upload up: the window answers it, not a button
             ("new tag", tag_new::new_tag_dialog(340.0, 0.0), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Create")], "Create", Some("Cancel")),
             ("risky attachment", reading::risky_dialog(460.0), vec![(Role::SafeDefault, "Cancel"), (Role::Secondary, "Open anyway")], "Cancel", Some("Cancel")),
         ];

@@ -230,6 +230,8 @@ pub struct LinkDialog {
     hover: Option<LinkPart>,
     buttons: Vec<(LinkPart, Rect)>,
     error: bool,
+    /// When it came up (an ordinary question takes no Enter for a moment).
+    opened: std::time::Instant,
 }
 
 impl LinkDialog {
@@ -242,7 +244,7 @@ impl LinkDialog {
         let mut address = input(url, "mdmail.field.compose-link-address");
         address.0.field_mut().select_all();
         Self { text: input(label, "mdmail.field.compose-link-text"), address, edit_text, can_remove,
-            focus: LinkPart::Address, pressed: None, hover: None, buttons: vec![], error: false }
+            focus: LinkPart::Address, pressed: None, hover: None, buttons: vec![], error: false, opened: std::time::Instant::now() }
     }
 
     pub fn ime_rect(&self) -> Option<Rect> {
@@ -300,6 +302,7 @@ impl LinkDialog {
             }
             Event::Key(k) if !k.repeat => match k.name.as_ref() {
                 Some(KeyName::Escape) => return LinkAction::Close,
+                Some(KeyName::Enter | KeyName::Space) if self.opened.elapsed() < super::dialog::SETTLE => {}
                 Some(KeyName::Enter) => return self.act(match self.focus { LinkPart::Text | LinkPart::Address => LinkPart::Apply, p => p }),
                 Some(KeyName::Space) if !matches!(self.focus, LinkPart::Text | LinkPart::Address) => return self.act(self.focus),
                 Some(KeyName::Tab) => {
@@ -322,7 +325,7 @@ impl LinkDialog {
         let dlg = link_dialog(self.can_remove);
         let parts: Vec<LinkPart> = std::iter::once(LinkPart::Cancel).chain(self.can_remove.then_some(LinkPart::Remove)).chain([LinkPart::Apply]).collect();
         let at = |c: Option<LinkPart>| c.and_then(|c| parts.iter().position(|p| *p == c));
-        let look = super::dialog::Look { hover: at(self.hover), pressed: at(self.pressed), focus: at(Some(self.focus)) };
+        let look = super::dialog::Look { disabled: 0, hover: at(self.hover), pressed: at(self.pressed), focus: at(Some(self.focus)) };
         let (frame, _) = dlg.frame(p, pal, window, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("link-dialog"));
         let foot = frame.foot;
         let x = frame.content.x;
@@ -340,6 +343,7 @@ impl LinkDialog {
             p.text(Face::Ui, 12.0, x, foot.y - 12.0, "Enter a web address or email address.", pal.danger, w);
         }
         self.buttons = parts.iter().copied().zip(frame.buttons.iter().copied()).collect();
+        dlg.finish(p, pal, &frame);
         self.text.1.draw_menu(p, pal, window);
         self.address.1.draw_menu(p, pal, window);
     }

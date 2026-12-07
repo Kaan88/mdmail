@@ -2183,7 +2183,7 @@ impl Page {
         }
         // which occurrences: a line, one row per answer, and Cancel (the only button, so the default)
         let dlg = scope_dialog(title, opts.len());
-        let look = super::dialog::Look { hover: (self.hover == Some(Hit::ScopeCancel)).then_some(0), pressed: None, focus: Some(dlg.default_focus()) };
+        let look = super::dialog::Look { disabled: 0, hover: (self.hover == Some(Hit::ScopeCancel)).then_some(0), pressed: None, focus: Some(dlg.default_focus()) };
         let (frame, _) = dlg.frame(p, pal, w, m.text, look, 1.0, super::kit::key("cal-scope"));
         let c = frame.content;
         p.text(Face::Ui, m.text, c.x, c.y + 10.0, text, pal.muted, c.w);
@@ -2198,6 +2198,7 @@ impl Page {
             self.hits.push((Hit::ScopeOpt(*n), r));
             y += 36.0;
         }
+        dlg.finish(p, pal, &frame);
         self.hits.push((Hit::ScopeCancel, frame.buttons[0]));
     }
 

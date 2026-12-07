@@ -309,6 +309,10 @@ pub struct Dlg {
     drop: Option<Drop<DHit>>,
     dismissed_drop: Option<Drop<DHit>>,
     card: Rect,
+    /// The builder's dialog and frame of this draw, whose buttons are drawn last.
+    pending: Option<(super::dialog::Dialog, super::dialog::Frame)>,
+    /// When it came up (an ordinary question takes no Enter for a moment).
+    opened: std::time::Instant,
 }
 
 fn event_title(e: &Value) -> String {
@@ -350,7 +354,7 @@ pub(super) fn built(title: &str, w: f32, body_h: f32, close: &str, check: bool, 
 }
 
 impl Dlg {
-    pub fn new(d: Dialog) -> Dlg { Dlg { d, hits: vec![], hover: None, pressed: None, drop: None, dismissed_drop: None, card: Rect::default() } }
+    pub fn new(d: Dialog) -> Dlg { Dlg { d, hits: vec![], hover: None, pressed: None, drop: None, dismissed_drop: None, card: Rect::default(), pending: None, opened: std::time::Instant::now() } }
 
     fn hit(&self, x: f32, y: f32) -> Option<DHit> { self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone()) }
 
@@ -551,7 +555,7 @@ impl Dlg {
             return if self.can_cancel() { DAct::Close } else { DAct::None };
         }
         if *name == KeyName::Enter {
-            if repeat { return DAct::None; }
+            if repeat || self.opened.elapsed() < super::dialog::SETTLE { return DAct::None; }
             if !busy && matches!(&self.d, Dialog::Import(d) if d.count() == 0 && !d.waiting.is_empty()) { return DAct::CheckImportResults; }
             return self.submit();
         }
@@ -599,12 +603,13 @@ impl Dlg {
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool) {
         self.hits.clear();
-        p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
+        self.pending = None;
         match &self.d {
             Dialog::Import(_) => self.draw_import(p, pal, win, m),
             Dialog::Url(_) => self.draw_url(p, pal, win, m, focused),
             Dialog::Subscribe(_) => self.draw_subscribe(p, pal, win, m, focused),
         }
+        if let Some((dlg, fr)) = self.pending.take() { dlg.finish(p, pal, &fr); }
         if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, win); }
     }
 
@@ -623,20 +628,19 @@ impl Dlg {
         if check { hits.push(DHit::CheckResults); }
         hits.push(DHit::Ok);
         let at = |h: &Option<DHit>| h.as_ref().and_then(|h| hits.iter().position(|x| x == h));
-        let look = Look { hover: at(&self.hover), pressed: at(&self.pressed), focus: None };
+        let can_cancel = self.can_cancel();
+        let off = |h: &DHit| match h { DHit::Cancel => !can_cancel, DHit::Ok => busy.is_some() || !ok_on, _ => busy.is_some() };
+        let disabled = hits.iter().enumerate().fold(0u32, |m, (i, h)| m | u32::from(off(h)) << i);
+        let look = Look { disabled, hover: at(&self.hover), pressed: at(&self.pressed), focus: None };
         let (fr, _) = dlg.frame(p, pal, win, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("cal-dialog"));
         self.card = fr.card;
         self.hits.push((DHit::Card, fr.card));
         for (h, r) in hits.iter().zip(&fr.buttons) {
-            let off = match h {
-                DHit::Cancel => !self.can_cancel(),
-                DHit::Ok => busy.is_some() || !ok_on,
-                _ => busy.is_some(),
-            };
-            if off { overlay::draw_dialog_button_disabled(p, pal, *r, dlg.buttons[hits.iter().position(|x| x == h).unwrap()].label.as_str(), *h == DHit::Ok); }
-            else { self.hits.push((h.clone(), *r)); }
+            if !off(h) { self.hits.push((h.clone(), *r)); }
         }
-        fr.card
+        let card = fr.card;
+        self.pending = Some((dlg, fr));
+        card
     }
 
     fn label(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, text: &str) {
@@ -702,7 +706,8 @@ impl Dlg {
         let alerts = !d.alerts.is_empty();
         let warn_h = if d.preview_limited && !d.retrying() { Self::WARNING_H } else { 0.0 };
         let body_h = 76.0 + list_h + warn_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 42.0 } else { 0.0 } + 20.0;
-        let (ok_label, ok_on) = (d.ok_label(), d.count() > 0 && !d.targets.is_empty());
+        // with no calendar to import into the button still answers, and says why it cannot
+        let (ok_label, ok_on) = (d.ok_label(), d.count() > 0);
         let busy_label = if d.checking { Some("Checking results\u{2026}") } else { (d.busy || d.checking).then_some("Importing\u{2026}") };
         let card = self.card(p, pal, win, IMPORT_W, body_h, "Import calendar", &ok_label, ok_on, busy_label);
         let Dialog::Import(d) = &mut self.d else { return };
@@ -963,6 +968,7 @@ mod tests {
         assert!(d.finish_check(&pending, &[], Instant::now()));
         assert_eq!(d.submit(), DAct::None);
         let mut dlg = Dlg::new(Dialog::Import(d));
+        dlg.opened = std::time::Instant::now().checked_sub(crate::ui::dialog::SETTLE).unwrap();
         assert_eq!(dlg.key(&KeyName::Enter, Mods::default(), None, false), DAct::CheckImportResults);
         let Dialog::Import(d) = &mut dlg.d else { unreachable!() };
         assert!(!d.finish_check(&pending, &[0], Instant::now()));
@@ -1051,6 +1057,9 @@ mod tests {
     #[test]
     fn a_held_enter_never_imports_twice() {
         let mut g = Dlg::new(Dialog::Import(import()));
+        // a plain question takes no Enter until it has settled
+        assert_eq!(g.key(&KeyName::Enter, Mods::default(), None, false), DAct::None);
+        g.opened = std::time::Instant::now().checked_sub(crate::ui::dialog::SETTLE).unwrap();
         assert!(matches!(g.key(&KeyName::Enter, Mods::default(), None, false), DAct::Import { .. }));
         assert_eq!(g.key(&KeyName::Enter, Mods::default(), None, true), DAct::None);
     }

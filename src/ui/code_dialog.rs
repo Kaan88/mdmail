@@ -412,11 +412,12 @@ impl CodeDialog {
         let ch = (win.h - 48.0).clamp(280.0, 520.0);
         // Copy puts text on the clipboard: Cancel is the accent and the keyboard starts on it
         let dlg = copy_dialog(cw, ch);
-        let look = super::dialog::Look {
+        let look = super::dialog::Look { disabled: 0,
             hover: self.hover.map(|h| if h == Hit::Copy { 1 } else { 0 }),
             pressed: self.pressed.map(|h| if h == Hit::Copy { 1 } else { 0 }),
             focus: Some(if self.focus == Hit::Copy { 1 } else { 0 }),
         };
+        let look = super::dialog::Look { disabled: u32::from(self.confirmation_failed()) << 1, ..look };
         let (fr, _) = dlg.frame(p, pal, win, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("code-dialog"));
         let (card, foot) = (fr.card, fr.foot);
         let (cancel, copy) = (fr.buttons[0], fr.buttons[1]);
@@ -543,9 +544,8 @@ impl CodeDialog {
         if !failed {
             p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y + overlay::DIALOG_FOOTER / 2.0,
                 "Copy puts exactly this text on the clipboard.", muted, (cancel.x - 12.0 - x).max(0.0));
-        } else {
-            overlay::draw_dialog_button_disabled(p, pal, copy, "Copy", true);
         }
+        dlg.finish(p, pal, &fr);
         self.geo = Some(Geo { card, frame, gutter, code, cancel, copy });
     }
 }

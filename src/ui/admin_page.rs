@@ -179,7 +179,7 @@ impl Dialog {
 }
 
 /// How long the form takes no Enter after it opens.
-const FORM_SETTLE: Duration = Duration::from_millis(500);
+const FORM_SETTLE: Duration = super::dialog::SETTLE;
 
 /// The dialog of the builder for a stage that is only buttons: "Run this action?" (careful: it
 /// changes the running server, so Cancel is the default), Done after a run; none while it runs
@@ -1203,11 +1203,12 @@ impl Page {
                 let tw = DIALOG_W - 2.0 * overlay::DIALOG_PAD;
                 let desc_h = p.paragraph_height(Face::Ui, m.text, tw, desc).max(20.0);
                 let dlg = run_dialog(running, desc_h);
-                let look = dialog::Look { hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: (!running).then_some(self.dlg_focus) };
+                let look = dialog::Look { disabled: 0, hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: (!running).then_some(self.dlg_focus) };
                 let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
                 let c = fr.content;
                 p.text(Face::Semibold, m.text, c.x, c.y + 10.0, label, pal.text, c.w);
                 p.paragraph(Face::Ui, m.text, c.x, c.y + 26.0, c.w, desc, pal.muted);
+                dlg.finish(p, pal, &fr);
                 if !running { hits = vec![(Hit::DlgCancel, fr.buttons[0]), (Hit::DlgOk, fr.buttons[1])]; }
             }
             Dialog::Form { fields, tls, message, focus, .. } => {
@@ -1217,7 +1218,7 @@ impl Page {
                 let content_h = 20.0 + 14.0 + rows * FIELD_PITCH + 4.0 + if has_tls { 44.0 } else { 0.0 } + 24.0 + 84.0;
                 // the checks only read (nothing on the server changes): an ordinary question
                 let dlg = form_dialog(label, content_h);
-                let look = dialog::Look { hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: None };
+                let look = dialog::Look { disabled: 0, hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: None };
                 let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
                 let tw = fr.content.w;
                 let x0 = fr.content.x;
@@ -1254,6 +1255,7 @@ impl Page {
                 message.draw_highlighted(p, Area::new(area, Face::Ui, tk::TEXT, p.scale), &AreaColors::from_palette(pal), crate::ui::selection::highlight(pal, false), mon, true);
                 message.draw_bars(p, pal, Area::new(area, Face::Ui, tk::TEXT, p.scale), false);
                 hits.push((Hit::Message, mr));
+                dlg.finish(p, pal, &fr);
                 hits.extend([(Hit::DlgCancel, fr.buttons[0]), (Hit::DlgOk, fr.buttons[1])]);
             }
             Dialog::Result { res, .. } => {
@@ -1261,7 +1263,7 @@ impl Page {
                 let shown = lines.len().min(14);
                 let box_h = if shown == 0 { 0.0 } else { 20.0 + shown as f32 * 20.0 };
                 let dlg = result_dialog(label, 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 });
-                let look = dialog::Look { hover: (hover == Some(Hit::DlgOk)).then_some(0), pressed: None, focus: Some(self.dlg_focus) };
+                let look = dialog::Look { disabled: 0, hover: (hover == Some(Hit::DlgOk)).then_some(0), pressed: None, focus: Some(self.dlg_focus) };
                 let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
                 let tw = fr.content.w;
                 let x0 = fr.content.x;
@@ -1289,6 +1291,7 @@ impl Page {
                         p.text(Face::Ui, m.text, b.x + 12.0 + 150.0 + 12.0, ly, v, pal.text, b.w - 186.0);
                     }
                 }
+                dlg.finish(p, pal, &fr);
                 hits = vec![(Hit::DlgOk, fr.buttons[0])];
             }
         }

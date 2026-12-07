@@ -691,7 +691,7 @@ impl Editor {
         let rows = 2 + usize::from(c.unit == 1 || c.unit == 2);
         let dlg = custom_repeat_dialog(rows);
         let at = |a: EHit, b: EHit| if self.hover == Some(a) { Some(0) } else if self.hover == Some(b) { Some(1) } else { None };
-        let look = super::dialog::Look { hover: at(EHit::CCancel, EHit::CDone), pressed: if self.pressed == Some(EHit::CCancel) { Some(0) } else if self.pressed == Some(EHit::CDone) { Some(1) } else { None }, focus: None };
+        let look = super::dialog::Look { disabled: 0, hover: at(EHit::CCancel, EHit::CDone), pressed: if self.pressed == Some(EHit::CCancel) { Some(0) } else if self.pressed == Some(EHit::CDone) { Some(1) } else { None }, focus: None };
         let (fr, _) = dlg.frame(p, pal, win, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("cal-custom-repeat"));
         let card = fr.card;
         self.hits.push((EHit::CustBackdrop, win));
@@ -740,6 +740,7 @@ impl Editor {
             let k = Cust::number(&c.count, 9999);
             p.text(Face::Ui, tk::TEXT, count_r.right() + 8.0, y + ROW / 2.0, if k == 1 { "time" } else { "times" }, pal.text, 60.0);
         }
+        dlg.finish(p, pal, &fr);
         let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
         self.hits.push((EHit::CCancel, cancel));
         self.hits.push((EHit::CDone, save));
@@ -1184,10 +1185,12 @@ impl Editor {
         // the rows under the (absent) title: the title field, when, repeat and reminders, where, notes
         let content_h = 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + NOTES_H
             + if self.grant_revoked || self.error.is_some() { 24.0 } else { 0.0 };
-        let label = self.send_label();
+        let can_save = self.can_save();
+        let label = if !can_save && self.busy { "Saving\u{2026}" } else { self.send_label() };
         let dlg = event_dialog(content_h, label);
         let at = |a: EHit, b: EHit| if self.hover == Some(a) { Some(0) } else if self.hover == Some(b) { Some(1) } else { None };
-        let look = super::dialog::Look { hover: at(EHit::Cancel, EHit::Save), pressed: if self.pressed == Some(EHit::Cancel) { Some(0) } else if self.pressed == Some(EHit::Save) { Some(1) } else { None }, focus: None };
+        let look = super::dialog::Look { disabled: 0, hover: at(EHit::Cancel, EHit::Save), pressed: if self.pressed == Some(EHit::Cancel) { Some(0) } else if self.pressed == Some(EHit::Save) { Some(1) } else { None }, focus: None };
+        let look = super::dialog::Look { disabled: u32::from(!can_save) << 1, ..look };
         let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, super::kit::key("cal-event-editor"));
         let (card, foot) = (fr.card, fr.foot);
         let x0 = fr.content.x;
@@ -1288,12 +1291,8 @@ impl Editor {
         let fb = if self.freebusy == 1 { "Show as free" } else { "Show as busy" };
         self.dropdown(p, pal, Rect::new(fx, by + 2.0, 140.0, 28.0), fb, EHit::FreeBusy, None);
         let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
-        if self.can_save() {
-            self.hits.push((EHit::Save, save));
-        } else {
-            let disabled = if self.busy { "Saving\u{2026}" } else { label };
-            overlay::draw_dialog_button_disabled(p, pal, save, disabled, true);
-        }
+        dlg.finish(p, pal, &fr);
+        if can_save { self.hits.push((EHit::Save, save)); }
         self.hits.push((EHit::Cancel, cancel));
         // popups last
         for pk in [&self.start, &self.end] {

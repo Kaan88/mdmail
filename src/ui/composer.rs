@@ -2350,7 +2350,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let content_h = if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h;
     let dlg = warn_dialog(w.heading(), content_h);
     let is = |part| w.hover == Some(part);
-    let look = super::dialog::Look {
+    let look = super::dialog::Look { disabled: 0,
         hover: if is(Part::WarnBack) { Some(0) } else if is(Part::WarnSend) { Some(1) } else { None },
         pressed: match w.pressed { Some(Part::WarnBack) => Some(0), Some(Part::WarnSend) => Some(1), _ => None },
         focus: (w.kbd || high_contrast).then_some(if w.focus == Part::WarnSend { 1 } else { 0 }).filter(|_| w.focus != Part::WarnDont),
@@ -2379,6 +2379,7 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
         c.parts.push((Part::WarnDont, cr));
         if (w.kbd || high_contrast) && w.focus == Part::WarnDont { mdshared_ui::focus::draw_ring(p, pal, cr, 5.0); }
     }
+    dlg.finish(p, pal, &frame);
     c.parts.push((Part::WarnBack, frame.buttons[0]));
     c.parts.push((Part::WarnSend, frame.buttons[1]));
 }
