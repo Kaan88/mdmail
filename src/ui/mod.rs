@@ -20,6 +20,7 @@
 //! * `desk`: the tray icon, taskbar badge and what a notification asks for (U5; run by
 //!   `window::system`).
 pub mod actions;
+pub mod tokens;
 pub mod admin_page;
 pub(crate) mod assistant_settings;
 pub mod background;

@@ -11,6 +11,7 @@
 //! Drawing, hit-testing and keys only; the window runs what [`DAct`] asks.
 // ime: reported through the calendar page's `textin::Fields` (`TextKey::Dlg`, `Shell::page_ime_rect`)
 
+use crate::ui::tokens as tk;
 use super::icons;
 use super::metrics::Metrics;
 use super::textin::{self, Slot};
@@ -334,7 +335,7 @@ fn wrap(p: &mut Painter, size: f32, text: &str, w: f32) -> Vec<String> {
     out
 }
 
-fn swatch(hex: &str) -> Rgb { crate::calendar::hex_color(hex).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or([0x3b, 0x82, 0xf6]) }
+fn swatch(hex: &str) -> Rgb { crate::calendar::hex_color(hex).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or(tk::CAL_DEFAULT) }
 
 impl Dlg {
     pub fn new(d: Dialog) -> Dlg { Dlg { d, hits: vec![], hover: None, pressed: None, drop: None, dismissed_drop: None, card: Rect::default() } }
@@ -586,7 +587,7 @@ impl Dlg {
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool) {
         self.hits.clear();
-        p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
         match &self.d {
             Dialog::Import(_) => self.draw_import(p, pal, win, m),
             Dialog::Url(_) => self.draw_url(p, pal, win, m, focused),
@@ -605,7 +606,7 @@ impl Dlg {
     }
 
     fn label(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, text: &str) {
-        p.text(Face::Semibold, 12.0, x, y, text, pal.muted, w);
+        p.text(Face::Semibold, tk::TEXT_SMALL, x, y, text, pal.muted, w);
     }
 
     fn dropdown(&mut self, p: &mut Painter, pal: &Palette, r: Rect, text: &str, dot: Option<Rgb>, hit: DHit) {
@@ -624,10 +625,10 @@ impl Dlg {
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
         let label = busy.unwrap_or(ok);
         let sw = overlay::dialog_button_w(p, label);
-        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, 32.0);
+        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, tk::BTN_H);
         let close = if matches!(&self.d, Dialog::Import(d) if d.result.is_some()) { "Dismiss remaining" } else { "Cancel" };
         let cw = overlay::dialog_button_w(p, close);
-        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, 32.0);
+        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, tk::BTN_H);
         if !self.can_cancel() { overlay::draw_dialog_button_disabled(p, pal, cancel, close, false); }
         else { overlay::draw_dialog_button(p, pal, cancel, close, false, self.hover == Some(DHit::Cancel), self.pressed == Some(DHit::Cancel)); }
         if busy.is_some() || !ok_on { overlay::draw_dialog_button_disabled(p, pal, save, label, true); }
@@ -647,7 +648,7 @@ impl Dlg {
 
     /// A refusal or failure, in at most two lines under the form.
     fn error_line(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, e: &str, m: &Metrics) {
-        let ink = if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger };
+        let ink = tk::danger_ink(pal);
         for (i, l) in wrap(p, m.text_small, e, w).iter().take(2).enumerate() { p.text(Face::Ui, m.text_small, x, y + i as f32 * 17.0, l, ink, w); }
     }
 
@@ -655,8 +656,8 @@ impl Dlg {
 
     fn address_warning(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, warning: &str, m: &Metrics) {
         let wr = Rect::new(x, y + 8.0, w, Self::WARNING_H - 8.0);
-        let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
-        p.frame(wr, 6.0, fill, mix(pal.warn, fill, 0.45));
+        let fill = tk::warn_fill(pal.dark);
+        p.frame(wr, tk::RADIUS_CARD, fill, mix(pal.warn, fill, 0.45));
         p.icon(icons::WARN, 16.0, wr.x + 18.0, wr.y + 17.0, pal.warn);
         for (i, line) in wrap(p, m.text_small, warning, wr.w - 46.0).iter().take(2).enumerate() {
             p.text(Face::Ui, m.text_small, wr.x + 34.0, wr.y + 17.0 + i as f32 * 17.0, line, pal.text, wr.w - 42.0);
@@ -671,7 +672,7 @@ impl Dlg {
         let (card, foot) = self.card(p, pal, win, SUB_W, 74.0 + ROW + warn_h + error_h + 20.0);
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, 17.0, x, card.y + 34.0, "Import from URL", pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, "Import from URL", pal.text, w);
         Self::label(p, pal, x, card.y + 62.0, w, "Web address");
         let ur = Rect::new(x, card.y + 74.0, w, ROW);
         let Dialog::Url(u) = &mut self.d else { return };
@@ -697,18 +698,18 @@ impl Dlg {
         let Dialog::Import(d) = &mut self.d else { return };
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, 17.0, x, card.y + 34.0, "Import calendar", pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, "Import calendar", pal.text, w);
         let n = d.visible.len();
         let sub = d.result.clone().unwrap_or_else(|| format!("{} in {}", if n == 1 { "1 event".to_string() } else { format!("{n} events") }, d.file));
         let selectable = n - d.waiting.len();
         let all_label = if d.count() == selectable { "Deselect all" } else { "Select all" };
-        let aw = if selectable > 0 { p.measure(Face::Ui, 13.0, all_label) + 12.0 } else { 0.0 };
-        p.text(Face::Ui, 13.0, x, card.y + 62.0, &sub, pal.muted, w - aw - 12.0);
+        let aw = if selectable > 0 { p.measure(Face::Ui, tk::TEXT, all_label) + 12.0 } else { 0.0 };
+        p.text(Face::Ui, tk::TEXT, x, card.y + 62.0, &sub, pal.muted, w - aw - 12.0);
         let ar = Rect::new(card.right() - overlay::DIALOG_PAD - aw, card.y + 50.0, aw, 24.0);
         let mut hits = Vec::new();
         if selectable > 0 {
-            if self.hover == Some(DHit::All) { p.rbox(ar, 4.0, pal.hover); }
-            p.text(Face::Ui, 13.0, ar.x + 6.0, ar.cy(), all_label, pal.accent, aw);
+            if self.hover == Some(DHit::All) { p.rbox(ar, tk::RADIUS_SM, pal.hover); }
+            p.text(Face::Ui, tk::TEXT, ar.x + 6.0, ar.cy(), all_label, pal.accent, aw);
             hits.push((DHit::All, ar));
         }
         // the events, each with its tick
@@ -719,21 +720,21 @@ impl Dlg {
         let lr = Rect::new(x, card.y + 76.0 + warn_h, w, list_h);
         d.list = lr;
         let bar = d.scrollbar();
-        p.frame(lr, 6.0, pal.field, pal.line);
+        p.frame(lr, tk::RADIUS_CARD, pal.field, pal.line);
         let first = d.first;
         let busy = d.busy || d.checking;
         for (offset, &k) in d.visible.iter().skip(first).take(page_rows).enumerate() {
             let (title, when) = &d.rows[k];
             let row = Rect::new(lr.x + 1.0, lr.y + 1.0 + offset as f32 * row_h, lr.w - bar.map_or(2.0, |(track, _)| track.w), row_h);
             if offset > 0 { p.fill(Rect::new(row.x + 10.0, row.y, row.w - 20.0, 1.0), pal.line); }
-            if self.hover == Some(DHit::Row(k)) && !busy { p.rbox(row, 5.0, pal.hover); }
+            if self.hover == Some(DHit::Row(k)) && !busy { p.rbox(row, tk::RADIUS, pal.hover); }
             let tick = checkbox::rect(p, Rect::new(row.x + 10.0, row.y + 2.0, 22.0, ROW - 4.0), "");
             let waiting = d.waiting.contains_key(&k);
             checkbox::draw(p, pal, tick, "", if d.picked[k] { State::Checked } else { State::Unchecked }, ChoiceLook { disabled: waiting, ..Default::default() });
-            let ww = p.measure(Face::Ui, 12.0, when);
+            let ww = p.measure(Face::Ui, tk::TEXT_SMALL, when);
             let y = row.y + ROW / 2.0;
-            p.text(Face::Ui, 13.0, row.x + 40.0, y, title, pal.text, row.w - 60.0 - ww);
-            p.text_right(Face::Ui, 12.0, row.right() - 12.0, y, when, pal.muted);
+            p.text(Face::Ui, tk::TEXT, row.x + 40.0, y, title, pal.text, row.w - 60.0 - ww);
+            p.text_right(Face::Ui, tk::TEXT_SMALL, row.right() - 12.0, y, when, pal.muted);
             if let Some(reason) = d.failures.get(&k) {
                 Self::error_line(p, pal, row.x + 40.0, y + 18.0, row.w - 56.0, &reason.message, m);
             }
@@ -774,8 +775,8 @@ impl Dlg {
         let (card, foot) = self.card(p, pal, win, SUB_W, body_h);
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, 17.0, x, card.y + 34.0, if edit { "Edit subscription" } else { "Subscribe to a calendar" }, pal.text, w);
-        p.text(Face::Ui, 13.0, x, card.y + 62.0, "Its events show in a calendar of their own and follow the web calendar.", pal.muted, w);
+        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, if edit { "Edit subscription" } else { "Subscribe to a calendar" }, pal.text, w);
+        p.text(Face::Ui, tk::TEXT, x, card.y + 62.0, "Its events show in a calendar of their own and follow the web calendar.", pal.muted, w);
         let mut y = card.y + 92.0;
         Self::label(p, pal, x, y, w, "Web address");
         y += 12.0;
@@ -804,9 +805,9 @@ impl Dlg {
         for (i, (name, hex)) in super::calendar_page::EVENT_COLORS.iter().enumerate() {
             let r = Rect::new(x + i as f32 * 32.0, y, 28.0, 28.0);
             let c = swatch(hex);
-            if i == color { p.rbox(r, 14.0, mix(pal.popup, pal.text, 0.55)); p.rbox(r.inset(2.0), 12.0, pal.popup); }
-            else if self.hover == Some(DHit::Swatch(i)) { p.rbox(r, 14.0, pal.hover); }
-            p.rbox(r.inset(5.0), 9.0, c);
+            if i == color { p.rbox(r, tk::RADIUS_PILL, mix(pal.popup, pal.text, 0.55)); p.rbox(r.inset(2.0), r.inset(2.0).h / 2.0, pal.popup); }
+            else if self.hover == Some(DHit::Swatch(i)) { p.rbox(r, tk::RADIUS_PILL, pal.hover); }
+            p.rbox(r.inset(5.0), tk::RADIUS_TILE, c);
             let _ = name;
             self.hits.push((DHit::Swatch(i), r));
         }

@@ -10,6 +10,7 @@
 //! (docs/mockups/admin.html): the kit's sidebar rows and expander heads, `.set-card` panels,
 //! `.thead`/`.trow` tables, the dialog of `overlay`.
 
+use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::icons;
 use super::metrics::{Colours, Metrics};
@@ -61,9 +62,7 @@ const FIELD_PITCH: f32 = 62.0;
 /// The chart series colours, in fixed order: the brand, then the dataviz reference blue, aqua,
 /// violet and yellow (validated for colour-blind separation on the card colours, light and dark).
 pub fn series(dark: bool, i: usize) -> Rgb {
-    const LIGHT: [Rgb; 5] = [[0xaf, 0x55, 0x3b], [0x25, 0x7d, 0xe0], [0x00, 0xb8, 0x94], [0x6a, 0x4c, 0xe2], [0xf2, 0xa6, 0x00]];
-    const DARK: [Rgb; 5] = [[0xdc, 0x7b, 0x53], [0x33, 0x8c, 0xed], [0x00, 0xa8, 0x88], [0x98, 0x87, 0xef], [0xd2, 0x8e, 0x05]];
-    if dark { DARK[i % 5] } else { LIGHT[i % 5] }
+    tk::chart_series(dark)[i % 5]
 }
 
 /// What the sidebar picks: a dashboard page (index of `dashboard::TABS`) or a management page
@@ -577,8 +576,8 @@ impl Page {
         let x = side.x + 4.0;
         let w = (side.w - 1.0 - 4.0 - 8.0).max(0.0);
         let head = Rect::new(x, side.y + 2.0, w, NAV_HEAD_H);
-        let tw = p.measure(Face::Semibold, 14.0, "Server");
-        p.text(Face::Semibold, 14.0, head.x + 10.0, head.cy(), "Server", pal.text, w - 20.0);
+        let tw = p.measure(Face::Semibold, tk::TEXT_HEAD, "Server");
+        p.text(Face::Semibold, tk::TEXT_HEAD, head.x + 10.0, head.cy(), "Server", pal.text, w - 20.0);
         let host = if self.host.is_empty() { "Stalwart" } else { self.host.as_str() };
         p.text(Face::Ui, m.text_small, head.x + 10.0 + tw + 6.0, head.cy(), host, pal.muted, (w - 26.0 - tw).max(0.0));
         let area = Rect::new(x, head.bottom() + 2.0, w, (side.bottom() - 10.0 - head.bottom() - 2.0).max(0.0));
@@ -588,9 +587,9 @@ impl Page {
             if !dash { y += 6.0; }
             let b = Rect::new(area.x, y, area.w, EXP_H);
             let open = if dash { self.dash_open } else { self.mgmt_open };
-            if self.hover == Some(Hit::Group(dash)) { p.rbox(b, 6.0, pal.hover); }
+            if self.hover == Some(Hit::Group(dash)) { p.rbox(b, tk::RADIUS_CARD, pal.hover); }
             mdshared_ui::glyph::draw_disclosure(p, b.x + 16.0, b.cy(), 12.0, if open { 1.0 } else { 0.0 }, pal.muted);
-            p.text(Face::Semibold, 12.5, b.x + 30.0, b.cy() - 1.0, label, pal.muted, b.w - 40.0);
+            p.text(Face::Semibold, tk::TEXT_SECONDARY, b.x + 30.0, b.cy() - 1.0, label, pal.muted, b.w - 40.0);
             self.hits.push((Hit::Group(dash), b));
             y += EXP_H;
             if !open { continue; }
@@ -620,18 +619,18 @@ impl Page {
         let head = Rect::new(r.x, r.y, r.w, HEAD_H);
         let cy = head.cy();
         let title = self.nav.label();
-        let tw = p.measure(Face::Semibold, 20.0, title).min(head.w * 0.4);
-        p.text(Face::Semibold, 20.0, head.x + PAD, cy - 1.0, title, pal.text, tw + 2.0);
+        let tw = p.measure(Face::Semibold, tk::TEXT_PAGE_TITLE, title).min(head.w * 0.4);
+        p.text(Face::Semibold, tk::TEXT_PAGE_TITLE, head.x + PAD, cy - 1.0, title, pal.text, tw + 2.0);
         let mut lx = head.x + PAD + tw + 8.0;
         let dash = matches!(self.nav, Nav::Dash(_));
         let subs = admin::subs(self.nav.section());
         if !dash && subs.is_empty() && !self.loading && self.error.is_none() {
             // the kit's .badge.quiet: the row count
             let t = self.table.rows.len().to_string();
-            let bw = (p.measure(Face::Semibold, 11.0, &t) + 10.0).max(18.0);
+            let bw = (p.measure(Face::Semibold, tk::TEXT_LABEL, &t) + 10.0).max(18.0);
             let b = Rect::new(lx, cy - 9.0, bw, 18.0);
-            p.rbox(b, 9.0, pal.hover);
-            p.text_center(Face::Semibold, 11.0, b, &t, pal.muted);
+            p.rbox(b, tk::RADIUS_TILE, pal.hover);
+            p.text_center(Face::Semibold, tk::TEXT_LABEL, b, &t, pal.muted);
             lx = b.right() + 8.0;
         }
         if !subs.is_empty() {
@@ -654,7 +653,7 @@ impl Page {
             // the kit's .dropdown: the range
             let dd = Rect::new(x - 156.0, cy - 14.0, 156.0, 28.0);
             let hot = self.hover == Some(Hit::Range);
-            p.frame(dd, 6.0, if hot { mix(pal.field, pal.text, 0.04) } else { pal.field }, if hot { mix(pal.line, pal.text, 0.25) } else { pal.line });
+            p.frame(dd, tk::RADIUS_CARD, if hot { mix(pal.field, pal.text, 0.04) } else { pal.field }, if hot { mix(pal.line, pal.text, 0.25) } else { pal.line });
             p.icon(icons::CLOCK, 14.0, dd.x + 10.0 + 7.0, cy, pal.text);
             p.text(Face::Ui, m.text, dd.x + 10.0 + 14.0 + 6.0, cy - 1.0, dashboard::RANGES[self.range.min(3)], pal.text, dd.w - 60.0);
             p.icon(icons::DOWN, 12.0, dd.right() - 10.0 - 6.0, cy, pal.muted);
@@ -675,7 +674,7 @@ impl Page {
         let room = (x - lx - 8.0).max(0.0).min(360.0);
         if !note.is_empty() && room > 40.0 {
             let t = p.elide(Face::Ui, m.text_small, &note, room);
-            p.text_right(Face::Ui, m.text_small, x, cy - 1.0, &t, if self.error.is_some() && pal.dark { [0xff, 0x99, 0xa4] } else { c });
+            p.text_right(Face::Ui, m.text_small, x, cy - 1.0, &t, if self.error.is_some() && pal.dark { tk::danger_ink(pal) } else { c });
         }
         head
     }
@@ -719,7 +718,7 @@ impl Page {
                     self.geo.push(Geo { rect, plot, row: ri, col: ci, panel: pi });
                     match skel {
                         Some(phase) => draw_card_skeleton(p, cols, rect, phase),
-                        None if self.loading => { p.frame(rect, 8.0, cols.card_fill(), pal.line); }
+                        None if self.loading => { p.frame(rect, tk::RADIUS_POPUP, cols.card_fill(), pal.line); }
                         None => self.draw_panel(p, cols, m, rect, plot, panel, gi),
                     }
                 }
@@ -738,7 +737,7 @@ impl Page {
     #[allow(clippy::too_many_arguments)]
     fn draw_panel(&mut self, p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, plot: Rect, panel: &DashPanel, gi: usize) {
         let pal = cols.pal;
-        p.frame(r, 8.0, cols.card_fill(), pal.line);
+        p.frame(r, tk::RADIUS_POPUP, cols.card_fill(), pal.line);
         let x = r.x + CARD_PAD_X;
         let w = r.w - 2.0 * CARD_PAD_X;
         let ty = r.y + CARD_PAD_Y + 8.0;
@@ -753,7 +752,7 @@ impl Page {
                         lx -= tw;
                         p.text(Face::Ui, m.text_small, lx, ty - 1.0, name, pal.muted, tw + 2.0);
                         lx -= 5.0 + 8.0;
-                        p.rbox(Rect::new(lx, ty - 4.0, 8.0, 8.0), 4.0, series(pal.dark, i));
+                        p.rbox(Rect::new(lx, ty - 4.0, 8.0, 8.0), tk::RADIUS_SM, series(pal.dark, i));
                         lx -= 12.0;
                     }
                 }
@@ -772,8 +771,8 @@ impl Page {
                     p.text(Face::Ui, m.text_small, x, by - 1.0, &b.label, pal.text, lw);
                     let vw = 44.0;
                     let track = Rect::new(x + lw + 8.0, by - 3.0, (w - lw - vw - 16.0).max(0.0), 6.0);
-                    p.rbox(track, 3.0, mix(pal.line, pal.text, 0.18));
-                    if b.frac > 0.0 { p.rbox(Rect::new(track.x, track.y, (track.w * b.frac).max(6.0), 6.0), 3.0, series(pal.dark, i)); }
+                    p.rbox(track, tk::RADIUS_XS, mix(pal.line, pal.text, 0.18));
+                    if b.frac > 0.0 { p.rbox(Rect::new(track.x, track.y, (track.w * b.frac).max(6.0), 6.0), tk::RADIUS_XS, series(pal.dark, i)); }
                     p.text_right(Face::Ui, m.text_small, r.right() - CARD_PAD_X, by - 1.0, &b.value, pal.muted);
                     self.hits.push((Hit::Bar(gi, i), Rect::new(x, by - BAR_PITCH / 2.0, w, BAR_PITCH)));
                     by += BAR_PITCH;
@@ -782,10 +781,10 @@ impl Page {
             4 => {
                 card_title(p, &pal, m, x, ty, w, &panel.icon, &panel.title);
                 self.info_mark(p, &pal, m, x, ty, &panel.title, gi);
-                p.text(Face::Semibold, 24.0, x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 15.0, &panel.value, pal.text, w);
+                p.text(Face::Semibold, tk::TEXT_STAT, x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 15.0, &panel.value, pal.text, w);
                 let bar = Rect::new(x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 30.0 + 8.0, w, 6.0);
-                p.rbox(bar, 3.0, mix(pal.line, pal.text, 0.18));
-                if let Some(b) = panel.bars.first() { if b.frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * b.frac).max(6.0), 6.0), 3.0, pal.accent); } }
+                p.rbox(bar, tk::RADIUS_XS, mix(pal.line, pal.text, 0.18));
+                if let Some(b) = panel.bars.first() { if b.frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * b.frac).max(6.0), 6.0), tk::RADIUS_XS, pal.accent); } }
                 if r.h >= 130.0 && !panel.note.is_empty() {
                     p.paragraph(Face::Ui, m.text_small, x, bar.bottom() + 8.0, w, &panel.note, pal.muted);
                 }
@@ -794,7 +793,7 @@ impl Page {
                 card_title(p, &pal, m, x, ty, w, &panel.icon, &panel.title);
                 self.info_mark(p, &pal, m, x, ty, &panel.title, gi);
                 let vy = r.y + CARD_PAD_Y + 16.0 + 8.0 + 15.0;
-                p.text(Face::Semibold, 24.0, x, vy, &panel.value, pal.text, w);
+                p.text(Face::Semibold, tk::TEXT_STAT, x, vy, &panel.value, pal.text, w);
                 if !panel.change.is_empty() {
                     let sev = if panel.flat { None } else if panel.good { Some(Severity::Success) } else { Some(Severity::Error) };
                     chip(p, &pal, x, vy + 15.0 + 6.0, &panel.change, sev);
@@ -823,15 +822,15 @@ impl Page {
         for (i, l) in panel.ylabels.iter().enumerate() {
             let y = (area.y + area.h * i as f32 / 4.0).round();
             p.fill(Rect::new(area.x, y, area.w, 1.0), pal.line);
-            p.text_right(Face::Ui, 11.0, plot.x + GUTTER - 6.0, y, l, pal.muted);
+            p.text_right(Face::Ui, tk::TEXT_LABEL, plot.x + GUTTER - 6.0, y, l, pal.muted);
         }
         let n = panel.tips.len().max(1);
         for (k, l) in panel.xlabels.iter().enumerate() {
             let i = k * panel.xstep.max(1) as usize;
             let cx = area.x + area.w * (i as f32 + 0.5) / n as f32;
-            let tw = p.measure(Face::Ui, 11.0, l);
+            let tw = p.measure(Face::Ui, tk::TEXT_LABEL, l);
             if cx - tw / 2.0 < area.x - 4.0 || cx + tw / 2.0 > area.right() + 4.0 { continue; }
-            p.text(Face::Ui, 11.0, cx - tw / 2.0, plot.bottom() - XL_H / 2.0 + 2.0, l, pal.muted, tw + 2.0);
+            p.text(Face::Ui, tk::TEXT_LABEL, cx - tw / 2.0, plot.bottom() - XL_H / 2.0 + 2.0, l, pal.muted, tw + 2.0);
         }
         let clip = p.clip(Rect::new(area.x - 2.0, area.y - 2.0, area.w + 4.0, area.h + 4.0));
         for (i, a) in panel.areas.iter().enumerate() {
@@ -872,7 +871,7 @@ impl Page {
             Hit::Info(_) if !panel.info.is_empty() => {
                 // under the mark, as the shell's tips go under their control
                 let at = self.rect_of(hit).unwrap_or_default();
-                let w = (p.measure(Face::Ui, 12.0, &panel.info) + 18.0).ceil().min(within.w);
+                let w = (p.measure(Face::Ui, tk::TEXT_SMALL, &panel.info) + 18.0).ceil().min(within.w);
                 let x = (at.cx() - w / 2.0).clamp(within.x, (within.right() - w).max(within.x));
                 let mut y = at.bottom() + 6.0;
                 if y + TIP_H > within.bottom() { y = at.y - TIP_H - 6.0; }
@@ -897,8 +896,8 @@ impl Page {
         let tip = &panel.spark_tips[i.min(n - 1)];
         let cx = s.x + s.w * i as f32 / (n - 1).max(1) as f32;
         let cy = s.y + s.h * tip.ys.first().copied().unwrap_or(1.0);
-        p.rbox(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), 5.0, cols.card_fill());
-        p.rbox(Rect::new(cx - 3.5, cy - 3.5, 7.0, 7.0), 3.5, series(pal.dark, 0));
+        p.rbox(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), tk::RADIUS, cols.card_fill());
+        p.rbox(Rect::new(cx - 3.5, cy - 3.5, 7.0, 7.0), tk::RADIUS_DOT, series(pal.dark, 0));
         let value = tip.vals.first().cloned().unwrap_or_default();
         let r = tip_place(p, &value, &tip.time, false, s, cx, within);
         tip_line(p, &pal, r, &value, &tip.time, None);
@@ -928,16 +927,16 @@ impl Page {
                 if *y < 0.0 { continue; }
                 let cy = area.y + area.h * y;
                 // ringed in the card's own colour, so a dot on a line stands out from it
-                p.rbox(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), 6.0, cols.card_fill());
-                p.rbox(Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0), 4.0, series(pal.dark, k));
+                p.rbox(Rect::new(cx - 6.0, cy - 6.0, 12.0, 12.0), tk::RADIUS_CARD, cols.card_fill());
+                p.rbox(Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0), tk::RADIUS_SM, series(pal.dark, k));
             }
         }
         // the card: the time, then a line per series (its dot, its name, its value)
         let names = if panel.tip_names.is_empty() { vec![panel.title.clone()] } else { panel.tip_names.clone() };
         let lines = tip.vals.len().min(names.len().max(1));
-        let vw = tip.vals.iter().map(|v| p.measure(Face::Semibold, 12.0, v)).fold(0.0, f32::max);
-        let nw = names.iter().map(|v| p.measure(Face::Ui, 12.0, v)).fold(0.0, f32::max);
-        let w = (TIP_PAD + 8.0 + 6.0 + nw + 16.0 + vw + TIP_PAD).max(p.measure(Face::Ui, 12.0, &tip.time) + 2.0 * TIP_PAD).ceil();
+        let vw = tip.vals.iter().map(|v| p.measure(Face::Semibold, tk::TEXT_SMALL, v)).fold(0.0, f32::max);
+        let nw = names.iter().map(|v| p.measure(Face::Ui, tk::TEXT_SMALL, v)).fold(0.0, f32::max);
+        let w = (TIP_PAD + 8.0 + 6.0 + nw + 16.0 + vw + TIP_PAD).max(p.measure(Face::Ui, tk::TEXT_SMALL, &tip.time) + 2.0 * TIP_PAD).ceil();
         let h = 6.0 + TIP_LINE * (lines as f32 + 1.0) + 6.0;
         let mut x = cx + 14.0;
         if x + w > within.right() { x = cx - 14.0 - w; }
@@ -949,12 +948,12 @@ impl Page {
         tip_frame(p, &pal, card);
         let _ = m;
         let line_cy = |k: usize| card.y + 6.0 + TIP_LINE * k as f32 + TIP_LINE / 2.0;
-        p.text(Face::Ui, 12.0, card.x + TIP_PAD, line_cy(0), &tip.time, pal.muted, w - 2.0 * TIP_PAD);
+        p.text(Face::Ui, tk::TEXT_SMALL, card.x + TIP_PAD, line_cy(0), &tip.time, pal.muted, w - 2.0 * TIP_PAD);
         for k in 0..lines {
             let ly = line_cy(k + 1);
-            p.rbox(Rect::new(card.x + TIP_PAD, ly - 4.0, 8.0, 8.0), 4.0, series(pal.dark, k));
-            p.text(Face::Ui, 12.0, card.x + TIP_PAD + 14.0, ly, names.get(k).map(|s| s.as_str()).unwrap_or(""), pal.text, nw + 4.0);
-            p.text_right(Face::Semibold, 12.0, card.right() - TIP_PAD, ly, &tip.vals[k], pal.text);
+            p.rbox(Rect::new(card.x + TIP_PAD, ly - 4.0, 8.0, 8.0), tk::RADIUS_SM, series(pal.dark, k));
+            p.text(Face::Ui, tk::TEXT_SMALL, card.x + TIP_PAD + 14.0, ly, names.get(k).map(|s| s.as_str()).unwrap_or(""), pal.text, nw + 4.0);
+            p.text_right(Face::Semibold, tk::TEXT_SMALL, card.right() - TIP_PAD, ly, &tip.vals[k], pal.text);
         }
         Some(card)
     }
@@ -1073,13 +1072,13 @@ impl Page {
                     let armed = self.confirm.as_deref() == Some(row.id.as_str());
                     // asked once: the error colours until the second press (the mockup's armed button)
                     let sc = severity_colors(Severity::Error, &pal);
-                    if self.hover == Some(h) || armed { p.rbox(b, 5.0, if armed { sc.fill } else { pal.hover }); }
+                    if self.hover == Some(h) || armed { p.rbox(b, tk::RADIUS, if armed { sc.fill } else { pal.hover }); }
                     p.icon(icons::DELETE, 14.0, b.cx(), b.cy(), if armed { sc.ink } else if self.hover == Some(h) { pal.text } else { pal.muted });
                     self.hits.push((h, b));
                     continue;
                 }
                 if section == "actions" && k == 3 {
-                    let b = Rect::new(cr.x + 6.0, cy - 12.0, (cr.w - 16.0).min(70.0), 24.0);
+                    let b = Rect::new(cr.x + 6.0, cy - tk::BTN_H_SMALL / 2.0, (cr.w - 16.0).min(70.0), tk::BTN_H_SMALL);
                     let h = Hit::Run(i);
                     button::draw(p, &pal, b, "Run\u{2026}", button::Kind::Secondary, button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() });
                     self.hits.push((h, b));
@@ -1126,7 +1125,7 @@ impl Page {
     pub fn draw_dialog(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, w: f32, h: f32, focused: bool) {
         self.dlg_hits.clear();
         let Some(d) = self.dialog.as_mut() else { return };
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        p.fill_a(Rect::new(0.0, 0.0, w, h), tk::SCRIM, tk::scrim_alpha(pal.dark));
         let id = d.id().to_string();
         let (_, label, desc) = admin::ACTIONS.iter().find(|(k, _, _)| *k == id).copied().unwrap_or(("", "", ""));
         let pad = overlay::DIALOG_PAD;
@@ -1140,7 +1139,7 @@ impl Page {
                 let foot = crate::ui::elevation::dialog_card(p, pal, card);
                 let tw = card.w - 2.0 * pad;
                 let title = if running { "Running\u{2026}" } else { "Run this action?" };
-                p.text(Face::Semibold, 17.0, card.x + pad, card.y + 24.0 + 12.0, title, pal.text, tw);
+                p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, card.x + pad, card.y + 24.0 + 12.0, title, pal.text, tw);
                 p.text(Face::Semibold, m.text, card.x + pad, card.y + 24.0 + 26.0 + 14.0 + 10.0, label, pal.text, tw);
                 p.paragraph(Face::Ui, m.text, card.x + pad, card.y + 24.0 + 26.0 + 14.0 + 20.0 + 6.0, tw, desc, pal.muted);
                 if !running { hits = foot_buttons(p, pal, foot, "Run", true, hover); }
@@ -1155,7 +1154,7 @@ impl Page {
                 let tw = card.w - 2.0 * pad;
                 let x0 = card.x + pad;
                 let mut y = card.y + 24.0;
-                p.text(Face::Semibold, 17.0, x0, y + 11.0, label, pal.text, tw);
+                p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x0, y + 11.0, label, pal.text, tw);
                 y += 22.0 + 14.0;
                 p.text(Face::Ui, m.text, x0, y + 9.0, desc, pal.muted, tw);
                 y += 20.0 + 14.0;
@@ -1184,10 +1183,10 @@ impl Page {
                 p.text(Face::Ui, m.text_small, x0, y + 8.0, ml, pal.muted, tw);
                 let mr = Rect::new(x0, y + 24.0, tw, 84.0);
                 let mon = *focus == fields.len() && focused;
-                p.frame(mr, 6.0, pal.field, if mon { pal.accent } else { pal.line });
+                p.frame(mr, tk::RADIUS_CARD, pal.field, if mon { pal.accent } else { pal.line });
                 let area = Rect::new(mr.x + 8.0, mr.y + 4.0, mr.w - 12.0, mr.h - 8.0);
-                message.draw_highlighted(p, Area::new(area, Face::Ui, 13.0, p.scale), &AreaColors::from_palette(pal), crate::ui::selection::highlight(pal, false), mon, true);
-                message.draw_bars(p, pal, Area::new(area, Face::Ui, 13.0, p.scale), false);
+                message.draw_highlighted(p, Area::new(area, Face::Ui, tk::TEXT, p.scale), &AreaColors::from_palette(pal), crate::ui::selection::highlight(pal, false), mon, true);
+                message.draw_bars(p, pal, Area::new(area, Face::Ui, tk::TEXT, p.scale), false);
                 hits.push((Hit::Message, mr));
                 hits.extend(foot_buttons(p, pal, foot, "Run", true, hover));
             }
@@ -1200,7 +1199,7 @@ impl Page {
                 let tw = card.w - 2.0 * pad;
                 let x0 = card.x + pad;
                 let mut y = card.y + 24.0;
-                p.text(Face::Semibold, 17.0, x0, y + 12.0, label, pal.text, tw);
+                p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x0, y + 12.0, label, pal.text, tw);
                 y += 24.0 + 14.0;
                 match res {
                     Ok(l) => {
@@ -1218,7 +1217,7 @@ impl Page {
                 if box_h > 0.0 {
                     y += 14.0;
                     let b = Rect::new(x0, y, tw, box_h);
-                    p.frame(b, 8.0, pal.pane, pal.line);
+                    p.frame(b, tk::RADIUS_POPUP, pal.pane, pal.line);
                     for (k, (key, v)) in lines.iter().take(shown).enumerate() {
                         let ly = b.y + 10.0 + k as f32 * 20.0 + 10.0;
                         p.text(Face::Ui, m.text, b.x + 12.0, ly, key, pal.muted, 150.0);
@@ -1239,9 +1238,9 @@ impl Default for Page {
 /// Cancel and the action at the bottom right (the review's one rule for dialogs); `one`: the
 /// action alone (Done).
 fn foot_buttons(p: &mut Painter, pal: &Palette, foot: Rect, yes: &str, cancel: bool, hover: Option<Hit>) -> Vec<(Hit, Rect)> {
-    let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
+    let by = foot.y + (overlay::DIALOG_FOOTER - tk::BTN_H) / 2.0;
     let yw = overlay::dialog_button_w(p, yes);
-    let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, 32.0);
+    let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, tk::BTN_H);
     overlay::draw_dialog_button(p, pal, ok, yes, true, hover == Some(Hit::DlgOk), false);
     let mut v = vec![(Hit::DlgOk, ok)];
     if cancel {
@@ -1262,14 +1261,14 @@ fn card_title(p: &mut Painter, pal: &Palette, m: &Metrics, x: f32, ty: f32, w: f
 
 /// The kit's .chip (11.5 px, 20 high, radius 10): a severity's fill, frame and ink, or the quiet one.
 fn chip(p: &mut Painter, pal: &Palette, x: f32, cy: f32, text: &str, sev: Option<Severity>) {
-    let tw = p.measure(Face::Ui, 11.5, text);
+    let tw = p.measure(Face::Ui, tk::TEXT_CAPTION, text);
     let r = Rect::new(x, (cy - 10.0).round(), (tw + 16.0).round(), 20.0);
     let (fill, line, ink) = match sev {
         Some(s) => { let c = severity_colors(s, pal); (c.fill, c.line, c.ink) }
         None => (pal.page, pal.popup_line, pal.muted),
     };
-    p.frame(r, 10.0, fill, line);
-    p.text(Face::Ui, 11.5, r.x + 8.0, r.cy() - 1.0, text, ink, tw + 2.0);
+    p.frame(r, tk::RADIUS_CHIP, fill, line);
+    p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 8.0, r.cy() - 1.0, text, ink, tw + 2.0);
 }
 
 /// A tip's height and its inner padding and line (the shell's tips: `ui::tips`).
@@ -1280,7 +1279,7 @@ const TIP_LINE: f32 = 18.0;
 /// A tip's frame: the shell's tip look (the toolkit's tooltip card, `ui::tips::tip`).
 fn tip_frame(p: &mut Painter, pal: &Palette, r: Rect) {
     crate::ui::elevation::mid(p, r, 5.0, pal.dark);
-    p.frame(r, 5.0, pal.popup, pal.popup_line);
+    p.frame(r, tk::RADIUS, pal.popup, pal.popup_line);
 }
 
 /// A one-line tip's place for `label` and `value` (and a dot): above `anchor` (below it when the
@@ -1294,7 +1293,7 @@ pub fn tip_place(p: &mut Painter, label: &str, value: &str, dot: bool, anchor: R
 }
 
 fn tip_width(p: &mut Painter, label: &str, value: &str) -> f32 {
-    2.0 * TIP_PAD + p.measure(Face::Ui, 12.0, label) + if value.is_empty() { 0.0 } else { 10.0 + p.measure(Face::Ui, 12.0, value) }
+    2.0 * TIP_PAD + p.measure(Face::Ui, tk::TEXT_SMALL, label) + if value.is_empty() { 0.0 } else { 10.0 + p.measure(Face::Ui, tk::TEXT_SMALL, value) }
 }
 
 /// A one-line tip: its dot (a series colour), the label in the text colour, the value muted
@@ -1303,13 +1302,13 @@ fn tip_line(p: &mut Painter, pal: &Palette, r: Rect, label: &str, value: &str, d
     tip_frame(p, pal, r);
     let mut x = r.x + TIP_PAD;
     if let Some(c) = dot {
-        p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), 4.0, c);
+        p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c);
         x += 14.0;
     }
-    let lw = p.text(Face::Ui, 12.0, x, r.cy(), label, pal.text, (r.right() - TIP_PAD - x).max(0.0));
+    let lw = p.text(Face::Ui, tk::TEXT_SMALL, x, r.cy(), label, pal.text, (r.right() - TIP_PAD - x).max(0.0));
     if !value.is_empty() {
         let vx = x + lw + 10.0;
-        p.text(Face::Ui, 12.0, vx, r.cy(), value, pal.muted, (r.right() - TIP_PAD - vx).max(0.0));
+        p.text(Face::Ui, tk::TEXT_SMALL, vx, r.cy(), value, pal.muted, (r.right() - TIP_PAD - vx).max(0.0));
     }
 }
 
@@ -1323,7 +1322,7 @@ fn plot_rect(r: Rect, panel: &DashPanel) -> Rect {
 /// The skeleton of a card: its title, a value and a line, at the card's place.
 fn draw_card_skeleton(p: &mut Painter, cols: &Colours, r: Rect, phase: f32) {
     let pal = cols.pal;
-    p.frame(r, 8.0, cols.card_fill(), pal.line);
+    p.frame(r, tk::RADIUS_POPUP, cols.card_fill(), pal.line);
     let c = skeleton::fill(&pal, phase);
     let x = r.x + CARD_PAD_X;
     let w = r.w - 2.0 * CARD_PAD_X;
@@ -1331,7 +1330,7 @@ fn draw_card_skeleton(p: &mut Painter, cols: &Colours, r: Rect, phase: f32) {
     skeleton::bar(p, c, x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 15.0, w * 0.35, 20.0);
     if r.h > 140.0 {
         // a chart: the plot's place
-        p.rbox(Rect::new(x, r.y + CARD_PAD_Y + 16.0 + 10.0 + 34.0, w, (r.h - 2.0 * CARD_PAD_Y - 16.0 - 10.0 - 34.0).max(0.0)), 6.0, mix(c, cols.card_fill(), 0.5));
+        p.rbox(Rect::new(x, r.y + CARD_PAD_Y + 16.0 + 10.0 + 34.0, w, (r.h - 2.0 * CARD_PAD_Y - 16.0 - 10.0 - 34.0).max(0.0)), tk::RADIUS_CARD, mix(c, cols.card_fill(), 0.5));
     } else {
         skeleton::bar(p, c, x, r.y + CARD_PAD_Y + 16.0 + 8.0 + 30.0 + 12.0, w * 0.2, 14.0);
     }

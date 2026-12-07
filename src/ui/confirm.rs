@@ -1,4 +1,5 @@
 //! The ordinary confirmation card: Cancel, then the named action on the right.
+use crate::ui::tokens as tk;
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::controls::button;
 use mdshared_ui::overlay;
@@ -42,9 +43,9 @@ pub fn draw(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, b
     let foot = draw_card(p, pal, win, font, title, body);
     let y = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
     let aw = overlay::dialog_button_w(p, action);
-    let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - aw, y, aw, 32.0);
+    let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - aw, y, aw, tk::BTN_H);
     let cw = overlay::dialog_button_w(p, "Cancel");
-    let cancel = Rect::new(ok.x - 8.0 - cw, y, cw, 32.0);
+    let cancel = Rect::new(ok.x - 8.0 - cw, y, cw, tk::BTN_H);
     overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, hover == Some(false), pressed == Some(false));
     if action == "Archive" {
         overlay::draw_dialog_button(p, pal, ok, action, true, hover == Some(true), pressed == Some(true));
@@ -57,7 +58,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, b
 }
 
 fn draw_card(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str) -> Rect {
-    p.fill_a(win, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+    p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
     let base = overlay::dialog_card(420.0, 0.0, win.w, win.h);
     let width = base.w - 2.0 * overlay::DIALOG_PAD;
     let title_size = 17.0 * font / super::metrics::Metrics::DEFAULT.text;
