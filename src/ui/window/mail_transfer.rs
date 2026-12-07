@@ -51,7 +51,7 @@ pub(super) fn progress_for(cancel: &Arc<AtomicBool>) -> impl FnMut(usize, usize)
 impl Shell {
     pub(super) fn start_transfer(&mut self, kind: JobKind) -> Option<Arc<AtomicBool>> {
         if self.fm.transfer.is_some() {
-            self.status = "A mail transfer is already running.".into();
+            self.status = "A mail transfer is already running.".as_warning();
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -210,16 +210,16 @@ impl Shell {
                     Ok((out, ids)) => {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let summary = mailexport::summary(&out, &name);
-                        sh.status = summary.clone();
+                        sh.status = if out.failed > 0 { summary.clone().as_warning() } else { summary.clone().into() };
                         if let Some(action) = after.filter(|_| !ids.is_empty()) {
                             if sh.fm.ask.is_none() {
                                 sh.ask_open(Ask::AfterFolderExport { folder: id, ids, action, summary });
                             } else {
-                                sh.status.push_str(". After export was skipped because another confirmation is open.");
+                                sh.status.append(". After export was skipped because another confirmation is open.");
                             }
                         }
                     }
-                    Err(e) => sh.status = format!("Could not export: {e}"),
+                    Err(e) => sh.status = format!("Could not export: {e}").as_error(),
                 }
             });
         });
@@ -231,11 +231,11 @@ impl Shell {
         if files.is_empty() { return; }
         if files.iter().any(|p| !p.extension().and_then(|x| x.to_str()).is_some_and(|x|
             matches!(x.to_ascii_lowercase().as_str(), "eml" | "mbox" | "mbx" | "mbs"))) {
-            self.status = "Choose .eml or .mbox files to import.".into();
+            self.status = "Choose .eml or .mbox files to import.".as_warning();
             return;
         }
         let Session::Live { client, .. } = &self.session else {
-            self.status = "Sign in to import messages into a folder.".into();
+            self.status = "Sign in to import messages into a folder.".as_warning();
             return;
         };
         let c = client.clone();
@@ -247,7 +247,11 @@ impl Shell {
                 if !sh.finish_transfer(&cancel) { return; }
                 cx.request_redraw_all();
                 if !sh.is_live(&c) { return; }
-                sh.status = res.unwrap_or_else(|e| format!("Could not import: {e}"));
+                sh.status = match res {
+                    Ok((said, false)) => Status::success(said),
+                    Ok((said, true)) => Status::warning(said),
+                    Err(e) => Status::error(format!("Could not import: {e}")),
+                };
                 sh.reload_folders_from(true);
                 sh.sync_list();
             });
@@ -264,15 +268,15 @@ impl Shell {
         }
         let Session::Live { client, .. } = &self.session else { return };
         let c = client.clone();
-        self.status = "Moving saved messages…".into();
+        self.status = "Moving saved messages…".as_info();
         crate::writeq::other(crate::writeq::global(), client,
             move |c| mailexport::move_saved(c, &folder, &ids, role),
             move |res| {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&c) { return; }
                     sh.status = match res {
-                        Ok(n) => format!("{summary}. {n} moved to {}.", if role == "trash" { "Trash" } else { "Archive" }),
-                        Err(e) => format!("{summary}. Could not finish moving messages: {e}"),
+                        Ok(n) => Status::success(format!("{summary}. {n} moved to {}.", if role == "trash" { "Trash" } else { "Archive" })),
+                        Err(e) => Status::error(format!("{summary}. Could not finish moving messages: {e}")),
                     };
                     sh.reload_folders_from(true);
                     sh.sync_list();

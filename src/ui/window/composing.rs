@@ -221,7 +221,7 @@ impl Shell {
 
     pub(super) fn draft_open_blocked(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.account_transition_active() { return false; }
-        self.status = "Wait until the account change finishes before opening a draft.".into();
+        self.status = "Wait until the account change finishes before opening a draft.".as_warning();
         cx.request_redraw_all();
         true
     }
@@ -470,7 +470,7 @@ impl Shell {
         if hit {
             // it could not be parked now (the status says why): the keyboard goes back to its text
             if focus.is_some_and(inline_skips) { self.focus.focus(Fid::Comp(CPart::Body)); }
-            if self.status.is_empty() { self.status = INLINE_FIRST.into(); }
+            if self.status.is_empty() { self.status = INLINE_FIRST.as_warning(); }
             cx.request_redraw_all();
         }
         hit
@@ -1685,7 +1685,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
-            self.status = "Wait for the attachments to finish uploading.".into();
+            self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
         }
         // some of them could not be carried in: asked each time (Back to editing the default)
@@ -1836,7 +1836,7 @@ impl Shell {
                         k.note = crate::mail_operations::SEND_UNKNOWN.into();
                         k.note_error = false;
                     }
-                    sh.status = crate::mail_operations::SEND_UNKNOWN.into();
+                    sh.status = crate::mail_operations::SEND_UNKNOWN.as_warning();
                     sh.comp.send_check = Some(pending);
                     sh.timers.arm_in(Timer::SendWait, cx.now(), Duration::from_secs(8));
                     cx.request_redraw_all();
@@ -1913,7 +1913,7 @@ impl Shell {
                     self.timers.cancel(Timer::Autosave);
                 }
                 match sub {
-                    _ if at.is_some() => { learn_style(&snap); self.status = compose::scheduled_toast(at.unwrap_or(0)) }
+                    _ if at.is_some() => { learn_style(&snap); self.status = compose::scheduled_toast(at.unwrap_or(0)).into() }
                     Some(s) if delay > 0 && !late => {
                         snap.submission = s;
                         snap.retry_key = seq;
@@ -1928,7 +1928,7 @@ impl Shell {
                     }
                     _ => { learn_style(&snap); self.status = SENT_LINE.into() }
                 }
-                if self.demo { self.status = format!("Demo: {}", self.status); }
+                if self.demo { self.status = Status::new(self.status.kind(), format!("Demo: {}", self.status)); }
                 // the open conversation shows the reply in place
                 self.conv_after_send(cx);
             }
@@ -1936,7 +1936,7 @@ impl Shell {
                 let note = send_error_note(e);
                 match self.composer.as_mut().filter(|_| ours) {
                     Some(k) => { k.busy = None; k.sending = None; k.note = note.clone(); k.note_error = true; }
-                    None => self.status = note.clone(),
+                    None => self.status = note.clone().as_error(),
                 }
                 if self.comp.quitting && ours { self.quit_refused(cx, &note); }
             }
@@ -1991,7 +1991,7 @@ impl Shell {
         let Some(u) = self.undo.take() else { return false };
         // the hold ran out before its tick: the message went, so it counts
         if Instant::now() >= u.until { learn_style(&u); return false; }
-        self.status = "Undoing\u{2026}".into();
+        self.status = "Undoing\u{2026}".as_info();
         match &self.session {
             Session::Live { client, .. } => {
                 self.cancel_held_send(client.clone(), u);
@@ -2027,7 +2027,7 @@ impl Shell {
     pub(super) fn retry_undo_send(&mut self, cx: &mut Cx<'_, Msg>, key: u64) {
         let Some(u) = self.comp.undo_retry.remove(&key) else { return };
         self.hide_send_restore_retry(key);
-        if !self.undo_offered() { self.status = "Checking the canceled message…".into(); }
+        if !self.undo_offered() { self.status = "Checking the canceled message…".as_info(); }
         match &self.session {
             Session::Live { client, .. } => self.cancel_held_send(client.clone(), u),
             Session::Demo { .. } => self.undone(cx, Ok(Some(jmap::DraftLocation {
@@ -2086,11 +2086,11 @@ impl Shell {
             }
             Err(e) if e == "The message has already been sent." => {
                 learn_style(&u);
-                if !self.undo_offered() { self.status = e; }
+                if !self.undo_offered() { self.status = e.as_error(); }
             }
             Err(e) => {
                 let error = format!("Could not undo: {e}");
-                if !self.undo_offered() { self.status = error.clone(); }
+                if !self.undo_offered() { self.status = error.clone().as_error(); }
                 let key = u.retry_key;
                 self.offer_send_restore_retry(key, &error);
                 self.comp.undo_retry.insert(key, u);
@@ -2198,7 +2198,7 @@ impl Shell {
         }
         if close && ok {
             self.composer_gone(cx, false);
-            self.status = if cleanup_failed { crate::recovery::CLEANUP_FAILED } else { "Draft saved." }.into();
+            self.status = if cleanup_failed { crate::recovery::CLEANUP_FAILED.as_warning() } else { "Draft saved.".into() };
         }
         match queued {
             Some(crate::autosave::Queued::Send) => self.compose_send(cx, None),
@@ -2215,7 +2215,7 @@ impl Shell {
     /// Close: an untouched composer goes; one with content is saved as a draft first.
     fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
-            self.status = "Wait for the attachments to finish uploading.".into();
+            self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
         }
         self.suspend_writing(cx);
@@ -2239,7 +2239,7 @@ impl Shell {
                 let c = client.in_account(mail_account.as_deref());
                 std::thread::spawn(move || {
                     let r = c.destroy(&[id]);
-                    if let Err(e) = r { post::hop(move |sh, cx| { sh.status = format!("Could not remove the draft: {e}"); cx.request_redraw_all(); }); }
+                    if let Err(e) = r { post::hop(move |sh, cx| { sh.status = format!("Could not remove the draft: {e}").as_error(); cx.request_redraw_all(); }); }
                 });
             }
         }
@@ -2261,7 +2261,7 @@ impl Shell {
             Some(id) => {
                 let Some(slot) = self.dock.slots.iter_mut().find(|s| s.id == id) else { return };
                 if slot.then == crate::parked::Then::Close {
-                    self.status = "The draft is closing. Reopen it to attach files.".into();
+                    self.status = "The draft is closing. Reopen it to attach files.".as_warning();
                     return cx.request_redraw_all();
                 }
                 (&mut slot.comp, slot.state.draft_account().map(str::to_owned))
@@ -2328,21 +2328,21 @@ impl Shell {
         if let crate::parked::Quit::WaitParked { close_blank } = plan {
             // a blank composer would hold the quit until it times out: it goes now (as Close)
             if close_blank { self.compose_discard(cx); }
-            self.status = "Saving the drafts before quitting\u{2026}".into();
+            self.status = "Saving the drafts before quitting\u{2026}".as_info();
             self.quit_when_done(cx);
             return cx.request_redraw_all();
         }
         if let Some(b) = busy {
             // a send, save or discard runs (or a send waits behind a save): it finishes the quit;
             // a save now would replace a queued send
-            self.status = format!("{b} Quitting when it is done.");
+            self.status = format!("{b} Quitting when it is done.").as_info();
             return cx.request_redraw_all();
         }
         if uploading {
-            self.status = "Waiting for attachments before quitting…".into();
+            self.status = "Waiting for attachments before quitting…".as_info();
             return cx.request_redraw_all();
         }
-        self.status = "Saving the draft before quitting\u{2026}".into();
+        self.status = "Saving the draft before quitting\u{2026}".as_info();
         self.compose_save(cx, true);
         self.quit_when_done(cx);
         cx.request_redraw_all();
@@ -2367,7 +2367,7 @@ impl Shell {
         self.comp.quitting = false;
         self.comp.quit_anyway = Some(Instant::now() + QUIT_AGAIN);
         self.timers.cancel(Timer::QuitWait);
-        self.status = format!("{why}. Quit again within a minute to quit without it.");
+        self.status = format!("{why}. Quit again within a minute to quit without it.").as_warning();
         self.show_main(cx);
         cx.request_redraw_all();
     }

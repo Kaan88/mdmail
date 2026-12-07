@@ -628,7 +628,7 @@ pub fn remove(c: &Client, entry: &str, gen: u64) -> Result<(), String> {
 /// anything). The caller then decides again whether the open message's images load and redraws
 /// the settings page, after hopping to the UI thread: view state is thread-local there and empty
 /// on the worker (the workers here read shared statics and the live settings only).
-pub type Finished = Arc<dyn Fn(Option<String>) + Send + Sync>;
+pub type Finished = Arc<dyn Fn(Option<Result<String, String>>) + Send + Sync>;
 
 /// An unassigned device list can be filed only when its sole verified login is this one.
 fn single_account(c: &Client) -> bool {
@@ -667,7 +667,7 @@ pub fn refresh(done: Finished, c: Arc<Client>, force: bool) {
                 // the secret store and the session pool are read here, not on the UI thread
                 let single = single_account(&c);
                 let res = load(&c, true, gen, single).err().filter(|e| first_time(e));
-                done(res.map(|e| format!("Trusted senders address book: {e}")));
+                done(res.map(|e| Err(format!("Trusted senders address book: {e}"))));
                 ask = AGAIN.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
             // a forced refresh asked for just as the loop ended is not lost
@@ -704,10 +704,10 @@ pub fn trust_sender(done: Finished, c: Option<Arc<Client>>, entry: String, setti
             }
         };
         let msg = match res {
-            Ok(Added::LocalAfter(e)) => Some(format!("Trusted on this computer only: the Trusted Senders address book could not be written ({e}).")),
-            Ok(_) => Some(format!("Images from {addr} will load from now on.")),
+            Ok(Added::LocalAfter(e)) => Some(Err(format!("Trusted on this computer only: the Trusted Senders address book could not be written ({e})."))),
+            Ok(_) => Some(Ok(format!("Images from {addr} will load from now on."))),
             Err(e) if e == STALE => None,
-            Err(e) => Some(e),
+            Err(e) => Some(Err(e)),
         };
         done(msg);
     });
@@ -724,7 +724,7 @@ pub fn apply_pending(done: Finished, c: Option<Arc<Client>>) {
         Ok(x) => x,
         Err(None) => return,
         Err(Some(why)) => {
-            done(Some(format!("Not saved: {why}. Review the list and save again.")));
+            done(Some(Err(format!("Not saved: {why}. Review the list and save again."))));
             return;
         }
     };
@@ -766,7 +766,7 @@ pub fn apply_pending(done: Finished, c: Option<Arc<Client>>) {
                 Ok(()) => {}
             }
         }
-        let msg = if stale { None } else if notes.is_empty() { Some("Trusted senders saved".to_string()) } else { Some(format!("Some changes were not saved: {}", notes.join("; "))) };
+        let msg = if stale { None } else if notes.is_empty() { Some(Ok("Trusted senders saved".to_string())) } else { Some(Err(format!("Some changes were not saved: {}", notes.join("; ")))) };
         done(msg);
     });
 }
@@ -782,7 +782,7 @@ pub fn toggled(on: bool, done: Finished, c: Option<Arc<Client>>) {
     }
     let gen = generation();
     let Some(c) = c else {
-        done(Some("Turned off. There is no connection to the address book, so its senders were not copied to this computer.".into()));
+        done(Some(Err("Turned off. There is no connection to the address book, so its senders were not copied to this computer.".into())));
         return;
     };
     std::thread::spawn(move || {
@@ -795,7 +795,7 @@ pub fn toggled(on: bool, done: Finished, c: Option<Arc<Client>>) {
         };
         let msg = match (copied, res) {
             (true, _) => None,
-            (false, Err(e)) if live(gen) => Some(format!("Turned off, but the address book could not be read ({e}), so its senders were not copied to this computer.")),
+            (false, Err(e)) if live(gen) => Some(Err(format!("Turned off, but the address book could not be read ({e}), so its senders were not copied to this computer."))),
             _ => None,
         };
         done(msg);

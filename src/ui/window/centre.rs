@@ -131,7 +131,7 @@ impl Shell {
 
     fn centre_interact(&mut self, ids: &[String], action: notices::Interaction) {
         let save = !matches!(self.session, Session::Demo { .. });
-        if let Err(e) = notices::interact(self.centre_login(), ids, action, save) { self.status = format!("Could not save notifications: {e}"); }
+        if let Err(e) = notices::interact(self.centre_login(), ids, action, save) { self.status = format!("Could not save notifications: {e}").as_error(); }
     }
 
     /// An entry for the centre from the shell (the demo keeps them in memory only).
