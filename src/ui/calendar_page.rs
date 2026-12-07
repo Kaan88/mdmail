@@ -8,6 +8,7 @@
 //! An occurrence is an [`Occ`]. The page keeps recurrence fields for the scope dialog, and the
 //! glue looks up the full event when the page asks for [`Act::Edit`].
 
+use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::calendar_editor::{self as ced, EdAct, Editor};
 use super::icons;
@@ -493,7 +494,7 @@ pub fn color_of(cals: &[serde_json::Value], id: &str) -> Rgb { rgb_of(crate::cal
 
 fn on_color(c: Rgb) -> Rgb {
     let l = 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32;
-    if l > 160.0 { [20, 20, 20] } else { [255, 255, 255] }
+    if l > 160.0 { tk::INK_DARK } else { tk::INK_WHITE }
 }
 
 /// An hour as the grid writes it; the end of the day is 24:00 on the 24-hour clock (Bulwark
@@ -933,7 +934,7 @@ impl Page {
     pub fn ask_move_pub(&mut self, id: String, to: NaiveDateTime, all_day: bool) -> Act { self.ask_move(id, to, all_day) }
 
     pub fn color_for(&self, cal: &str) -> Rgb {
-        self.cals.iter().find(|c| c.id == cal).map(|c| c.color).unwrap_or([0x3b, 0x82, 0xf6])
+        self.cals.iter().find(|c| c.id == cal).map(|c| c.color).unwrap_or(tk::CAL_DEFAULT)
     }
 
     fn occ(&self, id: &str) -> Option<&Occ> { self.occs.iter().find(|o| o.id == id) }
@@ -1954,7 +1955,7 @@ impl Page {
                 ("Keep original", Hit::KeepOriginalSplit(split.uid.clone())), ("Open series", Hit::OpenSplitSeries(split.uid.clone()))] {
                 if matches!(hit, Hit::PreviewSplit(_)) && !split.can_finish { continue; }
                 let width = overlay::dialog_button_w(p, label);
-                let button = Rect::new(right - width, notice.bottom() - 33.0, width, 26.0);
+                let button = Rect::new(right - width, notice.bottom() - 7.0 - tk::BTN_H_SMALL, width, tk::BTN_H_SMALL);
                 overlay::draw_dialog_button(p, pal, button, label, false, self.hover.as_ref() == Some(&hit), self.pressed.as_ref() == Some(&hit));
                 self.hits.push((hit, button));
                 right = button.x - 8.0;
@@ -1998,9 +1999,9 @@ impl Page {
         }
         if let Some(b) = &self.busy {
             let w = (p.measure(Face::Ui, m.text_small, b) + 28.0).min(r.w - 24.0);
-            let br = Rect::new((r.cx() - w / 2.0).round(), r.bottom() - 46.0, w, 30.0);
+            let br = Rect::new((r.cx() - w / 2.0).round(), r.bottom() - 46.0, w, tk::BTN_H_SMALL);
             crate::ui::elevation::mid(p, br, 6.0, pal.dark);
-            p.frame(br, 6.0, pal.popup, pal.line);
+            p.frame(br, tk::RADIUS_CARD, pal.popup, pal.line);
             p.text_center(Face::Ui, m.text_small, br, b, pal.text);
         }
         self.draw_peek(p, pal, m);
@@ -2041,9 +2042,9 @@ impl Page {
         let r = Rect::new(x.round(), y.round(), w, h);
         self.peek_rect = Some(r);
         crate::ui::elevation::mid(p, r, 8.0, pal.dark);
-        p.frame(r, 8.0, pal.popup, pal.line);
+        p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.line);
         let c = self.color_of_occ(&o);
-        p.rbox(Rect::new(r.x + 14.0, r.y + 16.0, 10.0, 10.0), 5.0, c);
+        p.rbox(Rect::new(r.x + 14.0, r.y + 16.0, 10.0, 10.0), tk::RADIUS, c);
         let tx = r.x + 32.0;
         let tw = r.right() - tx - 12.0;
         p.text(Face::Semibold, m.text, tx, r.y + 21.0, &o.title, pal.text, tw);
@@ -2056,7 +2057,7 @@ impl Page {
     fn icon_btn(&mut self, p: &mut Painter, pal: &Palette, r: Rect, icon: &str, hit: Hit, on: bool) {
         let hot = self.hover.as_ref() == Some(&hit);
         let look = button::Look { hovered: hot, pressed: self.pressed.as_ref() == Some(&hit), ..Default::default() };
-        if on { p.rbox(r, 5.0, if hot { mix(pal.on, pal.text, 0.06) } else { pal.on }); }
+        if on { p.rbox(r, tk::RADIUS, if hot { mix(pal.on, pal.text, 0.06) } else { pal.on }); }
         button::draw_with_icon(p, pal, r, Some(icon), "", button::Kind::Subtle, if on { button::Look::default() } else { look });
         self.hits.push((hit, r));
     }
@@ -2076,7 +2077,7 @@ impl Page {
         let show_views = head.w >= sw + nav_w + 170.0;
         let mut end = more.x - 8.0;
         if show_views {
-            let seg = Rect::new(end - sw, cy - 14.0, sw, 28.0);
+            let seg = Rect::new(end - sw, cy - 14.0, sw, tk::BTN_H_SMALL);
             let hover = match self.hover { Some(Hit::Seg(i)) => Some(i), _ => None };
             let rects = segments::draw_selector(p, pal, seg, labels, Some(self.view as usize), hover);
             for (i, rr) in rects.into_iter().enumerate() { self.hits.push((Hit::Seg(i), rr)); }
@@ -2085,7 +2086,7 @@ impl Page {
         if self.view == View::Tasks {
             let tt = self.tasks_title();
             let tx = head.x + 16.0;
-            let tw = p.text(Face::Semibold, 20.0 * m.text_scale, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
+            let tw = p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
             let open = self.tasks.iter().filter(|t| !t.done).count();
             p.text(Face::Ui, m.text_small, tx + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, (end - tx - tw - 20.0).max(0.0));
         } else {
@@ -2093,7 +2094,7 @@ impl Page {
             let mut x = head.x + 16.0;
             let shown = super::layout::toolbar_prefix(end - x - 96.0, &[36.0, 36.0, today_w + 8.0], 0.0, false);
             if shown == 3 {
-                let today = Rect::new(x, cy - 14.0, today_w, 28.0);
+                let today = Rect::new(x, cy - 14.0, today_w, tk::BTN_H_SMALL);
                 button::draw(p, pal, today, "Today", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::Today), pressed: self.pressed == Some(Hit::Today), ..Default::default() });
                 self.hits.push((Hit::Today, today));
                 x = today.right() + 8.0;
@@ -2112,7 +2113,7 @@ impl Page {
             if shown < 3 { self.toolbar_hidden.push(("Go to today".into(), MenuAct::GoToday)); }
             let title = self.title();
             let tx = x + 8.0;
-            let tw = p.text(Face::Semibold, 20.0 * m.text_scale, tx, cy, &title, pal.text, (end - 8.0 - tx).max(0.0));
+            let tw = p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, cy, &title, pal.text, (end - 8.0 - tx).max(0.0));
             if let Some(h) = self.hidden_hint() {
                 let hx = tx + tw + 12.0;
                 if hx < end - 40.0 { p.text(Face::Ui, m.text_small, hx, cy + 1.0, &h, pal.muted, end - 16.0 - hx); }
@@ -2128,16 +2129,16 @@ impl Page {
         let Some(mut menu) = self.menu.clone() else { return };
         // under the More button as drawn this frame (a menu opened before a draw, or a resize since)
         if let Some(r) = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r) { menu.anchor = r; }
-        let w = menu.items.iter().map(|(l, _)| p.measure(Face::Ui, 13.5, l)).fold(120.0f32, f32::max) + 32.0;
+        let w = menu.items.iter().map(|(l, _)| p.measure(Face::Ui, tk::TEXT_MENU, l)).fold(120.0f32, f32::max) + 32.0;
         let h = menu.items.len() as f32 * 32.0 + 8.0;
         let x = (menu.anchor.right() - w).max(8.0);
         let r = Rect::new(x, menu.anchor.bottom() + 4.0, w, h);
         crate::ui::elevation::mid(p, r, 8.0, pal.dark);
-        p.frame(r, 8.0, pal.popup, pal.popup_line);
+        p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         for (i, (label, _)) in menu.items.iter().enumerate() {
             let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 32.0, r.w - 8.0, 32.0);
-            if menu.at == i || self.hover == Some(Hit::Menu(i)) { p.rbox(row, 5.0, pal.hover); }
-            p.text(Face::Ui, 13.5, row.x + 12.0, row.cy(), label, pal.text, row.w - 24.0);
+            if menu.at == i || self.hover == Some(Hit::Menu(i)) { p.rbox(row, tk::RADIUS, pal.hover); }
+            p.text(Face::Ui, tk::TEXT_MENU, row.x + 12.0, row.cy(), label, pal.text, row.w - 24.0);
             self.hits.push((Hit::Menu(i), row));
         }
         let _ = m;
@@ -2170,12 +2171,12 @@ impl Page {
             self.hits.push((Hit::ConfirmNo, cancel));
             return;
         }
-        p.fill_a(w, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
+        p.fill_a(w, tk::SCRIM, tk::scrim_alpha(pal.dark));
         let body_h = 100.0 + opts.len() as f32 * 36.0;
         let c0 = overlay::dialog_card(420.0, body_h + overlay::DIALOG_FOOTER, w.w, w.h);
         let card = Rect::new(c0.x + w.x, c0.y + w.y, c0.w, c0.h);
         let foot = crate::ui::elevation::dialog_card(p, pal, card);
-        p.text(Face::Semibold, 17.0, card.x + overlay::DIALOG_PAD, card.y + 34.0, title, pal.text, card.w - 2.0 * overlay::DIALOG_PAD);
+        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, card.x + overlay::DIALOG_PAD, card.y + 34.0, title, pal.text, card.w - 2.0 * overlay::DIALOG_PAD);
         p.text(Face::Ui, m.text, card.x + overlay::DIALOG_PAD, card.y + 66.0, text, pal.muted, card.w - 2.0 * overlay::DIALOG_PAD);
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
         let mut y = card.y + 90.0;
@@ -2183,14 +2184,14 @@ impl Page {
             let r = Rect::new(card.x + overlay::DIALOG_PAD, y, card.w - 2.0 * overlay::DIALOG_PAD, 32.0);
             let disabled = *n == 1 && self.following_refusal.is_some();
             let hot = !disabled && self.hover == Some(Hit::ScopeOpt(*n));
-            p.frame(r, 5.0, if hot { pal.hover } else { mix(pal.popup, pal.text, 0.04) }, pal.popup_line);
+            p.frame(r, tk::RADIUS, if hot { pal.hover } else { mix(pal.popup, pal.text, 0.04) }, pal.popup_line);
             p.text(Face::Ui, m.text, r.x + 14.0, r.cy(), label, if disabled { pal.faint } else { pal.text }, r.w - 28.0);
             if !disabled { p.text_right(Face::Ui, m.text_small, r.right() - 12.0, r.cy(), &format!("{}", n + 1), pal.faint); }
             self.hits.push((Hit::ScopeOpt(*n), r));
             y += 36.0;
         }
         let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(foot.right() - overlay::DIALOG_PAD - cw, by, cw, 32.0);
+        let cancel = Rect::new(foot.right() - overlay::DIALOG_PAD - cw, by, cw, tk::BTN_H);
         overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ScopeCancel), false);
         self.hits.push((Hit::ScopeCancel, cancel));
     }
@@ -2225,7 +2226,7 @@ impl Page {
             for row in 0..6 {
                 // the ISO week the row's Thursday-side days belong to
                 let wk = (first + Duration::days(row * 7 + 3)).iso_week().week();
-                p.text_center(Face::Ui, 10.5, Rect::new(full.x, grid.y + 24.0 + row as f32 * 30.0, wn_w, 28.0), &wk.to_string(), pal.faint);
+                p.text_center(Face::Ui, tk::TEXT_TINY, Rect::new(full.x, grid.y + 24.0 + row as f32 * 30.0, wn_w, 28.0), &wk.to_string(), pal.faint);
             }
         }
         let letters = ["S", "M", "T", "W", "T", "F", "S"];
@@ -2245,7 +2246,7 @@ impl Page {
             // the days on screen (the Week view's hidden days are not)
             let in_range = self.view != View::Month && self.view != View::Tasks && d >= rf && d < rt && (self.view != View::Week || week_shows.contains(&d)) || (self.view == View::Month && d == self.anchor);
             let hot = self.hover == Some(Hit::MiniDay(d));
-            if today { p.rbox(cell, 14.0, pal.accent); } else if in_range { p.rbox(cell, 14.0, pal.on); } else if hot { p.rbox(cell, 14.0, pal.hover); }
+            if today { p.rbox(cell, tk::RADIUS_PILL, pal.accent); } else if in_range { p.rbox(cell, tk::RADIUS_PILL, pal.on); } else if hot { p.rbox(cell, tk::RADIUS_PILL, pal.hover); }
             let ink = if today { pal.on_accent } else if out { pal.faint } else { pal.text };
             p.text_center(if today { Face::Semibold } else { Face::Ui }, m.text_small, cell, &d.day().to_string(), ink);
             self.hits.push((Hit::MiniDay(d), cell));
@@ -2258,7 +2259,7 @@ impl Page {
             // the lists the tasks live in, with what is open in each
             let hr = Rect::new(area.x, y, area.w, 32.0);
             let open = self.sections_open[3];
-            if self.hover == Some(Hit::Sec(3)) { p.rbox(hr, 6.0, pal.hover); }
+            if self.hover == Some(Hit::Sec(3)) { p.rbox(hr, tk::RADIUS_CARD, pal.hover); }
             p.icon(if open { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, hr.x + 16.0, hr.cy(), pal.muted);
             p.text(Face::Ui, m.text, hr.x + 32.0, hr.cy(), "Task lists", pal.text, hr.w - 48.0);
             self.hits.push((Hit::Sec(3), hr));
@@ -2288,7 +2289,7 @@ impl Page {
             if members.is_empty() { continue; }
             let hr = Rect::new(area.x, y, area.w, 32.0);
             let open = self.sections_open[gi];
-            if self.hover == Some(Hit::Sec(gi as u8)) { p.rbox(hr, 6.0, pal.hover); }
+            if self.hover == Some(Hit::Sec(gi as u8)) { p.rbox(hr, tk::RADIUS_CARD, pal.hover); }
             p.icon(if open { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, hr.x + 16.0, hr.cy(), pal.muted);
             p.text(Face::Ui, m.text, hr.x + 32.0, hr.cy(), title, pal.text, hr.w - 48.0);
             self.hits.push((Hit::Sec(gi as u8), hr));
@@ -2302,7 +2303,7 @@ impl Page {
                 let hot = self.hover == Some(Hit::Cal(i));
                 pane::draw_row_fill(p, pal, row, hot, hot && self.pressed == Some(Hit::Cal(i)), false);
                 let tick = Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0);
-                if c.shown { p.rbox(tick, 4.0, c.color); p.icon(icons::CHECK, 12.0, tick.cx(), tick.cy(), on_color(c.color)); } else { p.frame(tick, 4.0, pal.field, c.color); }
+                if c.shown { p.rbox(tick, tk::RADIUS_SM, c.color); p.icon(icons::CHECK, 12.0, tick.cx(), tick.cy(), on_color(c.color)); } else { p.frame(tick, tk::RADIUS_SM, pal.field, c.color); }
                 p.text(Face::Ui, m.text, tick.right() + 8.0, row.cy() - 1.0, &c.name, pal.text, row.right() - tick.right() - 16.0);
                 self.hits.push((Hit::Cal(i), row));
             }
@@ -2332,8 +2333,8 @@ impl Page {
             let wd = upper(&d.format("%a").to_string());
             p.text(Face::Semibold, m.text_label, cell.x + 8.0, cell.y + 14.0, &wd, if today { pal.accent } else { pal.muted }, cell.w - 12.0);
             let dd = Rect::new(cell.x + 4.0, cell.y + 22.0, 34.0, 34.0);
-            if today { p.rbox(dd, 17.0, pal.accent); }
-            p.text_center(if today { Face::Semibold } else { Face::Ui }, 22.0, dd, &d.day().to_string(), if today { pal.on_accent } else { pal.text });
+            if today { p.rbox(dd, dd.h / 2.0, pal.accent); }
+            p.text_center(if today { Face::Semibold } else { Face::Ui }, tk::TEXT_DATE_NUM, dd, &d.day().to_string(), if today { pal.on_accent } else { pal.text });
             self.hits.push((Hit::DayHead(*d), Rect::new(cell.x, cell.y, cell.w, cell.h)));
         }
         // limited hours: the gutter's switch between them and the whole day (Bulwark AllHoursToggle)
@@ -2351,18 +2352,18 @@ impl Page {
         p.fill(Rect::new(ad.x, ad.bottom() - 1.0, ad.w, 1.0), pal.line);
         if lay.expandable {
             // the label at the top, the switch under it (Bulwark: "+N" and a chevron, or one up)
-            p.text_right(Face::Ui, 10.5, ad.x + GUTTER - 8.0, ad.y + 12.0, "all day", pal.muted);
+            p.text_right(Face::Ui, tk::TEXT_TINY, ad.x + GUTTER - 8.0, ad.y + 12.0, "all day", pal.muted);
             let label = if self.allday_open { String::new() } else { format!("+{}", lay.extra_rows) };
-            let w = if label.is_empty() { 22.0 } else { p.measure(Face::Semibold, 10.5, &label) + 24.0 };
+            let w = if label.is_empty() { 22.0 } else { p.measure(Face::Semibold, tk::TEXT_TINY, &label) + 24.0 };
             let r = Rect::new(ad.x + GUTTER - 6.0 - w, ad.bottom() - 26.0, w, 20.0);
             let hot = self.hover == Some(Hit::AllDayToggle);
-            if hot { p.rbox(r, 4.0, pal.hover); }
+            if hot { p.rbox(r, tk::RADIUS_SM, pal.hover); }
             let ink = if hot { pal.text } else { pal.muted };
-            if !label.is_empty() { p.text(Face::Semibold, 10.5, r.x + 5.0, r.cy(), &label, ink, r.w); }
+            if !label.is_empty() { p.text(Face::Semibold, tk::TEXT_TINY, r.x + 5.0, r.cy(), &label, ink, r.w); }
             p.icon(if self.allday_open { icons::UP } else { icons::DOWN }, 11.0, r.right() - 10.0, r.cy(), ink);
             self.hits.push((Hit::AllDayToggle, r));
         } else {
-            p.text_right(Face::Ui, 10.5, ad.x + GUTTER - 8.0, ad.bottom() - 10.0, "all day", pal.muted);
+            p.text_right(Face::Ui, tk::TEXT_TINY, ad.x + GUTTER - 8.0, ad.bottom() - 10.0, "all day", pal.muted);
         }
         for (i, d) in days.iter().enumerate() {
             let cell = Rect::new(x0 + i as f32 * colw, ad.y, colw, ad.h);
@@ -2378,8 +2379,8 @@ impl Page {
             let more = lay.more.get(i).copied().unwrap_or(0);
             if more > 0 {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
-                if self.hover == Some(Hit::AllDayMore(*d)) { p.rbox(r, 4.0, pal.hover); }
-                p.text(Face::Ui, 11.5, r.x + 6.0, r.cy(), &crate::allday::more_label(more), pal.muted, r.w - 8.0);
+                if self.hover == Some(Hit::AllDayMore(*d)) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+                p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 6.0, r.cy(), &crate::allday::more_label(more), pal.muted, r.w - 8.0);
                 self.hits.push((Hit::AllDayMore(*d), r));
             }
         }
@@ -2457,7 +2458,7 @@ impl Page {
                         let hot = live.is_some() || matches!(&self.hover, Some(Hit::Event(i)) | Some(Hit::Resize(i, _)) if *i == o.id);
                         if hot && r.h >= 24.0 {
                             let ink = if self.tinted { pal.muted } else { self.event_ink(pal, self.color_of_occ(o)).1 };
-                            p.rbox(Rect::new((r.cx() - 8.0).round(), r.bottom() - 5.0, 16.0, 2.0), 1.0, ink);
+                            p.rbox(Rect::new((r.cx() - 8.0).round(), r.bottom() - 5.0, 16.0, 2.0), tk::RADIUS_HAIR, ink);
                         }
                     }
                 }
@@ -2467,13 +2468,13 @@ impl Page {
                 let (count, _) = self.hidden_of(*d, before);
                 if count == 0 { continue; }
                 let label = count.to_string();
-                let w = (p.measure(Face::Semibold, 10.5, &label) + 26.0).min(col.w - 6.0);
+                let w = (p.measure(Face::Semibold, tk::TEXT_TINY, &label) + 26.0).min(col.w - 6.0);
                 let y = if before { outer.y + (MARK_H - 18.0) / 2.0 } else { grid.bottom() + (MARK_H - 18.0) / 2.0 };
                 let r = Rect::new((col.cx() - w / 2.0).round(), y, w, 18.0);
                 let hot = self.hover == Some(Hit::Hidden(*d, before));
-                p.rbox(r, 9.0, if hot { pal.hover } else { mix(pal.page, pal.text, 0.08) });
+                p.rbox(r, tk::RADIUS_TILE, if hot { pal.hover } else { mix(pal.page, pal.text, 0.08) });
                 p.icon(if before { icons::UP } else { icons::DOWN }, 12.0, r.x + 12.0, r.cy(), if hot { pal.text } else { pal.muted });
-                p.text(Face::Semibold, 10.5, r.x + 20.0, r.cy(), &label, if hot { pal.text } else { pal.muted }, r.right() - r.x - 22.0);
+                p.text(Face::Semibold, tk::TEXT_TINY, r.x + 20.0, r.cy(), &label, if hot { pal.text } else { pal.muted }, r.right() - r.x - 22.0);
                 self.hits.push((Hit::Hidden(*d, before), r));
             }
             if *d == self.today {
@@ -2481,7 +2482,7 @@ impl Page {
                 if nm >= m0 && nm <= m1 {
                     let y = y_at(nm);
                     p.fill(Rect::new(col.x, y - 1.0, col.w, 2.0), pal.danger);
-                    p.rbox(Rect::new(col.x - 5.0, y - 5.0, 10.0, 10.0), 5.0, pal.danger);
+                    p.rbox(Rect::new(col.x - 5.0, y - 5.0, 10.0, 10.0), tk::RADIUS, pal.danger);
                 }
             }
         }
@@ -2492,7 +2493,7 @@ impl Page {
                     let mins = (to.hour() * 60 + to.minute()) as i64;
                     let (s, e) = if cut { (mins.max(m0), (mins + d.dur.num_minutes()).min(m1).max(mins.max(m0))) } else { (mins, mins + d.dur.num_minutes()) };
                     let r = if d.all_day { Rect::new(col.x + 4.0, ad.y + 3.0, col.w - 8.0, CHIP_H) } else { Rect::new(col.x + 2.0, y_at(s), col.w - 6.0, ((e - s) as f32 / 60.0 * hh - 2.0).max(18.0)) };
-                    p.frame(r, 4.0, mix(pal.page, pal.accent, 0.25), pal.accent);
+                    p.frame(r, tk::RADIUS_SM, mix(pal.page, pal.accent, 0.25), pal.accent);
                 }
             }
         }
@@ -2531,12 +2532,12 @@ impl Page {
         let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == o.id);
         let (bg, ink) = self.event_ink(pal, c);
         if sel { crate::ui::elevation::mid(p, r, 4.0, pal.dark); }
-        p.rbox(r, 4.0, if dragging { mix(pal.page, c, 0.06) } else { bg });
+        p.rbox(r, tk::RADIUS_SM, if dragging { mix(pal.page, c, 0.06) } else { bg });
         if self.tinted {
-            p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, ink);
-            if sel { p.frame(r, 4.0, bg, c); p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, ink); }
+            p.rbox(Rect::new(r.x, r.y, 3.0, r.h), tk::RADIUS_BAR, ink);
+            if sel { p.frame(r, tk::RADIUS_SM, bg, c); p.rbox(Rect::new(r.x, r.y, 3.0, r.h), tk::RADIUS_BAR, ink); }
         } else if sel {
-            p.frame(r, 4.0, bg, mix(c, pal.text, 0.45));
+            p.frame(r, tk::RADIUS_SM, bg, mix(c, pal.text, 0.45));
         }
         let (title_ink, sub_ink) = if self.tinted || dragging { (pal.text, pal.muted) } else { (ink, mix(c, ink, 0.85)) };
         let clip = p.clip(r);
@@ -2577,10 +2578,10 @@ impl Page {
         let style = if month && one_day_timed { self.month_style } else { 0 };
         if style != 0 {
             // no fill: the hover's, the selection's ring
-            if sel { p.frame(r, 4.0, pal.page, c); }
-            else if self.hover == Some(Hit::Event(o.id.clone())) { p.rbox(r, 4.0, pal.hover); }
+            if sel { p.frame(r, tk::RADIUS_SM, pal.page, c); }
+            else if self.hover == Some(Hit::Event(o.id.clone())) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
             let mut x = r.x + 6.0;
-            if style == 2 { p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), 4.0, c); x += 13.0; }
+            if style == 2 { p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c); x += 13.0; }
             // the time where there is room for it (Bulwark @min-[5.5rem])
             if r.w >= 88.0 {
                 let t = self.fmt.time(o.start);
@@ -2593,18 +2594,18 @@ impl Page {
         }
         let (bg, ink) = self.event_ink(pal, c);
         let text_ink = if self.tinted { pal.text } else { ink };
-        p.rbox(r, 4.0, bg);
-        if sel { p.frame(r, 4.0, bg, if self.tinted { c } else { mix(c, pal.text, 0.45) }); }
+        p.rbox(r, tk::RADIUS_SM, bg);
+        if sel { p.frame(r, tk::RADIUS_SM, bg, if self.tinted { c } else { mix(c, pal.text, 0.45) }); }
         let mut x = r.x + 6.0;
         if o.all_day {
-            if self.tinted { p.rbox(Rect::new(r.x, r.y, 3.0, r.h), 1.5, ink); }
+            if self.tinted { p.rbox(Rect::new(r.x, r.y, 3.0, r.h), tk::RADIUS_BAR, ink); }
             x = r.x + 9.0;
             if o.kind == 2 {
                 p.icon(icons::USER, 12.0, x + 6.0, r.cy(), if self.tinted { c } else { ink });
                 x += 18.0;
             }
         } else {
-            if self.tinted { p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), 1.5, c); x += 12.0; }
+            if self.tinted { p.rbox(Rect::new(x, r.cy() - 3.5, 7.0, 7.0), tk::RADIUS_BAR, c); x += 12.0; }
             if self.month_time {
                 let t = self.fmt.time(o.start);
                 x += p.text(Face::Ui, caption, x, r.cy(), &t, if self.tinted { pal.muted } else { mix(c, ink, 0.85) }, r.right() - x) + 5.0;
@@ -2622,7 +2623,7 @@ impl Page {
     fn draw_loading(&mut self, p: &mut Painter, pal: &Palette, body: Rect) {
         use super::skeleton::{bar, fill};
         let c = self.skel.map(|ph| fill(pal, ph));
-        let shape = |p: &mut Painter, r: Rect| if let Some(c) = c { p.rbox(r, 4.0, c); };
+        let shape = |p: &mut Painter, r: Rect| if let Some(c) = c { p.rbox(r, tk::RADIUS_SM, c); };
         let lbar = |p: &mut Painter, x: f32, cy: f32, w: f32, h: f32| if let Some(c) = c { bar(p, c, x, cy, w, h); };
         match self.view {
             View::Day | View::Week => {
@@ -2636,7 +2637,7 @@ impl Page {
                     let col = Rect::new(x0 + i as f32 * colw, body.y, colw, body.h);
                     p.fill(Rect::new(col.x, col.y, 1.0, col.h), pal.line);
                     lbar(p, col.x + 8.0, body.y + 14.0, 28.0, 9.0);
-                    if let Some(c) = c { p.rbox(Rect::new(col.x + 4.0, body.y + 22.0, 34.0, 34.0), 17.0, c); }
+                    if let Some(c) = c { p.rbox(Rect::new(col.x + 4.0, body.y + 22.0, 34.0, 34.0), tk::RADIUS_ROUND_34, c); }
                     let k = (i * 5 + 1) % 3;
                     for j in 0..=k {
                         let y = grid.y + 20.0 + (((i * 3 + j * 5) % 7) as f32) * 54.0 + j as f32 * 70.0;
@@ -2674,7 +2675,7 @@ impl Page {
                     for _ in 0..(1 + i % 2) {
                         let row = Rect::new(body.x + 8.0, y, w - 16.0, 52.0);
                         lbar(p, row.x + 12.0, row.y + 16.0, 70.0, 9.0);
-                        if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 12.0, 10.0, 10.0), 5.0, c); }
+                        if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 12.0, 10.0, 10.0), tk::RADIUS, c); }
                         lbar(p, row.x + 150.0, row.y + 16.0, (row.w - 190.0) * [0.6, 0.45, 0.75][i % 3], 11.0);
                         lbar(p, row.x + 150.0, row.y + 36.0, (row.w - 190.0) * 0.3, 9.0);
                         y += 54.0;
@@ -2684,7 +2685,7 @@ impl Page {
             }
             View::Tasks => {
                 let fr = Rect::new(body.x + 16.0, body.y, (body.w - 32.0).max(0.0), 36.0);
-                p.frame(fr, 6.0, pal.page, pal.line);
+                p.frame(fr, tk::RADIUS_CARD, pal.page, pal.line);
                 let mut y = body.y + 36.0 + 8.0;
                 let mut i = 0;
                 while y < body.bottom() {
@@ -2692,7 +2693,7 @@ impl Page {
                     y += 32.0;
                     for _ in 0..3 {
                         let row = Rect::new(body.x + 8.0, y, body.w - 16.0, 44.0);
-                        if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0), 8.0, c); }
+                        if let Some(c) = c { p.rbox(Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0), tk::RADIUS_POPUP, c); }
                         lbar(p, row.x + 40.0, row.cy(), (row.w - 120.0) * [0.55, 0.4, 0.7][i % 3], 11.0);
                         y += 46.0;
                         i += 1;
@@ -2732,7 +2733,7 @@ impl Page {
             let lw = (p.measure(Face::Ui, m.text_small, &label) + 8.0).max(22.0);
             let dr = Rect::new(cell.x + 4.0, cell.y + 4.0, lw, 22.0);
             let today = d == self.today;
-            if today { p.rbox(dr, 11.0, pal.accent); }
+            if today { p.rbox(dr, dr.h / 2.0, pal.accent); }
             p.text_center(if today { Face::Semibold } else { Face::Ui }, m.text_small, dr, &label, if today { pal.on_accent } else if out { pal.faint } else { pal.text });
             let day = by_day.get(&d).map(Vec::as_slice).unwrap_or_default();
             let avail = cell.h - 8.0 - 24.0;
@@ -2748,8 +2749,8 @@ impl Page {
             if day.len() > k {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, 16.0);
                 let more = format!("{} more", day.len() - k);
-                if self.hover == Some(Hit::More1(d)) { p.rbox(r, 4.0, pal.hover); }
-                p.text(Face::Ui, 11.5, r.x + 6.0, r.cy(), &more, pal.muted, r.w - 8.0);
+                if self.hover == Some(Hit::More1(d)) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+                p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 6.0, r.cy(), &more, pal.muted, r.w - 8.0);
                 self.hits.push((Hit::More1(d), r));
             }
         }
@@ -2795,11 +2796,11 @@ impl Page {
             if row.bottom() < area.y || row.y > area.bottom() { continue; }
             let sel = self.sel.as_deref() == Some(r.id.as_str());
             let hot = self.hover == Some(Hit::Row(r.id.clone()));
-            if sel { p.rbox(row, 5.0, pal.on); } else if hot { p.rbox(row, 5.0, pal.hover); }
+            if sel { p.rbox(row, tk::RADIUS, pal.on); } else if hot { p.rbox(row, tk::RADIUS, pal.hover); }
             if self.ctx_target(&r.id) { p.outline(row.inset(0.5), 5.0, mix(pal.page, pal.accent, 0.6)); }
             p.text(Face::Ui, m.text_small, row.x + 12.0, row.y + 16.0 * scale, &r.time, pal.muted, 92.0);
             let c = self.occ(&r.id).and_then(|o| self.ev_colors.get(&o.base)).copied().unwrap_or([r.color.red(), r.color.green(), r.color.blue()]);
-            p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 17.0 * scale - 5.0, 10.0, 10.0), 5.0, c);
+            p.rbox(Rect::new(row.x + 12.0 + 92.0 + 14.0, row.y + 17.0 * scale - 5.0, 10.0, 10.0), tk::RADIUS, c);
             let tx = row.x + AGENDA_TEXT_X;
             p.text(Face::Semibold, m.text, tx, row.y + 17.0 * scale, &r.title, pal.text, row.right() - tx - 12.0);
             let cal;
@@ -2841,26 +2842,26 @@ impl Page {
                 y += 46.0;
                 if row.bottom() < list.y || row.y > list.bottom() { continue; }
                 let hot = self.hover == Some(Hit::TaskRow(t.id.clone()));
-                if hot { p.rbox(row, 5.0, pal.hover); }
+                if hot { p.rbox(row, tk::RADIUS, pal.hover); }
                 let rad = Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0);
                 let edge = if t.done { pal.accent } else { mix(pal.line, pal.text, 0.35) };
-                if t.done { p.rbox(rad, 8.0, pal.accent); p.icon(icons::CHECK, 11.0, rad.cx(), rad.cy(), pal.on_accent); } else { p.frame(rad, 8.0, pal.field, edge); }
+                if t.done { p.rbox(rad, tk::RADIUS_POPUP, pal.accent); p.icon(icons::CHECK, 11.0, rad.cx(), rad.cy(), pal.on_accent); } else { p.frame(rad, tk::RADIUS_POPUP, pal.field, edge); }
                 self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0, row.h)));
                 let tx = rad.right() + 12.0;
                 let mut right = row.right() - 12.0;
                 if !t.due.is_empty() {
                     let cw = p.measure(Face::Ui, m.text_small, &t.due) + 24.0;
-                    let cr = Rect::new(right - cw, row.cy() - 11.0, cw, 22.0);
+                    let chip = Rect::new(right - cw, row.cy() - 11.0, cw, 22.0);
                     let tone = match t.due_tone { 2 => pal.danger, 1 => pal.warn, _ => pal.muted };
-                    p.frame(cr, 11.0, mix(pal.page, tone, 0.12), mix(pal.page, tone, 0.35));
-                    p.text_center(Face::Ui, m.text_small, cr, &t.due, if t.due_tone == 0 { pal.muted } else { tone });
-                    right = cr.x - 8.0;
+                    p.frame(chip, chip.h / 2.0, mix(pal.page, tone, 0.12), mix(pal.page, tone, 0.35));
+                    p.text_center(Face::Ui, m.text_small, chip, &t.due, if t.due_tone == 0 { pal.muted } else { tone });
+                    right = chip.x - 8.0;
                 }
                 let ink = if t.done { pal.faint } else { pal.text };
                 let ty = if t.notes.is_empty() { row.cy() } else { row.cy() - 8.0 };
                 let tw = p.text(Face::Ui, m.text, tx, ty, &t.title, ink, (right - tx).max(0.0));
                 if t.done { p.fill(Rect::new(tx, ty, tw, 1.0), pal.faint); }
-                if !t.notes.is_empty() { p.text(Face::Ui, 11.5, tx, row.cy() + 9.0, &t.notes, pal.muted, (right - tx).max(0.0)); }
+                if !t.notes.is_empty() { p.text(Face::Ui, tk::TEXT_CAPTION, tx, row.cy() + 9.0, &t.notes, pal.muted, (right - tx).max(0.0)); }
                 self.hits.push((Hit::TaskRow(t.id.clone()), row));
             }
         }
@@ -2902,7 +2903,7 @@ impl Page {
         line(p, icons::CLOCK, &d.when, &mut y);
         line(p, icons::RELOAD, &d.repeat, &mut y);
         line(p, icons::INFO, &d.location, &mut y);
-        p.rbox(Rect::new(r.x + 20.0, y + 6.0, 8.0, 8.0), 4.0, d.color);
+        p.rbox(Rect::new(r.x + 20.0, y + 6.0, 8.0, 8.0), tk::RADIUS_SM, d.color);
         p.text(Face::Ui, m.text, r.x + 44.0, y + 10.0, &d.calendar, pal.text, r.w - 64.0);
         y += 32.0;
         if let Some(st) = d.rsvp.clone() {
@@ -2919,12 +2920,12 @@ impl Page {
                 if y + 24.0 > r.bottom() { break; }
                 let person = name.strip_suffix(" (you)").or_else(|| name.strip_suffix(" (organiser)")).unwrap_or(name);
                 super::list::draw_tile(p, cols, Rect::new(r.x + 16.0, y, 24.0, 24.0), person, &crate::app::initials(person));
-                let sw = p.measure(Face::Ui, 11.5, status) + 16.0;
+                let sw = p.measure(Face::Ui, tk::TEXT_CAPTION, status) + 16.0;
                 p.text(Face::Ui, m.text, r.x + 48.0, y + 12.0, name, pal.text, r.w - 48.0 - sw - 24.0);
-                let cr = Rect::new(r.right() - 16.0 - sw, y + 2.0, sw, 20.0);
-                let ink = match tone { 1 => [0x2e, 0x8b, 0x57], 2 => pal.muted, _ => pal.muted };
-                p.frame(cr, 10.0, mix(pal.page, ink, 0.12), mix(pal.page, ink, 0.3));
-                p.text_center(Face::Ui, 11.5, cr, status, ink);
+                let chip = Rect::new(r.right() - 16.0 - sw, y + 2.0, sw, 20.0);
+                let ink = match tone { 1 => tk::SUCCESS, 2 => pal.muted, _ => pal.muted };
+                p.frame(chip, tk::RADIUS_CHIP, mix(pal.page, ink, 0.12), mix(pal.page, ink, 0.3));
+                p.text_center(Face::Ui, tk::TEXT_CAPTION, chip, status, ink);
                 y += 32.0;
             }
         }
