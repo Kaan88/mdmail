@@ -25,6 +25,7 @@ pub const RADIUS_CHIP: f32 = 10.0;
 pub const RADIUS_BAR: f32 = 1.5;
 /// A two px rule, and the circle of a 34 px date disc.
 pub const RADIUS_HAIR: f32 = 1.0;
+pub const RADIUS_DOT: f32 = 3.5;
 pub const RADIUS_ROUND_34: f32 = 17.0;
 
 /// Type sizes. One page title, one dialog title.
@@ -97,6 +98,7 @@ mod tests {
     /// The swept page files, and the one allowed exception list: (file, text on the line).
     const SWEPT: &[&str] = &[
         "calendar_page.rs", "calendar_editor.rs", "cal_dialogs.rs", "calendar_dropdown.rs",
+        "admin_page.rs",
     ];
     /// Justified exceptions: a colour that is data, not design (an event colour mixes, the
     /// toolkit takes a literal icon-button radius).
