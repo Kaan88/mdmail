@@ -160,6 +160,11 @@ impl Shell {
         self.contacts_refresh();
     }
 
+    /// Reads the contacts from the server again when they were read (or are being read) before.
+    pub(super) fn contacts_reload_if_open(&mut self) {
+        if self.contacts.loaded || self.contacts.loading { self.contacts_load(true); }
+    }
+
     /// The page reads the held contacts again.
     fn contacts_refresh(&mut self) {
         let note = if self.contacts.none {

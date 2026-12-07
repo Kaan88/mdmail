@@ -1504,7 +1504,7 @@ impl Shell {
                 self.dismiss_writing();
                 if self.park(cx) {
                     self.open_settings(cx);
-                    if let Some(page) = self.settings_page.as_mut() { page.open_id("ai"); }
+                    if let Some(page) = self.settings_page.as_mut() { page.open_id(crate::settings::page::AI); }
                 }
             }
             writing::Action::Start(job) => popup.start(job),
@@ -1614,7 +1614,7 @@ impl Shell {
             composer::FROM_EDIT_IDS => {
                 // the composer stays (its draft is kept); the Account page lists the identities
                 self.open_settings(cx);
-                if let Some(pg) = self.settings_page.as_mut() { pg.open_id("account"); }
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::settings::page::ACCOUNT); }
             }
             _ => if let Some(m) = composer::masked_of(i) {
                 if let (Some((_, e)), Some(k)) = (self.masked_addresses().get(m).cloned(), self.composer.as_mut()) {

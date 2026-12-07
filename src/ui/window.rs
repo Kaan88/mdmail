@@ -744,7 +744,7 @@ impl Shell {
     fn install_sender_identities(&mut self, cx: &mut Cx<'_, Msg>, client: &jmap::Client, ids: &[Value]) {
         crate::set_identities(client, ids);
         self.compose_identities_changed(ids);
-        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), "account" | "composing")) { page.load(); }
+        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::COMPOSING)) { page.load(); }
         cx.request_redraw_all();
     }
 
@@ -4687,7 +4687,7 @@ impl App for Shell {
             crate::settings_sync::init(&prefs.prefs, Box::new(|| {
                 post::hop(|shell, cx| {
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), "account" | "backup")) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::BACKUP)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));
@@ -4700,7 +4700,7 @@ impl App for Shell {
                     }
                     shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == "backup" || (history_changed && page.tab_id() == "ai")) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || (history_changed && page.tab_id() == crate::settings::page::AI)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));

@@ -428,7 +428,7 @@ impl Shell {
             "shortcuts" => self.sheet_open(cx),
             "a11y" => {
                 self.go_view(cx, RailItem::Settings);
-                if let Some(p) = self.settings_page.as_mut() { p.open_id("accessibility"); }
+                if let Some(p) = self.settings_page.as_mut() { p.open_id(crate::settings::page::ACCESSIBILITY); }
             }
             "sign-out" => self.menu_chose(cx, Pick::Acct(Acct::SignOut)),
             _ => {}

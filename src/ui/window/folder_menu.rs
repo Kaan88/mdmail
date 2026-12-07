@@ -68,6 +68,8 @@ pub enum Ask {
     LoseSettings { login: crate::oauth::LoginId, count: usize },
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
+    A11yReset,
+    SettingsImport,
     ClaudeExecutable(String),
     OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
@@ -646,6 +648,10 @@ impl Shell {
                 format!("{path}\nThe test sends a short prompt. mdmail remembers approval for this program until it changes."), "Run executable"),
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
+            Ask::A11yReset => ("Reset accessibility settings?".into(),
+                "The settings on the Accessibility page return to their defaults. Text size, conversation view, delete and archive confirmations and Do not disturb are not changed.".into(), "Reset"),
+            Ask::SettingsImport => ("Import settings?".into(),
+                "The settings in the file are added to yours: each one in the file replaces the same setting here, and the settings it does not name stay as they are.".into(), "Choose file"),
             Ask::OpenLink(url) => {
                 let body = if let Some(mail) = crate::mailto::parse(url) {
                     mail.to.first().map_or_else(|| "Open a new draft in the current account.".into(), |to| format!("Open a new draft addressed to {to}."))
@@ -798,6 +804,8 @@ impl Shell {
             Ask::LoseSettings { login, .. } => self.finish_remove_login(cx, &login),
             Ask::SettingsDelete { key, epoch, rule_state, .. } => self.settings_delete(cx, &key, epoch, rule_state),
             Ask::SettingsReset => self.settings_reset(cx),
+            Ask::A11yReset => self.a11y_reset(cx),
+            Ask::SettingsImport => self.settings_import(cx),
             Ask::ClaudeExecutable(_) => {}
             Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
