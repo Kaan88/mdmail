@@ -481,16 +481,15 @@ pub fn blocked_images(html: &str) -> std::borrow::Cow<'_, str> {
         // happens to contain ` alt=` or ` src=` is left alone; the alt text becomes a new, escaped
         // aria-label (the engine would draw it beside its glyph)
         out.push_str("<img data-blocked=\"1\"");
-        if let Some(alt) = attrs.iter().find(|a| a.name == "alt") {
-            let l = alt.value(html).replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
-            out.push_str(&format!(" role=\"img\" aria-label=\"{l}\""));
-        }
         let mut cur = i + 4;
         for a in &attrs {
             out.push_str(&html[cur..a.start]);
             cur = a.end;
             match a.name.as_str() {
-                "alt" => {}
+                "alt" => {
+                    let l = a.value(html).replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+                    out.push_str(&format!("role=\"img\" aria-label=\"{l}\""));
+                }
                 "src" | "srcset" => { out.push_str("data-blocked-"); out.push_str(&html[a.start..a.end]); }
                 _ => out.push_str(&html[a.start..a.end]),
             }
@@ -1320,6 +1319,7 @@ mod blocked_image_tests {
         let h = "<img src=\"http://e.x/a.png\" alt='x\" onerror=\"y'>";
         let o = blocked_images(h);
         assert!(o.contains("aria-label=\"x&quot; onerror=&quot;y\""), "{o}");
+        assert!(o.contains("<img data-blocked=\"1\" data-blocked-src=\"http://e.x/a.png\" role=\"img\""), "the label sits where alt was: {o}");
         // a name without a value and an alt-less picture
         assert!(blocked_images("<img src=http://e.x/a.png>").contains("data-blocked-src=http://e.x/a.png"));
     }

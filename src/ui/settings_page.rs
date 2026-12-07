@@ -456,7 +456,7 @@ pub struct Page {
     /// stashed, the form emptied): the page's rows are read again when a page shows.
     list_wiped: bool,
     /// The last draw was one pane wide: narrowing from two panes starts at the list.
-    drew_single: bool,
+    drew_single: Option<bool>,
     /// The Back button over a page when one pane wide (after a draw).
     back: Rect,
     /// The page's title, drawn at the top left.
@@ -508,7 +508,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: false, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
@@ -1461,7 +1461,18 @@ impl Page {
         self.key_with_repeat(key, mods, typed, false)
     }
 
+    /// One pane wide with the list showing: no page is on screen, so its rows get no key or
+    /// pointer (a background read may have filled the form again).
+    fn in_list(&self) -> bool { self.single && self.back_list }
+
     pub fn key_with_repeat(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Act {
+        if self.in_list() {
+            // Enter or Down from the search field (the window sends Tab): the first page shown
+            return match (key, self.shown.first().copied()) {
+                (KeyName::Tab | KeyName::Enter | KeyName::Down, Some(i)) if !repeat && !self.lines.is_some() => { self.open(i); Act::Redraw }
+                _ => Act::Unused,
+            };
+        }
         // Escape while a button is held only lets go of it
         if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
         if self.lines.is_some() {
@@ -1532,6 +1543,7 @@ impl Page {
         if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
         // a page in the list and the AI page's Save act on release over the one the press was on
         if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
+        if self.in_list() { return Act::None; }
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y) {
             self.press.arm(Some(SetHit::AiSave));
@@ -1557,7 +1569,7 @@ impl Page {
             let at = self.button_at(x, y);
             return match self.press.release(at) { Some(h) => self.button_act(h), None => Act::Redraw };
         }
-        if self.lines.is_some() { return Act::None; }
+        if self.lines.is_some() || self.in_list() { return Act::None; }
         let o = match ptr {
             Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
             None => self.form.release(x, y),
@@ -1797,8 +1809,10 @@ impl Page {
     /// wide, the list fills `area` or a page does, under a Back button.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics, caret_on: bool, anim: &mut Animator) {
         p.fill(area, pal.page);
-        if self.single && !self.drew_single { self.back_list = true; }
-        self.drew_single = self.single;
+        // narrowing from two panes starts at the list; a page opened for the first time while
+        // narrow (a deep link) stays what it opened
+        if self.single && self.drew_single == Some(false) { self.back_list = true; }
+        self.drew_single = Some(self.single);
         if self.single {
             if self.back_list {
                 self.draw_list(p, pal, area, m.text, m.radius, caret_on, anim);
@@ -2533,6 +2547,43 @@ mod tests {
         p.single = false;
         paint(&mut p);
         assert!(!p.form.rows().is_empty());
+    }
+
+    /// A page opened by name while the window is narrow (a deep link) shows that page, and with
+    /// the list showing the page's rows take no keys: Enter from the search opens the first page.
+    #[test]
+    fn narrow_deep_links_open_their_page_and_the_list_takes_no_row_keys() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut anim = Animator::new();
+        let area = Rect::new(0.0, 0.0, 472.0, 440.0);
+        let mut paint = |p: &mut Page| {
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.draw(&mut pt, &mdshared_ui::theme::LIGHT, area, &crate::ui::metrics::Metrics::DEFAULT, true, &mut anim);
+        };
+        let mut p = Page::new(false, settings::Account::default());
+        p.single = true;
+        assert!(p.open_id("privacy"));
+        paint(&mut p);
+        assert_eq!(p.tab_id(), "privacy");
+        assert!(p.back.w > 0.0 && !p.form.rows().is_empty(), "the page, not the list");
+        // the list: a background read refills the form, yet no key or press reaches a row
+        p.show_list();
+        paint(&mut p);
+        p.load();
+        assert!(p.in_list());
+        assert_eq!(p.key(&KeyName::Char('a'), Mods::default(), Some("a")), Act::Unused);
+        assert!(p.form.focus_id().is_none() && p.pending.is_none(), "no hidden row took the key");
+        let _ = p.press(1.0, 1.0, Mods::default(), 1);
+        p.release(1.0, 1.0);
+        assert!(p.form.focus_id().is_none());
+        // Enter from the search (the window sends Tab) opens the first page the search shows
+        p.search("privacy");
+        let first = p.shown()[0];
+        assert!(matches!(p.key(&KeyName::Tab, Mods::default(), None), Act::Redraw));
+        paint(&mut p);
+        assert_eq!(p.tab, first);
+        assert!(p.back.w > 0.0, "the page shows under Back");
     }
 
     #[test]
