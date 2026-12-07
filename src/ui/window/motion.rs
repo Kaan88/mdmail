@@ -329,6 +329,12 @@ impl Shell {
             // with (the first load) waits for `SHOW_AFTER`
             if self.fx.last.as_ref().is_some_and(|l| l.list >= 2) { self.fx.list_since = now.checked_sub(skeleton::SHOW_AFTER); }
         }
+        // likewise a reader that showed a message a moment ago (another message not yet loaded)
+        // gets its skeleton at once, so no blank body sits where the old message was
+        if reader_on && self.fx.reader_since.is_none() {
+            let was = self.fx.last.as_ref().is_some_and(|l| l.reader.0 == 2 && l.reader.1 != self.reader.guard.current().map(String::from));
+            if was { self.fx.reader_since = now.checked_sub(skeleton::SHOW_AFTER); }
+        }
         let forced = self.forced == states::Forced::Loading;
         let due = |since: &mut Option<Instant>, on: bool, anim: &mut mdshared_ui::anim::Animator| -> bool {
             if !on { *since = None; return false; }
@@ -444,8 +450,18 @@ impl Shell {
         if last == keys { return; }
         let (list_shown, reader_shown) = (self.list_shown(), self.reader_shown());
         let (w, h) = cx.size();
-        // a popup or dialog coming or going: a menu's own rectangle, or the whole window
-        if last.overlay != keys.overlay {
+        // content swaps in this frame (another view or layout, folder, rows, message): nothing
+        // is blended over it, and a hover blend or the head's would ghost the old pixels
+        let moved = last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view || last.admin_page != keys.admin_page;
+        let scrolled = last.scroll != keys.scroll;
+        let swapped = moved
+            || (list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled)))
+            || (reader_shown && last.reader != keys.reader);
+        if swapped { self.fx.popup.cancel(cx.anim()); }
+        // a popup or dialog coming or going: a menu's own rectangle, or the whole window (not in
+        // the frame its action swaps the content, a palette pick or a search submit: the dialog
+        // leaves with the old content and would fade over the new one)
+        if last.overlay != keys.overlay && !swapped {
             let menu_only = !keys.overlay.0 && !last.overlay.0 && !keys.overlay.1 && !last.overlay.1;
             let r = match (menu_only, menu_now.or(menu_before)) {
                 (true, Some(m)) => inflate(fx::union(m, menu_before.unwrap_or(m)), 14.0),
@@ -458,13 +474,6 @@ impl Shell {
             let over_page = self.over_live_page(r) || self.over_card_page(r);
             if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
-        // content swaps in this frame (another view or layout, folder, rows, message): nothing
-        // is blended over it, and a hover blend or the head's would ghost the old pixels
-        let moved = last.view != keys.view || last.layout != keys.layout || last.cal_view != keys.cal_view || last.admin_page != keys.admin_page;
-        let scrolled = last.scroll != keys.scroll;
-        let swapped = moved
-            || (list_shown && (last.list != keys.list || (last.ids != keys.ids && !scrolled)))
-            || (reader_shown && last.reader != keys.reader);
         if swapped || scrolled {
             // scrolled pixels are new ones too: a running blend would ghost the old rows over them
             for s in self.fx.hover.iter_mut() { s.cancel(cx.anim()); }

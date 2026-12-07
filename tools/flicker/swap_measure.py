@@ -7,7 +7,7 @@ step-N what` opens a step that runs to the next mark. For every step it reports 
 window drew, the first frame's delay after the input, the frames that changed more than 0.5% of the window (a swap is one; a
 glide of a 3 px indicator is not), and the MIXED frames: a frame that differs from the picture before the step and from the
 picture the step settled on by more than `--min` of the window's pixels. A swap in one frame has
-none; a cross-fade has one per frame of the fade. The `idle-start` mark's tail (after 0.6 s) must
+none; a cross-fade has one per frame of the fade. A `rec mark gap` ends the step before it (set-up that is not measured). The `idle-start` mark's tail (after 0.6 s) must
 have no frames at all.
 """
 import argparse, csv, json
@@ -38,6 +38,7 @@ tot_mixed = 0
 for k, (q, what) in enumerate(marks):
     q1 = marks[k + 1][0] if k + 1 < len(marks) else end
     idx = [i for i, f in enumerate(fr) if q <= int(f["qpc"]) < q1]
+    if what == "gap": continue
     if what == "idle-start":
         tail = [i for i in idx if ms(q, int(fr[i]["qpc"])) > 600]
         rows.append(f"| idle tail (after 0.6 s) | {len(tail)} | | | | |")

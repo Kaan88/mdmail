@@ -490,6 +490,17 @@ def case_swap(r):
         r.s("click 26 60"); time.sleep(0.04)
         r.s("cal open"); time.sleep(0.04)
         r.s("click 26 60"); time.sleep(1.0)
+        # a palette pick whose action swaps the content in the frame the palette leaves
+        # (go to a folder: a dialog closing and the view/folder changing together)
+        r.s("rec mark gap")   # ends the step above: what follows is set-up, not measured
+        r.s("palette"); time.sleep(0.7)
+        r.s("type Archive"); time.sleep(0.6)
+        step("palette-folder-from-mail", "key enter")
+        step("view-calendar-2", "cal open")
+        r.s("rec mark gap")
+        r.s("palette"); time.sleep(0.7)
+        r.s("type Sent"); time.sleep(0.6)
+        step("palette-folder-from-calendar", "key enter")
         r.s("rec mark idle-start")
         time.sleep(2.5)
     r.record("swap", swaps)
