@@ -375,7 +375,7 @@ impl Shell {
         match &c {
             BodyCmd::Copy => {
                 let note = if hit.cut { Some(format!("Copied the first {} characters of the selection.", bm::MAX_SEL)) } else { None };
-                self.body_copy(&hit.selection, note);
+                self.body_copy(&hit.raw, note);
             }
             BodyCmd::ReplyQuote => {
                 let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".into(); return cx.request_redraw_all() };

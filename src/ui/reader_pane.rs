@@ -273,7 +273,7 @@ pub struct CardBody {
     pub atts: Vec<AttRow>,
     pub text: SelectableText,
     lines: Vec<Line>,
-    lines_for: Option<(u32, usize)>,
+    lines_for: Option<LayoutKey>,
     quote_full: String,
     quote_at: Option<usize>,
     pub quote_open: bool,
@@ -460,6 +460,17 @@ impl ToolbarAt {
     pub fn setting(self) -> &'static str { match self { ToolbarAt::Top => "top", ToolbarAt::BelowSubject => "below-subject" } }
 }
 
+/// What a text layout (and so the selection's geometry) was made for: a change of any of these
+/// lays the text out again, so a selection never uses lines of another size, face or scale.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct LayoutKey { scale: u32, width: u32, mono: bool, size: u32, len: usize }
+
+impl LayoutKey {
+    pub(super) fn new(scale: f32, width: f32, face: Face, size: f32, len: usize) -> LayoutKey {
+        LayoutKey { scale: scale.to_bits(), width: width.to_bits(), mono: face == Face::Mono, size: size.to_bits(), len }
+    }
+}
+
 /// Where the parts went in the last frame drawn (events hit-test against it).
 #[derive(Clone, Debug, Default)]
 struct Geo {
@@ -477,7 +488,7 @@ struct Geo {
     lines: Vec<Line>,
     /// The width and text the lines were made for (a long body is laid out once, not every
     /// frame: the toolkit caches the shaping, but the lines' stops are one per char).
-    lines_for: Option<(u32, usize)>,
+    lines_for: Option<LayoutKey>,
     /// Each line of the conversation: its first card, its top and the bottom of its header
     /// (content px), and the content's height.
     cards: Vec<(usize, f32, f32, f32)>,
@@ -913,6 +924,17 @@ impl Reader {
             Some(b) => &mut b.text,
             None => &mut self.body,
         }
+    }
+
+    /// Shift with an arrow, Home or End while text is selected: the selection grows or shrinks
+    /// from its caret (the toolkit's keys). True: the key was taken (nothing is selected: false,
+    /// and the key scrolls as before).
+    pub fn refine_selection(&mut self, name: &mdshared_ui::keys::KeyName, mods: mdshared_ui::keys::Mods) -> bool {
+        use mdshared_ui::keys::KeyName as K;
+        let refining = mods.shift && !mods.alt && matches!(name, K::Left | K::Right | K::Up | K::Down | K::Home | K::End);
+        if self.html || !refining || !self.selection_text().has_selection() { return false; }
+        self.selection_text().key(name, mods);
+        true
     }
 
     /// The wheel scrolls the pane; a held card lets go.
@@ -1728,7 +1750,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 if rd.body.text().is_empty() {
                     p.text(Face::Ui, m.text, body_x, body_y + 10.0, "This message has no text.", pal.muted, body_w);
                 } else {
-                    let key = (body_w.to_bits(), rd.body.text().len());
+                    let key = LayoutKey::new(p.scale, body_w, face, m.text_body, rd.body.text().len());
                     if rd.geo.lines_for != Some(key) {
                         rd.geo.lines = seltext::lines(p, &pal, body_w, face, m.text_body, &rd.body);
                         rd.body.set_lines(&rd.geo.lines);
@@ -2127,7 +2149,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
         Shown::Ready => {
             super::selection::draw_reader_text(p, &pal, body_r, Face::Ui, m.text_body, &b.text,
                 g.focused && rd.sel_card.as_deref() == Some(id.as_str()), g.senders.high_contrast);
-            let key = (g.bw.to_bits(), b.text.text().len());
+            let key = LayoutKey::new(p.scale, g.bw, Face::Ui, m.text_body, b.text.text().len());
             if b.lines_for != Some(key) {
                 b.lines = seltext::lines(p, &pal, g.bw, Face::Ui, m.text_body, &b.text);
                 b.text.set_lines(&b.lines);
@@ -2410,6 +2432,46 @@ mod tests {
         let only = "<div class=\"gmail_quote\"><blockquote type=\"cite\">q</blockquote></div>";
         assert_eq!(fold_html(only), only);
         assert_eq!(fold_html("<p>plain</p>"), "<p>plain</p>");
+    }
+
+    /// A typography change (text size, face, scale, width) is another layout: a selection never
+    /// reuses lines made for the old one; the same inputs are the same layout.
+    #[test]
+    fn a_layout_key_follows_size_face_scale_and_width() {
+        use super::*;
+        let k = |scale, w, face, size, len| LayoutKey::new(scale, w, face, size, len);
+        let base = k(1.0, 500.0, Face::Ui, 14.0, 90);
+        assert_eq!(base, k(1.0, 500.0, Face::Ui, 14.0, 90));
+        assert_ne!(base, k(1.0, 500.0, Face::Ui, 28.0, 90), "text size 200 %");
+        assert_ne!(base, k(1.0, 500.0, Face::Mono, 14.0, 90));
+        assert_ne!(base, k(1.5, 500.0, Face::Ui, 14.0, 90));
+        assert_ne!(base, k(1.0, 499.0, Face::Ui, 14.0, 90));
+        assert_ne!(base, k(1.0, 500.0, Face::Ui, 14.0, 91));
+    }
+
+    /// Shift with an arrow, Home or End refines a selection that exists; without one, or without
+    /// Shift, the key is left to scroll.
+    #[test]
+    fn shift_keys_refine_an_existing_selection() {
+        use super::*;
+        use mdshared_ui::keys::{KeyName, Mods};
+        let mut rd = Reader::new();
+        rd.body.set_text("one two\nthree");
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert!(!rd.refine_selection(&KeyName::Right, shift), "nothing selected: the key scrolls");
+        rd.body.select_all();
+        assert_eq!(rd.body.selected_text(), "one two\nthree");
+        assert!(!rd.refine_selection(&KeyName::Left, Mods::default()), "no Shift: the key scrolls");
+        assert!(!rd.refine_selection(&KeyName::PageDown, shift));
+        assert!(rd.refine_selection(&KeyName::Left, shift));
+        assert_eq!(rd.body.selected_text(), "one two\nthre");
+        assert!(rd.refine_selection(&KeyName::Home, shift));
+        assert_eq!(rd.body.selected_text(), "one two\n");
+        assert!(rd.refine_selection(&KeyName::End, shift));
+        assert!(rd.body.has_selection());
+        // from an HTML message the page owns the selection
+        rd.html = true;
+        assert!(!rd.refine_selection(&KeyName::Left, shift));
     }
 
     #[test]

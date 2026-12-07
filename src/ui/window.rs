@@ -3121,6 +3121,7 @@ impl Shell {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
             return;
         }
+        if self.reader.refine_selection(name, mods) { return cx.request_redraw_all(); }
         // a conversation's keys: the next / previous card, expand or collapse, all (`window/thread_web.rs`)
         if self.conv_key(cx, name, mods) { return; }
         // the action keys answer or act on the card the ring is on
