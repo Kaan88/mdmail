@@ -114,7 +114,10 @@ impl Shell {
                         if !sh.is_live(&c) { return; }
                         // the window's connection state: a cached page behind a failed refresh
                         // stays, marked stale; a first page that failed shows the error pane
-                        match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_failed(cx, e, true) }
+                        // (only for the list still open: a late answer for one left says nothing of it)
+                        if mail::list_generation() == load.generation {
+                            match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_failed(cx, e, true) }
+                        }
                         if shown {
                             if mail::list_refreshed(&c, load.generation, res) { sh.list_changed(cx); }
                         } else if mail::list_loaded(&c, load.generation, res).is_some() {

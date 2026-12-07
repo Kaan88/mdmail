@@ -1862,6 +1862,16 @@ pub enum SyncStart {
 
 pub struct SyncJob { filter: Value, states: SyncStates, generation: u64, seq: u64, removals: u64, collapse: bool, loaded: Vec<Value> }
 
+impl SyncJob {
+    /// The list this sync was begun for (`list_generation`).
+    pub fn generation(&self) -> u64 { self.generation }
+}
+
+impl ReloadJob {
+    /// The list this reload was begun for (`list_generation`).
+    pub fn generation(&self) -> u64 { self.generation }
+}
+
 /// Bring the loaded list up to date (after push or an action): only what changed
 /// (Email/queryChanges, Email/changes, Thread/changes) when the states allow it, else a reload.
 /// UI thread.

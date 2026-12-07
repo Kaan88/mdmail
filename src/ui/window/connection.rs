@@ -12,11 +12,13 @@ impl Shell {
     /// A mail load was answered (`list`: the list's own, which alone clears the list's failure).
     pub(super) fn conn_answered(&mut self, cx: &mut Cx<'_, Msg>, list: bool) {
         if self.conn.answered(list) { cx.request_redraw_all(); }
+        crate::app::LINK_DOWN.store(self.conn.down(), std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A mail load failed with `e`: the bar, and the pane or the stale strip.
     pub(super) fn conn_failed(&mut self, cx: &mut Cx<'_, Msg>, e: &str, list: bool) {
         if self.conn.failed(e, list) { cx.request_redraw_all(); }
+        crate::app::LINK_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A background read (the folders, a reload, a sync) failed with `e`: down only when the
@@ -54,6 +56,8 @@ impl Shell {
     /// the list are asked for again and the bar says "Trying again..." until they land; the
     /// forced picture goes.
     pub(super) fn retry_now(&mut self, cx: &mut Cx<'_, Msg>) {
+        // one retry at a time: F5 and Retry wait for the one out
+        if self.conn.trying() { return; }
         self.forced = states::Forced::Off;
         self.retry_btns.clear();
         self.conn.retry();
@@ -87,13 +91,21 @@ impl Shell {
         }
     }
 
-    /// The push stream opened (`None`) or dropped with an error. Opened while down: everything
-    /// is asked for again. Dropped for want of a connection while up: the folders are asked for,
-    /// and their answer decides (a stream can drop while the server answers).
-    pub(super) fn push_link(&mut self, cx: &mut Cx<'_, Msg>, err: Option<String>) {
-        match err {
-            None if self.conn.phase() == Phase::Offline => self.retry_now(cx),
-            Some(e) if !self.conn.down() && crate::writeq::unreachable(&e) => self.reload_folders_from(false),
+    /// What the push stream said (`app::Link`). Opened (or a change) while down: "Trying
+    /// again..." and the loads the push brings settle it. A ping while down: the server answers
+    /// again after a blip the stream outlived, so a retry (at most one per ping, none while one
+    /// is out). Dropped for want of a connection while up: the folders are asked for, and their
+    /// answer decides (a stream can drop while the server answers).
+    pub(super) fn push_link(&mut self, cx: &mut Cx<'_, Msg>, link: crate::app::Link) {
+        use crate::app::Link;
+        match link {
+            Link::Open if self.conn.phase() == Phase::Offline => {
+                self.conn.retry();
+                self.status = "Trying again\u{2026}".into();
+                cx.request_redraw_all();
+            }
+            Link::Alive if self.conn.phase() == Phase::Offline => self.retry_now(cx),
+            Link::Lost(e) if !self.conn.down() && crate::writeq::unreachable(&e) => self.reload_folders_from(false),
             _ => {}
         }
     }
@@ -106,7 +118,7 @@ impl Shell {
         let retry = states::offline_bar(p, &pal, &m, bar, self.conn.trying(), unreachable);
         let host = self.conn_host();
         let area = Rect::new(f.content.x, bar.bottom(), f.content.w, f.content.bottom() - bar.bottom());
-        let details = if self.conn.down() { self.conn.details(&host) } else { vec![format!("https://{host}"), crate::jmap::SIMULATED_OFFLINE.to_string(), "1 failed attempt; no answer yet this session".into()] };
+        let details = if self.conn.down() { self.conn.details(&host) } else { vec![format!("https://{host}"), "Could not connect to the server (sample: the automation's state error).".into(), "1 failed attempt; no answer yet this session".into()] };
         let again = states::error_pane(p, &pal, &m, area, &host, unreachable, !self.conn.trying(), &details);
         self.retry_btns = retry.into_iter().chain(again).collect();
     }
@@ -127,7 +139,8 @@ impl Shell {
             let label = "Retry now";
             let lw = p.measure(Face::Semibold, m.text_small, label);
             let r = Rect::new(row.right() - 14.0 - lw, row.y, lw, row.h);
-            p.text(Face::Ui, m.text_small, x, row.cy(), "Not connected: may be out of date.", pal.warn, (r.x - x - 12.0).max(0.0));
+            let say = if self.conn.unreachable() { "Not connected: may be out of date." } else { "Couldn\u{2019}t refresh: may be out of date." };
+            p.text(Face::Ui, m.text_small, x, row.cy(), say, pal.warn, (r.x - x - 12.0).max(0.0));
             let part = list_head::HeadPart::Retry;
             p.text(Face::Semibold, m.text_small, r.x, r.cy(), label, pal.accent, lw + 1.0);
             if self.hover == Some(Target::ListHead(part)) { p.fill(Rect::new(r.x, r.cy() + 7.0, lw, 1.0), pal.accent); }

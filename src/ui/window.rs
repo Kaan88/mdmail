@@ -1490,9 +1490,9 @@ impl Shell {
             });
         }, move || {
             post::hop(move |sh, cx| sh.push_rejected(cx, &c));
-        }, move |err| {
+        }, move |link| {
             let Some(source) = linked.upgrade() else { return };
-            post::hop(move |sh, cx| { if sh.is_live(&source) { sh.push_link(cx, err); } });
+            post::hop(move |sh, cx| { if sh.is_live(&source) { sh.push_link(cx, link); } });
         });
         self.stop_runners();
         self.start_runners(cx);
@@ -1664,7 +1664,7 @@ impl Shell {
                         // the open conversation follows (a reply sent elsewhere, a message gone),
                         // fetched again only when the delta touches it
                         let touched = match &res { Ok(Some(d)) => sh.conv_touched(d), _ => true };
-                        match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) }
+                        if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
                         let (full, again) = mail::sync_landed(&c, job, res);
                         sh.list_changed(cx);
                         if touched { sh.conv_refresh(cx); }
@@ -1685,7 +1685,7 @@ impl Shell {
             let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) }
+                if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
                 mail::reload_landed(&c, &job, res);
                 sh.list_changed(cx);
             });
@@ -1707,7 +1707,7 @@ impl Shell {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.writes_stale.landed(res.is_ok());
-                match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) }
+                if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
                 mail::reload_landed(&c, &job, res);
                 sh.list_changed(cx);
             });
@@ -2387,23 +2387,24 @@ impl Shell {
         if let Some(t) = self.toast_at(x, y) { return Some(t); }
         // the mail view's own buttons: only while that view is what is drawn
         let mail = self.view == RailItem::Mail && !self.signed_out();
-        if mail && self.conn_pane() {
-            return self.retry_btns.iter().any(|r| r.contains(x, y)).then_some(Target::RetryNow);
-        }
-        if mail && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
+        // the error pane: its buttons; the rail, sidebar and the rest stay live, the list and
+        // reader under it are not there (their last geometry is stale)
+        let pane = mail && self.conn_pane();
+        if pane && self.retry_btns.iter().any(|r| r.contains(x, y)) { return Some(Target::RetryNow); }
+        if mail && !pane && self.list_shown() && self.empty_btn.is_some_and(|r| r.contains(x, y)) { return Some(Target::EmptyAction); }
         // signed out: the form is all there is under the title row
         if self.signed_out() { return self.signin.part_at(x, y).map(Target::Sign); }
         if !self.auto_sidebar() && self.side.hit(layout::body(w, cx.size().1, &self.m), Axis::Horizontal, x, y) { return Some(Target::SideGrip); }
-        if mail && !self.list_only() && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
-        if let Some(bar) = self.reader_drawer_bar(&f).filter(|bar| bar.contains(x, y)) {
+        if mail && !pane && !self.list_only() && self.list.hit(f.mail_area(), Axis::Horizontal, x, y) { return Some(Target::ListGrip); }
+        if let Some(bar) = self.reader_drawer_bar(&f).filter(|bar| !pane && bar.contains(x, y)) {
             if rp::assistant_drawer_rect(bar).contains(x, y) { return Some(Target::AssistantDrawer); }
             return if self.reader_toolbar() == ToolbarAt::Top { self.reader_toolbar_target(x, y) } else { None };
         }
-        if self.reader_shown() && f.reader.contains(x, y) {
+        if !pane && self.reader_shown() && f.reader.contains(x, y) {
             if let Some(t) = self.reader_toolbar_target(x, y) { return Some(t); }
             if let Some(p) = self.reader.part_at(x, y) { return Some(Target::Part(p)); }
         }
-        if self.list_shown() {
+        if !pane && self.list_shown() {
             if let Some(p) = self.head_at(x, y) { return Some(Target::ListHead(p)); }
             let body = self.list_body(&f);
             if body.contains(x, y) && x < body.right() - 8.0 {

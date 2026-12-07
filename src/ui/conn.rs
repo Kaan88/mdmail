@@ -70,7 +70,9 @@ impl Conn {
         self.failures = self.failures.saturating_add(1);
         self.failed_at = Some(SystemTime::now());
         self.error = e.trim().to_string();
-        was != (self.phase, self.error.clone()) || was.0 == Phase::Trying
+        // (the count changed: the Details say it, so it always draws again)
+        let _ = was;
+        true
     }
 
     /// A retry was asked for while down. True: the state changed.
