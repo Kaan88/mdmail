@@ -396,7 +396,7 @@ impl Shell {
         self.set_view(cx, RailItem::Mail);
         self.composer = Some(k);
         self.menu = None;
-        self.rx.draft = None;
+        self.rx.draft = None; self.rx.draft_press.cancel();
         self.load_recipients();
         self.load_inline_previews();
         // parked before its identities came (or recovered): read them again; a From the user

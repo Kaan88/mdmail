@@ -315,7 +315,7 @@ impl Shell {
             Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
                 let inside = match event { Event::Press { x, y, .. } | Event::Release { x, y, .. } => c.rect.contains(*x, *y), _ => false };
                 let (press, hits) = (&mut c.press, &c.hits);
-                match press.event(event, |x, y| at(hits, x, y)) {
+                match press.event_with(event, |x, y| at(hits, x, y), |h| matches!(h, CHit::Dismiss(_))) {
                     Some(Pressed::Armed(_)) => { c.kfocus = None; }
                     Some(Pressed::Fire(h)) => { self.centre_hit(cx, h); }
                     Some(Pressed::Cancelled) => {}

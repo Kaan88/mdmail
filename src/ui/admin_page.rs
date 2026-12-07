@@ -386,7 +386,7 @@ impl Page {
     }
 
     /// Escape, a lost press or the window losing focus: the held button is let go without acting.
-    pub fn cancel_press(&mut self) -> bool { self.pressed.take().is_some() }
+    pub fn cancel_press(&mut self) -> bool { self.pressed.take().is_some_and(Self::is_button) }
 
     /// A whole click at a place: its press, then its release.
     pub fn click(&mut self, x: f32, y: f32, clicks: u8) -> Act {

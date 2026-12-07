@@ -1892,11 +1892,14 @@ impl Shell {
                     let (_, cancel, open) = self.risky_geo(cx);
                     let ready = self.rx.risky.as_ref().is_some_and(|q| matches!(q.press(cx.now(), 1), RiskyPress::Open));
                     let at = |x: f32, y: f32| if cancel.contains(x, y) { Some(RiskyHit::Cancel) } else if ready && open.contains(x, y) { Some(RiskyHit::Open) } else { None };
-                    match self.rx.risky_press.event(event, at) {
+                    let pressed = self.rx.risky_press.event(event, at);
+                    let lost = matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none();
+                    match pressed {
                         Some(Pressed::Fire(RiskyHit::Cancel)) => self.risky_close(),
                         Some(Pressed::Fire(RiskyHit::Open)) => self.risky_answer(cx, 1),
                         _ => {}
                     }
+                    if lost { return false; }
                 }
                 Event::Key(_) if self.rx.risky_press.escape(event) => {}
                 Event::PointerMove { .. } => {}
@@ -1922,9 +1925,11 @@ impl Shell {
                 Event::Key(_) if self.rx.draft_press.escape(event) => {}
                 Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
                     let at = |x: f32, y: f32| (close.contains(x, y) || !panel.contains(x, y)).then_some(());
-                    if let Some(Pressed::Fire(())) = self.rx.draft_press.event(event, at) { self.rx.draft = None; }
+                    let pressed = self.rx.draft_press.event(event, at);
+                    if matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none() { return false; }
+                    if let Some(Pressed::Fire(())) = pressed { self.rx.draft = None; self.rx.draft_press.cancel(); }
                 }
-                Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; }
+                Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; self.rx.draft_press.cancel(); }
                 Event::PointerMove { .. } => {}
                 Event::Key(_) | Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
@@ -2433,7 +2438,7 @@ impl Shell {
                 self.compose(cx, k, false);
                 format!("ok {}", self.rx.last)
             }
-            "draft" if rest == "close" => { self.rx.draft = None; cx.request_redraw_all(); "ok".into() }
+            "draft" if rest == "close" => { self.rx.draft = None; self.rx.draft_press.cancel(); cx.request_redraw_all(); "ok".into() }
             "banner" => {
                 let (key, act) = (args.next().unwrap_or(""), args.next().unwrap_or(""));
                 let found = self.reader.banners.iter().enumerate().find(|(_, b)| b.key == key)

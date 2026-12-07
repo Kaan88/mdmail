@@ -51,9 +51,15 @@ impl<T: Clone + PartialEq> Press<T> {
     /// The whole rule for one event; `hit` says which button is at a point. `None`: the event
     /// is not about the press (a release with nothing armed is `None` too).
     pub fn event(&mut self, event: &Event, hit: impl Fn(f32, f32) -> Option<T>) -> Option<Pressed<T>> {
+        self.event_with(event, hit, |_| false)
+    }
+
+    /// [`event`](Self::event), where the hits `repeatable` names also arm on a second or third click
+    /// (a Dismiss cross clicked again and again).
+    pub fn event_with(&mut self, event: &Event, hit: impl Fn(f32, f32) -> Option<T>, repeatable: impl Fn(&T) -> bool) -> Option<Pressed<T>> {
         match event {
             Event::Press { x, y, button: Button::Left, clicks } => {
-                let h = if *clicks == 1 { hit(*x, *y) } else { None };
+                let h = hit(*x, *y).filter(|t| *clicks == 1 || repeatable(t));
                 match self.arm(h) {
                     Some(t) => Some(Pressed::Armed(t)),
                     None => None,

@@ -523,7 +523,7 @@ impl Shell {
         self.refresh_protected_drafts();
         self.style_scan();
         self.menu = None;
-        self.rx.draft = None;
+        self.rx.draft = None; self.rx.draft_press.cancel();
         if reload_ids {
             // read again for this composer (the list may be another account's)
             compose::clear_identities();

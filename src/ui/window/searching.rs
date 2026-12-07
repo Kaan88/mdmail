@@ -347,7 +347,7 @@ impl Shell {
         let on = self.focus.is_focused(Fid::Search);
         if on && !self.sx.was_focused { self.sx.closed = false; self.sx.active = -1; }
         self.sx.was_focused = on;
-        if !self.pop_wanted(cx) { self.sx.geo = None; }
+        if !self.pop_wanted(cx) { self.sx.geo = None; self.sx.press.cancel(); }
     }
 
     fn refresh_rows(&mut self) {
@@ -506,12 +506,12 @@ impl Shell {
             }
             // a row is chosen on release over the one the press was on
             Event::Press { x, y, button: Button::Left, .. } if geo.rect.contains(*x, *y) => {
-                self.sx.press.event(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it));
+                self.sx.press.event_with(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it), |it| matches!(it, PopItem::Remove(_)));
                 cx.request_redraw_all();
                 true
             }
             Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) if self.sx.press.armed().is_some() => {
-                if let Some(Pressed::Fire(it)) = self.sx.press.event(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it)) { self.pop_pick(cx, it); }
+                if let Some(Pressed::Fire(it)) = self.sx.press.event_with(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it), |it| matches!(it, PopItem::Remove(_))) { self.pop_pick(cx, it); }
                 cx.request_redraw_all();
                 true
             }

@@ -869,7 +869,9 @@ impl Shell {
                 Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
                     let hits = self.fm.ask_hits.clone();
                     let at = |x: f32, y: f32| hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
-                    match self.fm.ask_press.event(event, at) {
+                    let pressed = self.fm.ask_press.event(event, at);
+                    let lost = matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none();
+                    match pressed {
                         Some(Pressed::Fire(AskHit::Yes)) => self.ask_answer(cx, true),
                         Some(Pressed::Fire(AskHit::No)) => self.ask_answer(cx, false),
                         Some(Pressed::Fire(AskHit::SaveEditor(choice))) => if let Ask::SaveEditor(editor) = a {
@@ -878,6 +880,7 @@ impl Shell {
                         },
                         _ => {}
                     }
+                    if lost { return false; }
                 }
                 Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
                     use crate::ui::confirm::SaveChoice;

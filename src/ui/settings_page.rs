@@ -369,11 +369,11 @@ const OTHER_ADDRESS_INPUT: &str = "other-address.input";
 const OTHER_ADDRESS_ADD: &str = "other-address.add";
 const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
-/// The settings view's state.
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetHit { Nav(usize), AiSave, LinesSave, LinesCancel }
 
+/// The settings view's state.
 pub struct Page {
     pub tabs: Vec<SettingTab>,
     pub tab: usize,
