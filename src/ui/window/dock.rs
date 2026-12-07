@@ -1166,6 +1166,59 @@ mod tests {
         assert!(shell.settings_page.as_ref().unwrap().has_unsaved());
     }
 
+    fn switching_shell() -> Shell {
+        let mut shell = shell_with_settings_draft();
+        shell.switching = true;
+        shell.switch_status = "Switching to a…".into();
+        shell.switch_since = Some(std::time::Instant::now());
+        shell.set_switch_line();
+        shell
+    }
+
+    #[test]
+    fn the_switch_line_is_pinned_and_cleared_when_the_switch_ends() {
+        let mut shell = switching_shell();
+        assert!(shell.switch_line_shown(), "pinned: the toast gets no end time while it is the line");
+        assert_eq!(shell.status.text(), "Switching to a…");
+        shell.finish_account_transition();
+        assert!(!shell.switching && shell.status.text().is_empty() && !shell.switch_line && !shell.switch_line_shown());
+        // another message said meanwhile (an error) is not the switch's: it stays and is not pinned
+        let mut shell = switching_shell();
+        shell.status = "Something failed".to_owned().as_error();
+        assert!(!shell.switch_line_shown());
+        shell.finish_account_transition();
+        assert_eq!(shell.status.text(), "Something failed");
+    }
+
+    #[test]
+    fn a_slow_switch_says_how_to_cancel_after_two_seconds() {
+        let mut shell = switching_shell();
+        assert!(shell.switch_hint_due().is_some_and(|w| w <= Duration::from_secs(2)), "not yet");
+        assert_eq!(shell.status.text(), "Switching to a…");
+        shell.switch_since = Some(std::time::Instant::now() - Duration::from_secs(3));
+        assert!(shell.switch_hint_due().is_none());
+        assert_eq!(shell.status.text(), "Switching to a… Press Esc to cancel.");
+        assert!(shell.switch_line_shown(), "the hinted line is still the switch's own");
+        shell.finish_account_transition();
+        assert!(shell.status.text().is_empty());
+    }
+
+    #[test]
+    fn a_late_cancel_updates_the_visible_line_and_the_end_clears_it() {
+        let mut shell = switching_shell();
+        shell.switch_since = Some(std::time::Instant::now() - Duration::from_secs(3));
+        shell.switch_hint_due();
+        // what Escape does after the attempt was sealed (`cancel_account_transition`)
+        shell.switch_status = "Finishing account change…".into();
+        shell.switch_hint = false;
+        shell.switch_since = None;
+        shell.set_switch_line();
+        assert_eq!(shell.status.text(), "Finishing account change…");
+        assert!(shell.switch_hint_due().is_none(), "no hint on a line Escape cannot act on");
+        shell.finish_account_transition();
+        assert!(shell.status.text().is_empty());
+    }
+
     #[test]
     fn quits_from_outside_never_ask_about_settings_drafts() {
         // Hub's installer signal (Msg::Quit), an installed update and the unix update restart

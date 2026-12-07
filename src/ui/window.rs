@@ -258,6 +258,11 @@ pub struct Shell {
     /// message to open once it lands.
     switching: bool,
     switch_status: String,
+    /// The status line is the switch's own line (pinned: no toast time, cleared when it ends).
+    switch_line: bool,
+    /// The Esc hint is on the line (a slow switch), and when the switch began (None: no hint wanted).
+    switch_hint: bool,
+    switch_since: Option<std::time::Instant>,
     switch_then: Option<crate::notify::MailRef>,
     /// A reply or forward of another login's message waits for that login to come up (`composing::answer_in_owner_login`).
     answer_then: Option<(String, super::actions::Kind)>,
@@ -510,6 +515,9 @@ impl Shell {
             old_signins: false,
             switching: false,
             switch_status: String::new(),
+            switch_line: false,
+            switch_hint: false,
+            switch_since: None,
             switch_then: None,
             answer_then: None,
             active: 0,
@@ -884,18 +892,45 @@ impl Shell {
         self.menu = None;
         self.pressed = None;
         self.switching = true;
+        // no progress window: the old view stays, input is blocked, and the status line says why
         self.switch_status = status;
+        self.switch_hint = false;
+        self.switch_since = Some(std::time::Instant::now());
+        self.set_switch_line();
         cx.request_redraw_all();
         Some(app::new_attempt())
     }
 
+    /// What the switch says: its status, and after a moment how to cancel.
+    fn switch_text(&self) -> String {
+        if self.switch_hint { format!("{} Press Esc to cancel.", self.switch_status) } else { self.switch_status.clone() }
+    }
+
+    /// Puts the switch's line on the status line (pinned while the switch lasts).
+    fn set_switch_line(&mut self) {
+        self.status = self.switch_text().as_info();
+        self.switch_line = true;
+    }
+
+    /// The switch's line is the one on the status line now.
+    fn switch_line_shown(&self) -> bool {
+        self.switching && self.switch_line && self.status.text() == self.switch_text()
+    }
+
+    /// After 2 s the switch's line says how to cancel; returns the wait still to come.
+    pub(super) fn switch_hint_due(&mut self) -> Option<Duration> {
+        let since = self.switch_since?;
+        if !self.switching || self.switch_hint { return None; }
+        let wait = Duration::from_secs(2).saturating_sub(since.elapsed());
+        if !wait.is_zero() { return Some(wait); }
+        let shown = self.switch_line_shown();
+        self.switch_hint = true;
+        if shown { self.set_switch_line(); }
+        None
+    }
+
     fn account_transition_active(&self) -> bool { self.switching || self.signing_out }
 
-    fn transition_card(&self, size: (f32, f32)) -> (Rect, Rect) {
-        let card = mdshared_ui::overlay::dialog_card(420.0, 126.0, size.0, size.1);
-        let cancel = Rect::new(card.cx() - 50.0, card.bottom() - 51.0, 100.0, 32.0);
-        (card, cancel)
-    }
 
     fn capture_shots(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect, w: f32, h: f32) {
         // the automation channel's screenshots: a frame that drew the whole window
@@ -921,28 +956,26 @@ impl Shell {
     }
 
     fn draw_account_transition(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
-        use mdshared_ui::controls::button;
         let frame = self.frame(cx);
         self.place_web(cx, &frame);
         self.files_place_preview(cx, p.bmp, damage);
         let pal = self.col.pal;
         p.fill(damage, pal.page);
-        let (card, cancel) = self.transition_card(cx.size());
+        let card = mdshared_ui::overlay::dialog_card(420.0, 96.0, cx.size().0, cx.size().1);
         super::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
-        let label = if self.switching { self.switch_status.as_str() } else { self.status.text() };
-        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), label, pal.text);
-        if self.switching {
-            button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look::default());
-            focus::draw_ring(p, &pal, cancel, 4.0);
-        }
+        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), self.status.text(), pal.text);
         let (w, h) = cx.size();
         self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
     }
 
     fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
+        if self.switch_line_shown() { self.status.clear(); }
         self.switching = false;
+        self.switch_line = false;
+        self.switch_hint = false;
+        self.switch_since = None;
         self.switch_status.clear();
         self.answer_then = None;
         self.switch_then.take()
@@ -951,7 +984,11 @@ impl Shell {
     fn cancel_account_transition(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.switching { return; }
         if !app::cancel_pending() {
+            let shown = self.switch_line_shown();
             self.switch_status = "Finishing account change…".into();
+            self.switch_hint = false;
+            self.switch_since = None;
+            if shown { self.set_switch_line(); }
             return cx.request_redraw_all();
         }
         self.finish_account_transition();
@@ -962,7 +999,14 @@ impl Shell {
             self.add_account_back(cx);
             self.status = message.as_info();
         } else if matches!(self.session, Session::SignIn(_)) {
-            self.signin.landed(Err(message));
+            if self.signin.sso_busy {
+                // single sign-on's Cancel, as the form's own: a plain note, and the focus goes back
+                self.signin.cancel();
+                self.signin.error = false;
+                self.focus.focus(Fid::Sign(signin::Part::Sso));
+            } else {
+                self.signin.landed(Err(message));
+            }
         } else {
             self.status = message.as_info();
         }
@@ -4681,15 +4725,9 @@ impl App for Shell {
         use mdshared_ui::a11y::{self, accesskit::Toggled};
         let root = tree.root();
         if self.account_transition_active() {
-            let children = if self.switching {
-                let cancel = a11y::id("switch.cancel");
-                tree.add(cancel, a11y::button("Cancel", &self.switch_status, self.transition_card(cx.size()).1, false));
-                vec![cancel]
-            } else { Vec::new() };
-            let focused = children.first().copied().unwrap_or(root);
-            let title = if self.switching { self.switch_status.as_str() } else { self.status.text() };
-            tree.add(root, a11y::window(title, cx.scale(), children));
-            return focused;
+            let title = if self.switching { self.switch_text() } else { self.status.text().to_owned() };
+            tree.add(root, a11y::window(&title, cx.scale(), Vec::new()));
+            return root;
         }
         let mut children = Vec::new();
         let mut focus = root;
@@ -4796,12 +4834,14 @@ impl App for Shell {
             return;
         }
         if self.account_transition_active() {
-            use mdshared_ui::a11y::{self, accesskit::Action};
             self.ai.native_input.take();
+            // no window to click: Escape is the way out of a slow switch
+            // single sign-on's own Cancel (the form is the progress view there) works as it looks
+            let sso = self.switching && self.signin.sso_busy && self.signed_out();
             let cancel = match event {
-                Event::Key(ref key) => !key.repeat && matches!(key.name, Some(KeyName::Escape | KeyName::Enter | KeyName::Space)),
-                Event::Release { x, y, button: Button::Left } => self.transition_card(cx.size()).1.contains(x, y),
-                Event::Action(ref action) => action.action == Action::Click && action.target_node == a11y::id("switch.cancel"),
+                Event::Key(ref key) => !key.repeat && (matches!(key.name, Some(KeyName::Escape))
+                    || sso && matches!(key.name, Some(KeyName::Enter | KeyName::Space)) && self.focus.focused() == Some(Fid::Sign(signin::Part::Cancel))),
+                Event::Release { x, y, button: Button::Left } => sso && self.signin.part_at(x, y) == Some(signin::Part::Cancel),
                 Event::Resize { .. } | Event::Scale(_) => { cx.request_redraw_all(); false }
                 _ => false,
             };
@@ -5477,7 +5517,8 @@ impl App for Shell {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let _selection = super::selection::frame(cx.high_contrast());
-        if self.account_transition_active() {
+        // a switch draws the old view as it was (input is blocked); only a sign-out shows its card
+        if self.signing_out && !self.switching {
             self.draw_account_transition(cx, p, damage);
             return;
         }

@@ -232,10 +232,20 @@ impl Shell {
         self.web.is_some()
     }
 
+    /// A page's event while an account change runs: what a page may do then is nothing, except
+    /// that Escape cancels the change. True when the event is spent.
+    pub(super) fn page_event_in_switch(&mut self, cx: &mut Cx<'_, Msg>, ev: &WebEvent) -> bool {
+        match switch_gate(self.account_transition_active(), ev) {
+            SwitchGate::Pass => false,
+            SwitchGate::Drop => true,
+            SwitchGate::Cancel => { self.cancel_account_transition(cx); true }
+        }
+    }
+
     /// What the view said.
     pub(crate) fn web_event(&mut self, cx: &mut Cx<'_, Msg>, ev: WebEvent) {
         if ev.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
-        if self.account_transition_active() && matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::CopyCode(..) | WebEvent::Wheel(_)) { return; }
+        if self.page_event_in_switch(cx, &ev) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..))
@@ -546,7 +556,7 @@ impl Shell {
         let covered = !self.rx.web_cover.is_empty();
         if covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
-        let shown = !self.account_transition_active() && self.reader_shown() && self.view == RailItem::Mail;
+        let shown = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
         // Delays scheduled from the rendered viewport need to wake even on idle frames.
         self.apply_timers(cx);
@@ -2732,5 +2742,36 @@ fn picker_destination(pick: &Pick) -> Option<&str> {
         Pick::FileMove { to, .. } => Some(to),
         Pick::Folder(_, super::folder_menu::FCmd::MoveTo(_, dest)) => Some(dest),
         _ => None,
+    }
+}
+
+/// What a page's event does while an account change runs.
+#[derive(Debug, PartialEq)]
+pub(super) enum SwitchGate { Pass, Drop, Cancel }
+
+pub(super) fn switch_gate(active: bool, ev: &WebEvent) -> SwitchGate {
+    if !active { return SwitchGate::Pass; }
+    match ev {
+        WebEvent::Key { name: KeyName::Escape, repeat: false, .. } => SwitchGate::Cancel,
+        WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::CopyCode(..) | WebEvent::Wheel(_) => SwitchGate::Drop,
+        _ => SwitchGate::Pass,
+    }
+}
+
+#[cfg(test)]
+mod switch_gate_tests {
+    use super::*;
+    use mdshared_ui::keys::Mods;
+
+    fn key(name: KeyName, repeat: bool) -> WebEvent { WebEvent::Key { name, mods: Mods::default(), repeat } }
+
+    #[test]
+    fn pages_do_nothing_during_a_switch_and_escape_cancels() {
+        assert_eq!(switch_gate(false, &key(KeyName::Delete, false)), SwitchGate::Pass);
+        for ev in [key(KeyName::Delete, false), key(KeyName::Escape, true), WebEvent::Link("https://x.test".into()), WebEvent::Wheel(3.0)] {
+            assert_eq!(switch_gate(true, &ev), SwitchGate::Drop, "{ev:?}");
+        }
+        assert_eq!(switch_gate(true, &key(KeyName::Escape, false)), SwitchGate::Cancel);
+        assert_eq!(switch_gate(true, &WebEvent::Input), SwitchGate::Pass);
     }
 }
