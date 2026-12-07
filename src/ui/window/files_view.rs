@@ -421,7 +421,11 @@ impl Shell {
 
     /// The Undo of a move: the items go back to the folders they came from.
     pub(super) fn files_undo_move(&mut self, cx: &mut Cx<'_, Msg>, plans: Vec<(String, Value)>) {
-        if self.files.page.as_ref().is_none_or(|p| p.busy.is_some()) { return; }
+        match self.files.page.as_ref() {
+            None => { self.status = "Open Files to undo the move.".as_warning(); return cx.request_redraw_all(); }
+            Some(p) if p.busy.is_some() => { self.status = "Files is still working. Undo the move again when it is done.".as_warning(); return cx.request_redraw_all(); }
+            Some(_) => {}
+        }
         self.files_run_plans(cx, plans, "Moving items back…", "Moved back", None);
     }
 

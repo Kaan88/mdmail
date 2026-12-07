@@ -62,7 +62,7 @@ fn the_merge_runs_only_after_its_question_is_answered_yes() {
         calls += read(file).matches(".contacts_merge(").count();
     }
     assert_eq!(calls, 1, "contacts_merge is reached from the confirm dialog only");
-    assert!(read("folder_menu.rs").contains("Ask::MergeContacts { n, .. } => self.contacts_merge(cx, n)"));
+    assert!(read("folder_menu.rs").contains("Ask::MergeContacts { sets } => self.contacts_merge(cx, sets)"));
 }
 
 #[test]
@@ -83,11 +83,11 @@ fn a_drags_undo_belongs_to_its_account_and_says_undo() {
 #[test]
 fn the_merge_question_names_what_is_lost() {
     let sh = Shell::new(true);
-    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { n: None, sets: 3 });
+    let (title, text, yes) = sh.ask_words(&Ask::MergeContacts { sets: vec![vec![]; 3] });
     assert_eq!(title, "Merge 3 sets of duplicate contacts?");
     assert!(text.contains("cannot be undone"));
     assert_eq!(yes, "Merge");
-    let (one, ..) = sh.ask_words(&Ask::MergeContacts { n: Some(0), sets: 1 });
+    let (one, ..) = sh.ask_words(&Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] });
     assert_eq!(one, "Merge these duplicate contacts?");
 }
 

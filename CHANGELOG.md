@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Safety nets: Merge duplicates in Contacts now asks first; dragging an event to a new time, dragging or moving a folder in the tree and moving files in Files now say what they did with an Undo link on the message; closing the event editor or the contact editor with Esc or Cancel after you changed something asks Save, Discard or Cancel. When an update has been downloaded, a quiet notice offers Restart to update (not on installs that Hub manages). In the selection bar the buttons read Mark as unread when every selected message is read and Not spam in Junk.
+- Safety nets: Merge duplicates in Contacts now asks first; dragging an event to a new time, dragging or moving a folder in the tree and moving files in Files now say what they did with an Undo link on the message; closing the event editor or the contact editor with Esc or Cancel after you changed something asks Save, Discard or Cancel. When an update has been downloaded, a quiet notice offers Restart to update. In the selection bar the buttons read Mark as unread when every selected message is read and Not spam in Junk.
 - Files: the Trash now has an Empty trash button (it asks first, then deletes everything in it for good), and Upload folder in the command palette picks a folder and uploads it with its contents.
 - The account menu's Unified inbox entry now turns the unified inbox on or off instead of pointing to Settings; the rail, the open view and Settings no longer show "not built yet" text.
 

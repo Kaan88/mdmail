@@ -57,8 +57,8 @@ pub enum FCmd {
 pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
-    /// Merge duplicate contacts: set `n` (None: all of them), `sets` of them in all.
-    MergeContacts { n: Option<usize>, sets: usize },
+    /// Merge duplicate contacts: each set to merge, by its cards' ids.
+    MergeContacts { sets: Vec<Vec<String>> },
     Files(Vec<(String, bool)>),
     Draft(u64),
     MaskedAddress(u64),
@@ -625,8 +625,8 @@ impl Shell {
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))),
                 "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete"),
-            Ask::MergeContacts { sets, .. } => (
-                if *sets == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {sets} sets of duplicate contacts?") },
+            Ask::MergeContacts { sets } => (
+                if sets.len() == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {} sets of duplicate contacts?", sets.len()) },
                 "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
@@ -813,7 +813,7 @@ impl Shell {
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
-            Ask::MergeContacts { n, .. } => self.contacts_merge(cx, n),
+            Ask::MergeContacts { sets } => self.contacts_merge(cx, sets),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
