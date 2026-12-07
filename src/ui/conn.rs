@@ -65,13 +65,11 @@ impl Conn {
     /// A load failed with `e` (`list`: the list's own). True: the state changed.
     pub fn failed(&mut self, e: &str, list: bool) -> bool {
         if list { self.list_failed = true; }
-        let was = (self.phase, self.error.clone());
         self.phase = Phase::Offline;
         self.failures = self.failures.saturating_add(1);
         self.failed_at = Some(SystemTime::now());
         self.error = e.trim().to_string();
         // (the count changed: the Details say it, so it always draws again)
-        let _ = was;
         true
     }
 

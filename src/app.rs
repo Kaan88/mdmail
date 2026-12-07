@@ -462,9 +462,9 @@ fn every_reconnect_checks_mail_and_supported_pim_types() {
 /// What the push stream tells the window's connection state (`ui::conn`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Link {
-    /// The stream opened, or a change came while down: the loads it brings settle the state.
+    /// The stream opened: the reconnect loads it brings settle the state.
     Open,
-    /// A ping while down: the server answers, nothing is loaded by it.
+    /// A ping or a change while down: the server answers; a retry issues its own loads.
     Alive,
     /// The stream dropped with this error.
     Lost(String),
@@ -494,7 +494,7 @@ pub fn watch_push(c: Arc<jmap::Client>, on_change: impl Fn(std::collections::Has
                 if ev == jmap::PushEvent::Open { opened = true; on_link(Link::Open); }
                 // while the window is down, the stream that outlived a blip says the server answers
                 else if LINK_DOWN.load(Ordering::SeqCst) && matches!(ev, jmap::PushEvent::Ping | jmap::PushEvent::State(_)) {
-                    on_link(if ev == jmap::PushEvent::Ping { Link::Alive } else { Link::Open });
+                    on_link(Link::Alive);
                 }
                 match &ev {
                     jmap::PushEvent::Open => crate::device_sync::push(&c, None),

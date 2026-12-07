@@ -1155,6 +1155,7 @@ impl Shell {
     fn clear_mail_view(&mut self) {
         crate::smart_compose::forget_session();
         self.conn.reset();
+        app::LINK_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ai.reset();
         self.ai.open = false;
         self.cancel_folder_drag();
