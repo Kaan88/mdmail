@@ -166,12 +166,27 @@ pub struct Lines {
     pub editable: bool,
     /// The account the page was opened for: a draft is never applied to another one.
     pub login: Option<String>,
+    /// The page's server data had been read when the draft was put aside: saving it from
+    /// another page does not wait for a read again.
+    pub ready: bool,
 }
 
 impl Lines {
     /// Typed into and not saved yet.
-    pub fn dirty(&self) -> bool { self.editable && self.area.text() != self.original }
+    pub fn dirty(&self) -> bool { self.editable && unify(self.area.text()) != unify(&self.original) }
+
+    /// A secret shown or typed in Settings (an app password, a two-step secret, a private key):
+    /// never kept as a draft after Settings is left.
+    pub fn secret(&self) -> bool { self.key.starts_with("server.sec.") }
 }
+
+/// Line ends as the editor keeps them: a CRLF script or message is not "changed" on opening.
+fn unify(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\r') { text.replace("\r\n", "\n").into() } else { text.into() }
+}
+
+/// A save of every draft in progress: the page and search to come back to, the drafts left.
+struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines> }
 
 /// What Settings holds that is not saved: multi-line drafts and the AI page's form (with the
 /// form as it was read). In memory only, and only for the account it was typed for.
@@ -464,6 +479,7 @@ pub struct Page {
     /// Multi-line editors typed into and not saved, put aside by a search or a page change
     /// (by settings key and page); one opens again when its row is shown.
     drafts: Vec<Lines>,
+    save_run: Option<SaveRun>,
     pub ai_check: Option<(String, crate::assistant::sse::Cancel, std::sync::Arc<()>)>,
     pub(super) ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
     ai_save: Rect,
@@ -482,7 +498,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -613,8 +629,9 @@ impl Page {
 
     /// The open editor, when typed into (or saving), is put aside for its row; otherwise it closes.
     fn stash_lines(&mut self) {
-        let Some(l) = self.lines.take() else { return };
+        let Some(mut l) = self.lines.take() else { return };
         if !l.dirty() && l.saving.is_none() { return; }
+        if l.tab == self.tab_id() { l.ready = self.server_ready; }
         self.drafts.retain(|d| !(d.tab == l.tab && d.key == l.key));
         self.drafts.push(l);
     }
@@ -659,36 +676,63 @@ impl Page {
         self.load();
     }
 
-    /// Saves every draft on its own page (the search is cleared to reach it) and comes back to
-    /// the page shown. A draft whose save fails stays, with its text. The AI form is the
-    /// window's to save (`ai_dirty`).
-    pub fn save_unsaved(&mut self) -> Vec<Act> {
-        let mut acts = vec![];
+    /// Starts saving every draft, each on its own page (the search is cleared to reach it).
+    /// The window then calls [`save_next_draft`](Self::save_next_draft) and handles each act at
+    /// once (a script's save reads its editor), and [`end_save`](Self::end_save) after. Drafts
+    /// typed for another account are dropped, never applied. The AI form is the window's to save.
+    pub fn begin_save(&mut self) {
         self.stash_lines();
-        let drafts: Vec<Lines> = std::mem::take(&mut self.drafts);
-        if drafts.iter().all(|d| d.saving.is_some()) { self.drafts = drafts; return acts; }
-        let (back, query) = (self.tab_id().to_string(), self.query.clone());
-        if !query.is_empty() {
+        let login = self.login.clone();
+        let (saving, queue): (Vec<Lines>, Vec<Lines>) = std::mem::take(&mut self.drafts).into_iter()
+            .filter(|d| d.login == login).partition(|d| d.saving.is_some());
+        self.drafts = saving;
+        self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue });
+        if !self.query.is_empty() {
             self.query.clear();
             self.shown = (0..self.tabs.len()).collect();
         }
-        let mut kept = vec![];
-        for d in drafts {
-            // never applied to another account's settings
-            if d.login != self.login { continue; }
-            if d.saving.is_some() { kept.push(d); continue; }
-            if !self.open_id(&d.tab) { kept.push(d); continue; }
-            // `open` may have reopened another draft: it goes back aside
-            self.stash_lines();
-            self.drafts.retain(|o| !(o.tab == d.tab && o.key == d.key));
-            self.lines = Some(d);
-            acts.push(self.close_lines(true));
-            self.stash_lines();
+    }
+
+    /// Saves the next draft: its act, for the window to handle now. None when all are done.
+    /// A draft whose save is refused stays, with its text.
+    pub fn save_next_draft(&mut self) -> Option<Act> {
+        // the one before: kept when refused (still changed) or saving
+        self.stash_lines();
+        let d = self.save_run.as_mut()?.queue.pop()?;
+        if !self.open_id(&d.tab) {
+            let said = format!("{}: its page is not available, so it was not saved.", d.label);
+            self.drafts.push(d);
+            return Some(Act::Say(said));
         }
-        self.drafts.extend(kept);
-        if !query.is_empty() { self.search(&query); }
-        self.open_id(&back);
-        acts
+        // the page's data was read when the draft was typed: no new read is waited for
+        if d.ready { self.server_ready = true; }
+        // `open` may have reopened another draft: it goes back aside
+        self.stash_lines();
+        self.drafts.retain(|o| !(o.tab == d.tab && o.key == d.key));
+        self.lines = Some(d);
+        Some(self.close_lines(true))
+    }
+
+    /// Saving is over: back to the page and the search shown before.
+    pub fn end_save(&mut self) {
+        self.stash_lines();
+        let Some(run) = self.save_run.take() else { return };
+        self.drafts.extend(run.queue);
+        if !run.query.is_empty() { self.search(&run.query); }
+        self.open_id(&run.back);
+        if self.tab_id() == run.back { self.server_ready = run.ready; }
+        self.load();
+    }
+
+    /// Settings is left: drafts of secrets go, and a typed API key returns to the saved one.
+    pub fn forget_typed_secrets(&mut self) {
+        if self.lines.as_ref().is_some_and(Lines::secret) { self.lines = None; }
+        self.drafts.retain(|d| !d.secret());
+        if let (Some(form), Some(saved)) = (self.ai_form.as_mut(), self.ai_saved.as_ref()) {
+            form.openai_key = saved.openai_key.clone();
+            form.anthropic_key = saved.anthropic_key.clone();
+            form.key_bindings = saved.key_bindings.clone();
+        }
     }
 
     /// What is unsaved, taken to move into the page that replaces this one.
@@ -902,7 +946,7 @@ impl Page {
             .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.archive-chat");
         self.lines = Some(Lines { key: format!("chat.view.{id}"), tab: "ai".into(), label: "Chat transcript".into(), desc: String::new(),
             area, saving: None, script_before: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None,
-            original: String::new(), editable: false, login: self.login.clone() });
+            original: String::new(), editable: false, login: self.login.clone(), ready: false });
         Ok(())
     }
 
@@ -1241,7 +1285,7 @@ impl Page {
                             area.set_caret(r.text.len());
                         }
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None,
-                            original: r.text.clone(), editable: r.kind == "textarea", login: self.login.clone() });
+                            original: r.text.clone(), editable: r.kind == "textarea", login: self.login.clone(), ready: false });
                         Act::Redraw
                     }
                     "button" | "memory-note" => Act::Button(r.key.clone()),
@@ -1315,10 +1359,19 @@ impl Page {
             return Act::Say(said);
         };
         if l.key == crate::trustbook::TEXT_KEY {
+            // compared with the list the editor opened from, not the page's last drawing
+            let opened: Vec<String> = unify(&l.original).lines().map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect();
+            crate::trustbook::note_shown(&opened);
             crate::trustbook::set_pending(&t);
             return Act::Button(crate::trustbook::SAVE_KEY.into());
         }
         let a = self.apply(i as u32, FormValue::Text(t));
+        if matches!(a, Act::Say(_)) {
+            // refused (the server data is not read yet, a wrong value): the editor stays
+            self.stash_lines();
+            self.lines = Some(l);
+            return a;
+        }
         // the form is laid out again with the new text
         self.load();
         a
@@ -2036,7 +2089,7 @@ mod tests {
         page.lines = Some(Lines { key: "k".into(), tab: page.tab_id().to_string(), label: "L".into(), desc: String::new(),
             area: TextArea::new(), script_before: None, saving: None, rect: Rect::default(),
             save: Rect::new(0.0, 0.0, 80.0, 30.0), cancel: Rect::new(100.0, 0.0, 80.0, 30.0), hover: None,
-            original: String::new(), editable: true, login: None });
+            original: String::new(), editable: true, login: None, ready: false });
         let plain = Mods::default();
         // Cancel: press, drag off onto Save, release: the editor stays
         page.press(110.0, 5.0, plain, 1);
@@ -2479,8 +2532,7 @@ mod tests {
         let i = p.rows.iter().position(|r| r.kind == "textarea" && r.label == "Trusted senders").expect("the editor's row");
         let key = p.rows[i].key.clone();
         assert_eq!(p.open_lines(i), Act::Redraw);
-        let typed = "new@example.test
-unsaved@example.test";
+        let typed = "new@example.test\nunsaved@example.test";
         p.lines.as_mut().unwrap().area = TextArea::with_text(typed);
         assert!(p.has_unsaved());
         (p, key)
@@ -2547,7 +2599,9 @@ unsaved@example.test";
         assert!(p.open_id(crate::settings::page::GENERAL));
         // the page is now another account's: Save applies nothing of the first one's
         p.login = Some("b@example.test".into());
-        assert!(p.save_unsaved().is_empty(), "nothing is applied");
+        p.begin_save();
+        assert!(p.save_next_draft().is_none(), "nothing is applied");
+        p.end_save();
         assert!(!p.open_id(crate::settings::page::PRIVACY) || p.lines.is_none(), "the draft does not open for the other account");
         // the account change itself drops them
         p.discard_unsaved();
@@ -2555,6 +2609,58 @@ unsaved@example.test";
         p.login = Some("a@example.test".into());
         p.open_id(crate::settings::page::PRIVACY);
         assert!(p.lines.is_none());
+    }
+
+    #[test]
+    fn a_server_row_draft_is_saved_from_another_page() {
+        let mut p = Page::new(false, settings::Account::default());
+        let srv = crate::server_settings::demo_identities();
+        crate::server_settings::button("server.ident.edit:i1", &srv);
+        p.srv = Some(srv);
+        assert!(p.open_id(crate::settings::page::ACCOUNT));
+        p.server_ready = true;
+        p.load();
+        let i = p.rows.iter().position(|r| r.key == "server.ident.f.sig").expect("the signature editor");
+        assert_eq!(p.open_lines(i), Act::Redraw);
+        p.lines.as_mut().unwrap().area = TextArea::with_text("Robin\nNew line");
+        // to another page: that page has not been read, the draft's own page had been
+        assert!(p.open_id(crate::settings::page::GENERAL));
+        assert!(!p.server_ready);
+        p.begin_save();
+        let act = p.save_next_draft().expect("the draft's save");
+        assert!(matches!(&act, Act::Server(key, _) if key == "server.ident.f.sig"), "{act:?}");
+        assert!(p.save_next_draft().is_none());
+        p.end_save();
+        assert_eq!(p.tab_id(), crate::settings::page::GENERAL, "back on the page shown");
+        assert!(!p.has_unsaved());
+    }
+
+    #[test]
+    fn a_refused_save_keeps_the_editor_and_its_text() {
+        let mut p = Page::new(false, settings::Account::default());
+        let srv = crate::server_settings::demo_identities();
+        crate::server_settings::button("server.ident.edit:i1", &srv);
+        p.srv = Some(srv);
+        assert!(p.open_id(crate::settings::page::ACCOUNT));
+        p.server_ready = true;
+        p.load();
+        let i = p.rows.iter().position(|r| r.key == "server.ident.f.sig").unwrap();
+        p.open_lines(i);
+        p.lines.as_mut().unwrap().area = TextArea::with_text("typed");
+        // the page's server data is not read yet: the save is refused, the text stays
+        p.server_ready = false;
+        assert!(matches!(p.close_lines(true), Act::Say(_)));
+        assert_eq!(p.lines.as_ref().map(|l| l.area.text()), Some("typed"));
+    }
+
+    #[test]
+    fn crlf_text_is_not_changed_by_opening_it() {
+        let mut l = Lines { key: "k".into(), tab: "t".into(), label: String::new(), desc: String::new(),
+            area: TextArea::with_text("a\nb"), script_before: None, saving: None, rect: Rect::default(),
+            save: Rect::default(), cancel: Rect::default(), hover: None, original: "a\r\nb".into(), editable: true, login: None, ready: false };
+        assert!(!l.dirty());
+        l.area = TextArea::with_text("a\nc");
+        assert!(l.dirty());
     }
 
     #[test]

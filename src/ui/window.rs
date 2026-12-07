@@ -2723,7 +2723,7 @@ impl Shell {
         }
         // leaving Settings (or opening it afresh) with unsaved edits asks first
         if let Target::Rail(i) = t {
-            if (i.is_view() || i == RailItem::Settings)
+            if i.is_view()
                 && !self.settings_may_leave(folder_menu::SettingsLeave::Rail(i), false) { return; }
         }
         match t {

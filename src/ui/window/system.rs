@@ -87,7 +87,7 @@ impl Shell {
         if self.ai.open { self.ai_hide(cx); }
         self.save_layout(cx);
         let setting = self.desk.close_override.unwrap_or_else(|| desktop::Prefs::load().close_to_tray);
-        if !desk::hides_on_close(setting, self.desk.available()) { return self.quit(cx); }
+        if !desk::hides_on_close(setting, self.desk.available()) { return self.quit_asking(cx); }
         self.desk.hidden = true;
         self.desk.note("window closed to the tray");
         // an inert tray (a test run) has no icon to bring the window back: it stays shown and
@@ -344,7 +344,7 @@ impl Shell {
                 if self.has_folders() { self.compose_new(cx, "", "", "", "", ""); }
             }
             desk::CHECK => self.check_mail(cx),
-            desk::QUIT => self.quit(cx),
+            desk::QUIT => self.quit_asking(cx),
             _ => {}
         }
         cx.request_redraw_all();

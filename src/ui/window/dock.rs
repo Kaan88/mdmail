@@ -471,7 +471,8 @@ impl Shell {
         match self.dock.editor_change.as_ref().map(|pending| pending.editor) {
             Some(EditorKind::Contact) => self.contacts.page.as_ref().is_some_and(|page| page.busy.is_some()),
             Some(EditorKind::Calendar) => self.cal.page.as_ref().and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.busy),
-            Some(EditorKind::Settings) | None => false,
+            Some(EditorKind::Settings) => self.fm.settings_writes > 0,
+            None => false,
         }
     }
 
@@ -489,6 +490,7 @@ impl Shell {
     }
 
     fn editor_change_prompt(&mut self, change: AccountChange) -> Result<Option<Ask>, &'static str> {
+        self.settings_drop_foreign_drafts();
         let contact = self.contacts.page.as_mut().filter(|page| page.editing());
         let calendar = self.cal.page.as_ref();
         let scope = calendar.is_some_and(|page| page.has_scope_question());
@@ -529,7 +531,15 @@ impl Shell {
             match choice {
                 SaveChoice::Cancel => {}
                 SaveChoice::Discard => { self.drop_settings_drafts(); self.resume_editor_change(cx, pending.change); }
-                SaveChoice::Save => if self.settings_save_unsaved(cx) { self.resume_editor_change(cx, pending.change); },
+                SaveChoice::Save => match self.settings_save_unsaved(cx) {
+                    Some(true) => self.resume_editor_change(cx, pending.change),
+                    Some(false) => {}
+                    // the switch waits for the writes, made with this account's session
+                    None => {
+                        self.dock.editor_change = Some(pending);
+                        self.fm.settings_after = Some(super::folder_menu::AfterSave::Account);
+                    }
+                },
             }
             cx.request_redraw_all();
             return;
@@ -1076,7 +1086,7 @@ mod tests {
         let mut shell = Shell::new(true);
         shell.session = Session::Demo { account: 0 };
         let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
-        page.login = Some("a@example.test".into());
+        page.login = Some(shell.rec_account());
         assert!(page.open_id(crate::settings::page::PRIVACY));
         let i = page.rows.iter().position(|r| r.kind == "textarea").expect("an editor row");
         page.open_lines(i);
@@ -1115,6 +1125,29 @@ mod tests {
         assert!(!shell.settings_page.as_ref().unwrap().has_unsaved());
         shell.dock.editor_change = None;
         assert!(matches!(shell.editor_change_prompt(AccountChange::Add), Ok(None)));
+        // a page whose drafts were typed for another account than the one shown drops them
+        // before anything could save them (removing an account that is not shown keeps them)
+        let mut other = shell_with_settings_draft();
+        other.settings_page.as_mut().unwrap().login = Some("someone-else@example.test".into());
+        assert!(other.settings_may_leave(super::super::folder_menu::SettingsLeave::Rail(RailItem::Mail), false));
+        assert!(!other.settings_page.as_ref().unwrap().has_unsaved());
+    }
+
+    #[test]
+    fn quits_from_outside_never_ask_about_settings_drafts() {
+        // Hub's installer signal (Msg::Quit), an installed update and the unix update restart
+        // quit at once; only the user's own quit (window close, tray Quit) asks
+        let window = include_str!("../window.rs");
+        assert!(window.contains("Msg::Quit => self.quit(cx)"));
+        let composing = include_str!("composing.rs");
+        let quit = composing.split("pub(super) fn quit(&mut self").nth(1).unwrap().split("fn quit_for_update").next().unwrap();
+        assert!(!quit.contains("settings_may_leave") && quit.contains("drop_settings_drafts"), "{quit}");
+        assert!(composing.split("fn quit_for_update").nth(1).unwrap().split("fn quit_when_done").next().unwrap().contains("self.quit(cx)"));
+        let settings = include_str!("settings_view.rs");
+        assert!(settings.split("fn finish_update_install").nth(1).unwrap().split("fn refresh_update_settings").next().unwrap().contains("Ok(()) => self.quit(cx)"));
+        let system = include_str!("system.rs");
+        assert!(system.contains("desk::QUIT => self.quit_asking(cx)"));
+        assert!(system.contains("return self.quit_asking(cx);"));
     }
 
     #[test]

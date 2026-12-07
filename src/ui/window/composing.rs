@@ -2307,8 +2307,9 @@ impl Shell {
     }
 
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
-        // unsaved Settings edits are asked about first, from any view
-        if !self.settings_may_leave(super::folder_menu::SettingsLeave::Quit, true) { return; }
+        // the user's quit asked about unsaved Settings edits already (`quit_asking`); a quit from
+        // outside (Hub's installer, an update) never asks: they are in memory only and go
+        self.drop_settings_drafts();
         self.flush_calendar_task(cx);
         self.ai.reset();
         self.ai.open = false;

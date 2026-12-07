@@ -93,6 +93,10 @@ pub enum EditorKind { Contact, Calendar, Settings }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsLeave { Rail(crate::ui::layout::RailItem), Close, Quit }
 
+/// What waits for Settings' writes after Save: leaving, or the account change asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSave { Leave(SettingsLeave), Account }
+
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice {
         crate::ui::confirm::Choice::Cancel
@@ -124,6 +128,11 @@ pub struct FolderUi {
     /// Leaving Settings asked about unsaved edits: where it was going, and the account the page
     /// belongs to.
     pub(super) settings_leave: Option<(SettingsLeave, Option<String>)>,
+    /// Settings writes running on workers, whether one failed since the last Save, and what
+    /// goes on when they are all done.
+    pub(super) settings_writes: usize,
+    pub(super) settings_write_failed: bool,
+    pub(super) settings_after: Option<AfterSave>,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
@@ -592,6 +601,8 @@ impl Shell {
         self.fm.ask_focus = a.default_choice();
         self.fm.save_focus = Default::default();
         self.fm.claude_reply = None;
+        // a new question replaces the Settings one: its answer must not leave later
+        self.fm.settings_leave = None;
         self.fm.ask = Some(a);
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
