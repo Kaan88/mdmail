@@ -1251,6 +1251,7 @@ impl Shell {
         self.ai.open = false;
         self.cancel_folder_drag();
         self.fm = Default::default();
+        crate::ui::dialog::restart(kit::key("folder-ask"));
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader_closed();
@@ -3416,8 +3417,16 @@ impl Shell {
 
     /// The search field's first refusal of an event; true when it took it.
     /// A dialog is up: the window's own (Move picker, draft, risky attachment) or the composer's.
-    fn non_reader_modal(&self) -> bool {
-        self.fm.ask.is_some() || self.ov.modal() || self.admin_modal() || self.sched_modal()
+    fn non_reader_modal(&self) -> bool { self.fm.ask.is_some() || self.modal_beside_ask() }
+
+    /// The dialogs whose coming and going the window's popup fade plays: all but the sidebar's
+    /// question, which comes and goes with its own presence (`ui::dialog`).
+    pub(super) fn slot_modal(&self) -> bool {
+        self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner).is_some() || self.rx.tag_new.is_some() || self.rx.draft.is_some() || self.rx.risky.is_some() || self.rx.code.is_some() || self.modal_beside_ask()
+    }
+
+    fn modal_beside_ask(&self) -> bool {
+        self.ov.modal() || self.admin_modal() || self.sched_modal()
             || self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner) == Some(winmenu::PickerOwner::Other)
     }
 
@@ -5032,7 +5041,8 @@ impl App for Shell {
             }
         }
         // the scrollbars of the list and the tree take the pointer before what is under them
-        if self.scrollbars_event(cx, &event) { self.after(cx); return; }
+        // (not under a dialog or question: the dimmed page takes nothing)
+        if !self.modal_open() && !self.cal_modal() && self.scrollbars_event(cx, &event) { self.after(cx); return; }
         let popup_owns_pointer = popup::event_point(&event, self.pointer)
             .is_some_and(|(x, y)| self.popups().over(x, y));
         if matches!(event, Event::Press { .. } | Event::PressLost { .. } | Event::Focus(false)) ||
@@ -5632,6 +5642,8 @@ impl App for Shell {
         if self.signing_out && !self.switching {
             // nothing of the window's menu outlives the sign-out card
             self.fx.menu_leaving = None;
+            self.fm.ask_shown.clear();
+            crate::ui::dialog::restart(kit::key("folder-ask"));
             self.fx.menu_at = None;
             self.draw_account_transition(cx, p, damage);
             return;

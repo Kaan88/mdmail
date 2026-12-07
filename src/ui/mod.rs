@@ -32,6 +32,7 @@ mod composer_rich;
 mod composer_spell;
 pub(crate) mod composer_writing;
 mod confirm;
+pub mod dialog;
 pub mod code_dialog;
 pub mod contacts_page;
 pub mod ctxtarget;

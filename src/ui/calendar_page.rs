@@ -2173,7 +2173,9 @@ impl Page {
             let title = if let Ask::Unsubscribe(id) = &ask { self.cals.iter().find(|c| &c.id == id).map(|c| format!("Unsubscribe from \u{201c}{}\u{201d}?", c.name)).unwrap_or(title) } else { title };
             let action = match ask { Ask::Unsubscribe(_) => "Unsubscribe", Ask::FinishSplit { .. } => "Finish split", _ => "Delete" };
             let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
-            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, action, hover, match self.pressed { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None }, self.confirm_focus);
+            // deleting and unsubscribing are red; finishing a split is careful (Cancel the default)
+            let tone = match ask { Ask::FinishSplit { .. } => super::confirm::Tone::Careful, _ => super::confirm::Tone::Destructive };
+            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, action, tone, hover, match self.pressed { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None }, self.confirm_focus);
             self.hits.push((Hit::ConfirmYes, del));
             self.hits.push((Hit::ConfirmNo, cancel));
             return;
