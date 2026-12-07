@@ -5,6 +5,7 @@ use crate::ui::textin::UndoPass;
 use super::*;
 use crate::ui::settings_page::{self as sp, Act, Page};
 use crate::ui::assistant_settings as ai_setup;
+use super::folder_menu::SettingsLeave;
 use mdshared_ui::textarea::Outcome as AreaOutcome;
 
 /// The host timer of a settings text row's drag past its ends.
@@ -198,14 +199,21 @@ impl Shell {
         };
         // what was typed on the page open before is kept
         self.leave_settings();
+        let login = self.rec_account();
+        let login = (!login.is_empty()).then_some(login);
         let page = match self.settings_page.take() {
-            // the same page as before, read again
-            Some(old) => { let mut p = Page::new(store, account); p.open_id(old.tab_id()); p }
+            // the same page as before, read again, with the drafts typed there for this account
+            Some(mut old) => {
+                let mut p = Page::new(store, account);
+                p.login = login.clone();
+                p.open_id(old.tab_id());
+                p.adopt_unsaved(old.take_unsaved());
+                p
+            }
             None => Page::new(store, account),
         };
         let mut page = page;
-        let login = self.rec_account();
-        page.login = (!login.is_empty()).then_some(login);
+        page.login = login;
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
@@ -250,13 +258,83 @@ impl Shell {
         self.settings_server_load();
     }
 
+    /// Leaving Settings with unsaved edits (a multi-line draft, the AI form) asks Save / Discard /
+    /// Cancel first; `then` goes on after the answer. `anywhere`: asked from any view (quitting).
+    /// True when nothing is unsaved and the caller may go on.
+    pub(super) fn settings_may_leave(&mut self, then: SettingsLeave, anywhere: bool) -> bool {
+        if !anywhere && self.view != RailItem::Settings { return true; }
+        if !self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) { return true; }
+        if self.fm.ask.is_some() { return false; }
+        self.menu = None;
+        self.fm.settings_leave = Some((then, self.settings_page.as_ref().and_then(|p| p.login.clone())));
+        self.ask_open(super::folder_menu::Ask::SaveEditor(super::folder_menu::EditorKind::Settings));
+        false
+    }
+
+    /// The answer to leaving Settings with unsaved edits. Save keeps the user in Settings when
+    /// something could not be saved; its text stays.
+    pub(super) fn answer_settings_leave(&mut self, cx: &mut Cx<'_, Msg>, choice: crate::ui::confirm::SaveChoice) {
+        use crate::ui::confirm::SaveChoice;
+        let Some((then, login)) = self.fm.settings_leave.take() else { return };
+        // asked for another account's page: nothing of it is applied here
+        if self.settings_page.as_ref().is_none_or(|p| p.login != login) { return; }
+        match choice {
+            SaveChoice::Cancel => {}
+            SaveChoice::Discard => {
+                if let Some(p) = self.settings_page.as_mut() { p.discard_unsaved(); }
+                self.settings_continue(cx, then);
+            }
+            SaveChoice::Save => {
+                if self.settings_save_unsaved(cx) { self.settings_continue(cx, then); }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    /// Saves the drafts and the AI form; false (with a warning) when something stays unsaved.
+    pub(super) fn settings_save_unsaved(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        let Some(p) = self.settings_page.as_mut() else { return true };
+        let acts = p.save_unsaved();
+        for a in acts { self.settings_act(cx, a); }
+        if self.settings_page.as_ref().is_some_and(|p| p.ai_dirty()) {
+            let back = self.settings_page.as_ref().map(|p| p.tab_id().to_string()).unwrap_or_default();
+            if let Some(p) = self.settings_page.as_mut() { p.open_id(crate::settings::page::AI); }
+            self.assistant_settings_button(cx, ai_setup::SAVE);
+            if !self.settings_page.as_ref().is_some_and(|p| p.ai_dirty()) {
+                if let Some(p) = self.settings_page.as_mut() { p.open_id(&back); }
+            }
+        }
+        if self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) {
+            self.status = "Some settings could not be saved. Your text is still there.".as_warning();
+            if self.view != RailItem::Settings { self.set_view(cx, RailItem::Settings); }
+            return false;
+        }
+        true
+    }
+
+    fn settings_continue(&mut self, cx: &mut Cx<'_, Msg>, then: SettingsLeave) {
+        match then {
+            SettingsLeave::Rail(i) => self.activate(cx, Target::Rail(i)),
+            SettingsLeave::Close => { self.leave_settings(); self.view = RailItem::Mail; }
+            SettingsLeave::Quit => self.quit(cx),
+        }
+    }
+
+    /// An account change: Settings' unsaved edits belong to the account being left and go.
+    pub(super) fn drop_settings_drafts(&mut self) {
+        if let Some(p) = self.settings_page.as_mut() { p.discard_unsaved(); }
+        self.fm.settings_leave = None;
+    }
+
     /// Leaving the view: what was typed is applied (a server row's text is written too), and
-    /// typed passwords, codes and new secrets are forgotten.
+    /// typed passwords, codes and new secrets are forgotten. Unsaved multi-line drafts and a
+    /// changed AI form stay in memory for this account (`settings_may_leave` asks first where
+    /// the user leaves on purpose).
     pub(super) fn leave_settings(&mut self) {
         let Some(p) = self.settings_page.as_mut() else { return };
         let mut acts = p.take_deferred();
         acts.push(p.flush());
-        p.forget_ai_form();
+        if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         for a in acts {
             match a {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
@@ -424,7 +502,7 @@ impl Shell {
                 // a stored setting that only this view shows: this view alone is drawn again
                 local = key != "admin.key" && !self.settings_applied(cx, &key);
             }
-            Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
+            Act::Close => if self.settings_may_leave(SettingsLeave::Close, false) { self.leave_settings(); self.view = RailItem::Mail; },
             Act::Say(s) => self.status = if s == sp::SERVER_WAIT { s.as_info() } else { s.as_warning() },
             Act::Button(key) => self.settings_button(cx, &key),
             Act::IdentAction { key, asks } => {
@@ -984,6 +1062,7 @@ impl Shell {
                 Err(e) => (e, false),
             };
             page.ai_feedback.insert(key.into(), (form.redact(&status), Some(ok)));
+            if ok { page.ai_was_saved(); }
             if ok { cx.timer_at(ASSISTANT_SAVED_TIMER, cx.now() + ASSISTANT_FEEDBACK_LIFE); }
             else { cx.cancel_timer(ASSISTANT_SAVED_TIMER); }
             page.hide_ai_keys();

@@ -471,7 +471,7 @@ impl Shell {
         match self.dock.editor_change.as_ref().map(|pending| pending.editor) {
             Some(EditorKind::Contact) => self.contacts.page.as_ref().is_some_and(|page| page.busy.is_some()),
             Some(EditorKind::Calendar) => self.cal.page.as_ref().and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.busy),
-            None => false,
+            Some(EditorKind::Settings) | None => false,
         }
     }
 
@@ -505,6 +505,9 @@ impl Shell {
             EditorKind::Contact
         } else if calendar.and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.has_unsaved_changes()) {
             EditorKind::Calendar
+        } else if self.settings_page.as_ref().is_some_and(|page| page.has_unsaved()) {
+            // Settings' drafts are this account's: asked here, never applied to the next one
+            EditorKind::Settings
         } else { return Ok(None); };
         self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor, change });
         Ok(Some(if scope { Ask::DiscardCalendarScope } else { Ask::SaveEditor(editor) }))
@@ -519,18 +522,30 @@ impl Shell {
 
     pub(super) fn answer_editor_change(&mut self, cx: &mut Cx<'_, Msg>, editor: EditorKind, choice: crate::ui::confirm::SaveChoice) {
         use crate::ui::confirm::SaveChoice;
+        if editor == EditorKind::Settings && self.fm.settings_leave.is_some() { return self.answer_settings_leave(cx, choice); }
         let Some(pending) = self.dock.editor_change.take() else { return };
         if pending.editor != editor || pending.source != self.editor_change_source() { return; }
+        if editor == EditorKind::Settings {
+            match choice {
+                SaveChoice::Cancel => {}
+                SaveChoice::Discard => { self.drop_settings_drafts(); self.resume_editor_change(cx, pending.change); }
+                SaveChoice::Save => if self.settings_save_unsaved(cx) { self.resume_editor_change(cx, pending.change); },
+            }
+            cx.request_redraw_all();
+            return;
+        }
         match choice {
             SaveChoice::Cancel => {}
             SaveChoice::Discard => {
                 match editor {
+                    EditorKind::Settings => {}
                     EditorKind::Contact => self.contacts_close_editor(),
                     EditorKind::Calendar => if let Some(page) = self.cal.page.as_mut() { page.cancel_ask(); page.editor = None; },
                 }
                 self.resume_editor_change(cx, pending.change);
             }
             SaveChoice::Save => match editor {
+                EditorKind::Settings => {}
                 EditorKind::Contact => {
                     let Some(act) = self.contacts.page.as_mut().map(|page| page.save()) else { return };
                     if matches!(act, crate::ui::contacts_page::Act::Save(_)) { self.dock.editor_change = Some(pending); }
@@ -1055,6 +1070,52 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell in Settings whose privacy page has a typed, unsaved Trusted senders editor.
+    fn shell_with_settings_draft() -> Shell {
+        let mut shell = Shell::new(true);
+        shell.session = Session::Demo { account: 0 };
+        let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
+        page.login = Some("a@example.test".into());
+        assert!(page.open_id(crate::settings::page::PRIVACY));
+        let i = page.rows.iter().position(|r| r.kind == "textarea").expect("an editor row");
+        page.open_lines(i);
+        page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("typed@example.test");
+        shell.settings_page = Some(page);
+        shell.view = RailItem::Settings;
+        shell
+    }
+
+    #[test]
+    fn leaving_settings_with_a_typed_editor_asks_first() {
+        let mut shell = shell_with_settings_draft();
+        assert!(!shell.settings_may_leave(super::super::folder_menu::SettingsLeave::Rail(RailItem::Mail), false));
+        assert!(matches!(shell.fm.ask, Some(Ask::SaveEditor(EditorKind::Settings))));
+        assert!(shell.settings_page.as_ref().unwrap().has_unsaved(), "nothing was lost by asking");
+        // with nothing typed, leaving goes on without a question
+        let mut quiet = Shell::new(true);
+        quiet.view = RailItem::Settings;
+        quiet.settings_page = Some(crate::ui::settings_page::Page::new(false, crate::settings::Account::default()));
+        assert!(quiet.settings_may_leave(super::super::folder_menu::SettingsLeave::Rail(RailItem::Mail), false));
+        assert!(quiet.fm.ask.is_none());
+        // leaving another way keeps the draft in memory for this account
+        shell.fm.ask = None;
+        shell.leave_settings();
+        assert!(shell.settings_page.as_ref().unwrap().has_unsaved());
+    }
+
+    #[test]
+    fn an_account_switch_asks_about_settings_drafts_and_drops_them_on_change() {
+        let mut shell = shell_with_settings_draft();
+        let ask = shell.editor_change_prompt(AccountChange::Switch("b@example.test".into(), None));
+        assert!(matches!(ask, Ok(Some(Ask::SaveEditor(EditorKind::Settings)))));
+        assert!(shell.dock.editor_change.as_ref().is_some_and(|c| c.editor == EditorKind::Settings));
+        // the change itself (after Discard, or any route that changes accounts) drops them
+        shell.drop_settings_drafts();
+        assert!(!shell.settings_page.as_ref().unwrap().has_unsaved());
+        shell.dock.editor_change = None;
+        assert!(matches!(shell.editor_change_prompt(AccountChange::Add), Ok(None)));
+    }
 
     #[test]
     fn saved_rich_draft_prefers_its_live_parked_state_scoped_to_the_draft_account() {

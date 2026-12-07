@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings no longer throws away what you typed in a multi-line setting (signature, filter script, out-of-office message, trusted senders, AI instructions). Searching or opening another Settings page puts the text aside and brings it back when you return to that setting; leaving Settings or quitting with unsaved text or AI changes asks Save, Discard or Cancel; switching accounts asks too, and unsaved text is never applied to the other account. A failed save keeps the editor open with your text.
 - Turning off "Unread count on the taskbar icon" now also removes the number from the taskbar icon, the tray and the Dock; it used to hide it only in the window title.
 - Files: "Show file icons" now hides the icons in the list and grid, and the layout, sort and sort order you choose in Settings apply to an open Files view at once instead of the next time Files opens.
 - Files: the Details panel now stays open or closed the way you left it.

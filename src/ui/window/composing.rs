@@ -2307,6 +2307,8 @@ impl Shell {
     }
 
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        // unsaved Settings edits are asked about first, from any view
+        if !self.settings_may_leave(super::folder_menu::SettingsLeave::Quit, true) { return; }
         self.flush_calendar_task(cx);
         self.ai.reset();
         self.ai.open = false;

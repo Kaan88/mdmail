@@ -87,7 +87,11 @@ pub enum Ask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorKind { Contact, Calendar }
+pub enum EditorKind { Contact, Calendar, Settings }
+
+/// Where leaving Settings was going when it asked about unsaved edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsLeave { Rail(crate::ui::layout::RailItem), Close, Quit }
 
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice {
@@ -117,6 +121,9 @@ pub struct FolderUi {
     ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
+    /// Leaving Settings asked about unsaved edits: where it was going, and the account the page
+    /// belongs to.
+    pub(super) settings_leave: Option<(SettingsLeave, Option<String>)>,
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
@@ -703,8 +710,11 @@ impl Shell {
                 "Future messages from this sender will go to Junk.".into(), "Block sender"),
             Ask::ReplaceContact { .. } => ("Discard the contact you are editing?".into(),
                 "Unsaved changes to that contact will be lost.".into(), "Discard"),
+            Ask::SaveEditor(EditorKind::Settings) => ("Save your changes to Settings?".into(),
+                if self.fm.settings_leave.is_some() { "Save or discard what you typed before leaving Settings." }
+                else { "Save or discard what you typed in Settings before changing accounts." }.into(), "Save"),
             Ask::SaveEditor(editor) => (
-                match editor { EditorKind::Contact => "Save changes to this contact?", EditorKind::Calendar => "Save changes to this event?" }.into(),
+                match editor { EditorKind::Contact => "Save changes to this contact?", _ => "Save changes to this event?" }.into(),
                 "Save or discard your changes before changing accounts.".into(), "Save"),
             Ask::DiscardCalendarScope => ("Discard the pending calendar change?".into(),
                 "Cancel to return to the calendar question.".into(), "Discard"),
