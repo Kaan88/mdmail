@@ -284,13 +284,15 @@ impl WinMenu {
         }
     }
 
-    /// Where the first level hangs, as last placed: its left edge and the edge at its anchor
-    /// (the top, or the bottom of one opened above). Filtering its rows changes its height, not
-    /// this.
-    pub fn root_anchor(&self) -> (f32, f32) {
-        let m = self.root();
-        let r = m.rect();
-        (r.x, if m.opened_above() { r.bottom() } else { r.y })
+    /// Which menu this is: the same number for as long as this menu is open (filtering its
+    /// rows, moving the pointer, a submenu opening, the place it is pushed to near an edge), a
+    /// new one for a menu that replaced it (a right click on another row). The address of what
+    /// the menu holds on the heap: a replacement is built before the old one is dropped.
+    pub fn identity(&self) -> usize {
+        match self {
+            WinMenu::Flat(m) => m.items.as_ptr() as usize,
+            WinMenu::Tree(c, _) => std::ptr::addr_of!(**c) as usize,
+        }
     }
 
     /// A copy of every open level as last placed: what plays the menu's exit once it closed.
@@ -382,6 +384,29 @@ mod tests {
     use mdshared_ui::submenu::FolderRow;
 
     fn tag(t: &str) -> Pick { Pick::Do(Cmd::Mail(format!("tag:{t}"))) }
+
+    #[test]
+    fn a_menu_keeps_its_identity_while_it_moves_or_shrinks_and_a_replacement_gets_a_new_one() {
+        let nodes = || vec![MarkedNode::new(Item::new(tag("a"), "Alpha")), MarkedNode::new(Item::new(tag("b"), "Beta")), MarkedNode::new(Item::new(tag("c"), "Gamma"))];
+        let mut bmp = mdshared_text::Bitmap::new(800, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        // opened at a row near the window's foot: pushed up (its top moves, it is not "above")
+        let mut menu = WinMenu::tree(nodes(), (100.0, 580.0), 200.0, false);
+        menu.place(&mut p, Rect::new(0.0, 0.0, 800.0, 600.0), Look::ROUNDED, false);
+        let (id, top) = (menu.identity(), menu.root().rect().y);
+        // the window shorter, the keys moving the highlight: the same menu, wherever it stands
+        menu.place(&mut p, Rect::new(0.0, 0.0, 800.0, 590.0), Look::ROUNDED, false);
+        menu.key(&KeyName::Down);
+        assert_ne!(menu.root().rect().y, top, "the placed top moved");
+        assert_eq!(menu.identity(), id);
+        // a menu that replaces it (another row's) is another one
+        let other = WinMenu::tree(nodes(), (100.0, 580.0), 200.0, false);
+        assert_ne!(other.identity(), id);
+        let flat: WinMenu = Menu::new(vec![Item::new(tag("a"), "Alpha")], 10.0, 10.0, false).into();
+        let flat2: WinMenu = Menu::new(vec![Item::new(tag("a"), "Alpha")], 10.0, 10.0, false).into();
+        assert_ne!(flat.identity(), flat2.identity());
+    }
 
     #[test]
     fn a_loading_account_gets_its_folders_inside_the_same_cascade() {

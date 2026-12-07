@@ -2655,8 +2655,8 @@ impl Shell {
         false
     }
 
-    /// What a scroll of the list draws again: its rows, and the head and strip over them that
-    /// follow the scroll (the sticky heading is inside the rows).
+    /// What a scroll of the list draws again: the rows' body (the sticky heading and the bar are
+    /// drawn inside it).
     fn list_surface(&self, body: Rect) -> Rect {
         Rect::new(body.x, body.y, body.w, body.h)
     }
@@ -5771,9 +5771,9 @@ impl App for Shell {
             // the menuShadow setting's strength, times the global scale (`ui::elevation::install`)
             let area = Rect::new(0.0, 0.0, w, h);
             m.place(p, area, Self::menu_look(), cx.high_contrast());
-            // a menu that stands somewhere else than last frame (a right click on another row
-            // while one was open) enters afresh
-            let at = m.root_anchor();
+            // a menu that replaced another (a right click on another row while one was open)
+            // enters afresh; the same menu filtered, or pushed up from the window's foot, does not
+            let at = m.identity();
             if self.fx.menu_at.is_some_and(|a| a != at) { kit::menu::restart(menu_k); }
             self.fx.menu_at = Some(at);
             let t = kit::menu::presence(menu_k, true, m.presence_bounds());
