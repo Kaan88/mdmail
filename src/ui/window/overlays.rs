@@ -68,6 +68,8 @@ pub(super) struct Sheet {
     scroll: f32,
     hits: Vec<(SheetHit, Rect)>,
     hover: Option<SheetHit>,
+    /// The tab or Close a press is on, until the release.
+    press: crate::ui::press::Press<SheetHit>,
     /// The body's visible rectangle (the wheel's).
     body: Rect,
     /// The card as last drawn (a press outside it closes the sheet).
@@ -650,12 +652,14 @@ impl Shell {
         if self.signed_out() || self.menu.is_some() { return; }
         self.ov.pal = None;
         self.ov.centre = None;
-        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: { let mut f = TextField::new(); f.set_undo(true); f }, filter_in: textin::input("mdmail.field.shortcuts"), filter_hit: FieldHit { area: Rect::default(), face: Face::Ui, size: 13.0, scale: 1.0 }, scroll: 0.0, hits: vec![], hover: None, body: Rect::default(), card: Rect::default(), content_h: 0.0 });
+        self.ov.sheet = Some(Sheet { tab: tab_of(self.view), filter: { let mut f = TextField::new(); f.set_undo(true); f }, filter_in: textin::input("mdmail.field.shortcuts"), filter_hit: FieldHit { area: Rect::default(), face: Face::Ui, size: 13.0, scale: 1.0 }, scroll: 0.0, hits: vec![], hover: None, press: Default::default(), body: Rect::default(), card: Rect::default(), content_h: 0.0 });
         cx.request_redraw_all();
     }
 
     pub(super) fn sheet_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some(s) = self.ov.sheet.as_mut() else { return false };
+        // a lost press or focus lets go of a held button before the field hears it
+        if matches!(event, Event::PressLost { .. } | Event::Focus(false)) { s.press.cancel(); }
         // the filter's edit menu, its drag and Shift+F10 (`ui::textin`): the filter always has the keyboard
         if textin::before(cx, s, true, event) { cx.request_redraw_all(); return true; }
         let mut close = false;
@@ -670,7 +674,7 @@ impl Shell {
             Event::Key(k) => {
                 let Some(name) = &k.name else { return true };
                 match name {
-                    KeyName::Escape => close = true,
+                    KeyName::Escape => { if !s.press.cancel() { close = true; } }
                     KeyName::Char('k' | 'K') if k.mods.ctrl => close = true,
                     KeyName::Char('?') if s.filter.text().is_empty() => close = true,
                     KeyName::Tab => { s.tab = (s.tab + if k.mods.shift { 3 } else { 1 }) % keys::TABS.len(); s.scroll = 0.0; }
@@ -694,14 +698,22 @@ impl Shell {
             Event::Press { x, y, button: Button::Left, .. } => {
                 let on = s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h);
                 match on {
-                    Some(SheetHit::Tab(i)) => { s.tab = i; s.scroll = 0.0; }
-                    Some(SheetHit::Close) => close = true,
+                    // a tab or Close acts on release over the one the press was on
+                    Some(SheetHit::Tab(_) | SheetHit::Close) => { s.press.arm(on); }
                     Some(SheetHit::Field) => {}
                     // a press beside the card closes the sheet (Bulwark's backdrop)
                     None => if !s.body.contains(*x, *y) && !s.card.contains(*x, *y) { close = true; }
                 }
                 // on the filter: the caret goes where the press is
                 textin::after_press(cx, s, (on == Some(SheetHit::Field)).then_some(()), true, event);
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                let on = s.hits.iter().find(|(_, r)| r.contains(*x, *y)).map(|(h, _)| *h);
+                match s.press.release(on) {
+                    Some(SheetHit::Tab(i)) => { s.tab = i; s.scroll = 0.0; }
+                    Some(SheetHit::Close) => close = true,
+                    _ => {}
+                }
             }
             // a right press on the filter: its edit menu
             Event::Press { x, y, button: Button::Right, .. } if s.hits.iter().any(|(h, r)| *h == SheetHit::Field && r.contains(*x, *y)) => {
@@ -790,7 +802,7 @@ impl Shell {
         p.text(Face::Semibold, m.text_title, card.x + pad, top + 16.0, "Keyboard shortcuts", pal.text, 300.0);
         // the close button, the filter, the tabs
         let close = Rect::new(card.right() - pad - 28.0, top + 2.0, 28.0, 28.0);
-        if s.hover == Some(SheetHit::Close) { p.rbox(close, m.radius, pal.hover); }
+        if s.hover == Some(SheetHit::Close) { p.rbox(close, m.radius, if s.press.is(&SheetHit::Close) { pal.press } else { pal.hover }); }
         p.icon(icons::CROSS, 14.0, close.cx(), close.cy(), pal.muted);
         s.hits.push((SheetHit::Close, close));
         let fr = Rect::new(close.x - 12.0 - 220.0, top + 2.0, 220.0, 28.0);
@@ -805,7 +817,7 @@ impl Shell {
         for (i, name) in keys::TABS.iter().enumerate() {
             let lw = tab_ws[i];
             let r = Rect::new(x, ty, lw, 28.0);
-            if i == s.tab { p.rbox(r, m.radius, pal.on); } else if s.hover == Some(SheetHit::Tab(i)) { p.rbox(r, m.radius, pal.hover); }
+            if i == s.tab { p.rbox(r, m.radius, pal.on); } else if s.hover == Some(SheetHit::Tab(i)) { p.rbox(r, m.radius, if s.press.is(&SheetHit::Tab(i)) { pal.press } else { pal.hover }); }
             p.text_center(if i == s.tab { Face::Semibold } else { Face::Ui }, 13.0, r, name, if i == s.tab { pal.text } else { pal.muted });
             s.hits.push((SheetHit::Tab(i), r));
             x += lw + 2.0;
@@ -856,7 +868,7 @@ impl Shell {
         p.text(Face::Ui, m.text_small, footer.x + pad, footer.cy(), msg, pal.muted, footer.w - 160.0);
         let b = Rect::new(footer.right() - pad - 96.0, footer.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0, 96.0, 32.0);
         let hov = b.contains(self.pointer.0, self.pointer.1);
-        overlay::draw_dialog_button(p, &pal, b, "Close", false, hov, false);
+        overlay::draw_dialog_button(p, &pal, b, "Close", false, hov, hov && s.press.is(&SheetHit::Close));
         s.hits.push((SheetHit::Close, b));
         textin::draw_menus(s, p, &pal, Rect::new(0.0, 0.0, w, h));
     }

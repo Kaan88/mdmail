@@ -13,6 +13,7 @@ use crate::ui::actions::{self, Do, Draft, Kind, RiskyAsk, RiskyPress, ThumbGuard
 use crate::ui::reader_pane::{BannerView, Part};
 use crate::ui::webview::{self, LinkAct, MailWeb, Place, WebEvent};
 use crate::reader::{Banner, Step};
+use crate::ui::press::Pressed;
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
 
@@ -112,6 +113,10 @@ impl WebCover {
     }
 }
 
+/// The buttons of the "Open anyway?" question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskyHit { Cancel, Open }
+
 /// The reader's U5 state in the window.
 #[derive(Default)]
 pub struct Rx {
@@ -178,6 +183,10 @@ pub struct Rx {
     pub place: Option<Place>,
     /// "Open anyway?" about a risky attachment, while it is up.
     pub risky: Option<RiskyAsk>,
+    /// The risky question's button a press is on, until the release.
+    pub risky_press: crate::ui::press::Press<RiskyHit>,
+    /// The composer placeholder's Close (or the dimmed window), armed by a press.
+    pub draft_press: crate::ui::press::Press<()>,
     /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
     /// a real message's body parts, so a delivered mail can be shown in the demo window.
     pub demo_body: Option<Value>,
@@ -1801,7 +1810,7 @@ impl Shell {
             p.text(Face::Ui, m.text, panel.x + 96.0, y, if v.is_empty() { "\u{2014}" } else { v }, pal.text, panel.w - 116.0);
             y += 28.0;
         }
-        button::draw(p, &pal, close, "Close", button::Kind::Primary, button::Look { hovered: close.contains(self.pointer.0, self.pointer.1), ..Default::default() });
+        button::draw(p, &pal, close, "Close", button::Kind::Primary, button::Look { hovered: close.contains(self.pointer.0, self.pointer.1), pressed: self.rx.draft_press.is(&()) && close.contains(self.pointer.0, self.pointer.1), ..Default::default() });
     }
 
     /// The picker and the composer placeholder over the window (after the content, before the menu).
@@ -1844,14 +1853,15 @@ impl Shell {
         p.text(Face::Semibold, m.text, panel.x + 20.0, panel.y + 62.0, &q.name, pal.text, wide);
         p.text(Face::Ui, m.text, panel.x + 20.0, panel.y + 88.0, "This kind of file can run a program on this computer.", pal.text, wide);
         p.text(Face::Ui, m.text_small, panel.x + 20.0, panel.y + 110.0, "Open it only when you know the sender and expected the file.", pal.muted, wide);
-        for (r, label, kind, on) in [(cancel, "Cancel", button::Kind::Primary, !q.on_open), (open, "Open anyway", button::Kind::Secondary, q.on_open)] {
-            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), ..Default::default() });
+        for (r, label, kind, on, on_open_btn) in [(cancel, "Cancel", button::Kind::Primary, !q.on_open, false), (open, "Open anyway", button::Kind::Secondary, q.on_open, true)] {
+            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), pressed: self.rx.risky_press.is(&if on_open_btn { RiskyHit::Open } else { RiskyHit::Cancel }) && r.contains(self.pointer.0, self.pointer.1), ..Default::default() });
             if on { focus::draw_ring(p, &pal, r, m.radius); }
         }
     }
 
     /// Takes the question down (answered, expired, or another message).
     pub(super) fn risky_close(&mut self) {
+        self.rx.risky_press.cancel();
         if self.rx.risky.take().is_some() { self.timers.cancel(Timer::Risky); }
     }
 
@@ -1875,12 +1885,23 @@ impl Shell {
         if self.rx.code.is_some() { return self.code_event(cx, event); }
         if self.rx.risky.is_some() {
             match event {
-                // a press beside the buttons does nothing: the second click of a double click lands there
-                Event::Press { x, y, clicks, .. } => {
+                // a button answers on release over the one it was pressed on; a press beside the buttons
+                // does nothing (the second click of a double click lands there, and one too soon after
+                // the question showed arms nothing)
+                Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
                     let (_, cancel, open) = self.risky_geo(cx);
-                    if cancel.contains(*x, *y) { self.risky_close(); }
-                    else if open.contains(*x, *y) { self.risky_answer(cx, *clicks); }
+                    let ready = self.rx.risky.as_ref().is_some_and(|q| matches!(q.press(cx.now(), 1), RiskyPress::Open));
+                    let at = |x: f32, y: f32| if cancel.contains(x, y) { Some(RiskyHit::Cancel) } else if ready && open.contains(x, y) { Some(RiskyHit::Open) } else { None };
+                    let pressed = self.rx.risky_press.event(event, at);
+                    let lost = matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none();
+                    match pressed {
+                        Some(Pressed::Fire(RiskyHit::Cancel)) => self.risky_close(),
+                        Some(Pressed::Fire(RiskyHit::Open)) => self.risky_answer(cx, 1),
+                        _ => {}
+                    }
+                    if lost { return false; }
                 }
+                Event::Key(_) if self.rx.risky_press.escape(event) => {}
                 Event::PointerMove { .. } => {}
                 Event::Key(k) => {
                     let on_open = self.rx.risky.as_ref().is_some_and(|q| q.on_open);
@@ -1892,7 +1913,7 @@ impl Shell {
                         _ => {}
                     }
                 }
-                Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
             }
             cx.request_redraw_all();
@@ -1901,10 +1922,16 @@ impl Shell {
         if self.rx.draft.is_some() {
             let (panel, close) = self.draft_geo(cx);
             match event {
-                Event::Press { x, y, .. } if close.contains(*x, *y) || !panel.contains(*x, *y) => { self.rx.draft = None; }
-                Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; }
+                Event::Key(_) if self.rx.draft_press.escape(event) => {}
+                Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
+                    let at = |x: f32, y: f32| (close.contains(x, y) || !panel.contains(x, y)).then_some(());
+                    let pressed = self.rx.draft_press.event(event, at);
+                    if matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none() { return false; }
+                    if let Some(Pressed::Fire(())) = pressed { self.rx.draft = None; self.rx.draft_press.cancel(); }
+                }
+                Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Enter)) => { self.rx.draft = None; self.rx.draft_press.cancel(); }
                 Event::PointerMove { .. } => {}
-                Event::Key(_) | Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                Event::Key(_) | Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
             }
             cx.request_redraw_all();
@@ -2411,7 +2438,7 @@ impl Shell {
                 self.compose(cx, k, false);
                 format!("ok {}", self.rx.last)
             }
-            "draft" if rest == "close" => { self.rx.draft = None; cx.request_redraw_all(); "ok".into() }
+            "draft" if rest == "close" => { self.rx.draft = None; self.rx.draft_press.cancel(); cx.request_redraw_all(); "ok".into() }
             "banner" => {
                 let (key, act) = (args.next().unwrap_or(""), args.next().unwrap_or(""));
                 let found = self.reader.banners.iter().enumerate().find(|(_, b)| b.key == key)

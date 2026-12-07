@@ -1,5 +1,6 @@
 //! Folder import/export and the follow-up on the exact messages written to disk.
 use super::*;
+use crate::ui::press::{Press, Pressed};
 use super::folder_menu::{Ask, FCmd};
 use crate::mailexport::{self, MsgRef};
 use mdshared_ui::controls::button;
@@ -20,6 +21,7 @@ pub(super) struct Job {
     cancel: Arc<AtomicBool>,
     progress: Option<(usize, usize)>,
     hover: bool,
+    press: Press<()>,
 }
 
 impl Job {
@@ -55,7 +57,7 @@ impl Shell {
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.fm.transfer = Some(Job { kind, cancel: cancel.clone(), progress: None, hover: false });
+        self.fm.transfer = Some(Job { kind, cancel: cancel.clone(), progress: None, hover: false, press: Press::new() });
         Some(cancel)
     }
 
@@ -94,7 +96,7 @@ impl Shell {
         };
         p.text(Face::Ui, self.m.text, card.x + 12.0, cancel.cy(), &text, pal.text, (cancel.x - card.x - 20.0).max(0.0));
         button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look {
-            hovered: job.hover, disabled: !job.cancellable(), ..Default::default()
+            hovered: job.hover, pressed: job.press.is(&()) && job.hover, disabled: !job.cancellable(), ..Default::default()
         });
         if self.focus.ring_visible(Fid::TransferCancel) { focus::draw_ring(p, &pal, cancel, 6.0); }
         let bar = Rect::new(card.x + 12.0, card.bottom() - 15.0, (card.w - 24.0).max(0.0), 4.0);
@@ -104,21 +106,32 @@ impl Shell {
 
     pub(super) fn transfer_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.fm.transfer.is_none() { return false; }
+        let button = self.transfer_button(cx);
+        let card = self.transfer_card(cx);
+        let Some(job) = self.fm.transfer.as_mut() else { return false };
+        // Cancel answers on release over the button the press was on
+        let live = job.cancellable();
+        if job.press.escape(event) { cx.request_redraw_all(); return true; }
         match event {
-            Event::Press { x, y, button: Button::Left, clicks: 1 } if self.transfer_button(cx).contains(*x, *y) => {
-                self.focus.focus(Fid::TransferCancel);
-                self.focus.pointer_used();
+            Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
+                let act = job.press.event(event, |x, y| (live && button.contains(x, y)).then_some(()));
+                match act {
+                    Some(Pressed::Armed(())) => { self.focus.focus(Fid::TransferCancel); self.focus.pointer_used(); }
+                    Some(Pressed::Fire(())) => { self.cancel_transfer(); }
+                    _ => {}
+                }
+                if act.is_some() { cx.request_redraw_all(); return true; }
+                // a press on the card is not the window's
+                return matches!(event, Event::Press { x, y, .. } if card.contains(*x, *y));
             }
             Event::Key(k) if self.focus.focused() == Some(Fid::TransferCancel) &&
                 matches!(k.name, Some(KeyName::Enter | KeyName::Space)) => {
                 if k.repeat { return true; }
+                job.press.cancel();
             }
-            Event::Press { x, y, .. } if self.transfer_card(cx).contains(*x, *y) => return true,
             Event::PointerMove { x, y } => {
-                let hover = self.transfer_button(cx).contains(*x, *y);
-                if let Some(job) = self.fm.transfer.as_mut() {
-                    if job.hover != hover { job.hover = hover; cx.request_redraw_all(); }
-                }
+                let hover = button.contains(*x, *y);
+                if job.hover != hover { job.hover = hover; cx.request_redraw_all(); }
                 return false;
             }
             _ => return false,
@@ -129,7 +142,7 @@ impl Shell {
     }
 
     pub(super) fn preview_transfer(&mut self, kind: JobKind) {
-        self.fm.transfer = Some(Job { kind, cancel: Arc::new(AtomicBool::new(false)), hover: false,
+        self.fm.transfer = Some(Job { kind, cancel: Arc::new(AtomicBool::new(false)), hover: false, press: Press::new(),
             progress: Some((8, if matches!(kind, JobKind::Import) { 40 } else { 20 })) });
     }
 

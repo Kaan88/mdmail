@@ -20,6 +20,7 @@ use mdshared_ui::submenu::MarkedNode;
 use crate::dnd::{self as mdnd, MailDrop};
 use crate::ui::folder_tree::{self, Section};
 use folder_tree::PENDING;
+use crate::ui::press::Pressed;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
@@ -111,6 +112,7 @@ pub struct FolderUi {
     ask_focus: crate::ui::confirm::Choice,
     save_focus: crate::ui::confirm::SaveChoice,
     ask_hover: Option<AskHit>,
+    ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
     pub rename: Option<(Naming, Rename)>,
     gfx: Gfx,
@@ -585,6 +587,7 @@ impl Shell {
         self.fm.ask_login = mail::view_login();
         self.fm.ask_at = Some(std::time::Instant::now());
         self.fm.ask_hover = None;
+        self.fm.ask_press.cancel();
         self.fm.ask_hits.clear();
     }
 
@@ -829,15 +832,18 @@ impl Shell {
         let Some(a) = self.fm.ask.clone() else { return };
         let (title, text, yes) = self.ask_words(&a);
         let (w, h) = cx.size();
+        // pressed only while the pointer is still over it
+        let press = self.fm.ask_press.armed().copied().filter(|h| self.fm.ask_hover == Some(*h));
         if matches!(a, Ask::SaveEditor(_)) {
             let hover = match self.fm.ask_hover { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
+            let pressed = match press { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
             let hits = crate::ui::confirm::draw_save(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-                self.m.text, &title, &text, hover, self.fm.save_focus);
+                self.m.text, &title, &text, hover, pressed, self.fm.save_focus);
             self.fm.ask_hits.extend(hits.map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
         }
         let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), false, self.fm.ask_focus);
+            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
         self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
     }
 
@@ -857,15 +863,25 @@ impl Shell {
                     let h = hit(self, *x, *y);
                     if h != self.fm.ask_hover { self.fm.ask_hover = h; cx.request_redraw_all(); }
                 }
-                Event::Press { x, y, button: Button::Left, clicks: 1 } => match hit(self, *x, *y) {
-                    Some(AskHit::Yes) => self.ask_answer(cx, true),
-                    Some(AskHit::No) => self.ask_answer(cx, false),
-                    Some(AskHit::SaveEditor(choice)) => if let Ask::SaveEditor(editor) = a {
-                        self.fm.ask = None;
-                        self.answer_editor_change(cx, editor, choice);
-                    },
-                    None => {}
-                },
+                // Escape while a button is held only lets go of it
+                Event::Key(_) if self.fm.ask_press.escape(event) => {}
+                // a button answers on release over the one it was pressed on
+                Event::Press { .. } | Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) => {
+                    let hits = self.fm.ask_hits.clone();
+                    let at = |x: f32, y: f32| hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
+                    let pressed = self.fm.ask_press.event(event, at);
+                    let lost = matches!(event, Event::PressLost { .. } | Event::Focus(false)) && pressed.is_none();
+                    match pressed {
+                        Some(Pressed::Fire(AskHit::Yes)) => self.ask_answer(cx, true),
+                        Some(Pressed::Fire(AskHit::No)) => self.ask_answer(cx, false),
+                        Some(Pressed::Fire(AskHit::SaveEditor(choice))) => if let Ask::SaveEditor(editor) = a {
+                            self.fm.ask = None;
+                            self.answer_editor_change(cx, editor, choice);
+                        },
+                        _ => {}
+                    }
+                    if lost { return false; }
+                }
                 Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
                     use crate::ui::confirm::SaveChoice;
                     let choice = match k.name {
@@ -886,7 +902,7 @@ impl Shell {
                     Some(crate::ui::confirm::Key::Answer(choice)) => self.ask_answer(cx, choice == crate::ui::confirm::Choice::Action),
                     _ => {}
                 },
-                Event::Press { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}
+                Event::Text(_) | Event::Wheel { .. } => {}
                 _ => return false,
             }
             cx.request_redraw_all();
