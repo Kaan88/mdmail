@@ -201,7 +201,10 @@ impl AttKind {
     }
 
     fn colour(self) -> Rgb {
-        match self { AttKind::Pdf => [0xc4, 0x31, 0x4b], AttKind::Sheet => [0x49, 0x82, 0x05], AttKind::Image => [0x0f, 0x6c, 0xbd], AttKind::Archive => [0x98, 0x6f, 0x0b], AttKind::Doc => [0x60, 0x60, 0x60] }
+        {
+            use crate::ui::tokens::{file_colour, FileKind};
+            file_colour(match self { AttKind::Pdf => FileKind::Pdf, AttKind::Sheet => FileKind::Sheet, AttKind::Image => FileKind::Image, AttKind::Archive => FileKind::Archive, AttKind::Doc => FileKind::Other })
+        }
     }
 }
 

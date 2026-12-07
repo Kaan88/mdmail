@@ -2484,12 +2484,13 @@ fn mid_ellipsis(p: &mut Painter, size: f32, name: &str, w: f32) -> String {
 
 /// The file tile colour of an attachment (kit `.bg-pdf` and the rest) and its glyph.
 fn file_tile(badge: &str) -> (Rgb, &'static str) {
+    use crate::ui::tokens::{file_colour, FileKind};
     match badge {
-        "PDF" => ([0xc4, 0x31, 0x4b], icons::PDF),
-        "PNG" | "JPG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "SVG" | "HEIC" => ([0x87, 0x64, 0xb8], icons::IMAGE),
-        "XLS" | "XLSX" | "CSV" | "ODS" => ([0x49, 0x82, 0x05], icons::SHEET),
-        "ZIP" | "7Z" | "RAR" | "GZ" | "TAR" => ([0x98, 0x6f, 0x0b], icons::ZIP),
-        _ => ([0x0f, 0x6c, 0xbd], icons::DOC),
+        "PDF" => (file_colour(FileKind::Pdf), icons::PDF),
+        "PNG" | "JPG" | "JPEG" | "GIF" | "WEBP" | "BMP" | "SVG" | "HEIC" => (file_colour(FileKind::Image), icons::IMAGE),
+        "XLS" | "XLSX" | "CSV" | "ODS" => (file_colour(FileKind::Sheet), icons::SHEET),
+        "ZIP" | "7Z" | "RAR" | "GZ" | "TAR" => (file_colour(FileKind::Archive), icons::ZIP),
+        _ => (file_colour(FileKind::Other), icons::DOC),
     }
 }
 
