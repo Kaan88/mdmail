@@ -37,7 +37,7 @@ impl Shell {
         let Some(act) = Act::from_id(id) else { return };
         if self.sched.busy { return; }
         let Some(row) = self.reader.guard.current().map(String::from) else { return };
-        let Some((submission, _)) = crate::schedule::submission_of(&row) else {
+        let Some((submission, current)) = crate::schedule::submission_of(&row) else {
             self.status = "This message is no longer scheduled.".as_warning();
             return;
         };
@@ -63,7 +63,7 @@ impl Shell {
                 if max == 0 {
                     self.status = "Scheduled send is not supported for this account.".as_warning();
                 } else {
-                    self.sched.dialog = Some((Dialog::reschedule(chrono::Local::now(), max), row, submission));
+                    self.sched.dialog = Some((Dialog::reschedule(current, chrono::Local::now(), max), row, submission));
                 }
             }
         }
@@ -92,15 +92,26 @@ impl Shell {
             let res = crate::schedule::cancel(&c, &submission, edit);
             post::hop(move |sh, cx| {
                 sh.sched.busy = false;
-                if !sh.is_live(&client) { return; }
+                if !sh.is_live(&client) { sh.refresh_banners(); return cx.request_redraw_all(); }
                 match res {
-                    Err(e) => sh.status = format!("Could not cancel the send: {e}").as_error(),
+                    Err(e) => {
+                        let sent = e.contains("already been sent");
+                        sh.status = format!("Could not cancel the send: {e}").as_error();
+                        // the list still shows it as held: read it again so the banner goes
+                        if sent { sh.reload_list(); }
+                    }
                     Ok(draft) => {
                         sh.sched_gone(cx, &row);
                         match (edit, draft) {
                             (true, Some(message)) if sh.composer.is_none() => {
+                                // an account change in progress says so itself
+                                if sh.draft_open_blocked(cx) { return; }
                                 sh.compose_draft(cx, &message);
-                                sh.status = Status::success("Send cancelled. Edit the message, then send or schedule it again.");
+                                sh.status = if sh.composer.is_some() {
+                                    Status::success("Send cancelled. Edit the message, then send or schedule it again.")
+                                } else {
+                                    Status::warning("Send cancelled. It is in Drafts; it could not be opened here.")
+                                };
                             }
                             (true, _) => sh.status = Status::warning("Send cancelled. The message is in Drafts; it could not be opened here."),
                             (false, _) => sh.status = Status::success("Send cancelled. The message is back in Drafts."),
@@ -124,7 +135,11 @@ impl Shell {
     /// The picker's time was chosen: moves the release to it.
     fn sched_reschedule(&mut self, row: String, submission: String, at_ms: i64) {
         let Some(when) = chrono::DateTime::from_timestamp_millis(at_ms).map(|d| d.with_timezone(&chrono::Local)) else { return };
-        let Some(client) = self.reader_client().filter(|_| self.reader.guard.current() == Some(row.as_str())) else {
+        if self.reader.guard.current() != Some(row.as_str()) {
+            self.status = "The message is no longer open. Open it again to reschedule it.".as_warning();
+            return;
+        }
+        let Some(client) = self.reader_client() else {
             self.status = NOT_CONNECTED.as_error();
             return;
         };
@@ -135,7 +150,7 @@ impl Shell {
             let res = crate::schedule::reschedule(&c, &submission, when);
             post::hop(move |sh, cx| {
                 sh.sched.busy = false;
-                if !sh.is_live(&client) { return; }
+                if !sh.is_live(&client) { sh.refresh_banners(); return cx.request_redraw_all(); }
                 sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
                 // the row has a new submission (or is back in Drafts): the list is the server's again
                 if sh.reader.guard.current() == Some(row.as_str()) { sh.close_reader(cx); }
@@ -153,7 +168,7 @@ impl Shell {
     pub(super) fn sched_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let Some((dialog, _, _)) = self.sched.dialog.as_mut() else { return false };
         if matches!(event, Event::Focus(false) | Event::Resize { .. } | Event::Scale(_)) { dialog.close_time_list(); }
-        if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_)) { return false; }
+        if matches!(event, Event::Focus(_) | Event::Resize { .. } | Event::Scale(_) | Event::CloseRequested | Event::Theme { .. } | Event::Contrast { .. } | Event::Wake(_)) { return false; }
         let action = dialog.event(cx, event);
         match action {
             DialogAction::Stay => {}
@@ -219,7 +234,7 @@ mod tests {
         assert_eq!((title.as_str(), button), ("Cancel this scheduled send?", "Cancel send"));
         assert!(body.contains("Drafts"));
         assert!(!shell.sched_modal());
-        shell.sched.dialog = Some((Dialog::reschedule(chrono::Local::now(), 7 * 86400), "held2".into(), "sub-1".into()));
+        shell.sched.dialog = Some((Dialog::reschedule(None, chrono::Local::now(), 7 * 86400), "held2".into(), "sub-1".into()));
         assert!(shell.sched_modal());
         assert_eq!(shell.sched.dialog.as_ref().unwrap().0.title(), "Reschedule send");
     }

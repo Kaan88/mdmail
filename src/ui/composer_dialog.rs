@@ -85,8 +85,10 @@ impl Dialog {
         }
     }
 
-    pub fn schedule(now: DateTime<Local>, max: u64) -> Self {
-        let initial = crate::schedule::dialog_start(None, now);
+    pub fn schedule(now: DateTime<Local>, max: u64) -> Self { Self::schedule_from(None, now, max) }
+
+    fn schedule_from(initial: Option<DateTime<Local>>, now: DateTime<Local>, max: u64) -> Self {
+        let initial = crate::schedule::dialog_start(initial, now);
         let today = toolkit_date(now.date_naive());
         let calendar = Calendar::new(Some(toolkit_date(initial.date_naive())), today);
         let h12 = crate::settings::h12();
@@ -100,8 +102,8 @@ impl Dialog {
     }
 
     /// The same picker for a message already scheduled: it moves the release.
-    pub fn reschedule(now: DateTime<Local>, max: u64) -> Self {
-        let mut d = Self::schedule(now, max);
+    pub fn reschedule(current: Option<DateTime<Local>>, now: DateTime<Local>, max: u64) -> Self {
+        let mut d = Self::schedule_from(current, now, max);
         d.title = "Reschedule send";
         d
     }
