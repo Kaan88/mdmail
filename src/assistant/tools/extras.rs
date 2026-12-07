@@ -34,7 +34,7 @@ pub(super) fn tools() -> Vec<Tool> {
                 "forward": {"type": ["object", "null"], "properties": {"enabled": bool_(""), "to": p(), "keepCopy": bool_("")}, "required": ["enabled", "to", "keepCopy"]}
             }), &[]), confirm, prepare_vacation, set_vacation),
         read("list_filters", "List the current account's mail filter rules and their ids.", obj(json!({}), &[]), list_filters),
-        write("add_filter_rule", "Add one filter. For several conditions or actions give `conditions` and `actions` arrays and `match` (all = every condition, any = at least one);             e.g. from X or subject contains Y, then move to a folder and mark read. For a single condition and action the flat field/action arguments still work. The user reviews and approves it before it is saved.",
+        write("add_filter_rule", "Add one filter. For several conditions or actions give `conditions` and `actions` arrays and `match` (all = every condition, any = at least one); e.g. from X or subject contains Y, then move to a folder and mark read. For a single condition and action the flat field/action arguments still work. The user reviews and approves it before it is saved.",
             obj(json!({
                 "name": p(), "match": {"type": "string", "enum": ["all", "any"], "description": "How several conditions combine. Default all."},
                 "conditions": {"type": "array", "minItems": 1, "maxItems": MAX_ROWS, "items": obj(json!({
@@ -120,7 +120,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
     let effect: String = [("forward", " This changes where your mail goes."), ("discard", " This silently discards matching mail."),
         ("reject", " This rejects matching mail and can send a rejection response.")]
         .iter().filter(|(k, _)| kinds.contains(k)).map(|x| x.1).collect();
-    let message = format!("{verb} filter “{}” on {}. {effect}", str_arg(&rule, "name"), describe_account(&t));
+    let message = format!("{verb} filter “{}” on {}.{effect}", str_arg(&rule, "name"), describe_account(&t));
     let details = format!("{}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
     a["_target"] = records::pin(&t);
     a["_script"] = json!({"state": script.state, "before": script.text, "after": text, "rule": rule["id"], "add": add});
@@ -132,17 +132,22 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
 /// arrays, or the older flat fields as a single row each. Folders are resolved by the caller.
 fn parse_rows(a: &Value, ext: &[String]) -> Result<(Vec<rules::Cond>, Vec<rules::Act>, bool), String> {
     let unavailable = "Use a condition and action available in the Settings filter editor.";
-    let rows = |key: &str, flat: Value| -> Result<Vec<Value>, String> {
-        match a.get(key) {
-            Some(Value::Array(v)) if !v.is_empty() && v.len() <= MAX_ROWS => Ok(v.clone()),
+    let rows = |key: &str, flat_keys: &[&str], flat: Value| -> Result<Vec<Value>, String> {
+        match a.get(key).filter(|v| !v.is_null()) {
+            Some(Value::Array(v)) if !v.is_empty() && v.len() <= MAX_ROWS => {
+                let flat_used = flat_keys.iter().any(|k| match &a[*k] { Value::Null => false, Value::String(s) => !s.is_empty(), Value::Bool(b) => *b, _ => true });
+                if flat_used { return Err(format!("Give either {key} or the single-row fields ({}), not both.", flat_keys.join("/"))); }
+                Ok(v.clone())
+            }
             Some(Value::Array(_)) => Err(format!("Give between 1 and {MAX_ROWS} {key}.")),
-            _ => Ok(vec![flat]),
+            Some(_) => Err(format!("{key} must be an array.")),
+            None => Ok(vec![flat]),
         }
     };
     let flat_cond = json!({"field": a["field"], "comparator": a["comparator"], "value": a["value"], "header": a["header"]});
     let flat_act = json!({"action": a["action"], "action_value": a["action_value"], "keepCopy": a["keepCopy"]});
     let mut conds = vec![];
-    for c in rows("conditions", flat_cond)? {
+    for c in rows("conditions", &["field", "comparator", "value", "header"], flat_cond)? {
         let field = str_arg(&c, "field");
         if !rules::FIELDS.iter().any(|f| f.0 == field) { return Err(unavailable.into()); }
         let cmp = c["comparator"].as_str().filter(|s| !s.is_empty())
@@ -153,12 +158,21 @@ fn parse_rows(a: &Value, ext: &[String]) -> Result<(Vec<rules::Cond>, Vec<rules:
         conds.push(rules::Cond { field: field.into(), cmp: cmp.into(), value: str_arg(&c, "value").into(), header: str_arg(&c, "header").into() });
     }
     let mut acts = vec![];
-    for x in rows("actions", flat_act)? {
+    for x in rows("actions", &["action", "action_value", "keepCopy"], flat_act)? {
         let kind = str_arg(&x, "action");
         if !rules::ACTS.iter().any(|action| action.0 == kind) || !sieve::action_offered(kind, ext) { return Err(unavailable.into()); }
         acts.push(rules::Act { kind: kind.into(), value: str_arg(&x, "action_value").trim().into(), mailbox: String::new(), keep_copy: x["keepCopy"] == true });
     }
-    let any = match a["match"].as_str() { None | Some("") | Some("all") => false, Some("any") => true, _ => return Err("match must be all or any.".into()) };
+    let kinds: Vec<&str> = acts.iter().map(|x| x.kind.as_str()).collect();
+    if kinds.iter().position(|k| *k == "stop").is_some_and(|i| i + 1 != kinds.len()) {
+        return Err("\"Don't apply later filters\" must be the last action.".into());
+    }
+    let rejects = kinds.iter().filter(|k| **k == "reject").count();
+    if rejects > 1 || (rejects == 1 && kinds.iter().any(|k| matches!(*k, "move" | "copy" | "keep" | "forward"))) {
+        return Err("Reject cannot be combined with another delivery action or a second reject.".into());
+    }
+    let any = match &a["match"] { Value::Null => false, Value::String(m) if m.is_empty() || m == "all" => false, Value::String(m) if m == "any" => true,
+        _ => return Err("match must be all or any.".into()) };
     Ok((conds, acts, any))
 }
 
@@ -423,6 +437,35 @@ mod combined_filter_tests {
     fn the_flat_form_is_one_condition_and_one_action_matching_all() {
         let (conds, acts, any) = parse_rows(&json!({"name": "n", "field": "subject", "value": "x", "action": "star"}), &ext()).unwrap();
         assert!(!any && conds.len() == 1 && acts.len() == 1 && conds[0].cmp == "contains");
+    }
+
+    #[test]
+    fn mixing_arrays_with_flat_fields_and_odd_action_orders_are_refused() {
+        let mut a = proposal();
+        a["field"] = json!("from");
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("not both"));
+        let mut a = proposal();
+        a["action"] = json!("star");
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("not both"));
+        let mut a = proposal();
+        a["conditions"] = json!("from x");
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("array"));
+        let mut a = proposal();
+        a["match"] = json!(true);
+        assert!(parse_rows(&a, &ext()).is_err());
+        let mut a = proposal();
+        a["actions"] = json!([{"action": "stop"}, {"action": "mark_read"}]);
+        assert!(parse_rows(&a, &ext()).unwrap_err().contains("last"));
+        a["actions"] = json!([{"action": "mark_read"}, {"action": "stop"}]);
+        assert!(parse_rows(&a, &ext()).is_ok());
+        let rx: Vec<String> = vec!["reject".into()];
+        let mut a = proposal();
+        a["actions"] = json!([{"action": "reject", "action_value": "no"}, {"action": "move", "action_value": "Bills"}]);
+        assert!(parse_rows(&a, &rx).unwrap_err().contains("Reject"));
+        a["actions"] = json!([{"action": "reject", "action_value": "no"}, {"action": "reject", "action_value": "no"}]);
+        assert!(parse_rows(&a, &rx).is_err());
+        a["actions"] = json!([{"action": "mark_read"}, {"action": "reject", "action_value": "no"}]);
+        assert!(parse_rows(&a, &rx).is_ok());
     }
 
     #[test]
