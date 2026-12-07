@@ -287,6 +287,12 @@ impl Shell {
                 if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }
                 return mine;
             }
+            // Escape, a lost press or focus let go of a held button without acting
+            Event::Key(ref k) if k.name == Some(KeyName::Escape) && page.cancel_press() => { cx.request_redraw_all(); return true; }
+            Event::PressLost { .. } | Event::Focus(false) => {
+                if page.cancel_press() { cx.request_redraw_all(); return true; }
+                return false;
+            }
             Event::Press { x, y, button: Button::Left, clicks } if modal || area.contains(x, y) => {
                 self.status.clear();
                 if !modal {

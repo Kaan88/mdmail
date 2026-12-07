@@ -58,6 +58,7 @@ mod senders;
 pub(crate) mod demo_senders;
 pub mod metrics;
 pub mod popup;
+pub mod press;
 pub mod post;
 pub mod reader_pane;
 pub mod thread_view;

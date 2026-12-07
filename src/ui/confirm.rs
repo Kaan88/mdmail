@@ -38,19 +38,19 @@ impl SaveChoice {
 
 /// Returns the Cancel and action hit rectangles, in that order.
 pub fn draw(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str,
-    action: &str, hover: Option<bool>, pressed: bool, focused: Choice) -> (Rect, Rect) {
+    action: &str, hover: Option<bool>, pressed: Option<bool>, focused: Choice) -> (Rect, Rect) {
     let foot = draw_card(p, pal, win, font, title, body);
     let y = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
     let aw = overlay::dialog_button_w(p, action);
     let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - aw, y, aw, 32.0);
     let cw = overlay::dialog_button_w(p, "Cancel");
     let cancel = Rect::new(ok.x - 8.0 - cw, y, cw, 32.0);
-    overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, hover == Some(false), false);
+    overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, hover == Some(false), pressed == Some(false));
     if action == "Archive" {
-        overlay::draw_dialog_button(p, pal, ok, action, true, hover == Some(true), pressed);
+        overlay::draw_dialog_button(p, pal, ok, action, true, hover == Some(true), pressed == Some(true));
     } else {
         button::draw(p, pal, ok, action, button::Kind::Destructive,
-            button::Look { hovered: hover == Some(true), pressed, ..Default::default() });
+            button::Look { hovered: hover == Some(true), pressed: pressed == Some(true), ..Default::default() });
     }
     focus::draw_ring(p, pal, if focused == Choice::Action { ok } else { cancel }, 6.0);
     (cancel, ok)
@@ -78,7 +78,7 @@ fn draw_card(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, 
 }
 
 pub fn draw_save(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &str, body: &str,
-    hover: Option<SaveChoice>, focused: SaveChoice) -> [(SaveChoice, Rect); 3] {
+    hover: Option<SaveChoice>, pressed: Option<SaveChoice>, focused: SaveChoice) -> [(SaveChoice, Rect); 3] {
     use SaveChoice::{Cancel, Discard, Save};
     let foot = draw_card(p, pal, win, font, title, body);
     let y = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
@@ -88,7 +88,7 @@ pub fn draw_save(p: &mut Painter, pal: &Palette, win: Rect, font: f32, title: &s
             let w = overlay::dialog_button_w(p, label);
             let rect = Rect::new(right - w, y, w, 32.0);
             right = rect.x - 8.0;
-            button::draw(p, pal, rect, label, kind, button::Look { hovered: hover == Some(choice), ..Default::default() });
+            button::draw(p, pal, rect, label, kind, button::Look { hovered: hover == Some(choice), pressed: pressed == Some(choice), ..Default::default() });
             if focused == choice { focus::draw_ring(p, pal, rect, 6.0); }
             (choice, rect)
         })

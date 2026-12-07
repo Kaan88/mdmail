@@ -34,6 +34,7 @@ impl Shell {
     }
 }
 use crate::gsearch;
+use crate::ui::press::Pressed;
 use crate::search_history::{self, Suggestion};
 use crate::search_ui;
 use mdshared_ui::controls::field::Look as FieldLook;
@@ -95,6 +96,8 @@ pub(super) struct Panel {
     geo: Vec<(PHit, Rect)>,
     hover: Option<PHit>,
     ring: bool,
+    /// The button a press is on, until the release.
+    press: crate::ui::press::Press<PHit>,
 }
 
 /// What the search's dropdown and panel keep.
@@ -110,7 +113,7 @@ pub(super) struct SearchUi {
     rows_for: Option<String>,
     pub geo: Option<PopGeo>,
     /// A press landed on the dropdown: its release is the dropdown's too.
-    swallow: bool,
+    press: crate::ui::press::Press<PopItem>,
     was_focused: bool,
     pub panel: Option<Panel>,
 }
@@ -288,7 +291,7 @@ impl Panel {
             date: 0, custom_after: p.mail.after.clone(),
             read: match p.mail.unread { Some(true) => 1, Some(false) => 2, None => 0 },
             attach: p.mail.has_attachment == Some(true), starred: p.mail.starred == Some(true),
-            raw: raw.to_string(), init, rect: Rect::default(), geo: Vec::new(), hover: None, ring: false,
+            raw: raw.to_string(), init, rect: Rect::default(), geo: Vec::new(), hover: None, ring: false, press: Default::default(),
         }
     }
 
@@ -424,7 +427,9 @@ impl Shell {
                 Layout::Head(t, hy) => { p.text(Face::Semibold, m.text_label, ix + 14.0, hy + HEAD / 2.0, t, pal.muted, iw - 28.0); }
                 Layout::Row(row) => {
                     let r = row.r;
-                    if keyed == Some(row.item) || pointed == Some(row.item) { p.rbox(r, 5.0, pal.hover); }
+                    if keyed == Some(row.item) || pointed == Some(row.item) {
+                        p.rbox(r, 5.0, if pointed == Some(row.item) && self.sx.press.is(&row.item) { pal.press } else { pal.hover });
+                    }
                     let lead = Rect::new(r.x, r.y, LEAD, r.h);
                     let (mut tx, cy) = (r.x + LEAD, r.cy());
                     let mut hint = String::new();
@@ -470,6 +475,8 @@ impl Shell {
         if self.sx.panel.is_some() { return self.panel_event(cx, event); }
         let Some(geo) = self.sx.geo.clone() else { return false };
         match event {
+            // Escape while a row is held only lets go of it
+            Event::Key(_) if self.sx.press.escape(event) => { cx.request_redraw_all(); true }
             Event::Key(k) => {
                 let n = geo.nav.len() as i32;
                 match &k.name {
@@ -497,13 +504,17 @@ impl Shell {
                 cx.request_redraw_all();
                 true
             }
+            // a row is chosen on release over the one the press was on
             Event::Press { x, y, button: Button::Left, .. } if geo.rect.contains(*x, *y) => {
-                self.sx.swallow = true;
-                if let Some((it, _)) = geo.items.iter().find(|(_, r)| r.contains(*x, *y)) { self.pop_pick(cx, *it); }
+                self.sx.press.event(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it));
                 cx.request_redraw_all();
                 true
             }
-            Event::Release { x, y, .. } if self.sx.swallow && geo.rect.contains(*x, *y) => { self.sx.swallow = false; true }
+            Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) if self.sx.press.armed().is_some() => {
+                if let Some(Pressed::Fire(it)) = self.sx.press.event(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it)) { self.pop_pick(cx, it); }
+                cx.request_redraw_all();
+                true
+            }
             Event::Press { x, y, .. } if geo.rect.contains(*x, *y) => true,
             Event::Wheel { .. } if geo.rect.contains(self.pointer.0, self.pointer.1) => true,
             _ => false,
@@ -566,6 +577,22 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// A Filters button answers (released over the one it was pressed on).
+    fn panel_press(&mut self, cx: &mut Cx<'_, Msg>, h: PHit) {
+        let Some(panel) = self.sx.panel.as_mut() else { return };
+        match h {
+            PHit::Date => { panel.date = (panel.date + 1) % 4; if panel.date > 0 { panel.custom_after = None; } }
+            PHit::Read(n) => panel.read = n,
+            PHit::Attach => panel.attach = !panel.attach,
+            PHit::Starred => panel.starred = !panel.starred,
+            PHit::Clear => panel.clear(),
+            PHit::Cancel => { self.sx.panel = None; }
+            PHit::Search => { self.apply_filters(cx); }
+            PHit::From | PHit::Words => {}
+        }
+        cx.request_redraw_all();
+    }
+
     fn panel_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         let btn = self.head_rect(list_head::HeadPart::Filters);
         let Some(panel) = self.sx.panel.as_mut() else { return false };
@@ -602,21 +629,25 @@ impl Shell {
                         panel.ring = false;
                         if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
                     }
-                    Some(PHit::Date) => { panel.date = (panel.date + 1) % 4; if panel.date > 0 { panel.custom_after = None; } }
-                    Some(PHit::Read(n)) => panel.read = n,
-                    Some(PHit::Attach) => panel.attach = !panel.attach,
-                    Some(PHit::Starred) => panel.starred = !panel.starred,
-                    Some(PHit::Clear) => panel.clear(),
-                    Some(PHit::Cancel) => { self.sx.panel = None; }
-                    Some(PHit::Search) => return { self.apply_filters(cx); true },
+                    // the buttons act on release over the one the press was on
+                    Some(h) => { panel.press.arm(Some(h)); }
                     None => { panel.focus = None; }
                 }
                 cx.request_redraw_all();
                 true
             }
-            Event::Release { .. } => {
+            Event::Release { x, y, button } => {
                 if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
+                if *button == Button::Left {
+                    let at = panel.at(*x, *y);
+                    if let Some(h) = panel.press.release(at) { self.panel_press(cx, h); return true; }
+                }
+                cx.request_redraw_all();
                 true
+            }
+            Event::PressLost { .. } | Event::Focus(false) => {
+                if panel.press.cancel() { cx.request_redraw_all(); return true; }
+                false
             }
             Event::Text(_) | Event::Preedit(_) | Event::ImeEnabled | Event::ImeDisabled => {
                 if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); cx.request_redraw_all(); }
@@ -630,7 +661,7 @@ impl Shell {
                     if o.taken() { cx.request_redraw_all(); return true; }
                 }
                 match &k.name {
-                    Some(KeyName::Escape) => { self.sx.panel = None; }
+                    Some(KeyName::Escape) => { if !panel.press.cancel() { self.sx.panel = None; } }
                     Some(KeyName::Enter) if !k.repeat => return { self.apply_filters(cx); true },
                     Some(KeyName::Tab) => {
                         let order = [None, Some(0u8), Some(1u8)];
@@ -689,7 +720,7 @@ impl Shell {
         p.text(Face::Ui, m.text_small, ix, cy + 8.0, "Date", pal.muted, col);
         let d = Rect::new(ix, cy + 20.0, col, 28.0);
         geo.push((PHit::Date, d));
-        p.frame(d, 6.0, if hover == Some(PHit::Date) { pal.hover } else { pal.field }, super::super::fieldstyle::rest_edge(&pal, false));
+        p.frame(d, 6.0, if hover == Some(PHit::Date) { if panel.press.is(&PHit::Date) { pal.press } else { pal.hover } } else { pal.field }, super::super::fieldstyle::rest_edge(&pal, false));
         p.text(Face::Ui, m.text, d.x + 10.0, d.cy(), &panel.date_label(), pal.text, d.w - 36.0);
         p.icon(icons::DOWN, 12.0, d.right() - 16.0, d.cy(), pal.muted);
         let rx = ix + col + 12.0;
@@ -701,7 +732,7 @@ impl Shell {
             let r = Rect::new(sr.x + 1.0 + i as f32 * sw, sr.y + 1.0, sw, sr.h - 2.0);
             geo.push((PHit::Read(i as u8), r));
             let on = panel.read == i as u8;
-            if on { p.rbox(r, 5.0, pal.accent); } else if hover == Some(PHit::Read(i as u8)) { p.rbox(r, 5.0, pal.hover); }
+            if on { p.rbox(r, 5.0, pal.accent); } else if hover == Some(PHit::Read(i as u8)) { p.rbox(r, 5.0, if panel.press.is(&PHit::Read(i as u8)) { pal.press } else { pal.hover }); }
             p.text_center(if on { Face::Semibold } else { Face::Ui }, m.text, r, label, if on { pal.on_accent } else { pal.text });
         }
         cy += 48.0 + 12.0;
@@ -710,7 +741,7 @@ impl Shell {
             let row = Rect::new(ix, cy, iw, 30.0);
             let r = checkbox::rect(p, row, label);
             geo.push((hit, r));
-            let look = ChoiceLook { hovered: r.contains(px, py), ..ChoiceLook::default() };
+            let look = ChoiceLook { hovered: r.contains(px, py), pressed: r.contains(px, py) && panel.press.is(&hit), ..ChoiceLook::default() };
             checkbox::draw(p, &pal, r, label, if on { checkbox::State::Checked } else { checkbox::State::Unchecked }, look);
             cy += 30.0 + 12.0;
         }
@@ -721,8 +752,8 @@ impl Shell {
         let cancel = Rect::new(search.x - 8.0 - cw, cy, cw, 28.0);
         geo.push((PHit::Search, search));
         geo.push((PHit::Cancel, cancel));
-        button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look { hovered: cancel.contains(px, py), ..Default::default() });
-        button::draw(p, &pal, search, "Search", button::Kind::Primary, button::Look { hovered: search.contains(px, py), ..Default::default() });
+        button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look { hovered: cancel.contains(px, py), pressed: cancel.contains(px, py) && panel.press.is(&PHit::Cancel), ..Default::default() });
+        button::draw(p, &pal, search, "Search", button::Kind::Primary, button::Look { hovered: search.contains(px, py), pressed: search.contains(px, py) && panel.press.is(&PHit::Search), ..Default::default() });
         panel.rect = rect;
         panel.geo = geo;
         let full = Rect::new(0.0, 0.0, w, h);

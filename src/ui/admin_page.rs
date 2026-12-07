@@ -334,6 +334,20 @@ impl Page {
         // a delete asked about is confirmed only by the very next press on it
         if !matches!(h, Some(Hit::Delete(_))) { self.confirm = None; }
         let Some(h) = h else { return Act::Redraw };
+        // a button answers on release over the one the press was on (the further clicks of a double click arm nothing)
+        if Self::is_button(h) {
+            if clicks > 1 { self.pressed = None; return Act::None; }
+            return Act::Redraw;
+        }
+        self.activate(h, clicks)
+    }
+
+    /// The hits that are buttons: they act on release; the rest (rows, fields, charts) on press.
+    fn is_button(h: Hit) -> bool {
+        matches!(h, Hit::Group(_) | Hit::Nav(_) | Hit::Range | Hit::Refresh | Hit::Sub(_) | Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls)
+    }
+
+    fn activate(&mut self, h: Hit, clicks: u8) -> Act {
         match h {
             Hit::Group(dash) => { if dash { self.dash_open = !self.dash_open; } else { self.mgmt_open = !self.mgmt_open; } Act::Redraw }
             Hit::Nav(n) => { self.side_on = false; self.go(n, ""); Act::Load }
@@ -366,8 +380,19 @@ impl Page {
         }
     }
 
-    pub fn release(&mut self, _x: f32, _y: f32) -> Act {
-        if self.pressed.take().is_some() { Act::Redraw } else { Act::None }
+    pub fn release(&mut self, x: f32, y: f32) -> Act {
+        let Some(armed) = self.pressed.take() else { return Act::None };
+        if Self::is_button(armed) && self.hit_at(x, y) == Some(armed) { self.activate(armed, 1) } else { Act::Redraw }
+    }
+
+    /// Escape, a lost press or the window losing focus: the held button is let go without acting.
+    pub fn cancel_press(&mut self) -> bool { self.pressed.take().is_some() }
+
+    /// A whole click at a place: its press, then its release.
+    pub fn click(&mut self, x: f32, y: f32, clicks: u8) -> Act {
+        let a = self.press(x, y, clicks);
+        let r = self.release(x, y);
+        if matches!(r, Act::None | Act::Redraw) { a } else { r }
     }
 
     pub fn wheel(&mut self, dy: f32) -> bool {
@@ -457,7 +482,7 @@ impl Page {
 
     /// A press on a hit wherever it was drawn (automation).
     pub fn press_hit(&mut self, h: Hit) -> Act {
-        match self.rect_of(h) { Some(r) => self.press(r.cx(), r.cy(), 1), None => Act::None }
+        match self.rect_of(h) { Some(r) => self.click(r.cx(), r.cy(), 1), None => Act::None }
     }
 
     /// The form's message (automation).
@@ -1434,12 +1459,42 @@ mod tests {
     }
 
     #[test]
+    fn a_button_acts_on_release_over_it_not_on_press_or_after_dragging_off() {
+        // a page in the list: pressing it changes nothing, releasing over it opens it
+        let mut p = queue_page();
+        let nav = Rect::new(0.0, 0.0, 100.0, 30.0);
+        p.hits = vec![(Hit::Nav(Nav::Sec(0)), nav)];
+        assert_eq!(p.press(5.0, 5.0, 1), Act::Redraw);
+        assert_eq!(p.nav, Nav::Sec(2), "a press alone opens nothing");
+        assert_eq!(p.release(500.0, 500.0), Act::Redraw, "released away from it: nothing");
+        assert_eq!(p.nav, Nav::Sec(2));
+        p.press(5.0, 5.0, 1);
+        assert!(p.cancel_press(), "Escape or a lost press lets go");
+        assert_eq!(p.release(5.0, 5.0), Act::None);
+        assert_eq!(p.nav, Nav::Sec(2));
+        p.press(5.0, 5.0, 1);
+        assert_eq!(p.release(6.0, 6.0), Act::Load);
+        assert_eq!(p.nav, Nav::Sec(0));
+        // the trash button asks only on release over it
+        let mut q = queue_page();
+        q.sel = Some(0);
+        q.hits = vec![(Hit::Delete(0), Rect::new(0.0, 0.0, 20.0, 20.0))];
+        assert_eq!(q.press(5.0, 5.0, 1), Act::Redraw);
+        assert!(q.confirm.is_none());
+        assert_eq!(q.release(50.0, 50.0), Act::Redraw);
+        assert!(q.confirm.is_none());
+        q.press(5.0, 5.0, 1);
+        assert!(matches!(q.release(5.0, 5.0), Act::Say(_)));
+        assert!(q.confirm.is_some());
+    }
+
+    #[test]
     fn extra_clicks_never_confirm_or_run() {
         // the trash button: a double click's second press does not delete
         let mut p = queue_page();
         p.hits = vec![(Hit::Delete(0), Rect::new(0.0, 0.0, 20.0, 20.0))];
-        assert!(matches!(p.press(5.0, 5.0, 1), Act::Say(_)));
-        assert_eq!(p.press(5.0, 5.0, 2), Act::None);
+        assert!(matches!(p.click(5.0, 5.0, 1), Act::Say(_)));
+        assert_eq!(p.click(5.0, 5.0, 2), Act::None);
         assert!(p.confirm.is_some(), "still asked, not deleted");
         // a triple click that opened an action's dialog does not answer it
         let mut a = Page::new();
@@ -1447,9 +1502,9 @@ mod tests {
         a.set_table(admin::actions_page());
         a.open_action(1);
         a.dlg_hits = vec![(Hit::DlgOk, Rect::new(0.0, 0.0, 20.0, 20.0))];
-        assert_eq!(a.press(5.0, 5.0, 3), Act::None);
+        assert_eq!(a.click(5.0, 5.0, 3), Act::None);
         assert_eq!(a.dialog.as_ref().map(|d| d.stage()), Some("confirm"));
-        assert!(matches!(a.press(5.0, 5.0, 1), Act::Run(..)));
+        assert!(matches!(a.click(5.0, 5.0, 1), Act::Run(..)));
     }
 
     #[test]
