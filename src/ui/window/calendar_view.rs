@@ -1133,13 +1133,14 @@ impl Shell {
                         match res {
                             Ok(r) => {
                                 let summary = cal_extra::import_summary(&r);
+                                let problem = !r.failed.is_empty();
                                 if d.retain_failures(&picked, &target, r, finished) {
                                     sh.cal_arm_import_check(cx, Duration::ZERO);
                                     sh.cal_load(true);
                                     sh.fetch_reminders(cx, true);
                                     cx.request_redraw_all();
                                 } else {
-                                    sh.cal_dialog_done(cx, Ok(summary));
+                                    sh.cal_dialog_done_with(cx, Ok(summary), problem);
                                 }
                             }
                             Err(e) => sh.cal_dialog_done(cx, Err(e)),
@@ -1221,11 +1222,14 @@ impl Shell {
 
     /// An import or a subscription finished: done closes the dialog and reads the calendar
     /// again, a failure stays in the dialog.
-    fn cal_dialog_done(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>) {
+    fn cal_dialog_done(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>) { self.cal_dialog_done_with(cx, res, false) }
+
+    /// `problem`: something of it was refused, so the line is a warning.
+    fn cal_dialog_done_with(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>, problem: bool) {
         match res {
             Ok(msg) => {
                 if let Some(p) = self.cal.page.as_mut() { p.dlg = None; }
-                self.status = Status::success(msg);
+                self.status = if problem { Status::warning(msg) } else { Status::success(msg) };
                 if matches!(self.session, Session::Live { .. }) { self.cal_load(true); self.fetch_reminders(cx, true); } else { self.cal_sync(); }
             }
             Err(e) => { if let Some(g) = self.cal.page.as_mut().and_then(|p| p.dlg.as_mut()) { g.failed(e); } }

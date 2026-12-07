@@ -61,6 +61,8 @@ pub(super) struct Toasts {
     hits: Vec<(u64, RichToast)>,
     /// The status line's toast has no end time (Notification duration "Until I close them").
     endless: bool,
+    /// The status line's toast has an action link.
+    actioned: bool,
     /// The status line just set is a mail action's: its undo entry and the toast's glyph.
     undo_next: Option<(u64, &'static str)>,
     /// The mail action toasts up: (toast key, undo entry).
@@ -71,15 +73,17 @@ pub(super) struct Toasts {
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None }
+        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None }
     }
 
     /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
     /// was cleared or when it had no end time (it would stay for good under the new one); else it
     /// keeps its time. `endless`: the new toast has no end time.
     fn status_changed(&mut self, next: Option<(Toast, Option<Instant>)>, endless: bool) {
+        // a toast with an action link goes when something else is said: its link would answer the wrong line
+        let actioned = std::mem::take(&mut self.actioned);
         if let Some(k) = self.key.take() {
-            if next.is_none() || self.endless { self.stack.hide(k); }
+            if next.is_none() || self.endless || actioned { self.stack.hide(k); }
         }
         self.endless = false;
         if let Some((toast, until)) = next {
@@ -160,6 +164,7 @@ impl Shell {
                 // an ordinary toast with no end time gives way to the next line
                 let endless = !err && next.as_ref().is_some_and(|(_, until)| !undo && until.is_none());
                 self.toasts.status_changed(next, endless);
+                self.toasts.actioned = self.status.action().is_some() && self.toasts.key.is_some();
             }
         } else if undo {
             // the countdown moves in place
@@ -296,11 +301,31 @@ impl Shell {
     /// run says its own line).
     pub(super) fn run_status_action(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(action) = self.status.action().cloned() else { return };
-        self.status.clear();
+        // its toast goes with its line: a new try says its own
+        match self.toasts.key { Some(k) => self.close_toast(k), None => self.status.clear() }
         match action {
-            StatusAction::RetryMail { ids, action, expanded } => { self.act_with_confirm(cx, ids, &action, true, expanded); }
+            StatusAction::RetryMail(r) => {
+                if !self.retry_belongs_here(&r) {
+                    self.status = Status::warning("Switch back to that account to try again.");
+                    return cx.request_redraw_all();
+                }
+                self.act_in(cx, r.ids, &r.action, &r.folder, r.confirmed, r.expanded);
+            }
         }
         cx.request_redraw_all();
+    }
+
+    /// The login of the account on screen ("" when none is live): what a Retry belongs to.
+    pub(super) fn retry_login(&self) -> String {
+        match &self.session { Session::Live { client, .. } => client.login_key().to_owned(), _ => String::new() }
+    }
+
+    /// Whether Retry may run `r`: its rows belong to the account on screen.
+    pub(super) fn retry_belongs_here(&self, r: &super::status::MailRetry) -> bool { r.login == self.retry_login() }
+
+    /// A mail action to offer again from a failure, for the account on screen.
+    pub(super) fn mail_retry(&self, ids: Vec<String>, action: &str, expanded: bool, confirmed: bool) -> super::status::MailRetry {
+        super::status::MailRetry { ids, action: action.to_string(), expanded, folder: self.open.clone().unwrap_or_default(), confirmed, login: self.retry_login() }
     }
 
     /// The close button of toast `key`.
@@ -485,6 +510,7 @@ mod tests {
         assert_eq!(texts, ["Could not save", "Saved."]);
     }
 
+fn mail_retry(ids: Vec<String>, action: &str, expanded: bool) -> super::super::status::MailRetry {        super::super::status::MailRetry { ids, action: action.into(), expanded, folder: String::new(), confirmed: true, login: "a@example.test".into() }    }
     /// Every failure T2 names renders as a warning (a problem with the warning glyph), whatever its words.
     #[test]
     fn each_listed_failure_wears_the_warning_glyph() {
@@ -493,11 +519,11 @@ mod tests {
         let cases = [
             says::file_open_failed("report.pdf", "the server said no"),
             says::open_failed("Work", "Mailbox/get failed"),
-            says::mail_write_failed(super::super::reader_actions::not_connected("bob@example.test"), ids.clone(), "archive", false),
-            says::mail_rows_failed(true, ids.clone(), 3, "a: refused", "delete", false),
-            says::mail_rows_failed(false, ids.clone(), 3, "a: refused", "move", false),
+            says::mail_write_failed(super::super::reader_actions::not_connected("bob@example.test"), mail_retry(ids.clone(), "archive", false)),
+            says::mail_rows_failed(true, 3, "a: refused", mail_retry(ids.clone(), "delete", false)),
+            says::mail_rows_failed(false, 3, "a: refused", mail_retry(ids.clone(), "move", false)),
             says::sign_in_again("Work"),
-            says::mail_write_failed("Could not archive: offline".into(), ids, "archive", false),
+            says::mail_write_failed("Could not archive: offline".into(), mail_retry(ids, "archive", false)),
             Status::error("Could not save task notes: offline"),
         ];
         for s in cases {
@@ -513,16 +539,36 @@ mod tests {
     fn mail_write_failures_offer_retry_and_skipped_ones_are_a_warning() {
         use super::super::status::says;
         let ids = vec!["a".to_string(), "b".to_string()];
-        let s = says::mail_write_failed("Could not archive: offline".into(), ids.clone(), "archive", true);
+        let s = says::mail_write_failed("Could not archive: offline".into(), mail_retry(ids.clone(), "archive", true));
         assert_eq!(s.kind(), StatusKind::Error);
-        assert_eq!(s.action(), Some(&StatusAction::RetryMail { ids: ids.clone(), action: "archive".into(), expanded: true }));
+        assert_eq!(s.action(), Some(&StatusAction::RetryMail(mail_retry(ids.clone(), "archive", true))));
         assert_eq!(s.action().map(StatusAction::label), Some("Retry"));
-        let skipped = says::mail_rows_failed(true, ids.clone(), 3, "", "delete", false);
+        let skipped = says::mail_rows_failed(true, 3, "", mail_retry(ids.clone(), "delete", false));
         assert_eq!(skipped.kind(), StatusKind::Warning);
         assert!(skipped.contains("2 of 3 messages were skipped"));
         assert!(skipped.action().is_some());
-        assert_eq!(says::mail_rows_failed(false, ids, 3, "", "move", false).kind(), StatusKind::Error);
+        assert_eq!(says::mail_rows_failed(false, 3, "", mail_retry(ids, "move", false)).kind(), StatusKind::Error);
         assert_eq!(says::sign_in_again("Work").kind(), StatusKind::Warning);
+    }
+
+    #[test]
+    fn a_retry_does_not_run_for_another_account_and_its_toast_goes_when_something_else_is_said() {
+        let shell = Shell::new(true);
+        let mut r = mail_retry(vec!["a".into()], "archive", false);
+        r.login = "bob@example.test".into();
+        assert!(!shell.retry_belongs_here(&r), "bare ids of one account must not act on another");
+        r.login = shell.retry_login();
+        assert!(shell.retry_belongs_here(&r));
+        // an actioned toast does not stay under another line: its link would answer the wrong thing
+        let now = Instant::now();
+        let mut t = Toasts::new();
+        let failed = Status::error("Could not archive").with_action(StatusAction::RetryMail(mail_retry(vec!["a".into()], "archive", false)));
+        t.status_changed(Some((status_toast_of(&failed, None, true), None)), false);
+        t.actioned = true;
+        t.status_changed(Some((status_toast_of(&Status::from("Saved."), None, true), None)), false);
+        t.stack.tick(now + Duration::from_secs(5));
+        let texts: Vec<&str> = t.stack.current().map(|(_, x)| x.text()).collect();
+        assert_eq!(texts, ["Saved."]);
     }
 
     #[test]
@@ -531,7 +577,7 @@ mod tests {
         assert_eq!(toast(Status::warning("x")), toast(Status::error("x")), "both wear the warning glyph");
         assert_ne!(toast(Status::warning("x")), toast(Status::success("x")));
         assert_ne!(toast(Status::info("x")), toast(Status::success("x")));
-        let retry = StatusAction::RetryMail { ids: vec!["a".into()], action: "archive".into(), expanded: false };
+        let retry = StatusAction::RetryMail(mail_retry(vec!["a".into()], "archive", false));
         assert_ne!(toast(Status::error("x").with_action(retry)), toast(Status::error("x")), "Retry is on the toast");
     }
 }

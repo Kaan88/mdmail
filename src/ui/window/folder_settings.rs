@@ -25,7 +25,7 @@ impl Shell {
         // Recover deleted items is a separate JMAP capability on this page. Its absence
         // must not disable controls for folders that have already loaded.
         if boxes.is_empty() {
-            self.status = crate::ui::settings_page::SERVER_WAIT.as_warning();
+            self.status = crate::ui::settings_page::SERVER_WAIT.as_info();
             return;
         }
         if kind != "folder.role" && !boxes.iter().any(|m| m["id"] == id) { return; }

@@ -1064,6 +1064,8 @@ impl Shell {
     /// may be saved or sent through another).
     fn drop_composer(&mut self, cx: &mut Cx<'_, Msg>) {
         self.flush_calendar_task(cx);
+        // a Retry belongs to the account it was said in
+        if self.status.action().is_some() { self.status.clear(); }
         // and the settings view, which shows the account's lines (U8)
         if self.settings_page.take().is_some() && self.view == RailItem::Settings { self.view = RailItem::Mail; }
         if let Some(mut c) = self.composer.take() {

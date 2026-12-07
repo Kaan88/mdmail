@@ -444,7 +444,7 @@ impl Shell {
         if hit {
             // it could not be parked now (the status says why): the keyboard goes back to its text
             if focus.is_some_and(inline_skips) { self.focus.focus(Fid::Comp(CPart::Body)); }
-            if self.status.is_empty() { self.status = INLINE_FIRST.into(); }
+            if self.status.is_empty() { self.status = INLINE_FIRST.as_warning(); }
             cx.request_redraw_all();
         }
         hit
@@ -1659,7 +1659,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
-            self.status = "Wait for the attachments to finish uploading.".as_warning();
+            self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
         }
         // some of them could not be carried in: asked each time (Back to editing the default)
@@ -2189,7 +2189,7 @@ impl Shell {
     /// Close: an untouched composer goes; one with content is saved as a draft first.
     fn compose_close(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
-            self.status = "Wait for the attachments to finish uploading.".as_warning();
+            self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
         }
         self.suspend_writing(cx);

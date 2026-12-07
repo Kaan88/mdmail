@@ -183,7 +183,7 @@ impl Shell {
                 cx.request_redraw_all();
             });
         };
-        self.status = "Restoring messages…".into();
+        self.status = "Restoring messages…".as_info();
         for (ids, patches) in groups {
             if let Err(error) = queue_restore(crate::writeq::global(), &client, &user, &ids, patches, RestoreGuard::Conversation, pool_login, done.clone()) {
                 done(Err(error));

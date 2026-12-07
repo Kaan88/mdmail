@@ -247,7 +247,11 @@ impl Shell {
                 if !sh.finish_transfer(&cancel) { return; }
                 cx.request_redraw_all();
                 if !sh.is_live(&c) { return; }
-                sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(format!("Could not import: {e}")) };
+                sh.status = match res {
+                    Ok((said, false)) => Status::success(said),
+                    Ok((said, true)) => Status::warning(said),
+                    Err(e) => Status::error(format!("Could not import: {e}")),
+                };
                 sh.reload_folders_from(true);
                 sh.sync_list();
             });

@@ -766,7 +766,7 @@ impl Shell {
                 } else {
                     let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                     let on = crate::trustbook::setting_on(&settings::snapshot());
-                    let done: crate::trustbook::Finished = Arc::new(|msg: Option<Result<String, String>>| { post::hop(move |sh, cx| { if let Some(t) = msg { sh.status = match t { Ok(t) => Status::success(t), Err(t) => Status::error(t) }; } cx.request_redraw_all(); }); });
+                    let done: crate::trustbook::Finished = Arc::new(|msg: Option<Result<String, String>>| { post::hop(move |sh, cx| { if let Some(t) = msg { sh.status = match t { Ok(t) => Status::success(t), Err(t) => Status::warning(t) }; } cx.request_redraw_all(); }); });
                     crate::trustbook::trust_sender(done, c, from, on);
                 }
             }
@@ -1038,7 +1038,8 @@ impl Shell {
         let action = match self.write_plan(&ids, &action) {
             Ok(a) => a,
             Err(why) => {
-                self.status = says::mail_write_failed(why, ids.clone(), &asked, expanded);
+                self.status = if why == super::reader_actions::OTHER_ACCOUNT_FOLDER { Status::error(why) }
+                    else { says::mail_write_failed(why, self.mail_retry(ids.clone(), &asked, expanded, false)) };
                 cx.request_redraw_all();
                 return false;
             }
@@ -1145,14 +1146,14 @@ impl Shell {
                             sh.reload_folders();
                             sh.reload_list();
                             let reasons = plan.failures.iter().take(3).map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n");
-                            sh.status = says::mail_rows_failed(plan.permanent, failed.clone(), group.len(), &reasons, &plan.action, plan.expanded);
+                            sh.status = says::mail_rows_failed(plan.permanent, group.len(), &reasons, sh.mail_retry(failed.clone(), &plan.action, plan.expanded, true));
                         }
                     }
                     Err(e) => {
                         if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
                         sh.write_failed(cx, &deltas, &revert, &e);
                         // a selection split by account: which account's part failed
-                        sh.status = says::mail_write_failed(format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group)), group.clone(), &plan.action, plan.expanded);
+                        sh.status = says::mail_write_failed(format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group)), sh.mail_retry(group.clone(), &plan.action, plan.expanded, true));
                         sh.rx.last = format!("{} failed: {e}", plan.action);
                     }
                 }
@@ -1163,7 +1164,7 @@ impl Shell {
             // a login gone since the change was checked: the rows go back, nothing is sent
             if let Some(seq) = seq { self.undo_failed_group(seq, ids, &p.deltas); }
             self.write_failed(cx, &p.deltas, &p.revert, &e);
-            self.status = says::mail_write_failed(e, ids.to_vec(), &retry_action, retry_expanded);
+            self.status = says::mail_write_failed(e, self.mail_retry(ids.to_vec(), &retry_action, retry_expanded, true));
             cx.request_redraw_all();
             return false;
         }
@@ -1208,11 +1209,11 @@ impl Shell {
     /// else the list's.
     fn compose_for(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, ids: Vec<String>) {
         let [id] = ids.as_slice() else {
-            self.status = "Select one message to reply or forward.".as_warning();
+            self.status = "Select one message to reply or forward.".as_info();
             return;
         };
         let m = self.rx.msg.as_deref().filter(|m| m["id"] == id.as_str()).cloned().or_else(|| mail::email(id));
-        let Some(m) = m else { self.status = "Open a message to answer it.".as_warning(); return; };
+        let Some(m) = m else { self.status = "Open a message to answer it.".as_info(); return; };
         self.compose_answer(cx, kind, id, &m);
     }
 

@@ -1,5 +1,6 @@
 //! Copy a frozen menu selection to a folder in another connected account.
 use super::*;
+use super::status::StatusKind;
 use super::winmenu::WinMenu;
 use super::mail_transfer::{progress_for, JobKind};
 use super::reading::Cmd;
@@ -180,14 +181,17 @@ impl Shell {
                 });
                 report.failed.extend((0..missing).map(|_| (String::new(), "The source account is not connected.".into())));
                 let summary = copymsg::summary(&report, true);
-                Ok(if cancelled { format!("Copy cancelled. {summary}") } else { summary })
+                // none copied: an error; some left out or stopped: a warning
+                let kind = if report.failed.is_empty() && !cancelled { StatusKind::Success }
+                    else if report.copied.is_empty() && !report.failed.is_empty() { StatusKind::Error } else { StatusKind::Warning };
+                Ok((if cancelled { format!("Copy cancelled. {summary}") } else { summary }, kind))
             })();
             post::hop(move |sh, cx| {
                 crate::ctxmenu::folders_changed(&login);
                 if !sh.finish_transfer(&cancel) { return; }
                 cx.request_redraw_all();
                 if !sh.is_live(&active) { return; }
-                sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(format!("Could not copy: {e}")) };
+                sh.status = match res { Ok((said, kind)) => Status::new(kind, said), Err(e) => Status::error(format!("Could not copy: {e}")) };
                 sh.reload_folders_from(true);
                 sh.sync_list();
             });

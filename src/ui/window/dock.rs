@@ -158,7 +158,7 @@ impl Shell {
         }
         // a file on its way into a composer that holds nothing else: closing it would drop it
         if parked::uploads_block_park(blank, self.dock.uploading(k.gen)) {
-            self.status = "Wait for the attachments to finish uploading.".as_warning();
+            self.status = "Wait for the attachments to finish uploading.".as_info();
             cx.request_redraw_all();
             return false;
         }
@@ -842,7 +842,7 @@ impl Shell {
     /// The chip's close button: it goes once the server holds the draft (it stays in Drafts).
     fn dock_close(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
         if self.dock.slots.iter().any(|s| s.id == id && self.dock.uploading(s.comp.gen) > 0) {
-            self.status = "Wait for the attachments to finish uploading.".as_warning();
+            self.status = "Wait for the attachments to finish uploading.".as_info();
             return cx.request_redraw_all();
         }
         let Some(s) = self.dock.slot(id) else { return };

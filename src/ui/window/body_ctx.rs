@@ -378,7 +378,7 @@ impl Shell {
                 self.body_copy(&hit.selection, note);
             }
             BodyCmd::ReplyQuote => {
-                let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".as_warning(); return cx.request_redraw_all() };
+                let Some(m) = self.body_page_msg(&page) else { self.status = "Open a message to answer it.".as_info(); return cx.request_redraw_all() };
                 crate::compose::quote_only_next(Some(&hit.selection));
                 let id = match &page { BodyPage::Reader => self.reader.guard.current().unwrap_or("").to_string(), BodyPage::Card(id) => id.clone() };
                 self.compose_answer(cx, Kind::Reply, &id, &m);

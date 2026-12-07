@@ -430,9 +430,10 @@ fn report(done: usize, skipped: usize, failed: &[String]) -> String {
     msg
 }
 
-/// Run an upload with the answers to its conflicts (blocking); returns the message to show.
+/// Run an upload with the answers to its conflicts (blocking); returns the message to show and
+/// whether something went wrong.
 /// One file that fails is noted and the rest go on (D-M5-C06).
-pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<String, Choice>) -> String {
+pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<String, Choice>) -> (String, bool) {
     let (draft, acc, parent, existing, taken, ix) = (t.draft, &t.acc, &t.parent, &t.existing, &t.taken, &t.ix);
     let (mut done, mut skipped, mut failed) = (0usize, 0usize, vec![]);
     let put = |path: &std::path::Path, name: &str| -> Result<String, String> {
@@ -496,7 +497,7 @@ pub fn run_upload(c: &Client, t: &UploadTarget, job: Job, choices: &HashMap<Stri
         }
         Ok(())
     })();
-    match res { Err(e) => format!("Upload failed: {e}"), Ok(()) => report(done, skipped, &failed) }
+    match res { Err(e) => (format!("Upload failed: {e}"), true), Ok(()) => (report(done, skipped, &failed), !failed.is_empty()) }
 }
 
 /// A part file beside `target` that is not there yet: "<target>.part", then "<target>.1.part"…

@@ -260,7 +260,7 @@ impl Shell {
         for a in acts {
             match a {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
-                Act::Say(t) => self.status = t.as_warning(),
+                Act::Say(t) => self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() },
                 Act::Applied(key) if key.starts_with("tag.rename:") => {
                     let rows = mail::folder_rows();
                     let tags = mail::tag_rows();
@@ -395,7 +395,7 @@ impl Shell {
                 local = key != "admin.key" && !self.settings_applied(cx, &key);
             }
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
-            Act::Say(s) => self.status = s.as_warning(),
+            Act::Say(s) => self.status = if s == sp::SERVER_WAIT { s.as_info() } else { s.as_warning() },
             Act::Button(key) => self.settings_button(cx, &key),
             Act::IdentAction { key, asks } => {
                 self.settings_button(cx, &key);
@@ -530,7 +530,7 @@ impl Shell {
     /// A row's button.
     fn open_rule_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         let Some(page) = self.settings_page.as_ref() else { return };
-        if page.waits_for_key(key) { self.status = sp::SERVER_WAIT.as_warning(); return; }
+        if page.waits_for_key(key) { self.status = sp::SERVER_WAIT.as_info(); return; }
         let Some((editor, choices)) = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .and_then(|cache| crate::rule_settings::folder_choices(&cache, key)) else { return };
         let anchor = page.row_rect_for_key(key).unwrap_or_else(|| Rect::new(self.pointer.0, self.pointer.1, 0.0, 0.0));
@@ -644,7 +644,7 @@ impl Shell {
             k if k.starts_with("server.rule.action.folder:") => self.open_rule_folder_picker(cx, k),
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let Some(page) = self.settings_page.as_mut() else { return };
-                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.as_warning(); return; }
+                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.as_info(); return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);
                 if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
@@ -708,7 +708,7 @@ impl Shell {
                 let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                 let done: crate::trustbook::Finished = Arc::new(|msg: Option<Result<String, String>>| {
                     post::hop(move |sh, cx| {
-                        sh.status = match msg.clone() { Some(Ok(t)) => Status::success(t), Some(Err(t)) => Status::error(t), None => Status::success("Trusted senders saved.") };
+                        sh.status = match msg.clone() { Some(Ok(t)) => Status::success(t), Some(Err(t)) => Status::warning(t), None => Status::success("Trusted senders saved.") };
                         if let Some(p) = sh.settings_page.as_mut() { p.load(); }
                         cx.request_redraw_all();
                     });
@@ -726,7 +726,7 @@ impl Shell {
             "mailapp.calendar" | "mailapp.calendar.remove" => {
                 if self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
                     let remove = key.ends_with(".remove");
-                    self.status = if remove { "Removing registration…" } else { "Registering calendar links…" }.into();
+                    self.status = if remove { "Removing registration…" } else { "Registering calendar links…" }.as_info();
                     std::thread::spawn(move || {
                         static REGISTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
                         let _guard = REGISTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -776,7 +776,7 @@ impl Shell {
                 if let Some((title, body, epoch, rule_state)) = prompt {
                     self.ask_open(super::folder_menu::Ask::SettingsDelete { key: k.into(), title, body, epoch, rule_state });
                 } else if waiting {
-                    self.status = sp::SERVER_WAIT.as_warning();
+                    self.status = sp::SERVER_WAIT.as_info();
                 } else if let Some(job) = crate::server_settings::button(k, &self.srv) {
                     self.settings_server_job(job, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
@@ -845,7 +845,7 @@ impl Shell {
 
     pub(super) fn finish_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
         let Some(i) = self.accounts.iter().position(|account| &account.login == login) else {
-            self.status = "This account changed.as_warning(); reopen Manage accounts.".into();
+            self.status = "This account changed; reopen Manage accounts.".as_warning();
             cx.request_redraw_all();
             return;
         };

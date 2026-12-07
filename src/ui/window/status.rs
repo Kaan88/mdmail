@@ -21,13 +21,26 @@ pub(super) enum StatusKind {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum StatusAction {
     /// Do mail action `action` on `ids` again (a mail write failed and the rows are back).
-    RetryMail { ids: Vec<String>, action: String, expanded: bool },
+    RetryMail(MailRetry),
+}
+
+/// A mail action to do again: what it was, on which rows, from which folder, for which login.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MailRetry {
+    pub ids: Vec<String>,
+    pub action: String,
+    pub expanded: bool,
+    pub folder: String,
+    /// The question before the action (a delete for good) was already answered.
+    pub confirmed: bool,
+    /// The login the rows belong to: Retry does nothing for another account.
+    pub login: String,
 }
 
 impl StatusAction {
     /// The label of the toast's link.
     pub(super) fn label(&self) -> &'static str {
-        match self { StatusAction::RetryMail { .. } => "Retry" }
+        match self { StatusAction::RetryMail(_) => "Retry" }
     }
 }
 
@@ -94,20 +107,20 @@ impl<T: Into<String>> AsStatus for T {}
 /// The lines the shell says about the failures people most often meet, in one place: each says its
 /// kind, so no call site decides it by reading the words.
 pub(super) mod says {
-    use super::{Status, StatusAction};
+    use super::{MailRetry, Status, StatusAction};
 
     /// A mail write the shell refused before sending (`why`), or that failed outright: the rows are
     /// back and Retry does the action again.
-    pub(in crate::ui::window) fn mail_write_failed(text: String, ids: Vec<String>, action: &str, expanded: bool) -> Status {
-        Status::error(text).with_action(StatusAction::RetryMail { ids, action: action.to_string(), expanded })
+    pub(in crate::ui::window) fn mail_write_failed(text: String, retry: MailRetry) -> Status {
+        Status::error(text).with_action(StatusAction::RetryMail(retry))
     }
 
     /// Some rows of a write did not go: skipped (a delete that was not allowed) or not changed.
-    pub(in crate::ui::window) fn mail_rows_failed(permanent: bool, failed: Vec<String>, total: usize, reasons: &str, action: &str, expanded: bool) -> Status {
-        let n = failed.len();
+    pub(in crate::ui::window) fn mail_rows_failed(permanent: bool, total: usize, reasons: &str, retry: MailRetry) -> Status {
+        let n = retry.ids.len();
         let text = if permanent { format!("{n} of {total} messages were skipped. {reasons}") } else { format!("{n} of {total} messages could not be changed. {reasons}") };
         let s = if permanent { Status::warning(text) } else { Status::error(text) };
-        s.with_action(StatusAction::RetryMail { ids: failed, action: action.to_string(), expanded })
+        s.with_action(StatusAction::RetryMail(retry))
     }
 
     /// An account or folder that would not open.

@@ -174,7 +174,9 @@ impl Shell {
 
     /// A change went through (or failed): the status, then the contacts read again (the demo's are
     /// already changed).
-    fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) {
+    fn contacts_done(&mut self, cx: &mut Cx<'_, Msg>, said: String, select: Option<String>) { self.contacts_done_as(cx, said.into(), select) }
+
+    fn contacts_done_as(&mut self, cx: &mut Cx<'_, Msg>, said: Status, select: Option<String>) {
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
         }
@@ -489,7 +491,7 @@ impl Shell {
                     let res = contacts_x::import_cards(&c, &plan.cards, &plan.dupes, skip, None);
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
-                        sh.contacts_done(cx, contacts_x::import_message(&res), None);
+                        sh.contacts_done_as(cx, import_status(&res), None);
                     });
                 });
             }
@@ -628,6 +630,16 @@ impl Shell {
 
 /// Applies a ContactCard/set to the held contacts (the demo has no server): cards to create,
 /// (id, patch) to update (a patch key with a slash is a path, null removes), ids to destroy.
+/// How an import ended: all in, some left out (a warning, an error when none went in), or none.
+fn import_status(res: &Result<(usize, Vec<String>), String>) -> Status {
+    let said = contacts_x::import_message(res);
+    match res {
+        Ok((_, bad)) if bad.is_empty() => Status::success(said),
+        Ok((0, _)) | Err(_) => Status::error(said),
+        Ok(_) => Status::warning(said),
+    }
+}
+
 fn demo_set(create: Vec<Value>, update: Vec<(String, Value)>, destroy: Vec<String>) {
     let books = contacts::books();
     let mut all = contacts::cards();
