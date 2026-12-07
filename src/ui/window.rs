@@ -1251,6 +1251,7 @@ impl Shell {
         self.ai.open = false;
         self.cancel_folder_drag();
         self.fm = Default::default();
+        crate::ui::dialog::restart(kit::key("folder-ask"));
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader_closed();
@@ -5040,7 +5041,8 @@ impl App for Shell {
             }
         }
         // the scrollbars of the list and the tree take the pointer before what is under them
-        if self.scrollbars_event(cx, &event) { self.after(cx); return; }
+        // (not under a dialog or question: the dimmed page takes nothing)
+        if !self.modal_open() && !self.cal_modal() && self.scrollbars_event(cx, &event) { self.after(cx); return; }
         let popup_owns_pointer = popup::event_point(&event, self.pointer)
             .is_some_and(|(x, y)| self.popups().over(x, y));
         if matches!(event, Event::Press { .. } | Event::PressLost { .. } | Event::Focus(false)) ||
@@ -5641,6 +5643,7 @@ impl App for Shell {
             // nothing of the window's menu outlives the sign-out card
             self.fx.menu_leaving = None;
             self.fm.ask_shown.clear();
+            crate::ui::dialog::restart(kit::key("folder-ask"));
             self.fx.menu_at = None;
             self.draw_account_transition(cx, p, damage);
             return;

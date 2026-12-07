@@ -55,13 +55,16 @@ impl Tone {
 }
 
 /// The confirmation as a dialog: Cancel is button 0, the action button 1.
-pub fn dialog(title: &str, body: &str, action: &str, tone: Tone) -> Dialog {
+pub fn dialog(title: &str, body: &str, action: &str, tone: Tone) -> Dialog { dialog_with(title, body, "Cancel", action, tone) }
+
+/// The confirmation with its cancel button named `cancel_label`.
+pub fn dialog_with(title: &str, body: &str, cancel_label: &str, action: &str, tone: Tone) -> Dialog {
     let (cancel, act) = match tone {
         Tone::Destructive => (Role::Cancel, Role::Destructive),
         Tone::Careful => (Role::SafeDefault, Role::Secondary),
         Tone::Plain => (Role::Cancel, Role::Primary),
     };
-    Dialog::new(title, body).button(cancel, "Cancel").button(act, action)
+    Dialog::new(title, body).button(cancel, cancel_label).button(act, action)
 }
 
 /// The unsaved-changes question: Cancel, Discard, Save (buttons 0, 1, 2).

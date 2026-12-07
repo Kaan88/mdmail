@@ -104,6 +104,9 @@ pub enum AfterSave { Leave(SettingsLeave), Account }
 impl Ask {
     fn default_choice(&self) -> crate::ui::confirm::Choice { self.tone().default_choice() }
 
+    /// The cancel button's words: "Cancel" unless that would read like the action.
+    pub(super) fn cancel_label(&self) -> &'static str { if matches!(self, Ask::CancelSend { .. }) { "Keep scheduled" } else { "Cancel" } }
+
     /// The action's role (V3): red only for delete, discard, empty and remove; a dangerous
     /// question that is not a deletion keeps Cancel as its accented default (D8); an ordinary
     /// one puts the accent and the default on its action.
@@ -113,11 +116,13 @@ impl Ask {
             Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
             | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SettingsDelete { .. }
             | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) => Destructive,
-            Ask::Mail { action, permanent, .. } => if permanent.is_empty() && action == "archive" { Plain } else { Destructive },
+            // the opt-in archive question guards against stray keys: Cancel stays its default
+            Ask::Mail { action, permanent, .. } => if permanent.is_empty() && action == "archive" { Careful } else { Destructive },
+            Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
-            | Ask::FolderRole { .. } | Ask::AfterFolderExport { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } => Careful,
+            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } => Careful,
         }
     }
 }
@@ -188,7 +193,9 @@ pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500
 /// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
 /// for retention and the asynchronous After export prompt).
 pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
-    matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_)) && since.is_some_and(|d| d < ASK_SETTLE)
+    // a question whose Enter runs its action can come up a moment after the user's own act (a
+    // copy waiting for its rows): it takes no stray key until it settles
+    (a.tone() == crate::ui::confirm::Tone::Plain || matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_))) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
 impl Shell {
@@ -652,6 +659,8 @@ impl Shell {
     pub(super) fn ask_open(&mut self, a: Ask) {
         self.fm.empty_request += 1;
         self.fm.ask_focus = a.default_choice();
+        // nothing fading out: the question enters afresh
+        if !self.fm.ask_shown.leaving() { crate::ui::dialog::restart(crate::ui::kit::key("folder-ask")); }
         self.fm.save_focus = Default::default();
         self.fm.claude_reply = None;
         // a new question replaces the Settings one: its answer must not leave later
@@ -936,7 +945,7 @@ impl Shell {
             self.fm.ask_hits.extend(confirm::save_hits(&rects).into_iter().map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
         }
-        let d = confirm::dialog(&title, &text, yes, a.tone());
+        let d = confirm::dialog_with(&title, &text, a.cancel_label(), yes, a.tone());
         let look = confirm::look(self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
         let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), look);
         if let [cancel, ok] = rects[..] { self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)]; }
@@ -1517,8 +1526,8 @@ mod careful_tests {
             (Ask::OpenLink("mailto:bob@example.com".into()), Tone::Careful),
             (Ask::FolderRole { role: "inbox".into(), target: None, assignments: vec![], label: "Inbox".into() }, Tone::Careful),
             (Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "archive", summary: String::new() }, Tone::Careful),
-            (Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "delete", summary: String::new() }, Tone::Careful),
-            (mail("archive", vec![]), Tone::Plain),
+            (Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "delete", summary: String::new() }, Tone::Destructive),
+            (mail("archive", vec![]), Tone::Careful),
             (mail("delete", vec![]), Tone::Destructive),
             (mail("delete", vec![("m1".into(), None), ("m2".into(), None)]), Tone::Destructive),
             (mail("delete", vec![("m1".into(), None)]), Tone::Destructive),
@@ -1536,8 +1545,10 @@ mod careful_tests {
         for (ask, tone) in table {
             assert_eq!(ask.tone(), tone, "{ask:?}");
             let (title, body, action) = sh.ask_words(&ask);
-            let d = confirm::dialog(&title, &body, action, tone);
-            assert_eq!(d.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Cancel", action], "{ask:?}");
+            let d = confirm::dialog_with(&title, &body, ask.cancel_label(), action, tone);
+            assert_eq!(d.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), [ask.cancel_label(), action], "{ask:?}");
+            // a question Enter answers yes to takes no key for a moment after it shows
+            if tone == Tone::Plain { assert!(settling(&ask, Some(Duration::from_millis(100))) && !settling(&ask, Some(ASK_SETTLE)), "{ask:?}"); }
             let red = d.buttons.iter().any(|b| b.role == Role::Destructive);
             let named = red_words.iter().any(|w| title.to_lowercase().contains(w) || action.to_lowercase().contains(w));
             assert_eq!(red, tone == Tone::Destructive, "{ask:?}");
