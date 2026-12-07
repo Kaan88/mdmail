@@ -199,7 +199,12 @@ impl Panel {
 
     fn configure(&mut self, settings: config::Settings) {
         let chosen = |s: &config::Settings| s.default_conn().map(|c| (c.id.clone(), c.chosen_model()));
-        if chosen(&self.settings) != chosen(&settings) {
+        // the remembered pick names a connection by id: forget it when that id is gone or now
+        // means another service (another type or address)
+        let same = |s: &config::Settings, id: &str| s.conn(id).map(|c| (c.kind, c.base_url.trim().trim_end_matches('/').to_string()));
+        let moved = self.preferred.as_deref().map(|p| p.split(':').next().unwrap_or(""))
+            .is_some_and(|id| same(&settings, id).is_none() || same(&self.settings, id) != same(&settings, id));
+        if moved || chosen(&self.settings) != chosen(&settings) {
             self.preferred = None;
         }
         if self.log.set_redactor(settings.provider_redactor()) { self.view.invalidate_geometry(&mut self.log); }

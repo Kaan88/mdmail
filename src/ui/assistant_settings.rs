@@ -236,6 +236,10 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     if view.all || view.tab == Tab::Assistant {
         rows.extend(assistant_rows(s));
     }
+    if view.all || view.tab == Tab::Memory {
+        rows.push(row("section", "", "Memory", "", ""));
+        rows.push(toggle("ai.memory", "Remember notes for later chats", "Notes are stored on this PC for the active account.", s.memory));
+    }
     rows
 }
 
@@ -307,7 +311,6 @@ fn assistant_rows(s: &Settings) -> Vec<SettingRow> {
         choice("ai.actions", "Actions", "Sending and deleting always ask for approval.", &["Off", "Ask first", "Automatic"], ACTIONS.iter().position(|a| *a == s.actions).unwrap_or(1)),
         lines("ai.prompts", "Saved prompts", "One per line, as Name: what to ask. They appear in the assistant’s Actions menu.", &s.prompts),
         toggle("ai.visible", "Show the AI assistant", "Open it from the message menu or with Ctrl+Shift+Y.", !s.hidden),
-        toggle("ai.memory", "Remember notes for later chats", "Notes are stored on this PC for the active account.", s.memory),
     ]
 }
 
@@ -329,9 +332,9 @@ mod tests {
     #[test]
     fn tabs_show_their_rows_and_a_search_shows_every_connection() {
         let mut s = Settings::default();
-        s.add_connection(Kind::OpenAi, "openrouter");
-        let second = s.add_connection(Kind::OpenAi, "ollama").unwrap();
-        s.add_connection(Kind::Claude, "");
+        s.add_named("openai", Kind::OpenAi, "openrouter");
+        let second = s.add_named("c2", Kind::OpenAi, "ollama").unwrap();
+        s.add_named("claude", Kind::Claude, "");
         let keys = |view: &View| rows(&s, view).into_iter().map(|r| r.key).filter(|k| !k.is_empty()).collect::<Vec<_>>();
         let connections = keys(&View::default());
         assert_eq!(connections[..5], [TAB, "ai.select.openai", "ai.select.c2", "ai.select.claude", ADD].map(String::from));
@@ -360,8 +363,12 @@ mod tests {
     #[test]
     fn buttons_add_select_star_and_remove() {
         let mut s = Settings::default();
-        assert_eq!(button(&mut s, ADD), Some(Some("openai".into())));
-        assert_eq!(button(&mut s, ADD), Some(Some("c2".into())));
+        let Some(Some(first)) = button(&mut s, ADD) else { panic!() };
+        let Some(Some(added)) = button(&mut s, ADD) else { panic!() };
+        assert!(first != added && config::valid_id(&added) && added.len() == 9, "{added}");
+        s.conn_mut(&first).unwrap().id = "openai".into();
+        s.default_connection = "openai".into();
+        s.conn_mut(&added).unwrap().id = "c2".into();
         assert!(edit(&mut s, "ai.c.c2.preset", Value::Choice(2)));
         assert_eq!(s.conn("c2").unwrap().base_url, "http://localhost:11434/v1");
         assert!(edit(&mut s, "ai.c.c2.type", Value::Choice(1)));
@@ -398,12 +405,12 @@ mod tests {
         let path = crate::config_dir().join("settings.json");
         let _ = std::fs::remove_file(&path);
         let mut s = Settings::default();
-        button(&mut s, ADD);
+        s.add_named("openai", Kind::OpenAi, config::CUSTOM);
         for url in ["file:///test", "http://127.0.0.1/v1?secret=x", "https://user:pass@127.0.0.1/v1"] {
             edit(&mut s, "ai.c.openai.base", Value::Text(url.into()));
             assert!(validate(&s).is_err());
         }
-        s.add_connection(Kind::Claude, "");
+        s.add_named("claude", Kind::Claude, "");
         for (key, val) in [
             ("ai.c.openai.base", Value::Text(" http://127.0.0.1:9999/v1/// ".into())),
             ("ai.c.openai.key", Value::Text("  test-key ".into())),
@@ -420,7 +427,7 @@ mod tests {
         assert!(s.conn("openai").unwrap().base_url.ends_with("/v1"));
         assert!(!config::read_file().unwrap().to_string().contains("test-key"));
         let server = FakeServer::start(vec![Reply::json(200, r#"{"data":[{"id":"claude-preview","display_name":"Preview"},{"id":"other","display_name":"Other"}],"has_more":false}"#)]);
-        let id = s.add_connection(Kind::Anthropic, "").unwrap();
+        let id = s.add_named("anthropic", Kind::Anthropic, "").unwrap();
         s.save().unwrap();
         s.set_base_url(&id, &format!("{}/v1", server.base));
         s.set_key(&id, "temporary-model-list-key");

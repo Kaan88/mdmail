@@ -1165,8 +1165,10 @@ impl Shell {
         }
         if key == ai_setup::SAVE {
             page.cancel_ai_check();
+            let base = page.ai_saved.clone();
             let Some(form) = page.ai_form.as_mut() else { return };
-            let result = ai_setup::validate(form).and_then(|()| form.save());
+            let base = base.unwrap_or_else(|| form.clone());
+            let result = ai_setup::validate(form).and_then(|()| form.save_since(&base));
             let (status, ok) = match result {
                 Ok(()) => ("Saved.".into(), true),
                 Err(e) => (e, false),

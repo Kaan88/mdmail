@@ -644,7 +644,11 @@ impl Settings {
 
     /// The connection a menu entry belongs to (a fixture's entry: the first of its kind).
     pub fn connection_of(&self, p: &Provider) -> Option<&Connection> {
-        self.conn(p.conn_id()).filter(|c| c.kind == p.kind).or_else(|| self.connections.iter().find(|c| c.kind == p.kind))
+        let named = self.conn(p.conn_id()).filter(|c| c.kind == p.kind);
+        // fixtures build entries by hand; a real entry whose connection is gone has none
+        #[cfg(test)]
+        let named = named.or_else(|| self.connections.iter().find(|c| c.kind == p.kind));
+        named
     }
 
     /// Claude on this computer's CLI path (empty: found automatically).
@@ -652,10 +656,14 @@ impl Settings {
         self.connections.iter().find(|c| c.kind == Kind::Claude).map(|c| c.path.clone()).unwrap_or_default()
     }
 
-    /// A new id: the kind's own for the first of it, else `c2`, `c3` …
-    fn new_id(&self, kind: Kind) -> String {
-        if self.conn(kind.id()).is_none() { return kind.id().into(); }
-        (2..).map(|n| format!("c{n}")).find(|id| self.conn(id).is_none()).expect("a free id")
+    /// A new id: `c` and 8 random hex digits, so connections two devices add never share one.
+    fn new_id(&self, _kind: Kind) -> String {
+        loop {
+            let mut bytes = [0u8; 4];
+            getrandom::getrandom(&mut bytes).expect("random bytes");
+            let id = format!("c{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            if self.conn(&id).is_none() { return id; }
+        }
     }
 
     /// Adds a connection of `kind` (OpenAI-compatible from `preset`) and returns its id; none
@@ -876,6 +884,25 @@ impl Settings {
     /// it: the key has to be cleared and entered again.
     pub fn save(&mut self) -> Result<(), String> {
         *self = update_v2_settings(|settings| settings.clone_from(self))?;
+        Ok(())
+    }
+
+    /// [`save`](Settings::save) for a form read as `base`: connections the file gained since
+    /// (another device's, through sync) are kept with their keys and hidden models, and only the
+    /// connections removed from `base` lose their key entries.
+    pub fn save_since(&mut self, base: &Settings) -> Result<(), String> {
+        *self = update_v2_settings(|settings| {
+            let unseen: Vec<Connection> = settings.connections.iter()
+                .filter(|c| base.conn(&c.id).is_none() && self.conn(&c.id).is_none()).cloned().collect();
+            let hidden: Vec<String> = settings.hidden_models.iter()
+                .filter(|m| unseen.iter().any(|c| m.starts_with(&format!("{}:", c.id)))).cloned().collect();
+            settings.clone_from(self);
+            settings.connections.extend(unseen);
+            settings.hidden_models.extend(hidden);
+            if settings.conn(&settings.default_connection).is_none() {
+                settings.default_connection = settings.connections.first().map(|c| c.id.clone()).unwrap_or_default();
+            }
+        })?;
         Ok(())
     }
 
@@ -1675,16 +1702,16 @@ mod tests {
     #[test]
     fn connections_list_ids_presets_and_the_default() {
         let mut s = Settings::default();
-        let first = s.add_connection(Kind::OpenAi, "openrouter").unwrap();
+        let first = s.add_named("openai", Kind::OpenAi, "openrouter").unwrap();
         assert_eq!(first, "openai");
         assert_eq!(s.default_connection, "openai", "the first connection is the default");
         let c = s.conn(&first).unwrap();
         assert_eq!((c.name.as_str(), c.base_url.as_str(), c.preset.as_str()), ("OpenRouter", "https://openrouter.ai/api/v1", "openrouter"));
-        let second = s.add_connection(Kind::OpenAi, "ollama").unwrap();
+        let second = s.add_named("c2", Kind::OpenAi, "ollama").unwrap();
         assert_eq!(second, "c2");
         assert_eq!(s.conn(&second).unwrap().base_url, "http://localhost:11434/v1");
-        assert_eq!(s.add_connection(Kind::Claude, "").as_deref(), Some("claude"));
-        assert_eq!(s.add_connection(Kind::Claude, ""), None, "at most one Claude on this computer");
+        assert_eq!(s.add_named("claude", Kind::Claude, "").as_deref(), Some("claude"));
+        assert_eq!(s.add_named("claude", Kind::Claude, ""), None, "at most one Claude on this computer");
         assert!(!s.set_kind(&second, Kind::Claude));
         // every preset fills its address; Custom keeps the one typed and a renamed connection keeps its name
         for p in PRESETS {
@@ -1732,9 +1759,9 @@ mod tests {
         std::fs::write(path(), old.to_string()).unwrap();
         let mut s = Settings::load();
         s.set_key("openai", "sk-stored-openai");
-        s.add_connection(Kind::Anthropic, "").unwrap();
+        s.add_named("anthropic", Kind::Anthropic, "").unwrap();
         s.set_key("anthropic", "  sk-stored-ant-saved  ");
-        s.add_connection(Kind::Claude, "").unwrap();
+        s.add_named("claude", Kind::Claude, "").unwrap();
         s.save().unwrap();
         let file: Value = serde_json::from_str(&std::fs::read_to_string(path()).unwrap()).unwrap();
         assert_eq!(file["renderMode"], 2, "the earlier entries are kept");
@@ -1767,7 +1794,7 @@ mod tests {
         write_file(&json!({"other": 1, "assistant": {"version": 2, "openaiBaseUrl": "https://one.example.test/v1", "openaiModel": "m", "future": {"x": 1}}})).unwrap();
         assert!(write_entry(OPENAI_SECRET, "sk-stored-one", "https://one.example.test"));
         let mut s = Settings::load();
-        let two = s.add_connection(Kind::OpenAi, CUSTOM).unwrap();
+        let two = s.add_named("c2", Kind::OpenAi, CUSTOM).unwrap();
         s.set_base_url(&two, "https://two.example.test/v1");
         s.set_key(&two, "sk-stored-two");
         s.save().unwrap();
@@ -1946,8 +1973,8 @@ mod tests {
     #[test]
     fn connection_test_texts() {
         let mut st = Settings::default();
-        st.add_connection(Kind::OpenAi, CUSTOM);
-        st.add_connection(Kind::Anthropic, "");
+        st.add_named("openai", Kind::OpenAi, CUSTOM);
+        st.add_named("anthropic", Kind::Anthropic, "");
         assert_eq!(test_connection(&st, "openai", &Cancel::new()), ("Fill in the address and the model first.".into(), false));
         assert_eq!(test_connection(&st, "anthropic", &Cancel::new()), ("Fill in the address and the key first.".into(), false));
         assert_eq!(test_connection(&st, "gone", &Cancel::new()).1, false);
@@ -2030,7 +2057,7 @@ mod tests {
     /// Under `TEST_FILES`: no settings file and none of the key entries.
     fn clean_store() {
         let _ = std::fs::remove_file(path());
-        for name in [OLD_SECRET, OPENAI_SECRET, ANTHROPIC_SECRET, "ai-c2-key", "ai-claude-key"] {
+        for name in [OLD_SECRET, OPENAI_SECRET, ANTHROPIC_SECRET, "ai-c2-key", "ai-c3-key", "ai-claude-key"] {
             crate::secrets::delete(name);
         }
     }
@@ -2121,10 +2148,10 @@ mod tests {
             Reply::json(401, &auth),
         ]);
         let mut form = Settings::default();
-        form.add_connection(Kind::OpenAi, CUSTOM);
+        form.add_named("openai", Kind::OpenAi, CUSTOM);
         form.set_base_url("openai", &format!("{}/v1", server.base));
         form.set_key("openai", openai_key);
-        form.add_connection(Kind::Anthropic, "");
+        form.add_named("anthropic", Kind::Anthropic, "");
         form.set_base_url("anthropic", &format!("{}/v1", server.base));
         form.set_key("anthropic", anthropic_key);
         form.save().unwrap();
@@ -2170,7 +2197,7 @@ mod tests {
         let mut form = s(Slots { openai_model: "test".into(), ..Slots::default() });
         form.set_base_url("openai", &format!("{}/v1", server.base));
         form.set_key("openai", key);
-        form.add_connection(Kind::Anthropic, "");
+        form.add_named("anthropic", Kind::Anthropic, "");
         form.set_key("anthropic", other);
         let (message, ok) = test_connection(&form, "openai", &Cancel::new());
         assert!(ok && !message.contains("Test") && !message.contains(other) && message.contains("•••"), "{message}");
@@ -2223,7 +2250,7 @@ mod tests {
         let server = FakeServer::start(vec![]);
         let credential = "synthetic-private-57049681";
         let mut clean = s(Slots { openai_model: "model".into(), openai_base_url: format!("{}/v1", server.base), claude_local: true, ..Slots::default() });
-        clean.add_connection(Kind::Anthropic, "");
+        clean.add_named("anthropic", Kind::Anthropic, "");
         clean.set_key("anthropic", credential);
         clean.save().unwrap();
         let original = read_file().unwrap();
@@ -2261,7 +2288,7 @@ mod tests {
         let (active, other, old) = ("synthetic-openai-469", "synthetic-anthropic-741", "synthetic-legacy-956");
         let mut settings = s(Slots { openai_model: "model".into(), openai_base_url: format!("{}/v1", server.base), ..Slots::default() });
         settings.set_key("openai", active);
-        let second = settings.add_connection(Kind::OpenAi, CUSTOM).unwrap();
+        let second = settings.add_named("c2", Kind::OpenAi, CUSTOM).unwrap();
         settings.set_key(&second, other);
         assert!(crate::secrets::set(OLD_SECRET, old));
         let provider = pick_provider(&settings, None).unwrap();
@@ -2513,6 +2540,56 @@ mod tests {
     }
 
     #[test]
+    fn new_connections_get_random_ids_that_devices_do_not_share() {
+        let (mut a, mut b) = (Settings::default(), Settings::default());
+        let ids: Vec<String> = (0..20).map(|_| a.add_connection(Kind::OpenAi, CUSTOM).unwrap()).collect();
+        let other = b.add_connection(Kind::OpenAi, CUSTOM).unwrap();
+        for id in &ids {
+            assert!(valid_id(id) && id.len() == 9 && id.starts_with('c'), "{id}");
+            assert!(is_key_slot(&secret_name(id)));
+        }
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len());
+        assert!(!ids.contains(&other), "another device's first connection has its own id");
+        assert_eq!(a.default_connection, ids[0]);
+    }
+
+    #[test]
+    fn a_stale_form_keeps_connections_another_device_added() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let mut first = s(Slots { openai_base_url: "https://one.example.test/v1".into(), openai_model: "m".into(), ..Slots::default() });
+        first.add_named("c2", Kind::OpenAi, "groq");
+        first.set_key("c2", "sk-stored-c2");
+        first.save().unwrap();
+        // the form is opened
+        let base = Settings::load();
+        let mut form = base.clone();
+        // sync adds c3 with its key and a hidden model, behind the form's back
+        let mut synced = Settings::load();
+        synced.add_named("c3", Kind::Anthropic, "");
+        synced.set_key("c3", "sk-stored-synced");
+        synced.hidden_models.push("c3:claude-fable-5-1".into());
+        synced.save().unwrap();
+        // the user removes c2 and saves the stale form
+        form.remove_connection("c2");
+        form.instructions = "Edited.".into();
+        form.save_since(&base).unwrap();
+        let after = Settings::load();
+        assert!(after.conn("c2").is_none());
+        assert_eq!(crate::secrets::get(&secret_name("c2")), None, "the removed connection's key is deleted");
+        assert_eq!(after.conn("c3").unwrap().key, "sk-stored-synced", "the connection the form never saw stays");
+        assert!(crate::secrets::get(&secret_name("c3")).is_some());
+        assert!(after.hidden_models.contains(&"c3:claude-fable-5-1".to_string()));
+        assert_eq!(after.instructions, "Edited.");
+        assert_eq!(form, after, "the form now shows it");
+        crate::secrets::delete(&secret_name("c3"));
+        clean_store();
+    }
+
+    #[test]
     fn tests_never_discover_the_installed_claude() {
         let st = s(Slots { claude_local: true, ..Slots::default() });
         let p = pick_provider(&st, None).unwrap();
@@ -2524,6 +2601,14 @@ mod tests {
 #[cfg(test)]
 impl Settings {
     /// Test fixtures: the key of the first connection of `kind`, added when there is none.
+    /// Test fixtures: [`add_connection`](Settings::add_connection) under a chosen id.
+    pub(crate) fn add_named(&mut self, id: &str, kind: Kind, preset_id: &str) -> Option<String> {
+        let new = self.add_connection(kind, preset_id)?;
+        if self.default_connection == new { self.default_connection = id.into(); }
+        self.conn_mut(&new).unwrap().id = id.into();
+        Some(id.into())
+    }
+
     pub(crate) fn test_key(&mut self, kind: Kind, key: &str) {
         if !self.connections.iter().any(|c| c.kind == kind) {
             let id = self.new_id(kind);

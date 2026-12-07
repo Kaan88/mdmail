@@ -369,9 +369,21 @@ fn checked_secret(slot: &str) -> Result<Option<String>, String> {
 }
 
 
-fn key_snapshot() -> Result<Values, String> {
+/// The key entries a sync looks at: the connections' in the file, and every connection key entry
+/// named by the envelope, the last applied baseline or a snapshot (a connection another device
+/// added, or one removed here), so a key is never seen as missing only because the file does not
+/// name it.
+fn key_slot_set<'a>(extra: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut slots = config::key_slots();
+    for slot in extra {
+        if config::is_key_slot(slot) && !slots.contains(slot) { slots.push(slot.clone()); }
+    }
+    slots
+}
+
+fn key_snapshot(slots: &[String]) -> Result<Values, String> {
     let mut keys = Values::new();
-    for slot in config::key_slots() {
+    for slot in slots {
         let slot = slot.as_str();
         if let Some(raw) = checked_secret(slot)? {
             keys.insert(slot.into(), json!(raw));
@@ -389,14 +401,10 @@ fn persist_keys(
     let _guard = config::SYNC_SETTINGS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut current = key_snapshot()?;
+    // only connection key entries: never another secret
+    let slots = key_slot_set(items.keys().chain(before.keys()).chain(baseline.keys()));
+    let mut current = key_snapshot(&slots)?;
     let mut changed = false;
-    // the connections' entries here, and those another device synced (only connection key
-    // entries: never another secret)
-    let mut slots = config::key_slots();
-    for slot in items.keys().chain(before.keys()) {
-        if config::is_key_slot(slot) && !slots.contains(slot) { slots.push(slot.clone()); }
-    }
     for slot in &slots {
         let slot = slot.as_str();
         if current.get(slot) != before.get(slot) {
@@ -502,7 +510,8 @@ fn plan_keys<'a>(
         let _guard = config::SYNC_SETTINGS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        key_snapshot()?
+        let slots = key_slot_set(items.keys().chain(checkpoint.applied.get(KEY_BLOCK).into_iter().flat_map(|b| b.keys())));
+        key_snapshot(&slots)?
     };
     let old = items.clone();
     merge_items(
@@ -942,5 +951,44 @@ fn inbox_handoff_carries_pending_edits_when_disabled_or_rejected() {
         assert!(!Settings::load().prefs.contains_key("density"));
         settings_sync::stop();
         *ACTIVE.lock().unwrap() = prior;
+    }
+}
+
+#[cfg(test)]
+mod connection_key_tests {
+    use super::*;
+    use crate::device_sync::Record;
+
+    fn record(value: Option<&str>) -> Record {
+        Record { stamp: Stamp(1, "other-device".into()), value: value.map(|v| json!(v)) }
+    }
+
+    #[test]
+    fn keys_of_connections_the_file_does_not_name_are_written_kept_and_deleted() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(crate::config_dir().join("settings.json"));
+        let (added, removed) = ("ai-c0a1b2c3d-key", "ai-c4e5f6a7b-key");
+        secrets::delete(added);
+        assert!(secrets::set(removed, r#"{"key":"sk-stored-removed","origin":"https://x.test"}"#));
+        let hash = |v: &Value| v.to_string();
+        // the last sync applied both; this device has only the removed one
+        let mut baseline = std::collections::BTreeMap::from([(removed.to_string(), "old".to_string())]);
+        let before = key_snapshot(&key_slot_set(baseline.keys())).unwrap();
+        assert!(before.contains_key(removed), "a baseline entry is read though the file does not name it");
+        // another device added one connection (M3) and removed another (M2); neither is in the file
+        let items = Items::from([
+            (added.to_string(), record(Some(r#"{"key":"sk-stored-added","origin":"https://y.test"}"#))),
+            (removed.to_string(), record(None)),
+            ("admin-key".to_string(), record(Some("not a connection key"))),
+        ]);
+        assert!(persist_keys(&before, &items, &mut baseline, &hash).unwrap());
+        assert!(secrets::get(added).is_some(), "a synced connection's key is written");
+        assert_eq!(secrets::get(removed), None, "a connection removed elsewhere loses its key here");
+        assert_eq!(secrets::get("admin-key"), None, "only connection key entries are written");
+        assert!(baseline.contains_key(added) && !baseline.contains_key(removed));
+        // the next snapshot still sees the received key, so it is not synced back as deleted
+        let next = key_snapshot(&key_slot_set(baseline.keys())).unwrap();
+        assert!(next.contains_key(added));
+        secrets::delete(added);
     }
 }

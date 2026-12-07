@@ -739,7 +739,9 @@ impl Page {
         self.drafts.retain(|d| !d.secret());
         if let (Some(form), Some(saved)) = (self.ai_form.as_mut(), self.ai_saved.as_ref()) {
             for c in &mut form.connections {
-                let old = saved.conn(&c.id).filter(|o| o.kind == c.kind);
+                // only onto the same connection at the same origin: never onto one added or moved since
+                let origin = crate::assistant::config::origin_of(&c.base_url);
+                let old = saved.conn(&c.id).filter(|o| o.kind == c.kind && crate::assistant::config::origin_of(&o.base_url) == origin);
                 c.key = old.map(|o| o.key.clone()).unwrap_or_default();
                 c.binding = old.and_then(|o| o.binding.clone());
             }
@@ -1258,6 +1260,7 @@ impl Page {
                 let model_of = r.key.strip_prefix("ai.show-model.").and_then(|m| m.split_once(':')).map(|(id, _)| id.to_string());
                 match conn.or(model_of) {
                     Some(id) => { self.ai_view.selected = Some(id); self.ai_view.tab = ai::Tab::Connections; }
+                    None if r.key == "ai.memory" => self.ai_view.tab = ai::Tab::Memory,
                     None => self.ai_view.tab = ai::Tab::Assistant,
                 }
                 self.cancel_ai_check();
@@ -2732,7 +2735,7 @@ mod tests {
         let mut q = Page::new(false, settings::Account::default());
         q.ai_form = Some(ai::for_file());
         q.ai_saved = q.ai_form.clone();
-        for form in [q.ai_form.as_mut().unwrap(), q.ai_saved.as_mut().unwrap()] { form.add_connection(crate::assistant::config::Kind::Anthropic, ""); }
+        for form in [q.ai_form.as_mut().unwrap(), q.ai_saved.as_mut().unwrap()] { form.add_named("anthropic", crate::assistant::config::Kind::Anthropic, ""); }
         q.ai_saved.as_mut().unwrap().connections[0].model_list = vec![crate::assistant::anthropic::ModelInfo { id: "claude-x".into(), name: "X".into() }];
         assert!(!q.ai_dirty());
         // a new page for the same account keeps it; saving makes it the baseline
