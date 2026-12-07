@@ -61,6 +61,8 @@ pub enum Hit {
     Email, Edit, More, Star, CopyLine(usize), WriteLine(usize), RetryRead,
     GroupEmail, GroupRename, GroupMore, GroupRemove(usize), GroupAdd, Suggest(usize),
     DupMerge(usize), DupMergeAll,
+    /// The failed load's "Try again".
+    Retry,
     ImportAll, ImportSkip, ImportCancel,
     NameOk, NameCancel, NameField,
     EdSave, EdCancel, EdKind(usize), EdRemove(usize), EdAdd(&'static str), EdPhoto, EdPhotoRemove, EdBook, EdGroups, EdInput(usize),
@@ -198,6 +200,8 @@ pub struct Page {
     suggest_at: usize,
     /// Shown instead of the list: nothing loaded yet, no contacts.
     pub note: Option<String>,
+    /// The note is a failed load: a "Try again" button under it (the window's retry).
+    pub note_retry: bool,
     /// The contacts are on their way: the list shows its skeleton (`skel`: its phase once the load
     /// is due, None before: blank) instead of words.
     pub loading: bool,
@@ -244,7 +248,7 @@ impl Page {
             side: vec![], rows: vec![], ents: vec![], sel: None, ctx: None, group: None, mode: Mode::View, kb: Kb::List,
             search: FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search contacts"), search_input: crate::ui::textin::input("mdmail.field.contacts-search"),
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
-            note: None, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
+            note: None, note_retry: false, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
             side_area: Rect::default(), list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
@@ -723,6 +727,7 @@ impl Page {
         let h = self.hit(x, y);
         self.pressed = h;
         match h {
+            Some(Hit::Retry) => Act::Refetch,
             Some(Hit::Search) => { self.kb = Kb::Search; Act::Redraw }
             Some(Hit::NameField) => { self.kb = Kb::Name; Act::Redraw }
             Some(Hit::GroupAdd) => { self.kb = Kb::GroupAdd; Act::Redraw }
@@ -1142,6 +1147,11 @@ impl Page {
         self.list_area = area;
         if self.loading {
             if let Some(phase) = self.skel { skeleton::contact_rows(p, cols, area, HEAD_H, self.list_row_h, self.list_row_h + ROW_GAP, phase); }
+            return;
+        }
+        if let Some(n) = self.note.clone().filter(|_| self.note_retry) {
+            let r = crate::ui::states::load_error(p, &pal, m.text, Rect::new(area.x, area.y + 12.0, area.w, 160.0), &n, self.hover == Some(Hit::Retry));
+            self.hits.push((Hit::Retry, r));
             return;
         }
         if let Some(n) = self.note.clone().or_else(|| self.rows.is_empty().then(|| if self.search.text().is_empty() { "No contacts here yet.".to_string() } else { "No contact matches the search.".to_string() })) {
