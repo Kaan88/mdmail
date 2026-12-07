@@ -425,7 +425,7 @@ impl Shell {
         if let Some(role) = crate::retention::role_of_key(key) { return self.retention_set_here(cx, role); }
         match key {
             // the colours and the shape follow at once, in every view (they all draw with `col` and `m`)
-            "theme" | "accent" | "accentCustom" | "cornerRadius" | "menuShadow" => {
+            "theme" | "accent" | "accentCustom" | "cornerRadius" | "menuShadow" | "backdrop" => {
                 self.theme = settings::str_pref("theme", "dark");
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);

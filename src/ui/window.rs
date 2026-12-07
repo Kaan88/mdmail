@@ -2260,7 +2260,16 @@ impl Shell {
         crate::mailview::set_light_page(&light_page_hex(&self.col))
     }
 
+    /// The theme's colours (or, while a page holds them, the wait for it), then the window's
+    /// backdrop and dark/light mode for the colours the window really has now: a hold that
+    /// defers the colours defers the mode, which `apply_theme_colours` sets with them. Runs
+    /// whether or not the colours changed (a change of Windows' app mode alone).
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.set_theme_colours(cx);
+        self.apply_backdrop(cx);
+    }
+
+    fn set_theme_colours(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
         let colours = Self::colours_for(&self.theme, self.system_dark);
         self.apply_shape();
@@ -2308,13 +2317,28 @@ impl Shell {
         cx.cancel_timer(THEME_HOLD_TIMER);
         self.col = colours;
         cx.set_dark(dark);
-        cx.set_backdrop(Backdrop::Mica, &self.col.pal);
+        self.apply_backdrop(cx);
         cx.request_redraw_all();
     }
 
     /// The page in the new colours was revealed, or it took too long: the window follows.
     pub(super) fn end_theme_hold(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some((colours, dark)) = self.rx.theme_hold.take() { self.apply_theme_colours(cx, colours, dark); }
+    }
+
+    /// The backdrop Settings > Appearance chose, and the window's dark/light held at mdmail's
+    /// palette. Windows draws Mica and Acrylic in the window's DWM dark mode, and winit sets that
+    /// from Windows' app mode on every setting change without remembering a theme: a light
+    /// palette on dark Mica smears its text. `platform::win::hold_window_mode` puts mdmail's
+    /// mode back after winit's handler (a "system" theme follows Windows, so nothing is held).
+    /// Runs at start and on every `set_theme` (the system theme event, Settings and the test
+    /// hooks), palette change or not; the window's focus reasserts it too.
+    fn apply_backdrop(&self, cx: &mut Cx<'_, Msg>) {
+        cx.set_backdrop(backdrop_for(cfg!(windows), &settings::str_pref("backdrop", "mica")), &self.col.pal);
+        #[cfg(windows)]
+        if let Some(h) = window_hwnd(cx.window()) {
+            crate::platform::win::hold_window_mode(h, (self.theme != "system").then_some(self.col.pal.dark));
+        }
     }
 
     fn toggle_fold(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -4573,7 +4597,7 @@ impl App for Shell {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
-        cx.set_backdrop(Backdrop::Mica, &self.col.pal);
+        self.apply_backdrop(cx);
         crate::set_dark(self.dark());
         self.sync_light_page();
         self.blink = platform::caret_blink_time();
@@ -5091,7 +5115,13 @@ impl App for Shell {
                 self.pressed = None;
                 cx.request_redraw_all();
             }
-            Event::Focus(_) | Event::Scale(_) => cx.request_redraw_all(),
+            Event::Focus(_) | Event::Scale(_) => {
+                #[cfg(windows)]
+                if matches!(event, Event::Focus(true)) {
+                    if let Some(h) = window_hwnd(cx.window()) { crate::platform::win::reassert_window_mode(h); }
+                }
+                cx.request_redraw_all()
+            }
             Event::Resize { .. } => {}
             Event::Theme { dark } => {
                 self.system_dark = Some(dark);
@@ -5560,6 +5590,32 @@ mod list_menu_key_tests {
         assert_eq!(list_menu_key_target(Some(Fid::RowActions), None), ListMenuKey::Nothing);
         assert_eq!(list_menu_key_target(Some(Fid::Reader), Some(1)), ListMenuKey::Nothing);
         assert_eq!(list_menu_key_target(None, Some(1)), ListMenuKey::Nothing);
+    }
+}
+
+#[cfg(windows)]
+fn window_hwnd(w: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(h) => Some(h.hwnd.get()), _ => None }
+}
+
+/// The window backdrop for the setting's value ("mica", "acrylic", "off"). Only Windows has the
+/// setting; elsewhere the toolkit's Mica stays as it was.
+fn backdrop_for(windows: bool, pref: &str) -> Backdrop {
+    if windows { Backdrop::parse(pref).unwrap_or(Backdrop::Mica) } else { Backdrop::Mica }
+}
+
+#[cfg(test)]
+mod backdrop_tests {
+    use super::{backdrop_for, Backdrop};
+
+    #[test]
+    fn the_setting_picks_the_backdrop_on_windows_only() {
+        assert_eq!(backdrop_for(true, "mica"), Backdrop::Mica);
+        assert_eq!(backdrop_for(true, "acrylic"), Backdrop::Acrylic);
+        assert_eq!(backdrop_for(true, "off"), Backdrop::Off);
+        assert_eq!(backdrop_for(true, "nonsense"), Backdrop::Mica);
+        assert_eq!(backdrop_for(false, "off"), Backdrop::Mica, "not Windows: unchanged");
     }
 }
 
