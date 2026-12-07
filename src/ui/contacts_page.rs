@@ -8,6 +8,7 @@
 
 pub mod editor;
 
+use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::icons;
 use super::layout;
@@ -1092,13 +1093,13 @@ impl Page {
                     let b = Rect::new(area.x, y, area.w, 32.0);
                     y += 32.0;
                     if b.bottom() < area.y || b.y > area.bottom() { continue; }
-                    if self.hover == Some(Hit::SideHead(i)) { p.rbox(b, 6.0, pal.hover); }
+                    if self.hover == Some(Hit::SideHead(i)) { p.rbox(b, tk::RADIUS_CARD, pal.hover); }
                     p.icon(if folded { icons::CHEV_RIGHT } else { icons::DOWN }, 12.0, b.x + 16.0, b.cy(), pal.muted);
                     p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy(), &title, pal.muted, b.w - 70.0);
                     self.hits.push((Hit::SideHead(i), b));
                     if plus {
                         let pb = Rect::new(b.right() - 30.0, b.cy() - 12.0, 24.0, 24.0);
-                        if self.hover == Some(Hit::SidePlus(i)) { p.rbox(pb, 5.0, pal.hover); }
+                        if self.hover == Some(Hit::SidePlus(i)) { p.rbox(pb, tk::RADIUS, pal.hover); }
                         p.icon(icons::PLUS, 12.0, pb.cx(), pb.cy(), pal.muted);
                         self.hits.push((Hit::SidePlus(i), pb));
                     }
@@ -1220,7 +1221,7 @@ impl Page {
             for (label, kind, h) in [("Import all", button::Kind::Primary, Hit::ImportAll), ("Skip duplicates", button::Kind::Secondary, Hit::ImportSkip), ("Cancel", button::Kind::Secondary, Hit::ImportCancel)] {
                 if h == Hit::ImportSkip && plan.dupes.is_empty() { continue; }
                 let bw = button::width(p, label, kind);
-                let br = Rect::new(bx, y, bw, 30.0);
+                let br = Rect::new(bx, y, bw, tk::BTN_H_SMALL);
                 button::draw(p, &pal, br, label, kind, self.look(h));
                 self.hits.push((h, br));
                 bx = br.right() + 8.0;
@@ -1238,8 +1239,8 @@ impl Page {
             let on = focused && self.kb == Kb::Name;
             if let Some((_, f, _)) = self.name_edit.as_mut() { crate::ui::fieldstyle::draw_framed(p, &pal, fr, f, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, fr)); }
             self.hits.push((Hit::NameField, fr));
-            let okr = Rect::new(fr.right() + 8.0, fr.y + 1.0, ok_w, 30.0);
-            let cr = Rect::new(okr.right() + 8.0, okr.y, cn_w, 30.0);
+            let okr = Rect::new(fr.right() + 8.0, fr.y + 1.0, ok_w, tk::BTN_H_SMALL);
+            let cr = Rect::new(okr.right() + 8.0, okr.y, cn_w, tk::BTN_H_SMALL);
             button::draw(p, &pal, okr, "OK", button::Kind::Primary, self.look(Hit::NameOk));
             button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, self.look(Hit::NameCancel));
             self.hits.push((Hit::NameOk, okr));
@@ -1257,7 +1258,7 @@ impl Page {
                 p.paragraph(Face::Ui, text, x, y, w, &message, pal.muted);
                 y += p.paragraph_height(Face::Ui, text, w, &message) + 12.0;
                 let kind = button::Kind::Secondary;
-                let retry = Rect::new(x, y, button::width(p, "Retry", kind), 30.0);
+                let retry = Rect::new(x, y, button::width(p, "Retry", kind), tk::BTN_H_SMALL);
                 button::draw(p, &pal, retry, "Retry", kind, self.look(Hit::RetryRead));
                 self.hits.push((Hit::RetryRead, retry));
                 y += retry.h;
@@ -1304,16 +1305,16 @@ impl Page {
         self.detail_hidden.extend(actions[shown..].iter().map(|a| a.0));
         let mut x = r.x;
         for ((hit, icon, label, kind), width) in actions[..shown].iter().copied().zip(widths) {
-            let br = Rect::new(x, r.y, width - if hit == Hit::Star { 4.0 } else { 8.0 }, r.h);
-            if hit == Hit::Star && favourite { p.rbox(br, 6.0, pal.on); }
-            button::draw_with_icon(p, pal, br, Some(icon), label, kind, self.look(hit));
-            if hit == Hit::Star && favourite { p.icon(icon, 14.0, br.cx(), br.cy(), pal.accent); }
-            self.hits.push((hit, br));
+            let tb = Rect::new(x, r.y, width - if hit == Hit::Star { 4.0 } else { 8.0 }, r.h);
+            if hit == Hit::Star && favourite { p.rbox(tb, tk::RADIUS_CARD, pal.on); }
+            button::draw_with_icon(p, pal, tb, Some(icon), label, kind, self.look(hit));
+            if hit == Hit::Star && favourite { p.icon(icon, 14.0, tb.cx(), tb.cy(), pal.accent); }
+            self.hits.push((hit, tb));
             x += width;
         }
-        let br = Rect::new(x, r.y, 28.0, r.h);
-        button::draw_with_icon(p, pal, br, Some(icons::MORE), "", button::Kind::Subtle, self.look(more));
-        self.hits.push((more, br));
+        let tb = Rect::new(x, r.y, 28.0, r.h);
+        button::draw_with_icon(p, pal, tb, Some(icons::MORE), "", button::Kind::Subtle, self.look(more));
+        self.hits.push((more, tb));
     }
 
     fn draw_contact(&mut self, p: &mut Painter, cols: &Colours, d: &Detail, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
@@ -1327,17 +1328,17 @@ impl Page {
         }
         let tx = av.right() + 18.0;
         let scale = m.text_scale.max(1.0);
-        p.text(Face::Semibold, 24.0 * m.text_scale, tx, y + 18.0 * scale, &d.name, pal.text, x + w - tx);
+        p.text(Face::Semibold, tk::TEXT_STAT * m.text_scale, tx, y + 18.0 * scale, &d.name, pal.text, x + w - tx);
         if !d.subtitle.is_empty() { p.text(Face::Ui, text, tx, y + 42.0 * scale, &d.subtitle, pal.muted, x + w - tx); }
         let chip_h = 22.0 * scale;
         let mut cx_ = tx;
         for (c, group) in &d.chips {
             let cw = p.measure(Face::Ui, small, c) + if *group { 30.0 } else { 18.0 };
             if cx_ + cw > x + w { break; }
-            let cr = Rect::new(cx_, y + 56.0 * scale, cw, chip_h);
-            if *group { p.rbox(cr, chip_h / 2.0, pal.on); p.icon(icons::PEOPLE, 12.0, cr.x + 12.0, cr.cy(), pal.muted); } else { p.frame(cr, chip_h / 2.0, pal.page, pal.line); }
-            p.text(Face::Ui, small, cr.x + if *group { 22.0 } else { 9.0 }, cr.cy(), c, pal.text, cw);
-            cx_ = cr.right() + 6.0;
+            let chip = Rect::new(cx_, y + 56.0 * scale, cw, chip_h);
+            if *group { p.rbox(chip, chip_h / 2.0, pal.on); p.icon(icons::PEOPLE, 12.0, chip.x + 12.0, chip.cy(), pal.muted); } else { p.frame(chip, chip_h / 2.0, pal.page, pal.line); }
+            p.text(Face::Ui, small, chip.x + if *group { 22.0 } else { 9.0 }, chip.cy(), c, pal.text, cw);
+            cx_ = chip.right() + 6.0;
         }
         y += av.h.max(78.0 * scale) + 16.0;
         let mut actions = Vec::new();
@@ -1375,7 +1376,7 @@ impl Page {
             let ph = p.paragraph_height(Face::Ui, small, w - 28.0, &n.value);
             let h = CARD_HEAD + ph + 18.0;
             let r = Rect::new(x, y, w, h);
-            p.frame(r, 8.0, cols.card_fill(), pal.line);
+            p.frame(r, tk::RADIUS_POPUP, cols.card_fill(), pal.line);
             p.text(Face::Semibold, text, r.x + 14.0, r.y + CARD_HEAD / 2.0, "Notes", pal.text, r.w - 28.0);
             p.fill(Rect::new(r.x, r.y + CARD_HEAD - 1.0, r.w, 1.0), pal.line);
             p.paragraph(Face::Ui, small, r.x + 14.0, r.y + CARD_HEAD + 8.0, r.w - 28.0, &n.value, pal.text);
@@ -1414,7 +1415,7 @@ impl Page {
         let hs = Self::line_hs(d, idx);
         let total = Self::card_h(d, idx).max(r.h);
         let box_ = Rect::new(r.x, r.y, r.w, total);
-        p.frame(box_, 8.0, cols.card_fill(), pal.line);
+        p.frame(box_, tk::RADIUS_POPUP, cols.card_fill(), pal.line);
         p.text(Face::Semibold, m.text, box_.x + 14.0, box_.y + CARD_HEAD / 2.0, title, pal.text, box_.w - 28.0);
         let mut y = box_.y + CARD_HEAD;
         for (k, &i) in idx.iter().enumerate() {
@@ -1468,10 +1469,10 @@ impl Page {
         let pal = cols.pal;
         let (text, small) = (m.text, m.text_small);
         let av = Rect::new(x, y, 56.0, 56.0);
-        p.rbox(av, 13.0, cols.tile(&g.name));
-        p.icon(icons::PEOPLE, 24.0, av.cx(), av.cy(), [255, 255, 255]);
+        p.rbox(av, tk::RADIUS_TILE_LG, cols.tile(&g.name));
+        p.icon(icons::PEOPLE, 24.0, av.cx(), av.cy(), tk::INK_WHITE);
         let sub = format!("{} member{}{}", g.members.len(), if g.members.len() == 1 { "" } else { "s" }, if g.book.is_empty() { String::new() } else { format!(" \u{b7} {}", g.book) });
-        p.text(Face::Semibold, 24.0, av.right() + 16.0, y + 18.0, &g.name, pal.text, x + w - av.right() - 16.0);
+        p.text(Face::Semibold, tk::TEXT_STAT, av.right() + 16.0, y + 18.0, &g.name, pal.text, x + w - av.right() - 16.0);
         p.text(Face::Ui, text, av.right() + 16.0, y + 42.0, &sub, pal.muted, x + w - av.right() - 16.0);
         y = av.bottom() + 16.0;
         let mut actions = Vec::new();
@@ -1492,7 +1493,7 @@ impl Page {
         let rows_h = 46.0;
         let list_h = (g.members.len() as f32 * rows_h).max(rows_h);
         let card = Rect::new(x, y, w, list_h);
-        p.frame(card, 8.0, cols.card_fill(), pal.line);
+        p.frame(card, tk::RADIUS_POPUP, cols.card_fill(), pal.line);
         if g.members.is_empty() { p.text_center(Face::Ui, small, card, "No members yet. Type a name above to add one.", pal.muted); }
         for (i, mem) in g.members.iter().enumerate() {
             let rr = Rect::new(card.x, card.y + i as f32 * rows_h, card.w, rows_h);
@@ -1512,10 +1513,10 @@ impl Page {
             let sh = sug.len() as f32 * 34.0 + 8.0;
             let sr = Rect::new(x, fr.bottom() + 4.0, w.min(380.0), sh);
             crate::ui::elevation::mid(p, sr, 8.0, pal.dark);
-            p.frame(sr, 8.0, pal.popup, pal.popup_line);
+            p.frame(sr, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
             for (i, (_, name, email, member)) in sug.iter().enumerate() {
                 let rr = Rect::new(sr.x + 4.0, sr.y + 4.0 + i as f32 * 34.0, sr.w - 8.0, 34.0);
-                if i == self.suggest_at.min(sug.len() - 1) || self.hover == Some(Hit::Suggest(i)) { p.rbox(rr, 5.0, pal.hover); }
+                if i == self.suggest_at.min(sug.len() - 1) || self.hover == Some(Hit::Suggest(i)) { p.rbox(rr, tk::RADIUS, pal.hover); }
                 let ink = if *member { pal.faint } else { pal.text };
                 mlist::draw_tile(p, cols, Rect::new(rr.x + 8.0, rr.cy() - 10.0, 20.0, 20.0), name, &initials_of(name));
                 p.text(Face::Ui, text, rr.x + 36.0, rr.cy(), name, ink, rr.w - 200.0);
@@ -1530,7 +1531,7 @@ impl Page {
     fn draw_dupes(&mut self, p: &mut Painter, cols: &Colours, x: f32, mut y: f32, w: f32, m: &Metrics) -> f32 {
         let pal = cols.pal;
         let (text, small) = (m.text, m.text_small);
-        p.text(Face::Semibold, 24.0, x, y + 16.0, "Duplicates", pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_STAT, x, y + 16.0, "Duplicates", pal.text, w);
         y += 40.0;
         if self.dupes.is_empty() {
             p.text(Face::Ui, text, x, y + 10.0, "No duplicate contacts found.", pal.muted, w);
@@ -1558,7 +1559,7 @@ impl Page {
                 y += 30.0;
             }
             let rr = Rect::new(x, y, w, 46.0);
-            p.frame(rr, 6.0, cols.card_fill(), pal.line);
+            p.frame(rr, tk::RADIUS_CARD, cols.card_fill(), pal.line);
             let av = Rect::new(rr.x + 10.0, rr.cy() - 14.0, 28.0, 28.0);
             mlist::draw_tile(p, cols, av, &r.name, &initials_of(&r.name));
             p.text(Face::Ui, text, av.right() + 10.0, rr.cy() - 8.0, &r.name, pal.text, rr.w - 150.0);

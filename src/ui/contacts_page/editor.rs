@@ -6,6 +6,7 @@
 //! The text boxes are kept apart from the model (`inputs`) and are copied into it when a row is
 //! added or removed and when the form is saved.
 
+use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::{Hit, MenuCmd};
 use crate::contacts_x::{self, Field, Form, PhotoEdit};
@@ -339,7 +340,7 @@ impl Editor {
         let av = Rect::new(x, y, 80.0, 80.0);
         let tile = cols.tile(if self.name_for_tile.is_empty() { "?" } else { &self.name_for_tile });
         p.rbox(av, (av.w * 0.23).round(), tile);
-        p.text_center(Face::Semibold, 38.0, av, if self.initials.is_empty() { "?" } else { &self.initials }, [255, 255, 255]);
+        p.text_center(Face::Semibold, tk::TEXT_AVATAR_XL, av, if self.initials.is_empty() { "?" } else { &self.initials }, tk::INK_WHITE);
         let pw = button::width_with_icon(p, "Change photo", button::Kind::Secondary);
         let pb = Rect::new(av.right() + 18.0, y + 8.0, pw, 28.0);
         button::draw_with_icon(p, &pal, pb, Some(icons::IMAGE), "Change photo", button::Kind::Secondary, look(Hit::EdPhoto));
@@ -379,7 +380,7 @@ impl Editor {
                 let label = kinds.get(kind as usize).cloned().unwrap_or_else(|| "Other".into());
                 let kr = Rect::new(x, y, KIND_W, FIELD_H);
                 let kh = Hit::EdKind(i);
-                p.frame(kr, 5.0, pal.field, if hot(kh) { pal.accent } else { pal.line });
+                p.frame(kr, tk::RADIUS, pal.field, if hot(kh) { pal.accent } else { pal.line });
                 p.text(Face::Ui, text, kr.x + 10.0, kr.cy(), &label, pal.text, KIND_W - 34.0);
                 p.icon(icons::DOWN, 12.0, kr.right() - 14.0, kr.cy(), pal.muted);
                 hits.push((kh, kr));
@@ -425,7 +426,7 @@ impl Editor {
         p.text(Face::Ui, small, x, y + 7.0, "Notes", pal.muted, w);
         let nr = Rect::new(x, y + 16.0, w, NOTES_H);
         let on = focused && self.kb == Kb::Notes;
-        p.frame(nr, 5.0, pal.field, if on { pal.accent } else { pal.line });
+        p.frame(nr, tk::RADIUS, pal.field, if on { pal.accent } else { pal.line });
         self.notes_rect = Rect::new(nr.x + 8.0, nr.y + 4.0, nr.w - 12.0, nr.h - 8.0);
         let colors = AreaColors::from_palette(&pal);
         let a = Area::new(self.notes_rect, Face::Ui, text, p.scale);
@@ -436,24 +437,24 @@ impl Editor {
         if self.is_new() && self.books.len() > 1 {
             p.text(Face::Ui, small, bx, y + 14.0, "Address book", pal.muted, 100.0);
             let name = self.books.iter().find(|b| Some(&b.0) == self.book.as_ref()).map(|b| b.1.clone()).unwrap_or_else(|| "Default".into());
-            let br = Rect::new(bx + 96.0, y, 190.0, FIELD_H);
-            p.frame(br, 5.0, pal.field, if hot(Hit::EdBook) { pal.accent } else { pal.line });
-            p.text(Face::Ui, text, br.x + 10.0, br.cy(), &name, pal.text, br.w - 34.0);
-            p.icon(icons::DOWN, 12.0, br.right() - 14.0, br.cy(), pal.muted);
-            hits.push((Hit::EdBook, br));
-            bx = br.right() + 24.0;
+            let book_r = Rect::new(bx + 96.0, y, 190.0, FIELD_H);
+            p.frame(book_r, tk::RADIUS, pal.field, if hot(Hit::EdBook) { pal.accent } else { pal.line });
+            p.text(Face::Ui, text, book_r.x + 10.0, book_r.cy(), &name, pal.text, book_r.w - 34.0);
+            p.icon(icons::DOWN, 12.0, book_r.right() - 14.0, book_r.cy(), pal.muted);
+            hits.push((Hit::EdBook, book_r));
+            bx = book_r.right() + 24.0;
         }
         if !self.groups.is_empty() {
             p.text(Face::Ui, small, bx, y + 14.0, "Groups", pal.muted, 60.0);
             bx += 56.0;
             for (_, name, _, now) in self.groups.clone().iter().filter(|g| g.3) {
                 let cw = p.measure(Face::Ui, small, name) + 30.0;
-                let cr = Rect::new(bx, y + 4.0, cw, 24.0);
-                p.rbox(cr, 12.0, pal.on);
-                p.icon(icons::PEOPLE, 12.0, cr.x + 12.0, cr.cy(), pal.muted);
-                p.text(Face::Ui, small, cr.x + 22.0, cr.cy(), name, pal.text, cw - 26.0);
+                let chip = Rect::new(bx, y + 4.0, cw, tk::CHIP_H_LARGE);
+                p.rbox(chip, tk::CHIP_H_LARGE / 2.0, pal.on);
+                p.icon(icons::PEOPLE, 12.0, chip.x + 12.0, chip.cy(), pal.muted);
+                p.text(Face::Ui, small, chip.x + 22.0, chip.cy(), name, pal.text, cw - 26.0);
                 let _ = now;
-                bx = cr.right() + 6.0;
+                bx = chip.right() + 6.0;
             }
             let pr = Rect::new(bx, y + 2.0, 28.0, 28.0);
             button::draw_with_icon(p, &pal, pr, Some(icons::PLUS), "", button::Kind::Subtle, look(Hit::EdGroups));
@@ -478,8 +479,8 @@ impl Editor {
         p.fill(Rect::new(foot.x, foot.y, foot.w, 1.0), pal.line);
         let sw = button::width(p, "Save", button::Kind::Primary);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
-        let sr = Rect::new(foot.right() - 16.0 - sw, foot.cy() - 14.0, sw, 28.0);
-        let cr = Rect::new(sr.x - 8.0 - cw, sr.y, cw, 28.0);
+        let sr = Rect::new(foot.right() - 16.0 - sw, foot.cy() - tk::BTN_H_SMALL / 2.0, sw, tk::BTN_H_SMALL);
+        let cr = Rect::new(sr.x - 8.0 - cw, sr.y, cw, tk::BTN_H_SMALL);
         button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, look(Hit::EdCancel));
         button::draw(p, &pal, sr, "Save", button::Kind::Primary, look(Hit::EdSave));
         hits.push((Hit::EdCancel, cr));

@@ -12,6 +12,7 @@ pub const BTN_H_SMALL: f32 = 28.0;
 /// A text field's height and a chip's.
 pub const FIELD_H: f32 = 32.0;
 pub const CHIP_H: f32 = 18.0;
+pub const CHIP_H_LARGE: f32 = 24.0;
 
 /// Corner radii: a small chip or bar, a control or row (`Metrics::radius`), a card, a popup, a dialog.
 pub const RADIUS_XS: f32 = 3.0;
@@ -26,6 +27,7 @@ pub const RADIUS_BAR: f32 = 1.5;
 /// A two px rule, and the circle of a 34 px date disc.
 pub const RADIUS_HAIR: f32 = 1.0;
 pub const RADIUS_DOT: f32 = 3.5;
+pub const RADIUS_TILE_LG: f32 = 13.0;
 pub const RADIUS_TRACK: f32 = 2.0;
 pub const RADIUS_ROUND_34: f32 = 17.0;
 
@@ -101,6 +103,7 @@ mod tests {
         "calendar_page.rs", "calendar_editor.rs", "cal_dialogs.rs", "calendar_dropdown.rs",
         "admin_page.rs",
         "files_page.rs",
+        "contacts_page.rs", "contacts_page/editor.rs",
     ];
     /// Justified exceptions: a colour that is data, not design (an event colour mixes, the
     /// toolkit takes a literal icon-button radius).
