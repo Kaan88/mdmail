@@ -622,6 +622,18 @@ impl Shell {
     }
 
     pub(crate) fn refresh_update_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(windows)]
+        {
+            let state = crate::updater::state();
+            let ready = state.status == crate::updater::Status::Ready;
+            let approved = ready && crate::updater::Pending::load().is_some_and(|p| p.approved);
+            // a line with an action on screen (Retry, Undo) is not replaced: the notice waits for the next refresh
+            let busy = self.status.action().is_some();
+            if let Some(notice) = update_ready_notice(&mut self.toasts.update_announced, ready && !approved && !busy, &state.target) {
+                self.status = notice;
+                cx.request_redraw_all();
+            }
+        }
         if self.reload_update_page() { cx.request_redraw_all(); }
     }
 
@@ -1672,8 +1684,31 @@ pub(super) fn server_queue(job: Box<dyn FnOnce() + Send>) {
     let _ = q.lock().unwrap_or_else(|e| e.into_inner()).send(job);
 }
 
+/// The quiet notice for a downloaded update ("Restart to update" on its toast), said once per
+/// version (`announced`), and not while another line with an action is on screen.
+/// `ready`: an update is downloaded and nobody chose to install it at the next start already.
+pub(super) fn update_ready_notice(announced: &mut String, ready: bool, version: &str) -> Option<Status> {
+    if !ready || version.is_empty() || announced == version { return None; }
+    *announced = version.to_string();
+    Some(Status::info(format!("mdmail {version} is ready to install.")).with_action(super::status::StatusAction::Restart))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ready_update_is_announced_once() {
+        use super::*;
+        use crate::ui::window::status::{StatusAction, StatusKind};
+        let mut seen = String::new();
+        assert!(update_ready_notice(&mut seen, false, "2.0.0").is_none(), "nothing ready: no notice");
+        let notice = update_ready_notice(&mut seen, true, "2.0.0").expect("a ready download is announced");
+        assert_eq!(notice.kind(), StatusKind::Info);
+        assert_eq!(notice.action(), Some(&StatusAction::Restart));
+        assert_eq!(notice.action().map(StatusAction::label), Some("Restart to update"));
+        assert!(update_ready_notice(&mut seen, true, "2.0.0").is_none(), "once per version");
+        assert!(update_ready_notice(&mut seen, true, "2.0.1").is_some(), "a newer one is new");
+    }
+
     #[cfg(windows)] // the updater state is injectable only in the Windows updater (unix has its own)
     #[test]
     fn the_updater_callback_reloads_the_open_about_page_in_every_state() {

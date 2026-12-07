@@ -413,22 +413,40 @@ impl Shell {
             self.status = "That folder can no longer accept the selection.".as_warning();
             return;
         };
-        self.files_run_plans(cx, plans, "Moving items…", "Moved");
+        // where each item is now: the toast's Undo moves them back
+        let back: Vec<_> = keys.iter().filter_map(|key| files::back_plan(key)).collect();
+        let undo = (back.len() == plans.len()).then(|| self.undo_action(UndoOp::FilesMove(back)));
+        self.files_run_plans(cx, plans, "Moving items…", "Moved", undo);
     }
 
-    fn files_run_plans(&mut self, cx: &mut Cx<'_, Msg>, plans: Vec<(String, Value)>, busy: &str, verb: &'static str) {
+    /// The Undo of a move: the items go back to the folders they came from.
+    pub(super) fn files_undo_move(&mut self, cx: &mut Cx<'_, Msg>, plans: Vec<(String, Value)>) {
+        match self.files.page.as_ref() {
+            None => { self.status = Status::warning("Open Files to undo the move.").with_action(self.undo_action(UndoOp::FilesMove(plans))); return cx.request_redraw_all(); }
+            Some(p) if p.busy.is_some() => { self.status = Status::warning("Files is still working. Try Undo again when it is done.").with_action(self.undo_action(UndoOp::FilesMove(plans))); return cx.request_redraw_all(); }
+            Some(_) => {}
+        }
+        self.files_run_plans(cx, plans, "Moving items back…", "Moved back", None);
+    }
+
+    fn files_run_plans(&mut self, cx: &mut Cx<'_, Msg>, plans: Vec<(String, Value)>, busy: &str, verb: &'static str, undo: Option<StatusAction>) {
         let total = plans.len();
         self.files_busy(busy.into());
+        // the line says what was done; when all of it went, it offers Undo
+        let said = move |errors: &[String]| {
+            let line = operation_result(verb, total, errors);
+            match undo { Some(a) if errors.is_empty() => line.with_action(a), _ => line }
+        };
         if let Session::Live { client, .. } = &self.session {
             let c = client.clone();
             std::thread::spawn(move || {
                 let errors = plans.into_iter().filter_map(|(acc, args)| files::node_set(&c, &acc, args).err()).collect::<Vec<_>>();
-                let message = operation_result(verb, total, &errors);
+                let message = said(&errors);
                 post::hop(move |sh, cx| { if sh.is_live(&c) { sh.files_done(cx, message); } });
             });
         } else {
             for (_, args) in plans { demo_set(&args); }
-            self.files_done(cx, operation_result(verb, total, &[]));
+            self.files_done(cx, said(&[]));
         }
     }
 
@@ -545,7 +563,7 @@ impl Shell {
             cx.request_redraw_all();
             return;
         }
-        self.files_run_plans(cx, plans, "Restoring items…", "Restored");
+        self.files_run_plans(cx, plans, "Restoring items…", "Restored", None);
     }
 
     fn files_upload(&mut self, cx: &mut Cx<'_, Msg>) {
