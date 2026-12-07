@@ -48,6 +48,12 @@ pub(super) struct PaletteHost {
     global: Option<GlobalSearch>,
 }
 
+/// Everything the open palette draws: its card with the fade's reach, and the query box's edit menu.
+fn palette_bounds(w: &TPalette) -> Rect {
+    let card = w.presence_bounds();
+    w.edit_menu_bounds().map_or(card, |m| crate::ui::fx::union(card, m))
+}
+
 /// What the sheet's pointer can hit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SheetHit { Tab(usize), Close, Field }
@@ -236,6 +242,8 @@ impl Shell {
         let (now, mods) = (cx.now(), cx.mods());
         let Some(h) = self.ov.pal.as_mut() else { return false };
         let before = h.w.query().to_string();
+        // where the card (and its edit menu) stood before the event
+        let was = palette_bounds(&h.w);
         // the query box has a field's whole mouse editing and its edit menu (the toolkit's
         // pointer route, measured with the window's own Gfx)
         let Some(gfx) = cx.gfx() else { return true };
@@ -280,6 +288,7 @@ impl Shell {
             None => { cx.cancel_timer(PALETTE_TIMER); }
         }
         let changed = h.global.is_some() && h.w.query() != before;
+        let leaves = matches!(out, PO::Chosen(_) | PO::Closed | PO::Submitted);
         match out {
             PO::Chosen(id) => {
                 let act = self.ov.pal.as_ref().and_then(|h| match h.global.as_ref() {
@@ -296,7 +305,18 @@ impl Shell {
             PO::Submitted | PO::None | PO::Redraw | PO::QueryChanged | PO::Unused => {}
         }
         if changed { self.schedule_global_search(cx); }
-        cx.request_redraw_all();
+        // still open and only itself changed: its card, where it stood and where it stands now
+        // (more or fewer rows), is all that is drawn again; the dim over the window is there
+        let (w, h) = cx.size();
+        let title_h = self.m.title_h;
+        let now = self.ov.pal.as_mut().map(|host| {
+            host.w.layout(Rect::new(0.0, 0.0, w, h * 0.875), title_h);
+            palette_bounds(&host.w)
+        });
+        match (was, now) {
+            (a, Some(b)) if !leaves => cx.request_redraw(crate::ui::fx::union(a, b)),
+            _ => cx.request_redraw_all(),
+        }
         true
     }
 
@@ -636,6 +656,13 @@ impl Shell {
         // the filter's edit menu, its drag and Shift+F10 (`ui::textin`): the filter always has the keyboard
         if textin::before(cx, s, true, event) { cx.request_redraw_all(); return true; }
         let mut close = false;
+        // the card as last drawn, when the event cannot change its size: only it is drawn again
+        let steady = !s.card.w.is_nan() && s.card.w > 0.0 && match event {
+            Event::PointerMove { .. } | Event::Wheel { .. } => true,
+            Event::Key(k) => matches!(k.name, Some(KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown)),
+            _ => false,
+        };
+        let card = s.card;
         match event {
             Event::Key(k) => {
                 let Some(name) = &k.name else { return true };
@@ -682,7 +709,7 @@ impl Shell {
             _ => return false,
         }
         if close { self.ov.sheet = None; }
-        cx.request_redraw_all();
+        if steady && !close { cx.request_redraw(mdshared_ui::overlay::dialog_bounds(card)); } else { cx.request_redraw_all(); }
         true
     }
 

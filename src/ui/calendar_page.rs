@@ -1096,6 +1096,82 @@ impl Page {
         changed || peeked
     }
 
+    /// [`pointer_move`](Self::pointer_move), saying what it changed on screen: the controls the
+    /// hover left and entered when the plain hover (no dialog, menu, drag or preview) is all it
+    /// changed. Anything else is the whole window.
+    pub fn pointer_move_redraw(&mut self, x: f32, y: f32) -> crate::ui::fx::Redraw {
+        use crate::ui::fx::{hover_redraw, union, Redraw};
+        let plain = self.ask.is_none() && self.dlg.is_none() && self.editor.is_none() && self.ctx.is_none() && self.menu.is_none()
+            && self.resize.is_none() && self.drag.is_none() && self.task_panel.is_none() && self.view != View::Tasks;
+        let (old, peek, card) = (self.hover.clone(), self.peek.clone(), self.peek_rect);
+        if !self.pointer_move(x, y) { return Redraw::Nothing; }
+        // something changed that is neither the hover nor the card: not known
+        if !plain || (self.hover == old && self.peek == peek) { return Redraw::Whole; }
+        let peeked = if self.peek != peek { self.peek_redraw(card) } else { Redraw::Nothing };
+        let hovered = if self.hover != old { hover_redraw(old.as_ref(), self.hover.as_ref(), |h| self.hover_reach(h)) } else { Redraw::Nothing };
+        match (peeked, hovered) {
+            (Redraw::Whole, _) | (_, Redraw::Whole) => Redraw::Whole,
+            (Redraw::Nothing, r) | (r, Redraw::Nothing) => r,
+            (Redraw::Rect(a), Redraw::Rect(b)) => Redraw::Rect(union(a, b)),
+        }
+    }
+
+    /// What the preview card asks to be drawn after it came, went or moved to another event:
+    /// where it stood (`was`) and the places it can stand now. The whole window when that is not
+    /// known without drawing (an agenda row's card is placed by its text).
+    pub fn peek_redraw(&self, was: Option<Rect>) -> crate::ui::fx::Redraw {
+        use crate::ui::fx::{union, Redraw};
+        let now = match self.peek.as_deref() {
+            Some(id) => match self.peek_zone(id) { Some(z) => Some(z), None => return Redraw::Whole },
+            None => None,
+        };
+        // the card's shadow reaches past it
+        let was = was.map(|r| r.inset(-24.0));
+        match (was, now) {
+            (Some(a), Some(b)) => Redraw::Rect(union(a, b)),
+            (Some(r), None) | (None, Some(r)) => Redraw::Rect(r),
+            (None, None) => Redraw::Nothing,
+        }
+    }
+
+    /// Everywhere the preview card of event `id` can be drawn, shadow included: beside the
+    /// event's block, on either side, at any height a card of two to four lines has there. None
+    /// for an agenda row, which places it by its text.
+    fn peek_zone(&self, id: &str) -> Option<Rect> {
+        const W: f32 = 280.0;
+        let at = self.hits.iter().find(|(h, _)| matches!(h, Hit::Event(i) | Hit::Row(i) if i == id)).map(|(_, r)| *r)?;
+        if at.w > 400.0 { return None; }
+        let area = self.content;
+        let (top, hmin, hmax) = (area.y + HEAD_H, 62.0f32, 102.0f32);
+        let y_for = |h: f32| at.y.clamp(top, (area.bottom() - h - 8.0).max(top));
+        let (y0, y1) = (y_for(hmin).min(y_for(hmax)), y_for(hmin).max(y_for(hmax)) + hmax);
+        // right of the block when it fits, else left of it: both, clipped to the area
+        let (x0, x1) = ((at.x - 8.0 - W).max(area.x + 8.0), (at.right() + 8.0 + W).min(area.right()));
+        (x1 > x0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0).inset(-24.0))
+    }
+
+    /// Where a hover on `h` changes what is drawn: `Ok(None)` for what looks the same hovered (a
+    /// time slot, a day's cell), `Err` for what is not known to stay inside its hit rectangles.
+    fn hover_reach(&self, h: &Hit) -> Result<Option<Rect>, ()> {
+        let same = |a: &Hit, b: &Hit| match (a, b) {
+            // an event's every part lights together (`Hit::Resize` is its edge)
+            (Hit::Event(x) | Hit::Resize(x, _), Hit::Event(y) | Hit::Resize(y, _)) => x == y,
+            _ => a == b,
+        };
+        match h {
+            Hit::Slot(_) | Hit::Cell(_) | Hit::DayHead(_) => Ok(None),
+            Hit::Event(_) | Hit::Resize(..) | Hit::Today | Hit::New | Hit::MiniDay(_) | Hit::Cal(_) | Hit::Sec(_) | Hit::TaskList(_) | Hit::Row(_)
+            | Hit::TaskRow(_) | Hit::AllDayToggle | Hit::AllDayMore(_) | Hit::More1(_) | Hit::Hidden(..) | Hit::Seg(_) => {
+                let mut all: Option<Rect> = None;
+                for (_, r) in self.hits.iter().filter(|(x, _)| same(x, h)) {
+                    all = Some(all.map_or(*r, |a| crate::ui::fx::union(a, *r)));
+                }
+                all.map(Some).ok_or(())
+            }
+            _ => Err(()),
+        }
+    }
+
     /// The pointer left the window or the window lost the keyboard: no hover, no preview. True
     /// when something drawn changed.
     pub fn leave(&mut self) -> bool {
@@ -1148,6 +1224,9 @@ impl Page {
     }
 
     fn on_card(&self) -> bool { self.peek_rect.is_some_and(|r| r.contains(self.ptr.0, self.ptr.1)) }
+
+    /// Where the preview card was last drawn.
+    pub fn peek_rect(&self) -> Option<Rect> { self.peek_rect }
 
     /// No preview, and none waiting. True when one was drawn.
     pub fn unpeek(&mut self) -> bool {
@@ -3154,6 +3233,37 @@ mod tests {
         let url = items.iter().position(|(_, action)| *action == MenuAct::ImportUrl).unwrap();
         assert!(matches!(page.choose_more(url), Act::Redraw));
         assert!(matches!(page.dlg.as_ref().map(|d| &d.d), Some(super::super::cal_dialogs::Dialog::Url(_))));
+    }
+
+    #[test]
+    fn a_hover_in_the_calendar_draws_the_controls_it_moves_between_and_a_dialog_the_window() {
+        use crate::ui::fx::Redraw;
+        let mut page = page();
+        let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let cols = crate::ui::metrics::Colours::new(false);
+        page.draw(&mut painter, &cols, Rect::new(60.0, 40.0, 240.0, 760.0), Rect::new(300.0, 40.0, 980.0, 760.0), Rect::new(0.0, 0.0, 1280.0, 800.0), &Metrics::DEFAULT, true);
+        let today = page.hits.iter().find(|(h, _)| *h == Hit::Today).map(|x| x.1).expect("the Today button");
+        let new = page.hits.iter().find(|(h, _)| *h == Hit::New).map(|x| x.1).expect("the New button");
+        let _ = page.pointer_move_redraw(today.cx(), today.cy());
+        let Redraw::Rect(r) = page.pointer_move_redraw(new.cx(), new.cy()) else { panic!("the two buttons") };
+        assert!(r.x <= today.x.min(new.x) && r.right() >= today.right().max(new.right()));
+        assert!(r.w * r.h < 0.5 * 1280.0 * 800.0, "{r:?}");
+        // leaving every control and moving again over a plain slot: nothing to draw
+        assert_eq!(page.pointer_move_redraw(new.cx() + 1.0, new.cy()), Redraw::Nothing);
+        // the preview card: its zone is a strip beside the event, not the window
+        let id = page.hits.iter().find_map(|(h, r)| match h { Hit::Event(id) if r.w < 400.0 => Some(id.clone()), _ => None });
+        if let Some(id) = id {
+            let zone = page.peek_zone(&id).expect("a zone beside a block");
+            assert!(zone.w * zone.h < 0.2 * 1280.0 * 800.0, "{zone:?}");
+            page.peek = Some(id);
+            assert!(matches!(page.peek_redraw(None), Redraw::Rect(r) if r == zone));
+        }
+        // with a question open the page does not know what else moved
+        page.ask = Some(Ask::SaveScope);
+        let _ = page.pointer_move_redraw(today.cx(), today.cy());
+        assert_eq!(page.pointer_move_redraw(new.cx(), new.cy()), Redraw::Whole);
     }
 
     fn page() -> Page {

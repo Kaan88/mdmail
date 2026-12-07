@@ -383,6 +383,7 @@ impl Shell {
         // A text field's last change precedes the button or choice that left it.
         let more = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
         for pending in more { self.settings_act(cx, pending); }
+        let mut local = matches!(a, Act::Redraw);
         match a {
             Act::Server(key, value) => self.settings_server_edit(&key, value),
             Act::None | Act::Unused => {}
@@ -390,7 +391,8 @@ impl Shell {
             Act::Applied(key) => {
                 // the rail's Admin follows the admin key at once
                 if key == "admin.key" { self.admin_recheck(); }
-                self.settings_applied(cx, &key)
+                // a stored setting that only this view shows: this view alone is drawn again
+                local = key != "admin.key" && !self.settings_applied(cx, &key);
             }
             Act::Close => { self.leave_settings(); self.view = RailItem::Mail; }
             Act::Say(s) => self.status = s,
@@ -401,7 +403,21 @@ impl Shell {
             }
         }
         self.settings_server_load();
-        cx.request_redraw_all();
+        if local && self.status.is_empty() && self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out() {
+            let f = self.frame(cx);
+            // a toggle or a choice that changed its own row alone: that row
+            let changed = self.settings_changed_rows().or_else(|| {
+                // a press that changed nothing but how a row looks: the rows the pointer touched
+                let page = self.settings_page.as_ref()?;
+                super::motion_settings::hot_damage(&self.sfx.hot, page, self.settings_side(), f.side, std::time::Instant::now())
+            });
+            cx.request_redraw(match changed {
+                Some(row) => row,
+                None => if self.settings_side() { crate::ui::fx::union(f.side, f.content) } else { f.content },
+            });
+        } else {
+            cx.request_redraw_all();
+        }
     }
 
     #[cfg(windows)]
@@ -420,9 +436,13 @@ impl Shell {
     }
 
     /// What the window read at start follows a saved change at once.
-    pub(super) fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
+    /// True when the change reaches beyond the Settings view (the window's colours, shape, lists
+    /// or folders); false for a plain stored setting, which no other view draws until it is next
+    /// shown.
+    pub(super) fn settings_applied(&mut self, cx: &mut Cx<'_, Msg>, key: &str) -> bool {
         // Trash / Junk retention set here: deleting starts only with a yes to the question
-        if let Some(role) = crate::retention::role_of_key(key) { return self.retention_set_here(cx, role); }
+        if let Some(role) = crate::retention::role_of_key(key) { self.retention_set_here(cx, role); return true; }
+        let mut wide = true;
         match key {
             // the colours and the shape follow at once, in every view (they all draw with `col` and `m`)
             "theme" | "accent" | "accentCustom" | "cornerRadius" | "menuShadow" | "backdrop" => {
@@ -467,8 +487,9 @@ impl Shell {
                 self.mlist.rebuild(mail::list_rows());
                 self.mlist.set_row_h(mail::row_height(&settings::Settings::load()));
             }
-            _ => {}
+            _ => wide = false,
         }
+        wide
     }
 
     /// After an import or a reset: what the window read at start follows, and the page is read
@@ -998,6 +1019,7 @@ impl Shell {
         let side = if self.settings_side() { f.side } else { Rect::default() };
         let ours = |x: f32, y: f32| content.contains(x, y) || side.contains(x, y);
         let keyed = self.focus.focused() == Some(Fid::Settings);
+        self.settings_note_input(&f, event);
         let page = self.settings_page.as_mut().unwrap();
         if keyed {
             if let Event::Key(k) = event {
@@ -1073,7 +1095,14 @@ impl Shell {
             Event::PointerMove { x, y } => {
                 let (moved, a) = page.pointer_move_with(x, y, cx.gfx().map(|g| (now, g, scale)));
                 Self::settings_text_timer(cx, page);
-                if moved { cx.request_redraw(content); }
+                if moved {
+                    // a hover moving between rows draws those rows; anything else the content
+                    let split = side.w > 0.0;
+                    match super::motion_settings::hot_damage(&self.sfx.hot, page, split, f.side, std::time::Instant::now()) {
+                        Some(r) => cx.request_redraw(r),
+                        None => cx.request_redraw(content),
+                    }
+                }
                 // the I-beam over the search, the multi-line editor and the text rows
                 if ours(x, y) {
                     let in_lines = page.lines_area(self.m.text, scale).is_some_and(|a| a.rect.contains(x, y));

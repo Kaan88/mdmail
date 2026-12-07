@@ -705,6 +705,20 @@ impl Page {
         changed
     }
 
+    /// [`pointer_move`](Self::pointer_move), saying what it changed on screen: the controls the
+    /// hover left and entered, when those are all it changed.
+    pub fn pointer_move_redraw(&mut self, x: f32, y: f32) -> crate::ui::fx::Redraw {
+        use crate::ui::fx::{hover_redraw, Redraw};
+        let old = self.hover;
+        if !self.pointer_move(x, y) { return Redraw::Nothing; }
+        hover_redraw(old.as_ref(), self.hover.as_ref(), |h| match h {
+            // rows and buttons drawn inside the rectangle they are hit by
+            Hit::SideRow(_) | Hit::SideHead(_) | Hit::SidePlus(_) | Hit::ListRow(_) | Hit::NewContact | Hit::SortBtn | Hit::MoreBtn
+            | Hit::Edit | Hit::More | Hit::Star => self.rect_of(*h).map(Some).ok_or(()),
+            _ => Err(()),
+        })
+    }
+
     pub fn press(&mut self, x: f32, y: f32) -> Act {
         let h = self.hit(x, y);
         self.pressed = h;
@@ -1609,6 +1623,26 @@ mod tests {
         let export = menus.iter().position(|i| matches!(i, MenuCmd::ExportOne(_))).unwrap();
         assert!(edit < favourite && favourite < export);
         assert!(more.right() <= r.right());
+    }
+
+    #[test]
+    fn a_hover_over_contact_rows_draws_the_rows_not_the_window() {
+        use crate::ui::fx::Redraw;
+        load();
+        let mut page = Page::new();
+        page.refresh();
+        let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        page.draw(&mut painter, &Colours::new(false), Rect::new(60.0, 40.0, 240.0, 760.0), Rect::new(300.0, 40.0, 980.0, 760.0), &Metrics::DEFAULT, true, false);
+        let rows: Vec<Rect> = (0..2).filter_map(|i| page.rect_of(Hit::ListRow(i))).collect();
+        assert_eq!(rows.len(), 2, "two contact rows were drawn");
+        let (a, b) = (rows[0], rows[1]);
+        let _ = page.pointer_move_redraw(a.cx(), a.cy());
+        let Redraw::Rect(r) = page.pointer_move_redraw(b.cx(), b.cy()) else { panic!("the two rows") };
+        assert!(r.y <= a.y && r.bottom() >= b.bottom());
+        assert!(r.w * r.h < 0.1 * 1280.0 * 800.0, "{r:?}");
+        assert_eq!(page.pointer_move_redraw(b.cx() + 1.0, b.cy()), Redraw::Nothing);
     }
 
     #[test]

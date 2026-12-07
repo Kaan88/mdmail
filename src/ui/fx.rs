@@ -84,9 +84,66 @@ pub fn union(a: Rect, b: Rect) -> Rect {
     Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
+/// What a pointer move asks the window to draw again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Redraw {
+    /// Nothing drawn changed.
+    Nothing,
+    /// Only this rectangle changed.
+    Rect(Rect),
+    /// More than a known rectangle changed (or it is not known where): the whole window.
+    Whole,
+}
+
+/// How far past a hovered control's rectangle its hover fill, focus ring or rounding can reach.
+pub const HOVER_REACH: f32 = 4.0;
+
+/// The redraw for the hover moving from `old` to `new` (`None`: over nothing). `rect` says where
+/// a target is drawn: `Ok(Some(r))` its rectangle, `Ok(None)` a target that looks the same
+/// hovered (nothing to draw), `Err(())` one whose reach is not known (the whole window). Both
+/// the target left and the one entered are drawn again, grown by [`HOVER_REACH`].
+pub fn hover_redraw<H>(old: Option<&H>, new: Option<&H>, rect: impl Fn(&H) -> Result<Option<Rect>, ()>) -> Redraw {
+    let mut all: Option<Rect> = None;
+    for h in [old, new].into_iter().flatten() {
+        match rect(h) {
+            Err(()) => return Redraw::Whole,
+            Ok(None) => {}
+            Ok(Some(r)) if r.w > 0.0 && r.h > 0.0 && r.x.is_finite() && r.y.is_finite() => {
+                let r = r.inset(-HOVER_REACH);
+                all = Some(all.map_or(r, |a| union(a, r)));
+            }
+            Ok(Some(_)) => return Redraw::Whole,
+        }
+    }
+    all.map_or(Redraw::Nothing, Redraw::Rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hover_move_draws_the_target_left_and_the_target_entered_and_only_them() {
+        let a = Rect::new(10.0, 10.0, 50.0, 20.0);
+        let b = Rect::new(10.0, 40.0, 50.0, 20.0);
+        let r = |h: &u8| Ok(Some(if *h == 1 { a } else { b }));
+        let Redraw::Rect(both) = hover_redraw(Some(&1), Some(&2), r) else { panic!("a rectangle") };
+        // both, grown a little, and nothing like a window
+        assert!(both.x <= a.x - HOVER_REACH && both.y <= a.y - HOVER_REACH);
+        assert!(both.right() >= b.right() + HOVER_REACH && both.bottom() >= b.bottom() + HOVER_REACH);
+        assert!(both.w < 80.0 && both.h < 80.0);
+        // entering from nothing draws the target alone
+        assert_eq!(hover_redraw(None, Some(&1), r), Redraw::Rect(a.inset(-HOVER_REACH)));
+    }
+
+    #[test]
+    fn a_hover_that_looks_the_same_draws_nothing_and_an_unknown_reach_the_window() {
+        let known = |h: &u8| if *h == 0 { Err(()) } else { Ok(None) };
+        assert_eq!(hover_redraw(Some(&1), Some(&2), known), Redraw::Nothing);
+        assert_eq!(hover_redraw(Some(&1), Some(&0), known), Redraw::Whole);
+        // an empty or broken rectangle is not trusted
+        assert_eq!(hover_redraw(None, Some(&1), |_| Ok(Some(Rect::default()))), Redraw::Whole);
+    }
 
     #[test]
     fn a_still_animator_begins_nothing() {

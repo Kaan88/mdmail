@@ -641,6 +641,21 @@ impl Page {
         changed
     }
 
+    /// [`pointer_move`](Self::pointer_move), saying what it changed on screen: the controls the
+    /// hover left and entered, when those are all it changed (a drag draws its drop target too).
+    pub fn pointer_move_redraw(&mut self, x: f32, y: f32) -> crate::ui::fx::Redraw {
+        use crate::ui::fx::{hover_redraw, Redraw};
+        let old = self.hover;
+        if !self.pointer_move(x, y) { return Redraw::Nothing; }
+        if self.drag.is_dragging() || self.drag.is_pressed() { return Redraw::Whole; }
+        hover_redraw(old.as_ref(), self.hover.as_ref(), |h| match h {
+            // a row's hover fills the whole row, whichever part (its check box) is hit
+            Hit::Row(i) | Hit::Check(i) => self.rect_of(Hit::Row(*i)).map(Some).ok_or(()),
+            Hit::Nav(_) | Hit::Tool(_) | Hit::Crumb(_) | Hit::View(_) => self.rect_of(*h).map(Some).ok_or(()),
+            _ => Err(()),
+        })
+    }
+
     pub fn press(&mut self, x: f32, y: f32, clicks: u8, mods: Mods) -> Act {
         let h = self.hit(x, y);
         self.pressed = h;
@@ -1668,6 +1683,30 @@ mod tests {
             json!({"id": "f2", "parentId": null, "name": "notes.txt", "@type": "File", "blobId": "b2", "size": 10, "mediaType": "text/plain"}),
         ];
         files::install(nodes, "A");
+    }
+
+    #[test]
+    fn a_hover_over_file_rows_draws_the_rows_not_the_window() {
+        use crate::ui::fx::Redraw;
+        load();
+        let mut page = Page::new(false);
+        page.refresh();
+        let (w, h) = (1280u32, 800u32);
+        let mut bmp = mdshared_text::Bitmap::new(w, h);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let (side, main) = (Rect::new(60.0, 40.0, 240.0, 760.0), Rect::new(300.0, 40.0, 980.0, 760.0));
+        page.draw(&mut painter, &mdshared_ui::theme::LIGHT, side, main, &Metrics::DEFAULT, true);
+        let rows: Vec<Rect> = (0..page.rows.len()).filter_map(|i| page.rect_of(Hit::Row(i))).collect();
+        assert!(rows.len() >= 2, "rows were drawn");
+        // onto the first row, then the second: the two rows, no more
+        let (a, b) = (rows[0], rows[1]);
+        assert!(matches!(page.pointer_move_redraw(a.cx(), a.cy()), Redraw::Rect(_) | Redraw::Whole));
+        let Redraw::Rect(r) = page.pointer_move_redraw(b.cx(), b.cy()) else { panic!("the two rows") };
+        assert!(r.y <= a.y && r.bottom() >= b.bottom());
+        assert!(r.w * r.h < 0.25 * (w * h) as f32, "{r:?}");
+        // over the same row again nothing changes
+        assert_eq!(page.pointer_move_redraw(b.cx() + 1.0, b.cy()), Redraw::Nothing);
     }
 
     #[test]

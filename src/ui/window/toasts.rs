@@ -26,6 +26,29 @@ pub(super) fn toast_shows(secs: u64, err: bool) -> Option<Duration> {
     Some(if err { d.max(TOAST_ERROR_SHOWS) } else { d })
 }
 
+/// Everything a stack of toasts can touch in the frames to come: each toast's bounds with its
+/// shadow and its rise, and above the topmost the room the toasts lifting out of a new toast's
+/// way move into. None for no toast. Its own rectangle, not the window's, is what the stack's
+/// motion damages.
+pub(super) fn toast_envelope(bounds: impl IntoIterator<Item = Rect>) -> Option<Rect> {
+    use mdshared_ui::overlay::{STACK_GAP, TOAST_H};
+    let mut all: Option<Rect> = None;
+    for r in bounds.into_iter().filter(|r| r.w > 0.0 && r.h > 0.0 && r.x.is_finite() && r.y.is_finite()) {
+        all = Some(all.map_or(r, |a| crate::ui::fx::union(a, r)));
+    }
+    let a = all?;
+    let lift = TOAST_H + STACK_GAP;
+    Some(Rect::new(a.x, a.y - lift, a.w, a.h + lift))
+}
+
+/// Where toasts can stand in `page`: the bottom strip the stack, its rise and its shadows fill
+/// at most. A line said with nothing else to draw asks for this and no more.
+pub(super) fn toast_zone(page: Rect) -> Rect {
+    use mdshared_ui::overlay::{STACK_GAP, STACK_MAX, TOAST_H};
+    let h = (STACK_MAX as f32 * (TOAST_H + STACK_GAP) + 96.0).min(page.h);
+    Rect::new(page.x, page.bottom() - h, page.w, h)
+}
+
 /// The toasts on screen and what is needed to place and hit them.
 pub(super) struct Toasts {
     stack: mdshared_ui::anim::Stack<Toast>,
@@ -197,8 +220,9 @@ impl Shell {
     }
 
     /// Draws the stack over the window (`page`), and notes where each toast's parts are.
-    pub(super) fn draw_toasts(&mut self, p: &mut Painter, anim: &mut Animator, page: Rect) {
+    pub(super) fn draw_toasts(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, page: Rect) {
         let pal = self.col.pal;
+        let anim: &mut Animator = cx.anim();
         let hover = match self.hover {
             Some(Target::Undo) => self.toasts.key.map(|k| (k, ToastHit::Action)),
             Some(Target::RetryUndoSend(submission)) => self.toasts.send_restore_toast
@@ -220,6 +244,9 @@ impl Shell {
                 }
             }
         }
+        // the stack moves in its own rectangle: the next frame of its motion draws only there
+        // (named every frame a toast is drawn; naming costs nothing while nothing animates)
+        if let Some(r) = toast_envelope(placed.iter().map(|(_, t)| t.presence_bounds())) { cx.animating(r); }
         self.toasts.hits = placed;
     }
 
@@ -331,6 +358,38 @@ fn preview_has_latest_undo(stack: &crate::undo::Stack, now: Instant, send_live: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_zone_for_a_new_line_is_a_strip_at_the_foot_of_the_page() {
+        let page = Rect::new(300.0, 0.0, 980.0, 800.0);
+        let z = toast_zone(page);
+        assert_eq!((z.x, z.w, z.bottom()), (page.x, page.w, page.bottom()));
+        assert!(z.h < 0.3 * page.h);
+        // a page shorter than the strip: the page
+        assert_eq!(toast_zone(Rect::new(0.0, 0.0, 200.0, 50.0)).h, 50.0);
+    }
+
+    #[test]
+    fn a_toasts_motion_damages_its_own_rectangle_not_the_window() {
+        use mdshared_ui::overlay::{STACK_GAP, TOAST_H};
+        // one toast at the bottom centre of a 1280 x 800 window
+        let toast = Rect::new(440.0, 720.0, 400.0, TOAST_H);
+        let bounds = toast.inset(-16.0);
+        let env = toast_envelope([bounds]).unwrap();
+        // it holds the toast with its shadow, and the room the toasts above move into
+        assert!(env.x <= bounds.x && env.right() >= bounds.right() && env.bottom() >= bounds.bottom());
+        assert!(env.y <= bounds.y - (TOAST_H + STACK_GAP));
+        // and is a few per cent of the window
+        assert!(env.w * env.h < 0.05 * 1280.0 * 800.0, "{env:?}");
+        // none, or only empty ones: nothing
+        assert_eq!(toast_envelope([]), None);
+        assert_eq!(toast_envelope([Rect::default()]), None);
+        // a stack: the envelope holds every toast
+        let upper = bounds.inset(0.0);
+        let upper = Rect::new(upper.x, upper.y - 44.0, upper.w, upper.h);
+        let both = toast_envelope([bounds, upper]).unwrap();
+        assert!(both.y <= upper.y && both.bottom() >= bounds.bottom());
+    }
 
     #[test]
     fn identical_restore_failures_keep_distinct_retry_actions_after_toast_eviction() {
