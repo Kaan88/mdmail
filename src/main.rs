@@ -89,6 +89,8 @@ mod settings_sync;
 mod device_sync;
 #[cfg(test)]
 mod settings_wiring_tests;
+#[cfg(test)]
+mod dead_entries_tests;
 mod sieve;
 mod spam;
 // composer extras (p2-composer)

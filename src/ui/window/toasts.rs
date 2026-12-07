@@ -120,7 +120,7 @@ fn status_toast_of(text: &str, undo: Option<u32>, err: bool, closable: bool) -> 
 
 /// Whether a status line says something went wrong (the words the shell's messages use).
 fn is_error(text: &str) -> bool {
-    ["Could not", "could not", "No answer", "not built", "did not", "Nothing saved", "failed", "Failed", "error", "Error", "refused", "Send or close", "cannot be dropped"]
+    ["Could not", "could not", "No answer", "not available", "did not", "Nothing saved", "failed", "Failed", "error", "Error", "refused", "Send or close", "cannot be dropped"]
         .iter().any(|w| text.contains(w))
 }
 
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn errors_are_told_from_the_rest() {
         assert!(is_error("Could not load the list: timeout"));
-        assert!(is_error("Switching to another saved account comes with account management (not built yet)."));
+        assert!(is_error("Switching to another saved account is not available while mail is moving."));
         assert!(!is_error("Message sent."));
         assert!(!is_error("Event saved to Work"));
     }

@@ -574,6 +574,19 @@ impl Shell {
     }
 
     pub(super) fn files_upload_paths(&mut self, cx: &mut Cx<'_, Msg>, cwd: String, paths: Vec<std::path::PathBuf>) {
+        self.files_upload_job(cx, cwd, transfer::Job::Files(paths));
+    }
+
+    /// "Upload folder": pick a folder on disk and upload it, with its contents, into the folder on screen.
+    pub(super) fn files_upload_folder(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(page) = self.files.page.as_ref() else { return };
+        if page.busy.is_some() || page.in_list() || page.in_trash() { return; }
+        let cwd = page.cwd.clone();
+        let Some(folder) = crate::automation::pick_folder() else { return };
+        self.files_upload_job(cx, cwd, transfer::Job::Folder(folder));
+    }
+
+    fn files_upload_job(&mut self, cx: &mut Cx<'_, Msg>, cwd: String, job: transfer::Job) {
         let Some(page) = self.files.page.as_ref() else { return };
         if page.busy.is_some() || page.popup_open() {
             self.status = "Wait until Files is ready to upload.".into();
@@ -588,7 +601,6 @@ impl Shell {
             self.status = "Open a folder in Files to upload there.".into();
             return cx.request_redraw_all();
         }
-        let job = transfer::Job::Files(paths);
         let children = files::children(&cwd);
         let existing = transfer::existing_entries(&children);
         let conflicts = transfer::find_conflicts(&transfer::incoming(&job), &existing);

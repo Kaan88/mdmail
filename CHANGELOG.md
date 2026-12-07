@@ -7,6 +7,9 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Files: the Trash now has an Empty trash button (it asks first, then deletes everything in it for good), and Upload folder in the command palette picks a folder and uploads it with its contents.
+- The account menu's Unified inbox entry now turns the unified inbox on or off instead of pointing to Settings; the rail, the open view and Settings no longer show "not built yet" text.
+
 - Turning off "Unread count on the taskbar icon" now also removes the number from the taskbar icon, the tray and the Dock; it used to hide it only in the window title.
 - Files: "Show file icons" now hides the icons in the list and grid, and the layout, sort and sort order you choose in Settings apply to an open Files view at once instead of the next time Files opens.
 - Files: the Details panel now stays open or closed the way you left it.

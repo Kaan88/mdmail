@@ -2736,7 +2736,7 @@ impl Shell {
                 self.compact_side_open = false;
                 if i == RailItem::Mail && self.composer.is_none() { self.selection_changed(cx); }
             }
-            Target::Rail(i) => self.status = format!("{} is not built yet (U8).", i.label()),
+            Target::Rail(_) => {}
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
             Target::Compose => self.compose_new(cx, "", "", "", "", ""),
             Target::Fold => self.toggle_fold(cx),
@@ -2854,7 +2854,10 @@ impl Shell {
             Acct::Switch(i) => self.switch_account(cx, i, None),
             Acct::Add => self.add_account(cx),
             Acct::Manage => self.manage_accounts(cx),
-            Acct::Unified => self.status = "The unified inbox is turned on in Settings (not built yet).".into(),
+            Acct::Unified => {
+                settings::set_pref("enableUnifiedMailbox", json!(!crate::unified::enabled()));
+                self.settings_applied(cx, "enableUnifiedMailbox");
+            }
             Acct::SignOut => {
                 if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
                     self.request_remove_login(cx, &login);
@@ -4336,7 +4339,7 @@ impl Shell {
         if self.cal_on() { return self.draw_calendar(p, f, focused); }
         if self.view == RailItem::Contacts && self.contacts.page.is_some() { return self.draw_contacts(p, f, focused); }
         if self.view != RailItem::Mail {
-            let title = format!("{} \u{2014} not built yet", self.view.label());
+            let title = self.view.label().to_string();
             return centre(p, f.content, &[(&title, Face::Semibold, pal.muted)]);
         }
         // the composer's caret shows in the automation's background window too (as the search

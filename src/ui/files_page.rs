@@ -50,12 +50,13 @@ const PAD: f32 = 16.0;
 
 /// A toolbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool { Upload, New, NewFolder, NewFile, Download, Zip, Rename, Move, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize }
+pub enum Tool { Upload, EmptyTrash, New, NewFolder, NewFile, Download, Zip, Rename, Move, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize }
 
 impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::Upload => "Upload",
+            Tool::EmptyTrash => "Empty trash",
             Tool::New => "New",
             Tool::NewFile => "New text file",
             Tool::Zip => "Download ZIP",
@@ -79,7 +80,7 @@ impl Tool {
         }
     }
     pub fn parse(s: &str) -> Option<Tool> {
-        [Tool::Upload, Tool::New, Tool::NewFolder, Tool::NewFile, Tool::Download, Tool::Zip, Tool::Rename, Tool::Move, Tool::Delete, Tool::Trash, Tool::Restore, Tool::Refresh, Tool::Attach, Tool::Cancel, Tool::Open, Tool::Star, Tool::More, Tool::Sort, Tool::SortName, Tool::SortModified, Tool::SortSize]
+        [Tool::Upload, Tool::EmptyTrash, Tool::New, Tool::NewFolder, Tool::NewFile, Tool::Download, Tool::Zip, Tool::Rename, Tool::Move, Tool::Delete, Tool::Trash, Tool::Restore, Tool::Refresh, Tool::Attach, Tool::Cancel, Tool::Open, Tool::Star, Tool::More, Tool::Sort, Tool::SortName, Tool::SortModified, Tool::SortSize]
             .into_iter().find(|t| t.label().eq_ignore_ascii_case(s) || format!("{t:?}").eq_ignore_ascii_case(s))
     }
 }
@@ -377,6 +378,7 @@ impl Page {
         let mut v = vec![];
         if self.in_trash() {
             if sel.is_some() { v.extend([Tool::Restore, Tool::Delete]); }
+            if !self.rows.is_empty() { v.push(Tool::EmptyTrash); }
         } else {
             if !self.in_list() { v.extend([Tool::Upload, Tool::NewFolder]); }
             if file { v.push(Tool::Download); }
@@ -435,6 +437,10 @@ impl Page {
                 if targets.is_empty() { return Act::Say("There is no folder these items can move to.".into()); }
                 self.edit = None;
                 Act::MovePicker(keys, targets)
+            }
+            (Tool::EmptyTrash, _) if self.in_trash() => {
+                let all: Vec<String> = self.rows.iter().map(|r| r.id.clone()).collect();
+                if all.is_empty() { Act::Say("The trash is already empty.".into()) } else { Act::DeleteMany(all) }
             }
             (Tool::Delete, _) if !keys.is_empty() => Act::DeleteMany(keys),
             (Tool::Restore, Some((k, _, _))) => Act::Restore(k),

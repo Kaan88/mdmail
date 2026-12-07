@@ -739,12 +739,6 @@ fn restore_plan_in(s: &State, id: &str) -> Option<(String, Value)> {
     Some((acc_of(&n), args))
 }
 
-/// Emptying the trash: the folder goes with all of it (the next delete makes a new one); the
-/// account and the FileNode/set arguments.
-pub fn empty_trash_plan() -> Option<(String, Value)> {
-    ST.with(|s| { let s = s.borrow(); trash_folder(&s).map(|t| (acc_of(t), json!({"destroy": [raw_id(t)], "onDestroyRemoveChildren": true}))) })
-}
-
 // ---------------- move, cut / copy / paste, duplicate ----------------
 
 /// Folders a node can move into: (key, label with indent), My files first; not itself or below it.
