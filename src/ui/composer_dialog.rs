@@ -1,4 +1,5 @@
 //! Modal forms owned by the open composer.
+use crate::ui::tokens as tk;
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use mdshared_ui::{
     controls::field::{self, FramedField},
@@ -263,11 +264,11 @@ impl Dialog {
         self.parts.clear();
         self.stops.clear();
         for f in &mut self.fields { f.rect = Rect::default(); }
-        p.text(Face::Semibold, 17.0, x, card.y + 35.0, self.title(), pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 35.0, self.title(), pal.text, w);
         let Schedule { calendar, today, presets, selected, .. } = &self.schedule;
         let (calendar, today, presets, selected) = (*calendar, *today, presets.clone(), *selected);
         let left_w = (w - 22.0) * 0.537;
-        p.text(Face::Ui, 13.0, x, y + 6.0, "Pick when to send it.", pal.text, left_w);
+        p.text(Face::Ui, tk::TEXT, x, y + 6.0, "Pick when to send it.", pal.text, left_w);
         for (i, (name, time, _)) in presets.iter().enumerate() {
             let r = Rect::new(x, y + 27.0 + i as f32 * 42.0, left_w, 40.0);
             self.row(p, pal, r, Control::Preset(i), name, time, selected == Some(i));
@@ -284,9 +285,9 @@ impl Dialog {
         self.month(p, pal, Rect::new(cx, y + 29.0, right_w, 230.0), calendar, today, hc);
         self.schedule_fields(p, pal, Rect::new(cx, y + 284.0, right_w, 32.0), hc);
         let zone = if cfg!(windows) { "Windows" } else { "system" };
-        p.text(Face::Ui, 11.0, cx, y + 329.0, &format!("In the {zone} time zone"), pal.muted, right_w);
+        p.text(Face::Ui, tk::TEXT_LABEL, cx, y + 329.0, &format!("In the {zone} time zone"), pal.muted, right_w);
         if !self.error.is_empty() {
-            p.text(Face::Ui, 12.0, x, foot.y - 13.0, &self.error, pal.danger, w);
+            p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y - 13.0, &self.error, pal.danger, w);
         }
         let mut right = card.right() - 25.0;
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
@@ -302,7 +303,7 @@ impl Dialog {
         self.picker_rect = r;
         let clock = &mut self.schedule.clock;
         let (date_r, Some(time_r)) = clock.parts(r) else { return };
-        p.text(Face::Ui, 12.0, time_r.x, time_r.y - 8.0, "Time", pal.muted, time_r.w);
+        p.text(Face::Ui, tk::TEXT_SMALL, time_r.x, time_r.y - 8.0, "Time", pal.muted, time_r.w);
         let clip = p.clip(time_r);
         datepicker::draw(p, pal, r, clock, &Labels::english(), datepicker::Look {
             time_focused: self.focus == Control::Time, ring: self.keyboard, high_contrast: hc,
@@ -317,7 +318,7 @@ impl Dialog {
         let f = &mut self.fields[i];
         f.rect = r;
         let focused = self.focus == Control::Field(i);
-        p.text(Face::Ui, 12.0, r.x, r.y - 8.0, &f.label, pal.muted, r.w);
+        p.text(Face::Ui, tk::TEXT_SMALL, r.x, r.y - 8.0, &f.label, pal.muted, r.w);
         fieldstyle::draw(p, pal, r, &mut f.field, field::Look { focused, high_contrast: hc, ..Default::default() },
             self.keyboard, caret::on(focused, r));
         self.register(Control::Field(i), r, true);
@@ -330,8 +331,8 @@ impl Dialog {
 
     fn row(&mut self, p: &mut Painter, pal: &Palette, r: Rect, c: Control, name: &str, detail: &str, selected: bool) {
         if selected || self.hover == Some(c) {
-            p.rbox(r, 6.0, if selected { mix(pal.popup, pal.accent, 0.18) } else { pal.hover });
-            if selected { p.rbox(Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, pal.accent); }
+            p.rbox(r, tk::RADIUS_CARD, if selected { mix(pal.popup, pal.accent, 0.18) } else { pal.hover });
+            if selected { p.rbox(Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0), tk::RADIUS_BAR, pal.accent); }
         }
         let clock = matches!(c, Control::Preset(_) | Control::Custom);
         let left = if clock {
@@ -339,9 +340,9 @@ impl Dialog {
             r.x + 28.0
         } else { r.x + 8.0 };
         let usable = (r.right() - left - 8.0).max(0.0);
-        let dw = p.measure(Face::Ui, 11.0, detail).min(usable * 0.5);
-        p.text(Face::Ui, 13.0, left, r.cy(), name, pal.text, (usable - dw - 4.0).max(0.0));
-        p.text(Face::Ui, 11.0, r.right() - 8.0 - dw, r.cy(), detail, pal.muted, dw);
+        let dw = p.measure(Face::Ui, tk::TEXT_LABEL, detail).min(usable * 0.5);
+        p.text(Face::Ui, tk::TEXT, left, r.cy(), name, pal.text, (usable - dw - 4.0).max(0.0));
+        p.text(Face::Ui, tk::TEXT_LABEL, r.right() - 8.0 - dw, r.cy(), detail, pal.muted, dw);
         self.ring(p, pal, c, r);
         self.register(c, r, true);
     }
@@ -350,18 +351,18 @@ impl Dialog {
         let cell = grid.w / 7.0;
         let title = mdshared_ui::datepicker::Labels::english().month_title(cal.shown().year(), cal.shown().month());
         let header = Rect::new(grid.x, grid.y, grid.w - 64.0, 28.0);
-        p.text(Face::Semibold, 13.0, header.x, header.cy(), &title, pal.text, header.w);
+        p.text(Face::Semibold, tk::TEXT, header.x, header.cy(), &title, pal.text, header.w);
         for (hit, r, glyph) in [
             (CalendarHit::Previous, Rect::new(grid.right() - 56.0, grid.y, 28.0, 28.0), "M10 3L5 8l5 5"),
             (CalendarHit::Next, Rect::new(grid.right() - 28.0, grid.y, 28.0, 28.0), "M6 3l5 5-5 5"),
         ] {
             let c = Control::CalendarHit(hit);
-            if self.hover == Some(c) { p.rbox(r, 5.0, pal.hover); }
+            if self.hover == Some(c) { p.rbox(r, tk::RADIUS, pal.hover); }
             p.icon(glyph, 12.0, r.cx(), r.cy(), pal.text);
             self.register(c, r, false);
         }
         for (i, day) in ["M", "T", "W", "T", "F", "S", "S"].into_iter().enumerate() {
-            p.text_center(Face::Ui, 11.0, Rect::new(grid.x + i as f32 * cell, grid.y + 35.0, cell, 22.0), day, pal.muted);
+            p.text_center(Face::Ui, tk::TEXT_LABEL, Rect::new(grid.x + i as f32 * cell, grid.y + 35.0, cell, 22.0), day, pal.muted);
         }
         self.stops.push(Control::Calendar);
         for (i, day) in cal.days(MONDAY).into_iter().enumerate() {
@@ -371,10 +372,10 @@ impl Dialog {
             let inactive = day < today || day.month() != cal.shown().month();
             if selected || self.hover == Some(c) || day == today {
                 let fill = if day == today { pal.accent } else if selected { mix(pal.popup, pal.accent, 0.20) } else { pal.hover };
-                p.rbox(Rect::new(r.cx() - 14.0, r.y, 28.0, 28.0), 14.0, fill);
+                p.rbox(Rect::new(r.cx() - 14.0, r.y, 28.0, 28.0), tk::RADIUS_PILL, fill);
             }
             let ink = if day == today { pal.on_accent } else if inactive { pal.muted } else { pal.text };
-            p.text_center(Face::Ui, 12.0, r, &day.day().to_string(), ink);
+            p.text_center(Face::Ui, tk::TEXT_SMALL, r, &day.day().to_string(), ink);
             if self.focus == Control::Calendar && day == cal.cursor() && (hc || self.keyboard) {
                 mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
             }

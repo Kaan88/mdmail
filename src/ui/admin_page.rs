@@ -1279,7 +1279,7 @@ const TIP_LINE: f32 = 18.0;
 /// A tip's frame: the shell's tip look (the toolkit's tooltip card, `ui::tips::tip`).
 fn tip_frame(p: &mut Painter, pal: &Palette, r: Rect) {
     crate::ui::elevation::mid(p, r, 5.0, pal.dark);
-    p.frame(r, tk::RADIUS, pal.popup, pal.popup_line);
+    p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
 }
 
 /// A one-line tip's place for `label` and `value` (and a dot): above `anchor` (below it when the

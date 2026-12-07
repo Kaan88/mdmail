@@ -2001,7 +2001,7 @@ impl Page {
             let w = (p.measure(Face::Ui, m.text_small, b) + 28.0).min(r.w - 24.0);
             let br = Rect::new((r.cx() - w / 2.0).round(), r.bottom() - 46.0, w, tk::BTN_H_SMALL);
             crate::ui::elevation::mid(p, br, 6.0, pal.dark);
-            p.frame(br, tk::RADIUS_CARD, pal.popup, pal.line);
+            p.frame(br, tk::RADIUS_POPUP, pal.popup, pal.line);
             p.text_center(Face::Ui, m.text_small, br, b, pal.text);
         }
         self.draw_peek(p, pal, m);

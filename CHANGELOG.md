@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Design tokens: Calendar, Admin, Files, Contacts and the dialogs now draw their text sizes, corner radii, button heights, scrim and file-type colours from one token module, and a test fails when a page uses a raw colour, type size, radius or button height instead. Buttons in those pages come in two heights (32 and 28 px); contact and group titles use the same size as other page titles; an image is one purple in the reader, the composer and Files; popups share one corner radius.
 - Scheduled send: a message open in the Scheduled folder now shows "Scheduled for <time>" with Cancel send (asks first, then the message goes back to Drafts), Edit (cancels the send and opens the message in the composer) and Reschedule (the schedule picker, then the release moves to the new time).
 - Files: the Trash now has an Empty trash button (it asks first, then deletes everything in it for good), and Upload folder in the command palette picks a folder and uploads it with its contents.
 - The account menu's Unified inbox entry now turns the unified inbox on or off instead of pointing to Settings; the rail, the open view and Settings no longer show "not built yet" text.
