@@ -1151,6 +1151,20 @@ mod tests {
     }
 
     #[test]
+    fn switching_accounts_shows_no_progress_window() {
+        let window = include_str!("../window.rs");
+        let draw = window.split("fn draw(&mut self").nth(1).unwrap().split("self.text_view_check").next().unwrap();
+        assert!(draw.contains("self.signing_out && !self.switching"), "only a sign-out draws the card: {draw}");
+        assert!(!window.contains("fn transition_card") && !window.contains("\"switch.cancel\""), "no card or Cancel button for a switch");
+        let mut shell = shell_with_settings_draft();
+        shell.switching = true;
+        shell.switch_status = "Switching to a…".into();
+        shell.status = shell.switch_status.clone().as_info();
+        shell.finish_account_transition();
+        assert!(!shell.switching && shell.status.text().is_empty(), "the quiet status line is cleared when the switch ends");
+    }
+
+    #[test]
     fn quits_from_outside_never_ask_about_settings_drafts() {
         // Hub's installer signal (Msg::Quit), an installed update and the unix update restart
         // quit at once; only the user's own quit (window close, tray Quit) asks

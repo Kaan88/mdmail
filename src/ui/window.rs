@@ -882,6 +882,8 @@ impl Shell {
         self.menu = None;
         self.pressed = None;
         self.switching = true;
+        // no progress window: the old view stays, input is blocked, and the status line says why
+        self.status = status.clone().as_info();
         self.switch_status = status;
         cx.request_redraw_all();
         Some(app::new_attempt())
@@ -889,11 +891,6 @@ impl Shell {
 
     fn account_transition_active(&self) -> bool { self.switching || self.signing_out }
 
-    fn transition_card(&self, size: (f32, f32)) -> (Rect, Rect) {
-        let card = mdshared_ui::overlay::dialog_card(420.0, 126.0, size.0, size.1);
-        let cancel = Rect::new(card.cx() - 50.0, card.bottom() - 51.0, 100.0, 32.0);
-        (card, cancel)
-    }
 
     fn capture_shots(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect, w: f32, h: f32) {
         // the automation channel's screenshots: a frame that drew the whole window
@@ -919,27 +916,22 @@ impl Shell {
     }
 
     fn draw_account_transition(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
-        use mdshared_ui::controls::button;
         let frame = self.frame(cx);
         self.place_web(cx, &frame);
         self.files_place_preview(cx, p.bmp, damage);
         let pal = self.col.pal;
         p.fill(damage, pal.page);
-        let (card, cancel) = self.transition_card(cx.size());
+        let card = mdshared_ui::overlay::dialog_card(420.0, 96.0, cx.size().0, cx.size().1);
         super::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
-        let label = if self.switching { self.switch_status.as_str() } else { self.status.text() };
-        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), label, pal.text);
-        if self.switching {
-            button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look::default());
-            focus::draw_ring(p, &pal, cancel, 4.0);
-        }
+        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), self.status.text(), pal.text);
         let (w, h) = cx.size();
         self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
     }
 
     fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
+        if self.switching && self.status.text() == self.switch_status { self.status.clear(); }
         self.switching = false;
         self.switch_status.clear();
         self.answer_then = None;
@@ -4679,15 +4671,9 @@ impl App for Shell {
         use mdshared_ui::a11y::{self, accesskit::Toggled};
         let root = tree.root();
         if self.account_transition_active() {
-            let children = if self.switching {
-                let cancel = a11y::id("switch.cancel");
-                tree.add(cancel, a11y::button("Cancel", &self.switch_status, self.transition_card(cx.size()).1, false));
-                vec![cancel]
-            } else { Vec::new() };
-            let focused = children.first().copied().unwrap_or(root);
             let title = if self.switching { self.switch_status.as_str() } else { self.status.text() };
-            tree.add(root, a11y::window(title, cx.scale(), children));
-            return focused;
+            tree.add(root, a11y::window(title, cx.scale(), Vec::new()));
+            return root;
         }
         let mut children = Vec::new();
         let mut focus = root;
@@ -4794,12 +4780,10 @@ impl App for Shell {
             return;
         }
         if self.account_transition_active() {
-            use mdshared_ui::a11y::{self, accesskit::Action};
             self.ai.native_input.take();
+            // no window to click: Escape is the way out of a slow switch
             let cancel = match event {
-                Event::Key(ref key) => !key.repeat && matches!(key.name, Some(KeyName::Escape | KeyName::Enter | KeyName::Space)),
-                Event::Release { x, y, button: Button::Left } => self.transition_card(cx.size()).1.contains(x, y),
-                Event::Action(ref action) => action.action == Action::Click && action.target_node == a11y::id("switch.cancel"),
+                Event::Key(ref key) => !key.repeat && matches!(key.name, Some(KeyName::Escape)),
                 Event::Resize { .. } | Event::Scale(_) => { cx.request_redraw_all(); false }
                 _ => false,
             };
@@ -5475,7 +5459,8 @@ impl App for Shell {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let _selection = super::selection::frame(cx.high_contrast());
-        if self.account_transition_active() {
+        // a switch draws the old view as it was (input is blocked); only a sign-out shows its card
+        if self.signing_out && !self.switching {
             self.draw_account_transition(cx, p, damage);
             return;
         }
