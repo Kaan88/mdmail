@@ -106,6 +106,12 @@ Remove the mail and events timeline, related links, chooser and new-contact shor
 
 Parity rows: `G-011`. Restore with `git revert 56d4c71` and reconcile later edits in the affected files.
 
+### R. Contacts directory
+
+Remove the "Directory" entry under Tools in the Contacts sidebar (owner, 2026-12-07; N-002 is cut). The entry showed whenever the server's session offered `urn:ietf:params:jmap:principals`, and the list behind it was never filled: nothing called the loader, so it always read 0. Deleted with it, from `src/contacts_x.rs`: the capability check (`directory_enabled`, `set_has_principals`, and `Fetched.has_principals` in `src/contacts.rs`), `fetch_directory` and `load_directory` (`Principal/query` with `Principal/get`, falling back to `Principal/get` without ids when the server refuses the query), `set_directory` and `directory`, `principal_card`, `principal_subtitle`, `directory_entry` and `add_from_directory`. From `src/contacts.rs`: the `directory` row in `nav_rows`, the `directory:` filter in `contact_rows` and `in_filter_x` (rows with ids `dir:ID`), and `directory_detail`. The old `showContactsDirectory` switch (default on, read by `directory_enabled`) was removed earlier with the other dead settings; a saved value is ignored.
+
+Parity rows: `N-002`, `S-showContactsDirectory`. The code as it was is in `b726ca48` (`git show b726ca48:src/contacts_x.rs`), and the removal is the commit titled "Remove the Contacts Directory entry": restore with `git revert` of it, then add a `showContactsDirectory` row back to `ui/settings-schema.json` and out of `settings::REMOVED_KEYS` if the switch is wanted. Nothing in the editor, composer or Assistant used the directory.
+
 ## Restoring one group
 
 A three-way simulation after merging main at `ca55834` found that C, K, L, N and P revert without a textual conflict. Main added new conflict paths for E, J and Q. B, D and G already conflicted in files that main also changed. I now also conflicts in the parity file, where the owner confirmed G-049 stays active.

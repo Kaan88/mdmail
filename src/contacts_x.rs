@@ -1,12 +1,11 @@
 //! Contacts depth on top of contacts.rs (Bulwark contact-detail / contact-form /
-//! contact-duplicates-view / contact-merge-dialog / contact-import-dialog / contact-export /
-//! directory-browser): typed and labelled entries with their unknown properties kept on save,
-//! photos (data: URIs and Stalwart 1.0 blob media), anniversaries, related people, vCard import
-//! and export, duplicates and merge, and the server directory (RFC 9670 principals).
+//! contact-duplicates-view / contact-merge-dialog / contact-import-dialog / contact-export):
+//! typed and labelled entries with their unknown properties kept on save, photos (data: URIs and
+//! Stalwart 1.0 blob media), anniversaries, related people, vCard import and export, duplicates
+//! and merge.
 use crate::jmap::Client;
 use crate::ui_types::Raster;
 use serde_json::{json, Map, Value};
-use std::cell::RefCell;
 
 const CAP: &str = "urn:ietf:params:jmap:contacts";
 
@@ -29,15 +28,6 @@ pub struct Field {
 /// A photo edit in the contact form.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum PhotoEdit { #[default] Unchanged, New(String, Vec<u8>), Removed }
-
-#[derive(Default)]
-struct St {
-    directory: Vec<Value>,
-    dir_loaded: bool,
-    has_principals: bool,
-}
-
-thread_local! { static S: RefCell<St> = RefCell::new(St::default()); }
 
 // ---------------- type options ----------------
 
@@ -1101,98 +1091,8 @@ pub fn write_vcards(c: Option<&Client>, mut cards: Vec<Value>, path: &std::path:
 /// The individual contacts in the current view.
 pub fn export_cards() -> Vec<Value> { crate::contacts::shown_cards() }
 
-// ---------------- directory (RFC 9670 principals) ----------------
-
-const PRINCIPALS: &str = "urn:ietf:params:jmap:principals";
-const PRINCIPAL_PROPS: [&str; 7] = ["id", "type", "name", "description", "email", "timeZone", "accounts"];
-
-/// The server's directory is offered when it has the principals capability. (The
-/// `showContactsDirectory` switch is gone; a saved value is ignored.)
-pub fn directory_enabled() -> bool {
-    S.with(|s| s.borrow().has_principals)
-}
-
-pub fn set_has_principals(on: bool) { S.with(|s| s.borrow_mut().has_principals = on); }
-
-/// Principal/query with its Principal/get; when the server refuses the query (Stalwart 1.0
-/// with directory queries off), the principals Principal/get without ids still returns.
-pub fn fetch_directory(c: &Client) -> Result<(Vec<Value>, bool), String> {
-    let using = ["urn:ietf:params:jmap:core", PRINCIPALS];
-    let acc = c.account.clone();
-    let mut all = vec![];
-    let page = c.max_get().min(500);
-    let mut pos = 0;
-    loop {
-        let r = c.request_using(&using, json!([["Principal/query", {"accountId": acc, "position": pos, "limit": page}, "0"],
-            ["Principal/get", {"accountId": acc, "#ids": {"resultOf": "0", "name": "Principal/query", "path": "/ids"}, "properties": PRINCIPAL_PROPS}, "1"]]))?;
-        if r[0][0] == "error" {
-            if r[0][1]["type"] == "forbidden" {
-                let g = c.request_using(&using, json!([["Principal/get", {"accountId": acc, "ids": null, "properties": PRINCIPAL_PROPS}, "0"]]))?;
-                return Ok((g[0][1]["list"].as_array().cloned().unwrap_or_default(), true));
-            }
-            return Err(crate::jmap::method_error(&r[0][1]));
-        }
-        let ids = r[0][1]["ids"].as_array().map(|a| a.len()).unwrap_or(0);
-        all.extend(r.get(1).and_then(|x| x[1]["list"].as_array().cloned()).unwrap_or_default());
-        if ids < page || pos > 20000 { break; }
-        pos += ids;
-    }
-    Ok((all, false))
-}
-
-/// The directory was loaded already (UI thread): no need to read it again.
-pub fn directory_loaded() -> bool { S.with(|s| s.borrow().dir_loaded) }
-
-/// Read the server directory (blocking): people and groups, resources only with an address, by
-/// name, with the note to show over it (empty when none). Keep it with [`set_directory`].
-pub fn load_directory(c: &Client) -> Result<(Vec<Value>, String), String> {
-    let (mut list, restricted) = fetch_directory(c).map_err(|e| format!("The directory could not be loaded: {e}"))?;
-    list.retain(|p| p["type"] != "group" && (p["type"] != "resource" || p["email"].is_string()));
-    list.sort_by_key(|p| p["name"].as_str().unwrap_or("").to_lowercase());
-    let note = if list.is_empty() { "The directory is empty, or your server does not list it." }
-        else if restricted { "Your server only shows the accounts you already know (directory queries are off)." } else { "" };
-    Ok((list, note.into()))
-}
-
-/// Keep the directory [`load_directory`] read (UI thread).
-pub fn set_directory(list: Vec<Value>) {
-    S.with(|s| { let mut s = s.borrow_mut(); s.directory = list; s.dir_loaded = true; });
-}
-
-pub fn directory() -> Vec<Value> { S.with(|s| s.borrow().directory.clone()) }
-
-/// A principal as a card for the detail view and "Add to contacts".
-pub fn principal_card(p: &Value) -> Value {
-    let name = p["name"].as_str().unwrap_or("").to_string();
-    let mut c = json!({"name": {"full": name}, "kind": match p["type"].as_str() { Some("group") => "group", Some("location") => "location", Some("resource") => "device", _ => "individual" }});
-    if let Some(e) = p["email"].as_str().filter(|e| !e.is_empty()) { c["emails"] = json!({"e0": {"@type": "EmailAddress", "address": e, "contexts": {"work": true}}}); }
-    if let Some(d) = p["description"].as_str().filter(|d| !d.is_empty()) { c["notes"] = json!({"n0": {"@type": "Note", "note": d}}); }
-    if let Some(tz) = p["timeZone"].as_str() { c["addresses"] = json!({"a0": {"@type": "Address", "timeZone": tz, "full": format!("Time zone: {tz}")}}); }
-    c
-}
-
-/// The subtitle of a directory entry's detail.
-pub fn principal_subtitle(p: &Value) -> &'static str {
-    match p["type"].as_str() { Some("group") => "Group on this server", Some("location") => "Location", Some("resource") => "Resource", _ => "Account on this server" }
-}
-
-/// The directory entry for "dir:ID" or the bare id (UI thread).
-pub fn directory_entry(id: &str) -> Option<Value> {
-    let pid = id.strip_prefix("dir:").unwrap_or(id);
-    directory().into_iter().find(|p| p["id"] == pid)
-}
-
-/// Add directory entry `p` ([`directory_entry`]) to the default address book.
-pub fn add_from_directory(c: &Client, p: &Value) -> Result<(), String> {
-    let mut card = principal_card(p);
-    if let Some(o) = card.as_object_mut() { o.remove("addresses"); if o.get("kind") == Some(&json!("individual")) { o.remove("kind"); } }
-    let b = crate::contacts::default_book_for(c).ok_or("No address book")?;
-    let acc = c.account_for(CAP);
-    card["@type"] = json!("Card"); card["version"] = json!("1.0"); card["uid"] = json!(new_uid()); card["addressBookIds"] = json!({ b: true });
-    let r = c.call(json!([["ContactCard/set", {"accountId": acc, "create": {"c": card}}, "s"]]))?;
-    if let Some(e) = r[0][1]["notCreated"]["c"].as_object() { return Err(crate::jmap::set_error(&Value::Object(e.clone()))); }
-    Ok(())
-}
+// The server directory browser (RFC 9670 principals) was removed: it was cut (parity N-002).
+// Restore it from b726ca48 (see docs/ARCHIVE.md, "R. Contacts directory").
 
 #[cfg(test)]
 mod tests {
@@ -1680,9 +1580,6 @@ mod tests {
         assert!(b[0].get("id").is_none());
         assert!(b[0]["uid"].as_str().unwrap().starts_with("urn:uuid:"));
         assert_eq!(new_uid().len(), 45);
-        let p = principal_card(&json!({"id": "x", "type": "group", "name": "Sales", "email": "sales@x.org", "description": "Team"}));
-        assert_eq!(p["kind"], "group");
-        assert_eq!(p["emails"]["e0"]["address"], "sales@x.org");
     }
 
     fn units(v: &Value) -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|u| u["name"].as_str().map(String::from)).collect()).unwrap_or_default() }

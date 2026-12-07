@@ -1824,7 +1824,6 @@ fn live_composer_parity() {
     let cancelled = alice.cancel_submission(&submission).expect("cancel the tagged submission");
     assert!(cancelled.is_some());
 
-    let _ = crate::contacts_x::load_directory(&alice).expect("directory lookup");
     drop(cleanup);
     assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty());
 }
