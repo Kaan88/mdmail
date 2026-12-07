@@ -3149,6 +3149,7 @@ impl Shell {
                         self.timers.arm(Timer::SigninDiscovery, cx.now());
                     }
                     if self.signin.error { self.signin.error = false; self.signin.status.clear(); }
+                    self.signin.keep_in_view();
                     cx.request_redraw_all();
                 }
                 _ => {}
@@ -5013,6 +5014,14 @@ impl App for Shell {
                     cx.request_redraw_all();
                 }
                 self.rx.pressed_row = None;
+            }
+            // the sign-in card scrolls in a window too short for it
+            Event::Wheel { dy, .. } if self.signed_out() => {
+                if self.signin.wheel(dy) {
+                    let (px, py) = self.pointer;
+                    self.hover = self.target(cx, px, py);
+                    cx.request_redraw_all();
+                }
             }
             Event::Wheel { dx, dy, .. } => {
                 let (px, py) = self.pointer;
