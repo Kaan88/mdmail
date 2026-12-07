@@ -366,6 +366,7 @@ impl Shell {
 
     pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
         if event.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
+        if self.page_event_in_switch(cx, &event) { return; }
         if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
         if matches!(event, WebEvent::Input) && self.page_took_pointer(cx) { return; }
         if matches!(event, WebEvent::Link(_)) && self.popups().any() { return; }

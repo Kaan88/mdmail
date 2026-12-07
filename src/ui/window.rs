@@ -997,7 +997,14 @@ impl Shell {
             self.add_account_back(cx);
             self.status = message.as_info();
         } else if matches!(self.session, Session::SignIn(_)) {
-            self.signin.landed(Err(message));
+            if self.signin.sso_busy {
+                // single sign-on's Cancel, as the form's own: a plain note, and the focus goes back
+                self.signin.cancel();
+                self.signin.error = false;
+                self.focus.focus(Fid::Sign(signin::Part::Sso));
+            } else {
+                self.signin.landed(Err(message));
+            }
         } else {
             self.status = message.as_info();
         }

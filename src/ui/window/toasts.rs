@@ -224,6 +224,8 @@ impl Shell {
                 self.status.clear();
                 self.toasts.seen.clear();
                 self.toasts.key = None;
+                // the switch's own line comes back when another one that replaced it is gone
+                if self.switching && self.switch_line { self.set_switch_line(); self.sync_toasts(cx); }
             }
         }
         cx.request_redraw_all();
