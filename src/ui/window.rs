@@ -31,7 +31,7 @@ mod all_mail_settings;
 mod system;
 mod tips;
 mod status;
-use status::{says, AsStatus, Status};
+use status::{says, AsStatus, Status, StatusAction, UndoOp};
 mod toasts;
 mod undoing;
 mod folder_menu;
@@ -41,6 +41,8 @@ mod copy_account;
 mod textboxes;
 mod thread_web;
 mod winmenu;
+#[cfg(test)]
+mod safety_tests;
 
 use crate::ui::textin::UndoPass;
 use list_head::{HeadPart, SelAct, Tab};
@@ -88,7 +90,7 @@ use mdshared_ui::outline;
 use mdshared_ui::rows::Nav;
 use mdshared_ui::splitter::{self, Axis, Side, Splitter};
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
-use mdshared_ui::{glyph, pane, platform, window_state};
+use mdshared_ui::{glyph, platform, window_state};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -259,6 +261,11 @@ pub struct Shell {
     /// message to open once it lands.
     switching: bool,
     switch_status: String,
+    /// The status line is the switch's own line (pinned: no toast time, cleared when it ends).
+    switch_line: bool,
+    /// The Esc hint is on the line (a slow switch), and when the switch began (None: no hint wanted).
+    switch_hint: bool,
+    switch_since: Option<std::time::Instant>,
     switch_then: Option<crate::notify::MailRef>,
     /// A reply or forward of another login's message waits for that login to come up (`composing::answer_in_owner_login`).
     answer_then: Option<(String, super::actions::Kind)>,
@@ -520,6 +527,9 @@ impl Shell {
             old_signins: false,
             switching: false,
             switch_status: String::new(),
+            switch_line: false,
+            switch_hint: false,
+            switch_since: None,
             switch_then: None,
             answer_then: None,
             active: 0,
@@ -899,18 +909,45 @@ impl Shell {
         self.menu = None;
         self.pressed = None;
         self.switching = true;
+        // no progress window: the old view stays, input is blocked, and the status line says why
         self.switch_status = status;
+        self.switch_hint = false;
+        self.switch_since = Some(std::time::Instant::now());
+        self.set_switch_line();
         cx.request_redraw_all();
         Some(app::new_attempt())
     }
 
+    /// What the switch says: its status, and after a moment how to cancel.
+    fn switch_text(&self) -> String {
+        if self.switch_hint { format!("{} Press Esc to cancel.", self.switch_status) } else { self.switch_status.clone() }
+    }
+
+    /// Puts the switch's line on the status line (pinned while the switch lasts).
+    fn set_switch_line(&mut self) {
+        self.status = self.switch_text().as_info();
+        self.switch_line = true;
+    }
+
+    /// The switch's line is the one on the status line now.
+    fn switch_line_shown(&self) -> bool {
+        self.switching && self.switch_line && self.status.text() == self.switch_text()
+    }
+
+    /// After 2 s the switch's line says how to cancel; returns the wait still to come.
+    pub(super) fn switch_hint_due(&mut self) -> Option<Duration> {
+        let since = self.switch_since?;
+        if !self.switching || self.switch_hint { return None; }
+        let wait = Duration::from_secs(2).saturating_sub(since.elapsed());
+        if !wait.is_zero() { return Some(wait); }
+        let shown = self.switch_line_shown();
+        self.switch_hint = true;
+        if shown { self.set_switch_line(); }
+        None
+    }
+
     fn account_transition_active(&self) -> bool { self.switching || self.signing_out }
 
-    fn transition_card(&self, size: (f32, f32)) -> (Rect, Rect) {
-        let card = mdshared_ui::overlay::dialog_card(420.0, 126.0, size.0, size.1);
-        let cancel = Rect::new(card.cx() - 50.0, card.bottom() - 51.0, 100.0, 32.0);
-        (card, cancel)
-    }
 
     fn capture_shots(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect, w: f32, h: f32) {
         // the automation channel's screenshots: a frame that drew the whole window
@@ -936,28 +973,26 @@ impl Shell {
     }
 
     fn draw_account_transition(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
-        use mdshared_ui::controls::button;
         let frame = self.frame(cx);
         self.place_web(cx, &frame);
         self.files_place_preview(cx, p.bmp, damage);
         let pal = self.col.pal;
         p.fill(damage, pal.page);
-        let (card, cancel) = self.transition_card(cx.size());
+        let card = mdshared_ui::overlay::dialog_card(420.0, 96.0, cx.size().0, cx.size().1);
         super::elevation::mid(p, card, 8.0, pal.dark);
         p.frame(card, 8.0, pal.popup, pal.popup_line);
-        let label = if self.switching { self.switch_status.as_str() } else { self.status.text() };
-        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), label, pal.text);
-        if self.switching {
-            button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look::default());
-            focus::draw_ring(p, &pal, cancel, 4.0);
-        }
+        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), self.status.text(), pal.text);
         let (w, h) = cx.size();
         self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
     }
 
     fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
+        if self.switch_line_shown() { self.status.clear(); }
         self.switching = false;
+        self.switch_line = false;
+        self.switch_hint = false;
+        self.switch_since = None;
         self.switch_status.clear();
         self.answer_then = None;
         self.switch_then.take()
@@ -966,7 +1001,11 @@ impl Shell {
     fn cancel_account_transition(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.switching { return; }
         if !app::cancel_pending() {
+            let shown = self.switch_line_shown();
             self.switch_status = "Finishing account change…".into();
+            self.switch_hint = false;
+            self.switch_since = None;
+            if shown { self.set_switch_line(); }
             return cx.request_redraw_all();
         }
         self.finish_account_transition();
@@ -977,7 +1016,14 @@ impl Shell {
             self.add_account_back(cx);
             self.status = message.as_info();
         } else if matches!(self.session, Session::SignIn(_)) {
-            self.signin.landed(Err(message));
+            if self.signin.sso_busy {
+                // single sign-on's Cancel, as the form's own: a plain note, and the focus goes back
+                self.signin.cancel();
+                self.signin.error = false;
+                self.focus.focus(Fid::Sign(signin::Part::Sso));
+            } else {
+                self.signin.landed(Err(message));
+            }
         } else {
             self.status = message.as_info();
         }
@@ -2578,33 +2624,55 @@ impl Shell {
     /// event was a bar's.
     fn scrollbars_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.signed_out() || self.popups().any() || self.modal_open() || self.cal_modal() { return false; }
+        // Escape lets go of a held thumb or track
+        if matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) && (self.mlist.bar.holding() || self.tree_bar.holding()) {
+            self.mlist.bar.cancel();
+            self.tree_bar.cancel();
+            cx.request_redraw_all();
+            return true;
+        }
+        // a press for the splitters or a toast over a bar is theirs (a held bar keeps the pointer)
+        if let Some((x, y)) = popup::event_point(event, self.pointer) {
+            let held = self.mlist.bar.holding() || self.tree_bar.holding();
+            if !held && matches!(event, Event::Press { .. } | Event::PointerMove { .. }) {
+                let under = self.toast_rects().any(|r| r.contains(x, y))
+                    || matches!(self.target(cx, x, y), Some(Target::SideGrip | Target::ListGrip));
+                if under { return false; }
+            }
+        }
         if let Some(body) = self.list_bar_at.filter(|_| self.list_shown()) {
             let ext = self.mlist.extent(body);
-            let out = self.mlist.bar.event(cx, ext, event);
-            if let Some(o) = out.offset { self.mlist.set_scroll(o); }
+            let out = self.mlist.bar.event(cx, ext, event, self.list_surface(body));
+            if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
             if out.taken { return true; }
         }
         if let Some(area) = self.tree_bar_at {
             let ext = self.tree_extent(area);
-            let out = self.tree_bar.event(cx, ext, event);
+            let out = self.tree_bar.event(cx, ext, event, Rect::new(area.x, area.y, area.w + 8.0, area.h));
             if let Some(o) = out.offset { self.tree_scroll = o as f32; }
             if out.taken { return true; }
         }
         false
     }
 
+    /// What a scroll of the list draws again: its rows, and the head and strip over them that
+    /// follow the scroll (the sticky heading is inside the rows).
+    fn list_surface(&self, body: Rect) -> Rect {
+        Rect::new(body.x, body.y, body.w, body.h)
+    }
+
     /// The scrollbars' track repeat (a press held on a track).
     fn scrollbars_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         if name == mlist::BAR_TIMER {
             if let Some(body) = self.list_bar_at {
-                let out = self.mlist.bar.timer(cx, self.mlist.extent(body), name);
-                if let Some(o) = out.offset { self.mlist.set_scroll(o); }
+                let out = self.mlist.bar.timer(cx, self.mlist.extent(body), name, self.list_surface(body));
+                if let Some(o) = out.offset { self.mlist.set_scroll(o); self.more_if_near_end(cx); }
             }
             return true;
         }
         if name == TREE_BAR_TIMER {
             if let Some(area) = self.tree_bar_at {
-                let out = self.tree_bar.timer(cx, self.tree_extent(area), name);
+                let out = self.tree_bar.timer(cx, self.tree_extent(area), name, Rect::new(area.x, area.y, area.w + 8.0, area.h));
                 if let Some(o) = out.offset { self.tree_scroll = o as f32; }
             }
             return true;
@@ -4220,7 +4288,7 @@ impl Shell {
             let on = it == self.view && (it.is_view() || it == RailItem::Settings)
                 || it == RailItem::Assistant && self.ai_open_intent();
             // the kit's .rail-btn: the hover fill, none for a press (`.rail-btn:hover` only)
-            if on { self.button_fill(p, r, t, true); } else { kit::fill(p, target_key(t), r, self.m.radius, pal.hover, pal.hover, kit::Ix::hover(self.hover == Some(t))); }
+            if on { self.button_fill(p, r, t, true); } else { kit::nav_fill(p, &pal, target_key(t), r, self.m.radius, self.hover == Some(t)); }
             if on {
                 // the kit's .rail-btn.on::before: inside the button's left edge, 12 from its ends
                 p.rbox(Rect::new(r.x, r.y + 12.0, m.mark_bar_w, r.h - 24.0), 1.5, pal.accent);
@@ -4288,10 +4356,10 @@ impl Shell {
             let rk = kit::key(("tree-row", format!("{:?}", row.id)));
             if matches!(row.id, Key::Section(_)) {
                 // the kit's .exp-head:hover: the hover fill, radius 6, no press fill
-                kit::fill(p, rk, b, 6.0, pal.hover, pal.hover, kit::Ix::hover(hot));
+                kit::nav_fill(p, &pal, rk, b, 6.0, hot);
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             } else {
-                kit::animate(p, rk, b, kit::Ix::of(hot, self.pressed == Some(Target::TreeRow(i))), |p, h, pr| pane::draw_row_fill(p, &pal, b, h, pr, selected));
+                kit::row_fill(p, &pal, rk, b, selected, kit::Ix::of(hot, self.pressed == Some(Target::TreeRow(i))));
                 // the row a right-click or Shift+F10 menu is open for
                 if self.tree.ctx() == Some(&row.id) { ctxtarget::mark(p, &pal, b, 6.0); }
             }
@@ -4755,15 +4823,9 @@ impl App for Shell {
         use mdshared_ui::a11y::{self, accesskit::Toggled};
         let root = tree.root();
         if self.account_transition_active() {
-            let children = if self.switching {
-                let cancel = a11y::id("switch.cancel");
-                tree.add(cancel, a11y::button("Cancel", &self.switch_status, self.transition_card(cx.size()).1, false));
-                vec![cancel]
-            } else { Vec::new() };
-            let focused = children.first().copied().unwrap_or(root);
-            let title = if self.switching { self.switch_status.as_str() } else { self.status.text() };
-            tree.add(root, a11y::window(title, cx.scale(), children));
-            return focused;
+            let title = if self.switching { self.switch_text() } else { self.status.text().to_owned() };
+            tree.add(root, a11y::window(&title, cx.scale(), Vec::new()));
+            return root;
         }
         let mut children = Vec::new();
         let mut focus = root;
@@ -4870,12 +4932,14 @@ impl App for Shell {
             return;
         }
         if self.account_transition_active() {
-            use mdshared_ui::a11y::{self, accesskit::Action};
             self.ai.native_input.take();
+            // no window to click: Escape is the way out of a slow switch
+            // single sign-on's own Cancel (the form is the progress view there) works as it looks
+            let sso = self.switching && self.signin.sso_busy && self.signed_out();
             let cancel = match event {
-                Event::Key(ref key) => !key.repeat && matches!(key.name, Some(KeyName::Escape | KeyName::Enter | KeyName::Space)),
-                Event::Release { x, y, button: Button::Left } => self.transition_card(cx.size()).1.contains(x, y),
-                Event::Action(ref action) => action.action == Action::Click && action.target_node == a11y::id("switch.cancel"),
+                Event::Key(ref key) => !key.repeat && (matches!(key.name, Some(KeyName::Escape))
+                    || sso && matches!(key.name, Some(KeyName::Enter | KeyName::Space)) && self.focus.focused() == Some(Fid::Sign(signin::Part::Cancel))),
+                Event::Release { x, y, button: Button::Left } => sso && self.signin.part_at(x, y) == Some(signin::Part::Cancel),
                 Event::Resize { .. } | Event::Scale(_) => { cx.request_redraw_all(); false }
                 _ => false,
             };
@@ -4959,10 +5023,11 @@ impl App for Shell {
         self.tip_event(cx, &event);
         // the specimen takes the pointer over the content while it shows (its live row lights)
         if self.specimen {
+            let content = self.frame(cx).content;
             match event {
-                Event::PointerMove { .. } => cx.request_redraw_all(),
-                Event::Press { button: Button::Left, .. } => { self.specimen_down = true; cx.request_redraw_all(); return; }
-                Event::Release { button: Button::Left, .. } => { self.specimen_down = false; cx.request_redraw_all(); return; }
+                Event::PointerMove { .. } => cx.request_redraw(content),
+                Event::Press { x, y, button: Button::Left, .. } if content.contains(x, y) => { self.specimen_down = true; cx.request_redraw(content); return; }
+                Event::Release { button: Button::Left, .. } if self.specimen_down => { self.specimen_down = false; cx.request_redraw(content); return; }
                 _ => {}
             }
         }
@@ -5563,7 +5628,11 @@ impl App for Shell {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let _selection = super::selection::frame(cx.high_contrast());
-        if self.account_transition_active() {
+        // a switch draws the old view as it was (input is blocked); only a sign-out shows its card
+        if self.signing_out && !self.switching {
+            // nothing of the window's menu outlives the sign-out card
+            self.fx.menu_leaving = None;
+            self.fx.menu_at = None;
             self.draw_account_transition(cx, p, damage);
             return;
         }
@@ -5615,9 +5684,11 @@ impl App for Shell {
             };
             signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
         } else {
-            if meets(damage, f.rail) { self.draw_rail(cx, p, &f); }
+            // the rail's and the sidebar's hover fills fade over the Mica chrome (`kit::fill`):
+            // their ink is laid over those fills as the compositor shows them
+            if meets(damage, f.rail) { p.over_chrome_ink(|p| self.draw_rail(cx, p, &f)); }
             if meets(damage, f.side) || meets(damage, f.side_grip) {
-                self.draw_sidebar(cx, p, &f);
+                p.over_chrome_ink(|p| self.draw_sidebar(cx, p, &f));
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
                 if self.auto_sidebar() {
                     p.fill(Rect::new(f.side.right() - layout::SPLIT, f.side.y, layout::SPLIT, f.side.h), pal.line);
@@ -5702,7 +5773,7 @@ impl App for Shell {
             m.place(p, area, Self::menu_look(), cx.high_contrast());
             // a menu that stands somewhere else than last frame (a right click on another row
             // while one was open) enters afresh
-            let at = m.root_rect();
+            let at = m.root_anchor();
             if self.fx.menu_at.is_some_and(|a| a != at) { kit::menu::restart(menu_k); }
             self.fx.menu_at = Some(at);
             let t = kit::menu::presence(menu_k, true, m.presence_bounds());

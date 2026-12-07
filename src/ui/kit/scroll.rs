@@ -52,18 +52,49 @@ impl Outcome {
 pub struct Scroll {
     bar: BarPointer,
     name: &'static str,
+    /// The host timer is set (cancelled once when nothing repeats).
+    armed: bool,
 }
 
 impl Scroll {
     /// A bar whose track repeat runs on the host timer `name` (one name per surface).
-    pub const fn new(name: &'static str) -> Scroll { Scroll { bar: BarPointer::new().timer_name(name), name } }
+    pub const fn new(name: &'static str) -> Scroll { Scroll { bar: BarPointer::new().timer_name(name), name, armed: false } }
 
     /// Takes one window event first: a press on the thumb holds it, a move drags it, a press on
-    /// the track pages (and repeats while held), the release lets go.
-    pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, ext: Extent, event: &Event) -> Outcome {
+    /// the track pages (and repeats while held), the release lets go. What changed is drawn
+    /// again in `surface` alone (the rows the bar scrolls and the bar), not the whole window.
+    pub fn event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, ext: Extent, event: &Event, surface: Rect) -> Outcome {
+        let out = self.route(ext, event, cx.now());
+        self.arm(cx);
+        if out.redraw { cx.request_redraw(surface); }
+        out
+    }
+
+    /// The route of one event, without a window (the clock given).
+    pub fn route(&mut self, ext: Extent, event: &Event, now: std::time::Instant) -> Outcome {
+        use mdshared_ui::host::Button;
         let mut vp = ext.viewport();
-        let out = self.bar.input_event(cx, &mut vp, (ext.bar(), None), event);
+        let bars = (ext.bar(), None);
+        let out = match event {
+            Event::Press { x, y, button: Button::Left, .. } => self.bar.press(&mut vp, bars, *x, *y, now),
+            Event::Release { x, y, button: Button::Left } => self.bar.release(bars, *x, *y),
+            Event::Press { x, y, .. } => self.bar.other_press_taken(bars, *x, *y),
+            Event::Release { x, y, .. } => self.bar.other_release(bars, *x, *y),
+            Event::PointerMove { x, y } => self.bar.pointer_move(&mut vp, bars, *x, *y),
+            Event::PointerLeave => { let changed = self.bar.leave(); return Outcome { taken: false, redraw: changed, offset: None }; }
+            Event::Focus(false) | Event::PressLost { .. } | Event::Scale(_) => { let changed = self.bar.cancel(); return Outcome { taken: false, redraw: changed, offset: None }; }
+            _ => return Outcome::default(),
+        };
         Outcome::of(out, &vp)
+    }
+
+    /// Sets or cancels the host timer of the track's repeat.
+    fn arm<M: 'static>(&mut self, cx: &mut Cx<'_, M>) {
+        match self.bar.deadline() {
+            Some(at) => { self.armed = true; cx.timer_at(self.name, at); }
+            None if self.armed => { self.armed = false; cx.cancel_timer(self.name); }
+            None => {}
+        }
     }
 
     /// The same without a window (the clock given): for tests and the shots.
@@ -83,12 +114,15 @@ impl Scroll {
         Outcome::of(out, &vp)
     }
 
-    /// Answers the host's timer (the track's repeat).
-    pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, ext: Extent, name: &str) -> Outcome {
+    /// Answers the host's timer (the track's repeat); draws `surface` again when it moved.
+    pub fn timer<M: 'static>(&mut self, cx: &mut Cx<'_, M>, ext: Extent, name: &str, surface: Rect) -> Outcome {
         if name != self.name { return Outcome::default(); }
         let mut vp = ext.viewport();
-        let out = self.bar.on_timer(cx, &mut vp, (ext.bar(), None), name);
-        Outcome::of(out, &vp)
+        let out = self.bar.tick(&mut vp, (ext.bar(), None), cx.now());
+        self.arm(cx);
+        let out = Outcome::of(out, &vp);
+        if out.redraw { cx.request_redraw(surface); }
+        out
     }
 
     /// Whether the thumb or the track is held (the surface's own hover waits).
@@ -147,5 +181,39 @@ mod tests {
         let e = Extent { area: Rect::new(0.0, 0.0, 10.0, 400.0), content: 300.0, view: 400.0, offset: 0.0 };
         assert!(e.bar().is_none());
         assert!(!s.press(e, 5.0, 5.0, Instant::now()).taken);
+    }
+
+    #[test]
+    fn the_bar_routes_only_what_is_its_own() {
+        use mdshared_ui::host::Button;
+        let t = Instant::now();
+        let mut s = Scroll::new("test-bar");
+        let e = ext(0.0);
+        let (_, thumb) = e.bar().unwrap();
+        // a press on a row passes through, and so does a right click there
+        assert!(!s.route(e, &Event::Press { x: 100.0, y: 50.0, button: Button::Left, clicks: 1 }, t).taken);
+        assert!(!s.route(e, &Event::Release { x: 100.0, y: 50.0, button: Button::Left }, t).taken);
+        assert!(!s.route(e, &Event::Press { x: 100.0, y: 50.0, button: Button::Right, clicks: 1 }, t).taken);
+        assert!(!s.route(e, &Event::Release { x: 100.0, y: 50.0, button: Button::Right }, t).taken);
+        // a thumb dragged off the bar keeps the pointer, and its release far away is the bar's
+        assert!(s.route(e, &Event::Press { x: thumb.cx(), y: thumb.cy(), button: Button::Left, clicks: 1 }, t).taken);
+        let out = s.route(e, &Event::PointerMove { x: 10.0, y: thumb.cy() + 50.0 }, t);
+        assert!(out.taken && out.offset.is_some());
+        let to = out.offset.unwrap();
+        assert!(s.route(ext(to), &Event::Release { x: 10.0, y: 600.0, button: Button::Left }, t).taken);
+        assert!(!s.holding());
+        // after it, a row press passes through again
+        assert!(!s.route(ext(to), &Event::Press { x: 100.0, y: 50.0, button: Button::Left, clicks: 1 }, t).taken);
+    }
+
+    #[test]
+    fn cancel_lets_go_of_a_held_thumb() {
+        let mut s = Scroll::new("test-bar");
+        let e = ext(0.0);
+        let (_, thumb) = e.bar().unwrap();
+        assert!(s.press(e, thumb.cx(), thumb.cy(), Instant::now()).taken);
+        s.cancel();
+        assert!(!s.holding());
+        assert!(s.pointer_move(e, thumb.cx(), thumb.cy() + 100.0).offset.is_none());
     }
 }

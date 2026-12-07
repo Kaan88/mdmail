@@ -315,7 +315,8 @@ impl Shell {
             Act::Export(id) => self.contacts_export(cx, id),
             Act::Save(j) => { let j = *j; self.contacts_save(cx, j.id, j.orig, j.form, j.fields, j.photo, j.book) }
             Act::Delete(id) => self.ask_open(super::folder_menu::Ask::Contact(id)),
-            Act::Merge(n) => self.contacts_merge(cx, n),
+            Act::Merge(n) => self.contacts_merge_ask(cx, n),
+            Act::CloseEditor => self.ask_close_editor(cx, super::folder_menu::EditorKind::Contact),
             Act::NewGroup(_) | Act::RenameGroup(..) | Act::DeleteGroup(_) | Act::Member { .. } => {}
         }
         cx.request_redraw_all();
@@ -446,9 +447,19 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
+    /// Merging deletes the extra cards for good: the question comes first.
+    fn contacts_merge_ask(&mut self, cx: &mut Cx<'_, Msg>, n: Option<usize>) {
         let mut sets = contacts_x::dupe_groups();
         if let Some(i) = n { sets = sets.into_iter().skip(i).take(1).collect(); }
+        if sets.is_empty() { return; }
+        let sets = sets.iter().map(|g| set_key(g)).collect();
+        self.ask_open(super::folder_menu::Ask::MergeContacts { sets });
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn contacts_merge(&mut self, cx: &mut Cx<'_, Msg>, wanted: Vec<Vec<String>>) {
+        // the sets that were asked about, found again by their cards (the list may have changed meanwhile)
+        let sets: Vec<_> = contacts_x::dupe_groups().into_iter().filter(|g| wanted.contains(&set_key(g))).collect();
         if sets.is_empty() { return; }
         let count = sets.len();
         let said = format!("Merged {count} set{} of duplicates", if count == 1 { "" } else { "s" });
@@ -868,4 +879,11 @@ impl Shell {
             });
         });
     }
+}
+
+/// A set of duplicates by its cards' ids, sorted.
+fn set_key(set: &[Value]) -> Vec<String> {
+    let mut ids: Vec<String> = set.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
+    ids.sort();
+    ids
 }

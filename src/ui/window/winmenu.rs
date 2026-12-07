@@ -284,8 +284,14 @@ impl WinMenu {
         }
     }
 
-    /// The first level's rectangle, as last placed.
-    pub fn root_rect(&self) -> Rect { self.root().rect() }
+    /// Where the first level hangs, as last placed: its left edge and the edge at its anchor
+    /// (the top, or the bottom of one opened above). Filtering its rows changes its height, not
+    /// this.
+    pub fn root_anchor(&self) -> (f32, f32) {
+        let m = self.root();
+        let r = m.rect();
+        (r.x, if m.opened_above() { r.bottom() } else { r.y })
+    }
 
     /// A copy of every open level as last placed: what plays the menu's exit once it closed.
     pub fn levels(&self) -> Vec<Menu<Pick>> {

@@ -56,7 +56,7 @@ pub(super) struct Fx {
     /// The light popup's rectangle last frame (the search's, the centre).
     last_menu: Option<Rect>,
     /// Where the window's menu stood last frame (one that moved in one go enters afresh).
-    pub(super) menu_at: Option<Rect>,
+    pub(super) menu_at: Option<(f32, f32)>,
     /// The window's menu levels as last drawn: what plays its exit once it closed.
     pub(super) menu_leaving: Option<crate::ui::kit::menu::Leaving<super::reading::Pick>>,
     /// The skeletons' phase while they show (the list's, the reader's).

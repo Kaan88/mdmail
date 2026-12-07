@@ -20,7 +20,7 @@ pub const STATES: [(&str, Ix); 6] = [
 ];
 
 /// The families, top to bottom.
-pub const FAMILIES: [&str; 9] = ["Primary", "Secondary", "Subtle", "Danger", "Icon button", "Checkbox", "Toggle", "Row fill", "Scrollbar"];
+pub const FAMILIES: [&str; 10] = ["Primary", "Secondary", "Subtle", "Danger", "Icon button", "Checkbox", "Toggle", "Row fill", "Nav button", "Scrollbar"];
 
 const COL_W: f32 = 132.0;
 const ROW_H: f32 = 44.0;
@@ -45,10 +45,15 @@ pub fn draw_cell(p: &mut Painter, pal: &Palette, family: usize, r: Rect, ix: Ix,
         4 => super::icon_button(p, pal, k, Rect::new(r.x, r.y, BTN_H, BTN_H), crate::ui::icons::EDIT, ix),
         5 => super::checkbox(p, pal, k, small, "Unread", checkbox::State::Checked, ix),
         6 => super::toggle(p, pal, k, Rect::new(r.x, r.y + (r.h - 20.0) / 2.0, 40.0, 20.0), true, ix),
+        // a folder row and a rail button: the very calls the tree and the rail make
         7 => {
-            p.frame(r, RADIUS, pal.pane, pal.line);
-            super::fill(p, k, r, RADIUS, pal.hover, pal.press, ix);
+            super::row_fill(p, pal, k, r, false, ix);
             p.text(Face::Ui, TEXT_SMALL, r.x + 10.0, r.cy() - 1.0, "Inbox", pal.text, r.w - 20.0);
+        }
+        8 => {
+            let b = Rect::new(r.x, r.y, BTN_H, BTN_H);
+            super::nav_fill(p, pal, k, b, RADIUS, ix.hovered);
+            p.icon(crate::ui::icons::EDIT, TEXT_HEAD, b.cx(), b.cy(), pal.muted);
         }
         _ => {
             let ext = super::scroll::Extent { area: Rect::new(r.x, r.y - 6.0, 12.0, r.h + 12.0), content: 400.0, view: 100.0, offset: 100.0 };
@@ -128,6 +133,55 @@ mod tests {
         let page = shot(|p| super::super::fill(p, 3, r, RADIUS, pal.hover, pal.press, Ix::hover(true)));
         let direct = shot(|p| p.rbox(r, RADIUS, pal.hover));
         assert!(page == direct, "a lit fill at rest is the plain fill");
+    }
+
+    #[test]
+    fn the_specimens_rows_are_what_the_tree_and_the_rail_drew_before_the_kit() {
+        // the tree drew `pane::draw_row_fill`, the rail `p.rbox(.., pal.hover)`: the kit's calls
+        // that replaced them (and that the specimen shows) are the same pixels at rest
+        let pal = mdshared_ui::theme::DARK;
+        let r = Rect::new(20.0, 14.0, 120.0, BTN_H);
+        for (hot, pressed, selected) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, false, true)] {
+            let kit = shot(|p| super::super::row_fill(p, &pal, 9, r, selected, Ix::of(hot, pressed)));
+            let old = shot(|p| mdshared_ui::pane::draw_row_fill(p, &pal, r, hot, hot && pressed, selected));
+            assert!(kit == old, "row {hot} {pressed} {selected}");
+        }
+        let b = Rect::new(20.0, 14.0, BTN_H, BTN_H);
+        for hot in [false, true] {
+            let kit = shot(|p| super::super::nav_fill(p, &pal, 9, b, RADIUS, hot));
+            let old = shot(|p| if hot { p.rbox(b, RADIUS, pal.hover) });
+            assert!(kit == old, "rail {hot}");
+        }
+        // and a specimen cell is the page's call under another name
+        let spec = shot(|p| draw_cell(p, &pal, 7, r, Ix::hover(true), 1));
+        let page = shot(|p| { super::super::row_fill(p, &pal, 2, r, false, Ix::hover(true)); p.text(Face::Ui, TEXT_SMALL, r.x + 10.0, r.cy() - 1.0, "Inbox", pal.text, r.w - 20.0); });
+        assert!(spec == page);
+    }
+
+    #[test]
+    fn half_way_a_hover_is_neither_rest_nor_lit_and_a_settled_one_asks_for_no_frame() {
+        use std::time::{Duration, Instant};
+        let pal = mdshared_ui::theme::LIGHT;
+        let r = Rect::new(20.0, 14.0, 100.0, BTN_H);
+        let rest = shot(|p| super::super::button(p, &pal, 77, r, None, "Cancel", Role::Secondary, Ix::REST));
+        let lit = shot(|p| super::super::button(p, &pal, 77, r, None, "Cancel", Role::Secondary, Ix::hover(true)));
+        let t0 = Instant::now();
+        let frame = |at: Instant, ix: Ix| {
+            super::super::begin_frame(at, true, false);
+            let s = shot(|p| super::super::button(p, &pal, 77, r, None, "Cancel", Role::Secondary, ix));
+            (s, super::super::end_frame())
+        };
+        let (_, _) = frame(t0, Ix::REST);
+        let (_, due) = frame(t0 + Duration::from_millis(16), Ix::hover(true));
+        assert!(due.is_some());
+        let (mid, due) = frame(t0 + Duration::from_millis(56), Ix::hover(true));
+        assert!(due.is_some());
+        assert!(mid != rest && mid != lit, "half way is a mix");
+        let mut at = t0 + Duration::from_millis(56);
+        for _ in 0..6 { at += Duration::from_millis(40); let _ = frame(at, Ix::hover(true)); }
+        let (end, due) = frame(at + Duration::from_millis(40), Ix::hover(true));
+        assert!(end == lit);
+        assert!(due.is_none(), "a settled hover asks for no further frame");
     }
 
     #[test]

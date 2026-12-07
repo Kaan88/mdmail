@@ -245,8 +245,11 @@ pub fn animate(p: &mut Painter, k: u64, area: Rect, ix: Ix, mut draw: impl FnMut
 /// rest; faded. The fill of a row, a rail button, a toolbar button.
 pub fn fill(p: &mut Painter, k: u64, r: Rect, radius: f32, hover: Rgb, press: Rgb, ix: Ix) {
     let (th, tp) = hover_press(k, r, ix);
-    if th > 0.0 { p.rbox_a(r, radius, hover, th); }
-    if tp > 0.0 { p.rbox_a(r, radius, press, tp); }
+    // over the Mica chrome (the rail, the sidebar) the fill lets the backdrop through less and
+    // less, with no step at the end; over opaque pixels this is `rbox_a`, pixel for pixel. Ink
+    // on it belongs in `Painter::over_chrome_ink`.
+    if th > 0.0 { p.rbox_a_over_chrome(r, radius, hover, th); }
+    if tp > 0.0 { p.rbox_a_over_chrome(r, radius, press, tp); }
 }
 
 /// The colour `rest` takes toward `hover` and `press` as the control is used, faded: for a
@@ -255,6 +258,17 @@ pub fn tint(k: u64, r: Rect, rest: Rgb, hover: Rgb, press: Rgb, ix: Ix) -> Rgb {
     let (th, tp) = hover_press(k, r, ix);
     let mix = crate::ui::states::mix;
     mix(press, mix(hover, rest, th), tp)
+}
+
+/// A navigation button's or toolbar button's hover fill (the rail, the reader's tools, a tree
+/// section heading): the hover colour, no press fill.
+pub fn nav_fill(p: &mut Painter, pal: &Palette, k: u64, r: Rect, radius: f32, hovered: bool) {
+    fill(p, k, r, radius, pal.hover, pal.hover, Ix::hover(hovered));
+}
+
+/// A list or tree row's fill (hover, press, selected), its hover and press faded.
+pub fn row_fill(p: &mut Painter, pal: &Palette, k: u64, r: Rect, selected: bool, ix: Ix) {
+    animate(p, k, r, ix, |p, h, pr| mdshared_ui::pane::draw_row_fill(p, pal, r, h, pr, selected));
 }
 
 fn button_look(ix: Ix, hovered: bool, pressed: bool) -> button::Look {

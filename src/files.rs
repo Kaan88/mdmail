@@ -814,6 +814,13 @@ pub fn move_plan(k: &str, dest: &str) -> Option<(String, Value)> {
     Some((acc_of(&n), json!({"update": { raw_id(&n): {"parentId": parent} }, "onExists": "rename"})))
 }
 
+/// The plan that puts node `k` back in the folder it is in now (the Undo of a move).
+pub fn back_plan(k: &str) -> Option<(String, Value)> {
+    let n = node(k)?;
+    let parent = n.get("parentId").cloned().filter(|p| p.as_str().is_some_and(|s| !s.is_empty())).unwrap_or(Value::Null);
+    Some((acc_of(&n), json!({"update": { raw_id(&n): {"parentId": parent} }, "onExists": "rename"})))
+}
+
 /// Cut or copy a node for a later paste.
 pub fn set_clipboard(k: &str, cut: bool) {
     ST.with(|s| s.borrow_mut().clipboard = Some((vec![k.to_string()], cut)));

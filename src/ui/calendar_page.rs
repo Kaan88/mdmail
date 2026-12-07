@@ -138,6 +138,8 @@ pub enum Act {
     New(NaiveDateTime, NaiveDateTime, bool),
     /// Open the editor for an occurrence (its id).
     Edit(String),
+    /// Esc or Cancel on the event editor with unsaved changes: the window asks Save, Discard or Cancel.
+    CloseEditor,
     PreviewSplit(String),
     ConfirmSplit(String, Option<crate::cal_editor::FinishSplit>),
     KeepOriginalSplit(String),
@@ -939,6 +941,9 @@ impl Page {
 
     fn occ(&self, id: &str) -> Option<&Occ> { self.occs.iter().find(|o| o.id == id) }
 
+    /// Where occurrence `id` starts as shown, and whether it is all-day: what a drag's Undo puts it back to.
+    pub fn occurrence_start(&self, id: &str) -> Option<(NaiveDateTime, bool)> { self.occ(id).map(|o| (o.start, o.all_day)) }
+
     /// Whether the list of task `id` takes changes.
     fn task_writable(&self, id: &str) -> bool { self.tasks.iter().find(|t| t.id == id).is_none_or(|t| self.writable(&t.form.list)) }
 
@@ -1574,6 +1579,7 @@ impl Page {
         let Some(ed) = self.editor.as_mut() else { return a };
         match ed.take_act() {
             EdAct::None | EdAct::Redraw => a,
+            EdAct::Close if ed.has_unsaved_changes() => Act::CloseEditor,
             EdAct::Close => { self.editor = None; Act::Redraw }
             EdAct::Delete(id) => { self.editor = None; self.ask_delete(id) }
             EdAct::Save => match ed.save_out() {

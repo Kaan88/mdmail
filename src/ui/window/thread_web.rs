@@ -949,6 +949,7 @@ impl Shell {
     /// What card page `tag` said.
     pub(crate) fn card_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, show: u64, ev: WebEvent) {
         if ev.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
+        if self.page_event_in_switch(cx, &ev) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..)) {
