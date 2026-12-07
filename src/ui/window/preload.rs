@@ -107,7 +107,7 @@ impl Shell {
                         if shown {
                             if mail::list_refreshed(&c, load.generation, res) { sh.list_changed(cx); }
                         } else if let Some(r) = mail::list_loaded(&c, load.generation, res) {
-                            if let Err(e) = r { sh.status = format!("Could not load the list: {e}"); }
+                            if let Err(e) = r { sh.status = format!("Could not load the list: {e}").as_error(); }
                             sh.list_landed(cx);
                         }
                     });

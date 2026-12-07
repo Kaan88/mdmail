@@ -143,7 +143,7 @@ impl Shell {
         let Session::Live { client: active, .. } = &self.session else { return };
         let active = active.clone();
         if !self.copy_targets(&ids).iter().any(|(place, _)| *place == dest.place) {
-            self.status = "That destination is no longer available.".into();
+            self.status = "That destination is no longer available.".as_warning();
             return;
         }
         let (mut items, clients) = self.copy_selection(&ids);
@@ -187,7 +187,7 @@ impl Shell {
                 if !sh.finish_transfer(&cancel) { return; }
                 cx.request_redraw_all();
                 if !sh.is_live(&active) { return; }
-                sh.status = res.unwrap_or_else(|e| format!("Could not copy: {e}"));
+                sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(format!("Could not copy: {e}")) };
                 sh.reload_folders_from(true);
                 sh.sync_list();
             });

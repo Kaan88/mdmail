@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- A message that says something went wrong now looks like it: "Couldn't open …", "… is not connected right now", "… were skipped" and "… needs to sign in again" get the warning triangle and stay up longer instead of the green tick, and a mail action that fails (archive, delete, move, mark) offers Retry on its message. The note of a Calendar task that failed to save no longer stays on screen after a retry saves it.
 - A toast, a Settings switch or a hover over a row in Calendar, Contacts or Files now redraws only the part of the window that changes, and typing in the command palette or moving in the shortcuts sheet only that card, so large windows keep up and the screen no longer flickers on big monitors.
 - On Windows, the sidebar and title text no longer look smeared when mdmail's theme and Windows' app mode differ (for example a light theme with Windows in dark mode): the window frame now follows mdmail's theme, not Windows'.
 - Windows: Settings > Appearance > Window backdrop chooses Mica (as before), Acrylic or None for the frame behind the title bar, rail and folder pane.

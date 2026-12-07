@@ -171,7 +171,7 @@ impl Shell {
                 let label = defs.iter().find(|d| d.id == id).map(|d| d.label.clone()).unwrap_or_else(|| id.clone());
                 self.rx.tag_new = None;
                 self.folders_changed(cx);
-                self.status = format!("Tag created: {label}");
+                self.status = format!("Tag created: {label}").into();
                 self.act(cx, ids, &format!("tag:{id}"), expand);
             }
             Err(e) => t.error = e,

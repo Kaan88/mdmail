@@ -31,7 +31,7 @@ impl Shell {
     pub(super) fn open_global_contact(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
         self.open_contacts(cx);
         if let Some(page) = self.contacts.page.as_mut() {
-            if page.editing() { self.status = "Save or close the contact you’re editing first.".into(); }
+            if page.editing() { self.status = "Save or close the contact you’re editing first.".as_warning(); }
             else { page.select(id); }
         }
     }
@@ -178,14 +178,14 @@ impl Shell {
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
         }
-        self.status = said;
+        self.status = said.into();
         if matches!(self.session, Session::Live { .. }) { self.contacts_load(true); } else { self.contacts_refresh(); }
         if let (Some(id), Some(p)) = (select, self.contacts.page.as_mut()) { p.select(&id); }
         cx.request_redraw_all();
     }
 
     fn contacts_card_written(&mut self, cx: &mut Cx<'_, Msg>, said: String, id: &str, select: bool) {
-        self.status = said;
+        self.status = said.into();
         if let Some(p) = self.contacts.page.as_mut() {
             p.busy = None;
             p.await_saved_read(id);
@@ -291,10 +291,10 @@ impl Shell {
             Act::ClearSearch => { self.search.clear(); }
             Act::Refetch => self.contacts_load(true),
             Act::RetryRead => self.contacts_read_saved(),
-            Act::Say(s) => self.status = s,
+            Act::Say(s) => self.status = s.as_warning(),
             Act::Copy(t) => { mail::copy_to_clipboard(&t); self.status = "Copied".into(); }
             Act::Write(to) => {
-                if to.is_empty() { self.status = "That contact has no email address.".into(); } else {
+                if to.is_empty() { self.status = "That contact has no email address.".as_warning(); } else {
                     self.view = RailItem::Mail;
                     self.compose_new(cx, &to.join(", "), "", "", "", "");
                 }
@@ -363,7 +363,7 @@ impl Shell {
                             }
                             Err(e) => {
                                 if let Some(p) = sh.contacts.page.as_mut() { p.busy = None; }
-                                sh.status = if e == contacts_x::CONTACT_CHANGED { e } else { format!("Could not save: {e}") };
+                                sh.status = if e == contacts_x::CONTACT_CHANGED { e.as_warning() } else { format!("Could not save: {e}").as_error() };
                                 sh.editor_save_done(cx, super::folder_menu::EditorKind::Contact, false);
                                 cx.request_redraw_all();
                             }
@@ -376,7 +376,7 @@ impl Shell {
                 let mut patch = match contacts_x::build_card(orig.as_ref(), &form, &fields) {
                     Ok(p) => p,
                     Err(e) => {
-                        self.status = e;
+                        self.status = e.as_error();
                         self.editor_save_done(cx, super::folder_menu::EditorKind::Contact, false);
                         return;
                     }
@@ -434,7 +434,7 @@ impl Shell {
 
     fn contacts_failed(&mut self, cx: &mut Cx<'_, Msg>, said: String) {
         if let Some(p) = self.contacts.page.as_mut() { p.busy = None; }
-        self.status = said;
+        self.status = said.as_error();
         cx.request_redraw_all();
     }
 
@@ -475,7 +475,7 @@ impl Shell {
     pub(super) fn contacts_import_paths(&mut self, files: &[std::path::PathBuf]) {
         match contacts_x::read_import(files) {
             Ok(plan) => { if let Some(p) = self.contacts.page.as_mut() { p.open_import(plan); } }
-            Err(e) => self.status = e,
+            Err(e) => self.status = e.as_error(),
         }
     }
 
@@ -524,16 +524,16 @@ impl Shell {
 
     fn contacts_failed_or_done(&mut self, cx: &mut Cx<'_, Msg>, res: Result<String, String>) {
         if let Some(p) = self.contacts.page.as_mut() { p.busy = None; }
-        self.status = res.unwrap_or_else(|e| e);
+        self.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
         cx.request_redraw_all();
     }
 
     fn contacts_pick_photo(&mut self) {
         let Some(files) = crate::automation::pick_files().filter(|f| !f.is_empty()) else { return };
-        let Ok(bytes) = std::fs::read(&files[0]) else { self.status = "Could not read that file.".into(); return };
+        let Ok(bytes) = std::fs::read(&files[0]) else { self.status = "Could not read that file.".as_error(); return };
         match contacts_x::shrink_photo(&bytes) {
             Ok((mime, jpg)) => { if let Some(p) = self.contacts.page.as_mut() { p.photo_picked(mime, jpg); } }
-            Err(e) => self.status = e,
+            Err(e) => self.status = e.as_error(),
         }
     }
 

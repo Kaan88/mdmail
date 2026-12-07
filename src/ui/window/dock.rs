@@ -132,7 +132,7 @@ impl Shell {
     pub(super) fn park(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         let Some(k) = self.composer.as_mut() else { return true };
         if composer::modal_open(k) || k.busy.is_some() || k.sending.is_some() {
-            self.status = match k.busy { Some(b) => format!("{b} Wait a moment before going on."), None => "Answer the question about the message first.".into() };
+            self.status = match k.busy { Some(b) => format!("{b} Wait a moment before going on.").as_warning(), None => "Answer the question about the message first.".as_warning() };
             cx.request_redraw_all();
             return false;
         }
@@ -152,13 +152,13 @@ impl Shell {
         // an answered message's attachments on their way in from its own account (the quote's
         // pictures land only in the open composer)
         if self.comp.carrying == Some(k.gen) {
-            self.status = super::composing::CARRYING.into();
+            self.status = super::composing::CARRYING.as_warning();
             cx.request_redraw_all();
             return false;
         }
         // a file on its way into a composer that holds nothing else: closing it would drop it
         if parked::uploads_block_park(blank, self.dock.uploading(k.gen)) {
-            self.status = "Wait for the attachments to finish uploading.".into();
+            self.status = "Wait for the attachments to finish uploading.".as_warning();
             cx.request_redraw_all();
             return false;
         }
@@ -195,7 +195,7 @@ impl Shell {
         crate::autosave::reset();
         compose::reset();
         if unsaved { self.park_save(cx, id); }
-        self.status = if self.dock.rec_slots.contains(&id) { crate::recovery::WRITE_FAILED } else { PARKED_NOTE }.into();
+        self.status = if self.dock.rec_slots.contains(&id) { crate::recovery::WRITE_FAILED.as_error() } else { PARKED_NOTE.as_info() };
         self.focus.focus(if self.list_shown() { Fid::List } else { Fid::Reader });
         cx.request_redraw_all();
         true
@@ -332,10 +332,10 @@ impl Shell {
         }
         self.refresh_protected_drafts();
         if self.dock.switch_wait {
-            if failed { self.dock.switch_wait = false; self.status = parked::switch_note(true).into(); }
+            if failed { self.dock.switch_wait = false; self.status = parked::switch_note(true).as_warning(); }
             else if self.dock.unsaved() == 0 { self.dock.switch_wait = false; self.status = "Drafts saved: you can switch accounts or sign out now.".into(); }
         }
-        if cleanup_failed { self.status = crate::recovery::CLEANUP_FAILED.into(); }
+        if cleanup_failed { self.status = crate::recovery::CLEANUP_FAILED.as_warning(); }
         if quitting && failed { self.quit_refused(cx, "A draft was not saved"); }
         self.quit_when_done(cx);
         cx.request_redraw_all();
@@ -360,7 +360,7 @@ impl Shell {
         if self.comp.quitting { return; }
         let Some(s) = self.dock.slot(id) else { return };
         if parked::on_resume(&s.save, &mut s.then) == Step::Later {
-            self.status = "Saving the draft\u{2026}".into();
+            self.status = "Saving the draft\u{2026}".as_info();
             return cx.request_redraw_all();
         }
         if self.composer.is_some() && !self.park(cx) { return; }
@@ -445,7 +445,7 @@ impl Shell {
         let Some(id) = self.dock.slots.iter().find(|s| s.comp.gen == g).map(|s| s.id) else { return };
         if let Some(why) = &error_note {
             if self.comp.quitting { self.quit_refused(cx, why); }
-            else { self.status.clone_from(why); }
+            else { self.status = why.clone().as_error(); }
         }
         if atts.is_empty() {
             if let Some(s) = self.dock.slot(id) { note(&mut s.comp); }
@@ -482,7 +482,7 @@ impl Shell {
                 self.menu = None;
                 self.ask_open(ask);
             }
-            Err(message) => self.status = message.into(),
+            Err(message) => self.status = message.as_warning(),
         }
         cx.request_redraw_all();
         false
@@ -561,7 +561,7 @@ impl Shell {
             AccountChange::Switch(login, message) => {
                 if let Some(index) = self.accounts.iter().position(|row| row.login.key == login) {
                     self.switch_account(cx, index, message);
-                } else { self.status = "That account is no longer available.".into(); }
+                } else { self.status = "That account is no longer available.".as_warning(); }
             }
             AccountChange::Add => self.add_account(cx),
             AccountChange::Repair(account) => self.repair_account_row(cx, &account),
@@ -572,11 +572,11 @@ impl Shell {
     /// Every route that can leave or remove an account must let its drafts finish saving first.
     pub(super) fn prepare_account_change(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.switching || self.signing_out {
-            self.status = "Still changing accounts. Wait for it to finish.".into();
+            self.status = "Still changing accounts. Wait for it to finish.".as_warning();
         } else if self.composer.is_some() {
             self.status = if !self.write_open_composer_recovery() {
-                crate::recovery::WRITE_FAILED.into()
-            } else { "Send or close the message you are writing first.".into() };
+                crate::recovery::WRITE_FAILED.as_error()
+            } else { "Send or close the message you are writing first.".as_warning() };
         } else {
             return !self.switch_blocked(cx);
         }
@@ -602,9 +602,9 @@ impl Shell {
         // offline, the retry fails at once: the user settles it from the chip
         let again = self.dock.slots.iter().any(|s| matches!(s.save, Save::Failed(_)));
         self.dock.switch_wait = !failed.is_empty() && !again;
-        self.status = if again { parked::switch_note(true).into() }
-            else if failed.is_empty() { parked::switch_note(false).into() }
-            else { "Saving the drafts first\u{2026} try again in a moment.".into() };
+        self.status = if again { parked::switch_note(true).as_warning() }
+            else if failed.is_empty() { parked::switch_note(false).as_warning() }
+            else { "Saving the drafts first\u{2026} try again in a moment.".as_info() };
         if self.dock.unsaved() == 0 { self.dock.switch_wait = false; self.status = "Drafts saved: you can switch accounts or sign out now.".into(); }
         cx.request_redraw_all();
         true
@@ -637,7 +637,7 @@ impl Shell {
     pub(super) fn recovery_slots_tick(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.dock.rec_slots.is_empty() { return; }
         for id in self.dock.rec_slots.iter().copied().collect::<Vec<_>>() { self.rec_put_slot(id); }
-        if !self.dock.rec_slots.is_empty() { self.status = crate::recovery::WRITE_FAILED.into(); }
+        if !self.dock.rec_slots.is_empty() { self.status = crate::recovery::WRITE_FAILED.as_error(); }
         else if self.status == crate::recovery::WRITE_FAILED { self.status.clear(); }
         cx.request_redraw_all();
     }
@@ -734,7 +734,7 @@ impl Shell {
         self.dock.recovered = entries;
         if !self.dock.recovered.is_empty() && self.status.is_empty() {
             let n = self.dock.recovered.len();
-            self.status = if n == 1 { "A draft that was not saved last time was recovered.".into() } else { format!("{n} drafts that were not saved last time were recovered.") };
+            self.status = if n == 1 { "A draft that was not saved last time was recovered.".as_info() } else { format!("{n} drafts that were not saved last time were recovered.").as_info() };
         }
         cx.request_redraw_all();
     }
@@ -749,7 +749,7 @@ impl Shell {
                 post::hop(move |sh, cx| {
                     if !sh.is_live(&client) || sh.account_transition_active() { return; }
                     if !verified || sh.dock.recovered.iter().any(|entry| entry.account != client.login_key()) {
-                        sh.status = "The saved sign-in could not be verified. The drafts were kept.".into();
+                        sh.status = "The saved sign-in could not be verified. The drafts were kept.".as_warning();
                         cx.request_redraw_all();
                     } else if !sh.draft_open_blocked(cx) {
                         sh.recovery_restore_verified(cx);
@@ -842,7 +842,7 @@ impl Shell {
     /// The chip's close button: it goes once the server holds the draft (it stays in Drafts).
     fn dock_close(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
         if self.dock.slots.iter().any(|s| s.id == id && self.dock.uploading(s.comp.gen) > 0) {
-            self.status = "Wait for the attachments to finish uploading.".into();
+            self.status = "Wait for the attachments to finish uploading.".as_warning();
             return cx.request_redraw_all();
         }
         let Some(s) = self.dock.slot(id) else { return };

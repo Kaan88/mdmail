@@ -1124,7 +1124,7 @@ impl Shell {
             Some(Choice::Provider(id)) => self.ai.preferred = Some(id),
             Some(Choice::Effort(effort)) => {
                 if self.demo { self.ai.settings.effort = effort.into(); }
-                else if let Err(error) = self.ai.settings.save_effort(effort) { self.status = format!("Could not save effort: {error}"); }
+                else if let Err(error) = self.ai.settings.save_effort(effort) { self.status = format!("Could not save effort: {error}").as_error(); }
             }
             Some(Choice::SelectionCopy) => {
                 if let Some(row) = menu_row.and_then(|id| self.ai_rich_row(id)) { self.ai_copy_selection(row); }
@@ -1222,7 +1222,7 @@ impl Shell {
             Hit::Navigate(i) => {
                 let Some(log::Entry { row: Row::Step { result, .. }, .. }) = self.ai.log.rows.get(i) else { return; };
                 let Some((target, _)) = result.navigation.clone() else { return; };
-                if let Err(error) = self.ai_navigate(cx, &target) { self.status = error; }
+                if let Err(error) = self.ai_navigate(cx, &target) { self.status = error.as_warning(); }
             }
             Hit::Copy(i) => {
                 if let Some(text) = self.ai.log.copy_answer(i) { self.ai_copy(cx, hit, text.trim()); }
@@ -1332,7 +1332,7 @@ impl Shell {
         let Some(log::Entry { row: Row::Step { result, .. }, .. }) = self.ai.log.rows.get(i) else { return; };
         let Some(found) = result.found.get(n) else { return; };
         let target = NavigationTarget::Message(found.message.clone());
-        if let Err(error) = self.ai_navigate(cx, &target) { self.status = error; }
+        if let Err(error) = self.ai_navigate(cx, &target) { self.status = error.as_warning(); }
     }
 
     fn ai_scroll_to(&mut self, id: ScrollId, offset: f32) {
@@ -1454,7 +1454,7 @@ impl Shell {
         let chat = self.ai.log.chat_id.clone();
         let token = self.ai.view.begin_link_check(cx.now());
         let cancel = self.ai.view.link_check.as_ref().unwrap().2.clone();
-        self.status = LINK_CHECK_STATUS.into();
+        self.status = LINK_CHECK_STATUS.as_info();
         self.ai_redraw(cx);
         std::thread::spawn(move || {
             let late_chat = chat.clone();
@@ -1485,7 +1485,7 @@ impl Shell {
             super::LinkDecision::Flagged => self.follow_assistant_link(cx, href, true),
             super::LinkDecision::Unavailable => {
                 self.follow_assistant_link(cx, href, true);
-                self.status = "Could not verify the mail for this link. Try again.".into();
+                self.status = "Could not verify the mail for this link. Try again.".as_error();
             }
             super::LinkDecision::Confirm => {
                 self.ai.view.confirmation_scroll = 0.0;

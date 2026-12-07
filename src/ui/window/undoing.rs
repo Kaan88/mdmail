@@ -31,7 +31,7 @@ impl Shell {
         let (text, action) = (u.text.clone(), u.action.clone());
         let seq = self.undo_stack.push(Entry::Mail(u), Instant::now());
         if undo::shows_toast(&action, n) {
-            self.status = text;
+            self.status = text.into();
             self.toasts.offer_undo(seq, glyph(&action));
         }
         Some(seq)
@@ -72,7 +72,7 @@ impl Shell {
                 let mut skipped: Vec<u64> = skip.into_iter().filter(|s| matches!(self.undo_stack.get(*s), Some(Entry::Mail(u)) if self.undo_refused(u).is_some())).collect();
                 skipped.push(seq);
                 self.rx.undo_skip = (skipped, Some(now));
-                self.status = format!("{why} Press Ctrl+Z again to skip it; Undo on its toast still works.");
+                self.status = format!("{why} Press Ctrl+Z again to skip it; Undo on its toast still works.").as_warning();
                 cx.request_redraw_all();
                 true
             }
@@ -96,7 +96,7 @@ impl Shell {
     /// A toast's Undo link: its own action, wherever it is on the stack.
     pub(super) fn undo_entry(&mut self, cx: &mut Cx<'_, Msg>, seq: u64) {
         let refused = match self.undo_stack.get(seq) { Some(Entry::Mail(u)) => self.undo_refused(u), _ => None };
-        if let Some(why) = refused { self.status = why; cx.request_redraw_all(); return; }
+        if let Some(why) = refused { self.status = why.as_warning(); cx.request_redraw_all(); return; }
         match self.undo_stack.take(seq) {
             Some(Entry::Mail(u)) => self.undo_mail(cx, seq, u),
             Some(Entry::Send) => { self.undo_send(cx); }
@@ -232,7 +232,7 @@ impl Shell {
                         }
                         Err(e) => {
                             // the server's own state is read again: the list and folders show what is true
-                            sh.status = format!("{}{}", undo_error(&e), super::reader_actions::account_note(&restored));
+                            sh.status = Status::error(format!("{}{}", undo_error(&e), super::reader_actions::account_note(&restored)));
                             // the rows put back are not on the server: they go with the reload
                             mail::unkeep(&restored);
                             sh.mlist.rebuild(mail::list_rows());
@@ -246,7 +246,7 @@ impl Shell {
             });
             if let Err(e) = queued {
                 // a login gone since the undo was checked: nothing is sent, the rows go with the next sync
-                self.status = format!("Could not undo: {e}");
+                self.status = format!("Could not undo: {e}").as_error();
                 mail::unkeep(&ids);
                 self.mlist.rebuild(mail::list_rows());
                 all = false;
@@ -270,13 +270,13 @@ impl Shell {
     }
 }
 
-fn conversation_undo_status(skipped: usize, errors: &[String]) -> String {
-    let mut status = if errors.is_empty() { "Action undone".into() } else { undo_error(&errors.join("; ")) };
+fn conversation_undo_status(skipped: usize, errors: &[String]) -> Status {
+    let mut status = if errors.is_empty() { Status::success("Action undone") } else { Status::error(undo_error(&errors.join("; "))) };
     if skipped > 0 {
         let noun = if skipped == 1 { "message" } else { "messages" };
         let skipped = format!("Skipped {skipped} {noun} because their folders changed.");
-        if errors.is_empty() { return skipped; }
-        status.push_str(&format!(" · {skipped}"));
+        if errors.is_empty() { return Status::warning(skipped); }
+        status.append(&format!(" · {skipped}"));
     }
     status
 }

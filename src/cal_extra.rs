@@ -1241,22 +1241,22 @@ pub fn merge_refreshed(subs: &mut [Value], results: &[(String, String, Option<St
 }
 
 /// Refresh subscription `id` now, or (id empty) every one whose interval has passed, recording
-/// when and any error. Returns the last one's message ("Team refreshed (2 new)"), `None` when
+/// when and any error. Returns the last one's outcome (Ok("Team refreshed (2 new)"), Err(why it failed)), `None` when
 /// nothing was due. Blocking.
-pub fn refresh_subscriptions(c: &Client, id: &str) -> Option<String> {
+pub fn refresh_subscriptions(c: &Client, id: &str) -> Option<Result<String, String>> {
     let gen = crate::reminders::run_gen();
     let now = chrono::Utc::now().timestamp_millis();
     let due = due_subscriptions(&subscriptions(c), id, now);
     if due.is_empty() { return None; }
-    let mut msg = String::new();
+    let mut msg = Ok(String::new());
     let mut results = vec![];
     for d in due {
         let r = refresh_feed(c, &d);
-        msg = match &r { Ok(n) => format!("{} refreshed ({n} new)", d["name"].as_str().unwrap_or("")), Err(e) => format!("{}: {e}", d["name"].as_str().unwrap_or("")) };
+        msg = match &r { Ok(n) => Ok(format!("{} refreshed ({n} new)", d["name"].as_str().unwrap_or(""))), Err(e) => Err(format!("{}: {e}", d["name"].as_str().unwrap_or(""))) };
         results.push((d["id"].as_str().unwrap_or("").to_string(), d["url"].as_str().unwrap_or("").to_string(), r.err()));
     }
     // after a sign-out the results go nowhere
-    if let Err(e) = update_subscriptions(c, gen, |subs| merge_refreshed(subs, &results, now)) { return Some(e); }
+    if let Err(e) = update_subscriptions(c, gen, |subs| merge_refreshed(subs, &results, now)) { return Some(Err(e)); }
     Some(msg)
 }
 

@@ -843,7 +843,7 @@ impl Shell {
 
     fn ai_reveal(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.frame(cx).assistant.w <= 0.0 {
-            self.status = "Widen the window to show the assistant.".into();
+            self.status = "Widen the window to show the assistant.".as_warning();
             return cx.request_redraw_all();
         }
         if self.ai.run.is_some() { self.ai_wake(cx); }
@@ -1203,7 +1203,7 @@ fn ai_finished(id: Arc<()>, generation: u64, conversation: Option<Conversation>)
                     _ => None,
                 }).collect();
                 if let Err(error) = crate::assistant::chat_archive::save(client.login_key(), &id, messages, || app::is_current(generation)) {
-                    sh.status = format!("Could not save this chat to history: {error}");
+                    sh.status = format!("Could not save this chat to history: {error}").as_error();
                 }
             }
         }

@@ -277,7 +277,7 @@ impl Shell {
     /// A sidebar menu's choice.
     pub(super) fn folder_cmd(&mut self, cx: &mut Cx<'_, Msg>, login: &str, c: FCmd) {
         if !same_folder_login(login, &mail::view_login()) {
-            self.status = "The account changed. Open the folder menu again.".into();
+            self.status = "The account changed. Open the folder menu again.".as_warning();
             return cx.request_redraw_all();
         }
         self.rx.last = format!("folder {c:?}");
@@ -307,7 +307,7 @@ impl Shell {
                 self.folders_changed(cx);
             }
             FCmd::Empty(id) => self.ask_empty(cx, id),
-            FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".into(),
+            FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".as_warning(),
             FCmd::Delete(id) => self.ask_open(Ask::Delete(id)),
             FCmd::TagDelete(id) => self.ask_open(Ask::TagDelete(id)),
             FCmd::Pin(id) => {
@@ -387,7 +387,7 @@ impl Shell {
                 let mut defs = crate::tags::defs();
                 if let Err(e) = crate::tags::rename(&mut defs, &id, &name) { if let Some((_, f)) = self.fm.rename.as_mut() { f.refuse(e); } return; }
                 crate::tags::save(&defs);
-                self.status = format!("Tag renamed to {name}");
+                self.status = format!("Tag renamed to {name}").into();
             }
             Naming::Folder(id) => {
                 let parent = mail::mailboxes().iter().find(|m| m["id"] == id.as_str()).and_then(|m| m["parentId"].as_str().map(String::from));
@@ -408,7 +408,7 @@ impl Shell {
                     self.fm.demo_next += 1;
                     let id = format!("demo-new-{}", self.fm.demo_next);
                     mail::patch_mailboxes(|l| l.push(json!({"id": id, "name": name, "parentId": parent, "role": null, "totalEmails": 0, "unreadEmails": 0, "sortOrder": 50, "isSubscribed": true})));
-                    self.status = done;
+                    self.status = done.into();
                 }
             }
         }
@@ -431,12 +431,12 @@ impl Shell {
     }
 
     fn folder_write_status(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String) {
-        let Session::Live { client, .. } = &self.session else { self.status = demo_status; return };
+        let Session::Live { client, .. } = &self.session else { self.status = demo_status.into(); return };
         let c = client.clone();
         crate::writeq::other(crate::writeq::global(), client, run, move |res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = match res { Ok(status) => status, Err(e) => format!("Could not change the folder: {e}") };
+                sh.status = match res { Ok(status) => Status::success(status), Err(e) => Status::error(format!("Could not change the folder: {e}")) };
                 crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
                 if sh.view == RailItem::Settings {
                     sh.settings_server_tab.clear();
@@ -464,9 +464,9 @@ impl Shell {
                             l.push(json!({"id": id, "name": name, "parentId": parent, "role": null, "totalEmails": 0, "unreadEmails": 0, "sortOrder": 0, "isSubscribed": true, "myRights": {"mayReadItems": true, "mayAddItems": true, "mayRemoveItems": true, "mayRename": true, "mayDelete": true, "mayCreateChild": true}}));
                         });
                         sh.folders_changed(cx);
-                        sh.status = done;
+                        sh.status = done.into();
                     }
-                    Err(e) => sh.status = format!("Could not create the folder: {e}"),
+                    Err(e) => sh.status = format!("Could not create the folder: {e}").as_error(),
                 }
                 crate::ctxmenu::folders_changed(&c.username);
                 sh.reload_folders_from(true);
@@ -527,7 +527,7 @@ impl Shell {
     /// The picker's choice for a folder: it moves there (`TOP`: to the top level).
     pub(super) fn move_folder(&mut self, cx: &mut Cx<'_, Msg>, id: &str, to: &str) {
         let target = if to == TOP { "" } else { to };
-        if !crate::folders::can_move_folder(&mail::mailboxes(), id, target) { self.status = "The folder cannot go there.".into(); return; }
+        if !crate::folders::can_move_folder(&mail::mailboxes(), id, target) { self.status = "The folder cannot go there.".as_warning(); return; }
         let name = self.tree.label(&Key::Folder(id.to_string()));
         let parent = (!target.is_empty()).then(|| target.to_string());
         mail::patch_mailboxes(|l| { if let Some(m) = l.iter_mut().find(|m| m["id"] == id) { m["parentId"] = json!(parent); } });
@@ -557,7 +557,7 @@ impl Shell {
         let c = client.clone();
         self.fm.empty_request += 1;
         let request = self.fm.empty_request;
-        self.status = "Checking messages to delete…".into();
+        self.status = "Checking messages to delete…".as_info();
         std::thread::spawn(move || {
             let snapshot = c.empty_mailbox_snapshot(&folder);
             post::hop(move |sh, cx| {
@@ -568,7 +568,7 @@ impl Shell {
                         sh.status.clear();
                         sh.ask_open(Ask::Empty { folder, ids: ids.into() });
                     }
-                    Err(error) => sh.status = format!("Could not check messages to delete: {error}"),
+                    Err(error) => sh.status = format!("Could not check messages to delete: {error}").as_error(),
                 }
                 cx.request_redraw_all();
             });
@@ -718,7 +718,7 @@ impl Shell {
         if matches!(a, Ask::Delete(_) | Ask::TagDelete(_) | Ask::Empty { .. } | Ask::FolderRole { .. } | Ask::AfterFolderExport { .. })
             && !same_folder_login(&self.fm.ask_login, &mail::view_login())
         {
-            self.status = "The account changed. Open the folder menu again.".into();
+            self.status = "The account changed. Open the folder menu again.".as_warning();
             return cx.request_redraw_all();
         }
         if let Ask::Retention { account, role, folder, days, revision, .. } = a {
@@ -781,7 +781,7 @@ impl Shell {
                         if let Some(p) = self.settings_page.as_mut() { p.load(); }
                         self.folders_changed(cx);
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => self.status = e.as_error(),
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
@@ -801,7 +801,7 @@ impl Shell {
             Ask::AfterFolderExport { folder, ids, action, summary } => self.after_folder_export(cx, folder, ids, action, summary),
             Ask::CopyConversation { ids, dest, generation, .. } => {
                 if generation == mail::list_generation() { self.copy_messages(cx, ids, dest); }
-                else { self.status = "The list changed. Check the selection and try again.".into(); }
+                else { self.status = "The list changed. Check the selection and try again.".as_warning(); }
             }
             Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
             Ask::ReplaceContact { name, address } => self.open_sender_contact(cx, &name, &address),
@@ -816,7 +816,7 @@ impl Shell {
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
                     Some(ids) => { self.act_with_confirm(cx, ids, &action, true, conversations.is_some()); }
-                    None => self.status = "The list changed. Check the selection and try again.".into(),
+                    None => self.status = "The list changed. Check the selection and try again.".as_warning(),
                 }
             }
             Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
@@ -1118,7 +1118,7 @@ impl Shell {
         // unified row of another login or a shared account) are not moved there (Copy to account
         // copies them); a tag is a keyword and goes to each message's own account
         if matches!(target, MailDrop::Folder(_)) && ids.iter().any(|i| mail::foreign(i)) {
-            self.status = super::reader_actions::OTHER_ACCOUNT_FOLDER.into();
+            self.status = super::reader_actions::OTHER_ACCOUNT_FOLDER.as_warning();
             self.rx.last = "drop refused: another account".into();
             return;
         }
@@ -1126,7 +1126,7 @@ impl Shell {
         match mdnd::mail_drop_action(&target, &msgs) {
             Some((action, ids)) => { self.act(cx, ids, &action, true); }
             None => {
-                if let MailDrop::Folder(f) = &target { self.status = format!("Already in {}", self.tree.label(&Key::Folder(f.clone()))); }
+                if let MailDrop::Folder(f) = &target { self.status = format!("Already in {}", self.tree.label(&Key::Folder(f.clone()))).as_info(); }
             }
         }
     }

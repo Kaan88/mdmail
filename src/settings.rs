@@ -845,6 +845,9 @@ pub(crate) struct ImportSummary {
 }
 
 impl ImportSummary {
+    /// Some of the file was left out.
+    pub fn left_out(&self) -> bool { self.retired > 0 || self.omitted > 0 }
+
     pub fn message(&self) -> String {
         let mut summary = if self.applied { "Settings imported.".to_string() } else { String::new() };
         if self.retired > 0 {
