@@ -179,6 +179,20 @@ fn nth_name(n: i64) -> &'static str { match n { -1 => "last", 1 => "first", 2 =>
 
 pub(super) const GRANT_REVOKED: &str = "You no longer have access to this shared calendar. Your edits are still here.";
 
+/// "Custom repeat" over the editor: an ordinary question, Cancel then Done in the accent, under
+/// the lighter scrim of a dialog over a dialog.
+pub(super) fn custom_repeat_dialog(rows: usize) -> super::dialog::Dialog {
+    super::dialog::Dialog::new("Custom repeat", "").width(CUST_W).nested().content(rows as f32 * (ROW + GAP) + 4.0)
+        .button(super::dialog::Role::Cancel, "Cancel").button(super::dialog::Role::Primary, "Done")
+}
+
+/// The event editor: no title of its own (its first row is the title field), Cancel then Save in
+/// the accent; Delete, Show as busy and the rest of the footer are the editor's own, at its left.
+pub(super) fn event_dialog(content_h: f32, label: &str) -> super::dialog::Dialog {
+    super::dialog::Dialog::new("", "").width(W).content(content_h)
+        .button(super::dialog::Role::Cancel, "Cancel").button(super::dialog::Role::Primary, label)
+}
+
 pub struct Editor {
     initial: Option<Form>,
     event: Option<Value>,
@@ -674,18 +688,16 @@ impl Editor {
     fn draw_cust(&mut self, p: &mut Painter, pal: &Palette, win: Rect, focused: bool) {
         let labels = self.labels();
         let Some(mut c) = self.cust.take() else { return };
-        p.fill_a(win, tk::SCRIM, tk::scrim_nested_alpha(pal.dark));
         let rows = 2 + usize::from(c.unit == 1 || c.unit == 2);
-        let body_h = 24.0 + 24.0 + rows as f32 * (ROW + GAP) + 8.0;
-        let c0 = overlay::dialog_card(CUST_W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
-        let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
+        let dlg = custom_repeat_dialog(rows);
+        let at = |a: EHit, b: EHit| if self.hover == Some(a) { Some(0) } else if self.hover == Some(b) { Some(1) } else { None };
+        let look = super::dialog::Look { hover: at(EHit::CCancel, EHit::CDone), pressed: if self.pressed == Some(EHit::CCancel) { Some(0) } else if self.pressed == Some(EHit::CDone) { Some(1) } else { None }, focus: None };
+        let (fr, _) = dlg.frame(p, pal, win, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("cal-custom-repeat"));
+        let card = fr.card;
         self.hits.push((EHit::CustBackdrop, win));
         self.hits.push((EHit::CustCard, card));
-        let foot = crate::ui::elevation::dialog_card(p, pal, card);
-        let x0 = card.x + overlay::DIALOG_PAD;
-        let mut y = card.y + overlay::DIALOG_PAD;
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x0, y + 10.0, "Custom repeat", pal.text, card.w);
-        y += 36.0;
+        let x0 = fr.content.x;
+        let mut y = fr.content.y + 4.0;
         // every N unit
         p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "Repeat every", pal.text, 100.0);
         let nr = Rect::new(x0 + 96.0, y, 64.0, ROW);
@@ -728,14 +740,7 @@ impl Editor {
             let k = Cust::number(&c.count, 9999);
             p.text(Face::Ui, tk::TEXT, count_r.right() + 8.0, y + ROW / 2.0, if k == 1 { "time" } else { "times" }, pal.text, 60.0);
         }
-        // the footer
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let sw = overlay::dialog_button_w(p, "Done");
-        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, tk::BTN_H);
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, tk::BTN_H);
-        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(EHit::CCancel), self.pressed == Some(EHit::CCancel));
-        overlay::draw_dialog_button(p, pal, save, "Done", true, self.hover == Some(EHit::CDone), self.pressed == Some(EHit::CDone));
+        let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
         self.hits.push((EHit::CCancel, cancel));
         self.hits.push((EHit::CDone, save));
         if c.until.is_open() && c.ends == 1 {
@@ -1176,15 +1181,18 @@ impl Editor {
         let labels = self.labels();
         let td = date_of(today);
         let n_rows = self.rows.len().max(1);
-        let body_h = 24.0 + 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + NOTES_H + 24.0
+        // the rows under the (absent) title: the title field, when, repeat and reminders, where, notes
+        let content_h = 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + NOTES_H
             + if self.grant_revoked || self.error.is_some() { 24.0 } else { 0.0 };
-        p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
-        let c0 = overlay::dialog_card(W, body_h + overlay::DIALOG_FOOTER, win.w, win.h);
-        let card = Rect::new(c0.x + win.x, win.y + (win.h - c0.h) * 0.5, c0.w, c0.h);
-        let foot = crate::ui::elevation::dialog_card(p, pal, card);
-        let x0 = card.x + overlay::DIALOG_PAD;
-        let iw = card.w - 2.0 * overlay::DIALOG_PAD;
-        let mut y = card.y + overlay::DIALOG_PAD;
+        let label = self.send_label();
+        let dlg = event_dialog(content_h, label);
+        let at = |a: EHit, b: EHit| if self.hover == Some(a) { Some(0) } else if self.hover == Some(b) { Some(1) } else { None };
+        let look = super::dialog::Look { hover: at(EHit::Cancel, EHit::Save), pressed: if self.pressed == Some(EHit::Cancel) { Some(0) } else if self.pressed == Some(EHit::Save) { Some(1) } else { None }, focus: None };
+        let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, super::kit::key("cal-event-editor"));
+        let (card, foot) = (fr.card, fr.foot);
+        let x0 = fr.content.x;
+        let iw = fr.content.w;
+        let mut y = fr.content.y;
         let ring = true;
         // title and calendar
         let cal_w = 170.0;
@@ -1279,14 +1287,8 @@ impl Editor {
         }
         let fb = if self.freebusy == 1 { "Show as free" } else { "Show as busy" };
         self.dropdown(p, pal, Rect::new(fx, by + 2.0, 140.0, 28.0), fb, EHit::FreeBusy, None);
-        let label = self.send_label();
-        let sw = overlay::dialog_button_w(p, label);
-        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, tk::BTN_H);
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, tk::BTN_H);
-        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(EHit::Cancel), self.pressed == Some(EHit::Cancel));
+        let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
         if self.can_save() {
-            overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(EHit::Save), self.pressed == Some(EHit::Save));
             self.hits.push((EHit::Save, save));
         } else {
             let disabled = if self.busy { "Saving\u{2026}" } else { label };

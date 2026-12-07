@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::scrollarea::{self, ScrollArea};
 use mdshared_ui::theme::Palette;
-use mdshared_ui::{focus, overlay, scroll};
+use mdshared_ui::{overlay, scroll};
 
 /// The code's text size and line pitch.
 pub const FONT: f32 = 13.0;
@@ -405,19 +405,24 @@ impl CodeDialog {
     /// muted lines in the text colour, framed instead of only tinted.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, hc: bool) {
         let muted = if hc { pal.text } else { pal.muted };
-        p.fill_a(win, tk::SCRIM, tk::scrim_alpha(pal.dark));
         if self.cell <= 0.0 { self.cell = p.measure(Face::Mono, FONT, "0").max(1.0); }
         let warning = self.preview.warning();
         // the mockup's card (docs/mockups/mail-code-preview.html): 760 x 520, smaller in a smaller window
         let cw = (win.w - 48.0).clamp(320.0, 760.0);
         let ch = (win.h - 48.0).clamp(280.0, 520.0);
-        let c = overlay::dialog_card(cw, ch, win.w, win.h);
-        let card = Rect::new(c.x + win.x, c.y + win.y, c.w, c.h);
-        let foot = super::elevation::dialog_card(p, pal, card);
+        // Copy puts text on the clipboard: Cancel is the accent and the keyboard starts on it
+        let dlg = copy_dialog(cw, ch);
+        let look = super::dialog::Look {
+            hover: self.hover.map(|h| if h == Hit::Copy { 1 } else { 0 }),
+            pressed: self.pressed.map(|h| if h == Hit::Copy { 1 } else { 0 }),
+            focus: Some(if self.focus == Hit::Copy { 1 } else { 0 }),
+        };
+        let (fr, _) = dlg.frame(p, pal, win, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("code-dialog"));
+        let (card, foot) = (fr.card, fr.foot);
+        let (cancel, copy) = (fr.buttons[0], fr.buttons[1]);
         let pad = overlay::DIALOG_PAD;
         let x = card.x + pad;
         let w = card.w - 2.0 * pad;
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, TITLE, pal.text, w);
         let failed = self.confirmation_failed();
         let summary = self.preview.summary();
         let summary = if failed { format!("{PRESENT_FAILURE}\n{summary}") } else { summary };
@@ -535,22 +540,20 @@ impl CodeDialog {
         p.restore(rclip);
         self.laid = Some(laid);
         scrollarea::draw_bars(p, pal, code, &self.scroll, self.drag.is_some());
-        // Copy keeps its primary styling. The keyboard starts on Cancel.
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let copy_w = overlay::dialog_button_w(p, "Copy");
-        let copy = Rect::new(foot.right() - pad - copy_w, by, copy_w, tk::BTN_H);
-        let cancel_w = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(copy.x - 8.0 - cancel_w, by, cancel_w, tk::BTN_H);
         if !failed {
             p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y + overlay::DIALOG_FOOTER / 2.0,
                 "Copy puts exactly this text on the clipboard.", muted, (cancel.x - 12.0 - x).max(0.0));
+        } else {
+            overlay::draw_dialog_button_disabled(p, pal, copy, "Copy", true);
         }
-        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::Cancel), self.pressed == Some(Hit::Cancel));
-        if failed { overlay::draw_dialog_button_disabled(p, pal, copy, "Copy", true); }
-        else { overlay::draw_dialog_button(p, pal, copy, "Copy", true, self.hover == Some(Hit::Copy), self.pressed == Some(Hit::Copy)); }
-        focus::draw_ring(p, pal, if self.focus == Hit::Copy { copy } else { cancel }, 6.0);
         self.geo = Some(Geo { card, frame, gutter, code, cancel, copy });
     }
+}
+
+/// Copy code's preview as a dialog of the builder, `cw` by `ch`: Copy puts text on the clipboard,
+/// so Cancel is the accent and the keyboard starts on it.
+pub(super) fn copy_dialog(cw: f32, ch: f32) -> super::dialog::Dialog {
+    super::confirm::dialog(TITLE, "", "Copy", super::confirm::Tone::Careful).width(cw).content(ch - 56.0 - 20.0 - overlay::DIALOG_FOOTER)
 }
 
 #[cfg(windows)]
@@ -772,7 +775,9 @@ mod tests {
         assert_eq!(d.key(&KeyName::Char('c'), Mods { ctrl: true, ..mods }, false, input, true), None);
         let failed = draw(&mut d, &mut gfx, false);
         let (px, py) = ((g.copy.x + 10.0) as u32, g.copy.cy() as u32);
-        assert_eq!(at(&normal, px, py), mdshared_ui::theme::LIGHT.accent);
+        // Copy puts text on the clipboard: Cancel is the accent, Copy a plain button that goes dim
+        assert_eq!(at(&normal, (g.cancel.x + 10.0) as u32, g.cancel.cy() as u32), mdshared_ui::theme::LIGHT.accent);
+        assert_ne!(at(&normal, px, py), mdshared_ui::theme::LIGHT.accent);
         assert_ne!(at(&normal, px, py), at(&failed, px, py));
         assert!(d.geo.unwrap().frame.y > g.frame.y, "the error takes a line above the code");
     }

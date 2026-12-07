@@ -337,6 +337,18 @@ fn wrap(p: &mut Painter, size: f32, text: &str, w: f32) -> Vec<String> {
 
 fn swatch(hex: &str) -> Rgb { crate::calendar::hex_color(hex).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or(tk::CAL_DEFAULT) }
 
+/// A calendar import, URL import or subscription dialog of the builder: an ordinary question,
+/// Cancel (or Dismiss remaining), a calendar import's Check results, then the action in the
+/// accent. The card keeps the height the old layout had: the title's 56 and the 20 above the
+/// footer are the builder's.
+pub(super) fn built(title: &str, w: f32, body_h: f32, close: &str, check: bool, label: &str) -> super::dialog::Dialog {
+    use super::dialog::{Dialog as Built, Role};
+    let mut dlg = Built::new(title, "").width(w).content((body_h - 56.0 - 20.0).max(1.0))
+        .button(Role::Cancel, close).button(Role::Primary, label);
+    if check { dlg = dlg.button(Role::Secondary, "Check results"); }
+    dlg
+}
+
 impl Dlg {
     pub fn new(d: Dialog) -> Dlg { Dlg { d, hits: vec![], hover: None, pressed: None, drop: None, dismissed_drop: None, card: Rect::default() } }
 
@@ -596,13 +608,35 @@ impl Dlg {
         if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, win); }
     }
 
-    fn card(&mut self, p: &mut Painter, pal: &Palette, win: Rect, w: f32, body_h: f32) -> (Rect, Rect) {
-        let c0 = overlay::dialog_card(w.min(win.w - 32.0), body_h + overlay::DIALOG_FOOTER, win.w, win.h);
-        let card = Rect::new(c0.x + win.x, c0.y + win.y, c0.w, c0.h);
-        let foot = crate::ui::elevation::dialog_card(p, pal, card);
-        self.card = card;
-        self.hits.push((DHit::Card, card));
-        (card, foot)
+    /// The dialog's chrome through the builder: the card (as high as `body_h` and the footer say),
+    /// the title and the buttons. Cancel, a calendar import's Check results, then the action in
+    /// the accent (an ordinary question: it only adds events or a subscription). A button that
+    /// cannot be pressed is drawn dimmed and has no hit.
+    #[allow(clippy::too_many_arguments)]
+    fn card(&mut self, p: &mut Painter, pal: &Palette, win: Rect, w: f32, body_h: f32, title: &str, ok: &str, ok_on: bool, busy: Option<&str>) -> Rect {
+        use super::dialog::Look;
+        let label = busy.unwrap_or(ok);
+        let close = if matches!(&self.d, Dialog::Import(d) if d.result.is_some()) { "Dismiss remaining" } else { "Cancel" };
+        let check = matches!(&self.d, Dialog::Import(d) if !d.waiting.is_empty());
+        let dlg = built(title, w.min(win.w - 32.0), body_h, close, check, label);
+        let mut hits = vec![DHit::Cancel];
+        if check { hits.push(DHit::CheckResults); }
+        hits.push(DHit::Ok);
+        let at = |h: &Option<DHit>| h.as_ref().and_then(|h| hits.iter().position(|x| x == h));
+        let look = Look { hover: at(&self.hover), pressed: at(&self.pressed), focus: None };
+        let (fr, _) = dlg.frame(p, pal, win, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("cal-dialog"));
+        self.card = fr.card;
+        self.hits.push((DHit::Card, fr.card));
+        for (h, r) in hits.iter().zip(&fr.buttons) {
+            let off = match h {
+                DHit::Cancel => !self.can_cancel(),
+                DHit::Ok => busy.is_some() || !ok_on,
+                _ => busy.is_some(),
+            };
+            if off { overlay::draw_dialog_button_disabled(p, pal, *r, dlg.buttons[hits.iter().position(|x| x == h).unwrap()].label.as_str(), *h == DHit::Ok); }
+            else { self.hits.push((h.clone(), *r)); }
+        }
+        fr.card
     }
 
     fn label(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, text: &str) {
@@ -619,31 +653,6 @@ impl Dlg {
         }
         calendar_dropdown::draw_field(p, pal, r, text, dot, hot, focused);
         self.hits.push((hit, r));
-    }
-
-    fn footer(&mut self, p: &mut Painter, pal: &Palette, foot: Rect, ok: &str, ok_on: bool, busy: Option<&str>) {
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let label = busy.unwrap_or(ok);
-        let sw = overlay::dialog_button_w(p, label);
-        let save = Rect::new(foot.right() - overlay::DIALOG_PAD - sw, by, sw, tk::BTN_H);
-        let close = if matches!(&self.d, Dialog::Import(d) if d.result.is_some()) { "Dismiss remaining" } else { "Cancel" };
-        let cw = overlay::dialog_button_w(p, close);
-        let cancel = Rect::new(save.x - 8.0 - cw, by, cw, tk::BTN_H);
-        if !self.can_cancel() { overlay::draw_dialog_button_disabled(p, pal, cancel, close, false); }
-        else { overlay::draw_dialog_button(p, pal, cancel, close, false, self.hover == Some(DHit::Cancel), self.pressed == Some(DHit::Cancel)); }
-        if busy.is_some() || !ok_on { overlay::draw_dialog_button_disabled(p, pal, save, label, true); }
-        else { overlay::draw_dialog_button(p, pal, save, label, true, self.hover == Some(DHit::Ok), self.pressed == Some(DHit::Ok)); }
-        self.hits.push((DHit::Cancel, cancel));
-        self.hits.push((DHit::Ok, save));
-        if matches!(&self.d, Dialog::Import(d) if !d.waiting.is_empty()) {
-            let label = "Check results";
-            let check = Rect::new(cancel.x - 8.0 - overlay::dialog_button_w(p, label), by, overlay::dialog_button_w(p, label), 32.0);
-            if busy.is_some() { overlay::draw_dialog_button_disabled(p, pal, check, label, false); }
-            else {
-                overlay::draw_dialog_button(p, pal, check, label, false, self.hover == Some(DHit::CheckResults), self.pressed == Some(DHit::CheckResults));
-                self.hits.push((DHit::CheckResults, check));
-            }
-        }
     }
 
     /// A refusal or failure, in at most two lines under the form.
@@ -669,10 +678,11 @@ impl Dlg {
         let warning = crate::cal_extra::url_warning(u.url.text());
         let warn_h = if warning.is_empty() { 0.0 } else { Self::WARNING_H };
         let error_h = if u.error.is_some() { 42.0 } else { 0.0 };
-        let (card, foot) = self.card(p, pal, win, SUB_W, 74.0 + ROW + warn_h + error_h + 20.0);
+        let busy_now = u.request.is_some();
+        let ready = u.ready();
+        let card = self.card(p, pal, win, SUB_W, 74.0 + ROW + warn_h + error_h + 20.0, "Import from URL", "Review events", ready, busy_now.then_some("Reading calendar\u{2026}"));
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, "Import from URL", pal.text, w);
         Self::label(p, pal, x, card.y + 62.0, w, "Web address");
         let ur = Rect::new(x, card.y + 74.0, w, ROW);
         let Dialog::Url(u) = &mut self.d else { return };
@@ -680,9 +690,7 @@ impl Dlg {
         crate::ui::fieldstyle::draw_framed(p, pal, ur, &mut u.url, field::Look { focused: !busy, ..Default::default() }, crate::ui::caret::on(focused && !busy, ur));
         if !warning.is_empty() { Self::address_warning(p, pal, x, ur.bottom(), w, warning, m); }
         if let Some(e) = &u.error { Self::error_line(p, pal, x, ur.bottom() + warn_h + 16.0, w, e, m); }
-        let ready = u.ready();
         self.hits.push((DHit::Url, ur));
-        self.footer(p, pal, foot, "Review events", ready, busy.then_some("Reading calendar\u{2026}"));
     }
 
     fn draw_import(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics) {
@@ -694,11 +702,12 @@ impl Dlg {
         let alerts = !d.alerts.is_empty();
         let warn_h = if d.preview_limited && !d.retrying() { Self::WARNING_H } else { 0.0 };
         let body_h = 76.0 + list_h + warn_h + 18.0 + 18.0 + ROW + if alerts { 18.0 + 28.0 + 18.0 } else { 0.0 } + if d.error.is_some() { 42.0 } else { 0.0 } + 20.0;
-        let (card, foot) = self.card(p, pal, win, IMPORT_W, body_h);
+        let (ok_label, ok_on) = (d.ok_label(), d.count() > 0 && !d.targets.is_empty());
+        let busy_label = if d.checking { Some("Checking results\u{2026}") } else { (d.busy || d.checking).then_some("Importing\u{2026}") };
+        let card = self.card(p, pal, win, IMPORT_W, body_h, "Import calendar", &ok_label, ok_on, busy_label);
         let Dialog::Import(d) = &mut self.d else { return };
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, "Import calendar", pal.text, w);
         let n = d.visible.len();
         let sub = d.result.clone().unwrap_or_else(|| format!("{} in {}", if n == 1 { "1 event".to_string() } else { format!("{n} events") }, d.file));
         let selectable = n - d.waiting.len();
@@ -749,8 +758,7 @@ impl Dlg {
         y += 12.0;
         let Dialog::Import(d) = &self.d else { return };
         let (name, color) = d.targets.get(d.target).map(|t| (t.1.clone(), Some(t.2))).unwrap_or_else(|| ("No calendar".into(), None));
-        let (alerts_text, keep, error, ok_label, ok_on) = (d.alerts.clone(), d.keep_alerts, d.error.clone(), d.ok_label(), d.count() > 0 && !d.targets.is_empty());
-        let busy_label = if d.checking { Some("Checking results…") } else { busy.then_some("Importing…") };
+        let (alerts_text, keep, error) = (d.alerts.clone(), d.keep_alerts, d.error.clone());
         self.dropdown(p, pal, Rect::new(x, y, w.min(300.0), ROW), &name, color, DHit::Target);
         y += ROW;
         if alerts {
@@ -763,7 +771,6 @@ impl Dlg {
             y += 18.0;
         }
         if let Some(e) = &error { Self::error_line(p, pal, x, y + 16.0, w, e, m); }
-        self.footer(p, pal, foot, &ok_label, ok_on, busy_label);
     }
 
     fn draw_subscribe(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool) {
@@ -772,10 +779,11 @@ impl Dlg {
         let warn_h = if warn.is_empty() { 0.0 } else { Self::WARNING_H };
         let body_h = 92.0 + 18.0 + ROW + warn_h + 16.0 + 18.0 + ROW + 16.0 + 18.0 + 28.0 + 16.0 + 18.0 + ROW + if s.error.is_some() { 42.0 } else { 0.0 } + 20.0;
         let edit = !s.id.is_empty();
-        let (card, foot) = self.card(p, pal, win, SUB_W, body_h);
+        let (ready, busy_now) = (s.ready(), s.busy);
+        let ok = if edit { "Save" } else { "Subscribe" };
+        let card = self.card(p, pal, win, SUB_W, body_h, if edit { "Edit subscription" } else { "Subscribe to a calendar" }, ok, ready, busy_now.then_some(if edit { "Saving\u{2026}" } else { "Subscribing\u{2026}" }));
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 34.0, if edit { "Edit subscription" } else { "Subscribe to a calendar" }, pal.text, w);
         p.text(Face::Ui, tk::TEXT, x, card.y + 62.0, "Its events show in a calendar of their own and follow the web calendar.", pal.muted, w);
         let mut y = card.y + 92.0;
         Self::label(p, pal, x, y, w, "Web address");
@@ -796,7 +804,7 @@ impl Dlg {
         let nr = Rect::new(x, y, w, ROW);
         let on = focused && s.focus == 1 && !busy;
         crate::ui::fieldstyle::draw_framed(p, pal, nr, &mut s.name, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, nr));
-        let (color, interval, error, ready) = (s.color, s.interval, s.error.clone(), s.ready());
+        let (color, interval, error) = (s.color, s.interval, s.error.clone());
         self.hits.push((DHit::Url, ur));
         self.hits.push((DHit::Name, nr));
         y += ROW + 16.0;
@@ -817,8 +825,6 @@ impl Dlg {
         self.dropdown(p, pal, Rect::new(x, y, 220.0, ROW), INTERVALS[interval.min(4)], None, DHit::Interval);
         y += ROW;
         if let Some(e) = &error { Self::error_line(p, pal, x, y + 16.0, w, e, m); }
-        let ok = if edit { "Save" } else { "Subscribe" };
-        self.footer(p, pal, foot, ok, ready, busy.then_some(if edit { "Saving\u{2026}" } else { "Subscribing\u{2026}" }));
     }
 
     /// What the automation's `cal dialog` reads.
