@@ -1074,6 +1074,24 @@ mod tests {
         assert_ne!(split, sh.palette_mail_target());
     }
 
+    /// One breakpoint rule for every view: below the fold width the sidebar folds in Calendar,
+    /// Contacts, Files, Settings and Admin as it does in Mail.
+    #[test]
+    fn every_view_folds_its_sidebar_by_the_same_width() {
+        let mut sh = Shell::new(true);
+        sh.session = Session::Demo { account: 0 };
+        for view in [RailItem::Mail, RailItem::Calendar, RailItem::Contacts, RailItem::Files, RailItem::Settings, RailItem::Admin] {
+            sh.view = view;
+            sh.responsive = layout::Responsive::at(1280.0);
+            assert!(!sh.auto_sidebar() && !sh.folded(), "{view:?} wide");
+            sh.responsive = layout::Responsive::at(520.0);
+            assert!(sh.auto_sidebar() && sh.folded(), "{view:?} narrow");
+            sh.compact_side_open = true;
+            assert!(!sh.folded(), "{view:?}: the strip's button opens it");
+            sh.compact_side_open = false;
+        }
+    }
+
     fn total(p: &RowPlan) -> usize { p.lines.iter().map(|r| r.len()).sum() }
 
     #[test]

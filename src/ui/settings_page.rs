@@ -2475,6 +2475,42 @@ mod tests {
         assert_eq!(p.rows[id as usize].text, "");
     }
 
+    /// One pane wide the page list fills the view, a page shows under a Back button, and Back
+    /// returns to the list (the page's rows answer no pointer while the list shows).
+    #[test]
+    fn one_pane_wide_the_list_and_a_page_take_turns() {
+        let mut p = Page::new(false, settings::Account::default());
+        p.single = true;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut anim = Animator::new();
+        let area = Rect::new(0.0, 0.0, 472.0, 440.0);
+        let mut paint = |p: &mut Page| {
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.draw(&mut pt, &mdshared_ui::theme::LIGHT, area, &crate::ui::metrics::Metrics::DEFAULT, true, &mut anim);
+        };
+        paint(&mut p);
+        let privacy = p.tabs.iter().position(|t| t.id == "privacy").unwrap();
+        let nav = p.nav_rect(privacy).expect("the list shows");
+        assert!(nav.w > 400.0, "the list is the view's width: {nav:?}");
+        assert!(p.back.w <= 0.0 && p.form.body_rect().w <= 0.0, "no page, no Back");
+        p.press(nav.cx(), nav.cy(), Mods::default(), 1);
+        p.release(nav.cx(), nav.cy());
+        paint(&mut p);
+        assert_eq!(p.tab_id(), "privacy");
+        assert!(p.back.w > 0.0 && p.nav_rect(privacy).is_none(), "the page shows under a Back button");
+        assert!(p.form.body_rect().w > 300.0, "the page is the view's width: {:?}", p.form.body_rect());
+        let back = p.back;
+        p.press(back.cx(), back.cy(), Mods::default(), 1);
+        p.release(back.cx(), back.cy());
+        paint(&mut p);
+        assert!(p.nav_rect(privacy).is_some() && p.back.w <= 0.0, "back at the list");
+        // two panes in a wide window: the list at the left, the page beside it
+        p.single = false;
+        paint(&mut p);
+        assert!(p.nav_rect(privacy).is_some_and(|r| r.w < 250.0) && p.form.body_rect().w > 0.0);
+    }
+
     #[test]
     fn a_text_row_takes_the_pointer_where_it_lands_and_has_an_edit_menu() {
         use mdshared_ui::textarea::MenuAction;

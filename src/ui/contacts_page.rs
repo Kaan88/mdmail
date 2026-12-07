@@ -1828,6 +1828,35 @@ mod saved_read_tests {
 
 
 
+    /// One pane wide the list fills the view; a click on a contact shows the contact under a Back
+    /// button, and Back returns to the list.
+    #[test]
+    fn one_pane_wide_the_list_and_a_contact_take_turns() {
+        let mut p = page();
+        p.single = true;
+        let mut bitmap = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let area = Rect::new(0.0, 0.0, 472.0, 440.0);
+        let mut paint = |p: &mut Page| p.draw(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &Colours::new(false), Rect::default(), area, &Metrics::DEFAULT, true, false);
+        paint(&mut p);
+        let row = p.rect_of(Hit::ListRow(0)).expect("the list shows");
+        assert!(row.w > 400.0, "the list is the view's width: {row:?}");
+        assert!(p.rect_of(Hit::DetailBack).is_none() && p.detail_area.w <= 0.0, "no contact beside it");
+        p.press(row.cx(), row.cy());
+        p.release(row.cx(), row.cy());
+        paint(&mut p);
+        let back = p.rect_of(Hit::DetailBack).expect("a Back button over the contact");
+        assert!(p.rect_of(Hit::ListRow(0)).is_none() && p.detail_area.w > 400.0, "the contact is the view's width");
+        p.press(back.cx(), back.cy());
+        p.release(back.cx(), back.cy());
+        paint(&mut p);
+        assert!(p.rect_of(Hit::ListRow(0)).is_some() && p.rect_of(Hit::DetailBack).is_none(), "back at the list");
+        // two panes again when the window is wide
+        p.single = false;
+        paint(&mut p);
+        assert!(p.rect_of(Hit::ListRow(0)).is_some() && p.detail_area.w > 0.0);
+    }
+
     /// The probe of the one right-click rule: select A, right-click B (the menu is B's, the
     /// selection stays A, B is marked), right-click the selected one (the same selection).
     #[test]

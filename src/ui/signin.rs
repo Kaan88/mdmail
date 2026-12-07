@@ -477,6 +477,9 @@ fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bo
     Plan { logo, title, status, retry, fields, eye, hint, remember, signin, or_y, sso, sso_size, link, link_size, manage, end }
 }
 
+/// The line under the title before anything has been tried: plain words, no protocol names.
+pub const INTRO: &str = "Sign in with your email address. Works with Stalwart mail servers.";
+
 /// Draws the form in `area` (the window under the title row) and lays out its parts.
 ///
 /// The card is the mockup's whenever it fits. In a window too short for it the card sheds its top
@@ -486,7 +489,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
     let (line, ink) = if f.status.is_empty() {
-        ("Sign in with your email address. Works with Stalwart mail servers.".to_string(), pal.muted)
+        (INTRO.to_string(), pal.muted)
     } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
     let s = m.text_scale.max(1.0);
     let cw = (400.0 * s).min(area.w - 32.0).max(260.0);
@@ -1094,5 +1097,13 @@ mod tests {
         assert_eq!(f.shown(), vec![Field::Email, Field::Server, Field::Password]);
         f.show_code = true;
         assert_eq!(f.shown().len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod intro_tests {
+    #[test]
+    fn the_sign_in_line_is_plain_words() {
+        assert!(!super::INTRO.contains("JMAP") && super::INTRO.contains("Stalwart"));
     }
 }

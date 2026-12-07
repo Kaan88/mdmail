@@ -248,9 +248,11 @@ impl Page {
         let mut table = Table::new(vec![
             { let mut c = table::check_column(COL_CHECK); c.width = 44.0; c.min = 44.0; c },
             Column::new(COL_NAME, "Name", 160.0).min(120.0).flex(1.0).fixed(),
-            Column::new(COL_MODIFIED, "Modified", 150.0).fixed(),
-            Column::new(COL_SIZE, "Size", 90.0).align(Align::Right).fixed(),
-            Column::new(COL_TYPE, "Type", 120.0).unsortable().fixed(),
+            // a sliver of flex each: in a wide view they keep their widths, in a narrow one they give
+            // up some down to their minimums (after Name), so no column runs off the view's edge
+            Column::new(COL_MODIFIED, "Modified", 150.0).min(130.0).flex(0.0001).fixed(),
+            Column::new(COL_SIZE, "Size", 90.0).min(60.0).flex(0.0001).align(Align::Right).fixed(),
+            Column::new(COL_TYPE, "Type", 120.0).min(64.0).flex(0.0001).unsortable().fixed(),
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), ctx: None, anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
@@ -1812,6 +1814,35 @@ mod tests {
         assert!(r.w * r.h < 0.25 * (w * h) as f32, "{r:?}");
         // over the same row again nothing changes
         assert_eq!(page.pointer_move_redraw(b.cx() + 1.0, b.cy()), Redraw::Nothing);
+    }
+
+    /// An empty folder offers Upload where it says so (the sidebar's button is folded away in a
+    /// narrow window); the trash and a search say a line and offer nothing. Narrow, no column
+    /// runs off the view's edge.
+    #[test]
+    fn an_empty_folder_offers_upload_and_a_narrow_table_fits() {
+        let _prefs = crate::settings::CacheScope::new();
+        load();
+        let mut page = Page::new(false);
+        page.refresh();
+        page.rows.clear();
+        let mut bmp = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut draw = |page: &mut Page| {
+            let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+            page.draw(&mut painter, &mdshared_ui::theme::LIGHT, Rect::default(), Rect::new(48.0, 40.0, 472.0, 440.0), &Metrics::DEFAULT, true);
+        };
+        draw(&mut page);
+        let in_list = |page: &Page| page.hits.iter().any(|(h, r)| *h == Hit::Tool(Tool::Upload) && page.list_area.contains(r.cx(), r.cy()));
+        assert!(in_list(&page), "Upload in the empty folder");
+        page.query = "zzz".into();
+        draw(&mut page);
+        assert!(!in_list(&page), "a search offers no upload");
+        page.query.clear();
+        page.refresh();
+        draw(&mut page);
+        let last = page.table.spans().last().unwrap();
+        assert!(page.table.width() <= 472.5 && last.x + last.w <= 472.5, "the table is {} wide in 472", page.table.width());
     }
 
     #[test]
