@@ -4663,7 +4663,7 @@ impl App for Shell {
                     }
                     shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == "backup" || (history_changed && page.tab_id() == "ai")) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || (history_changed && page.tab_id() == crate::settings::page::AI)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));

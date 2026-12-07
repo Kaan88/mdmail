@@ -307,11 +307,11 @@ impl Shell {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
-        if tab == "general" && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+        if tab == crate::settings::page::GENERAL && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
             std::thread::spawn(|| {
                 crate::protocol_links::refresh_calendar_status();
                 post::hop(|sh, cx| {
-                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
                     cx.request_redraw_all();
                 });
             });
@@ -425,9 +425,15 @@ impl Shell {
     }
 
     pub(crate) fn refresh_update_settings(&mut self, cx: &mut Cx<'_, Msg>) {
-        if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "about") {
-            page.load();
-            cx.request_redraw_all();
+        if self.reload_update_page() { cx.request_redraw_all(); }
+    }
+
+    /// The updater's state changed: the About & backup page, when it is open, reads its rows again.
+    /// Whether it did.
+    pub(crate) fn reload_update_page(&mut self) -> bool {
+        match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::BACKUP) {
+            Some(page) => { page.load(); true }
+            None => false,
         }
     }
 
@@ -490,14 +496,15 @@ impl Shell {
 
     /// After an import or a reset: what the window read at start follows, and the page is read
     /// again (its rows and its list).
-    fn settings_reapply(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn settings_reapply(&mut self, cx: &mut Cx<'_, Msg>, before: &settings::Snapshot) {
         self.refresh_assistant_rail();
         // Start with Windows follows the new value (a live session only: never from a test run)
         if self.settings_page.as_ref().is_some_and(|p| p.store) {
             let on = settings::Settings::load().bool("desktop.startAtLogin", false);
             if let Err(e) = crate::desktop::setting_changed("desktop.startAtLogin", on, false) { self.status = e; }
         }
-        for key in ["theme", "accent", "density", "fontSize", "mailLayout", "toolbarPosition", "enableCalendarTasks"] { self.settings_applied(cx, key); }
+        // every setting the change moved takes effect as if it had been picked on its row
+        self.settings_applied_changes(cx, before);
         if !mail::list_filter().is_null() && mail::list_collapsed() != mail::collapse_threads(&mail::list_filter()) {
             self.settings_applied(cx, "disableThreading");
         }
@@ -505,10 +512,58 @@ impl Shell {
         if self.settings_page.is_some() { self.open_settings(cx); }
     }
 
+    /// Passes each key that differs from `before` through [`Shell::settings_applied`].
+    pub(super) fn settings_applied_changes(&mut self, cx: &mut Cx<'_, Msg>, before: &settings::Snapshot) {
+        let after = settings::snapshot();
+        for key in settings::changed_keys(before, &after) { self.settings_applied(cx, &key); }
+    }
+
     pub(super) fn settings_reset(&mut self, cx: &mut Cx<'_, Msg>) {
+        let before = settings::snapshot();
         settings::with_live(|s| s.reset());
-        self.settings_reapply(cx);
+        self.settings_reapply(cx, &before);
         self.status = "Every setting is back to its default.".into();
+    }
+
+    /// Accessibility > Reset: only the settings that page is the home of.
+    pub(super) fn a11y_reset(&mut self, cx: &mut Cx<'_, Msg>) {
+        let before = settings::snapshot();
+        // Settings::set saves the prefs and returns before the assistant's config
+        settings::with_live(|s| s.set("a11y.reset", Value::Null, &mut crate::ai::Config::default()));
+        self.settings_applied_changes(cx, &before);
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        self.status = "Accessibility settings are back to their defaults.".into();
+        cx.request_redraw_all();
+    }
+
+    /// Backup > Import settings, once confirmed: a mdmail export or Bulwark's own, merged into the
+    /// settings and applied at once.
+    pub(super) fn settings_import(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
+        let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| "This file is not a settings export.".to_string()));
+        let before = settings::snapshot();
+        let done = read.and_then(|v| settings::with_live(|s| s.import_backup(&v)));
+        self.status = match done {
+            Ok(summary) => {
+                if summary.applied { self.settings_reapply(cx, &before); }
+                summary.message()
+            }
+            Err(e) => format!("Not imported: {e}"),
+        };
+    }
+
+    /// A notice from the settings store (the status line).
+    pub(crate) fn settings_notice(&mut self, cx: &mut Cx<'_, Msg>, text: &str) {
+        self.status = text.into();
+        cx.request_redraw_all();
+    }
+
+    /// A background write of the settings file failed: say so, and the page offers a retry.
+    pub(crate) fn settings_write_failed(&mut self, cx: &mut Cx<'_, Msg>, error: &str) {
+        self.status = settings::write_failure_notice(error);
+        if let Some(p) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::BACKUP) { p.load(); }
+        cx.request_redraw_all();
     }
 
     pub(super) fn settings_delete(&mut self, cx: &mut Cx<'_, Msg>, key: &str, epoch: u64, rule_state: Option<String>) {
@@ -544,7 +599,7 @@ impl Shell {
 
     pub(super) fn settings_rule_folder(&mut self, cx: &mut Cx<'_, Msg>, key: &str, editor: &Arc<()>, folder: &str) {
         if self.view != RailItem::Settings { return; }
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "rules") else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES) else { return };
         let changed = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .is_some_and(|mut cache| crate::rule_settings::choose_folder(&mut cache, key, editor, folder));
         if changed { page.load(); cx.request_redraw_all(); }
@@ -655,11 +710,14 @@ impl Shell {
                 if let Some(job) = job { self.settings_server_job(job, None); }
             }
             k if k.starts_with("folder.") => self.folder_settings_button(cx, k),
-            "a11y.reset" => {
-                // Settings::set saves the prefs and returns before the assistant's config
-                settings::with_live(|s| s.set(key, Value::Null, &mut crate::ai::Config::default()));
+            "a11y.reset" => self.ask_open(super::folder_menu::Ask::A11yReset),
+            "settings.retry" => {
+                self.status = match settings::retry_save() {
+                    Ok(()) => "Settings saved.".into(),
+                    Err(e) => settings::write_failure_notice(&e),
+                };
                 if let Some(p) = self.settings_page.as_mut() { p.load(); }
-                self.status = "Accessibility settings are back to their defaults.".into();
+                cx.request_redraw_all();
             }
             // Backup > Export settings: a JSON file (the AI key is not in it: it is in the keystore)
             "backup.export" => {
@@ -673,24 +731,15 @@ impl Shell {
                 };
             }
             // Backup > Import settings: a mdmail export or Bulwark's own; applied at once
-            "backup.import" => {
-                let Some(path) = crate::automation::pick_files().and_then(|v| v.into_iter().next()) else { return };
-                let read = std::fs::read_to_string(&path).map_err(|e| e.to_string())
-                    .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|_| "This file is not a settings export.".to_string()));
-                let done = read.and_then(|v| settings::with_live(|s| s.import_backup(&v)));
-                self.status = match done {
-                    Ok(summary) => {
-                        if summary.applied { self.settings_reapply(cx); }
-                        summary.message()
-                    }
-                    Err(e) => format!("Not imported: {e}"),
-                };
-            }
+            "backup.import" => self.ask_open(super::folder_menu::Ask::SettingsImport),
             "backup.reset" => self.ask_open(super::folder_menu::Ask::SettingsReset),
             // About > Refresh cached data (cachedata.rs): sender pictures, brand answers, bodies
             "cache.refresh" => {
                 let r = crate::cachedata::refresh(&crate::account_data_dir());
                 self.reload_folders();
+                // the contacts and calendars too, as the row says (the ones not opened yet load when they are)
+                self.contacts_reload_if_open();
+                if self.cal.loaded || self.cal.loading { self.cal_load(true); }
                 self.status = r.summary();
             }
             // Privacy > Refresh sender icons: the pictures only
@@ -734,7 +783,7 @@ impl Shell {
                             else { crate::protocol_links::register_calendar() };
                         post::hop(move |sh, cx| {
                             sh.status = result.unwrap_or_else(|e| e);
-                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "general") { p.load(); }
+                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
                             cx.request_redraw_all();
                         });
                     });
@@ -880,7 +929,7 @@ impl Shell {
     }
 
     fn assistant_settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "ai") else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::AI) else { return };
         if !page.store {
             self.status = "Assistant setup is unavailable in this session.".into();
             cx.request_redraw_all();
@@ -965,7 +1014,7 @@ impl Shell {
                 let timer = format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}");
                 page.set_ai_feedback(key, &e, Some(false));
                 cx.timer_at(&timer, cx.now() + ASSISTANT_FEEDBACK_LIFE);
-                if page.tab_id() == "ai" { page.load(); }
+                if page.tab_id() == crate::settings::page::AI { page.load(); }
                 cx.request_redraw_all();
                 return;
             }
@@ -974,7 +1023,7 @@ impl Shell {
             cx.timer_at(&format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}"), cx.now() + ASSISTANT_FEEDBACK_LIFE);
         }
         page.set_ai_feedback(key, &message, ok);
-        if page.tab_id() == "ai" { page.load(); }
+        if page.tab_id() == crate::settings::page::AI { page.load(); }
         cx.request_redraw_all();
     }
 
@@ -1266,7 +1315,7 @@ impl Shell {
                     "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
                     _ => r.text.clone(),
                 }, r.label)).collect::<Vec<_>>().join(" | "),
-            "ai-key-shown" if page.tab_id() == "ai" => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
+            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
@@ -1401,6 +1450,30 @@ pub(super) fn server_queue(job: Box<dyn FnOnce() + Send>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_updater_callback_reloads_the_open_about_page_in_every_state() {
+        use super::*;
+        use crate::updater::Status;
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = settings::CacheScope::new();
+        let mut sh = Shell::new(true);
+        let mut page = Page::new(false, settings::Account::default());
+        // "about" is the old name of the page the updater's row is on
+        assert!(page.open_id("about"));
+        assert_eq!(page.tab_id(), settings::page::BACKUP);
+        sh.settings_page = Some(page);
+        // (a test run is never the default profile, so the row itself is a note here; the callback's
+        // reaching the open page is what is pinned)
+        for status in [Status::Checking, Status::UpToDate, Status::Available, Status::Ready, Status::Error("offline".into()), Status::Idle] {
+            crate::updater::set_state_for_test(status.clone(), "9.9.9");
+            assert!(sh.reload_update_page(), "{status:?}: the open page is read again");
+        }
+        crate::updater::set_state_for_test(Status::Idle, "");
+        // another page open: nothing to read again
+        sh.settings_page.as_mut().unwrap().open_id("composing");
+        assert!(!sh.reload_update_page());
+    }
+
     #[test]
     fn escape_dismisses_an_armed_menu_before_clearing_status() {
         use super::*;

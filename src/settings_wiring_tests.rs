@@ -768,3 +768,45 @@ fn a_backup_that_holds_removed_settings_imports_without_them() {
     assert_eq!(disk["theme"], json!("warm"));
     assert_eq!(disk["density"], json!("compact"));
 }
+
+#[test]
+fn accessibility_reset_touches_only_what_its_page_is_home_of() {
+    let _scope = settings::CacheScope::new();
+    let mut s = Settings::with_prefs(Map::new());
+    let page_keys: Vec<String> = page_rows(&s, "accessibility").into_iter().map(|r| r.key).collect();
+    for k in crate::a11y::reset_keys() { assert!(page_keys.iter().any(|p| p == k), "{k} is reset but not on the Accessibility page"); }
+    for k in ["fontSize", "plainTextFont", "mailViewMode", "confirmDelete", "confirmArchive", "doNotDisturb"] {
+        assert!(!crate::a11y::reset_keys().contains(&k), "{k} belongs to another page");
+    }
+    let before = serde_json::json!({
+        "underlineLinks": true, "mailTextScale": 2, "fontSize": "huge", "plainTextFont": "mono",
+        "mailViewMode": "plain", "confirmDelete": true, "doNotDisturb": true, "theme": "light",
+    });
+    s.prefs = before.as_object().unwrap().clone();
+    let start = s.prefs.clone();
+    s.set("a11y.reset", serde_json::Value::Null, &mut crate::ai::Config::default());
+    let changed = settings::changed_keys(&start, &settings::snapshot());
+    assert_eq!(changed, ["mailTextScale", "underlineLinks"]);
+    let after = settings::snapshot();
+    for k in ["fontSize", "plainTextFont", "mailViewMode", "confirmDelete", "doNotDisturb", "theme"] { assert_eq!(after.get(k), start.get(k), "{k}"); }
+}
+
+#[test]
+fn a_reset_reports_every_key_it_changed_and_an_import_only_those_it_moved() {
+    let _scope = settings::CacheScope::new();
+    let mut s = Settings::with_prefs(Map::new());
+    s.prefs = serde_json::json!({"theme": "light", "fontSize": "huge", "density": "compact", "mailLayout": "focus"}).as_object().unwrap().clone();
+    let before = s.prefs.clone();
+    s.reset();
+    let after = settings::snapshot();
+    assert_eq!(settings::changed_keys(&before, &after), ["density", "fontSize", "mailLayout", "theme"]);
+    // importing a file that sets one new value and repeats another moves only the first
+    let now = after.as_ref().clone();
+    let mut s = Settings::with_prefs(now.clone());
+    s.import_backup_for(&serde_json::json!({"app": "mdmail", "version": 1, "settings": {"fontSize": "large", "theme": "dark"}}), None).unwrap();
+    let mid = settings::snapshot();
+    assert_eq!(settings::changed_keys(&now, &mid), ["fontSize", "theme"]);
+    let mut s = Settings::with_prefs(mid.as_ref().clone());
+    s.import_backup_for(&serde_json::json!({"app": "mdmail", "version": 1, "settings": {"fontSize": "large"}}), None).unwrap();
+    assert!(settings::changed_keys(&mid, &settings::snapshot()).is_empty());
+}

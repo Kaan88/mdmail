@@ -25,6 +25,8 @@ struct Cache {
     /// The file could not be read when the session started: the values are the defaults, not
     /// the user's, so this session never writes the file (saves change the memory only).
     untrusted: bool,
+    /// Why the newest save could not be written (until a write lands or a newer save begins).
+    write_error: Option<String>,
 }
 
 type CacheCell = std::sync::Mutex<Option<Cache>>;
@@ -35,6 +37,10 @@ fn lock(cell: &CacheCell) -> std::sync::MutexGuard<'_, Option<Cache>> {
 
 /// Held around every write of the file (the background writes and the flush at exit).
 static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The untrusted session was announced (once per run).
+#[cfg(not(test))]
+static UNSAVED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The program's one cache.
 #[cfg(not(test))]
@@ -189,7 +195,7 @@ fn fill(cell: &std::sync::Arc<CacheCell>, p: &std::path::Path) -> Snapshot {
     legacy_mail_layout(&mut m);
     let migrated = crate::shared_mail::migrate_all_folders(&mut m, None);
     let prefs: Snapshot = std::sync::Arc::new(m);
-    *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: migrated, untrusted });
+    *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: migrated, untrusted, write_error: None });
     drop(c);
     if migrated {
         let cell = cell.clone();
@@ -219,6 +225,34 @@ pub(crate) fn unsaved_session() -> bool {
     let _ = fill(&cell, &p);
     let c = lock(&cell);
     c.as_ref().is_some_and(|c| c.path == p && c.untrusted)
+}
+
+/// Why the newest settings could not be written to the file, while that is so: the values are
+/// kept in memory and written again by [`retry_save`], by the next save or at exit.
+pub(crate) fn write_failure() -> Option<String> {
+    let p = path();
+    lock(&cache()).as_ref().filter(|c| c.path == p).and_then(|c| c.write_error.clone())
+}
+
+/// Writes the newest settings again after a failed write. The error when it fails again.
+pub(crate) fn retry_save() -> Result<(), String> {
+    let _w = WRITE.lock();
+    let cell = cache();
+    flush_save(&cell, &write_file);
+    match write_failure() { Some(e) => Err(e), None => Ok(()) }
+}
+
+/// What the window says when a write failed (the one wording, for the notice and the tests).
+pub(crate) fn write_failure_notice(error: &str) -> String {
+    format!("Could not save your settings: {error}. They apply until you quit. Choose Save settings again under About & backup to retry.")
+}
+
+/// The keys whose value differs between two sets of prefs (set, changed or removed), sorted.
+pub(crate) fn changed_keys(before: &Map<String, Value>, after: &Map<String, Value>) -> Vec<String> {
+    let mut keys: Vec<String> = before.keys().chain(after.keys()).filter(|k| before.get(*k) != after.get(*k)).cloned().collect();
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// Remove the temporary files an earlier run left when it stopped mid-write
@@ -257,7 +291,7 @@ fn begin_save(cell: &CacheCell, path: std::path::PathBuf, prefs: Snapshot) -> (u
     let mut c = lock(cell);
     let seq = c.as_ref().map_or(0, |c| c.seq) + 1;
     let untrusted = c.as_ref().is_some_and(|c| c.path == path && c.untrusted);
-    *c = Some(Cache { path, prefs, seq, pending: true, untrusted });
+    *c = Some(Cache { path, prefs, seq, pending: true, untrusted, write_error: None });
     (seq, untrusted)
 }
 
@@ -267,8 +301,11 @@ fn begin_save(cell: &CacheCell, path: std::path::PathBuf, prefs: Snapshot) -> (u
 fn write_save(cell: &CacheCell, seq: u64, write: Writer) -> bool {
     let job = lock(cell).as_ref().filter(|c| c.seq == seq && c.pending && !c.untrusted).map(|c| (c.path.clone(), c.prefs.clone()));
     let Some((p, prefs)) = job else { return false };
-    if write(&p, &prefs).is_err() { return false; }
-    if let Some(c) = lock(cell).as_mut().filter(|c| c.seq == seq) { c.pending = false; }
+    if let Err(e) = write(&p, &prefs) {
+        if let Some(c) = lock(cell).as_mut().filter(|c| c.seq == seq) { c.write_error = Some(e.to_string()); }
+        return false;
+    }
+    if let Some(c) = lock(cell).as_mut().filter(|c| c.seq == seq) { c.pending = false; c.write_error = None; }
     true
 }
 
@@ -640,23 +677,42 @@ pub struct PageDef {
     pub aliases: &'static [&'static str],
 }
 
+/// The page ids, once: a page is named by these everywhere, never by a string typed again.
+pub mod page {
+    pub const ACCOUNT: &str = "account";
+    pub const GENERAL: &str = "general";
+    pub const APPEARANCE: &str = "appearance";
+    pub const ACCESSIBILITY: &str = "accessibility";
+    pub const NOTIFICATIONS: &str = "notifications";
+    pub const PRIVACY: &str = "privacy";
+    pub const READING: &str = "reading";
+    pub const COMPOSING: &str = "composing";
+    pub const RULES: &str = "rules";
+    pub const FOLDERS: &str = "folders";
+    pub const CALENDAR: &str = "calendar";
+    pub const CONTACTS: &str = "contacts";
+    pub const FILES: &str = "files";
+    pub const AI: &str = "ai";
+    pub const BACKUP: &str = "backup";
+}
+
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
 pub const PAGES: [PageDef; 15] = [
-    PageDef { id: "account", label: "Account & addresses", group: "top", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[] },
-    PageDef { id: "general", label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &["desktop"] },
-    PageDef { id: "appearance", label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[] },
-    PageDef { id: "accessibility", label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[] },
-    PageDef { id: "notifications", label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[] },
-    PageDef { id: "privacy", label: "Privacy & security", group: "top", parts: &[all("security"), all("privacy"), all("spam")], aliases: &["security", "spam"] },
-    PageDef { id: "reading", label: "Reading", group: "mail", parts: &[all("message_list"), all("reading")], aliases: &["message_list"] },
-    PageDef { id: "composing", label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
-    PageDef { id: "rules", label: "Rules & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
-    PageDef { id: "folders", label: "Folders", group: "mail", parts: &[all("organize"), all("recover")], aliases: &["organize", "recover"] },
-    PageDef { id: "calendar", label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
-    PageDef { id: "contacts", label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },
-    PageDef { id: "files", label: "Files", group: "apps", parts: &[all("files")], aliases: &[] },
-    PageDef { id: "ai", label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[] },
-    PageDef { id: "backup", label: "About & backup", group: "bottom", parts: &[all("backup")], aliases: &["about", "admin", "troubleshooting"] },
+    PageDef { id: page::ACCOUNT, label: "Account & addresses", group: "top", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[] },
+    PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &["desktop"] },
+    PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[] },
+    PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[] },
+    PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[] },
+    PageDef { id: page::PRIVACY, label: "Privacy & security", group: "top", parts: &[all("security"), all("privacy"), all("spam")], aliases: &["security", "spam"] },
+    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("message_list"), all("reading")], aliases: &["message_list"] },
+    PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
+    PageDef { id: page::RULES, label: "Rules & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
+    PageDef { id: page::FOLDERS, label: "Folders", group: "mail", parts: &[all("organize"), all("recover")], aliases: &["organize", "recover"] },
+    PageDef { id: page::CALENDAR, label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
+    PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },
+    PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[] },
+    PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[] },
+    PageDef { id: page::BACKUP, label: "About & backup", group: "bottom", parts: &[all("backup")], aliases: &["about", "admin", "troubleshooting"] },
 ];
 
 /// The page `id` names, by its own id or one of the old ones it took in.
@@ -912,9 +968,17 @@ impl Settings {
             // it, so whatever that reads back is the new values. Not in an untrusted session:
             // its values started from the defaults, not from the user's settings.
             if !untrusted { sync_saved(&self.prefs); }
+            else if !UNSAVED_SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                crate::ui::post::hop(|sh, cx| sh.settings_notice(cx, "Your settings file could not be read, so changes in this session are not saved."));
+            }
             std::thread::spawn(move || {
                 let _w = WRITE.lock();
-                write_save(&cell, seq, &write_file);
+                if !write_save(&cell, seq, &write_file) {
+                    let failed = lock(&cell).as_ref().filter(|c| c.seq == seq).and_then(|c| c.write_error.clone());
+                    if let Some(e) = failed {
+                        crate::ui::post::hop(move |sh, cx| { sh.settings_write_failed(cx, &e); });
+                    }
+                }
             });
         }
     }
@@ -1368,10 +1432,13 @@ impl Settings {
                 }
                 out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));
                 out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your mdmail and Bulwark settings (API keys are not included).", "Export"));
-                out.push(text("button", "backup.import", "Import settings", "Replaces your settings with the ones in a file you exported.", "Import"));
+                out.push(text("button", "backup.import", "Import settings", "Adds the settings in a file you exported to yours: each one in the file replaces the same setting here, and the rest stay.", "Import"));
                 out.push(row("section", "", "Fix problems", ""));
                 // Bulwark clearCachedData (S-keyless-063)
                 out.push(text("button", "cache.refresh", "Refresh cached data", "Reload contacts, calendars and folders from the server. You stay signed in.", "Refresh"));
+                if write_failure().is_some() {
+                    out.push(text("button", "settings.retry", "Save settings again", "The last change could not be written to the settings file. Try again now.", "Save"));
+                }
                 out.push(text("button", "backup.reset", "Reset settings", "Puts every setting back to its default. Your mail is not touched.", "Reset"));
                 out.extend(crate::desktop::settings_rows("about", self));
                 // only with the keystore (the page drops it otherwise)
@@ -2602,5 +2669,26 @@ mod bad_file_tests {
         }
         assert_eq!(str_pref("where", ""), "outer", "the outer scope's cache is back");
         assert_eq!(path(), outer.file(), "and its file");
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_and_retry_keeps_only_the_newest_values() {
+        let _files = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = CacheScope::new();
+        // read once (no file yet: trusted), then the file's place is taken by a folder so no write can land
+        let mut s = Settings::load();
+        assert!(write_failure().is_none());
+        std::fs::create_dir_all(scope.file()).unwrap();
+        s.remember("timeFormat", json!("12h"));
+        s.remember("timeFormat", json!("24h"));
+        let e = write_failure().expect("the failed write is reported");
+        assert!(write_failure_notice(&e).starts_with("Could not save your settings"));
+        assert_eq!(Settings::load().str("timeFormat", ""), "24h", "the values are kept for the session");
+        assert!(retry_save().is_err(), "still failing: the notice stays");
+        // writing works again: Retry lands the newest value alone
+        std::fs::remove_dir_all(scope.file()).unwrap();
+        assert!(retry_save().is_ok());
+        assert!(write_failure().is_none());
+        assert_eq!(file_prefs(scope.file())["timeFormat"], "24h");
     }
 }

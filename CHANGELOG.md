@@ -7,6 +7,11 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings > About & backup: the Updates row now refreshes as soon as a check starts, finishes, finds an update or fails, instead of staying on its old text.
+- Resetting settings, importing a settings file and Accessibility > Reset now take effect straight away (theme, text size, layout, lists), not only after the same value is picked again or after a restart.
+- Accessibility > Reset now asks first and puts back only the settings on that page; text size, conversation view and the delete and archive confirmations stay as they are. Import settings also asks first and says it adds to your settings instead of replacing them.
+- If mdmail cannot write your settings file, it now says so with a notice, and About & backup offers Save settings again; it also says once when the file could not be read at start and changes in that session are not saved.
+- Refresh cached data now also reloads contacts and calendars, as its description says.
 - A toast, a Settings switch or a hover over a row in Calendar, Contacts or Files now redraws only the part of the window that changes, and typing in the command palette or moving in the shortcuts sheet only that card, so large windows keep up and the screen no longer flickers on big monitors.
 - On Windows, the sidebar and title text no longer look smeared when mdmail's theme and Windows' app mode differ (for example a light theme with Windows in dark mode): the window frame now follows mdmail's theme, not Windows'.
 - Windows: Settings > Appearance > Window backdrop chooses Mica (as before), Acrylic or None for the frame behind the title bar, rail and folder pane.

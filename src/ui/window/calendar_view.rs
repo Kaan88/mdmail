@@ -368,7 +368,7 @@ impl Shell {
     }
 
     /// Reads the calendars and events (once, or `again`), then shows them.
-    fn cal_load(&mut self, again: bool) {
+    pub(super) fn cal_load(&mut self, again: bool) {
         match &self.session {
             // the demo's artificial delay (`MDMAIL_DEMO_LATENCY_MS`): the calendar comes after it, as a server's would
             Session::Demo { account } if !self.cal.loaded && !super::preload::demo_latency().is_zero() => {

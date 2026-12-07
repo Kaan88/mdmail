@@ -540,7 +540,7 @@ impl Page {
     pub fn tab_id(&self) -> &str { self.tabs.get(self.tab).map(|t| t.id.as_str()).unwrap_or("") }
 
     fn config(&self) -> crate::ai::Config {
-        if self.store && self.tab_id() != "ai" { crate::ai::Config::load() } else { crate::ai::Config::load_local() }
+        if self.store && self.tab_id() != crate::settings::page::AI { crate::ai::Config::load() } else { crate::ai::Config::load_local() }
     }
 
     /// (Re)reads the page's rows from the settings, keeping the form's scroll and focus when the
@@ -683,7 +683,7 @@ impl Page {
     pub(super) fn edit_other_addresses(&mut self, key: &str) -> Option<Result<(), String>> {
         let add = key == OTHER_ADDRESS_ADD;
         let address = if add { &self.other_address_input } else { key.strip_prefix(OTHER_ADDRESS_REMOVE)? };
-        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == "account");
+        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == crate::settings::page::ACCOUNT);
         let result = login.ok_or_else(|| "Sign in to manage your other addresses.".to_string())
             .and_then(|login| crate::other_addresses::edit(login, address, add));
         if result.is_ok() {
@@ -742,7 +742,7 @@ impl Page {
         Ok(id)
     }
 
-    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai")
+    pub(super) fn delete_memory(&mut self, key: &str) -> Result<(), String> {        let account = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI)
             .ok_or("Assistant memory is unavailable here.")?;
         let row = self.rows.iter().find(|r| r.key == key && r.kind == "memory-note").ok_or("This note isn't shown any more.")?;
         crate::assistant::memory::Store::profile().delete(account, &row.text).map_err(|e| e.to_string())?;
@@ -751,7 +751,7 @@ impl Page {
     }
 
     pub(super) fn open_chat_history(&mut self, id: &str) -> Result<(), String> {
-        let login = self.login.as_deref().filter(|_| self.store && self.tab_id() == "ai").ok_or("Chat history is unavailable here.")?;
+        let login = self.login.as_deref().filter(|_| self.store && self.tab_id() == crate::settings::page::AI).ok_or("Chat history is unavailable here.")?;
         let chat = crate::assistant::chat_archive::list(login).map_err(|err| err.to_string())?.into_iter()
             .find(|chat| chat["id"] == id).ok_or("This transcript was removed.")?;
         let transcript = chat["messages"].as_array().into_iter().flatten().filter_map(|message| {
@@ -910,7 +910,7 @@ impl Page {
         self.ai_form = None;
         self.hide_ai_keys();
         self.ai_feedback.clear();
-        if self.tab_id() == "ai" {
+        if self.tab_id() == crate::settings::page::AI {
             self.lines = None;
             self.rows.clear();
             self.reset_form();
@@ -935,7 +935,7 @@ impl Page {
         // An earlier result timer may fire while another check of the same row is running.
         if !self.ai_feedback.get(key).is_some_and(|(_, result)| result.is_some()) { return false; }
         self.ai_feedback.remove(key);
-        if self.tab_id() == "ai" {
+        if self.tab_id() == crate::settings::page::AI {
             if let Some(index) = self.rows.iter().position(|r| ai::key_test(&r.key).unwrap_or(&r.key) == key) {
                 self.form.set_status(index as u32, None);
             }
@@ -1004,7 +1004,7 @@ impl Page {
             self.load();
             return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
         }
-        if r.key.starts_with("ai.") && self.tab_id() == "ai" {
+        if r.key.starts_with("ai.") && self.tab_id() == crate::settings::page::AI {
             let resets_key = match (&r.key[..], &v) {
                 ("ai.openaiBaseUrl" | "ai.anthropicBaseUrl", FormValue::Text(text)) => r.text != text.trim().trim_end_matches('/'),
                 _ => false,
@@ -1222,12 +1222,12 @@ impl Page {
                 _ => Act::Unused,
             };
         }
-        if !repeat && self.tab_id() == "ai" && mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S'))
+        if !repeat && self.tab_id() == crate::settings::page::AI && mods.ctrl && !mods.alt && matches!(key, KeyName::Char('s' | 'S'))
             && (!self.dropdown_open() || self.form.close_combo()) {
             self.flush_deferred();
             return Act::Button(ai::SAVE.into());
         }
-        if self.tab_id() == "ai" && !self.dropdown_open() {
+        if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() {
             if !repeat && self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space) {
                 self.flush_deferred();
                 return Act::Button(ai::SAVE.into());
@@ -1264,7 +1264,7 @@ impl Page {
         } else { mods };
         let mut o = self.form.key_with_repeat(key, mods, typed, repeat);
         // the form's Close button is not shown: Tab goes past it
-        if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != "ai" { o = self.form.key_with_repeat(key, mods, typed, repeat); }
+        if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != crate::settings::page::AI { o = self.form.key_with_repeat(key, mods, typed, repeat); }
         // the page is not a dialog: Escape does not leave it
         if o == Outcome::Closed { o = Outcome::Unused; }
         let a = self.outcome(o);
@@ -1284,7 +1284,7 @@ impl Page {
             if i != self.tab { self.open(i); }
             return Act::Redraw;
         }
-        if self.tab_id() == "ai" && !self.dropdown_open() && self.ai_save.contains(x, y) {
+        if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y) {
             self.flush_deferred();
             return Act::Button(ai::SAVE.into());
         }
@@ -1656,7 +1656,7 @@ impl Page {
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
         let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
-        if self.tab_id() == "ai" {
+        if self.tab_id() == crate::settings::page::AI {
             body.h = (body.h - 52.0).max(0.0);
             p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
             let rect = Rect::new(body.x, body.bottom() + 10.0, 72.0, button::HEIGHT);
@@ -1676,7 +1676,7 @@ impl Page {
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
         // the colours of the segments and drop-downs follow the theme (no new layout)
         let mut style = form_style(Some(pal));
-        if self.tab_id() == "ai" { style.card_fill = Some(pal.popup); }
+        if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
         // the focused text row's caret (the find box has its own), redrawn alone
         let want = caret_on && !self.find_focus && self.focused_text_row().is_some();
