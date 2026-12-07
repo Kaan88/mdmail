@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- The assistant can now create a filter with several conditions and several actions, matching all or any of them (for example "from X or subject contains Y: move to Bills and mark read"). The approval card lists every condition and action and the Sieve change as before, nothing is saved until you approve, and the filter then appears in Settings > Filters where you can edit it like any other.
 - Turning off "Unread count on the taskbar icon" now also removes the number from the taskbar icon, the tray and the Dock; it used to hide it only in the window title.
 - Files: "Show file icons" now hides the icons in the list and grid, and the layout, sort and sort order you choose in Settings apply to an open Files view at once instead of the next time Files opens.
 - Files: the Details panel now stays open or closed the way you left it.
