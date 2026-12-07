@@ -301,6 +301,17 @@ impl Shell {
         }
     }
 
+    /// The Filters page is read from the server again (a change made by another client or the
+    /// server's own admin shows without reopening Settings). Not while a filter is being edited.
+    pub(super) fn settings_filters_refresh(&mut self) {
+        if self.view != RailItem::Settings { return; }
+        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == "rules" && p.server_ready) else { return };
+        let editing = page.srv.as_ref().is_some_and(|c| c.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some());
+        if editing { return; }
+        self.settings_server_tab.clear();
+        self.settings_server_load();
+    }
+
     /// A server-backed page shown for the first time since it opened: its data is read on a
     /// worker, and the page is built again when it lands (for the same page only).
     pub(super) fn settings_server_load(&mut self) {

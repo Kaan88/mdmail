@@ -650,7 +650,7 @@ pub const PAGES: [PageDef; 15] = [
     PageDef { id: "privacy", label: "Privacy & security", group: "top", parts: &[all("security"), all("privacy"), all("spam")], aliases: &["security", "spam"] },
     PageDef { id: "reading", label: "Reading", group: "mail", parts: &[all("message_list"), all("reading")], aliases: &["message_list"] },
     PageDef { id: "composing", label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
-    PageDef { id: "rules", label: "Rules & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
+    PageDef { id: "rules", label: "Filters & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
     PageDef { id: "folders", label: "Folders", group: "mail", parts: &[all("organize"), all("recover")], aliases: &["organize", "recover"] },
     PageDef { id: "calendar", label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
     PageDef { id: "contacts", label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },

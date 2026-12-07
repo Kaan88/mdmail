@@ -1530,7 +1530,7 @@
     {
      "kind": "section",
      "label": "Email filters",
-     "desc": "Create rules to automatically sort, label, and manage incoming emails"
+     "desc": "Create filters to automatically sort, label, and manage incoming emails"
     }
    ]
   },
@@ -1619,7 +1619,7 @@
     {
      "kind": "toggle",
      "label": "Keep in inbox",
-     "desc": "Otherwise the message is only forwarded: it is not kept in this mailbox, and no filter rule runs on it.",
+     "desc": "Otherwise the message is only forwarded: it is not kept in this mailbox, and no filter runs on it.",
      "key": ""
     }
    ]

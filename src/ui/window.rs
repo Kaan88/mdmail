@@ -5143,6 +5143,8 @@ impl App for Shell {
                 if matches!(event, Event::Focus(true)) {
                     if let Some(h) = window_hwnd(cx.window()) { crate::platform::win::reassert_window_mode(h); }
                 }
+                // back from another app or client: the filters list is read from the server again
+                if matches!(event, Event::Focus(true)) { self.settings_filters_refresh(); }
                 cx.request_redraw_all()
             }
             Event::Resize { .. } => {}

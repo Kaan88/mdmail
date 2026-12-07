@@ -86,7 +86,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
         let kind = str_arg(a, "action");
         if !rules::FIELDS.iter().any(|f| f.0 == field) || !crate::sieve::action_offered(kind, &script.extensions)
             || !rules::ACTS.iter().any(|action| action.0 == kind) {
-            return Err("Use a condition and action available in the Settings rule editor.".into());
+            return Err("Use a condition and action available in the Settings filter editor.".into());
         }
         let value = str_arg(a, "action_value").trim();
         let mut folders = vec![];
@@ -117,7 +117,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
             let found = if id.is_empty() { !name.is_empty() && str_arg(r, "name").eq_ignore_ascii_case(name) } else { r["id"] == id };
             found.then_some(i)
         }).collect();
-        let [index] = matches.as_slice() else { return Err("Give a unique rule id or name from list_filters.".into()); };
+        let [index] = matches.as_slice() else { return Err("Give a unique filter id or name from list_filters.".into()); };
         list.remove(*index)
     };
     let text = script.render_rules(&parsed, &list)?;
@@ -128,7 +128,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
         "reject" if add => " This rejects matching mail and can send a rejection response.",
         _ => "",
     };
-    let message = format!("{verb} filter rule “{}” on {}. {effect}", str_arg(&rule, "name"), describe_account(&t));
+    let message = format!("{verb} filter “{}” on {}. {effect}", str_arg(&rule, "name"), describe_account(&t));
     let details = format!("{}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
     a["_target"] = records::pin(&t);
     a["_script"] = json!({"state": script.state, "before": script.text, "after": text, "rule": rule["id"], "add": add});
@@ -157,7 +157,7 @@ fn save_filter(a: &Value, ctx: &Ctx) -> Result<Outcome, String> {
     vacation::serialized(&t.client, || t.guarded(ctx, |check| {
         let script = server::read_filter_script_guarded(&t.client, check)?;
         if script.state != str_arg(edit, "state") || script.text != before {
-            return Err("The Sieve script changed after approval. Review the rule again.".into());
+            return Err("The Sieve script changed after approval. Review the filter again.".into());
         }
         script.commit_rules(&t.client, after, check)?;
         Ok(())

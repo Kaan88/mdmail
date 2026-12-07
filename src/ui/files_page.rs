@@ -247,7 +247,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
-            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: pick || crate::ui::layout::load().files_details.unwrap_or(true), grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: pick || crate::settings::bool_pref(crate::files_view::DETAILS_KEY, true), grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -486,7 +486,7 @@ impl Page {
     }
 
     /// The Details panel's state is kept for the next start (not the composer's picker's).
-    fn save_details(&self) { if !self.pick { crate::ui::layout::save_files_details(self.details); } }
+    fn save_details(&self) { if !self.pick { crate::settings::set_pref(crate::files_view::DETAILS_KEY, serde_json::json!(self.details)); } }
 
     /// A Settings > Files row changed while the page is open: the layout and the order follow
     /// at once (the icons, thumbnails and hidden files are read at every draw and refresh).
