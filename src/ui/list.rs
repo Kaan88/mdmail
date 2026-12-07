@@ -84,7 +84,12 @@ pub struct MessageList {
     /// The motion code is running a slide (`set_sliding`): a rebuild meanwhile counts as at the
     /// top, so a second arrival slides too instead of hiding above the view.
     sliding: bool,
+    /// The scrollbar: its thumb drags, its track pages (`kit::scroll`).
+    pub bar: super::kit::scroll::Scroll,
 }
+
+/// The host timer of the list's scrollbar repeat.
+pub const BAR_TIMER: &str = "mdmail.list.bar";
 
 impl MessageList {
     pub fn new(row_h: f32, head_h: f32) -> MessageList {
@@ -108,6 +113,7 @@ impl MessageList {
             avatar: 32.0,
             slide: None,
             sliding: false,
+            bar: super::kit::scroll::Scroll::new(BAR_TIMER),
         }
     }
 
@@ -504,6 +510,11 @@ impl MessageList {
     }
 
     pub fn thumb(&self, area: Rect) -> Option<(Rect, Rect)> { self.sections.thumb(area) }
+
+    /// The scrollbar's strip and what it scrolls, for the rows drawn in `body`.
+    pub fn extent(&self, body: Rect) -> super::kit::scroll::Extent {
+        super::kit::scroll::Extent { area: Rect::new(body.right() - 8.0, body.y, 8.0, body.h), content: self.sections.content(), view: f64::from(self.sections.view), offset: self.scroll() }
+    }
 }
 
 /// Whether the rows above `top` in `rows` are all new (none of `old`): new mail came in above the
@@ -681,7 +692,10 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let parts = controls.parts(r, m, hot || cursor || look.button_focus == Some(i));
                 let right = parts.iter().filter(|(action, _)| *action == RowAction::More || !controls.floating)
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
-                draw_row(p, cols, m, r, row, st, sender_look, right, controls.code_rect(r, m, row), controls.more);
+                let code = controls.code_rect(r, m, row);
+                super::kit::animate(p, super::kit::key(("list-row", row.list_key())), r, super::kit::Ix::of(hot, look.pressed), |p, h, pr| {
+                    draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, right, code, controls.more);
+                });
                 for (action, rect) in parts {
                     let blocked = hot && look.blocked_buttons.contains(&action);
                     if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
@@ -700,9 +714,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
         draw_heading(p, &pal, m, r, &text);
     }
     p.restore(clip);
-    if let Some((track, thumb)) = list.thumb(Rect::new(area.right() - 8.0, area.y, 8.0, area.h)) {
-        mdshared_ui::scroll::draw_scrollbar(p, &pal, track, thumb, pointer_in);
-    }
+    list.bar.draw(p, &pal, list.extent(area), pointer_in);
 }
 
 /// The sticky heading for scroll offset `s`: which group's and where it is drawn, at the heading's

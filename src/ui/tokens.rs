@@ -105,6 +105,7 @@ mod tests {
         "files_page.rs",
         "contacts_page.rs", "contacts_page/editor.rs",
         "code_dialog.rs", "confirm.rs", "composer_dialog.rs",
+        "kit/mod.rs", "kit/menu.rs", "kit/scroll.rs", "kit/specimen.rs",
     ];
     /// Justified exceptions: a colour that is data, not design (an event colour mixes, the
     /// toolkit takes a literal icon-button radius).

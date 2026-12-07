@@ -34,7 +34,8 @@ struct Keys {
     ids: u64,
     scroll: u64,
     reader: (u8, Option<String>),
-    hover: Option<Target>,
+    /// A dialog, a text box's edit menu, another light popup (the search's, the centre). The
+    /// window's menu is the kit's (`kit::menu`).
     overlay: (bool, bool, bool),
     /// The list head is the selection bar (check mode).
     selbar: bool,
@@ -46,13 +47,18 @@ struct Keys {
 pub(super) struct Fx {
     /// The list's head (the selection bar coming and going).
     head: Slot,
-    hover: [Slot; 2],
-    hover_next: usize,
+    /// A dialog or a text box's edit menu coming or going (the whole window). The window's menu
+    /// is not here: it comes and goes with the kit's own motion (`kit::menu`).
     popup: Slot,
     last: Option<Keys>,
     list_since: Option<Instant>,
     reader_since: Option<Instant>,
+    /// The light popup's rectangle last frame (the search's, the centre).
     last_menu: Option<Rect>,
+    /// Where the window's menu stood last frame (one that moved in one go enters afresh).
+    pub(super) menu_at: Option<Rect>,
+    /// The window's menu levels as last drawn: what plays its exit once it closed.
+    pub(super) menu_leaving: Option<crate::ui::kit::menu::Leaving<super::reading::Pick>>,
     /// The skeletons' phase while they show (the list's, the reader's).
     pub(super) list_skel: Option<f32>,
     pub(super) reader_skel: Option<f32>,
@@ -92,13 +98,13 @@ impl Fx {
     pub(super) fn new() -> Fx {
         Fx {
             head: Slot::new("fx-head", fx::HEAD_MS),
-            hover: [Slot::new("fx-hover-a", fx::HOVER_MS), Slot::new("fx-hover-b", fx::HOVER_MS)],
-            hover_next: 0,
             popup: Slot::new("fx-popup", fx::POPUP_MS),
             last: None,
             list_since: None,
             reader_since: None,
             last_menu: None,
+            menu_at: None,
+            menu_leaving: None,
             list_skel: None,
             reader_skel: None,
             tab_ul: None,
@@ -249,8 +255,7 @@ impl Shell {
             ids: h.finish(),
             scroll: s.finish(),
             reader: (match self.reader.shown { rp::Shown::Empty => 0, rp::Shown::Loading => 1, rp::Shown::Ready => 2, rp::Shown::Failed(_) => 3, rp::Shown::Many(_) => 4 }, self.reader.guard.current().map(String::from)),
-            hover: self.hover,
-            overlay: (pops.modal || self.cal_modal(), pops.field_menu, pops.menu.is_some()),
+            overlay: (pops.modal || self.cal_modal(), pops.field_menu, pops.menu.is_some() && self.menu.is_none()),
             selbar: self.list_shown() && self.selection_bar(),
             head_of: (self.open.clone(), self.searching.clone()),
         }
@@ -439,16 +444,8 @@ impl Shell {
         if self.view == RailItem::Admin {
             if let Some(r) = self.admin.page.as_mut().and_then(|pg| pg.tip_fade()) { self.fx.popup.begin(cx.anim(), p, r); }
         }
-        let menu_now = self.popups().menu;
+        let menu_now = self.popups().menu.filter(|_| self.menu.is_none());
         let menu_before = std::mem::replace(&mut self.fx.last_menu, menu_now);
-        // a menu that moved to another place in one go (a right click on another row while one
-        // was open): the old one fades out where it was as the new one fades in
-        if let (Some(a), Some(b)) = (menu_before, menu_now) {
-            if a != b && last.overlay == keys.overlay && !keys.overlay.0 && !keys.overlay.1 {
-                let over_page = self.over_live_page(fx::union(a, b)) || self.over_card_page(fx::union(a, b));
-                if !over_page { self.fx.popup.begin(cx.anim(), p, inflate(fx::union(a, b), 14.0)); }
-            }
-        }
         if last == keys { return; }
         let (list_shown, reader_shown) = (self.list_shown(), self.reader_shown());
         let (w, h) = cx.size();
@@ -477,8 +474,8 @@ impl Shell {
             if over_page { self.fx.popup.cancel(cx.anim()); } else { self.fx.popup.begin(cx.anim(), p, r); }
         }
         if swapped || scrolled {
-            // scrolled pixels are new ones too: a running blend would ghost the old rows over them
-            for s in self.fx.hover.iter_mut() { s.cancel(cx.anim()); }
+            // the content moved under the pointer: its hovers change at once, as it did
+            crate::ui::kit::snap();
         }
         if moved || last.head_of != keys.head_of {
             // another folder or search names its head with its rows, in one frame
@@ -488,15 +485,6 @@ impl Shell {
         // the head swaps to the selection bar (and back) in place, at its own height
         if list_shown && last.selbar != keys.selbar && last.head_of == keys.head_of {
             self.fx.head.begin(cx.anim(), p, Rect::new(f.list.x, f.list.y, f.list.w, self.m.pane_head));
-        }
-        if last.hover != keys.hover && !swapped && !scrolled {
-            for t in [last.hover, keys.hover].into_iter().flatten() {
-                if matches!(t, Target::Title | Target::SideGrip | Target::ListGrip | Target::Part(_) | Target::Sign(_) | Target::Comp(_) | Target::Head) { continue; }
-                let Some(r) = self.target_rect(cx, t) else { continue };
-                let i = self.fx.hover_next;
-                self.fx.hover_next = (i + 1) % 2;
-                self.fx.hover[i].begin(cx.anim(), p, inflate(r, 1.0));
-            }
         }
     }
 
@@ -517,7 +505,7 @@ impl Shell {
     }
 
     /// A popup's fade (in or out) is running (`web_before_draw` keeps the pages parked under it).
-    pub(super) fn popup_fading(&self) -> bool { self.fx.popup.running() }
+    pub(super) fn popup_fading(&self) -> bool { self.fx.popup.running() || self.fx.menu_leaving.is_some() }
 
     /// The skeletons' phase: the pulse sampled every `PULSE_MS` (about 20 frames a second, a slow
     /// breath needs no more), the next sample asked for as a wake-up, not as a continuous
@@ -535,15 +523,6 @@ impl Shell {
     /// After the content is drawn (and before anything over it): the list head's blend.
     pub(super) fn motion_content(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         if let Some(r) = self.fx.head.finish(cx.anim(), p) { cx.animating(r); }
-    }
-
-    /// After the rail, the sidebar and the content: the hover fades (a row of the tree, a rail
-    /// button, a title button sit outside the content, so they finish here every frame).
-    pub(super) fn motion_hover(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
-        let anim = cx.anim();
-        let [h0, h1] = &mut self.fx.hover;
-        let run: Vec<Rect> = [h0, h1].into_iter().filter_map(|s| s.finish(anim, p)).collect();
-        for r in run { cx.animating(r); }
     }
 
     /// The end of the frame, popups and toasts drawn: the popup blend, and what keeps the skeleton

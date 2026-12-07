@@ -261,6 +261,40 @@ impl WinMenu {
         }
     }
 
+    /// [`Self::draw`] at presence `t` (0 gone, 1 there), with the kit's motion: the menu drops
+    /// into place and fades from the pixels under it this frame, its rows' hover fades, a
+    /// submenu slides in from its side (`kit::menu`). At 1 and at rest it is `draw`'s pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_motion(&mut self, p: &mut Painter, pal: &Palette, area: Rect, look: Look, high_contrast: bool, t: f32, k: u64) {
+        self.place(p, area, look, high_contrast);
+        match self {
+            WinMenu::Flat(m) => crate::ui::kit::menu::draw_open(p, pal, area, m, t, k),
+            WinMenu::Tree(c, _) => {
+                let b = c.presence_bounds();
+                crate::ui::kit::with_anim(b, |a| c.draw_animated(p, pal, area, t, a, mdshared_ui::anim::Id::new(k)));
+            }
+        }
+    }
+
+    /// Everything the menu touches as it comes and goes, as last placed.
+    pub fn presence_bounds(&self) -> Rect {
+        match self {
+            WinMenu::Flat(m) => m.presence_bounds(),
+            WinMenu::Tree(c, _) => c.presence_bounds(),
+        }
+    }
+
+    /// The first level's rectangle, as last placed.
+    pub fn root_rect(&self) -> Rect { self.root().rect() }
+
+    /// A copy of every open level as last placed: what plays the menu's exit once it closed.
+    pub fn levels(&self) -> Vec<Menu<Pick>> {
+        match self {
+            WinMenu::Flat(m) => vec![m.clone()],
+            WinMenu::Tree(c, _) => (0..c.depth()).filter_map(|k| c.menu(k)).cloned().collect(),
+        }
+    }
+
     /// Every open level in `look`, placed inside `area` as [`Self::draw`] places it, without
     /// drawing: [`Self::bounds`] is then where the menu is drawn. The window's motion reads the
     /// bounds before the frame draws (the fade-in of a menu that just opened is of its own

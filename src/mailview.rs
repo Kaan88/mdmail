@@ -277,6 +277,17 @@ pub fn reader_bg() -> String {
     if crate::DARK.with(|d| d.get()) { conv_bg().unwrap_or_else(|| "#202020".into()) } else { light_page() }
 }
 
+/// The CSS that draws a message page's scrollbar as the window draws its own (`kit::scroll`):
+/// no arrow buttons, a 12 px strip, a 3 px thumb 3 px in from the edge at rest and an 8 px one
+/// under the pointer, in the palette's thumb colour. The window's bar fades between the two; the
+/// page's changes at once. (No `scrollbar-width` or `scrollbar-color`: Chromium ignores the
+/// `::-webkit-scrollbar` rules on a page that sets either.)
+pub fn scrollbar_css(dark: bool) -> String {
+    let pal = if dark { mdshared_ui::theme::DARK } else { mdshared_ui::theme::LIGHT };
+    let [r, g, b] = pal.thumb;
+    format!("::-webkit-scrollbar{{width:12px;height:12px;background:transparent}}::-webkit-scrollbar-button{{display:none;width:0;height:0}}::-webkit-scrollbar-corner{{background:transparent}}::-webkit-scrollbar-track{{background:transparent}}::-webkit-scrollbar-thumb{{background-color:rgba({r},{g},{b},.55);background-clip:padding-box;border:solid transparent;border-width:0 3px 0 6px;border-radius:6px;min-height:28px}}::-webkit-scrollbar-thumb:horizontal{{border-width:6px 0 3px 0;min-width:28px}}::-webkit-scrollbar-thumb:hover,::-webkit-scrollbar-thumb:active{{background-color:rgba({r},{g},{b},.85);border-width:0 3px 0 1px}}::-webkit-scrollbar-thumb:horizontal:hover,::-webkit-scrollbar-thumb:horizontal:active{{border-width:1px 0 3px 0}}")
+}
+
 /// Chromium (WebView2) resolves the host names of a page's links ahead of a click unless the page
 /// turns it off; the shell and every message or file page do (main.rs csp_with).
 pub const NO_DNS_PREFETCH: &str = "<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">";

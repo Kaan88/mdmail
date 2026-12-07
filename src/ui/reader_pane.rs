@@ -1248,12 +1248,12 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
         let ink = if enabled { pal.text } else { pal.faint };
         if *t == Tool::ReplyAll {
             let (main, chev) = reply_halves(*r);
-            if hover == Some(*t) { p.rbox(main, m.radius, pal.hover); }
-            if menu_hover { p.rbox(chev, m.radius, pal.hover); }
+            super::kit::fill(p, super::kit::key(("tool", format!("{t:?}"))), main, m.radius, pal.hover, pal.hover, super::kit::Ix::hover(hover == Some(*t)));
+            super::kit::fill(p, super::kit::key("tool-reply-menu"), chev, m.radius, pal.hover, pal.hover, super::kit::Ix::hover(menu_hover));
             p.icon(t.icon(), m.icon, main.cx(), main.cy(), ink);
             continue;
         }
-        if enabled && hover == Some(*t) { p.rbox(*r, m.radius, pal.hover); }
+        super::kit::fill(p, super::kit::key(("tool", format!("{t:?}"))), *r, m.radius, pal.hover, pal.hover, super::kit::Ix::hover(enabled && hover == Some(*t)));
         // a rule between the groups: before Archive and before Move
         if matches!(t, Tool::Archive | Tool::Move) && tools.iter().any(|(o, q)| *o != *t && q.right() < r.x && q.right() + 20.0 > r.x) {
             p.fill(Rect::new(r.x - 7.0, r.cy() - 14.0, 1.0, 28.0), pal.line);
