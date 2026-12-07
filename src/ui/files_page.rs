@@ -1290,10 +1290,11 @@ impl Page {
             let c1 = cell(&self.table, rr, 1);
             let (icon, tint) = row_icon(row, &fs, pal);
             // "Show file icons" off: the name starts where the icon did
-            let lead = if fs.show_icons { 16.0 + 8.0 } else { 0.0 };
-            if fs.show_icons && (!fs.show_thumbnails || !draw_thumb(&mut self.thumbs, p, &row.id, Rect::new(c1.x + 9.0, cy - 9.0, 18.0, 18.0))) {
+            let thumb = fs.show_thumbnails && draw_thumb(&mut self.thumbs, p, &row.id, Rect::new(c1.x + 9.0, cy - 9.0, 18.0, 18.0));
+            if fs.show_icons && !thumb {
                 p.icon(icon, 16.0, c1.x + 10.0 + 8.0, cy, tint);
             }
+            let lead = if fs.show_icons || thumb { 16.0 + 8.0 } else { 0.0 };
             let tc = if row.cut { pal.faint } else { pal.text };
             p.text(Face::Ui, text, c1.x + 10.0 + lead, cy - 1.0, &row.name, tc, (c1.w - 10.0 - lead - 10.0).max(0.0));
             let c2 = cell(&self.table, rr, 2);

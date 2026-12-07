@@ -12,7 +12,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Files: the Details panel now stays open or closed the way you left it.
 - The gear button in the assistant now goes straight to the AI settings instead of opening a menu that repeated what the header already offers (service and effort).
 - Rules are now called Filters everywhere (Settings page, buttons, messages); searching for "rules" still finds them. The Filters list now reads the server again when you come back to the window, so a filter changed elsewhere shows without reopening Settings.
-- Replying to or forwarding a message from another signed-in account in the unified view now switches to that account first and writes the answer from its address, instead of using the account that was open.
+- Replying to or forwarding a message from another signed-in account in the unified view (All Mail) now switches to that account and opens the reply from its address, instead of using the account that was open; an open message is parked first.
 - The search Filters panel now opens under its button with its right edge level with the button, stays inside the window, and is tall enough that Cancel and Search are no longer cut off at its bottom edge.
 - A toast, a Settings switch or a hover over a row in Calendar, Contacts or Files now redraws only the part of the window that changes, and typing in the command palette or moving in the shortcuts sheet only that card, so large windows keep up and the screen no longer flickers on big monitors.
 - On Windows, the sidebar and title text no longer look smeared when mdmail's theme and Windows' app mode differ (for example a light theme with Windows in dark mode): the window frame now follows mdmail's theme, not Windows'.

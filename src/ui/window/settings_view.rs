@@ -305,11 +305,30 @@ impl Shell {
     /// server's own admin shows without reopening Settings). Not while a filter is being edited.
     pub(super) fn settings_filters_refresh(&mut self) {
         if self.view != RailItem::Settings { return; }
-        let Some(page) = self.settings_page.as_ref().filter(|p| p.tab_id() == "rules" && p.server_ready) else { return };
-        let editing = page.srv.as_ref().is_some_and(|c| c.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some());
-        if editing { return; }
-        self.settings_server_tab.clear();
-        self.settings_server_load();
+        let Session::Live { client, .. } = &self.session else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && p.server_ready) else { return };
+        // not under typed text, an open editor, or more often than once a minute
+        if page.busy_typing() || page.refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
+        let Some(srv) = page.srv.clone() else { return };
+        if srv.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some() { return; }
+        page.refreshed = Some(std::time::Instant::now());
+        let (c, parts) = (client.clone(), sp::server_parts("rules"));
+        server_queue(Box::new(move || {
+            let was = srv.lock().unwrap_or_else(|e| e.into_inner()).filters_loaded;
+            let ok = load_parts(&parts, &c, &srv);
+            if !ok {
+                // a failed background read leaves a working page as it was
+                let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
+                k.filters_loaded = was;
+                k.error.clear();
+                return;
+            }
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && !p.busy_typing()) { p.load(); }
+                cx.request_redraw_all();
+            });
+        }));
     }
 
     /// A server-backed page shown for the first time since it opened: its data is read on a

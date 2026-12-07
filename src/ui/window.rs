@@ -916,6 +916,7 @@ impl Shell {
     fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
         self.switching = false;
         self.switch_status.clear();
+        self.answer_then = None;
         self.switch_then.take()
     }
 
@@ -1408,16 +1409,16 @@ impl Shell {
     }
 
     fn commit_account_view(&mut self, cx: &mut Cx<'_, Msg>, session: app::Session, load: mail::MailboxLoad, saved: Vec<crate::oauth::SavedLogin>) {
+        let answer = self.answer_then.take();
         let then = self.finish_account_transition();
         self.account_left(cx);
         self.settings_page = None;
         let login = session.login.key.clone();
         self.session_up(cx, session, load, saved);
-        if let Some(message) = then {
-            let answer = self.answer_then.take().filter(|(id, _)| *id == message.id);
-            self.open_here(cx, message, true);
-            if let Some((id, kind)) = answer { self.card_answer_id(cx, kind, &id); }
-        }
+        if let Some(message) = then { self.open_here(cx, message, true); }
+        // the answer of another login's message: its body is fetched and the composer opens, with
+        // the message itself left unopened (opening it would take the focus from the composer)
+        if let Some((id, kind)) = answer { self.card_answer_id(cx, kind, &id); }
         self.show_restored_editors(cx, &login);
     }
 

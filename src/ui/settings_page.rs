@@ -300,7 +300,7 @@ pub fn tab_icon(id: &str) -> &'static str {
 /// for (Filters were Rules).
 pub fn page_matches(label: &str, q: &str) -> bool {
     let label = label.to_lowercase();
-    label.contains(q) || (label.contains("filters") && "rules".contains(q) && q.len() > 1)
+    label.contains(q) || (label.contains("filters") && q.len() > 1 && "rules".starts_with(q))
 }
 
 /// The rows of a page that match `q` (lower case), each with the section it is in; all of
@@ -432,6 +432,8 @@ pub struct Page {
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
     deferred: Vec<Act>,
+    /// When the Filters list was last read again on its own (`settings_filters_refresh`).
+    pub(super) refreshed: Option<std::time::Instant>,
     pub ai_form: Option<crate::assistant::config::Settings>,
     pub ai_check: Option<(String, crate::assistant::sse::Cancel, std::sync::Arc<()>)>,
     pub(super) ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
@@ -449,7 +451,7 @@ impl Page {
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
+            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![], refreshed: None,
             ai_form: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -907,6 +909,12 @@ impl Page {
     fn flush_deferred(&mut self) {
         let a = self.flush();
         if !matches!(a, Act::None | Act::Redraw) { self.deferred.push(a); }
+    }
+
+    /// Text typed on the page that is not saved yet, or a text row or script being edited: a
+    /// background read must not rebuild the rows under it.
+    pub fn busy_typing(&self) -> bool {
+        self.pending.is_some() || self.lines.is_some() || !self.deferred.is_empty() || self.form.focused_text_id().is_some() || self.find_focus
     }
 
     /// What the page did that the window has not handled yet.
