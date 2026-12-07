@@ -546,7 +546,7 @@ impl Shell {
         let covered = !self.rx.web_cover.is_empty();
         if covered && !self.rx.open_last && !self.popup_fading() { cx.request_redraw_all(); }
         // the conversation's card pages first (they tell the open message's page how it scrolls)
-        let shown = !self.account_transition_active() && self.reader_shown() && self.view == RailItem::Mail;
+        let shown = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
         self.place_card_webs(cx, shown);
         // Delays scheduled from the rendered viewport need to wake even on idle frames.
         self.apply_timers(cx);

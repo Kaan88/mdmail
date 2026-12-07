@@ -256,6 +256,11 @@ pub struct Shell {
     /// message to open once it lands.
     switching: bool,
     switch_status: String,
+    /// The status line is the switch's own line (pinned: no toast time, cleared when it ends).
+    switch_line: bool,
+    /// The Esc hint is on the line (a slow switch), and when the switch began (None: no hint wanted).
+    switch_hint: bool,
+    switch_since: Option<std::time::Instant>,
     switch_then: Option<crate::notify::MailRef>,
     /// A reply or forward of another login's message waits for that login to come up (`composing::answer_in_owner_login`).
     answer_then: Option<(String, super::actions::Kind)>,
@@ -508,6 +513,9 @@ impl Shell {
             old_signins: false,
             switching: false,
             switch_status: String::new(),
+            switch_line: false,
+            switch_hint: false,
+            switch_since: None,
             switch_then: None,
             answer_then: None,
             active: 0,
@@ -883,10 +891,40 @@ impl Shell {
         self.pressed = None;
         self.switching = true;
         // no progress window: the old view stays, input is blocked, and the status line says why
-        self.status = status.clone().as_info();
         self.switch_status = status;
+        self.switch_hint = false;
+        self.switch_since = Some(std::time::Instant::now());
+        self.set_switch_line();
         cx.request_redraw_all();
         Some(app::new_attempt())
+    }
+
+    /// What the switch says: its status, and after a moment how to cancel.
+    fn switch_text(&self) -> String {
+        if self.switch_hint { format!("{} Press Esc to cancel.", self.switch_status) } else { self.switch_status.clone() }
+    }
+
+    /// Puts the switch's line on the status line (pinned while the switch lasts).
+    fn set_switch_line(&mut self) {
+        self.status = self.switch_text().as_info();
+        self.switch_line = true;
+    }
+
+    /// The switch's line is the one on the status line now.
+    fn switch_line_shown(&self) -> bool {
+        self.switching && self.switch_line && self.status.text() == self.switch_text()
+    }
+
+    /// After 2 s the switch's line says how to cancel; returns the wait still to come.
+    pub(super) fn switch_hint_due(&mut self) -> Option<Duration> {
+        let since = self.switch_since?;
+        if !self.switching || self.switch_hint { return None; }
+        let wait = Duration::from_secs(2).saturating_sub(since.elapsed());
+        if !wait.is_zero() { return Some(wait); }
+        let shown = self.switch_line_shown();
+        self.switch_hint = true;
+        if shown { self.set_switch_line(); }
+        None
     }
 
     fn account_transition_active(&self) -> bool { self.switching || self.signing_out }
@@ -931,8 +969,11 @@ impl Shell {
     }
 
     fn finish_account_transition(&mut self) -> Option<crate::notify::MailRef> {
-        if self.switching && self.status.text() == self.switch_status { self.status.clear(); }
+        if self.switch_line_shown() { self.status.clear(); }
         self.switching = false;
+        self.switch_line = false;
+        self.switch_hint = false;
+        self.switch_since = None;
         self.switch_status.clear();
         self.answer_then = None;
         self.switch_then.take()
@@ -941,7 +982,11 @@ impl Shell {
     fn cancel_account_transition(&mut self, cx: &mut Cx<'_, Msg>) {
         if !self.switching { return; }
         if !app::cancel_pending() {
+            let shown = self.switch_line_shown();
             self.switch_status = "Finishing account change…".into();
+            self.switch_hint = false;
+            self.switch_since = None;
+            if shown { self.set_switch_line(); }
             return cx.request_redraw_all();
         }
         self.finish_account_transition();
@@ -4671,8 +4716,8 @@ impl App for Shell {
         use mdshared_ui::a11y::{self, accesskit::Toggled};
         let root = tree.root();
         if self.account_transition_active() {
-            let title = if self.switching { self.switch_status.as_str() } else { self.status.text() };
-            tree.add(root, a11y::window(title, cx.scale(), Vec::new()));
+            let title = if self.switching { self.switch_text() } else { self.status.text().to_owned() };
+            tree.add(root, a11y::window(&title, cx.scale(), Vec::new()));
             return root;
         }
         let mut children = Vec::new();
@@ -4782,8 +4827,12 @@ impl App for Shell {
         if self.account_transition_active() {
             self.ai.native_input.take();
             // no window to click: Escape is the way out of a slow switch
+            // single sign-on's own Cancel (the form is the progress view there) works as it looks
+            let sso = self.switching && self.signin.sso_busy && self.signed_out();
             let cancel = match event {
-                Event::Key(ref key) => !key.repeat && matches!(key.name, Some(KeyName::Escape)),
+                Event::Key(ref key) => !key.repeat && (matches!(key.name, Some(KeyName::Escape))
+                    || sso && matches!(key.name, Some(KeyName::Enter | KeyName::Space)) && self.focus.focused() == Some(Fid::Sign(signin::Part::Cancel))),
+                Event::Release { x, y, button: Button::Left } => sso && self.signin.part_at(x, y) == Some(signin::Part::Cancel),
                 Event::Resize { .. } | Event::Scale(_) => { cx.request_redraw_all(); false }
                 _ => false,
             };

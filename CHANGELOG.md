@@ -7,7 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Switching accounts no longer flashes a "Switching to …" progress window with a Cancel button. The view stays as it was (not clickable) until the new account is ready, with the status line saying what is happening; Escape cancels a slow switch.
+- Switching accounts no longer flashes a "Switching to …" progress window with a Cancel button. The view stays as it was (not clickable) until the new account is ready, with the status line saying what is happening (it stays for the whole switch, and after 2 seconds adds "Press Esc to cancel"). Single sign-on keeps its own Cancel button.
 - Input methods (Japanese, Chinese, Korean and others) now work in every text box, not only search, the composer and sign-in: Calendar, Contacts, Files, Settings, the search filters, the schedule dialog, the sender override, the new-tag card, the command palette and the shortcuts filter. The candidate window opens at the box (at the caret in multi-line notes). Password boxes still never get one.
 - Reader: dragging a text selection past the top or bottom of a plain-text message or conversation now keeps scrolling and growing the selection while you hold the button; it stops when you let go or move back inside.
 - Scheduled send: a message open in the Scheduled folder now shows "Scheduled for <time>" with Cancel send (asks first, then the message goes back to Drafts), Edit (cancels the send and opens the message in the composer) and Reschedule (the schedule picker, then the release moves to the new time).

@@ -133,6 +133,7 @@ impl Shell {
     /// and asks for a wake when the next toast is due to go.
     pub(super) fn sync_toasts(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = Instant::now();
+        let hint_wait = self.switch_hint_due();
         let undo = self.undo_offered();
         let mail_undo = self.toasts.undo_next.take();
         // a toast that went (its time, its close button) takes its Undo link with it
@@ -154,11 +155,13 @@ impl Shell {
                 // the line was cleared (Escape): its toast goes; said again: the old one keeps its
                 // time, or goes when it had none
                 let err = self.status.is_problem();
+                // a switch's line stays for the whole switch, and has no close button
+                let pinned = self.switch_line_shown();
                 let next = (!self.status.is_empty()).then(|| {
                     let secs = crate::a11y::toast_secs(&settings::Settings::load().prefs);
-                    let until = if undo { None } else { toast_shows(secs, err).map(|d| now + d) };
+                    let until = if undo || pinned { None } else { toast_shows(secs, err).map(|d| now + d) };
                     // a toast with no end time can always be closed
-                    (self.status_toast(undo, err || (!undo && until.is_none())), until)
+                    (self.status_toast(undo, err || (!undo && !pinned && until.is_none())), until)
                 });
                 // a problem with no end time stays until it is closed (it has its close button): only
                 // an ordinary toast with no end time gives way to the next line
@@ -178,6 +181,8 @@ impl Shell {
         if let Some(at) = self.toasts.stack.deadline() {
             self.timers.arm_in(Timer::Toast, cx.now(), at.saturating_duration_since(now));
         }
+        // the Esc hint of a slow switch is due: the timer wakes this again
+        if let Some(wait) = hint_wait { self.timers.arm_in(Timer::Toast, cx.now(), wait); }
     }
 
     pub(super) fn offer_send_restore_retry(&mut self, submission: u64, error: &str) {

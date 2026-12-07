@@ -512,7 +512,7 @@ impl Shell {
         let covered = self.files_preview_covered(slot);
         if covered { self.files_capture_cover(cx, true); }
         if let Some(web) = &self.files.preview_web {
-            let use_web = !self.account_transition_active() && web.file_clear_ready() && self.files.preview.as_ref().is_some_and(|p| p.use_web);
+            let use_web = !self.signing_out && web.file_clear_ready() && self.files.preview.as_ref().is_some_and(|p| p.use_web);
             let mut place = webview::placement(slot, use_web, covered);
             // coming on screen: this frame's pixels under it first (`MailWeb::prime_show`), or the
             // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
