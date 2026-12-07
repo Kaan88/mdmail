@@ -1,10 +1,10 @@
-//! Motion that belongs to Settings, to a theme change and to the pages' own content (the contact,
-//! the Files folder or the Calendar date shown changing): the content pane cross-fading when
-//! another page is chosen, the dropdown menu's fade as it opens and goes, the whole window
-//! cross-fading when the theme changes colours, and the status line's presence. The timings and
-//! curves are `ui/fx.rs`'s (the same `Slot`s, `VIEW_MS`/`POPUP_MS`/`LIST_MS`), the knobs, the
-//! segments, the hover fills and the nav indicator are the toolkit's and `settings_page.rs`'s own
-//! (`Form::draw_animated`, `fluent::MOVE`). Reduced motion (the animator's policy) begins nothing.
+//! Motion that belongs to Settings and to a theme change: the dropdown menu's fade as it opens
+//! and goes, the content cross-fading when the theme changes colours, and the status line's
+//! presence. Another Settings page, another contact, Files folder or Calendar date is on screen in
+//! the first frame, with no blend (`design/MOTION.md`). The timings and curves are `ui/fx.rs`'s
+//! (the same `Slot`s, `THEME_MS`/`POPUP_MS`), the knobs, the segments, the hover fills and the
+//! nav indicator are the toolkit's and `settings_page.rs`'s own (`Form::draw_animated`,
+//! `fluent::MOVE`). Reduced motion (the animator's policy) begins nothing.
 use super::*;
 use crate::ui::fx::{self, Slot};
 
@@ -12,15 +12,10 @@ use crate::ui::fx::{self, Slot};
 pub(super) const SETTINGS_GROUP: &str = "settings";
 
 pub(super) struct SettingsFx {
-    /// The content pane, when another page is chosen.
-    page: Slot,
     /// The page body, while a dropdown's menu opens or goes.
     menu: Slot,
     /// The content region, when the theme's colours change (not the frosted title row, rail and side pane: their Mica key changes with the theme, so a snapshot of them would go black; they follow the backdrop's own switch).
     theme: Slot,
-    /// A page's content, when what it shows changes (another contact, folder, date).
-    content: Slot,
-    content_key: Option<(RailItem, u64)>,
     /// The view shown and how far its pages are scrolled, as of the last frame.
     scroll: Option<(RailItem, bool, f32, f32)>,
     tab: Option<String>,
@@ -31,11 +26,8 @@ pub(super) struct SettingsFx {
 impl SettingsFx {
     pub(super) fn new() -> SettingsFx {
         SettingsFx {
-            page: Slot::new("fx-settings-page", fx::LIST_MS),
             menu: Slot::new("fx-settings-menu", fx::POPUP_MS),
-            theme: Slot::new("fx-theme", fx::VIEW_MS),
-            content: Slot::new("fx-page-content", fx::LIST_MS),
-            content_key: None,
+            theme: Slot::new("fx-theme", fx::THEME_MS),
             scroll: None,
             tab: None,
             menu_open: false,
@@ -65,9 +57,8 @@ impl Shell {
         let scrolled = was.is_some_and(|w| (w.0, w.1) != (now.0, now.1) || (w.2, w.3) != now.2);
         if scrolled {
             let anim = cx.anim();
-            for s in [&mut self.sfx.page, &mut self.sfx.menu, &mut self.sfx.content] { s.cancel(anim); }
+            self.sfx.menu.cancel(anim);
         }
-        self.content_motion_begin(cx, p, f, scrolled);
         let (tab, open) = match self.settings_page.as_ref().filter(|_| on) {
             Some(page) => (Some(page.tab_id().to_string()), page.dropdown_open()),
             None => (None, false),
@@ -75,12 +66,12 @@ impl Shell {
         let was_tab = std::mem::replace(&mut self.sfx.tab, tab.clone());
         let was_open = std::mem::replace(&mut self.sfx.menu_open, open);
         let anim = cx.anim();
-        // a page replacing a page; the view changing to or from Settings has the view fade
-        if let (Some(a), Some(b)) = (was_tab, tab.as_ref()) {
-            if a != *b && !scrolled { self.sfx.page.begin(anim, p, f.content); }
-        }
-        if on && was_open != open && !scrolled && !self.sfx.page.running() {
+        // a page replacing a page closes its dropdown with it: the new page swaps in, no menu fade
+        let page_changed = was_tab.is_some() && tab.is_some() && was_tab != tab;
+        if on && was_open != open && !scrolled && !page_changed {
             self.sfx.menu.begin(anim, p, f.content);
+        } else if page_changed {
+            self.sfx.menu.cancel(anim);
         }
     }
 
@@ -96,45 +87,9 @@ impl Shell {
         }
     }
 
-    /// What Contacts, Files and the Calendar show, as far as a change of it is a motion: the
-    /// selected contact and its editor, the Files folder and layout, the Calendar's date. A change
-    /// of the screen itself (or a load, which has its skeleton) begins nothing here.
-    fn content_key(&self) -> Option<(RailItem, u64)> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        match self.view {
-            RailItem::Contacts => {
-                let c = self.contacts.page.as_ref().filter(|c| !c.loading && c.skel.is_none())?;
-                (&c.sel, &c.group, match c.mode { crate::ui::contacts_page::Mode::View => 0u8, crate::ui::contacts_page::Mode::Edit(_) => 1, crate::ui::contacts_page::Mode::Import(_) => 2 }).hash(&mut h);
-            }
-            RailItem::Files => {
-                let c = self.files.page.as_ref().filter(|c| !c.pick && !c.loading && c.skel.is_none())?;
-                (&c.cwd, c.grid, c.details).hash(&mut h);
-            }
-            RailItem::Calendar => {
-                let c = self.cal.page.as_ref().filter(|c| !c.loading && c.skel.is_none())?;
-                c.anchor.hash(&mut h);
-            }
-            _ => return None,
-        }
-        Some((self.view, h.finish()))
-    }
-
-    /// `scrolled`: the view's scroll moved this frame (a selection that revealed itself): the old
-    /// pixels are one scroll off, so no blend begins.
-    fn content_motion_begin(&mut self, cx: &mut Cx<'_, Msg>, p: &Painter, f: &Frame, scrolled: bool) {
-        let key = self.content_key();
-        let was = std::mem::replace(&mut self.sfx.content_key, key);
-        if let (Some(a), Some(b)) = (was, key) {
-            if a.0 == b.0 && a.1 != b.1 && !scrolled { self.sfx.content.begin(cx.anim(), p, f.content); }
-        }
-    }
-
-    /// After the content (with the other blends): the page and the menu.
+    /// After the content (with the other blends): the dropdown menu's.
     pub(super) fn settings_motion_content(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
-        let anim = cx.anim();
-        let run: Vec<Rect> = [&mut self.sfx.page, &mut self.sfx.menu, &mut self.sfx.content].into_iter().filter_map(|s| s.finish(anim, p)).collect();
-        for r in run { cx.animating(r); }
+        if let Some(r) = self.sfx.menu.finish(cx.anim(), p) { cx.animating(r); }
     }
 
     /// The end of the frame, over everything: the theme's blend.

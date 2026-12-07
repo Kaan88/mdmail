@@ -7,7 +7,7 @@
 //! (a slow pulse of their fill, `Pulse`); the caller asks the animator for the phase, so a window
 //! whose motion is reduced shows them still, and the drawing asks for nothing when no skeleton
 //! shows. A skeleton only shows once a load has taken [`SHOW_AFTER`]: a fast load (or a cached
-//! page) is never seen as a skeleton, and the rows then arrive on the toolkit's cross-fade.
+//! page) is never seen as a skeleton, and the rows then arrive in one frame.
 use super::metrics::{Colours, Metrics};
 use mdshared_ui::anim::Periodic;
 use super::states::mix;

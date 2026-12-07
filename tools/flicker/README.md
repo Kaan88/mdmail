@@ -33,6 +33,12 @@ excursions too.
 page open (the reader's, a conversation card's, a Files preview), each switch its own recording
 (`<surface>-to-dark-K`, `-to-light-K`, `FLICKER_TRIALS`, default 6).
 
+`swap` (fx-content-swap) switches a folder, a message, a view and a Settings page, and Mail, Calendar, Mail in quick succession,
+each step marked; `swap_measure.py OUT/<theme>/swap` tabulates per step the frames drawn, the frames that changed over
+0.5 % of the window, the first frame's delay and the **mixed frames** (neither the picture before nor the one the step
+settled on: a cross-fade makes one per frame, a one-frame swap none), and the idle tail's frames. `FLICKER_SIZE="3200 1300"`
+sets the window size (default `1280 800`).
+
 `MDMAIL_FLICKER_NO_PRIME=1` (automation runs only) turns off `MailWeb::prime`/`prime_show`, for
 the before/after of the pages' park and show.
 

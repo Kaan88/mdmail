@@ -160,7 +160,7 @@ class Run:
         self.app = mockshot.App(Path(exe), out, port, "flicker", demo)
         self.s = self.app.send
         self.s("sleep 1.5")
-        self.s("resize 1280 800")
+        self.s("resize " + os.environ.get("FLICKER_SIZE", "1280 800"))
         self.s(f"theme {theme}")
         self.s("sleep 0.6")
         hwnd = None
@@ -464,6 +464,37 @@ def case_list(r):
     r.record("reader-switch", switch)
 
 
+def case_swap(r):
+    """Content swaps (L1, fx-content-swap): a folder, a message, a view and a Settings page
+    each change on one input; every step is marked (`rec mark step-N what`) for swap_measure.py."""
+    n = [0]
+    def step(what, cmd, wait=1.0):
+        n[0] += 1
+        r.s(f"rec mark step-{n[0]} {what}")
+        r.s(cmd)
+        time.sleep(wait)
+    def swaps():
+        time.sleep(0.5)
+        step("folder-sent", "folder a0-sent")
+        step("folder-inbox", "folder a0-inbox")
+        step("message-1", "open 1")
+        step("message-2", "open 2")
+        step("view-calendar", "cal open")
+        step("view-mail", "click 26 60")
+        step("view-settings", "settings open")
+        step("settings-page-1", "settings tab accessibility")
+        step("settings-page-2", "settings tab general")
+        step("view-mail-2", "click 26 60")
+        n[0] += 1
+        r.s(f"rec mark step-{n[0]} rapid-mail-cal-mail")
+        r.s("click 26 60"); time.sleep(0.04)
+        r.s("cal open"); time.sleep(0.04)
+        r.s("click 26 60"); time.sleep(1.0)
+        r.s("rec mark idle-start")
+        time.sleep(2.5)
+    r.record("swap", swaps)
+
+
 def case_overlays(r):
     def account_menu():
         r.s("menu"); time.sleep(0.7)
@@ -534,6 +565,7 @@ CASES = {
     "theme-card": ("mockups-html", case_theme_card),
     "theme-files": ("mockups-html", case_theme_files),
     "list": ("mockups-html", case_list),
+    "swap": ("mockups-html", case_swap),
     "overlays": ("mockups-html", case_overlays),
 }
 
