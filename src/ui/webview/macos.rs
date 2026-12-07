@@ -185,9 +185,10 @@ impl MailWeb {
         // A mail view draws no background of its own (wry turns WKWebView's drawsBackground off
         // when given a colour): until the shell has drawn, the reader colour the window paints
         // under the slot shows, never white (R4), and it follows a theme change by itself. The
-        // file view keeps WebKit's own (PDFKit draws its own backdrop).
-        let builder = WebViewBuilder::new();
-        let builder = if is_file { builder } else { builder.with_background_color(super::rgba_of(&crate::mailview::reader_bg())) };
+        // file view is transparent the same way: the stage colour the window paints for the kind
+        // of file shows until the document draws (R5), never WebKit's white over a dark stage.
+        let initial_bg = if is_file { super::file_stage_bg(pdf).to_string() } else { crate::mailview::reader_bg() };
+        let builder = WebViewBuilder::new().with_background_color(super::rgba_of(&initial_bg));
         let builder = builder
             // Cocoa has no private path option for WKWebsiteDataStore. Use one
             // nonpersistent store per view. Dropping a view drops its website data.

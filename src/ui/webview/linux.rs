@@ -161,7 +161,7 @@ impl MailWeb {
             ..Input::default()
         });
         // until the page has drawn, WebKitGTK shows this (white otherwise: R4, R5)
-        let initial_bg = if file_kind.is_some() { super::FILE_STAGE_BG.to_string() } else { crate::mailview::reader_bg() };
+        let initial_bg = if let Some(pdf) = file_kind { super::file_stage_bg(pdf).to_string() } else { crate::mailview::reader_bg() };
         let builder = WebViewBuilder::new()
             .with_incognito(true)
             .with_visible(false)

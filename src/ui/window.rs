@@ -2265,12 +2265,17 @@ impl Shell {
         let colours = Self::colours_for(&self.theme, self.system_dark);
         self.apply_shape();
         cx.request_redraw_all();
+        // the same colours asked for again while they wait for the page: the hold goes on
+        if self.rx.theme_hold.as_ref().is_some_and(|(c, d)| c.pal == colours.pal && *d == dark) { return; }
         // a second switch before the first settled: the newest colours win
         let held = self.rx.theme_hold.take().is_some();
         if colours.pal == self.col.pal && !held { return; }
         let page_changed = crate::mailview::set_light_page(&light_page_hex(&colours));
         let mut hold = false;
-        if crate::set_dark(dark) || page_changed {
+        let page_restyled = crate::set_dark(dark) || page_changed;
+        // only the window's colours changed (an accent) while a page still restyles: wait for it too
+        if held && !page_restyled && colours.pal != self.col.pal { hold = true; }
+        if page_restyled {
             // the page carries the theme's colours (main.rs page): the open message is shown
             // again in the new ones where it was scrolled to, an empty view takes the new page colour
             let bg = crate::mailview::reader_bg();
@@ -3459,7 +3464,8 @@ impl Shell {
                 self.theme = rest.into();
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
-                format!("dark {}", self.dark())
+                // the theme asked for, also while the window waits for the page (`theme_hold`)
+                format!("dark {}", self.rx.theme_hold.as_ref().map_or(self.dark(), |(c, _)| c.pal.dark))
             }
             "theme" => "usage: theme light|dark|system|warm|cool".into(),
             "hover" | "click" | "rclick" | "down" | "up" => match (num(args.next()), num(args.next())) {

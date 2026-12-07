@@ -298,10 +298,14 @@ pub fn frame_navigation_allowed(url: &str) -> bool {
     matches!(url.trim().to_ascii_lowercase().as_str(), "about:srcdoc" | "about:blank")
 }
 
-/// The colour under the Files preview's page (the preview is always drawn dark): the host fills
-/// the slot with it and the view's own background is it, so nothing light shows before the
-/// document has drawn (R5).
-pub const FILE_STAGE_BG: &str = "#1c1c1c";
+/// The colour under the Files preview's page until the document has drawn: the host fills the
+/// slot with it and the view's own background is it (R5). A page draws on `mailview::FILE_BG`
+/// (white); WebView2's PDF viewer draws a #e6e6e6 frame first (then its own dark backdrop under
+/// the white pages), so a PDF waits on that colour and its first frame is no flash.
+pub const PDF_STAGE_BG: &str = "#e6e6e6";
+
+/// `PDF_STAGE_BG` for a PDF, the page's own white for a document.
+pub fn file_stage_bg(pdf: bool) -> &'static str { if pdf { PDF_STAGE_BG } else { crate::mailview::FILE_BG } }
 
 /// `#rrggbb` (a page colour, `mailview::reader_bg`) as RGB; a mid dark grey for anything else.
 pub fn rgb_of(hex: &str) -> [u8; 3] {
@@ -781,7 +785,7 @@ mod imp {
             let ipc_show = card_show.clone();
             let key_show = card_show.clone();
             let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
-            let initial_bg = if file.is_some() { super::FILE_STAGE_BG.to_string() } else { crate::mailview::reader_bg() };
+            let initial_bg = if file.is_some() { super::PDF_STAGE_BG.to_string() } else { crate::mailview::reader_bg() };
             let builder = WebViewBuilder::new_with_web_context(&mut ctx);
             let builder = if let Some(content) = file.clone() {
                 builder.with_https_scheme(true).with_custom_protocol("mdmail-file".into(), move |_, req| file_response(&content, req))
@@ -1240,7 +1244,8 @@ mod tests {
     fn a_page_colour_reads_as_the_views_background() {
         assert_eq!(rgb_of("#202020"), [0x20, 0x20, 0x20]);
         assert_eq!(rgb_of("#FBFBFB"), [0xfb, 0xfb, 0xfb]);
-        assert_eq!(rgb_of(FILE_STAGE_BG), [0x1c, 0x1c, 0x1c]);
+        assert_eq!(rgb_of(file_stage_bg(true)), [0xe6, 0xe6, 0xe6]);
+        assert_eq!(rgb_of(file_stage_bg(false)), [0xff, 0xff, 0xff]);
         // never white for something unexpected: a dark grey
         assert_eq!(rgb_of("rgb(1,2,3)"), [32, 32, 32]);
         assert_eq!(rgb_of("#12"), [32, 32, 32]);

@@ -115,11 +115,11 @@ impl FilePreview {
                 self.text_draw_us = start.elapsed().as_micros();
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
-            Some(Shown::Pdf(_) | Shown::Doc { .. }) if self.use_web => {
-                // the stage colour, the view's own background too (`webview::FILE_STAGE_BG`): the
-                // view shows it until the document has drawn, so nothing light flashes (R5)
-                p.fill(body, crate::ui::webview::rgb_of(crate::ui::webview::FILE_STAGE_BG));
-                p.text_center(Face::Ui, 14.0, body, "Loading preview…", pal.muted);
+            Some(shown @ (Shown::Pdf(_) | Shown::Doc { .. })) if self.use_web => {
+                // the stage colour, the view's own background too (`webview::file_stage_bg`): the
+                // view shows it until the document has drawn, the colour that document starts in (R5)
+                p.fill(body, crate::ui::webview::rgb_of(crate::ui::webview::file_stage_bg(matches!(shown, Shown::Pdf(_)))));
+                p.text_center(Face::Ui, 14.0, body, "Loading preview…", [96, 96, 96]);
                 if let Some(still) = self.still.as_ref().or(self.covered_still.as_ref()) { crate::ui::reader_pane::draw_still(p, still.as_raw(), still.width(), still.height(), body); }
             }
             Some(Shown::Doc { body: html, head, cut, .. }) => {
@@ -314,6 +314,8 @@ impl Shell {
                 self.files_discard_web(cx);
             }
             if self.files.preview_web.is_none() { error = self.files_create_web(cx, matches!(shown, Shown::Pdf(_))).err(); }
+            // the view is reused (Windows): its background is this file's stage colour
+            if let Some(web) = self.files.preview_web.as_ref() { web.set_background(webview::file_stage_bg(matches!(shown, Shown::Pdf(_)))); }
         }
         if let Some(preview) = self.files.preview.as_mut() {
             preview.use_web = wants_web && error.is_none();

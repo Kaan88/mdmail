@@ -2231,7 +2231,7 @@ impl Shell {
             "html": self.reader.html,
             "web": {
                 "made": self.web.is_some(), "page_h": webview::page_height(), "heights": webview::heights(), "page_top": self.reader.page_top, "error": self.rx.web_error, "shell": self.rx.shell_ready, "seq": self.rx.seq, "revealed": self.rx.revealed,
-                "waiting": self.reader.web_waiting, "theme_hold": self.rx.theme_hold.is_some(), "conv": self.reader.conv.is_some(), "covered": self.rx.covered, "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
+                "waiting": self.reader.web_waiting, "theme_hold": self.rx.theme_hold.is_some(), "conv": self.reader.conv.is_some(), "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
                 "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "cover_captures": self.rx.cover_captures, "focus": self.rx.web_focus,
                 "cover": { "scrim": self.rx.web_cover.scrim, "rects": self.rx.web_cover.rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>(), "cards": self.reader.covered_cards },
             },
