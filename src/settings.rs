@@ -1042,6 +1042,9 @@ impl Settings {
         }
         // the custom accent's row only shows once "Custom colour" is chosen
         out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
+        // the Windows-only backdrop row: kept in a backup and by sync on every system, so the
+        // choice survives a round trip through a Mac or Linux install
+        out.insert("backdrop".to_string(), "select".to_string());
         if let Some(prefs) = self.schema["preferences"].as_object() {
             out.extend(prefs.iter().filter_map(|(key, kind)| Some((key.clone(), kind.as_str()?.into()))));
         }
