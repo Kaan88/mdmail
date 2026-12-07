@@ -577,6 +577,26 @@ impl Shell {
     }
 
     pub(super) fn files_upload_paths(&mut self, cx: &mut Cx<'_, Msg>, cwd: String, paths: Vec<std::path::PathBuf>) {
+        self.files_upload_job(cx, cwd, transfer::Job::Files(paths));
+    }
+
+    /// "Upload folder": pick a folder on disk and upload it, with its contents, into the folder on screen.
+    pub(super) fn files_upload_folder(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(page) = self.files.page.as_ref() else { return };
+        if page.busy.is_some() || page.popup_open() {
+            self.status = "Wait until Files is ready to upload.".as_warning();
+            return cx.request_redraw_all();
+        }
+        if page.in_list() || page.in_trash() {
+            self.status = "Open a folder in Files to upload there.".as_warning();
+            return cx.request_redraw_all();
+        }
+        let cwd = page.cwd.clone();
+        let Some(folder) = crate::automation::pick_folder() else { return };
+        self.files_upload_job(cx, cwd, transfer::Job::Folder(folder));
+    }
+
+    fn files_upload_job(&mut self, cx: &mut Cx<'_, Msg>, cwd: String, job: transfer::Job) {
         let Some(page) = self.files.page.as_ref() else { return };
         if page.busy.is_some() || page.popup_open() {
             self.status = "Wait until Files is ready to upload.".as_warning();
@@ -591,7 +611,6 @@ impl Shell {
             self.status = "Open a folder in Files to upload there.".as_warning();
             return cx.request_redraw_all();
         }
-        let job = transfer::Job::Files(paths);
         let children = files::children(&cwd);
         let existing = transfer::existing_entries(&children);
         let conflicts = transfer::find_conflicts(&transfer::incoming(&job), &existing);
@@ -719,6 +738,20 @@ impl Shell {
                 report.push_str(&format!(", {} skipped ({})", skipped.len(), skipped.join(", ")));
             }
             self.files_done(cx, if skipped.is_empty() { Status::success(report) } else { Status::warning(report) });
+        } else if let transfer::Job::Folder(root) = job {
+            // the demo keeps the folder's top only: the files inside are counted, not copied
+            let top = names.first().cloned().unwrap_or_else(|| "Folder".into());
+            let count = crate::files_x::count_files(&root);
+            let said = match choices.get(&top) {
+                Some(transfer::Choice::Skip) => Status::warning(format!("Skipped {top}: {count} files left out")),
+                Some(transfer::Choice::Replace) if target.existing.iter().any(|e| e.1 && e.0 == top) => Status::success(format!("Merged {top} ({count} files)")),
+                _ => {
+                    let name = transfer::numbered_name(&top, &target.taken);
+                    demo_set(&json!({"create": {"upload": {"@type": "Directory", "parentId": target.parent, "name": name}}}));
+                    Status::success(format!("Uploaded folder {name} ({count} files)"))
+                }
+            };
+            self.files_done(cx, said);
         }
     }
 
@@ -1120,12 +1153,13 @@ impl Shell {
         crate::ui::elevation::low(p, panel, 8.0, pal.dark);
         p.frame(panel, 8.0, pal.popup, pal.popup_line);
         p.text(Face::Semibold, 13.0, panel.x + 14.0, panel.y + 22.0,
-            &format!("Upload · {} {}", queue.len(), if queue.len() == 1 { "file" } else { "files" }), pal.text, panel.w - 28.0);
+            &format!("Upload · {} {}", queue.len(), match (queue.first().map(|q| q.kind), queue.len()) { (Some(transfer::Kind::Folder), 1) => "folder", (_, 1) => "file", _ => "files" }), pal.text, panel.w - 28.0);
         p.fill(Rect::new(panel.x + 1.0, panel.y + 43.0, panel.w - 2.0, 1.0), pal.line);
         for (i, item) in queue.iter().take(4).enumerate() {
             let y = panel.y + 60.0 + i as f32 * 40.0;
             let status = if item.name == conflict.name { "Waiting for you" } else { "Queued" };
-            p.icon(files_page::file_icon(&item.name), 14.0, panel.x + 22.0, y, files_page::file_tint(&item.name));
+            if item.kind == transfer::Kind::Folder { p.icon(icons::FOLDER, 14.0, panel.x + 22.0, y, pal.folder); }
+            else { p.icon(files_page::file_icon(&item.name), 14.0, panel.x + 22.0, y, files_page::file_tint(&item.name)); }
             p.text(Face::Ui, 12.0, panel.x + 38.0, y, &item.name, pal.text, (panel.w - 155.0).max(1.0));
             p.text_right(Face::Ui, 11.0, panel.right() - 14.0, y, status, pal.muted);
             p.rbox(Rect::new(panel.x + 38.0, y + 12.0, panel.w - 52.0, 4.0), 2.0, pal.line);
@@ -1134,10 +1168,11 @@ impl Shell {
         crate::ui::elevation::high(p, rect, 10.0, pal.dark);
         p.frame(rect, 10.0, pal.popup, pal.popup_line);
         let name = &conflict.name;
+        let is_folder = conflict.kind == transfer::Kind::Folder;
         let x = rect.x + 25.0;
         p.text(Face::Semibold, 18.0, x, rect.y + 36.0, &format!("{name} already exists."), pal.text, w - 44.0);
-        let existing = question.original.iter().find(|n| n["name"] == *name && !files::is_dir(n));
-        let (icon, tint) = (files_page::file_icon(name), files_page::file_tint(name));
+        let existing = question.original.iter().find(|n| n["name"] == *name && files::is_dir(n) == is_folder);
+        let (icon, tint) = if is_folder { (icons::FOLDER, pal.folder) } else { (files_page::file_icon(name), files_page::file_tint(name)) };
         let folder = if question.cwd.is_empty() { "My files".into() } else {
             files::node(&question.cwd).and_then(|n| n["name"].as_str().map(str::to_owned)).unwrap_or_else(|| "Folder".into())
         };
@@ -1167,7 +1202,8 @@ impl Shell {
             p.text(Face::Ui, 12.0, x + 64.0, y + 35.0, &sub, pal.muted, w - 110.0);
         }
         p.paragraph(Face::Ui, 12.0, x, rect.y + 202.0, w - 44.0,
-            "Replace updates the existing file. Keep both adds a numbered copy.", pal.muted);
+            if is_folder { "Replace merges the folder into the existing one, updating files of the same name. Keep both adds a numbered copy." }
+            else { "Replace updates the existing file. Keep both adds a numbered copy." }, pal.muted);
         let all = Rect::new(x, rect.y + 250.0, w - 44.0, 26.0);
         let tick = Rect::new(x, all.y + 5.0, 16.0, 16.0);
         question.hits.clear();

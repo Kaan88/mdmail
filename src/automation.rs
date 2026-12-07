@@ -30,6 +30,12 @@ pub fn pick_files() -> Option<Vec<std::path::PathBuf>> {
     pick_filtered_files("", &[])
 }
 
+/// A folder to upload: the first path queued by `pick` when automation is on, otherwise the native dialog.
+pub fn pick_folder() -> Option<std::path::PathBuf> {
+    if enabled() { return PICK.with(|p| p.borrow_mut().take()).and_then(|v| v.into_iter().next()); }
+    rfd::FileDialog::new().pick_folder()
+}
+
 pub fn pick_filtered_files(filter: &str, exts: &[&str]) -> Option<Vec<std::path::PathBuf>> {
     if enabled() { return PICK.with(|p| p.borrow_mut().take()); }
     let mut d = rfd::FileDialog::new();

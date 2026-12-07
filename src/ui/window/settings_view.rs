@@ -873,7 +873,7 @@ impl Shell {
             }
             _ => {
                 let label = self.settings_page.as_ref().and_then(|p| p.rows.iter().find(|r| r.key == key).map(|r| r.label.clone())).unwrap_or_else(|| key.to_string());
-                self.status = format!("{label}: not built yet (U8).").as_warning();
+                self.status = format!("{label} is not available here.").as_warning();
             }
         }
     }

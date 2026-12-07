@@ -116,7 +116,7 @@ pub enum Act {
     Close,
     /// A row's button, by its settings key.
     Button(String),
-    /// A line for the status: what was refused or is not built yet.
+    /// A line for the status: what was refused or cannot be done.
     Say(String),
     /// A setting was saved: the window applies what it read at start (the theme, the density).
     Applied(String),

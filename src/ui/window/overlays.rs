@@ -132,7 +132,7 @@ impl Shell {
             in_junk: role == "junk",
             cal_view: self.cal.page.as_ref().map_or(0, |p| p.view as i32),
             tasks_enabled: settings::bool_pref("enableCalendarTasks", true),
-            in_trash: false,
+            in_trash: self.view == RailItem::Files && self.files.page.as_ref().is_some_and(|p| p.in_trash()),
             calendars: live_has("urn:ietf:params:jmap:calendars"),
             contacts: live_has("urn:ietf:params:jmap:contacts"),
             files: live_has("urn:ietf:params:jmap:filenode"),
@@ -390,6 +390,8 @@ impl Shell {
             }
             "ct:new" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }
             "fl:upload" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Upload); }
+            "fl:upload-folder" => { self.open_files(cx); self.files_upload_folder(cx); cx.request_redraw_all(); }
+            "fl:empty-trash" => self.files_tool(cx, crate::ui::files_page::Tool::EmptyTrash),
             "fl:new-folder" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::NewFolder); }
             "fl:trash" => { self.open_files(cx); self.files_tool(cx, crate::ui::files_page::Tool::Trash); }
             "fl:refresh" => self.files_tool(cx, crate::ui::files_page::Tool::Refresh),

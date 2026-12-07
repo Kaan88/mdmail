@@ -181,6 +181,9 @@ fn trash_subtree(s: &State) -> HashSet<String> {
     }
 }
 
+/// The keys of everything the trash holds, whatever the screen's filters hide.
+pub fn trashed_keys() -> Vec<String> { ST.with(|s| trashed_items(&s.borrow()).iter().map(|t| key(&t.0)).collect()) }
+
 /// What the trash holds: (item, its batch key if any, deleted at ms, the folder it came from).
 fn trashed_items(s: &State) -> Vec<(Value, Option<String>, Option<i64>, Option<String>)> {
     let Some(t) = trash_folder(s) else { return vec![] };
@@ -737,12 +740,6 @@ fn restore_plan_in(s: &State, id: &str) -> Option<(String, Value)> {
     let mut args = json!({"update": {raw_id(&n): patch}});
     if !batches.is_empty() { args["destroy"] = json!(batches); }
     Some((acc_of(&n), args))
-}
-
-/// Emptying the trash: the folder goes with all of it (the next delete makes a new one); the
-/// account and the FileNode/set arguments.
-pub fn empty_trash_plan() -> Option<(String, Value)> {
-    ST.with(|s| { let s = s.borrow(); trash_folder(&s).map(|t| (acc_of(t), json!({"destroy": [raw_id(t)], "onDestroyRemoveChildren": true}))) })
 }
 
 // ---------------- move, cut / copy / paste, duplicate ----------------

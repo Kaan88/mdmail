@@ -303,7 +303,7 @@ fn every_button_row_has_an_action() {
         }
     }
     // the update buttons only show in the default profile
-    assert!(dead.is_empty(), "buttons that only say 'not built yet':
+    assert!(dead.is_empty(), "buttons with no action:
 {}", dead.join("
 "));
 }

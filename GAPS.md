@@ -4,8 +4,8 @@ mdmail serves one person using their own Stalwart accounts. Team and organisatio
 work the owner deferred, are archived in [docs/ARCHIVE.md](docs/ARCHIVE.md). The gaps below focus on
 one owner with a few accounts.
 
-[spec/parity.csv](spec/parity.csv) carries the row detail: on 2026-12-05 it reads 237 done, 11
-partial, 54 deferred and 59 wont-do.
+[spec/parity.csv](spec/parity.csv) carries the row detail: on 2026-12-07 it reads 239 done, 8
+partial, 55 deferred and 59 wont-do.
 
 ## Open
 
@@ -31,6 +31,21 @@ A 2026-12-07 audit traced every Settings row to the code that uses it. The four 
 came back and did not act (Unread count on the taskbar icon, Show file icons, the Files layout and
 sort defaults, and Remember Files Details visibility) are wired now; none is left.
 `settings_wiring_tests::KNOWN_GAPS` is empty and lists any row the test can see that does not act.
+
+## Backend with no screen yet
+
+The crate allows dead code, so the compiler does not flag these. The 2026-12-07 pass wired Empty
+trash (Files toolbar and palette, with the usual "Delete for good" question) and Upload folder
+(palette). Each of the rest has code and tests but no entry point; wire one when its feature is
+planned, or delete it:
+
+- Startup crash guard and safe mode (`crashguard.rs`; only the avatar and favicon checks read it).
+- Sign-out leftover sweep, mailto registration repair, whole-account mail export, export an event
+  as .ics, Files cut/copy/paste and Duplicate, Contacts category rename and delete, rename an
+  attachment, at-a-glance tiles, system notices.
+- Scheduled send cancel, edit and reschedule (`schedule.rs`): the scheduled-send lane.
+- Settings keys read with no row: `showAccountDot`, `birthdayCalendarColor`,
+  `calendarNarrowWeekAllDays`.
 
 ## Completed
 
