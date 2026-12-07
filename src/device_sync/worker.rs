@@ -368,11 +368,11 @@ fn checked_secret(slot: &str) -> Result<Option<String>, String> {
         .map_err(|_| "The OS secret store is unavailable.".into())
 }
 
-const KEY_SLOTS: [&str; 2] = [config::OPENAI_SECRET, config::ANTHROPIC_SECRET];
 
 fn key_snapshot() -> Result<Values, String> {
     let mut keys = Values::new();
-    for slot in KEY_SLOTS {
+    for slot in config::key_slots() {
+        let slot = slot.as_str();
         if let Some(raw) = checked_secret(slot)? {
             keys.insert(slot.into(), json!(raw));
         }
@@ -391,7 +391,14 @@ fn persist_keys(
         .unwrap_or_else(|e| e.into_inner());
     let mut current = key_snapshot()?;
     let mut changed = false;
-    for slot in KEY_SLOTS {
+    // the connections' entries here, and those another device synced (only connection key
+    // entries: never another secret)
+    let mut slots = config::key_slots();
+    for slot in items.keys().chain(before.keys()) {
+        if config::is_key_slot(slot) && !slots.contains(slot) { slots.push(slot.clone()); }
+    }
+    for slot in &slots {
+        let slot = slot.as_str();
         if current.get(slot) != before.get(slot) {
             continue;
         }

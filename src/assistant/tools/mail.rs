@@ -2353,7 +2353,7 @@ mod tests {
             .email("a", fake::email("has-attachment", "inbox", "a@example.test", "b@example.test", "Fixture",
                 "2026-11-30T00:00:00Z", "", &[attachment]));
         let mut f = Fixture::with(store);
-        std::sync::Arc::make_mut(&mut f.ctx.settings).anthropic_key = "az9".into();
+        std::sync::Arc::make_mut(&mut f.ctx.settings).test_key(crate::assistant::config::Kind::Anthropic, "az9");
         let outcome = f.call("read_attachment", json!({"id":fake::message("has-attachment"),"name":"fixture.json"}));
         let body = outcome.content.split_once('\n').unwrap().1.strip_suffix("\n</attachment>").unwrap();
         assert_eq!(serde_json::from_str::<Value>(body).unwrap(), json!({"safe":"text [redacted key]","account-[redacted key]":"ok"}));
@@ -2367,7 +2367,7 @@ mod tests {
             .email("a", fake::email("ini-source", "inbox", "a@example.test", "b@example.test", "INI",
                 "2026-11-30T00:00:00Z", "", &[attachment]));
         let mut f = Fixture::with(store);
-        Arc::make_mut(&mut f.ctx.settings).anthropic_key = "synthetic-ini-credential-X72".into();
+        Arc::make_mut(&mut f.ctx.settings).test_key(crate::assistant::config::Kind::Anthropic, "synthetic-ini-credential-X72");
         let reply = f.call("read_attachment", json!({"id":fake::message("ini-source"), "name":"settings.ini"}));
         assert!(!reply.is_error && reply.content.contains("[settings]\nvalue=[redacted key]\n"), "{}", reply.content);
     }

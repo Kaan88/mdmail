@@ -216,7 +216,8 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
 pub const NOTE_ID: u32 = 1 << 20;
 pub const VALUE_ID: u32 = 1 << 21;
 const AI_MODEL: u32 = 1 << 22;
-const AI_MODEL_KEY: &str = "ai.claudeModel";
+/// Claude on this computer's model row (`ai.c.<id>.claudeModel`).
+fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai::CLAUDE_MODEL) }
 
 /// A settings row as the form's row; `id` is its index in the page (with `NOTE_ID` or `VALUE_ID`
 /// for a note or a read-only value), apart from the Claude model row whose ID is fixed.
@@ -230,20 +231,18 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
             Row::choice(id, r.label.clone(), &opts, (r.index.max(0) as usize).min(opts.len() - 1)).help(r.desc.clone())
         }
         "text" | "password" => {
-            let placeholder = match r.key.as_str() {
-                "ai.openaiBaseUrl" => "https://api.openai.com/v1",
-                "ai.anthropicBaseUrl" => "https://api.anthropic.com/v1",
-                "ai.openaiKey" => "sk-…",
-                "ai.anthropicKey" => "sk-ant-…",
-                "ai.openaiModel" => "gpt-4o-mini",
-                "ai.anthropicModel" => crate::assistant::config::DEFAULT_ANTHROPIC_MODEL,
-                "ai.claudeModel" => crate::assistant::config::DEFAULT_CLAUDE_MODEL,
-                "ai.claudePath" => "Found automatically",
-                "ai.translateTo" => "English",
-                OTHER_ADDRESS_INPUT => "you@example.com",
+            let field = ai::conn_field(&r.key).map(|(_, field)| field);
+            let placeholder = match (r.key.as_str(), field) {
+                (_, Some("base")) => "https://…/v1",
+                (_, Some("key")) => "sk-…",
+                (_, Some("model")) => "Model name",
+                (_, Some("claudeModel")) => crate::assistant::config::DEFAULT_CLAUDE_MODEL,
+                (_, Some("path")) => "Found automatically",
+                ("ai.translateTo", _) => "English",
+                (OTHER_ADDRESS_INPUT, _) => "you@example.com",
                 _ => "",
             };
-            let id = if r.key == AI_MODEL_KEY { AI_MODEL } else { id };
+            let id = if is_ai_model(&r.key) { AI_MODEL } else { id };
             let row = Row::text(id, r.label.clone(), r.text.clone()).help(r.desc.clone()).placeholder(placeholder);
             if r.kind == "password" { row.secret() } else { row }
         }
@@ -399,12 +398,17 @@ impl std::fmt::Debug for Typed {
 #[test]
 fn assistant_rows_and_pending_edits_hide_keys_in_diagnostics() {
     let sentinel = "synthetic-debug-credential";
-    let form = crate::assistant::config::Settings { openai_key: sentinel.into(), anthropic_key: sentinel.into(), ..Default::default() };
-    let rows = ai::rows(&form);
+    let form = crate::assistant::config::Settings::from(crate::assistant::config::Slots { openai_key: sentinel.into(), anthropic_key: sentinel.into(), ..Default::default() });
+    let rows = ai::rows(&form, &ai::View { all: true, ..Default::default() });
+    assert!(rows.iter().any(|r| r.kind == "password"));
     assert!(!format!("{rows:?}").contains(sentinel));
-    let pending = Typed { id: 0, key: "ai.openaiKey".into(), tab: "ai".into(), text: sentinel.into() };
+    let pending = Typed { id: 0, key: "ai.c.openai.key".into(), tab: "ai".into(), text: sentinel.into() };
     assert!(!format!("{pending:?}").contains(sentinel));
     assert!(!format!("{form:?}").contains(sentinel));
+}
+
+fn row_of(kind: &str, key: String, label: &str, desc: &str, text: &str) -> SettingRow {
+    SettingRow { kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default() }
 }
 
 const OTHER_ADDRESSES_SECTION: &str = "other-address.section";
@@ -483,6 +487,8 @@ pub struct Page {
     save_run: Option<SaveRun>,
     pub ai_check: Option<(String, crate::assistant::sse::Cancel, std::sync::Arc<()>)>,
     pub(super) ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
+    /// The AI page's tab and selected connection.
+    pub(super) ai_view: ai::View,
     ai_save: Rect,
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
@@ -499,7 +505,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -651,8 +657,10 @@ impl Page {
         let (Some(form), Some(saved)) = (&self.ai_form, &self.ai_saved) else { return false };
         let plain = |s: &crate::assistant::config::Settings| {
             let mut s = s.clone();
-            s.anthropic_model_list.clear();
-            s.key_bindings = Default::default();
+            for c in &mut s.connections {
+                c.model_list.clear();
+                c.binding = None;
+            }
             s
         };
         plain(form) != plain(saved)
@@ -730,9 +738,11 @@ impl Page {
         if self.lines.as_ref().is_some_and(Lines::secret) { self.lines = None; }
         self.drafts.retain(|d| !d.secret());
         if let (Some(form), Some(saved)) = (self.ai_form.as_mut(), self.ai_saved.as_ref()) {
-            form.openai_key = saved.openai_key.clone();
-            form.anthropic_key = saved.anthropic_key.clone();
-            form.key_bindings = saved.key_bindings.clone();
+            for c in &mut form.connections {
+                let old = saved.conn(&c.id).filter(|o| o.kind == c.kind);
+                c.key = old.map(|o| o.key.clone()).unwrap_or_default();
+                c.binding = old.and_then(|o| o.binding.clone());
+            }
         }
     }
 
@@ -800,7 +810,7 @@ impl Page {
             // Search can read these rows before the AI page is opened. Never read keys for search.
             let scratch;
             let draft = if let Some(draft) = &self.ai_form { draft } else { scratch = ai::for_file(); &scratch };
-            ai::rows(draft)
+            ai::rows(draft, &self.ai_view_now())
         } else {
             s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
                 Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
@@ -814,7 +824,12 @@ impl Page {
             let at = rows.iter().position(|r| r.key == "nestedTags").map_or(0, |i| i + 1);
             rows.splice(at..at, tags);
         }
-        if let Some(account) = self.login.as_deref().filter(|_| id == "ai" && self.store) {
+        let memory_tab = { let view = self.ai_view_now(); view.all || view.tab == ai::Tab::Memory };
+        if id == "ai" && memory_tab && (self.login.is_none() || !self.store) {
+            rows.push(row_of("section", String::new(), "Assistant memory", "", ""));
+            rows.push(row_of("value", String::new(), "Sign in to see the notes and chats kept for an account.", "", ""));
+        }
+        if let Some(account) = self.login.as_deref().filter(|_| id == "ai" && self.store && memory_tab) {
             let store = crate::assistant::memory::Store::profile();
             let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
                 kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
@@ -843,7 +858,7 @@ impl Page {
         }
         if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
         if id == "ai" && self.store && crate::device_sync::status().keys_locked {
-            for row in rows.iter_mut().filter(|row| matches!(row.key.as_str(), "ai.openaiKey" | "ai.anthropicKey")) {
+            for row in rows.iter_mut().filter(|row| row.kind == "password" && row.key.starts_with("ai.c.")) {
                 row.desc.push_str(" Synced keys are locked on this device.");
             }
         }
@@ -997,7 +1012,7 @@ impl Page {
                 }
                 self.form.show_with_controls(r as u32, c);
             }
-            if row.key == AI_MODEL_KEY && row.kind == "text" {
+            if is_ai_model(&row.key) && row.kind == "text" {
                 self.form.show_as_combo(AI_MODEL, crate::assistant::config::CLAUDE_MODELS.iter()
                     .map(|&(id, title)| (title, id)));
             }
@@ -1013,7 +1028,7 @@ impl Page {
             }
         }
         // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
-        if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && r.key == "density") { self.form.show_as_segments(id as u32); }
+        if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && (r.key == "density" || r.key == ai::TAB)) { self.form.show_as_segments(id as u32); }
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
         if let Some(id) = id_of(&self.rows, "theme") {
             // the mockups' pictures: the side column a shade off the pane (243 / 38), not the bar colour
@@ -1077,7 +1092,7 @@ impl Page {
     }
 
     fn form_row_index(&self, id: u32) -> Option<usize> {
-        if id == AI_MODEL { self.row_by_key("ai", AI_MODEL_KEY) }
+        if id == AI_MODEL { (self.tab_id() == "ai").then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
         else { self.rows.get(id as usize).map(|_| id as usize) }
     }
 
@@ -1111,15 +1126,38 @@ impl Page {
         }
     }
 
-    pub(super) fn hide_ai_keys(&mut self) {
-        for key in ["ai.openaiKey", "ai.anthropicKey"] {
-            if let Some(id) = self.row_by_key("ai", key) { self.form.set_secret_shown(id as u32, false); }
+    /// The AI page's view: its tab and connection, or every row while a search is on.
+    fn ai_view_now(&self) -> ai::View {
+        ai::View { all: !self.query.is_empty(), ..self.ai_view.clone() }
+    }
+
+    /// A Connections button (select, add, make default, remove) on the form; false for another key.
+    pub(super) fn ai_connection_button(&mut self, key: &str) -> bool {
+        let Some(form) = self.ai_form.as_mut() else { return false };
+        let Some(selected) = ai::button(form, key) else { return false };
+        if key != ai::ADD && !key.starts_with("ai.select.") { self.cancel_ai_check(); }
+        self.ai_view.selected = selected;
+        self.ai_view.tab = ai::Tab::Connections;
+        self.hide_ai_keys();
+        self.load();
+        // the keyboard goes to the connection's first row after Add or Edit
+        if key == ai::ADD || key.starts_with("ai.select.") {
+            if let Some(i) = self.ai_view.selected.as_deref().and_then(|id| self.rows.iter().position(|r| r.key == ai::conn_key(id, "name"))) {
+                self.form.focus_row(i as u32);
+            }
         }
+        true
+    }
+
+    pub(super) fn hide_ai_keys(&mut self) {
+        if self.tab_id() != crate::settings::page::AI { return; }
+        let keys: Vec<usize> = self.rows.iter().enumerate().filter(|(_, r)| r.kind == "password" && r.key.starts_with("ai.")).map(|(i, _)| i).collect();
+        for id in keys { self.form.set_secret_shown(id as u32, false); }
     }
 
     fn row_status(&self, row: &SettingRow) -> Option<(String, mdshared_ui::menu::ChipTone)> {
         use mdshared_ui::menu::ChipTone;
-        let (message, ok) = self.ai_feedback.get(ai::key_test(&row.key).unwrap_or(&row.key))?;
+        let (message, ok) = self.ai_feedback.get(&ai::key_test(&row.key).unwrap_or_else(|| row.key.clone()))?;
         let tone = match ok { Some(true) => ChipTone::Success, Some(false) => ChipTone::Error, None => ChipTone::Neutral };
         let text = if row.desc == ai::KEY_REENTRY { format!("{} {message}", row.desc) } else { message.clone() };
         Some((text, tone))
@@ -1130,7 +1168,7 @@ impl Page {
         if !self.ai_feedback.get(key).is_some_and(|(_, result)| result.is_some()) { return false; }
         self.ai_feedback.remove(key);
         if self.tab_id() == crate::settings::page::AI {
-            if let Some(index) = self.rows.iter().position(|r| ai::key_test(&r.key).unwrap_or(&r.key) == key) {
+            if let Some(index) = self.rows.iter().position(|r| ai::key_test(&r.key).unwrap_or_else(|| r.key.clone()) == key) {
                 self.form.set_status(index as u32, None);
             }
         }
@@ -1198,16 +1236,30 @@ impl Page {
             self.load();
             return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
         }
+        if r.key == ai::TAB && self.tab_id() == crate::settings::page::AI {
+            if let FormValue::Choice(i) = v {
+                if let Some((tab, _)) = ai::TABS.get(i) { self.ai_view.tab = *tab; }
+                self.hide_ai_keys();
+                self.load();
+            }
+            return Act::Redraw;
+        }
         if r.key.starts_with("ai.") && self.tab_id() == crate::settings::page::AI {
-            let resets_key = match (&r.key[..], &v) {
-                ("ai.openaiBaseUrl" | "ai.anthropicBaseUrl", FormValue::Text(text)) => r.text != text.trim().trim_end_matches('/'),
-                _ => false,
-            };
-            let cleared_key = resets_key && self.ai_form.as_ref().is_some_and(|form| {
-                if r.key == "ai.openaiBaseUrl" { !form.openai_key.is_empty() }
-                else { !form.anthropic_key.is_empty() }
-            });
+            let conn = ai::conn_field(&r.key).map(|(id, _)| id.to_string());
+            // a change of the address (typed or from a preset) or the type forgets the typed key
+            let state = |page: &Self| conn.as_deref().and_then(|id| page.ai_form.as_ref()?.conn(id)
+                .map(|c| (c.base_url.trim().trim_end_matches('/').to_string(), c.kind, !c.key.is_empty())));
+            let before = state(self);
             if self.ai_form.as_mut().is_some_and(|form| ai::edit(form, &r.key, v)) {
+                let after = state(self);
+                let resets_key = matches!((&before, &after), (Some((b, k, _)), Some((a, ka, _))) if b != a || k != ka);
+                let cleared_key = resets_key && matches!((&before, &after), (Some((_, _, true)), Some((_, _, false))));
+                // editing a connection found by a search opens it when the search is cleared
+                let model_of = r.key.strip_prefix("ai.show-model.").and_then(|m| m.split_once(':')).map(|(id, _)| id.to_string());
+                match conn.or(model_of) {
+                    Some(id) => { self.ai_view.selected = Some(id); self.ai_view.tab = ai::Tab::Connections; }
+                    None => self.ai_view.tab = ai::Tab::Assistant,
+                }
                 self.cancel_ai_check();
                 self.ai_feedback.clear();
                 if cleared_key {
@@ -1273,7 +1325,7 @@ impl Page {
                 let Some(r) = self.row_by_key(&tab, &key).and_then(|i| self.rows.get(i)) else { return Act::None };
                 if let Some(test) = ai::key_test(&r.key) {
                     return if matches!(press, Some(ControlPress { slot: Slot::Button, .. })) {
-                        Act::Button(test.into())
+                        Act::Button(test)
                     } else { Act::None };
                 }
                 match r.kind.as_str() {
@@ -1991,6 +2043,9 @@ mod tests {
         let mut page = Page::new(true, account);
         page.login = Some(key.clone());
         assert!(page.open_id("ai"));
+        assert!(!page.rows.iter().any(|r| r.kind == "memory-note"), "notes are on their own tab");
+        let tab = page.row_by_key("ai", ai::TAB).unwrap();
+        page.apply(tab as u32, FormValue::Choice(2));
         let row = page.rows.iter().find(|r| r.kind == "memory-note").unwrap();
         let action = row.key.clone();
         assert_eq!(row.text, note);
@@ -2237,9 +2292,9 @@ mod tests {
 
     fn claude_model_page() -> Page {
         let mut page = Page::new(true, settings::Account::default());
-        page.ai_form = Some(crate::assistant::config::Settings {
-            claude_model: "claude-sonnet-5-5".into(), ..Default::default()
-        });
+        page.ai_form = Some(crate::assistant::config::Settings::from(crate::assistant::config::Slots {
+            claude_model: "claude-sonnet-5-5".into(), default_provider: crate::assistant::config::Kind::Claude, ..Default::default()
+        }));
         assert!(page.open_id("ai"));
         assert!(page.form.focus_row(AI_MODEL));
 
@@ -2276,13 +2331,13 @@ mod tests {
         let secret = "synthetic-provider-credential";
         let server = FakeServer::start(vec![Reply::json(401,
             r#"{"error":{"message":"synthetic-provider-credential denied"}}"#)]);
-        let config = crate::assistant::config::Settings {
+        let config = crate::assistant::config::Settings::from(crate::assistant::config::Slots {
             openai_base_url: server.base.clone(), openai_model: "draft-model".into(), ..Default::default()
-        };
+        });
         let mut page = Page::new(true, settings::Account::default());
         page.ai_form = Some(config);
         assert!(page.open_id("ai"));
-        let (key, test) = ("ai.openaiKey", "ai.test.openai");
+        let (key, test) = ("ai.c.openai.key", "ai.test.openai");
         let index = page.row_by_key("ai", key).unwrap();
         let id = index as u32;
         let fi = page.form_index(index).unwrap();
@@ -2347,7 +2402,7 @@ mod tests {
             &|name| (name == "ai-openai-key").then(|| "synthetic-legacy-key".into()),
         ));
         assert!(page.open_id("ai"));
-        let row = page.rows[page.row_by_key("ai", "ai.openaiKey").unwrap()].clone();
+        let row = page.rows[page.row_by_key("ai", "ai.c.openai.key").unwrap()].clone();
         assert_eq!(row.desc, ai::KEY_REENTRY);
         let test = "ai.test.openai";
         page.set_ai_feedback(test.into(), "Testing…", None);
@@ -2356,7 +2411,7 @@ mod tests {
         assert_eq!(page.row_status(&row), Some((format!("{} ••• denied", ai::KEY_REENTRY), ChipTone::Error)));
         assert!(page.expire_ai_feedback(test));
         assert_eq!(page.row_status(&row), None);
-        assert_eq!(page.rows[page.row_by_key("ai", "ai.openaiKey").unwrap()].desc, ai::KEY_REENTRY);
+        assert_eq!(page.rows[page.row_by_key("ai", "ai.c.openai.key").unwrap()].desc, ai::KEY_REENTRY);
     }
 
     #[test]
@@ -2384,7 +2439,7 @@ mod tests {
         assert_eq!(page.key(&KeyName::Char('s'), ctrl, None), Act::Button(ai::SAVE.into()));
         assert!(!page.form.combo_open(AI_MODEL));
         assert!(page.pending.is_none());
-        assert_eq!(page.ai_form.as_ref().unwrap().claude_model, "sonnet");
+        assert_eq!(page.ai_form.as_ref().unwrap().conn("claude").unwrap().model, "sonnet");
     }
 
     #[test]
@@ -2396,12 +2451,12 @@ mod tests {
         page.key(&KeyName::Down, mods, None);
         page.key(&KeyName::Enter, mods, None);
         page.flush();
-        assert_eq!(page.ai_form.as_ref().unwrap().claude_model, "claude-haiku-5-5");
+        assert_eq!(page.ai_form.as_ref().unwrap().conn("claude").unwrap().model, "claude-haiku-5-5");
 
         page.key(&KeyName::Char('a'), Mods { ctrl: true, ..mods }, None);
         page.key(&KeyName::Char('c'), mods, Some("custom-model"));
         page.key(&KeyName::Tab, mods, None);
-        assert_eq!(page.ai_form.as_ref().unwrap().claude_model, "custom-model");
+        assert_eq!(page.ai_form.as_ref().unwrap().conn("claude").unwrap().model, "custom-model");
     }
 
     #[test]
@@ -2677,8 +2732,8 @@ mod tests {
         let mut q = Page::new(false, settings::Account::default());
         q.ai_form = Some(ai::for_file());
         q.ai_saved = q.ai_form.clone();
-        q.ai_form.as_mut().unwrap().anthropic_model_list.clear();
-        q.ai_saved.as_mut().unwrap().anthropic_model_list = vec![crate::assistant::anthropic::ModelInfo { id: "claude-x".into(), name: "X".into() }];
+        for form in [q.ai_form.as_mut().unwrap(), q.ai_saved.as_mut().unwrap()] { form.add_connection(crate::assistant::config::Kind::Anthropic, ""); }
+        q.ai_saved.as_mut().unwrap().connections[0].model_list = vec![crate::assistant::anthropic::ModelInfo { id: "claude-x".into(), name: "X".into() }];
         assert!(!q.ai_dirty());
         // a new page for the same account keeps it; saving makes it the baseline
         let mut again = Page::new(false, settings::Account::default());

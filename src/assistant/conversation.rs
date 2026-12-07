@@ -145,7 +145,7 @@ mod tests {
         let reply = || Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]);
         let echo = Reply::stream(200, vec![b"data: {\"choices\":[{\"delta\":{\"content\":\"saved private reminder\"}}]}\n\ndata: [DONE]\n\n".to_vec()]);
         let server = FakeServer::start(vec![echo, reply(), reply(), reply()]);
-        let settings = Settings { actions: Actions::Off, anthropic_key: "note-key<fixture".into(), ..Settings::default() };
+        let settings = Settings::from(super::super::config::Slots { actions: Actions::Off, anthropic_key: "note-key<fixture".into(), ..Default::default() });
         let provider = Provider { id: "openai".into(), title: None, kind: Kind::OpenAi,
             label: "Test", model: "test-model".into(), base_url: format!("{}/v1", server.base) };
         let notes = Arc::new(Notes(AtomicUsize::new(0)));
@@ -213,8 +213,8 @@ mod tests {
         conversation.send(&openai, &first_ctx, "List folders", None, "", |_| {}).unwrap();
         assert!(first.requests()[1].body.contains(KEY), "the fixture was ordinary data on the first turn");
 
-        let next = Ctx::new(&Settings { openai_key:KEY.into(), anthropic_key:"synthetic-replacement-Z64".into(),
-            anthropic_base_url:anthropic.base_url.clone(), ..s }, host, mail, Cancel::new());
+        let next = Ctx::new(&Settings::from(super::super::config::Slots { openai_key:KEY.into(), anthropic_key:"synthetic-replacement-Z64".into(),
+            anthropic_base_url:anthropic.base_url.clone(), ..Default::default() }), host, mail, Cancel::new());
         let error = conversation.send(&anthropic, &next, "Continue", None, "", |_| {}).unwrap_err();
         assert!(error.message.contains("A JSON number matches a configured API key"), "{}", error.message);
         assert!(second.requests().is_empty());
@@ -255,7 +255,7 @@ mod tests {
         let mail = Arc::new(jmap::mail(&store, vec![]));
         let host = Arc::new(jmap::TestHost::new(false));
         let mut conversation = Conversation::new("Reader");
-        let settings = Settings { openai_base_url: first_url, actions: Actions::Off, memory: false, ..Settings::default() };
+        let settings = Settings::from(super::super::config::Slots { openai_base_url: first_url, actions: Actions::Off, memory: false, ..Default::default() });
         let shown = OpenMessage { message: MessageRef { login: "l1", account: "a", id: "open-email" }, subject: "Opened" };
         let initial = Ctx::new(&settings, host.clone(), mail.clone(), Cancel::new());
         let first_result = conversation.send(&openai, &initial, "Summarize", Some(shown), "", |_| {});
@@ -263,8 +263,11 @@ mod tests {
         assert_eq!(crate::secrets::get(slot), None);
         first_result.unwrap();
         assert!(!format!("{:?}", conversation.history).contains(KEY));
-        let next = Ctx::new(&Settings { anthropic_base_url: second_url, anthropic_key: "synthetic-replacement-J62".into(),
-            ..settings }, host, mail, Cancel::new());
+        let mut replaced = settings.clone();
+        replaced.connections.clear();
+        replaced.connections.extend(Settings::from(super::super::config::Slots { anthropic_base_url: second_url, anthropic_key: "synthetic-replacement-J62".into(),
+            ..Default::default() }).connections);
+        let next = Ctx::new(&replaced, host, mail, Cancel::new());
         assert!(!next.settings.provider_redactor().contains_key(KEY));
         conversation.send(&anthropic, &next, "Continue", None, "", |_| {}).unwrap();
         assert!(first.requests().iter().all(|request| !request.body.contains(KEY)));

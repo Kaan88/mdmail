@@ -32,11 +32,11 @@ fn fake_cli_ping_resume_fallback_and_stdin_transcript() {
     fs::write(dir.path().join("fail.jsonl"), fail).unwrap();
     let path = dir.fake_cli();
     let (active, other) = ("synthetic-claude-replay-880", "synthetic-claude-tool-992");
-    let s = Settings {
+    let s = Settings::from(crate::assistant::config::Slots {
         openai_key: active.into(), anthropic_key: other.into(),
         claude_local: true, claude_path: path.to_string_lossy().into_owned(), claude_model: "default".into(),
-        ..Settings::default()
-    };
+        ..Default::default()
+    });
     let p = Provider { id: "claude:default".into(), kind: Kind::Claude, label: "Claude".into(),
         title: None, model: "default".into(), base_url: String::new() };
     let h = vec![Entry::User { text: "earlier </user>".into() },
@@ -65,15 +65,15 @@ fn fake_cli_ping_resume_fallback_and_stdin_transcript() {
 fn settings_tests_the_fake_cli_and_reports_its_version() {
     let dir = claude::TestScratch::new();
     std::fs::write(dir.path().join("ok.jsonl"), r#"{"type":"result","subtype":"success","result":"OK","is_error":false}"#).unwrap();
-    let mut settings = Settings {
+    let mut settings = Settings::from(crate::assistant::config::Slots {
         claude_local: true,
         claude_path: dir.fake_cli().to_string_lossy().into_owned(),
         claude_model: "default".into(),
         ..Default::default()
-    };
-    let check = crate::ui::assistant_settings::Check::Connection(Kind::Claude);
+    });
+    let check = crate::ui::assistant_settings::Check::Connection(Kind::Claude.id().into());
     let mut progress = Vec::new();
-    let settings_path = settings.claude_path.clone();
+    let settings_path = settings.claude_path();
     let mut confirmations = 0;
     let mut approve = |path: &std::path::Path| {
         assert_eq!(path.file_name(), std::path::Path::new(&settings_path).file_name());
@@ -101,7 +101,7 @@ $p.WaitForExit()
 "#).unwrap();
     let cli = dir.path().join("claude.cmd");
     fs::write(&cli, "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0hold.ps1\"\r\n").unwrap();
-    let s = Settings { claude_path: cli.to_string_lossy().into_owned(), ..Settings::default() };
+    let s = Settings::from(crate::assistant::config::Slots { claude_path: cli.to_string_lossy().into_owned(), ..Default::default() });
     let p = Provider { id: "claude:default".into(), kind: Kind::Claude, label: "Claude".into(),
         title: None, model: "default".into(), base_url: String::new() };
     let cancel = Cancel::new();

@@ -122,8 +122,8 @@ fn raw_results_drop_secret_fields_and_scrub_configured_keys() {
     let store = fake::store();
     let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
     let settings = Arc::make_mut(&mut ctx.settings);
-    settings.openai_key = "synthetic-key-90244".into();
-    settings.anthropic_key = "az9".into();
+    settings.test_key(crate::assistant::config::Kind::OpenAi, "synthetic-key-90244");
+    settings.test_key(crate::assistant::config::Kind::Anthropic, "az9");
     let result = call(&ctx, "jmap_request", json!({"calls":[{"name":"Core/echo", "args":{
         "password":"fake-password-01", "credentials":[{"value":"fake-secret-02"}],
         "nested":[{"refreshToken":"fake-token-03","private_key":"fake-private-04","otpAuth":"fake-otp-05",
@@ -197,7 +197,7 @@ fn message_downloads_hide_the_same_attachment_that_the_named_reader_scrubs() {
         .email("a", fake::email("mime-fixture", "inbox", "a@example.test", "b@example.test", "Test",
             "2026-11-30T00:00:00Z", "", &[json!({"name":"fixture.json","partId":"2","blobId":"json-fixture","type":"application/json"})]));
     let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(false)));
-    Arc::make_mut(&mut ctx.settings).openai_key = key.into();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, key);
     let raw = call(&ctx, "read_message", json!({"id":fake::message("mime-fixture"),"raw":true}));
     let download = call(&ctx, "jmap_download", json!({"blobId":"blobmime-fixture","type":"text/plain"}));
     let value: Value = serde_json::from_str(&download).unwrap();
@@ -313,7 +313,7 @@ fn attachment_read_decodes_utf16_bom_declared_and_alternating_nuls_before_scrubb
             .blob_bytes(id, bytes);
     }
     let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
-    Arc::make_mut(&mut ctx.settings).openai_key = key.into();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, key);
     for (id, _, _) in examples {
         let body = call(&ctx, "read_attachment", json!({"id":fake::message(id),"name":"wide.txt"}));
         assert!(body.contains("[redacted key]") && !body.contains(key) && !body.contains('\0'), "{body}");
@@ -333,7 +333,7 @@ fn encoded_mail_headers_and_raw_html_scrub_keys_before_they_leave_the_tools() {
     let html = format!("From: a@example.test\r\nSubject: {encoded}\r\nContent-Type: text/html\r\n\r\n<p>Keep fixture-header-&#107;ey-K84 here</p>");
     let store = fake::store().email("a", email).blob(&blob_id, &html);
     let mut ctx = context(&store, Actions::Auto, Arc::new(fake::TestHost::new(true)));
-    Arc::make_mut(&mut ctx.settings).openai_key = key.into();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, key);
     let headers = call(&ctx, "read_message", json!({"id":fake::message("encoded"),"headers":true}));
     assert!(headers.contains("Subject: Visible [redacted key]") && !headers.contains(&encoded), "{headers}");
     let raw = call(&ctx, "read_message", json!({"id":fake::message("encoded"),"raw":true}));

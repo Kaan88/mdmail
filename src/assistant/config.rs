@@ -1,34 +1,24 @@
-//! The assistant's settings (spec 4): one object with a slot per provider kind, so the
-//! OpenAI-compatible service, Anthropic and Claude on this computer can all be set up at once; the
-//! provider list and the pick the panel's menu uses (4.3, 4.5); the connection test and the
-//! Anthropic model list (4.4); the migration from mdmail's earlier assistant settings.
+//! The assistant's settings (spec 4): a list of connections (OpenAI-compatible services, each
+//! started from a preset or a custom address; Anthropic; Claude on this computer, at most one),
+//! one of them the default; the provider list and the pick the panel's menu uses (4.3, 4.5); the
+//! connection test and the Anthropic model list (4.4); the migrations from mdmail's earlier
+//! assistant settings (the single-slot object of version 2 and the top-level entries before it).
 //!
 //! Where things live:
 //! * The object is the `"assistant"` entry of `settings.json` (the desktop and assistant settings
 //!   file next to `prefs.json`, which settings export, import and reset already cover). It holds
-//!   no key.
-//! * The two keys are in the OS keystore (`crate::secrets`), as `{"key": …}` under
-//!   [`OPENAI_SECRET`] and [`ANTHROPIC_SECRET`]. Claude on this computer has no key.
-//! * Nothing here syncs: settings sync reads `prefs.json` only, and the settings page's rows for
-//!   these fields use `ai.` keys, which sync refuses (`settings_sync::denied`: any dotted key).
-//!   The addresses, the actions and the lookups switch decide where mail goes and what the
-//!   assistant may do; the instructions and prompts steer it. A sharee of a shared Inbox, who can
-//!   write the synced blob, must not be able to set any of them on this computer.
+//!   no key. Entries of the file and of the object that this build does not know are kept.
+//! * Each connection's key is in the OS keystore (`crate::secrets`), as `{"key", "origin"}` under
+//!   `ai-<id>-key` ([`secret_name`]). The two connections migrated from version 2 keep its entries
+//!   ([`OPENAI_SECRET`], [`ANTHROPIC_SECRET`]) because their ids are `openai` and `anthropic`.
+//!   Removing a connection deletes its entry at the next save. Claude on this computer has no key.
+//! * The settings page's rows use `ai.` keys, which settings sync refuses (`settings_sync::denied`:
+//!   any dotted key). The addresses, the actions and the lookups switch decide where mail goes
+//!   and what the assistant may do; the instructions and prompts steer it.
 //!
-//! * Each key is bound to the origin of the address it was saved with (`{"key", "origin"}`). A
-//!   request goes out with a stored key only to that origin, so a settings file imported with
-//!   another address cannot send a stored key there ([`key_check`]).
-//!
-//! Until the swap milestone (M12) nothing calls [`Settings::save`], so [`Settings::load`] keeps
-//! migrating from the earlier settings, which the current settings page still edits. The first
-//! save writes the new object; from then on it wins.
-//!
-//! Deferred to M12 (the reader settings are being reworked in parallel, and `ai.rs` still runs
-//! the assistant until then):
-//! * moving the reader setting `show_clean_spam` out of `ai::Config` (it is not an assistant
-//!   setting and has no place here);
-//! * deleting the earlier key's entry [`OLD_SECRET`] once `ai.rs` is gone (the migration only
-//!   reads it).
+//! * Each key is bound to the origin of the address it was saved with. A request goes out with a
+//!   stored key only to that origin, so a settings file imported with another address cannot
+//!   send a stored key there ([`key_check`]).
 use super::anthropic::{self, ModelInfo};
 use super::error::ProviderError;
 use super::history::{ChatOutcome, Entry, ToolDef};
@@ -41,7 +31,8 @@ pub const DEFAULT_ANTHROPIC_URL: &str = anthropic::DEFAULT_BASE_URL;
 pub const DEFAULT_ANTHROPIC_MODEL: &str = anthropic::DEFAULT_MODEL;
 pub const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
 
-/// The keystore entries of the two keys.
+/// The keystore entries of the two connections migrated from version 2 (`ai-openai-key` and
+/// `ai-anthropic-key` are [`secret_name`] of their ids).
 pub const OPENAI_SECRET: &str = "ai-openai-key";
 pub const ANTHROPIC_SECRET: &str = "ai-anthropic-key";
 /// The single key of the earlier settings (read by the migration; `ai.rs` still uses it).
@@ -61,7 +52,7 @@ pub fn claude_model_name(id: &str) -> String {
     CLAUDE_MODELS.iter().find(|(i, _)| *i == id).map(|(_, n)| n.to_string()).unwrap_or_else(|| id.to_string())
 }
 
-/// A provider kind, and the id the settings and the menu use for it.
+/// A provider kind, and the id the settings use for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     OpenAi,
@@ -70,6 +61,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 3] = [Kind::OpenAi, Kind::Anthropic, Kind::Claude];
+
     pub fn id(self) -> &'static str {
         match self {
             Kind::OpenAi => "openai",
@@ -95,6 +88,55 @@ impl Kind {
             Kind::Claude => "Claude on this computer",
         }
     }
+}
+
+/// An OpenAI-compatible service's preset: choosing it fills the address (each is the service's
+/// documented OpenAI-compatible base URL, up to and including the version).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub base_url: &'static str,
+    /// A model to suggest in the empty model field.
+    pub model: &'static str,
+}
+
+pub const PRESETS: [Preset; 7] = [
+    Preset { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+    Preset { id: "openrouter", label: "OpenRouter", base_url: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
+    Preset { id: "ollama", label: "Ollama", base_url: "http://localhost:11434/v1", model: "qwen2.5:7b" },
+    Preset { id: "lmstudio", label: "LM Studio", base_url: "http://localhost:1234/v1", model: "the model loaded in LM Studio" },
+    Preset { id: "groq", label: "Groq", base_url: "https://api.groq.com/openai/v1", model: "llama-3.3-70b-versatile" },
+    Preset { id: "mistral", label: "Mistral", base_url: "https://api.mistral.ai/v1", model: "mistral-small-latest" },
+    Preset { id: CUSTOM, label: "Custom", base_url: "", model: "gpt-4o-mini" },
+];
+pub const CUSTOM: &str = "custom";
+
+/// The preset by id; Custom for an unknown one.
+pub fn preset(id: &str) -> &'static Preset {
+    PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[PRESETS.len() - 1])
+}
+
+/// The preset whose address this is, else Custom.
+pub fn preset_for_url(url: &str) -> &'static Preset {
+    let url = trim_url(url);
+    PRESETS.iter().find(|p| !p.base_url.is_empty() && p.base_url == url).unwrap_or(preset(CUSTOM))
+}
+
+/// The keystore entry of connection `id`'s key.
+pub fn secret_name(id: &str) -> String {
+    format!("ai-{id}-key")
+}
+
+/// A connection id: 1 to 24 lower-case letters and digits, and never `api` (whose entry name is
+/// the earlier settings' [`OLD_SECRET`]).
+pub fn valid_id(id: &str) -> bool {
+    (1..=24).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && id != "api"
+}
+
+/// Whether a keystore entry name is a connection's key entry.
+pub(crate) fn is_key_slot(name: &str) -> bool {
+    name.strip_prefix("ai-").and_then(|r| r.strip_suffix("-key")).is_some_and(valid_id)
 }
 
 /// `actions`: what the assistant may do on its own.
@@ -127,31 +169,163 @@ impl Actions {
     }
 }
 
-/// The settings object (`DEFAULTS` of `lib/settings.js`, plus mdmail's two extras at the end).
+/// One service the assistant can use.
+#[derive(Clone, PartialEq)]
+pub struct Connection {
+    /// Its id ([`valid_id`]): the keystore entry's name and the panel's menu ids start with it.
+    pub id: String,
+    pub kind: Kind,
+    /// The name in the list and the panel's menu; empty means the kind's label.
+    pub name: String,
+    /// OpenAI-compatible: the preset it was started from ([`PRESETS`]); empty for the others.
+    pub preset: String,
+    /// The API address, up to and including `/v1`; empty for Claude on this computer.
+    pub base_url: String,
+    /// In the keystore, never in the file; optional for OpenAI-compatible (Ollama needs none).
+    pub key: String,
+    /// The model; for Anthropic and Claude, the default one of its menu entries.
+    pub model: String,
+    /// Anthropic: the list fetched from the Models API (only `claude-` ids).
+    pub model_list: Vec<ModelInfo>,
+    /// Claude on this computer: the CLI's path; empty means found automatically.
+    pub path: String,
+    /// Off leaves it set up but out of the panel's menu (Claude on this computer's switch).
+    pub enabled: bool,
+    /// Session-only provenance for the key, kept with the value across clones.
+    pub(crate) binding: Option<KeyBinding>,
+}
+
+impl Connection {
+    /// A new connection of `kind` with its defaults.
+    pub fn new(id: &str, kind: Kind) -> Connection {
+        let (base_url, model) = match kind {
+            Kind::OpenAi => ("", ""),
+            Kind::Anthropic => (DEFAULT_ANTHROPIC_URL, DEFAULT_ANTHROPIC_MODEL),
+            Kind::Claude => ("", DEFAULT_CLAUDE_MODEL),
+        };
+        Connection {
+            id: id.into(), kind, name: kind.label().into(),
+            preset: if kind == Kind::OpenAi { CUSTOM.into() } else { String::new() },
+            base_url: base_url.into(), key: String::new(), model: model.into(), model_list: Vec::new(),
+            path: String::new(), enabled: true, binding: None,
+        }
+    }
+
+    /// The keystore entry of its key; none for Claude on this computer.
+    pub fn slot(&self) -> Option<String> {
+        (self.kind != Kind::Claude).then(|| secret_name(&self.id))
+    }
+
+    /// Its name, or its kind's label when it has none.
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() { self.kind.label() } else { self.name.trim() }
+    }
+
+    /// The model its menu entry or default entry uses (the kind's default when blank).
+    pub fn chosen_model(&self) -> String {
+        let fallback = match self.kind {
+            Kind::OpenAi => "",
+            Kind::Anthropic => DEFAULT_ANTHROPIC_MODEL,
+            Kind::Claude => DEFAULT_CLAUDE_MODEL,
+        };
+        Some(self.model.trim()).filter(|m| !m.is_empty()).unwrap_or(fallback).to_string()
+    }
+
+    /// The models it offers: Anthropic's fetched list, else the built-in one; Claude Code's.
+    pub fn known_models(&self) -> Vec<ModelInfo> {
+        let info = |(id, name): &(&str, &str)| ModelInfo { id: id.to_string(), name: name.to_string() };
+        match self.kind {
+            Kind::Anthropic if !self.model_list.is_empty() => self.model_list.clone(),
+            Kind::Anthropic => anthropic::CLAUDE_API_MODELS.iter().map(info).collect(),
+            Kind::Claude => CLAUDE_MODELS.iter().map(info).collect(),
+            Kind::OpenAi => Vec::new(),
+        }
+    }
+
+    /// Whether it is filled in enough to use (`hasKey` is asked only for Anthropic).
+    fn usable(&self, has_key: impl FnOnce() -> bool) -> bool {
+        self.enabled && match self.kind {
+            Kind::OpenAi => !trim_url(&self.base_url).is_empty() && !self.model.trim().is_empty(),
+            Kind::Anthropic => !trim_url(&self.base_url).is_empty() && has_key(),
+            Kind::Claude => true,
+        }
+    }
+
+    pub(crate) fn key_needs_reentry(&self) -> bool {
+        matches!(&self.binding, Some(KeyBinding::Saved { origin, .. }) if origin.is_empty())
+    }
+
+    /// The origin the key may go to: the one it was typed for, or the one its keystore entry is
+    /// bound to; empty with no key.
+    fn bound_origin(&self, base: &str) -> Result<String, String> {
+        let Some(slot) = self.slot() else { return Ok(String::new()) };
+        let key = self.key.trim();
+        if key.is_empty() { return Ok(String::new()); }
+        let label = self.label();
+        match &self.binding {
+            Some(KeyBinding::Entered(origin)) if !origin.is_empty() && *origin == origin_of(base) => Ok(origin.clone()),
+            Some(KeyBinding::Entered(_)) => Err(format!("Enter the {label} API key for this address.")),
+            Some(KeyBinding::Saved { slot, origin }) => {
+                if read_entry(slot).is_some_and(|(raw, saved)| raw == key && saved.unwrap_or_default() == *origin) {
+                    Ok(origin.clone())
+                } else {
+                    Err(format!("The {label} API key changed in the keystore. Open Settings again or re-enter it."))
+                }
+            }
+            None => match stored_origin(&slot, key) {
+                Some(origin) => Ok(origin.unwrap_or_default()),
+                #[cfg(test)]
+                // Provider fixtures can construct a form without going through its key field.
+                None => Ok(origin_of(base)),
+                #[cfg(not(test))]
+                None => Err(format!("Enter the {label} API key for this address.")),
+            },
+        }
+    }
+
+    fn to_value(&self) -> Value {
+        let mut v = json!({"id": self.id, "type": self.kind.id(), "name": self.name, "model": self.model, "enabled": self.enabled});
+        match self.kind {
+            Kind::OpenAi => { v["preset"] = json!(self.preset); v["baseUrl"] = json!(self.base_url); }
+            Kind::Anthropic => {
+                v["baseUrl"] = json!(self.base_url);
+                v["modelList"] = json!(self.model_list.iter().map(|m| json!({"id": m.id, "name": m.name})).collect::<Vec<_>>());
+            }
+            Kind::Claude => v["path"] = json!(self.path),
+        }
+        v
+    }
+
+    /// A stored connection; none without a valid id and type.
+    fn from_value(v: &Value) -> Option<Connection> {
+        let o = v.as_object()?;
+        let id = o.get("id")?.as_str().filter(|id| valid_id(id))?;
+        let kind = Kind::parse(o.get("type")?.as_str()?)?;
+        let mut c = Connection::new(id, kind);
+        c.name = text(o, "name", &c.name);
+        c.base_url = text(o, "baseUrl", &c.base_url);
+        c.model = text(o, "model", &c.model);
+        c.path = text(o, "path", "");
+        c.enabled = flag(o, "enabled", true);
+        if kind == Kind::OpenAi {
+            c.preset = preset(&text(o, "preset", CUSTOM)).id.into();
+        }
+        if kind == Kind::Anthropic {
+            c.model_list = read_models(o.get("modelList").and_then(Value::as_array).map_or(&[][..], Vec::as_slice));
+        }
+        if kind != Kind::Claude { c.path.clear(); }
+        Some(c)
+    }
+}
+
+/// The settings object.
 #[derive(Clone, PartialEq)]
 pub struct Settings {
-    /// `defaultProvider`: used when several services are set up (an unknown value reads as
-    /// OpenAI-compatible, which picks the same as the extension: that entry comes first anyway)
-    pub default_provider: Kind,
-    /// `openaiBaseUrl`, up to and including `/v1`; empty means not used
-    pub openai_base_url: String,
-    /// `openaiKey`: in the keystore, optional (Ollama and LM Studio need none)
-    pub openai_key: String,
-    pub openai_model: String,
-    pub anthropic_base_url: String,
-    /// `anthropicKey`: in the keystore
-    pub anthropic_key: String,
-    pub anthropic_model: String,
-    /// Session-only provenance for the two API keys, kept with the values across clones.
-    pub(crate) key_bindings: [Option<KeyBinding>; 2],
-    /// `claudeLocal`: use the Claude Code CLI on this computer
-    pub claude_local: bool,
-    pub claude_model: String,
-    /// `claudePath`: empty means found automatically
-    pub claude_path: String,
-    /// `anthropicModelList`: fetched from the Models API (only `claude-` ids)
-    pub anthropic_model_list: Vec<ModelInfo>,
-    /// `hiddenModels`: `anthropic:<id>` and `claude:<id>` left out of the panel's menu
+    /// `connections`, in the list's (and the panel menu's) order
+    pub connections: Vec<Connection>,
+    /// `defaultConnection`: the starred connection's id (an unknown one means the first)
+    pub default_connection: String,
+    /// `hiddenModels`: `<connection id>:<model>` left out of the panel's menu
     pub hidden_models: Vec<String>,
     /// `effort`: `""` (model default), `low`, `medium`, `high` or `max`
     pub effort: String,
@@ -172,15 +346,7 @@ pub struct Settings {
 #[derive(Clone, PartialEq)]
 pub(crate) enum KeyBinding {
     Entered(String),
-    Saved { slot: &'static str, origin: String },
-}
-
-fn key_slot(kind: Kind) -> Option<(usize, &'static str)> {
-    match kind {
-        Kind::OpenAi => Some((0, OPENAI_SECRET)),
-        Kind::Anthropic => Some((1, ANTHROPIC_SECRET)),
-        Kind::Claude => None,
-    }
+    Saved { slot: String, origin: String },
 }
 
 /// The origin of an address (`scheme://host[:port]`), empty when it does not parse.
@@ -219,12 +385,12 @@ fn stored_origin(slot: &str, key: &str) -> Option<Option<String>> {
 /// Whether `key` may go to `base_url`: refused when it is a stored key saved for another origin
 /// (or for none); a key not stored is the one just typed.
 #[cfg(test)]
-fn check_stored(slot: &str, key: &str, base_url: &str, kind: Kind) -> Result<(), String> {
+fn check_stored(slot: &str, key: &str, base_url: &str, label: &str) -> Result<(), String> {
     let key = key.trim();
     let to = origin_of(base_url);
     match stored_origin(slot, key) {
         Some(Some(o)) if o == to => Ok(()),
-        Some(o) if !key.is_empty() => Err(refusal(kind.label(), o.as_deref().filter(|o| !o.is_empty()), &to)),
+        Some(o) if !key.is_empty() => Err(refusal(label, o.as_deref().filter(|o| !o.is_empty()), &to)),
         _ => Ok(()),
     }
 }
@@ -243,7 +409,7 @@ fn refusal(label: &str, from: Option<&str>, to: &str) -> String {
 /// [`key_check`] for the earlier settings' key (`ai.rs`, entry [`OLD_SECRET`]).
 #[cfg(test)]
 pub(crate) fn check_old_key(key: &str, base_url: &str, kind: Kind) -> Result<(), String> {
-    check_stored(OLD_SECRET, key, base_url, kind)
+    check_stored(OLD_SECRET, key, base_url, kind.label())
 }
 
 /// Saves `key` into `slot` (a blank key removes the entry). A key already stored keeps the origin
@@ -279,18 +445,8 @@ pub(crate) fn save_entered_legacy_key(key: &str, origin: &str) -> bool {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
-            default_provider: Kind::OpenAi,
-            openai_base_url: String::new(),
-            openai_key: String::new(),
-            openai_model: String::new(),
-            anthropic_base_url: DEFAULT_ANTHROPIC_URL.into(),
-            anthropic_key: String::new(),
-            key_bindings: [None, None],
-            anthropic_model: DEFAULT_ANTHROPIC_MODEL.into(),
-            claude_local: false,
-            claude_model: DEFAULT_CLAUDE_MODEL.into(),
-            claude_path: String::new(),
-            anthropic_model_list: Vec::new(),
+            connections: Vec::new(),
+            default_connection: String::new(),
             hidden_models: Vec::new(),
             effort: String::new(),
             instructions: String::new(),
@@ -307,9 +463,9 @@ impl Default for Settings {
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut v = self.to_value();
-        let hide = |k: &str| if k.trim().is_empty() { json!("") } else { json!("<redacted>") };
-        v["openaiKey"] = hide(&self.openai_key);
-        v["anthropicKey"] = hide(&self.anthropic_key);
+        for (stored, c) in v["connections"].as_array_mut().into_iter().flatten().zip(&self.connections) {
+            stored["key"] = if c.key.trim().is_empty() { json!("") } else { json!("<redacted>") };
+        }
         write!(f, "Settings {}", self.redactor().text(&v.to_string()))
     }
 }
@@ -319,11 +475,16 @@ pub fn row_key(field: &str) -> String {
     format!("ai.{field}")
 }
 
-/// Every field of the object by its name in the extension (the two keys included).
-pub const FIELDS: [&str; 20] = [
-    "defaultProvider", "openaiBaseUrl", "openaiKey", "openaiModel", "anthropicBaseUrl", "anthropicKey", "anthropicModel",
-    "claudeLocal", "claudeModel", "claudePath", "anthropicModelList", "hiddenModels", "effort", "instructions", "actions",
+/// Every field of the object by its name in the file.
+pub const FIELDS: [&str; 11] = [
+    "connections", "defaultConnection", "hiddenModels", "effort", "instructions", "actions",
     "lookups", "prompts", "translateTo", "memory", "hidden",
+];
+
+/// The version 2 object's provider fields: replaced by `connections` when this build saves.
+const V2_FIELDS: [&str; 12] = [
+    "defaultProvider", "openaiBaseUrl", "openaiKey", "openaiModel", "anthropicBaseUrl", "anthropicKey",
+    "anthropicModel", "claudeLocal", "claudeModel", "claudePath", "anthropicModelList", "version",
 ];
 
 fn text(o: &Map<String, Value>, k: &str, d: &str) -> String {
@@ -334,38 +495,260 @@ fn flag(o: &Map<String, Value>, k: &str, d: bool) -> bool {
     o.get(k).and_then(Value::as_bool).unwrap_or(d)
 }
 
+/// The version 2 object (one slot per kind), as the migration reads it. Tests build settings
+/// from it too: `Settings::from(Slots { … })` is what loading that object gives.
+#[derive(Clone)]
+pub struct Slots {
+    pub default_provider: Kind,
+    pub openai_base_url: String,
+    pub openai_key: String,
+    pub openai_model: String,
+    pub anthropic_base_url: String,
+    pub anthropic_key: String,
+    pub anthropic_model: String,
+    pub claude_local: bool,
+    pub claude_model: String,
+    pub claude_path: String,
+    pub anthropic_model_list: Vec<ModelInfo>,
+    pub hidden_models: Vec<String>,
+    pub effort: String,
+    pub instructions: String,
+    pub actions: Actions,
+    pub lookups: bool,
+    pub prompts: String,
+    pub translate_to: String,
+    pub memory: bool,
+    pub hidden: bool,
+}
+
+impl Default for Slots {
+    fn default() -> Slots {
+        let d = Settings::default();
+        Slots {
+            default_provider: Kind::OpenAi,
+            openai_base_url: String::new(), openai_key: String::new(), openai_model: String::new(),
+            anthropic_base_url: DEFAULT_ANTHROPIC_URL.into(), anthropic_key: String::new(), anthropic_model: DEFAULT_ANTHROPIC_MODEL.into(),
+            claude_local: false, claude_model: DEFAULT_CLAUDE_MODEL.into(), claude_path: String::new(),
+            anthropic_model_list: Vec::new(), hidden_models: d.hidden_models, effort: d.effort, instructions: d.instructions,
+            actions: d.actions, lookups: d.lookups, prompts: d.prompts, translate_to: d.translate_to, memory: d.memory, hidden: d.hidden,
+        }
+    }
+}
+
+impl Slots {
+    /// The version 2 object merged over its defaults; a value of the wrong type counts as missing.
+    fn from_value(o: &Map<String, Value>, openai_key: &str, anthropic_key: &str) -> Slots {
+        let d = Slots::default();
+        let list = |k: &str| o.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+        Slots {
+            default_provider: o.get("defaultProvider").and_then(Value::as_str).and_then(Kind::parse).unwrap_or(d.default_provider),
+            openai_base_url: text(o, "openaiBaseUrl", &d.openai_base_url),
+            openai_key: openai_key.to_string(),
+            openai_model: text(o, "openaiModel", &d.openai_model),
+            anthropic_base_url: text(o, "anthropicBaseUrl", &d.anthropic_base_url),
+            anthropic_key: anthropic_key.to_string(),
+            anthropic_model: text(o, "anthropicModel", &d.anthropic_model),
+            claude_local: flag(o, "claudeLocal", d.claude_local),
+            claude_model: text(o, "claudeModel", &d.claude_model),
+            claude_path: text(o, "claudePath", &d.claude_path),
+            anthropic_model_list: read_models(&list("anthropicModelList")),
+            hidden_models: list("hiddenModels").iter().filter_map(|m| m.as_str().map(String::from)).collect(),
+            effort: text(o, "effort", &d.effort),
+            instructions: text(o, "instructions", &d.instructions),
+            actions: o.get("actions").and_then(Value::as_str).map(Actions::parse).unwrap_or(d.actions),
+            lookups: flag(o, "lookups", d.lookups),
+            prompts: text(o, "prompts", &d.prompts),
+            translate_to: text(o, "translateTo", &d.translate_to),
+            memory: flag(o, "memory", d.memory),
+            hidden: flag(o, "hidden", d.hidden),
+        }
+    }
+}
+
+/// The migration from version 2: each slot that was set up becomes a connection with the slot's
+/// kind as its id (so its keystore entry and its hidden models' and menu ids stay the same):
+/// * OpenAI-compatible: an address, a model or a key; named after the preset of its address.
+/// * Anthropic: a key, a changed address, model or fetched list, or the default service.
+/// * Claude on this computer: switched on, a path, a changed model, or the default service (off
+///   when it was not switched on).
+///
+/// `defaultProvider` becomes the default connection.
+impl From<Slots> for Settings {
+    fn from(v: Slots) -> Settings {
+        let mut connections = Vec::new();
+        if !trim_url(&v.openai_base_url).is_empty() || !v.openai_model.trim().is_empty() || !v.openai_key.trim().is_empty() {
+            let mut c = Connection::new(Kind::OpenAi.id(), Kind::OpenAi);
+            let preset = preset_for_url(&v.openai_base_url);
+            c.preset = preset.id.into();
+            if preset.id != CUSTOM { c.name = preset.label.into(); }
+            c.base_url = v.openai_base_url;
+            c.model = v.openai_model;
+            c.key = v.openai_key;
+            connections.push(c);
+        }
+        if !v.anthropic_key.trim().is_empty() || trim_url(&v.anthropic_base_url) != DEFAULT_ANTHROPIC_URL
+            || v.anthropic_model != DEFAULT_ANTHROPIC_MODEL || !v.anthropic_model_list.is_empty() || v.default_provider == Kind::Anthropic {
+            let mut c = Connection::new(Kind::Anthropic.id(), Kind::Anthropic);
+            c.name = "Anthropic".into();
+            c.base_url = v.anthropic_base_url;
+            c.model = v.anthropic_model;
+            c.key = v.anthropic_key;
+            c.model_list = v.anthropic_model_list;
+            connections.push(c);
+        }
+        if v.claude_local || !v.claude_path.is_empty() || v.claude_model != DEFAULT_CLAUDE_MODEL || v.default_provider == Kind::Claude {
+            let mut c = Connection::new(Kind::Claude.id(), Kind::Claude);
+            c.model = v.claude_model;
+            c.path = v.claude_path;
+            c.enabled = v.claude_local;
+            connections.push(c);
+        }
+        let default_connection = if connections.iter().any(|c| c.id == v.default_provider.id()) { v.default_provider.id().to_string() }
+            else { connections.first().map(|c| c.id.clone()).unwrap_or_default() };
+        Settings {
+            connections, default_connection, hidden_models: v.hidden_models, effort: v.effort, instructions: v.instructions,
+            actions: v.actions, lookups: v.lookups, prompts: v.prompts, translate_to: v.translate_to, memory: v.memory, hidden: v.hidden,
+        }
+    }
+}
+
 impl Settings {
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        self.connections.iter().map(|c| c.key.as_str())
+    }
+
     fn redactor(&self) -> super::redact::Redactor {
-        super::redact::Redactor::new([self.openai_key.as_str(), self.anthropic_key.as_str()])
+        super::redact::Redactor::new(self.keys())
     }
 
     pub(crate) fn provider_redactor(&self) -> super::redact::Redactor {
         let saved = configured_keys();
-        super::redact::Redactor::new(saved.iter().map(String::as_str)
-            .chain([self.openai_key.as_str(), self.anthropic_key.as_str()]))
+        super::redact::Redactor::new(saved.iter().map(String::as_str).chain(self.keys()))
     }
 
     pub(crate) fn redact(&self, text: &str) -> String { self.provider_redactor().text(text) }
 
-    pub(crate) fn key_needs_reentry(&self, kind: Kind) -> bool {
-        key_slot(kind).is_some_and(|(i, _)| matches!(&self.key_bindings[i],
-            Some(KeyBinding::Saved { origin, .. }) if origin.is_empty()))
+    /// Connection `id`.
+    pub fn conn(&self, id: &str) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub fn conn_mut(&mut self, id: &str) -> Option<&mut Connection> {
+        self.connections.iter_mut().find(|c| c.id == id)
+    }
+
+    /// The default connection: the starred one, else the first.
+    pub fn default_conn(&self) -> Option<&Connection> {
+        self.conn(&self.default_connection).or(self.connections.first())
+    }
+
+    /// The connection a menu entry belongs to (a fixture's entry: the first of its kind).
+    pub fn connection_of(&self, p: &Provider) -> Option<&Connection> {
+        self.conn(p.conn_id()).filter(|c| c.kind == p.kind).or_else(|| self.connections.iter().find(|c| c.kind == p.kind))
+    }
+
+    /// Claude on this computer's CLI path (empty: found automatically).
+    pub fn claude_path(&self) -> String {
+        self.connections.iter().find(|c| c.kind == Kind::Claude).map(|c| c.path.clone()).unwrap_or_default()
+    }
+
+    /// A new id: the kind's own for the first of it, else `c2`, `c3` …
+    fn new_id(&self, kind: Kind) -> String {
+        if self.conn(kind.id()).is_none() { return kind.id().into(); }
+        (2..).map(|n| format!("c{n}")).find(|id| self.conn(id).is_none()).expect("a free id")
+    }
+
+    /// Adds a connection of `kind` (OpenAI-compatible from `preset`) and returns its id; none
+    /// for a second Claude on this computer.
+    pub fn add_connection(&mut self, kind: Kind, preset_id: &str) -> Option<String> {
+        if kind == Kind::Claude && self.connections.iter().any(|c| c.kind == Kind::Claude) { return None; }
+        let id = self.new_id(kind);
+        let mut c = Connection::new(&id, kind);
+        if kind == Kind::OpenAi { apply_preset(&mut c, preset(preset_id)); }
+        if self.connections.is_empty() { self.default_connection = id.clone(); }
+        self.connections.push(c);
+        Some(id)
+    }
+
+    /// Removes connection `id`, its hidden models, and the star (which goes to the first left).
+    /// Its key entry is deleted at the next save.
+    pub fn remove_connection(&mut self, id: &str) {
+        self.connections.retain(|c| c.id != id);
+        let prefix = format!("{id}:");
+        self.hidden_models.retain(|m| !m.starts_with(&prefix));
+        if self.default_connection == id {
+            self.default_connection = self.connections.first().map(|c| c.id.clone()).unwrap_or_default();
+        }
+    }
+
+    /// Changes a connection's kind: the address, model, key and hidden models start over.
+    /// Refused for a second Claude on this computer.
+    pub fn set_kind(&mut self, id: &str, kind: Kind) -> bool {
+        let other_claude = self.connections.iter().any(|c| c.kind == Kind::Claude && c.id != id);
+        let Some(c) = self.conn_mut(id) else { return false };
+        if c.kind == kind { return true; }
+        if kind == Kind::Claude && other_claude { return false; }
+        let named = c.name.trim().is_empty() || c.name == c.kind.label() || PRESETS.iter().any(|p| p.label == c.name);
+        let mut next = Connection::new(id, kind);
+        if !named { next.name = c.name.clone(); }
+        *c = next;
+        let prefix = format!("{id}:");
+        self.hidden_models.retain(|m| !m.starts_with(&prefix));
+        true
+    }
+
+    /// Chooses an OpenAI-compatible connection's preset: it fills the address (Custom keeps the
+    /// one typed) and a name that was the old preset's.
+    pub fn set_preset(&mut self, id: &str, preset_id: &str) {
+        let Some(c) = self.conn_mut(id).filter(|c| c.kind == Kind::OpenAi) else { return };
+        let typed = c.base_url.clone();
+        apply_preset(c, preset(preset_id));
+        let url = std::mem::replace(&mut c.base_url, typed);
+        self.set_base_url(id, &url);
+    }
+
+    /// Changing the address forgets the form's cached credential. A new key must be entered.
+    pub fn set_base_url(&mut self, id: &str, url: &str) {
+        let url = trim_url(url);
+        let Some(c) = self.conn(id) else { return };
+        if trim_url(&c.base_url) != url { self.set_key(id, ""); }
+        if let Some(c) = self.conn_mut(id) {
+            c.base_url = url;
+            if c.kind == Kind::OpenAi && c.preset != CUSTOM && preset(&c.preset).base_url != c.base_url { c.preset = CUSTOM.into(); }
+        }
+    }
+
+    pub(crate) fn set_key(&mut self, id: &str, key: &str) {
+        let Some(c) = self.conn_mut(id) else { return };
+        if c.kind == Kind::Claude { return; }
+        let needs_reentry = c.key_needs_reentry();
+        let key = key.trim();
+        if c.key == key && !needs_reentry { return; }
+        c.key = key.into();
+        c.binding = (!key.is_empty()).then(|| KeyBinding::Entered(origin_of(&c.base_url)));
+    }
+
+    pub(crate) fn key_needs_reentry(&self, id: &str) -> bool {
+        self.conn(id).is_some_and(Connection::key_needs_reentry)
     }
 
     fn validate_provider_fields(&self, redactor: &super::redact::Redactor) -> Result<(), String> {
+        for c in &self.connections {
+            // the kind's label: the name itself may be what holds the key
+            let label = c.kind.label();
+            for (what, value) in [("name", &c.name), ("API address", &c.base_url), ("model", &c.model), ("executable path", &c.path)] {
+                if redactor.contains_key(value) || (what == "API address" && redactor.contains_key(&crate::mailto::decode_lenient(value))) {
+                    return Err(format!("The {label} {what} contains a configured API key. Remove it before continuing."));
+                }
+            }
+        }
         for (label, value) in [
-            ("OpenAI-compatible API address", &self.openai_base_url),
-            ("Anthropic API address", &self.anthropic_base_url),
-            ("OpenAI-compatible model", &self.openai_model),
-            ("Anthropic model", &self.anthropic_model),
-            ("Claude model", &self.claude_model),
-            ("Claude executable path", &self.claude_path),
             ("Instructions", &self.instructions),
             ("Saved prompts", &self.prompts),
             ("Translation language", &self.translate_to),
             ("Effort", &self.effort),
         ] {
-            if redactor.contains_key(value) || (label.ends_with("API address") && redactor.contains_key(&crate::mailto::decode_lenient(value))) {
+            if redactor.contains_key(value) {
                 return Err(format!("{label} contains a configured API key. Remove it before continuing."));
             }
         }
@@ -390,27 +773,30 @@ impl Settings {
         Ok(())
     }
 
-    /// The stored object merged over the defaults (`{...DEFAULTS, ...settings}`); a value of the
-    /// wrong type counts as missing. Keys stored in the object are ignored: they come from the
-    /// keystore.
-    pub fn from_value(v: &Value, openai_key: &str, anthropic_key: &str) -> Settings {
-        let d = Settings::default();
+    /// The stored object merged over the defaults; a value of the wrong type counts as missing,
+    /// and a connection without a valid id or type, or with an id already used, is left out (as is
+    /// a second Claude on this computer). Keys stored in the object are ignored: each comes from
+    /// `secret`, the keystore entry's text. A version 2 object (no `connections`) is migrated.
+    pub fn from_value(v: &Value, secret: &dyn Fn(&str) -> Option<String>) -> Settings {
         let empty = Map::new();
         let o = v.as_object().unwrap_or(&empty);
+        let key = |slot: &str| secret(slot).map(|s| entry_of(&s).0).unwrap_or_default();
+        let Some(list) = o.get("connections").and_then(Value::as_array) else {
+            return Settings::from(Slots::from_value(o, &key(OPENAI_SECRET), &key(ANTHROPIC_SECRET)));
+        };
+        let mut connections: Vec<Connection> = Vec::new();
+        for c in list.iter().filter_map(Connection::from_value) {
+            if connections.iter().any(|o| o.id == c.id || (c.kind == Kind::Claude && o.kind == Kind::Claude)) { continue; }
+            connections.push(c);
+        }
+        for c in &mut connections {
+            if let Some(slot) = c.slot() { c.key = key(&slot); }
+        }
+        let d = Settings::default();
         let list = |k: &str| o.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
         Settings {
-            default_provider: o.get("defaultProvider").and_then(Value::as_str).and_then(Kind::parse).unwrap_or(d.default_provider),
-            openai_base_url: text(o, "openaiBaseUrl", &d.openai_base_url),
-            openai_key: openai_key.to_string(),
-            openai_model: text(o, "openaiModel", &d.openai_model),
-            anthropic_base_url: text(o, "anthropicBaseUrl", &d.anthropic_base_url),
-            anthropic_key: anthropic_key.to_string(),
-            anthropic_model: text(o, "anthropicModel", &d.anthropic_model),
-            key_bindings: [None, None],
-            claude_local: flag(o, "claudeLocal", d.claude_local),
-            claude_model: text(o, "claudeModel", &d.claude_model),
-            claude_path: text(o, "claudePath", &d.claude_path),
-            anthropic_model_list: read_models(&list("anthropicModelList")),
+            connections,
+            default_connection: text(o, "defaultConnection", ""),
             hidden_models: list("hiddenModels").iter().filter_map(|m| m.as_str().map(String::from)).collect(),
             effort: text(o, "effort", &d.effort),
             instructions: text(o, "instructions", &d.instructions),
@@ -423,46 +809,12 @@ impl Settings {
         }
     }
 
-    /// Changing the address forgets the form's cached credential. A new key must be entered.
-    pub fn set_openai_base_url(&mut self, url: &str) {
-        let url = trim_url(url);
-        if trim_url(&self.openai_base_url) != url { self.set_key(Kind::OpenAi, ""); }
-        self.openai_base_url = url;
-    }
-
-    /// [`set_openai_base_url`](Settings::set_openai_base_url) for the Anthropic address.
-    pub fn set_anthropic_base_url(&mut self, url: &str) {
-        let url = trim_url(url);
-        if trim_url(&self.anthropic_base_url) != url { self.set_key(Kind::Anthropic, ""); }
-        self.anthropic_base_url = url;
-    }
-
-    pub(crate) fn set_key(&mut self, kind: Kind, key: &str) {
-        let Some((i, _)) = key_slot(kind) else { return };
-        let needs_reentry = self.key_needs_reentry(kind);
-        let (field, base) = match kind {
-            Kind::OpenAi => (&mut self.openai_key, &self.openai_base_url),
-            _ => (&mut self.anthropic_key, &self.anthropic_base_url),
-        };
-        let key = key.trim();
-        if field == key && !needs_reentry { return; }
-        *field = key.into();
-        self.key_bindings[i] = (!key.is_empty()).then(|| KeyBinding::Entered(origin_of(base)));
-    }
-
-    /// The object as stored: every field but the two keys.
+    /// The object as stored: every field but the keys.
     pub fn to_value(&self) -> Value {
         json!({
-            "version": 2,
-            "defaultProvider": self.default_provider.id(),
-            "openaiBaseUrl": self.openai_base_url,
-            "openaiModel": self.openai_model,
-            "anthropicBaseUrl": self.anthropic_base_url,
-            "anthropicModel": self.anthropic_model,
-            "claudeLocal": self.claude_local,
-            "claudeModel": self.claude_model,
-            "claudePath": self.claude_path,
-            "anthropicModelList": self.anthropic_model_list.iter().map(|m| json!({"id": m.id, "name": m.name})).collect::<Vec<_>>(),
+            "version": 3,
+            "connections": self.connections.iter().map(Connection::to_value).collect::<Vec<_>>(),
+            "defaultConnection": self.default_connection,
             "hiddenModels": self.hidden_models,
             "effort": self.effort,
             "instructions": self.instructions,
@@ -475,7 +827,7 @@ impl Settings {
         })
     }
 
-    /// Reads the settings: the `"assistant"` object of `settings.json` and the two keys, or (no
+    /// Reads the settings: the `"assistant"` object of `settings.json` and the keys, or (no
     /// object yet) the migration from the earlier settings.
     pub fn load() -> Settings {
         let file = read_file().unwrap_or(json!({}));
@@ -485,22 +837,21 @@ impl Settings {
     /// [`load`](Settings::load) over a given file and keystore (the keys only: the origins they
     /// are bound to stay in the keystore, see [`key_check`]).
     pub fn load_from(file: &Value, secret: &dyn Fn(&str) -> Option<String>) -> Settings {
-        let read = |slot| {
+        let binding = |slot: &str| {
             let (key, origin) = secret(slot).map(|s| entry_of(&s)).unwrap_or_default();
-            let binding = (!key.trim().is_empty()).then(|| KeyBinding::Saved { slot, origin: origin.unwrap_or_default() });
-            (key, binding)
+            (!key.trim().is_empty()).then(|| KeyBinding::Saved { slot: slot.into(), origin: origin.unwrap_or_default() })
         };
         let mut settings = if let Some(a) = file.get("assistant").filter(|a| a.is_object()) {
-            let (openai, openai_binding) = read(OPENAI_SECRET);
-            let (anthropic, anthropic_binding) = read(ANTHROPIC_SECRET);
-            let mut settings = Settings::from_value(a, &openai, &anthropic);
-            settings.key_bindings = [openai_binding, anthropic_binding];
+            let mut settings = Settings::from_value(a, secret);
+            for c in &mut settings.connections {
+                c.binding = c.slot().and_then(|slot| binding(&slot));
+            }
             settings
         } else {
-            let (key, binding) = read(OLD_SECRET);
+            let (key, _) = secret(OLD_SECRET).map(|s| entry_of(&s)).unwrap_or_default();
             let mut settings = migrate(file, &key);
-            let (i, _) = key_slot(settings.default_provider).unwrap();
-            settings.key_bindings[i] = binding;
+            let id = settings.default_connection.clone();
+            if let Some(c) = settings.conn_mut(&id) { c.binding = binding(OLD_SECRET); }
             settings
         };
         let redactor = settings.redactor();
@@ -508,20 +859,21 @@ impl Settings {
         settings
     }
 
-    /// Saves the panel's effort choice, migrating a legacy key before creating the v2 object.
+    /// Saves the panel's effort choice, migrating a legacy key before creating the object.
     pub(crate) fn save_effort(&mut self, effort: &str) -> Result<(), String> {
         self.effort = update_v2_settings(|settings| settings.effort = effort.into())?.effort;
         Ok(())
     }
 
-    /// Saves the object into `settings.json` (keeping the file's other entries) and the keys into
-    /// the keystore (a blank key removes its entry). Refuses to write over a `settings.json` that
+    /// Saves the object into `settings.json` (keeping the file's other entries, and the object's
+    /// entries this build does not know) and the keys into the keystore (a blank key, and the key
+    /// of a removed connection, removes its entry). Refuses to write over a `settings.json` that
     /// does not parse, so a damaged file is never replaced by one holding only this object.
     ///
     /// A key keeps the origin its keystore entry is bound to while it stays the same (a migrated
     /// key, the one of the earlier entry); only a key that differs from the stored one is bound to
-    /// its slot's address now. So changing only the address does not move a stored key to it: the
-    /// key has to be cleared and entered again.
+    /// its connection's address now. So changing only the address does not move a stored key to
+    /// it: the key has to be cleared and entered again.
     pub fn save(&mut self) -> Result<(), String> {
         *self = update_v2_settings(|settings| settings.clone_from(self))?;
         Ok(())
@@ -534,14 +886,25 @@ impl Settings {
         let redactor = self.provider_redactor();
         self.validate_provider_fields(&redactor)?;
         self.scrub_model_menu(&redactor);
-        file["assistant"] = self.to_value();
+        // the key entries the file named before: the ones of connections gone are deleted
+        let before_ids: Vec<String> = file.get("assistant").filter(|a| a.is_object())
+            .map(|a| Settings::from_value(a, &|_| None).connections.into_iter().filter_map(|c| c.slot()).collect())
+            .unwrap_or_default();
+        let mut object = file.get("assistant").and_then(Value::as_object).cloned().unwrap_or_default();
+        for k in V2_FIELDS { object.remove(k); }
+        if let Value::Object(fields) = self.to_value() { object.extend(fields); }
+        file["assistant"] = Value::Object(object);
         scrub_file_models(&mut file, &redactor);
         reject_file_keys(&file, &redactor)?;
-        let slots = [
-            (OPENAI_SECRET, self.openai_key.trim(), self.bound_origin(Kind::OpenAi, &self.openai_base_url)?),
-            (ANTHROPIC_SECRET, self.anthropic_key.trim(), self.bound_origin(Kind::Anthropic, &self.anthropic_base_url)?),
-        ];
-        let before = slots.each_ref().map(|(name, _, _)| crate::secrets::get(name));
+        let mut slots: Vec<(String, String, String)> = Vec::new();
+        for c in &self.connections {
+            let Some(slot) = c.slot() else { continue };
+            slots.push((slot, c.key.trim().to_string(), c.bound_origin(&c.base_url)?));
+        }
+        for gone in before_ids.into_iter().chain([OPENAI_SECRET.to_string(), ANTHROPIC_SECRET.to_string()]) {
+            if !slots.iter().any(|(s, _, _)| *s == gone) { slots.push((gone, String::new(), String::new())); }
+        }
+        let before: Vec<Option<String>> = slots.iter().map(|(name, _, _)| crate::secrets::get(name)).collect();
         let result = if slots.iter().all(|(name, key, origin)| {
             if key.is_empty() {
                 crate::secrets::delete(name);
@@ -556,7 +919,7 @@ impl Settings {
         };
         if let Err(e) = result {
             let mut restored = true;
-            for ((name, _, _), old) in slots.into_iter().zip(before) {
+            for ((name, _, _), old) in slots.iter().zip(before) {
                 if crate::secrets::get(name) == old { continue; }
                 if let Some(raw) = old {
                     restored &= crate::secrets::set(name, &raw);
@@ -565,13 +928,15 @@ impl Settings {
                     restored &= crate::secrets::get(name).is_none();
                 }
             }
-            return if restored { Err(e) } else { Err(format!("{e} Check both API keys before trying again.")) };
+            return if restored { Err(e) } else { Err(format!("{e} Check the API keys before trying again.")) };
         }
-        self.key_bindings = slots.map(|(slot, key, origin)| {
-            (!key.is_empty()).then_some(KeyBinding::Saved { slot, origin })
-        });
-        self.openai_key = self.openai_key.trim().into();
-        self.anthropic_key = self.anthropic_key.trim().into();
+        for c in &mut self.connections {
+            c.key = c.key.trim().into();
+            c.binding = match (c.slot(), slots.iter().find(|(s, _, _)| Some(s) == c.slot().as_ref())) {
+                (Some(slot), Some((_, key, origin))) if !key.is_empty() => Some(KeyBinding::Saved { slot, origin: origin.clone() }),
+                _ => None,
+            };
+        }
         Ok(())
     }
 
@@ -580,39 +945,25 @@ impl Settings {
         let redactor = self.provider_redactor();
         self.scrub_model_menu(&redactor);
         update_v2_settings(|saved| {
-            saved.anthropic_model_list.clone_from(&self.anthropic_model_list);
+            for c in &mut saved.connections {
+                if let Some(form) = self.conn(&c.id).filter(|f| f.kind == c.kind) { c.model_list.clone_from(&form.model_list); }
+            }
             saved.hidden_models.clone_from(&self.hidden_models);
         }).map(|_| ())
     }
 
-    fn bound_origin(&self, kind: Kind, base: &str) -> Result<String, String> {
-        let (i, slot) = key_slot(kind).expect("API provider");
-        let key = if i == 0 { &self.openai_key } else { &self.anthropic_key }.trim();
-        if key.is_empty() { return Ok(String::new()); }
-        match &self.key_bindings[i] {
-            Some(KeyBinding::Entered(origin)) if !origin.is_empty() && *origin == origin_of(base) => Ok(origin.clone()),
-            Some(KeyBinding::Entered(_)) => Err(format!("Enter the {} API key for this address.", kind.label())),
-            Some(KeyBinding::Saved { slot, origin }) => {
-                if read_entry(slot).is_some_and(|(raw, saved)| raw == key && saved.unwrap_or_default() == *origin) {
-                    Ok(origin.clone())
-                } else {
-                    Err(format!("The {} API key changed in the keystore. Open Settings again or re-enter it.", kind.label()))
-                }
-            }
-            None => match stored_origin(slot, key) {
-                Some(origin) => Ok(origin.unwrap_or_default()),
-                #[cfg(test)]
-                // Provider fixtures can construct a form without going through its key field.
-                None => Ok(origin_of(base)),
-                #[cfg(not(test))]
-                None => Err(format!("Enter the {} API key for this address.", kind.label())),
-            },
-        }
-    }
-
     fn scrub_model_menu(&mut self, redactor: &super::redact::Redactor) {
-        scrub_models(&mut self.anthropic_model_list, redactor);
+        for c in &mut self.connections { scrub_models(&mut c.model_list, redactor); }
     }
+}
+
+/// Fills a connection from a preset: the address (Custom keeps the one typed), and the name
+/// when it is still a preset's or the kind's.
+fn apply_preset(c: &mut Connection, p: &Preset) {
+    let named = c.name.trim().is_empty() || c.name == c.kind.label() || PRESETS.iter().any(|q| q.label == c.name);
+    c.preset = p.id.into();
+    if !p.base_url.is_empty() { c.base_url = p.base_url.into(); }
+    if named { c.name = if p.id == CUSTOM { c.kind.label().into() } else { p.label.into() }; }
 }
 
 fn read_models(list: &[Value]) -> Vec<ModelInfo> {
@@ -631,23 +982,42 @@ fn scrub_models(models: &mut Vec<ModelInfo>, redactor: &super::redact::Redactor)
 }
 
 fn scrub_file_models(file: &mut Value, redactor: &super::redact::Redactor) {
-    if let Some(a) = file.get_mut("assistant").and_then(Value::as_object_mut) {
-        a.remove("openaiKey");
-        a.remove("anthropicKey");
-        if let Some(list) = a.get_mut("anthropicModelList").and_then(Value::as_array_mut) {
+    let Some(a) = file.get_mut("assistant").and_then(Value::as_object_mut) else { return };
+    a.remove("openaiKey");
+    a.remove("anthropicKey");
+    let scrub = |list: &mut Value| {
+        if let Some(list) = list.as_array_mut() {
             let mut models = read_models(list);
             scrub_models(&mut models, redactor);
             *list = models.into_iter().map(|m| json!({"id": m.id, "name": m.name})).collect();
         }
+    };
+    if let Some(list) = a.get_mut("anthropicModelList") { scrub(list); }
+    for c in a.get_mut("connections").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(c) = c.as_object_mut() {
+            c.remove("key");
+            if let Some(list) = c.get_mut("modelList") { scrub(list); }
+        }
     }
 }
 
-pub(crate) fn configured_keys() -> [String; 3] {
+/// The keystore entries of the connections' keys the file names, and the two of version 2.
+pub(crate) fn key_slots() -> Vec<String> {
+    let file = read_file().unwrap_or_default();
+    let mut slots = vec![OPENAI_SECRET.to_string(), ANTHROPIC_SECRET.to_string()];
+    if let Some(a) = file.get("assistant").filter(|a| a.is_object()) {
+        for slot in Settings::from_value(a, &|_| None).connections.iter().filter_map(Connection::slot) {
+            if !slots.contains(&slot) { slots.push(slot); }
+        }
+    }
+    slots
+}
+
+pub(crate) fn configured_keys() -> Vec<String> {
     // Automated demo runs have no access to the secret store.
-    let read = !crate::automation::enabled();
-    [OPENAI_SECRET, ANTHROPIC_SECRET, OLD_SECRET].map(|slot| {
-        read.then(|| read_entry(slot)).flatten().map(|(key, _)| key).unwrap_or_default()
-    })
+    if crate::automation::enabled() { return Vec::new(); }
+    key_slots().iter().map(String::as_str).chain([OLD_SECRET])
+        .filter_map(|slot| read_entry(slot).map(|(key, _)| key)).collect()
 }
 
 pub(crate) fn backup_value(mut backup: Value) -> Value {
@@ -658,7 +1028,7 @@ pub(crate) fn backup_value(mut backup: Value) -> Value {
     backup
 }
 
-/// Apply and save a v2 edit, migrating the legacy slot and its bound keystore entry first.
+/// Apply and save an edit, migrating the earlier settings and their bound keystore entry first.
 /// The panel should use this for Effort and other single-setting edits.
 pub(crate) fn update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
     let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
@@ -672,20 +1042,45 @@ pub(crate) fn update_v2_settings(edit: impl FnOnce(&mut Settings)) -> Result<Set
 
 pub(crate) static SYNC_SETTINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Before a sync: the object is written in this build's form (from the earlier settings and
+/// their key, or from a version 2 object), so the synced fields and key entries are its own.
 pub(crate) fn ensure_sync_v2() -> Result<(), String> {
     let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let file = read_file()?;
-    if !file["assistant"].is_object() && crate::secrets::exists(OLD_SECRET) {
+    let assistant = file.get("assistant").filter(|a| a.is_object());
+    let earlier = assistant.is_none() && crate::secrets::exists(OLD_SECRET);
+    let version_2 = assistant.is_some_and(|a| a.get("connections").is_none());
+    if earlier || version_2 {
         let mut settings = Settings::load_from(&file, &crate::secrets::get);
         settings.save_v2(file)?;
     }
     Ok(())
 }
 
+/// The object as synced: this build's form, without the CLI's path (it is this computer's).
+fn local_object(file: &Value) -> Value {
+    match file.get("assistant").filter(|a| a.is_object()) {
+        Some(a) if a.get("connections").is_some() => {
+            let mut a = a.clone();
+            for k in V2_FIELDS { a.as_object_mut().map(|o| o.remove(k)); }
+            a
+        }
+        Some(a) => Settings::from_value(a, &|slot| crate::secrets::exists(slot).then(|| "present".into())).to_value(),
+        None => migrate(file, "").to_value(),
+    }
+}
+
+fn without_paths(mut v: Value) -> Value {
+    for c in v["connections"].as_array_mut().into_iter().flatten() {
+        if let Some(c) = c.as_object_mut() { c.remove("path"); }
+    }
+    v
+}
+
 pub(crate) fn sync_settings() -> Result<Value, String> {
     let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let file = read_file()?;
-    Ok(file.get("assistant").cloned().unwrap_or_else(|| migrate(&file, "").to_value()))
+    Ok(without_paths(local_object(&file)))
 }
 
 /// The reader settings kept in this file that sync. `renderMode` and `remoteImages` were two more;
@@ -707,7 +1102,8 @@ pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<
     let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
     let mut file = read_file()?;
     if !file.is_object() { return Err("Could not read the assistant settings object.".into()); }
-    let before = file.get("assistant").cloned().unwrap_or_else(|| migrate(&file, "").to_value());
+    let local = local_object(&file);
+    let before = without_paths(local.clone());
     let desktop = sync_desktop_values(&file);
     let defaults = Settings::default().to_value();
     let mut desktop_changed = false;
@@ -725,27 +1121,36 @@ pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<
         // Keep the recorded type and the machine-specific CLI path. Restore a default on deletion.
         let value = if value.is_null() { &defaults[name] } else { value };
         if std::mem::discriminant(value) != std::mem::discriminant(&defaults[name]) { continue; }
-        next[name] = value.clone();
-        applied.push((name.clone(), value.clone()));
+        next[name] = if name == "connections" { without_paths(json!({"connections": value}))["connections"].take() } else { value.clone() };
+        applied.push((name.clone(), next[name].clone()));
     }
     let assistant_changed = next != before;
-    if assistant_changed { file["assistant"] = next; }
+    if assistant_changed {
+        // this computer's CLI path stays with its connection
+        for c in next["connections"].as_array_mut().into_iter().flatten() {
+            let path = local["connections"].as_array().into_iter().flatten()
+                .find(|l| l["id"] == c["id"] && l["type"] == c["type"]).and_then(|l| l.get("path")).cloned();
+            if let (Some(path), Some(c)) = (path, c.as_object_mut()) { c.insert("path".into(), path); }
+        }
+        let mut object = file.get("assistant").and_then(Value::as_object).cloned().unwrap_or_default();
+        for k in V2_FIELDS { object.remove(k); }
+        if let Value::Object(fields) = next { object.extend(fields); }
+        file["assistant"] = Value::Object(object);
+    }
     if assistant_changed || desktop_changed { write_file(&file)?; }
     Ok(applied)
 }
 
-/// Whether the settings' key for `kind` may go to `base_url`, read from the keystore: refused
-/// when it is a stored key (its slot's, or the earlier entry's) saved for another origin (an
-/// imported or edited settings file points the slot elsewhere). A key not stored is the one just
+/// Whether the connection's key may go to `base_url`, read from the keystore: refused when it is
+/// a stored key (its entry's, or the earlier entry's) saved for another origin (an imported or
+/// edited settings file points the connection elsewhere). A key not stored is the one just
 /// typed, and may go where it is tested.
-pub fn key_check(s: &Settings, kind: Kind, base_url: &str) -> Result<(), ProviderError> {
-    let Some((i, _)) = key_slot(kind) else { return Ok(()) };
-    let key = if i == 0 { &s.openai_key } else { &s.anthropic_key };
-    if key.trim().is_empty() { return Ok(()); }
-    let from = s.bound_origin(kind, base_url).map_err(ProviderError::new)?;
+pub fn key_check(c: &Connection, base_url: &str) -> Result<(), ProviderError> {
+    if c.slot().is_none() || c.key.trim().is_empty() { return Ok(()); }
+    let from = c.bound_origin(base_url).map_err(ProviderError::new)?;
     let to = origin_of(base_url);
     if !from.is_empty() && from == to { Ok(()) }
-    else { Err(ProviderError::new(refusal(kind.label(), (!from.is_empty()).then_some(from.as_str()), &to))) }
+    else { Err(ProviderError::new(refusal(c.label(), (!from.is_empty()).then_some(from.as_str()), &to))) }
 }
 
 /// A keystore entry: `{"key", "origin"}`, `{"key"}`, or an older bare key.
@@ -798,13 +1203,13 @@ const OLD_OPENAI_URL: &str = "https://api.openai.com/v1";
 const OLD_OPENAI_MODEL: &str = "gpt-4o-mini";
 
 /// The new settings from the earlier ones (`settings.json`'s top-level entries, read as
-/// `ai::Config::load` reads them, and the key of `ai-api-key`):
+/// `ai::Config::load` reads them, and the key of `ai-api-key`), through the version 2 slots:
 ///
 /// | earlier | new |
 /// |---|---|
-/// | `provider` 0, `base`, `model`, key | the OpenAI-compatible slot, when a key was set or the address is not the earlier default (else left empty, as the extension starts) |
-/// | `provider` 1, `base`, `model`, key | the Anthropic slot |
-/// | `provider` | `defaultProvider` |
+/// | `provider` 0, `base`, `model`, key | the OpenAI-compatible connection, when a key was set or the address is not the earlier default (else none, as the extension starts) |
+/// | `provider` 1, `base`, `model`, key | the Anthropic connection |
+/// | `provider` | the default connection |
 /// | `actions` 0 / 1 / 2 | `off` / `ask` / `auto` |
 /// | `lang` | `translateTo` |
 /// | `instructions`, `prompts` | as they are |
@@ -820,11 +1225,11 @@ pub fn migrate(old: &Value, old_key: &str) -> Settings {
         Kind::Anthropic => s.anthropic_key = key.into(),
         Kind::Claude => {}
     }
-    s
+    Settings::from(s)
 }
 
-fn migrate_fields(old: &Value, legacy_key_present: bool) -> Settings {
-    let mut s = Settings::default();
+fn migrate_fields(old: &Value, legacy_key_present: bool) -> Slots {
+    let mut s = Slots::default();
     let o = old.as_object().cloned().unwrap_or_default();
     let provider = o.get("provider").and_then(Value::as_i64).unwrap_or(0).clamp(0, 1);
     let base = |d: &str| text(&o, "base", d);
@@ -859,28 +1264,27 @@ fn migrate_fields(old: &Value, legacy_key_present: bool) -> Settings {
 /// One entry of the panel's menu (`availableProviders`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provider {
-    /// `openai`, `anthropic:<model>` or `claude:<model>`
+    /// the connection's id (OpenAI-compatible), else `<connection id>:<model>`
     pub id: String,
     pub kind: Kind,
     pub label: &'static str,
-    /// `Anthropic · Opus 5.5`, `Claude · Sonnet 5.5`; none for the OpenAI-compatible entry
+    /// `OpenRouter · gpt-4o-mini`, `Anthropic · Opus 5.5`, `Claude · Sonnet 5.5`
     pub title: Option<String>,
     pub model: String,
     /// empty for Claude on this computer
     pub base_url: String,
 }
 
-/// `hiddenKey(service, model)`
-pub fn hidden_key(service: &str, model: &str) -> String {
-    format!("{service}:{model}")
+impl Provider {
+    /// The id of the connection the entry belongs to.
+    pub fn conn_id(&self) -> &str {
+        self.id.split(':').next().unwrap_or("")
+    }
 }
 
-/// `anthropicModels(s)`: the fetched list, else the built-in one.
-pub fn anthropic_models(s: &Settings) -> Vec<ModelInfo> {
-    if !s.anthropic_model_list.is_empty() {
-        return s.anthropic_model_list.clone();
-    }
-    anthropic::CLAUDE_API_MODELS.iter().map(|(id, name)| ModelInfo { id: id.to_string(), name: name.to_string() }).collect()
+/// `hiddenKey(connection, model)`
+pub fn hidden_key(service: &str, model: &str) -> String {
+    format!("{service}:{model}")
 }
 
 /// `visibleModels`: all known models plus the chosen default (put first when it is not known),
@@ -894,70 +1298,34 @@ pub fn visible_models(s: &Settings, service: &str, known: &[String], chosen: &st
     if shown.is_empty() { vec![chosen.to_string()] } else { shown }
 }
 
-fn chosen_anthropic(s: &Settings) -> String {
-    Some(s.anthropic_model.trim()).filter(|m| !m.is_empty()).unwrap_or(DEFAULT_ANTHROPIC_MODEL).to_string()
-}
-
-fn chosen_claude(s: &Settings) -> String {
-    Some(s.claude_model.trim()).filter(|m| !m.is_empty()).unwrap_or(DEFAULT_CLAUDE_MODEL).to_string()
-}
-
-fn provider_enabled(s: &Settings, kind: Kind, has_key: impl FnOnce() -> bool) -> bool {
-    match kind {
-        Kind::OpenAi => !trim_url(&s.openai_base_url).is_empty() && !s.openai_model.trim().is_empty(),
-        Kind::Anthropic => !trim_url(&s.anthropic_base_url).is_empty() && has_key(),
-        Kind::Claude => s.claude_local,
-    }
-}
-
-/// `availableProviders(s)`: the providers filled in enough to use, in menu order.
+/// `availableProviders(s)`: the connections filled in enough to use, in the list's order.
 /// * OpenAI-compatible: an address and a model (the key is optional). One entry.
 /// * Anthropic: an address and a key. One entry per visible model.
-/// * Claude on this computer: when ticked. One entry per visible model.
+/// * Claude on this computer: when switched on. One entry per visible model.
 pub fn available_providers(s: &Settings) -> Vec<Provider> {
     let mut list = Vec::new();
-    let openai_url = trim_url(&s.openai_base_url);
-    if provider_enabled(s, Kind::OpenAi, || false) {
-        list.push(Provider {
-            id: "openai".into(),
-            kind: Kind::OpenAi,
-            label: Kind::OpenAi.label(),
-            title: None,
-            model: s.openai_model.trim().into(),
-            base_url: openai_url,
-        });
-    }
-    let anthropic_url = trim_url(&s.anthropic_base_url);
-    if provider_enabled(s, Kind::Anthropic, || !s.anthropic_key.trim().is_empty()) {
-        let known: Vec<String> = anthropic_models(s).into_iter().map(|m| m.id).collect();
-        for model in visible_models(s, "anthropic", &known, &chosen_anthropic(s)) {
-            list.push(Provider {
-                id: format!("anthropic:{model}"),
-                kind: Kind::Anthropic,
-                label: Kind::Anthropic.label(),
-                title: Some(format!("Anthropic · {}", anthropic::model_name(&model, &s.anthropic_model_list))),
-                model,
-                base_url: anthropic_url.clone(),
-            });
+    for c in &s.connections {
+        if !c.usable(|| !c.key.trim().is_empty()) { continue; }
+        let base_url = if c.kind == Kind::Claude { String::new() } else { trim_url(&c.base_url) };
+        if c.kind == Kind::OpenAi {
+            let model = c.model.trim().to_string();
+            list.push(Provider { id: c.id.clone(), kind: c.kind, label: c.kind.label(), title: Some(format!("{} · {model}", c.label())), model, base_url });
+            continue;
         }
-    }
-    if provider_enabled(s, Kind::Claude, || false) {
-        let known: Vec<String> = CLAUDE_MODELS.iter().map(|(id, _)| id.to_string()).collect();
-        for model in visible_models(s, "claude", &known, &chosen_claude(s)) {
+        let known: Vec<String> = c.known_models().into_iter().map(|m| m.id).collect();
+        let prefix = if c.kind == Kind::Claude && c.label() == Kind::Claude.label() { "Claude" } else { c.label() };
+        for model in visible_models(s, &c.id, &known, &c.chosen_model()) {
+            let name = if c.kind == Kind::Claude { claude_model_name(&model) } else { anthropic::model_name(&model, &c.model_list) };
             list.push(Provider {
-                id: format!("claude:{model}"),
-                kind: Kind::Claude,
-                label: Kind::Claude.label(),
-                title: Some(format!("Claude · {}", claude_model_name(&model))),
-                model,
-                base_url: String::new(),
+                id: hidden_key(&c.id, &model), kind: c.kind, label: c.kind.label(),
+                title: Some(format!("{prefix} · {name}")), model, base_url: base_url.clone(),
             });
         }
     }
     list
 }
 
-/// Visibility uses the same enabled slots as Settings Test and the provider picker.
+/// Visibility uses the same usable connections as Settings Test and the provider picker.
 /// Only credential presence is needed here. The request path still checks the key's origin.
 pub(crate) fn assistant_configured() -> bool {
     configured_from(&read_file().unwrap_or_default(), crate::secrets::exists)
@@ -965,36 +1333,41 @@ pub(crate) fn assistant_configured() -> bool {
 
 fn configured_from(file: &Value, key_exists: impl Fn(&str) -> bool) -> bool {
     if let Some(value) = file.get("assistant").filter(|a| a.is_object()) {
-        let s = Settings::from_value(value, "", "");
-        return !s.hidden && (provider_enabled(&s, Kind::OpenAi, || false)
-            || provider_enabled(&s, Kind::Anthropic, || key_exists(ANTHROPIC_SECRET))
-            || (provider_enabled(&s, Kind::Claude, || false) && super::claude::find(&s.claude_path).is_ok()));
+        if value["hidden"].as_bool() == Some(true) { return false; }
+        let s = if value.get("connections").is_some() { Settings::from_value(value, &|_| None) }
+            else { Settings::from_value(value, &|slot| key_exists(slot).then(|| "present".into())) };
+        return s.connections.iter().any(|c| c.usable(|| c.slot().is_some_and(|slot| key_exists(&slot)))
+            && (c.kind != Kind::Claude || super::claude::find(&c.path).is_ok()));
     }
     if file["hidden"].as_bool() == Some(true) { return false; }
     let key_present = key_exists(OLD_SECRET);
-    let s = migrate_fields(file, key_present);
-    provider_enabled(&s, s.default_provider, || key_present)
+    let mut slots = migrate_fields(file, key_present);
+    if key_present {
+        match slots.default_provider {
+            Kind::OpenAi => slots.openai_key = "present".into(),
+            _ => slots.anthropic_key = "present".into(),
+        }
+    }
+    Settings::from(slots).default_conn().is_some_and(|c| c.usable(|| key_present))
 }
 
-/// `pickProvider(s, preferred)`: the entry for `preferred` (a menu id, or a bare kind such as an
-/// old saved `anthropic`), else one of the default service, else the first usable one.
+/// `pickProvider(s, preferred)`: the entry for `preferred` (a menu id, or a bare connection id
+/// such as an old saved `anthropic`), else one of the default connection, else the first usable.
 pub fn pick_provider(s: &Settings, preferred: Option<&str>) -> Option<Provider> {
     let list = available_providers(s);
     let preferred = preferred.filter(|p| !p.is_empty());
-    let default_model = match s.default_provider {
-        Kind::Anthropic => Some(chosen_anthropic(s)),
-        Kind::Claude => Some(chosen_claude(s)),
-        Kind::OpenAi => None,
-    };
-    let pref_kind = preferred.map(|p| p.split(':').next().unwrap_or(""));
-    let is_default_model = |p: &Provider| default_model.as_deref() == Some(p.model.as_str());
+    let pref_conn = preferred.map(|p| p.split(':').next().unwrap_or(""));
+    let chosen = |id: &str| s.conn(id).filter(|c| c.kind != Kind::OpenAi).map(Connection::chosen_model);
+    let default = s.default_conn().map(|c| c.id.clone()).unwrap_or_default();
     let find = |f: &dyn Fn(&Provider) -> bool| list.iter().find(|p| f(p)).cloned();
+    let is_chosen = |p: &Provider| chosen(p.conn_id()).is_none_or(|m| m == p.model);
     find(&|p| Some(p.id.as_str()) == preferred)
-        // an old pick like "anthropic" (before per-model entries) or a hidden model
-        .or_else(|| find(&|p| pref_kind == Some(p.kind.id()) && is_default_model(p)))
-        .or_else(|| find(&|p| pref_kind == Some(p.kind.id())))
-        .or_else(|| find(&|p| p.kind == s.default_provider && (default_model.is_none() || is_default_model(p))))
-        .or_else(|| find(&|p| p.kind == s.default_provider))
+        // an old pick like "anthropic" (before per-model entries) or a hidden model: the
+        // connection's chosen model when it is the default connection, else its first
+        .or_else(|| find(&|p| pref_conn == Some(p.conn_id()) && p.conn_id() == default && is_chosen(p)))
+        .or_else(|| find(&|p| pref_conn == Some(p.conn_id())))
+        .or_else(|| find(&|p| p.conn_id() == default && is_chosen(p)))
+        .or_else(|| find(&|p| p.conn_id() == default))
         .or_else(|| list.first().cloned())
 }
 
@@ -1013,7 +1386,7 @@ pub fn saved_prompts(s: &Settings) -> Vec<(String, String)> {
 
 // ---------------------------------------------------------------- one turn through a provider
 
-/// `chat`: one model turn through the picked provider, with the settings' key and effort.
+/// `chat`: one model turn through the picked provider, with its connection's key and the effort.
 pub fn chat(
     s: &Settings,
     p: &Provider,
@@ -1026,14 +1399,18 @@ pub fn chat(
     let redactor = s.provider_redactor();
     s.validate_provider(p, &redactor)?;
     for entry in history { entry.check_numeric(&redactor)?; }
-    key_check(s, p.kind, &p.base_url).map_err(|e| super::http::display_error(e, &redactor))?;
+    let conn = s.connection_of(p);
+    if let Some(c) = conn {
+        key_check(c, &p.base_url).map_err(|e| super::http::display_error(e, &redactor))?;
+    }
+    let key = conn.map_or("", |c| c.key.trim());
     match p.kind {
         Kind::Anthropic => {
-            let mut a = anthropic::Anthropic::new(&p.base_url, &p.model, s.anthropic_key.trim());
+            let mut a = anthropic::Anthropic::new(&p.base_url, &p.model, key);
             a.effort = s.effort.clone();
             a.chat(system, history, tools, cancel, on_text, &redactor)
         }
-        Kind::OpenAi => OpenAi::new(&p.base_url, &p.model, s.openai_key.trim()).chat(system, history, tools, cancel, on_text, &redactor),
+        Kind::OpenAi => OpenAi::new(&p.base_url, &p.model, key).chat(system, history, tools, cancel, on_text, &redactor),
         Kind::Claude => {
             let result = if tools.is_empty() { super::claude::complete(s, p, system, history, cancel, on_text) }
                 else { Err(ProviderError::new("Claude Code tools need the assistant's tool context.")) };
@@ -1053,29 +1430,34 @@ pub fn complete(s: &Settings, p: &Provider, system: &str, prompt: &str, cancel: 
 pub const TEST_SYSTEM: &str = "You are a connection test.";
 pub const TEST_PROMPT: &str = "Reply with the single word OK.";
 
-/// `Test connection` for the OpenAI-compatible service or Anthropic, over the form's unsaved
-/// values: the text to show and whether it worked.
-pub fn test_connection(s: &Settings, kind: Kind, cancel: &Cancel) -> (String, bool) {
-    test_connection_progress(s, kind, cancel, &mut |_| {}, None)
+/// `Test connection` for connection `id`, over the form's unsaved values, with the model typed
+/// into it: the text to show and whether it worked.
+pub fn test_connection(s: &Settings, id: &str, cancel: &Cancel) -> (String, bool) {
+    test_connection_progress(s, id, cancel, &mut |_| {}, None)
 }
 
 pub(crate) fn test_connection_progress(
-    s: &Settings, kind: Kind, cancel: &Cancel, progress: &mut dyn FnMut(String),
+    s: &Settings, id: &str, cancel: &Cancel, progress: &mut dyn FnMut(String),
     approval: Option<&mut dyn FnMut(&std::path::Path) -> bool>,
 ) -> (String, bool) {
     if let Err(message) = s.validate_provider_fields(&s.provider_redactor()) {
         return (message, false);
     }
-    let provider = pick_provider(s, Some(kind.id())).filter(|p| p.kind == kind);
+    let Some(conn) = s.conn(id) else { return ("This connection was removed.".into(), false) };
+    // the model typed into the connection, even when it is hidden from the menu
+    let mut only = s.clone();
+    only.hidden_models.clear();
+    only.default_connection = id.into();
+    let provider = pick_provider(&only, Some(id)).filter(|p| p.conn_id() == id);
     let Some(provider) = provider else {
-        let text = match kind {
+        let text = match conn.kind {
             Kind::Anthropic => "Fill in the address and the key first.",
             Kind::OpenAi => "Fill in the address and the model first.",
             Kind::Claude => "Turn on Claude on this computer first.",
         };
         return (s.redact(text), false);
     };
-    let version = if kind == Kind::Claude {
+    let version = if conn.kind == Kind::Claude {
         match super::claude::ping(s, cancel, approval) {
             Ok((version, _)) => {
                 let version = s.redact(&version);
@@ -1104,28 +1486,32 @@ pub fn claude_only(list: Vec<ModelInfo>) -> Vec<ModelInfo> {
     list.into_iter().filter(|m| m.id.starts_with("claude-")).collect()
 }
 
-/// `Get the list from Anthropic`: fetches the list over the form's values and puts it into
-/// `s.anthropic_model_list` (the caller saves `s`): the text to show and whether it worked.
-pub fn refresh_models(s: &mut Settings, cancel: &Cancel) -> (String, bool) {
-    let base = trim_url(&s.anthropic_base_url);
+/// `Get the list from Anthropic`: fetches the list over Anthropic connection `id`'s form values
+/// and puts it into its `model_list` (the caller saves `s`): the text to show and whether it
+/// worked.
+pub fn refresh_models(s: &mut Settings, id: &str, cancel: &Cancel) -> (String, bool) {
     let redactor = s.provider_redactor();
     if let Err(message) = s.validate_provider_fields(&redactor) {
         return (message, false);
     }
-    if s.anthropic_key.trim().is_empty() || base.is_empty() {
+    let Some(conn) = s.conn(id).filter(|c| c.kind == Kind::Anthropic) else {
+        return (redactor.text("Fill in the address and the key first."), false);
+    };
+    let base = trim_url(&conn.base_url);
+    if conn.key.trim().is_empty() || base.is_empty() {
         return (redactor.text("Fill in the address and the key first."), false);
     }
-    if let Err(e) = key_check(s, Kind::Anthropic, &base) {
+    if let Err(e) = key_check(conn, &base) {
         return (redactor.text(&e.message), false);
     }
-    match anthropic::fetch_models_with_redaction(&base, &s.anthropic_key, &redactor, cancel) {
+    match anthropic::fetch_models_with_redaction(&base, &conn.key, &redactor, cancel) {
         Ok(list) => {
             let list = claude_only(list);
             if list.is_empty() {
                 return (redactor.text("The list came back empty."), false);
             }
             let n = list.len();
-            s.anthropic_model_list = list;
+            if let Some(c) = s.conn_mut(id) { c.model_list = list; }
             (redactor.text(&format!("{n} models.")), true)
         }
         Err(e) => (redactor.text(&e.message), false),
@@ -1138,8 +1524,19 @@ mod tests {
     use crate::assistant::fake::{FakeServer, Reply};
     use std::collections::HashMap;
 
-    fn with_anthropic(key: &str) -> Settings {
-        Settings { anthropic_key: key.into(), ..Settings::default() }
+    fn with_anthropic(key: &str) -> Slots {
+        Slots { anthropic_key: key.into(), ..Slots::default() }
+    }
+
+    fn s(slots: Slots) -> Settings { Settings::from(slots) }
+
+    /// The first connection of `kind` (the migrated slot).
+    fn of(s: &Settings, kind: Kind) -> &Connection {
+        s.connections.iter().find(|c| c.kind == kind).unwrap_or_else(|| panic!("no {} connection", kind.id()))
+    }
+
+    fn of_mut(s: &mut Settings, kind: Kind) -> &mut Connection {
+        s.connections.iter_mut().find(|c| c.kind == kind).unwrap()
     }
 
     fn ids(list: &[Provider]) -> Vec<&str> {
@@ -1149,19 +1546,18 @@ mod tests {
     #[test]
     fn defaults_are_the_extensions() {
         let s = Settings::default();
-        assert_eq!(s.default_provider, Kind::OpenAi);
-        assert_eq!((s.openai_base_url.as_str(), s.openai_model.as_str()), ("", ""));
-        assert_eq!(s.anthropic_base_url, "https://api.anthropic.com/v1");
-        assert_eq!(s.anthropic_model, "claude-haiku-5-5");
-        assert_eq!(s.claude_model, "claude-sonnet-5-5");
-        assert!(!s.claude_local && s.lookups && s.memory && !s.hidden);
+        assert!(s.connections.is_empty());
+        assert!(s.lookups && s.memory && !s.hidden);
         assert_eq!((s.actions, s.effort.as_str(), s.translate_to.as_str()), (Actions::Ask, "", "English"));
         assert!(available_providers(&s).is_empty(), "nothing is usable out of the box");
         assert_eq!(pick_provider(&s, None), None);
+        let a = Connection::new("anthropic", Kind::Anthropic);
+        assert_eq!((a.base_url.as_str(), a.model.as_str()), ("https://api.anthropic.com/v1", "claude-haiku-5-5"));
+        assert_eq!(Connection::new("claude", Kind::Claude).model, "claude-sonnet-5-5");
     }
 
     #[test]
-    fn stored_values_merge_over_the_defaults() {
+    fn version_2_values_migrate_over_the_defaults() {
         let v = json!({
             "defaultProvider": "claude", "openaiBaseUrl": "http://localhost:11434/v1", "openaiModel": "qwen3:8b",
             "claudeLocal": true, "hiddenModels": ["claude:default", 5], "effort": "max", "actions": "auto",
@@ -1169,25 +1565,47 @@ mod tests {
             "openaiKey": "sk-in-the-file", "anthropicKey": "sk-ant-in-the-file",
             "instructions": 7, "unknown": "kept out"
         });
-        let s = Settings::from_value(&v, "sk-from-keystore", "");
-        assert_eq!(s.default_provider, Kind::Claude);
-        assert_eq!(s.openai_base_url, "http://localhost:11434/v1");
-        assert_eq!(s.openai_key, "sk-from-keystore", "a key in the file is never used");
-        assert_eq!(s.anthropic_key, "");
-        assert!(s.claude_local);
+        let s = Settings::from_value(&v, &secrets(&[(OPENAI_SECRET, "sk-from-keystore")]));
+        assert_eq!(s.default_connection, "claude");
+        assert_eq!(s.connections.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["openai", "anthropic", "claude"]);
+        let o = of(&s, Kind::OpenAi);
+        assert_eq!((o.base_url.as_str(), o.preset.as_str(), o.name.as_str()), ("http://localhost:11434/v1", "ollama", "Ollama"));
+        assert_eq!(o.key, "sk-from-keystore", "a key in the file is never used");
+        assert_eq!(of(&s, Kind::Anthropic).key, "");
+        assert!(of(&s, Kind::Claude).enabled);
         assert_eq!(s.hidden_models, ["claude:default"]);
-        assert_eq!(s.anthropic_model_list, [ModelInfo { id: "claude-x-1".into(), name: "X 1".into() }]);
+        assert_eq!(of(&s, Kind::Anthropic).model_list, [ModelInfo { id: "claude-x-1".into(), name: "X 1".into() }]);
         assert_eq!((s.effort.as_str(), s.actions, s.lookups), ("max", Actions::Auto, false));
         assert_eq!(s.instructions, "", "a wrong type counts as missing");
-        assert_eq!(s.anthropic_model, "claude-haiku-5-5");
-        assert_eq!(Settings::from_value(&json!({"defaultProvider": "gemini", "actions": "sometimes"}), "", "").actions, Actions::Ask);
+        assert_eq!(of(&s, Kind::Anthropic).model, "claude-haiku-5-5");
+        assert_eq!(Settings::from_value(&json!({"defaultProvider": "gemini", "actions": "sometimes"}), &|_| None).actions, Actions::Ask);
         // a round trip keeps everything, and the stored form has no key
-        let back = Settings::from_value(&s.to_value(), &s.openai_key, &s.anthropic_key);
+        let back = Settings::from_value(&s.to_value(), &secrets(&[(OPENAI_SECRET, "sk-from-keystore")]));
         assert_eq!(back, s);
         let stored = s.to_value();
-        assert!(stored.get("openaiKey").is_none() && stored.get("anthropicKey").is_none());
         assert!(!stored.to_string().contains("sk-"));
         assert!(!format!("{s:?}").contains("sk-from-keystore"));
+    }
+
+    #[test]
+    fn version_2_migration_is_lossless_per_slot() {
+        // nothing set up: no connection
+        assert!(Settings::from_value(&json!({}), &|_| None).connections.is_empty());
+        // an Anthropic key alone, Claude switched off but with a path
+        let v = json!({"defaultProvider": "anthropic", "anthropicModel": "claude-opus-5-5", "claudePath": "C:/claude.exe",
+            "claudeModel": "default", "hiddenModels": ["anthropic:claude-fable-5-1"]});
+        let s = Settings::from_value(&v, &secrets(&[(ANTHROPIC_SECRET, r#"{"key":"k","origin":"https://api.anthropic.com"}"#)]));
+        assert_eq!(s.default_connection, "anthropic");
+        let a = of(&s, Kind::Anthropic);
+        assert_eq!((a.key.as_str(), a.model.as_str(), a.slot().as_deref()), ("k", "claude-opus-5-5", Some(ANTHROPIC_SECRET)));
+        let c = of(&s, Kind::Claude);
+        assert!(!c.enabled);
+        assert_eq!((c.path.as_str(), c.model.as_str()), ("C:/claude.exe", "default"));
+        assert_eq!(pick_provider(&s, Some("anthropic")).unwrap().id, "anthropic:claude-opus-5-5");
+        assert!(!ids(&available_providers(&s)).contains(&"anthropic:claude-fable-5-1"), "hidden models keep their ids");
+        // a custom address keeps the kind's name
+        let s = Settings::from_value(&json!({"openaiBaseUrl": "https://gateway.test/v1", "openaiModel": "m"}), &|_| None);
+        assert_eq!((of(&s, Kind::OpenAi).preset.as_str(), of(&s, Kind::OpenAi).label()), (CUSTOM, "OpenAI-compatible"));
     }
 
     fn secrets(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -1201,9 +1619,10 @@ mod tests {
             "showCleanSpam": false, "actions": 2, "instructions": "Be brief.", "prompts": "Dates: List the dates.\n# a note",
             "memory": false, "hidden": true, "renderMode": 2, "remoteImages": true});
         let s = Settings::load_from(&old, &secrets(&[(OLD_SECRET, r#"{"key":"sk-old"}"#)]));
-        assert_eq!(s.default_provider, Kind::OpenAi);
-        assert_eq!((s.openai_base_url.as_str(), s.openai_model.as_str(), s.openai_key.as_str()), ("http://localhost:11434/v1", "llama3", "sk-old"));
-        assert_eq!((s.anthropic_base_url.as_str(), s.anthropic_key.as_str()), (DEFAULT_ANTHROPIC_URL, ""));
+        assert_eq!(s.default_connection, "openai");
+        let o = of(&s, Kind::OpenAi);
+        assert_eq!((o.base_url.as_str(), o.model.as_str(), o.key.as_str()), ("http://localhost:11434/v1", "llama3", "sk-old"));
+        assert_eq!(s.connections.len(), 1, "no Anthropic connection");
         assert_eq!(s.actions, Actions::Auto);
         assert_eq!(s.translate_to, "Français");
         assert_eq!(s.instructions, "Be brief.");
@@ -1211,16 +1630,17 @@ mod tests {
         assert!(!s.memory && s.hidden);
         assert_eq!(ids(&available_providers(&s)), ["openai"]);
         // an older bare key
-        assert_eq!(Settings::load_from(&old, &secrets(&[(OLD_SECRET, "sk-bare")])).openai_key, "sk-bare");
+        assert_eq!(of(&Settings::load_from(&old, &secrets(&[(OLD_SECRET, "sk-bare")])), Kind::OpenAi).key, "sk-bare");
     }
 
     #[test]
     fn migration_from_the_earlier_anthropic_settings() {
         let old = json!({"provider": 1, "base": "https://api.anthropic.com/v1", "model": "claude-opus-5-5", "actions": 0});
         let s = Settings::load_from(&old, &secrets(&[(OLD_SECRET, r#"{"key":" sk-ant-old "}"#)]));
-        assert_eq!(s.default_provider, Kind::Anthropic);
-        assert_eq!((s.anthropic_model.as_str(), s.anthropic_key.as_str()), ("claude-opus-5-5", "sk-ant-old"));
-        assert_eq!(s.openai_base_url, "", "the other slot starts empty");
+        assert_eq!(s.default_connection, "anthropic");
+        let a = of(&s, Kind::Anthropic);
+        assert_eq!((a.model.as_str(), a.key.as_str()), ("claude-opus-5-5", "sk-ant-old"));
+        assert!(s.connections.iter().all(|c| c.kind != Kind::OpenAi), "the other slot starts empty");
         assert_eq!(s.actions, Actions::Off);
         assert_eq!(pick_provider(&s, None).unwrap().id, "anthropic:claude-opus-5-5");
     }
@@ -1230,26 +1650,77 @@ mod tests {
         // the earlier settings filled in api.openai.com for everyone; without a key it never worked
         for old in [json!({}), json!({"provider": 0, "base": "https://api.openai.com/v1", "model": "gpt-4o-mini", "renderMode": 1})] {
             let s = Settings::load_from(&old, &secrets(&[]));
-            assert_eq!(s.openai_base_url, "");
-            assert_eq!(s.openai_model, "");
+            assert!(s.connections.is_empty());
             assert!(available_providers(&s).is_empty());
             assert_eq!((s.actions, s.translate_to.as_str(), s.memory), (Actions::Ask, "English", true));
         }
         // with a key it did
         let s = Settings::load_from(&json!({}), &secrets(&[(OLD_SECRET, "sk-x")]));
-        assert_eq!((s.openai_base_url.as_str(), s.openai_model.as_str()), ("https://api.openai.com/v1", "gpt-4o-mini"));
+        let o = of(&s, Kind::OpenAi);
+        assert_eq!((o.base_url.as_str(), o.model.as_str(), o.name.as_str()), ("https://api.openai.com/v1", "gpt-4o-mini", "OpenAI"));
         // an empty model meant the default one
         let s = Settings::load_from(&json!({"base": "http://h:1/v1", "model": ""}), &secrets(&[]));
-        assert_eq!(s.openai_model, "gpt-4o-mini");
+        assert_eq!(of(&s, Kind::OpenAi).model, "gpt-4o-mini");
     }
 
     #[test]
     fn the_new_object_wins_over_the_earlier_settings() {
         let file = json!({"provider": 1, "model": "claude-opus-5-5", "assistant": {"version": 2, "defaultProvider": "openai", "openaiBaseUrl": "http://h/v1", "openaiModel": "m"}});
         let s = Settings::load_from(&file, &secrets(&[(OLD_SECRET, "sk-old"), (OPENAI_SECRET, r#"{"key":"sk-new"}"#), (ANTHROPIC_SECRET, r#"{"key":"sk-ant"}"#)]));
-        assert_eq!(s.default_provider, Kind::OpenAi);
-        assert_eq!((s.openai_key.as_str(), s.anthropic_key.as_str()), ("sk-new", "sk-ant"));
-        assert_eq!(s.anthropic_model, DEFAULT_ANTHROPIC_MODEL);
+        assert_eq!(s.default_connection, "openai");
+        assert_eq!((of(&s, Kind::OpenAi).key.as_str(), of(&s, Kind::Anthropic).key.as_str()), ("sk-new", "sk-ant"));
+        assert_eq!(of(&s, Kind::Anthropic).model, DEFAULT_ANTHROPIC_MODEL);
+    }
+
+    #[test]
+    fn connections_list_ids_presets_and_the_default() {
+        let mut s = Settings::default();
+        let first = s.add_connection(Kind::OpenAi, "openrouter").unwrap();
+        assert_eq!(first, "openai");
+        assert_eq!(s.default_connection, "openai", "the first connection is the default");
+        let c = s.conn(&first).unwrap();
+        assert_eq!((c.name.as_str(), c.base_url.as_str(), c.preset.as_str()), ("OpenRouter", "https://openrouter.ai/api/v1", "openrouter"));
+        let second = s.add_connection(Kind::OpenAi, "ollama").unwrap();
+        assert_eq!(second, "c2");
+        assert_eq!(s.conn(&second).unwrap().base_url, "http://localhost:11434/v1");
+        assert_eq!(s.add_connection(Kind::Claude, "").as_deref(), Some("claude"));
+        assert_eq!(s.add_connection(Kind::Claude, ""), None, "at most one Claude on this computer");
+        assert!(!s.set_kind(&second, Kind::Claude));
+        // every preset fills its address; Custom keeps the one typed and a renamed connection keeps its name
+        for p in PRESETS {
+            s.set_preset(&second, p.id);
+            let c = s.conn(&second).unwrap();
+            assert_eq!(c.preset, p.id);
+            if p.id != CUSTOM { assert_eq!((c.base_url.as_str(), c.name.as_str()), (p.base_url, p.label)); }
+        }
+        assert_eq!(s.conn(&second).unwrap().base_url, "https://api.mistral.ai/v1");
+        s.conn_mut(&second).unwrap().name = "Work gateway".into();
+        s.set_preset(&second, "groq");
+        assert_eq!(s.conn(&second).unwrap().name, "Work gateway");
+        // typing another address makes it Custom
+        s.set_base_url(&second, "https://gateway.test/v1");
+        assert_eq!(s.conn(&second).unwrap().preset, CUSTOM);
+        assert_eq!(preset_for_url("https://api.groq.com/openai/v1/").id, "groq");
+        // both OpenAI-compatible connections are in the menu, by name
+        s.conn_mut(&first).unwrap().model = "a".into();
+        s.conn_mut(&second).unwrap().model = "b".into();
+        let list = available_providers(&s);
+        assert_eq!(ids(&list)[..2], ["openai", "c2"]);
+        assert_eq!(list[1].title.as_deref(), Some("Work gateway · b"));
+        assert_eq!(pick_provider(&s, None).unwrap().id, "openai");
+        s.default_connection = second.clone();
+        assert_eq!(pick_provider(&s, None).unwrap().id, "c2");
+        assert_eq!(pick_provider(&s, Some("openai")).unwrap().id, "openai", "the panel's choice wins");
+        // removing the default moves the star to the first left, with its hidden models gone
+        s.hidden_models = vec!["claude:default".into(), "c2:x".into()];
+        s.remove_connection(&second);
+        assert_eq!(s.default_connection, "openai");
+        assert_eq!(s.hidden_models, ["claude:default"]);
+        // ids from a file: invalid, duplicate and a second Claude are left out
+        let v = json!({"connections": [{"id": "api", "type": "openai"}, {"id": "a", "type": "openai"}, {"id": "a", "type": "anthropic"},
+            {"id": "Bad", "type": "openai"}, {"id": "x", "type": "gemini"}, {"id": "claude", "type": "claude"}, {"id": "c3", "type": "claude"}]});
+        assert_eq!(Settings::from_value(&v, &|_| None).connections.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "claude"]);
+        assert!(is_key_slot("ai-c2-key") && is_key_slot(OPENAI_SECRET) && !is_key_slot(OLD_SECRET) && !is_key_slot("admin-key"));
     }
 
     #[test]
@@ -1260,23 +1731,24 @@ mod tests {
         std::fs::create_dir_all(crate::config_dir()).unwrap();
         std::fs::write(path(), old.to_string()).unwrap();
         let mut s = Settings::load();
-        s.openai_key = "sk-stored-openai".into();
-        s.anthropic_key = "  sk-stored-ant-saved  ".into();
-        s.claude_local = true;
+        s.set_key("openai", "sk-stored-openai");
+        s.add_connection(Kind::Anthropic, "").unwrap();
+        s.set_key("anthropic", "  sk-stored-ant-saved  ");
+        s.add_connection(Kind::Claude, "").unwrap();
         s.save().unwrap();
         let file: Value = serde_json::from_str(&std::fs::read_to_string(path()).unwrap()).unwrap();
         assert_eq!(file["renderMode"], 2, "the earlier entries are kept");
-        assert_eq!(file["assistant"]["claudeLocal"], true);
+        assert_eq!(file["assistant"]["connections"][2]["type"], "claude");
         assert!(!file.to_string().contains("sk-"), "no key in the file");
         assert_eq!(crate::secrets::get(OPENAI_SECRET).as_deref(), Some(r#"{"key":"sk-stored-openai","origin":"http://old"}"#));
         let back = Settings::load();
-        assert_eq!(back.anthropic_key, "sk-stored-ant-saved");
-        assert!(back.claude_local);
+        assert_eq!(of(&back, Kind::Anthropic).key, "sk-stored-ant-saved");
+        assert!(of(&back, Kind::Claude).enabled);
         // the earlier settings page saving again keeps the new object
         crate::ai::Config::load().save();
-        assert!(Settings::load().claude_local);
+        assert!(of(&Settings::load(), Kind::Claude).enabled);
         // a blank key removes its entry
-        s.openai_key = " ".into();
+        s.set_key("openai", " ");
         s.save().unwrap();
         assert_eq!(crate::secrets::get(OPENAI_SECRET), None);
         // a damaged file is not replaced
@@ -1285,6 +1757,40 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path()).unwrap(), "{not json");
         let _ = std::fs::remove_file(path());
         crate::secrets::delete(ANTHROPIC_SECRET);
+    }
+
+    #[test]
+    fn each_connection_has_its_own_key_entry_and_removing_it_deletes_the_key() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        // a version 2 object with an entry this build does not know
+        write_file(&json!({"other": 1, "assistant": {"version": 2, "openaiBaseUrl": "https://one.example.test/v1", "openaiModel": "m", "future": {"x": 1}}})).unwrap();
+        assert!(write_entry(OPENAI_SECRET, "sk-stored-one", "https://one.example.test"));
+        let mut s = Settings::load();
+        let two = s.add_connection(Kind::OpenAi, CUSTOM).unwrap();
+        s.set_base_url(&two, "https://two.example.test/v1");
+        s.set_key(&two, "sk-stored-two");
+        s.save().unwrap();
+        let file = read_file().unwrap();
+        assert_eq!((file["other"].clone(), file["assistant"]["future"].clone()), (json!(1), json!({"x": 1})), "unknown entries are kept");
+        assert!(file["assistant"].get("openaiBaseUrl").is_none(), "the version 2 fields are replaced");
+        assert_eq!(origin_in_store(OPENAI_SECRET).as_deref(), Some("https://one.example.test"), "the migrated key keeps its entry and origin");
+        assert_eq!(origin_in_store(&secret_name(&two)).as_deref(), Some("https://two.example.test"));
+        let loaded = Settings::load();
+        assert_eq!(loaded.conn(&two).unwrap().key, "sk-stored-two");
+        assert!(key_check(loaded.conn("openai").unwrap(), "https://two.example.test/v1").is_err(), "a key goes only to its own origin");
+        // the redactor knows every connection's key
+        assert!(!loaded.redact("sk-stored-one sk-stored-two").contains("sk-stored"));
+        let mut s = loaded;
+        s.remove_connection("openai");
+        s.save().unwrap();
+        assert_eq!(crate::secrets::get(OPENAI_SECRET), None);
+        assert!(crate::secrets::get(&secret_name(&two)).is_some());
+        let mut s = Settings::load();
+        assert!(s.set_kind(&two, Kind::Claude));
+        s.save().unwrap();
+        assert_eq!(crate::secrets::get(&secret_name(&two)), None, "a connection that no longer has a key loses its entry");
+        clean_store();
     }
 
     #[test]
@@ -1323,10 +1829,10 @@ mod tests {
     #[test]
     fn keyless_openai_compatible_slots_follow_the_picker_on_lan_hostnames() {
         let none = |_: &str| false;
-        let mut settings = Settings { openai_base_url: "http://ollama.lan:11434/v1".into(), openai_model: "qwen".into(), ..Settings::default() };
+        let mut settings = s(Slots { openai_base_url: "http://ollama.lan:11434/v1".into(), openai_model: "qwen".into(), ..Slots::default() });
         assert!(configured_from(&json!({"assistant": settings.to_value()}), |_| panic!("keyless slot queried the store")));
         assert_eq!(pick_provider(&settings, None).unwrap().kind, Kind::OpenAi);
-        settings.openai_model.clear();
+        of_mut(&mut settings, Kind::OpenAi).model.clear();
         assert!(!configured_from(&json!({"assistant": settings.to_value()}), none));
         assert!(pick_provider(&settings, None).is_none());
     }
@@ -1334,32 +1840,32 @@ mod tests {
     #[test]
     fn assistant_rail_accepts_a_configured_claude_executable() {
         let scratch = crate::assistant::claude::TestScratch::new();
-        let mut claude = Settings {
+        let mut claude = s(Slots {
             claude_local: true,
             claude_path: scratch.fake_cli().to_string_lossy().into_owned(),
-            ..Settings::default()
-        };
+            ..Slots::default()
+        });
         assert!(configured_from(&json!({"assistant": claude.to_value()}), |_| false));
-        claude.claude_path.clear();
+        of_mut(&mut claude, Kind::Claude).path.clear();
         assert!(!configured_from(&json!({"assistant": claude.to_value()}), |_| false));
     }
 
     #[test]
     fn providers_per_slot() {
-        let s = Settings { openai_base_url: "http://localhost:11434/v1/".into(), openai_model: " qwen3 ".into(), ..Settings::default() };
-        let list = available_providers(&s);
-        assert_eq!(list, [Provider { id: "openai".into(), kind: Kind::OpenAi, label: "OpenAI-compatible", title: None, model: "qwen3".into(), base_url: "http://localhost:11434/v1".into() }]);
+        let st = s(Slots { openai_base_url: "http://localhost:11434/v1/".into(), openai_model: " qwen3 ".into(), ..Slots::default() });
+        let list = available_providers(&st);
+        assert_eq!(list, [Provider { id: "openai".into(), kind: Kind::OpenAi, label: "OpenAI-compatible", title: Some("Ollama · qwen3".into()), model: "qwen3".into(), base_url: "http://localhost:11434/v1".into() }]);
         // an address without a model, a model without an address: not usable
-        assert!(available_providers(&Settings { openai_base_url: "http://h/v1".into(), ..Settings::default() }).is_empty());
-        assert!(available_providers(&Settings { openai_model: "m".into(), ..Settings::default() }).is_empty());
+        assert!(available_providers(&s(Slots { openai_base_url: "http://h/v1".into(), ..Slots::default() })).is_empty());
+        assert!(available_providers(&s(Slots { openai_model: "m".into(), ..Slots::default() })).is_empty());
         // Anthropic needs a key, then lists every built-in model
-        assert!(available_providers(&with_anthropic(" ")).is_empty());
-        let a = available_providers(&with_anthropic("k"));
+        assert!(available_providers(&s(with_anthropic(" "))).is_empty());
+        let a = available_providers(&s(with_anthropic("k")));
         assert_eq!(ids(&a), ["anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5", "anthropic:claude-haiku-5-5", "anthropic:claude-fable-5-1"]);
         assert_eq!(a[0].title.as_deref(), Some("Anthropic · Opus 5.5"));
         assert_eq!(a[0].base_url, DEFAULT_ANTHROPIC_URL);
         // all three at once, in menu order
-        let all = Settings { openai_base_url: "http://h/v1".into(), openai_model: "m".into(), anthropic_key: "k".into(), claude_local: true, ..Settings::default() };
+        let all = s(Slots { openai_base_url: "http://h/v1".into(), openai_model: "m".into(), anthropic_key: "k".into(), claude_local: true, ..Slots::default() });
         let list = available_providers(&all);
         assert_eq!(list.len(), 1 + 4 + 5);
         assert_eq!(list[5].id, "claude:claude-fable-5-1");
@@ -1370,63 +1876,63 @@ mod tests {
     #[test]
     fn visible_models_and_hidden_ones() {
         // a chosen model not in the list goes first
-        let s = Settings { anthropic_model: "claude-opus-4-6".into(), ..with_anthropic("k") };
-        assert_eq!(available_providers(&s)[0].id, "anthropic:claude-opus-4-6");
-        assert_eq!(available_providers(&s)[0].title.as_deref(), Some("Anthropic · Opus 4.6"));
+        let st = s(Slots { anthropic_model: "claude-opus-4-6".into(), ..with_anthropic("k") });
+        assert_eq!(available_providers(&st)[0].id, "anthropic:claude-opus-4-6");
+        assert_eq!(available_providers(&st)[0].title.as_deref(), Some("Anthropic · Opus 4.6"));
         // hiding takes models out, the default included while another stays
-        let s = Settings { hidden_models: vec!["anthropic:claude-haiku-5-5".into(), "anthropic:claude-fable-5-1".into()], ..with_anthropic("k") };
-        assert_eq!(ids(&available_providers(&s)), ["anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5"]);
+        let st = s(Slots { hidden_models: vec!["anthropic:claude-haiku-5-5".into(), "anthropic:claude-fable-5-1".into()], ..with_anthropic("k") });
+        assert_eq!(ids(&available_providers(&st)), ["anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5"]);
         // everything hidden: just the default
         let all: Vec<String> = anthropic::CLAUDE_API_MODELS.iter().map(|(id, _)| hidden_key("anthropic", id)).collect();
-        let s = Settings { hidden_models: all, ..with_anthropic("k") };
-        assert_eq!(ids(&available_providers(&s)), ["anthropic:claude-haiku-5-5"]);
+        let st = s(Slots { hidden_models: all, ..with_anthropic("k") });
+        assert_eq!(ids(&available_providers(&st)), ["anthropic:claude-haiku-5-5"]);
         // a fetched list replaces the built-in one and names the models
-        let s = Settings { anthropic_model_list: vec![ModelInfo { id: "claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into() }, ModelInfo { id: "claude-mythos-5".into(), name: "Claude Mythos 5".into() }], ..with_anthropic("k") };
-        let list = available_providers(&s);
+        let st = s(Slots { anthropic_model_list: vec![ModelInfo { id: "claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into() }, ModelInfo { id: "claude-mythos-5".into(), name: "Claude Mythos 5".into() }], ..with_anthropic("k") });
+        let list = available_providers(&st);
         assert_eq!(ids(&list), ["anthropic:claude-haiku-5-5", "anthropic:claude-mythos-5"]);
         assert_eq!(list[1].title.as_deref(), Some("Anthropic · Claude Mythos 5"));
         // an empty chosen model is the default
-        let s = Settings { claude_local: true, claude_model: " ".into(), hidden_models: CLAUDE_MODELS.iter().map(|(id, _)| hidden_key("claude", id)).collect(), ..Settings::default() };
-        assert_eq!(ids(&available_providers(&s)), ["claude:claude-sonnet-5-5"]);
+        let st = s(Slots { claude_local: true, claude_model: " ".into(), hidden_models: CLAUDE_MODELS.iter().map(|(id, _)| hidden_key("claude", id)).collect(), ..Slots::default() });
+        assert_eq!(ids(&available_providers(&st)), ["claude:claude-sonnet-5-5"]);
     }
 
     #[test]
     fn the_pick() {
-        let all = Settings { openai_base_url: "http://h/v1".into(), openai_model: "m".into(), anthropic_key: "k".into(), claude_local: true, ..Settings::default() };
-        let pick = |s: &Settings, p: Option<&str>| pick_provider(s, p).map(|p| p.id);
+        let all = Slots { openai_base_url: "http://h/v1".into(), openai_model: "m".into(), anthropic_key: "k".into(), claude_local: true, ..Slots::default() };
+        let pick = |st: &Slots, p: Option<&str>| pick_provider(&s(st.clone()), p).map(|p| p.id);
         // the menu id itself
         assert_eq!(pick(&all, Some("claude:claude-opus-5-5")).as_deref(), Some("claude:claude-opus-5-5"));
-        // nothing preferred: the default service (OpenAI-compatible)
+        // nothing preferred: the default connection (OpenAI-compatible)
         assert_eq!(pick(&all, None).as_deref(), Some("openai"));
         assert_eq!(pick(&all, Some("")).as_deref(), Some("openai"));
-        // default service Anthropic: its default model, not the first of the list
-        let a = Settings { default_provider: Kind::Anthropic, ..all.clone() };
+        // default Anthropic: its default model, not the first of the list
+        let a = Slots { default_provider: Kind::Anthropic, ..all.clone() };
         assert_eq!(pick(&a, None).as_deref(), Some("anthropic:claude-haiku-5-5"));
         // the one old-value rule: a bare "anthropic" maps to the default Anthropic model
         assert_eq!(pick(&a, Some("anthropic")).as_deref(), Some("anthropic:claude-haiku-5-5"));
-        // ... which is the default service's model: with another default service it is the first
+        // ... which is the default connection's model: with another default it is the first
         assert_eq!(pick(&all, Some("anthropic")).as_deref(), Some("anthropic:claude-opus-5-5"));
-        // a hidden or unknown model of a kind: that kind's default, else its first
+        // a hidden or unknown model of a connection: its default, else its first
         assert_eq!(pick(&a, Some("anthropic:claude-gone")).as_deref(), Some("anthropic:claude-haiku-5-5"));
         assert_eq!(pick(&all, Some("claude:old-model")).as_deref(), Some("claude:claude-fable-5-1"));
-        let c = Settings { default_provider: Kind::Claude, ..all.clone() };
+        let c = Slots { default_provider: Kind::Claude, ..all.clone() };
         assert_eq!(pick(&c, Some("claude:old-model")).as_deref(), Some("claude:claude-sonnet-5-5"));
-        // a preferred kind that is not usable: the default service
-        let no_claude = Settings { claude_local: false, ..a.clone() };
+        // a preferred connection that is not usable: the default
+        let no_claude = Slots { claude_local: false, ..a.clone() };
         assert_eq!(pick(&no_claude, Some("claude:claude-opus-5-5")).as_deref(), Some("anthropic:claude-haiku-5-5"));
-        // the default service not usable: the first entry
-        let only_claude = Settings { default_provider: Kind::Anthropic, claude_local: true, ..Settings::default() };
+        // the default not usable: the first entry
+        let only_claude = Slots { default_provider: Kind::Anthropic, claude_local: true, ..Slots::default() };
         assert_eq!(pick(&only_claude, None).as_deref(), Some("claude:claude-fable-5-1"));
-        // default model hidden: another model of the default service
-        let hidden = Settings { hidden_models: vec!["anthropic:claude-haiku-5-5".into()], ..a.clone() };
+        // default model hidden: another model of the default connection
+        let hidden = Slots { hidden_models: vec!["anthropic:claude-haiku-5-5".into()], ..a.clone() };
         assert_eq!(pick(&hidden, None).as_deref(), Some("anthropic:claude-opus-5-5"));
     }
 
     #[test]
     fn saved_prompts_rules() {
-        let s = Settings { prompts: "Key dates: List every date.\r\n: no name\nno colon\nName:\n  Sum up : Summarise: briefly \n# Note: kept".into(), ..Settings::default() };
+        let st = Settings { prompts: "Key dates: List every date.\r\n: no name\nno colon\nName:\n  Sum up : Summarise: briefly \n# Note: kept".into(), ..Settings::default() };
         assert_eq!(
-            saved_prompts(&s),
+            saved_prompts(&st),
             [("Key dates".into(), "List every date.".into()), ("Sum up".into(), "Summarise: briefly".into()), ("# Note".into(), "kept".into())]
         );
     }
@@ -1439,40 +1945,41 @@ mod tests {
 
     #[test]
     fn connection_test_texts() {
-        let s = Settings::default();
-        assert_eq!(test_connection(&s, Kind::OpenAi, &Cancel::new()), ("Fill in the address and the model first.".into(), false));
-        assert_eq!(test_connection(&s, Kind::Anthropic, &Cancel::new()), ("Fill in the address and the key first.".into(), false));
+        let mut st = Settings::default();
+        st.add_connection(Kind::OpenAi, CUSTOM);
+        st.add_connection(Kind::Anthropic, "");
+        assert_eq!(test_connection(&st, "openai", &Cancel::new()), ("Fill in the address and the model first.".into(), false));
+        assert_eq!(test_connection(&st, "anthropic", &Cancel::new()), ("Fill in the address and the key first.".into(), false));
+        assert_eq!(test_connection(&st, "gone", &Cancel::new()).1, false);
         let answer = "data: {\"choices\":[{\"delta\":{\"content\":\"  OK, this connection works fine and the answer is long.  \"}}]}\n\ndata: [DONE]\n\n";
         let server = FakeServer::start(vec![Reply::stream(200, vec![answer.as_bytes().to_vec()]), Reply::stream(200, vec![b"data: [DONE]\n\n".to_vec()]), Reply::json(401, r#"{"error":{"message":"bad key"}}"#)]);
-        let s = Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "m1".into(), ..Settings::default() };
-        assert_eq!(test_connection(&s, Kind::OpenAi, &Cancel::new()), ("Works (m1 said: OK, this connection works fine and the a).".into(), true));
+        let st = s(Slots { openai_base_url: format!("{}/v1", server.base), openai_model: "m1".into(), ..Slots::default() });
+        assert_eq!(test_connection(&st, "openai", &Cancel::new()), ("Works (m1 said: OK, this connection works fine and the a).".into(), true));
         assert_eq!(server.requests()[0].header("authorization"), None, "the Settings test also accepts a keyless service");
         let body: Value = serde_json::from_str(&server.requests()[0].body).unwrap();
         assert_eq!(body["messages"], json!([{"role": "system", "content": TEST_SYSTEM}, {"role": "user", "content": TEST_PROMPT}]));
         assert!(body.get("tools").is_none());
-        assert_eq!(test_connection(&s, Kind::OpenAi, &Cancel::new()), ("Works (m1 said: nothing).".into(), true));
-        assert_eq!(test_connection(&s, Kind::OpenAi, &Cancel::new()), ("401: bad key".into(), false));
+        assert_eq!(test_connection(&st, "openai", &Cancel::new()), ("Works (m1 said: nothing).".into(), true));
+        assert_eq!(test_connection(&st, "openai", &Cancel::new()), ("401: bad key".into(), false));
     }
 
     #[test]
-    fn the_anthropic_test_uses_the_effort_and_the_picked_model() {
+    fn the_anthropic_test_uses_the_effort_and_the_typed_model() {
         let ok = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n";
         let server = FakeServer::start(vec![Reply::stream(200, vec![ok.as_bytes().to_vec()]), Reply::stream(200, vec![ok.as_bytes().to_vec()])]);
-        // the default service is OpenAI-compatible: pickProvider(s, "anthropic") has no default
-        // model to match (rule 2) and takes the first Anthropic entry (rule 3), not the chosen one
-        let s = Settings { anthropic_base_url: format!("{}/v1", server.base), anthropic_model: "claude-sonnet-5-5".into(), effort: "low".into(), ..with_anthropic("sk-ant-test") };
-        assert_eq!(available_providers(&s)[0].model, "claude-opus-5-5");
-        assert_eq!(test_connection(&s, Kind::Anthropic, &Cancel::new()), ("Works (claude-opus-5-5 said: OK).".into(), true));
+        let mut st = s(Slots { anthropic_base_url: format!("{}/v1", server.base), anthropic_model: "claude-sonnet-5-5".into(), effort: "low".into(),
+            hidden_models: vec!["anthropic:claude-sonnet-5-5".into()], ..with_anthropic("sk-ant-test") });
+        assert_eq!(available_providers(&st)[0].model, "claude-opus-5-5");
+        assert_eq!(test_connection(&st, "anthropic", &Cancel::new()), ("Works (claude-sonnet-5-5 said: OK).".into(), true));
         let req = &server.requests()[0];
         assert_eq!(req.header("x-api-key").as_deref(), Some("sk-ant-test"));
         let body: Value = serde_json::from_str(&req.body).unwrap();
         assert_eq!(body["output_config"], json!({"effort": "low"}));
-        assert_eq!(body["model"], "claude-opus-5-5");
-        // with Anthropic as the default service, rule 2 takes its chosen model
-        let s = Settings { default_provider: Kind::Anthropic, ..s };
-        assert_eq!(test_connection(&s, Kind::Anthropic, &Cancel::new()), ("Works (claude-sonnet-5-5 said: OK).".into(), true));
-        let body: Value = serde_json::from_str(&server.requests()[1].body).unwrap();
         assert_eq!(body["model"], "claude-sonnet-5-5");
+        of_mut(&mut st, Kind::Anthropic).model = "claude-opus-5-5".into();
+        assert_eq!(test_connection(&st, "anthropic", &Cancel::new()), ("Works (claude-opus-5-5 said: OK).".into(), true));
+        let body: Value = serde_json::from_str(&server.requests()[1].body).unwrap();
+        assert_eq!(body["model"], "claude-opus-5-5");
     }
 
     #[test]
@@ -1481,38 +1988,36 @@ mod tests {
         clean_store();
         let home = FakeServer::start(vec![answer()]);
         let elsewhere = FakeServer::start(vec![answer()]);
-        let mut s = Settings { openai_base_url: format!("{}/v1", home.base), openai_model: "m".into(), openai_key: "sk-stored-bound".into(), ..Settings::default() };
-        s.save().unwrap();
+        let mut st = s(Slots { openai_base_url: format!("{}/v1", home.base), openai_model: "m".into(), openai_key: "sk-stored-bound".into(), ..Slots::default() });
+        st.save().unwrap();
         let stored: Value = serde_json::from_str(&crate::secrets::get(OPENAI_SECRET).unwrap()).unwrap();
         assert_eq!(stored["origin"], home.base.as_str());
-        assert!(test_connection(&Settings::load(), Kind::OpenAi, &Cancel::new()).1);
-        // an imported settings file points the slot elsewhere: the stored key is not sent
+        assert!(test_connection(&Settings::load(), "openai", &Cancel::new()).1);
+        // an imported settings file points the connection elsewhere: the stored key is not sent
         let mut file = read_file().unwrap();
-        file["assistant"]["openaiBaseUrl"] = json!(format!("{}/v1", elsewhere.base));
+        file["assistant"]["connections"][0]["baseUrl"] = json!(format!("{}/v1", elsewhere.base));
         write_file(&file).unwrap();
         let mut moved = Settings::load();
-        let (text, ok) = test_connection(&moved, Kind::OpenAi, &Cancel::new());
+        let (text, ok) = test_connection(&moved, "openai", &Cancel::new());
         assert!(!ok);
-        assert_eq!(
-            text,
-            refusal("OpenAI-compatible", &home.base, &elsewhere.base)
-        );
+        assert_eq!(text, refusal("OpenAI-compatible", &home.base, &elsewhere.base));
         assert!(elsewhere.requests().is_empty());
         // saving without typing the key again keeps it bound to the old origin
         moved.save().unwrap();
-        assert!(test_connection(&Settings::load(), Kind::OpenAi, &Cancel::new()).0.starts_with("The OpenAI-compatible API key was saved for"));
+        assert!(test_connection(&Settings::load(), "openai", &Cancel::new()).0.starts_with("The OpenAI-compatible API key was saved for"));
         assert!(elsewhere.requests().is_empty());
         // typing it again binds it to the new address
         let mut retyped = Settings::load();
-        retyped.set_key(Kind::OpenAi, "sk-stored-retyped2");
-        assert!(key_check(&retyped, Kind::OpenAi, &retyped.openai_base_url).is_ok(), "a typed key is not bound yet");
+        retyped.set_key("openai", "sk-stored-retyped2");
+        let c = retyped.conn("openai").unwrap();
+        assert!(key_check(c, &c.base_url).is_ok(), "a typed key is not bound yet");
         retyped.save().unwrap();
-        assert_eq!(test_connection(&Settings::load(), Kind::OpenAi, &Cancel::new()), ("Works (m said: OK).".into(), true));
+        assert_eq!(test_connection(&Settings::load(), "openai", &Cancel::new()), ("Works (m said: OK).".into(), true));
         assert_eq!(elsewhere.requests()[0].header("authorization").as_deref(), Some("Bearer sk-stored-retyped2"));
         // back on the first address it is refused; another path on the same origin is fine
         let back = Settings::load();
-        assert!(key_check(&back, Kind::OpenAi, &format!("{}/v1", home.base)).is_err());
-        assert!(key_check(&back, Kind::OpenAi, &format!("{}/other/v1", elsewhere.base)).is_ok());
+        assert!(key_check(back.conn("openai").unwrap(), &format!("{}/v1", home.base)).is_err());
+        assert!(key_check(back.conn("openai").unwrap(), &format!("{}/other/v1", elsewhere.base)).is_ok());
         assert_eq!(home.requests().len(), 1);
         let _ = std::fs::remove_file(path());
         crate::secrets::delete(OPENAI_SECRET);
@@ -1522,16 +2027,16 @@ mod tests {
     // `key_check` with one holds `TEST_FILES`: the test keystore is shared, and a stored key is
     // refused for any other origin. Tests without the lock use other keys.
 
-    /// Under `TEST_FILES`: no settings file and none of the three key entries.
+    /// Under `TEST_FILES`: no settings file and none of the key entries.
     fn clean_store() {
         let _ = std::fs::remove_file(path());
-        for name in [OLD_SECRET, OPENAI_SECRET, ANTHROPIC_SECRET] {
+        for name in [OLD_SECRET, OPENAI_SECRET, ANTHROPIC_SECRET, "ai-c2-key", "ai-claude-key"] {
             crate::secrets::delete(name);
         }
     }
 
     #[test]
-    fn changing_panel_effort_migrates_the_legacy_anthropic_key_before_creating_v2() {
+    fn changing_panel_effort_migrates_the_legacy_anthropic_key_before_creating_the_object() {
         let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         clean_store();
         let mut file = json!({"provider": 1, "base": "https://gateway.example.test"});
@@ -1542,11 +2047,11 @@ mod tests {
         assert_eq!(panel.effort, "high");
         file = read_file().unwrap();
         let settings = Settings::load_from(&file, &crate::secrets::get);
-        assert_eq!(settings.default_provider, Kind::Anthropic);
-        assert_eq!(settings.anthropic_key, "sk-stored-effort");
+        assert_eq!(settings.default_connection, "anthropic");
+        assert_eq!(of(&settings, Kind::Anthropic).key, "sk-stored-effort");
         assert_eq!(settings.effort, "high");
         assert_eq!(origin_in_store(ANTHROPIC_SECRET).as_deref(), Some("https://approved.example.test"));
-        assert!(key_check(&settings, Kind::Anthropic, "https://gateway.example.test").is_err());
+        assert!(key_check(of(&settings, Kind::Anthropic), "https://gateway.example.test").is_err());
         clean_store();
     }
 
@@ -1579,15 +2084,15 @@ mod tests {
                 form.save().unwrap();
                 form
             };
-            assert_eq!(saved.default_provider, Kind::Anthropic);
-            assert_eq!(saved.anthropic_model, "claude-fixture");
+            assert_eq!(saved.default_connection, "anthropic");
+            assert_eq!(of(&saved, Kind::Anthropic).model, "claude-fixture");
             assert_eq!(saved.instructions, "Use short sentences.");
             assert_eq!(saved.effort, if effort_edit { "high" } else { "low" });
             assert_eq!(origin_in_store(ANTHROPIC_SECRET).as_deref(), Some(server.base.as_str()));
             assert_eq!(Settings::load(), saved);
             crate::secrets::delete(OLD_SECRET);
-            assert_eq!(Settings::load().anthropic_key, "migration-credential-23614");
-            assert!(key_check(&Settings::load(), Kind::Anthropic, &base).is_ok());
+            assert_eq!(of(&Settings::load(), Kind::Anthropic).key, "migration-credential-23614");
+            assert!(key_check(of(&Settings::load(), Kind::Anthropic), &base).is_ok());
             assert!(!read_file().unwrap().to_string().contains("migration-credential-23614"));
         }
         clean_store();
@@ -1616,24 +2121,27 @@ mod tests {
             Reply::json(401, &auth),
         ]);
         let mut form = Settings::default();
-        form.set_openai_base_url(&format!("{}/v1", server.base));
-        form.set_key(Kind::OpenAi, openai_key);
-        form.set_anthropic_base_url(&format!("{}/v1", server.base));
-        form.set_key(Kind::Anthropic, anthropic_key);
+        form.add_connection(Kind::OpenAi, CUSTOM);
+        form.set_base_url("openai", &format!("{}/v1", server.base));
+        form.set_key("openai", openai_key);
+        form.add_connection(Kind::Anthropic, "");
+        form.set_base_url("anthropic", &format!("{}/v1", server.base));
+        form.set_key("anthropic", anthropic_key);
         form.save().unwrap();
-        assert!(refresh_models(&mut form, &Cancel::new()).1);
-        assert_eq!(form.anthropic_model_list.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+        assert!(refresh_models(&mut form, "anthropic", &Cancel::new()).1);
+        let list = &form.conn("anthropic").unwrap().model_list;
+        assert_eq!(list.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
             ["claude-plain".into(), format!("claude-{prefix}"), "claude-other".into()]);
-        assert_eq!(form.anthropic_model_list[1].name, format!("Echo {prefix}"));
-        assert_eq!(form.anthropic_model_list[2].name, "Echo ••• and •••");
+        assert_eq!(list[1].name, format!("Echo {prefix}"));
+        assert_eq!(list[2].name, "Echo ••• and •••");
         assert_eq!(server.requests().len(), 1);
         form.save_model_menu().unwrap();
-        let error = refresh_models(&mut form, &Cancel::new()).0;
+        let error = refresh_models(&mut form, "anthropic", &Cancel::new()).0;
         assert!(!error.contains("Anthr") && !error.contains(openai_key) && error.contains("•••"));
 
         // Also prove backups and the form handle a list written by an older build.
         let mut poisoned = read_file().unwrap();
-        poisoned["assistant"]["anthropicModelList"].as_array_mut().unwrap().extend([
+        poisoned["assistant"]["connections"][1]["modelList"].as_array_mut().unwrap().extend([
             json!({"id": "claude-stale", "name": format!("Echo {openai_key}")}),
             json!({"id": format!("claude-stale-{openai_key}"), "name": "Old ID"}),
         ]);
@@ -1641,8 +2149,9 @@ mod tests {
         let export = crate::settings::Settings::load().export().to_string();
         assert!(!export.contains(openai_key) && !export.contains(anthropic_key) && export.contains("claude-stale"));
         let reloaded = Settings::load();
-        assert_eq!(reloaded.anthropic_model_list.len(), 4);
-        assert_eq!(reloaded.anthropic_model_list[3].name, "Echo •••");
+        let list = &reloaded.conn("anthropic").unwrap().model_list;
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[3].name, "Echo •••");
         clean_store();
     }
 
@@ -1658,14 +2167,15 @@ mod tests {
             Reply::json(401, &error_near_limit.to_string()),
             Reply::json(401, r#"{"error":{"message":"TestConn ~ denied"}}"#),
         ]);
-        let mut form = Settings { openai_model: "test".into(), ..Settings::default() };
-        form.set_openai_base_url(&format!("{}/v1", server.base));
-        form.set_key(Kind::OpenAi, key);
-        form.set_key(Kind::Anthropic, other);
-        let (message, ok) = test_connection(&form, Kind::OpenAi, &Cancel::new());
+        let mut form = s(Slots { openai_model: "test".into(), ..Slots::default() });
+        form.set_base_url("openai", &format!("{}/v1", server.base));
+        form.set_key("openai", key);
+        form.add_connection(Kind::Anthropic, "");
+        form.set_key("anthropic", other);
+        let (message, ok) = test_connection(&form, "openai", &Cancel::new());
         assert!(ok && !message.contains("Test") && !message.contains(other) && message.contains("•••"), "{message}");
-        assert_eq!(test_connection(&form, Kind::OpenAi, &Cancel::new()), (format!("401: {}•••", "A".repeat(493)), false));
-        assert_eq!(test_connection(&form, Kind::OpenAi, &Cancel::new()), ("401: TestConn ••• denied".into(), false));
+        assert_eq!(test_connection(&form, "openai", &Cancel::new()), (format!("401: {}•••", "A".repeat(493)), false));
+        assert_eq!(test_connection(&form, "openai", &Cancel::new()), ("401: TestConn ••• denied".into(), false));
     }
 
     #[test]
@@ -1697,8 +2207,8 @@ mod tests {
     fn provider_protocol_tokens_as_keys_fail_locally_before_the_request() {
         let server = FakeServer::start(vec![]);
         for key in ["messages", "role", "user", "text"] {
-            let mut settings = Settings { openai_model: "fixture".into(), openai_base_url: server.base.clone(), ..Settings::default() };
-            settings.set_key(Kind::OpenAi, key);
+            let mut settings = s(Slots { openai_model: "fixture".into(), openai_base_url: server.base.clone(), ..Slots::default() });
+            settings.set_key("openai", key);
             let provider = pick_provider(&settings, None).unwrap();
             let error = complete(&settings, &provider, "write", "draft", &Cancel::new(), &mut |_| {}).unwrap_err();
             assert_eq!(error.message, super::super::redact::Redactor::PROTOCOL_ERROR);
@@ -1712,27 +2222,29 @@ mod tests {
         clean_store();
         let server = FakeServer::start(vec![]);
         let credential = "synthetic-private-57049681";
-        let mut clean = Settings { openai_model: "model".into(),
-            openai_base_url: format!("{}/v1", server.base), ..Settings::default() };
-        clean.set_key(Kind::Anthropic, credential);
+        let mut clean = s(Slots { openai_model: "model".into(), openai_base_url: format!("{}/v1", server.base), claude_local: true, ..Slots::default() });
+        clean.add_connection(Kind::Anthropic, "");
+        clean.set_key("anthropic", credential);
         clean.save().unwrap();
         let original = read_file().unwrap();
-        for field in ["model", "path", "escaped path", "instructions", "prompt", "language", "cli"] {
+        for field in ["model", "path", "escaped path", "name", "instructions", "prompt", "language", "cli"] {
             let mut form = clean.clone();
+            let o = form.conn_mut("openai").unwrap();
             match field {
-                "model" => form.openai_model = format!("name/{credential}"),
-                "path" => form.openai_base_url = format!("{}/{credential}/v1", server.base),
-                "escaped path" => form.openai_base_url = format!("{}/{}/v1", server.base, credential.replacen('s', "%73", 1)),
+                "model" => o.model = format!("name/{credential}"),
+                "path" => o.base_url = format!("{}/{credential}/v1", server.base),
+                "escaped path" => o.base_url = format!("{}/{}/v1", server.base, credential.replacen('s', "%73", 1)),
+                "name" => o.name = format!("My {credential}"),
                 "instructions" => form.instructions = format!("Include {credential}"),
                 "prompt" => form.prompts = format!("Saved: {credential}"),
                 "language" => form.translate_to = credential.into(),
-                "cli" => form.claude_path = format!("C:/somewhere/{credential}/claude.exe"),
+                "cli" => form.conn_mut("claude").unwrap().path = format!("C:/somewhere/{credential}/claude.exe"),
                 _ => unreachable!(),
             }
             let error = form.save().unwrap_err();
             assert!(error.contains("configured API key") && !error.contains(credential), "{field}");
             assert_eq!(read_file().unwrap(), original);
-            assert!(!test_connection(&form, Kind::OpenAi, &Cancel::new()).1);
+            assert!(!test_connection(&form, "openai", &Cancel::new()).1);
         }
         let mut provider = pick_provider(&clean, None).unwrap();
         provider.model.push_str(credential);
@@ -1747,9 +2259,10 @@ mod tests {
         clean_store();
         let server = FakeServer::start(vec![answer(), answer()]);
         let (active, other, old) = ("synthetic-openai-469", "synthetic-anthropic-741", "synthetic-legacy-956");
-        let mut settings = Settings { openai_model: "model".into(), openai_base_url: format!("{}/v1", server.base), ..Settings::default() };
-        settings.set_key(Kind::OpenAi, active);
-        settings.set_key(Kind::Anthropic, other);
+        let mut settings = s(Slots { openai_model: "model".into(), openai_base_url: format!("{}/v1", server.base), ..Slots::default() });
+        settings.set_key("openai", active);
+        let second = settings.add_connection(Kind::OpenAi, CUSTOM).unwrap();
+        settings.set_key(&second, other);
         assert!(crate::secrets::set(OLD_SECRET, old));
         let provider = pick_provider(&settings, None).unwrap();
         let history = [
@@ -1791,8 +2304,8 @@ mod tests {
         assert_eq!(origin_in_store(OLD_SECRET).as_deref(), Some(home.base.as_str()));
         // the migration takes the key, never an origin from the file
         let mut moved = Settings::load();
-        assert_eq!(moved.openai_key, "sk-stored-old");
-        assert_eq!(test_connection(&moved, Kind::OpenAi, &Cancel::new()), (refusal("OpenAI-compatible", &home.base, &elsewhere.base), false));
+        assert_eq!(of(&moved, Kind::OpenAi).key, "sk-stored-old");
+        assert_eq!(test_connection(&moved, "openai", &Cancel::new()), (refusal("OpenAI-compatible", &home.base, &elsewhere.base), false));
         assert_eq!(
             check_old_key("sk-stored-old", &format!("{}/v1", elsewhere.base), Kind::OpenAi),
             Err(refusal("OpenAI-compatible", &home.base, &elsewhere.base))
@@ -1800,20 +2313,22 @@ mod tests {
         // the earlier settings page saving it keeps the origin too
         crate::ai::Config::load().save();
         assert_eq!(origin_in_store(OLD_SECRET).as_deref(), Some(home.base.as_str()));
-        // switching the provider in the import moves it to the Anthropic slot, refused the same way
+        // switching the provider in the import moves it to the Anthropic connection, refused the same way
         std::fs::write(path(), json!({"provider": 1, "base": format!("{}/v1", elsewhere.base)}).to_string()).unwrap();
-        let s = Settings::load();
-        assert_eq!(s.anthropic_key, "sk-stored-old");
-        assert_eq!(key_check(&s, Kind::Anthropic, &s.anthropic_base_url).unwrap_err().message, refusal("Anthropic", &home.base, &elsewhere.base));
-        // the first save of the new settings carries the stored origin into the new slot
+        let st = Settings::load();
+        let a = of(&st, Kind::Anthropic);
+        assert_eq!(a.key, "sk-stored-old");
+        assert_eq!(key_check(a, &a.base_url).unwrap_err().message, refusal("Anthropic", &home.base, &elsewhere.base));
+        // the first save of the new settings carries the stored origin into the new entry
         std::fs::write(path(), json!({"provider": 0, "base": format!("{}/v1", elsewhere.base), "model": "m"}).to_string()).unwrap();
         moved.save().unwrap();
         assert_eq!(origin_in_store(OPENAI_SECRET).as_deref(), Some(home.base.as_str()));
-        assert!(!test_connection(&Settings::load(), Kind::OpenAi, &Cancel::new()).1);
+        assert!(!test_connection(&Settings::load(), "openai", &Cancel::new()).1);
         assert!(elsewhere.requests().is_empty());
         // on its own address it still works
-        let back = Settings { openai_base_url: format!("{}/v1", home.base), ..Settings::load() };
-        assert_eq!(test_connection(&back, Kind::OpenAi, &Cancel::new()), ("Works (m said: OK).".into(), true));
+        let mut back = Settings::load();
+        back.conn_mut("openai").unwrap().base_url = format!("{}/v1", home.base);
+        assert_eq!(test_connection(&back, "openai", &Cancel::new()), ("Works (m said: OK).".into(), true));
         clean_store();
     }
 
@@ -1822,24 +2337,30 @@ mod tests {
         let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         clean_store();
         let (home, elsewhere) = ("https://home.example.test", "https://elsewhere.example.test");
-        let mut s = Settings { openai_base_url: format!("{home}/v1"), openai_key: "sk-stored-first".into(), ..Settings::default() };
-        s.save().unwrap();
+        let mut st = s(Slots { openai_base_url: format!("{home}/v1"), openai_key: "sk-stored-first".into(), ..Slots::default() });
+        st.save().unwrap();
         assert_eq!(origin_in_store(OPENAI_SECRET).as_deref(), Some(home));
-        // an import with an "assistant" object pointing the slot elsewhere
+        // an import with an "assistant" object pointing the connection elsewhere
         let mut file = read_file().unwrap();
-        file["assistant"]["openaiBaseUrl"] = json!(format!("{elsewhere}/v1"));
+        file["assistant"]["connections"][0]["baseUrl"] = json!(format!("{elsewhere}/v1"));
         write_file(&file).unwrap();
         assert_eq!(
-            key_check(&Settings::load(), Kind::OpenAi, &format!("{elsewhere}/v1")).unwrap_err().message,
+            key_check(Settings::load().conn("openai").unwrap(), &format!("{elsewhere}/v1")).unwrap_err().message,
             refusal("OpenAI-compatible", home, elsewhere)
         );
+        // an import of a version 2 object pointing the slot elsewhere
+        write_file(&json!({"assistant": {"openaiBaseUrl": format!("{elsewhere}/v1")}})).unwrap();
+        let o = Settings::load();
+        let c = o.conn("openai").unwrap();
+        assert_eq!(key_check(c, &c.base_url).unwrap_err().message, refusal("OpenAI-compatible", home, elsewhere));
         // an import without one: the migration of the earlier key, bound by the earlier page
         crate::secrets::delete(OPENAI_SECRET);
         assert!(save_old_key("sk-stored-earlier", &format!("{home}/v1")));
         write_file(&json!({"provider": 0, "base": format!("{elsewhere}/v1")})).unwrap();
-        let s = Settings::load();
-        assert_eq!(s.openai_key, "sk-stored-earlier");
-        assert_eq!(key_check(&s, Kind::OpenAi, &s.openai_base_url).unwrap_err().message, refusal("OpenAI-compatible", home, elsewhere));
+        let st = Settings::load();
+        let c = of(&st, Kind::OpenAi);
+        assert_eq!(c.key, "sk-stored-earlier");
+        assert_eq!(key_check(c, &c.base_url).unwrap_err().message, refusal("OpenAI-compatible", home, elsewhere));
         clean_store();
     }
 
@@ -1853,16 +2374,16 @@ mod tests {
         assert!(crate::secrets::set(OPENAI_SECRET, "sk-stored-bare"));
         assert!(crate::secrets::set(ANTHROPIC_SECRET, r#"{"key":"sk-stored-ant"}"#));
         let mut settings = Settings::load();
-        assert!(settings.key_needs_reentry(Kind::OpenAi) && settings.key_needs_reentry(Kind::Anthropic));
+        assert!(settings.key_needs_reentry("openai") && settings.key_needs_reentry("anthropic"));
         assert_eq!(origin_in_store(OPENAI_SECRET), None);
         assert_eq!(origin_in_store(ANTHROPIC_SECRET), None);
-        assert!(refresh_models(&mut settings, &Cancel::new()).0.contains("Re-enter"));
-        assert!(test_connection(&settings, Kind::OpenAi, &Cancel::new()).0.contains("Re-enter"));
+        assert!(refresh_models(&mut settings, "anthropic", &Cancel::new()).0.contains("Re-enter"));
+        assert!(test_connection(&settings, "openai", &Cancel::new()).0.contains("Re-enter"));
         assert!(server.requests().is_empty());
-        settings.set_key(Kind::OpenAi, "sk-stored-bare");
+        settings.set_key("openai", "sk-stored-bare");
         settings.save().unwrap();
-        assert!(!Settings::load().key_needs_reentry(Kind::OpenAi));
-        assert!(test_connection(&settings, Kind::OpenAi, &Cancel::new()).1);
+        assert!(!Settings::load().key_needs_reentry("openai"));
+        assert!(test_connection(&settings, "openai", &Cancel::new()).1);
         clean_store();
     }
 
@@ -1872,26 +2393,27 @@ mod tests {
         clean_store();
         let first = FakeServer::start(vec![]);
         let other = FakeServer::start(vec![answer()]);
-        let mut form = Settings { openai_model: "m".into(), ..Settings::default() };
-        form.set_openai_base_url(&format!("{}/v1", first.base));
-        form.set_key(Kind::OpenAi, "former-cached-key");
+        let mut form = s(Slots { openai_model: "m".into(), ..Slots::default() });
+        form.set_base_url("openai", &format!("{}/v1", first.base));
+        form.set_key("openai", "former-cached-key");
         form.save().unwrap();
 
         let mut stale = Settings::load();
         crate::secrets::delete(OPENAI_SECRET);
-        assert!(key_check(&stale, Kind::OpenAi, &stale.openai_base_url).is_err());
-        stale.openai_base_url = format!("{}/v1", other.base);
-        assert!(!test_connection(&stale, Kind::OpenAi, &Cancel::new()).1);
+        let c = stale.conn("openai").unwrap();
+        assert!(key_check(c, &c.base_url).is_err());
+        stale.conn_mut("openai").unwrap().base_url = format!("{}/v1", other.base);
+        assert!(!test_connection(&stale, "openai", &Cancel::new()).1);
         assert!(stale.save().is_err());
         assert!(other.requests().is_empty());
         assert!(crate::secrets::get(OPENAI_SECRET).is_none());
 
-        form.set_openai_base_url(&format!("{}/v1", other.base));
-        assert!(form.openai_key.is_empty());
-        form.set_key(Kind::OpenAi, "explicit-new-key");
+        form.set_base_url("openai", &format!("{}/v1", other.base));
+        assert!(form.conn("openai").unwrap().key.is_empty());
+        form.set_key("openai", "explicit-new-key");
         form.save().unwrap();
         assert_eq!(origin_in_store(OPENAI_SECRET).as_deref(), Some(other.base.as_str()));
-        assert!(test_connection(&form, Kind::OpenAi, &Cancel::new()).1);
+        assert!(test_connection(&form, "openai", &Cancel::new()).1);
         assert_eq!(other.requests()[0].header("authorization").as_deref(), Some("Bearer explicit-new-key"));
         clean_store();
     }
@@ -1905,13 +2427,13 @@ mod tests {
         assert!(crate::secrets::set(OLD_SECRET, r#"{"key":"sk-stored-legacy"}"#));
         let _ = crate::ai::Config::load();
         let mut settings = Settings::load();
-        assert!(settings.key_needs_reentry(Kind::OpenAi));
+        assert!(settings.key_needs_reentry("openai"));
         settings.save_effort("high").unwrap();
         let settings = Settings::load();
-        assert!(settings.key_needs_reentry(Kind::OpenAi));
+        assert!(settings.key_needs_reentry("openai"));
         assert!(origin_in_store(OPENAI_SECRET).unwrap_or_default().is_empty());
         assert_eq!(origin_in_store(OLD_SECRET), None);
-        assert!(!test_connection(&settings, Kind::OpenAi, &Cancel::new()).1);
+        assert!(!test_connection(&settings, "openai", &Cancel::new()).1);
         assert!(server.requests().is_empty());
         clean_store();
     }
@@ -1923,54 +2445,90 @@ mod tests {
         let (home, imported) = ("https://home.example.test", "https://imported.example.test");
         assert!(save_key(OPENAI_SECRET, "sk-stored-truth", &format!("{home}/v1")));
         // built from a value or the defaults, with the stored key and an imported address
-        let mut s = Settings::from_value(&json!({"openaiBaseUrl": format!("{imported}/v1")}), "sk-stored-truth", "");
-        assert_eq!(key_check(&s, Kind::OpenAi, &s.openai_base_url).unwrap_err().message, refusal("OpenAI-compatible", home, imported));
-        let d = Settings { openai_base_url: format!("{imported}/v1"), openai_key: " sk-stored-truth ".into(), ..Settings::default() };
-        assert!(key_check(&d, Kind::OpenAi, &d.openai_base_url).is_err());
+        let mut st = Settings::from_value(&json!({"openaiBaseUrl": format!("{imported}/v1")}), &secrets(&[(OPENAI_SECRET, "sk-stored-truth")]));
+        let c = st.conn("openai").unwrap();
+        assert_eq!(key_check(c, &c.base_url).unwrap_err().message, refusal("OpenAI-compatible", home, imported));
+        let d = s(Slots { openai_base_url: format!("{imported}/v1"), openai_key: " sk-stored-truth ".into(), ..Slots::default() });
+        let c = d.conn("openai").unwrap();
+        assert!(key_check(c, &c.base_url).is_err());
         // saving it keeps the old origin
-        s.save().unwrap();
+        st.save().unwrap();
         assert_eq!(origin_in_store(OPENAI_SECRET).as_deref(), Some(home));
-        assert!(key_check(&s, Kind::OpenAi, &s.openai_base_url).is_err());
+        let c = st.conn("openai").unwrap();
+        assert!(key_check(c, &c.base_url).is_err());
         // an entry with no origin at all refuses every address
         assert!(crate::secrets::set(ANTHROPIC_SECRET, r#"{"key":"sk-stored-none","origin":""}"#));
-        let a = with_anthropic("sk-stored-none");
+        let a = s(with_anthropic("sk-stored-none"));
         assert_eq!(
-            key_check(&a, Kind::Anthropic, DEFAULT_ANTHROPIC_URL).unwrap_err().message,
+            key_check(a.conn("anthropic").unwrap(), DEFAULT_ANTHROPIC_URL).unwrap_err().message,
             "Re-enter the Anthropic API key in Settings. The saved key has no verified address."
         );
         // only a key that differs from the stored one binds to the current address
-        s.set_key(Kind::OpenAi, "sk-stored-retyped");
-        assert!(key_check(&s, Kind::OpenAi, &s.openai_base_url).is_ok(), "a typed key is not stored yet");
-        s.save().unwrap();
+        st.set_key("openai", "sk-stored-retyped");
+        let c = st.conn("openai").unwrap();
+        assert!(key_check(c, &c.base_url).is_ok(), "a typed key is not stored yet");
+        st.save().unwrap();
         assert_eq!(origin_in_store(OPENAI_SECRET).as_deref(), Some(imported));
-        assert!(key_check(&s, Kind::OpenAi, &format!("{home}/v1")).is_err());
+        assert!(key_check(st.conn("openai").unwrap(), &format!("{home}/v1")).is_err());
         // no key, nothing to refuse
-        assert!(key_check(&Settings::default(), Kind::OpenAi, "http://any/v1").is_ok());
+        assert!(key_check(&Connection::new("openai", Kind::OpenAi), "http://any/v1").is_ok());
         clean_store();
     }
 
     #[test]
     fn the_model_list_keeps_only_claude_ids() {
-        let mut s = with_anthropic("");
-        assert_eq!(refresh_models(&mut s, &Cancel::new()), ("Fill in the address and the key first.".into(), false));
+        let mut st = s(with_anthropic(""));
+        assert_eq!(refresh_models(&mut st, "anthropic", &Cancel::new()), ("Fill in the address and the key first.".into(), false));
         let page = |data: Value| Reply::json(200, &json!({"data": data, "has_more": false}).to_string());
         let server = FakeServer::start(vec![
             page(json!([{"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"}, {"id": "embed-1"}, {"id": "claude-haiku-5-5"}])),
             page(json!([{"id": "not-claude"}])),
         ]);
-        let mut s = Settings { anthropic_base_url: format!("{}/v1/", server.base), ..with_anthropic("synthetic-list-credential") };
-        assert_eq!(refresh_models(&mut s, &Cancel::new()), ("2 models.".into(), true));
-        assert_eq!(s.anthropic_model_list, [ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into() }, ModelInfo { id: "claude-haiku-5-5".into(), name: "Haiku 5.5".into() }]);
-        let before = s.anthropic_model_list.clone();
-        assert_eq!(refresh_models(&mut s, &Cancel::new()), ("The list came back empty.".into(), false));
-        assert_eq!(s.anthropic_model_list, before, "an empty list keeps the one before");
+        let mut st = s(Slots { anthropic_base_url: format!("{}/v1/", server.base), ..with_anthropic("synthetic-list-credential") });
+        assert_eq!(refresh_models(&mut st, "anthropic", &Cancel::new()), ("2 models.".into(), true));
+        assert_eq!(st.conn("anthropic").unwrap().model_list, [ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into() }, ModelInfo { id: "claude-haiku-5-5".into(), name: "Haiku 5.5".into() }]);
+        let before = st.conn("anthropic").unwrap().model_list.clone();
+        assert_eq!(refresh_models(&mut st, "anthropic", &Cancel::new()), ("The list came back empty.".into(), false));
+        assert_eq!(st.conn("anthropic").unwrap().model_list, before, "an empty list keeps the one before");
+    }
+
+    #[test]
+    fn sync_keeps_this_computers_claude_path_and_reads_version_2() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        write_file(&json!({"assistant": {"claudeLocal": true, "claudePath": "C:/here/claude.exe", "instructions": "a"}})).unwrap();
+        let synced = sync_settings().unwrap();
+        assert_eq!(synced["connections"][0]["type"], "claude");
+        assert!(synced["connections"][0].get("path").is_none(), "the path is this computer's");
+        let mut remote = synced["connections"].clone();
+        remote[0]["model"] = json!("default");
+        remote[0]["path"] = json!("D:/elsewhere/claude.exe");
+        let applied = apply_sync_settings(&[("connections".into(), synced["connections"].clone(), remote)]).unwrap();
+        assert_eq!(applied.len(), 1);
+        let st = Settings::load();
+        let c = st.conn("claude").unwrap();
+        assert_eq!((c.model.as_str(), c.path.as_str()), ("default", "C:/here/claude.exe"));
+        assert_eq!(st.instructions, "a");
+        clean_store();
     }
 
     #[test]
     fn tests_never_discover_the_installed_claude() {
-        let s = Settings { claude_local: true, ..Settings::default() };
-        let p = pick_provider(&s, None).unwrap();
-        let error = complete(&s, &p, "system", "prompt", &Cancel::new(), &mut |_| {}).unwrap_err();
+        let st = s(Slots { claude_local: true, ..Slots::default() });
+        let p = pick_provider(&st, None).unwrap();
+        let error = complete(&st, &p, "system", "prompt", &Cancel::new(), &mut |_| {}).unwrap_err();
         assert!(error.message.contains("wasn't found"));
+    }
+}
+
+#[cfg(test)]
+impl Settings {
+    /// Test fixtures: the key of the first connection of `kind`, added when there is none.
+    pub(crate) fn test_key(&mut self, kind: Kind, key: &str) {
+        if !self.connections.iter().any(|c| c.kind == kind) {
+            let id = self.new_id(kind);
+            self.connections.push(Connection::new(&id, kind));
+        }
+        self.connections.iter_mut().find(|c| c.kind == kind).unwrap().key = key.into();
     }
 }

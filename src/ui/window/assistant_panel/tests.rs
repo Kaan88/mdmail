@@ -256,7 +256,7 @@ fn first_turn_refetch_blocks_when_the_long_body_arrives_with_a_changed_verdict()
     });
     let delta = json!({"choices":[{"index":0,"delta":{"content":format!("[Refetched]({ANSWER_URL})")},"finish_reason":"stop"}]});
     let server = FakeServer::start(vec![Reply::stream(200, vec![format!("data: {delta}\n\ndata: [DONE]\n\n").into_bytes()])]);
-    let settings = config::Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "demo".into(), ..Default::default() };
+    let settings = config::Settings::from(config::Slots { openai_base_url: format!("{}/v1", server.base), openai_model: "demo".into(), ..Default::default() });
     let provider = config::pick_provider(&settings, None).unwrap();
     let ctx = tools::Ctx::new(&settings, Arc::new(MailReviewHost), Arc::new(fake::mail(&store, vec![])), Cancel::new());
     let mut shell = Shell::new(true);
@@ -483,8 +483,8 @@ fn a_saved_memory_note_with_no_origin_blocks_its_link_in_a_fresh_chat() {
     }
     let delta = json!({"choices":[{"index":0,"delta":{"content":format!("[From memory]({ANSWER_URL})")},"finish_reason":"stop"}]});
     let server = FakeServer::start(vec![Reply::stream(200, vec![format!("data: {delta}\n\ndata: [DONE]\n\n").into_bytes()])]);
-    let settings = config::Settings { memory: true, openai_base_url: format!("{}/v1", server.base),
-        openai_model: "demo".into(), ..Default::default() };
+    let settings = config::Settings::from(config::Slots { memory: true, openai_base_url: format!("{}/v1", server.base),
+        openai_model: "demo".into(), ..Default::default() });
     let provider = config::pick_provider(&settings, None).unwrap();
     let scratch = std::env::temp_dir().join(format!("mdmail-link-memory-{}", ai::new_id()));
     let context = || tools::Ctx::new(&settings, Arc::new(ApproveNote),
@@ -732,10 +732,10 @@ fn fake_provider_streams_through_the_panel_and_waits_at_a_real_tool_gate() {
         ], "tool_calls"),
         stream(&[json!({"content": "The tag is ready."})], "stop"),
     ]);
-    let settings = config::Settings {
+    let settings = config::Settings::from(config::Slots {
         openai_base_url: format!("{}/v1", server.base), openai_model: "demo".into(),
         actions: config::Actions::Ask, ..Default::default()
-    };
+    });
     let provider = config::pick_provider(&settings, None).unwrap();
     let (tx, rx) = mpsc::channel();
     let store = Arc::new(tools::mail::MailStore::new(vec![], vec![]));
@@ -792,8 +792,8 @@ fn provider_and_every_rendered_row_redact_credentials_from_mail_and_tool_activit
     let store = tools::fake::store().blob("blobreview", &source)
         .email("a", tools::fake::email("review", "inbox", "Ann <ann@example.test>", "b@example.test", &subject,
             "2026-11-30T00:00:00Z", "", &[]));
-    let settings = config::Settings { openai_base_url: format!("{}/v1", server.base), openai_model: "test".into(),
-        anthropic_key: KEY.into(), ..Default::default() };
+    let settings = config::Settings::from(config::Slots { openai_base_url: format!("{}/v1", server.base), openai_model: "test".into(),
+        anthropic_key: KEY.into(), ..Default::default() });
     let provider = config::pick_provider(&settings, Some("openai")).unwrap();
     let mail = tools::fake::mail(&store, vec![]);
     let ctx = tools::Ctx::new(&settings, Arc::new(tools::fake::TestHost::new(false)), Arc::new(mail), Cancel::new());

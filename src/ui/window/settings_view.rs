@@ -1159,6 +1159,10 @@ impl Shell {
             return;
         }
         page.flush();
+        if page.ai_connection_button(key) {
+            cx.request_redraw_all();
+            return;
+        }
         if key == ai_setup::SAVE {
             page.cancel_ai_check();
             let Some(form) = page.ai_form.as_mut() else { return };
@@ -1184,7 +1188,7 @@ impl Shell {
         let cancel = crate::assistant::sse::Cancel::new().with_timeout(ai_setup::TEST_TIMEOUT);
         let token = Arc::new(());
         page.ai_check = Some((key.clone(), cancel.clone(), token.clone()));
-        page.set_ai_feedback(key.clone(), check.starting(), None);
+        page.set_ai_feedback(key.clone(), check.starting(&form), None);
         page.load();
         cx.request_redraw_all();
         std::thread::spawn(move || {
@@ -1213,14 +1217,17 @@ impl Shell {
                 let (key, token) = (key.clone(), token.clone());
                 post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, status, None, None));
             }, Some(&mut approve));
-            let models = (ok && check == ai_setup::Check::Models).then_some(form.anthropic_model_list);
+            let models = match &check {
+                ai_setup::Check::Models(id) if ok => form.conn(id).map(|c| (id.clone(), c.model_list.clone())),
+                _ => None,
+            };
             post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, message, Some(ok), models));
         });
     }
 
     fn finish_assistant_check(
         &mut self, cx: &mut Cx<'_, Msg>, key: String, token: &Arc<()>, message: String,
-        ok: Option<bool>, models: Option<Vec<crate::assistant::anthropic::ModelInfo>>,
+        ok: Option<bool>, models: Option<(String, Vec<crate::assistant::anthropic::ModelInfo>)>,
     ) {
         let Some(page) = self.settings_page.as_mut() else { return };
         page.flush();
@@ -1232,8 +1239,8 @@ impl Shell {
                 self.fm.claude_reply = None;
             }
         }
-        if let (Some(form), Some(models)) = (&mut page.ai_form, models) {
-            form.anthropic_model_list = models;
+        if let (Some(form), Some((id, models))) = (&mut page.ai_form, models) {
+            if let Some(c) = form.conn_mut(&id) { c.model_list = models; }
             if let Err(e) = form.save_model_menu() {
                 let timer = format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}");
                 page.set_ai_feedback(key, &e, Some(false));
@@ -1534,7 +1541,7 @@ impl Shell {
             "tab" => if page.open_id(arg) { format!("tab {}", page.tab_id()) } else { format!("error no page {arg}") },
             "rows" => page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
                 match r.kind.as_str() {
-                    _ if matches!(r.key.as_str(), "ai.openaiKey" | "ai.anthropicKey") => String::new(),
+                    "password" if r.key.starts_with("ai.") => String::new(),
                     "toggle" | "model" => r.on.to_string(),
                     "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
                     _ => r.text.clone(),
@@ -1561,7 +1568,7 @@ impl Shell {
             // presses the row's control where it is drawn (after a frame); folder controls
             // also accept their key so a probe does not depend on the account's folder order
             "press" => {
-                let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key) == Some(arg));
+                let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg));
                 let Some(i) = test_key.or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
                     return "usage: settings press N|KEY".into();
                 };

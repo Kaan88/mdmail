@@ -1398,7 +1398,7 @@ impl Settings {
                 out.push(row("section", "", "Sub-addressing", "Use a tag to make variations of an address. Your mail server determines which delimiter it accepts."));
                 out.push(text("text", "subAddressDelimiter", "Sub-address delimiter", "One punctuation character, usually +, as in name+shopping@example.com.", &self.str("subAddressDelimiter", "+")));
             }
-            "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file())),
+            "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file(), &Default::default())),
             // About & backup: sync, the backup file, fixing problems, updates, the admin key, the version
             "backup" => {
                 out.push(row("section", "", "Device sync", "Use your own Stalwart Files to share settings and history between mdmail installs."));
