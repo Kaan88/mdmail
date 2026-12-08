@@ -45,6 +45,8 @@ When Inbox settings are enabled, mdmail tries to send pending Inbox changes befo
 
 Legacy Inbox writes use JSON objects for the manifest and each part, as required by JMAP Object Metadata. Each part holds its text in a `d` field. Updated clients can still read older string parts. Older builds cannot read the object-wrapped parts written by updated clients.
 
+AI connections merge by connection: `assistant/connectionItems` holds one record per connection (keyed by the digest of its id), with a tombstone for a removed one, so edits of different connections on two devices both survive and the later of two edits (or of an edit and a removal) of one connection wins. For builds before it, `assistant/connections` still holds the whole list, always written from the merged records and stamped with the newest one. A list newer than every record was written by such a build; it is diffed connection by connection against the records it replaced. A document without records is seeded from the list. A connection's synced API key follows it: the key of a removed connection is deleted and its removal synced, and a removal that loses to an edit does not take the key with it.
+
 Search history keeps the ten newest synced revisions in the same order on every device. A query moved to the front by a repeat search gets a newer revision. First import seeds missing queries in their existing local order. Evicted revisions become tombstones, and a new search can add the same query again.
 
 ## Tests
