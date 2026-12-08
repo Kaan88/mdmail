@@ -3146,7 +3146,7 @@ fn an_oauth_login_descriptor_uses_the_jmap_username_instead_of_the_hint() {
     bob.session["username"] = json!("bob");
     bob.oauth = Some(Arc::new(std::sync::Mutex::new(crate::oauth::Tokens {
         access: "fixture".into(), refresh: Some("fixture".into()), expires: None,
-        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), user: String::new(),
+        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), scope: String::new(), user: String::new(),
     })));
     let id = bob.login_descriptor("https://mx.example.test/Case", "alice");
     assert_eq!((&*id.user, &*id.kind, &*id.server), ("bob", "oauth", "https://mx.example.test/Case"));
@@ -5746,7 +5746,7 @@ mod tests {
         });
         let tokens_in = crate::oauth::Tokens {
             access: "old-access".into(), refresh: Some("r1".into()), expires: None,
-            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "mdmail-test".into(), user: String::new(),
+            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "mdmail-test".into(), scope: String::new(), user: String::new(),
         };
         let c = Client::connect_oauth(&format!("http://127.0.0.1:{port}"), tokens_in).unwrap();
         assert_eq!(tokens.load(Ordering::SeqCst), 0);

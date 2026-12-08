@@ -34,6 +34,8 @@ pub struct Tokens {
     pub expires: Option<Instant>,
     pub token_endpoint: String,
     pub client_id: String,
+    /// The scope the server granted (what was asked for when its answer names none); empty for a session saved before this was kept.
+    pub scope: String,
     /// Remembered account this session belongs to (empty before it is stored).
     pub user: String,
 }
@@ -132,11 +134,35 @@ fn clients_path() -> std::path::PathBuf {
     crate::account_data_dir().join("oauth-clients.json")
 }
 
-/// A client id for this authorization server: registered dynamically when possible, else the configured one.
-fn client_id(m: &Meta, redirect: &str, fallback: &str) -> String {
-    let Some(reg) = &m.registration else { return fallback.to_string() };
-    let cache: Value = std::fs::read_to_string(clients_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-    if let Some(id) = cache[reg.as_str()].as_str() { return id.to_string(); }
+fn has_stalwart_scope(scope: &str) -> bool { scope.split_whitespace().any(|w| STALWART_SCOPES.contains(&w)) }
+
+fn without_stalwart_scopes(scope: &str) -> String {
+    scope.split_whitespace().filter(|w| !STALWART_SCOPES.contains(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// A cached client id that can ask for `want`. Stalwart ties a dynamically registered client to the
+/// scopes it registered with, so an id without a stored scope (an older cache entry) only covers a
+/// request that has none of the Stalwart scopes.
+fn cached_client(cache: &Value, reg: &str, want: &str) -> Option<String> {
+    match &cache[reg] {
+        Value::String(id) => (!has_stalwart_scope(want)).then(|| id.clone()),
+        Value::Object(o) => {
+            let have = o.get("scope").and_then(Value::as_str).unwrap_or("");
+            let covered = want.split_whitespace().all(|w| have.split_whitespace().any(|h| h == w));
+            o.get("id").and_then(Value::as_str).filter(|_| covered).map(String::from)
+        }
+        _ => None,
+    }
+}
+
+/// A client id for this authorization server: registered dynamically when possible, else the
+/// configured one. The flag says the id is a dynamic one (it can be dropped and registered again).
+/// `renew` skips the cached id.
+fn client_id(m: &Meta, redirect: &str, fallback: &str, scope: &str, renew: bool) -> (String, bool) {
+    let Some(reg) = &m.registration else { return (fallback.to_string(), false) };
+    let mut cache: Value = std::fs::read_to_string(clients_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
+    if !cache.is_object() { cache = json!({}); }
+    if !renew { if let Some(id) = cached_client(&cache, reg, scope) { return (id, true); } }
     let body = json!({
         "client_name": "mdmail",
         "redirect_uris": [redirect, "http://127.0.0.1:8791/callback", "http://127.0.0.1/callback"],
@@ -144,15 +170,29 @@ fn client_id(m: &Meta, redirect: &str, fallback: &str) -> String {
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
         "application_type": "native",
-        "scope": m.scope,
+        "scope": scope,
     });
     match http().post(reg).json(&body).send().and_then(|r| r.json::<Value>()) {
         Ok(v) => match v["client_id"].as_str() {
-            Some(id) => id.to_string(),
-            None => fallback.to_string(),
+            Some(id) => {
+                cache[reg.as_str()] = json!({"id": id, "scope": scope});
+                let _ = crate::settings::write_text(&clients_path(), &cache.to_string());
+                (id.to_string(), true)
+            }
+            None => (fallback.to_string(), false),
         },
-        Err(_) => fallback.to_string(),
+        Err(_) => (fallback.to_string(), false),
     }
+}
+
+/// What a refused scope leads to.
+#[derive(Debug, PartialEq)]
+enum Retry { Register, Reduce, GiveUp }
+
+/// After `invalid_scope`: register a dynamic client again once (its id may predate the scope), else
+/// ask without the Stalwart scopes (a configured client cannot be registered again), else stop.
+fn after_invalid_scope(dynamic: bool, renewed: bool, scope: &str) -> Retry {
+    if dynamic && !renewed { Retry::Register } else if has_stalwart_scope(scope) { Retry::Reduce } else { Retry::GiveUp }
 }
 
 pub fn open_browser(url: &str) {
@@ -170,19 +210,35 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Re
     let listener = TcpListener::bind("127.0.0.1:8791").or_else(|_| TcpListener::bind("127.0.0.1:0")).map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
-    let client = client_id(&meta, &redirect, fallback_client);
+    let mut scope = meta.scope.clone();
+    let mut renew = false;
+    loop {
+        let (client, dynamic) = client_id(&meta, &redirect, fallback_client, &scope, renew);
+        match authorize(&meta, &listener, &redirect, &client, &scope, account, gen) {
+            Err(e) if e.contains("invalid_scope") => match after_invalid_scope(dynamic, renew, &scope) {
+                Retry::Register => renew = true,
+                Retry::Reduce => scope = without_stalwart_scopes(&scope),
+                Retry::GiveUp => return Err(e),
+            },
+            r => return r,
+        }
+    }
+}
+
+fn authorize(meta: &Meta, listener: &TcpListener, redirect: &str, client: &str, scope: &str, account: &str, gen: u64) -> Result<Tokens, String> {
+    let cancelled = || !crate::app::is_attempt(gen);
     let verifier = random(48);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
     let state = random(16);
     let mut params = vec![
         ("response_type", "code".to_string()),
-        ("client_id", client.clone()),
-        ("redirect_uri", redirect.clone()),
+        ("client_id", client.to_string()),
+        ("redirect_uri", redirect.to_string()),
         ("code_challenge", challenge),
         ("code_challenge_method", "S256".into()),
         ("state", state.clone()),
     ];
-    if !meta.scope.is_empty() { params.push(("scope", meta.scope.clone())); }
+    if !scope.is_empty() { params.push(("scope", scope.to_string())); }
     if !account.trim().is_empty() { params.push(("login_hint", account.trim().to_string())); }
     let url = Url::parse_with_params(&meta.authorization, &params).map_err(|e| e.to_string())?;
     if cancelled() { return Err("Sign-in cancelled.".into()); }
@@ -230,11 +286,11 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Re
     let r = http().post(&meta.token).form(&[
         ("grant_type", "authorization_code"),
         ("code", &code),
-        ("redirect_uri", &redirect),
-        ("client_id", &client),
+        ("redirect_uri", redirect),
+        ("client_id", client),
         ("code_verifier", &verifier),
     ]).send().map_err(|e| e.to_string())?;
-    parse_tokens(r, &meta.token, &client, None)
+    parse_tokens(r, &meta.token, client, scope, None)
 }
 
 /// The JSON of a token response, or the error text for a refused one.
@@ -247,7 +303,7 @@ fn token_json(r: reqwest::blocking::Response) -> Result<Value, String> {
     Ok(v)
 }
 
-fn parse_tokens(r: reqwest::blocking::Response, endpoint: &str, client: &str, old_refresh: Option<&str>) -> Result<Tokens, String> {
+fn parse_tokens(r: reqwest::blocking::Response, endpoint: &str, client: &str, requested: &str, old_refresh: Option<&str>) -> Result<Tokens, String> {
     let v = token_json(r)?;
     Ok(Tokens {
         access: v["access_token"].as_str().unwrap().to_string(),
@@ -255,6 +311,7 @@ fn parse_tokens(r: reqwest::blocking::Response, endpoint: &str, client: &str, ol
         expires: v["expires_in"].as_u64().map(|s| Instant::now() + Duration::from_secs(s.saturating_sub(30))),
         token_endpoint: endpoint.to_string(),
         client_id: client.to_string(),
+        scope: v["scope"].as_str().map(String::from).unwrap_or_else(|| requested.to_string()),
         user: String::new(),
     })
 }
@@ -359,6 +416,7 @@ fn refresh_with(srv: &dyn TokenServer, t: &Tokens, rt: &str) -> Result<Tokens, S
         expires: (expires_in > 0).then(|| Instant::now() + Duration::from_secs(expires_in.saturating_sub(30))),
         token_endpoint: t.token_endpoint.clone(),
         client_id: t.client_id.clone(),
+        scope: t.scope.clone(),
         user: t.user.clone(),
     })
 }
@@ -650,7 +708,7 @@ fn forget_with_tokens(store: &crate::login_store::Store<'_>, id: &LoginId) -> (L
             let refresh = entry["refresh"].as_str().filter(|value| !value.is_empty())?.to_owned();
             let rotation = ROTATIONS.lock().unwrap().get(&id.key).filter(|r| r.previous == refresh).map(|r| r.current.clone());
             Some(Tokens { access: String::new(), refresh: Some(rotation.unwrap_or(refresh)), expires: None,
-                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), user: id.key.clone() })
+                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), scope: entry["scope"].as_str().unwrap_or("").into(), user: id.key.clone() })
         })
     } else { None };
     let removal = forget_with(store, id);
@@ -754,6 +812,29 @@ pub fn remembered() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_client_is_reused_only_when_its_scope_covers_the_request() {
+        let want = "openid urn:stalwart:oauth:scope:security";
+        let old = json!({"r": "old-id"});
+        assert_eq!(cached_client(&old, "r", want), None);
+        assert_eq!(cached_client(&old, "r", "openid email"), Some("old-id".into()));
+        let narrow = json!({"r": {"id": "n", "scope": "openid"}});
+        assert_eq!(cached_client(&narrow, "r", want), None);
+        let wide = json!({"r": {"id": "w", "scope": "openid urn:stalwart:oauth:scope:security offline_access"}});
+        assert_eq!(cached_client(&wide, "r", want), Some("w".into()));
+        assert_eq!(cached_client(&wide, "other", want), None);
+    }
+
+    #[test]
+    fn a_refused_scope_registers_again_once_then_asks_for_less() {
+        let full = "openid urn:stalwart:oauth:scope:security";
+        assert_eq!(after_invalid_scope(true, false, full), Retry::Register);
+        assert_eq!(after_invalid_scope(true, true, full), Retry::Reduce);
+        assert_eq!(after_invalid_scope(false, false, full), Retry::Reduce);
+        assert_eq!(after_invalid_scope(false, false, "openid"), Retry::GiveUp);
+        assert_eq!(without_stalwart_scopes(full), "openid");
+    }
 
     #[test]
     fn scope_asks_for_security_and_settings_when_offered_and_never_full() {
@@ -890,7 +971,7 @@ mod tests {
         let saved = json!({"kind":"oauth","server":"https://mail.example.test","user":"fixture","accountIds":["one"],"refresh":"current","endpoint":EP,"client":"c"});
         let login = store.save(&LoginId::from_entry(&saved), &saved).unwrap();
         let t = Tokens { access: String::new(), refresh: Some("current".into()), expires: None,
-            token_endpoint: EP.into(), client_id: "c".into(), user: login.key.clone() };
+            token_endpoint: EP.into(), client_id: "c".into(), scope: String::new(), user: login.key.clone() };
         let server = FakeServer::new(true, &[]);
         // A failed save retains the newest refresh token in memory.
         b.fail_writes.set(true);
@@ -936,7 +1017,7 @@ mod tests {
             let row = store.read().unwrap().unwrap().rows.remove(0);
             let entry = store.entry(&row).unwrap();
             let tokens = Tokens { access: String::new(), refresh: entry["refresh"].as_str().map(str::to_owned), expires: None,
-                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), user: row.key };
+                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), scope: String::new(), user: row.key };
             let _ = crate::jmap::Client::connect_oauth_with(&row.server, tokens, |tokens| {
                 refresh_saved(&store, &HttpServer, tokens).map(|(tokens, _)| tokens)
             });

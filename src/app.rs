@@ -126,6 +126,7 @@ pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
                     value["refresh"] = json!(tokens.refresh);
                     value["endpoint"] = json!(tokens.token_endpoint);
                     value["client"] = json!(tokens.client_id);
+                    value["scope"] = json!(tokens.scope);
                 } else {
                     value["authUser"] = json!(user);
                 }
