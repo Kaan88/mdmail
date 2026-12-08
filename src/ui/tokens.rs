@@ -27,6 +27,7 @@ pub const RADIUS_BAR: f32 = 1.5;
 /// A two px rule, and the circle of a 34 px date disc.
 pub const RADIUS_HAIR: f32 = 1.0;
 pub const RADIUS_DOT: f32 = 3.5;
+pub const RADIUS_DOT_LG: f32 = 5.5;
 pub const RADIUS_TILE_LG: f32 = 13.0;
 pub const RADIUS_TRACK: f32 = 2.0;
 pub const RADIUS_ROUND_34: f32 = 17.0;
@@ -69,6 +70,9 @@ pub fn scrim_nested_alpha(dark: bool) -> f32 { if dark { 0.35 } else { 0.2 } }
 pub fn danger_ink(pal: &Palette) -> Rgb { if pal.dark { [0xff, 0x99, 0xa4] } else { pal.danger } }
 /// The fill of a warning note.
 pub fn warn_fill(dark: bool) -> Rgb { if dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] } }
+
+/// The fill of an informational chip (the search filter chips).
+pub fn info_fill(dark: bool) -> Rgb { if dark { [0x1b, 0x2a, 0x33] } else { [0xee, 0xf5, 0xfc] } }
 
 /// The Admin charts' series colours (Bulwark's chart palette), per theme.
 pub fn chart_series(dark: bool) -> [Rgb; 5] {
@@ -140,9 +144,27 @@ mod tests {
         for f in SWEPT {
             let src = std::fs::read_to_string(dir.join(f)).unwrap();
             let lines: Vec<&str> = src.lines().collect();
+            // skip each `#[cfg(test)] mod x { .. }` (brace-matched) or `mod x;`, and keep scanning
+            let (mut skip_depth, mut in_test) = (0i32, false);
+            let mut test_next = false;
             for (i, l) in lines.iter().enumerate() {
-                if *l == "#[cfg(test)]" && lines.get(i + 1).map_or(false, |n| n.starts_with("mod ") || n.starts_with("pub mod ")) { break; }
                 let code = l.split("//").next().unwrap_or("");
+                if in_test {
+                    skip_depth += code.matches('{').count() as i32 - code.matches('}').count() as i32;
+                    if skip_depth <= 0 { in_test = false; }
+                    continue;
+                }
+                if l.trim() == "#[cfg(test)]" { test_next = true; continue; }
+                if test_next {
+                    test_next = false;
+                    let t = l.trim_start();
+                    if t.starts_with("mod ") || t.starts_with("pub mod ") || t.starts_with("pub(super) mod ") {
+                        if !code.contains('{') { continue; }
+                        skip_depth = code.matches('{').count() as i32 - code.matches('}').count() as i32;
+                        in_test = skip_depth > 0;
+                        continue;
+                    }
+                }
                 v.push((f.to_string(), i + 1, code.to_string()));
             }
         }
@@ -194,7 +216,7 @@ mod tests {
                 if let Some(rest) = code.trim_start().strip_prefix(&format!("let {name} = Rect::new(")) {
                     let open = code.len() - rest.len() - 1;
                     let a = args(&code, open);
-                    if !a.last().map_or(false, |h| h == "BTN_H" || h == "BTN_H_SMALL" || h == "tk::BTN_H" || h == "tk::BTN_H_SMALL") {
+                    if !a.last().map_or(false, |h| h == "BTN_H" || h == "ICON_BTN" || h == "BTN_H_SMALL" || h == "tk::BTN_H" || h == "tk::BTN_H_SMALL") {
                         bad.push(format!("{f}:{n}: button height is not a token: {}", code.trim()));
                     }
                 }

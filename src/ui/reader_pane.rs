@@ -1812,7 +1812,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 let kinds: Vec<button::Kind> = (0..acts.len()).map(|k| if k == 0 { button::Kind::Primary } else { button::Kind::Secondary }).collect();
                 let widths: Vec<f32> = acts.iter().zip(&kinds).map(|((_, l, _), k)| button::width(p, l, *k)).collect();
                 let mut x = r.right() - 12.0 - widths.iter().sum::<f32>() - 8.0 * (acts.len() as f32 - 1.0);
-                let y = r.bottom() - 12.0 - button::HEIGHT;
+                let y = r.bottom() - 12.0 - tk::BTN_H;
                 for (k, ((_, label, enabled), kind)) in acts.iter().zip(&kinds).enumerate() {
                     let br = Rect::new(x, y, widths[k], tk::BTN_H);
                     let hot = rd.hover_part == Some(Part::Banner(i as u8, k as u8));
@@ -2315,7 +2315,7 @@ fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow
             p.icon(a.kind.icon(), 16.0, tile.cx(), tile.cy(), tk::INK_WHITE);
         }
     }
-    let end = if buttons { card.right() - 6.0 - 28.0 - 4.0 - 28.0 } else { card.right() - 8.0 };
+    let end = if buttons { card.right() - 6.0 - tk::BTN_H_SMALL - 4.0 - tk::BTN_H_SMALL } else { card.right() - 8.0 };
     let tw = (end - tile.right() - 14.0).max(10.0);
     let scale = m.text_scale.max(1.0);
     p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0 * scale, &a.name, pal.text, tw);

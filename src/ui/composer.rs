@@ -2543,7 +2543,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let head_glyph = match (c.inline.is_some(), c.title.as_str()) { (false, _) => icons::EDIT, (_, "Reply all") => icons::REPLY_ALL, (_, "Forward") => icons::FWD, _ => icons::REPLY };
     p.icon(head_glyph, 16.0, x + 16.0 + 8.0, y + HEAD_H / 2.0, pal.accent);
     p.text(Face::Semibold, m.text, x + 16.0 + 16.0 + 8.0, y + HEAD_H / 2.0, &c.title, pal.text, w - 120.0);
-    let cr = Rect::new(x + w - 8.0 - tk::BTN_H, y + (HEAD_H - tk::BTN_H) / 2.0, tk::BTN_H, tk::BTN_H);
+    let cr = Rect::new(x + w - 8.0 - ICON_BTN, y + (HEAD_H - ICON_BTN) / 2.0, ICON_BTN, ICON_BTN);
     button::draw(p, pal, cr, "", button::Kind::Subtle, lk(Part::Close));
     p.icon(icons::CROSS, 16.0, cr.cx(), cr.cy(), pal.text);
     c.parts.push((Part::Close, cr));
