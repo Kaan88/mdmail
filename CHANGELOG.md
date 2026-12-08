@@ -13,6 +13,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - AI connections: saving them no longer deletes an API key that came in by device sync while Assistant sync is paused on this device.
 - Settings > AI Assistant labels an API key "This device" until a sync passphrase exists and key sync can run, instead of "Synced" (it also shows right after start-up and offline, when a passphrase is already stored, and updates when key sync becomes ready).
 - Settings > AI Assistant: typing an API key again, even the same one, to re-check which address it is for now counts as a change you can save or discard.
+- Settings: leaving or quitting with an unsaved out-of-office message or address now asks first, and Save in that question really saves them to the server (before, an editor's Done kept the text on the page only, and it could be lost without a word). If the server refuses, Settings stays open with the reason.
+- Settings: quitting or leaving while still typing in a field (for example an AI connection's name) asks about the unsaved change instead of losing it.
+- Settings: removing the account you are signed in to asks about unsaved Settings changes before the removal starts, so cancelling the removal keeps them.
+- Settings: a search that moves away from a field you typed in saves that field (or says it was not saved) at once, not at the next click.
 
 ## 0.8.0 — 2026-12-08
 
