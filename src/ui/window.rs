@@ -2912,11 +2912,12 @@ impl Shell {
             Target::Rail(RailItem::Contacts) => self.open_contacts(cx),
             Target::Rail(RailItem::Admin) => self.open_admin(cx),
             Target::Rail(i) if i.is_view() => {
-                self.leave_settings();
+                let notice = self.leave_settings_notice();
                 self.set_view(cx, i);
                 self.status.clear();
                 self.compact_side_open = false;
                 if i == RailItem::Mail && self.composer.is_none() { self.selection_changed(cx); }
+                if let Some(notice) = notice { self.status = notice; }
             }
             Target::Rail(_) => {}
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }

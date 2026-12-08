@@ -202,7 +202,7 @@ impl Shell {
             _ => (false, settings::Account::from_client(None)),
         };
         // what was typed on the page open before is kept
-        self.leave_settings();
+        let notice = self.leave_settings_notice();
         let login = self.rec_account();
         let login = (!login.is_empty()).then_some(login);
         let page = match self.settings_page.take() {
@@ -258,7 +258,7 @@ impl Shell {
         self.refresh_account_rows();
         self.settings_server_tab = String::new();
         self.set_view(cx, RailItem::Settings);
-        self.status.clear();
+        self.status = notice.unwrap_or_default();
         self.focus.focus(Fid::Settings);
         // the page is read from the server again before any change to it is taken
         self.settings_server_load();
@@ -415,7 +415,13 @@ impl Shell {
     /// changed AI form stay in memory for this account (`settings_may_leave` asks first where
     /// the user leaves on purpose).
     pub(super) fn leave_settings(&mut self) {
-        let Some(p) = self.settings_page.as_mut() else { return };
+        if let Some(notice) = self.leave_settings_notice() { self.status = notice; }
+    }
+
+    /// Flush the fields before changing views. The destination shows the notice after clearing
+    /// its old status and doing its initial setup.
+    pub(super) fn leave_settings_notice(&mut self) -> Option<Status> {
+        let p = self.settings_page.as_mut()?;
         let mut acts = p.take_deferred();
         acts.push(p.flush());
         // text a field refused is not saved: said, not dropped silently
@@ -423,10 +429,11 @@ impl Shell {
         acts.extend(p.take_deferred());
         if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         p.forget_typed_secrets();
+        let mut notice = None;
         for a in acts {
             match a {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
-                Act::Say(t) => self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() },
+                Act::Say(t) => notice = Some(if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }),
                 Act::Applied(key) if key.starts_with("tag.rename:") => {
                     let rows = mail::folder_rows();
                     let tags = mail::tag_rows();
@@ -439,6 +446,7 @@ impl Shell {
         // the admin key may have been entered or removed (Settings > Security): the rail's
         // Admin follows it
         self.admin_recheck();
+        notice
     }
 
     /// A server row's change: written by `server_settings::edit` on the job worker, or kept in
@@ -1770,6 +1778,21 @@ pub(super) fn update_ready_notice(announced: &mut String, ready: bool, version: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_field_returns_a_notice_when_leaving_settings() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let mut shell = Shell::new(true);
+        let mut page = sp::Page::new(false, settings::Account::default());
+        assert!(page.open_id("retention"));
+        let row = page.row_by_key("retention", "retentionTrashDays").unwrap();
+        assert_eq!(page.apply(row as u32, mdshared_ui::settings::Value::Text("abc".into())), Act::Redraw);
+        shell.settings_page = Some(page);
+        let notice = shell.leave_settings_notice().expect("the refused value is reported");
+        assert_eq!(notice.text(), "Trash retention (days) was not saved: Enter a whole number of days, or leave it empty.");
+        assert!(shell.leave_settings_notice().is_none(), "the notice is consumed once");
+    }
+
     #[test]
     fn a_ready_update_is_announced_once() {
         use super::*;

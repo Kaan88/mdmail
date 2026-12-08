@@ -116,13 +116,14 @@ impl Shell {
 
     /// The rail's Files.
     pub(super) fn open_files(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.leave_settings();
+        let notice = self.leave_settings_notice();
         self.set_view(cx, RailItem::Files);
         self.search.clear();
         files::bind_view(&self.rec_account());
         if self.files.page.is_none() { self.files.page = Some(Page::new(false)); }
         if let Some(p) = self.files.page.as_mut() { p.query.clear(); }
         self.files_load(!crate::livesync::push_supported(crate::livesync::View::Files));
+        if let Some(notice) = notice { self.status = notice; }
         self.focus.focus(Fid::Files);
     }
 

@@ -221,7 +221,7 @@ impl<'a> Scopes<'a> {
     pub(super) fn row(&self, row: &SettingRow) -> Option<Scope> {
         use Scope::*;
         let key = row.key.as_str();
-        if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value")
+        if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details")
             || matches!(key, "settings.account" | super::ai::TAB) || key.starts_with(super::ai::SELECT) {
             return None;
         }
@@ -299,6 +299,18 @@ mod tests {
                     assert_eq!(scope, expected, "{} / {} with {paused} paused", page.id, row.key);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn actions_do_not_claim_a_scope_or_make_a_page_mixed() {
+        let prefs = Settings::with_prefs(Default::default());
+        let scopes = Scopes::new(&prefs, true, false);
+        for key in ["a11y.reset", "backup.import", "backup.reset", "contacts.import", "contacts.export"] {
+            let action = SettingRow { key: key.into(), kind: "button".into(), ..SettingRow::default() };
+            assert_eq!(scopes.row(&action), None, "{key}");
+            let toggle = SettingRow { key: "emailNotificationsEnabled".into(), kind: "toggle".into(), ..SettingRow::default() };
+            assert_eq!(scopes.page("notifications", &[toggle, action], ""), ("Synced".into(), false));
         }
     }
 
