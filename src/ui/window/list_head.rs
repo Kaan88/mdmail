@@ -1,6 +1,7 @@
 //! The list pane's head (kit `.pane-head`): the folder's name, the tabs All / Unread / Starred,
 //! refresh and more; with several messages selected, the selection bar (kit `.selbar`) instead.
 
+use crate::ui::tokens as tk;
 use super::*;
 use mdshared_ui::controls::{button, checkbox, ChoiceLook};
 
@@ -354,7 +355,7 @@ impl Shell {
             if lit {
                 // the underline glides from tab to tab (`fx.tab_ul`, from the animator), standing where the tab is when nothing moves
                 let (ux, uw) = self.fx.tab_ul.unwrap_or((r.x + SWITCH_PAD, w - 2.0 * SWITCH_PAD));
-                p.rbox(Rect::new(ux, r.bottom() + 2.0, uw, 2.0), 1.0, pal.accent);
+                p.rbox(Rect::new(ux, r.bottom() + 2.0, uw, 2.0), tk::RADIUS_HAIR, pal.accent);
             }
             self.head_geo.push((part, r));
             x += w + GAP;

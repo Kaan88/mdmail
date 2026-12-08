@@ -16,6 +16,7 @@
 //! * the mark-as-read delay (OLD msgload.rs mark_read, Bulwark markAsReadDelay): 0 marks the
 //!   message read at once, N ms marks it only if it is still the one open after N ms, -1 never;
 //!   a message that was read already is not marked again.
+use crate::ui::tokens as tk;
 use super::icons;
 use super::list::draw_tile;
 use super::metrics::{Colours, Metrics};
@@ -1302,7 +1303,7 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     }
     y += 96.0 + gap;
     let head = format!("{n} emails selected");
-    p.text_center(Face::Semibold, 18.0, Rect::new(area.x, y, area.w, 24.0), &head, pal.text);
+    p.text_center(Face::Semibold, tk::TEXT_LARGE_TITLE, Rect::new(area.x, y, area.w, 24.0), &head, pal.text);
     y += 24.0 + gap;
     p.text_center(Face::Ui, m.text, Rect::new(area.x + 12.0, y, (area.w - 24.0).max(0.0), 20.0), &rd.many_from, pal.muted);
     y += 20.0 + gap;
@@ -1328,7 +1329,7 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let key = |p: &mut Painter, x: f32, label: &str| -> f32 {
         let w = (p.measure(Face::Ui, size, label) + 14.0).max(24.0);
         let k = Rect::new(x, y, w, 20.0);
-        p.frame(k, 4.0, pal.hover, pal.line);
+        p.frame(k, tk::RADIUS_SM, pal.hover, pal.line);
         p.text_center(Face::Ui, size, k, label, pal.text);
         w
     };
@@ -1747,7 +1748,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     for ((c, name), cw) in head.tags.iter().zip(&chip_ws) {
         let chip = Rect::new(cx0 + 10.0, subject_cy - chip_h / 2.0, *cw, chip_h);
         p.frame(chip, chip_h / 2.0, pal.hover, pal.line);
-        p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), 3.5, *c);
+        p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), tk::RADIUS_DOT, *c);
         p.text(Face::Ui, m.text_caption, chip.x + 20.0, chip.cy(), name, pal.muted, cw - 28.0);
         cx0 = chip.right();
     }
@@ -1786,7 +1787,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         } else {
             let star = Rect::new(w - pad - 32.0, from_y, 32.0, 32.0);
             if head.flagged { p.rbox(star, m.radius, pal.on); } else if rd.hover_part == Some(Part::Star) { p.rbox(star, m.radius, pal.hover); }
-            p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted });
+            p.icon(icons::STAR, 16.0, star.cx(), star.cy(), if head.flagged { tk::STAR } else { pal.muted });
             rd.geo.parts.push((Part::Star, to_screen(star)));
             star.x - 12.0
         };
@@ -1811,9 +1812,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 let kinds: Vec<button::Kind> = (0..acts.len()).map(|k| if k == 0 { button::Kind::Primary } else { button::Kind::Secondary }).collect();
                 let widths: Vec<f32> = acts.iter().zip(&kinds).map(|((_, l, _), k)| button::width(p, l, *k)).collect();
                 let mut x = r.right() - 12.0 - widths.iter().sum::<f32>() - 8.0 * (acts.len() as f32 - 1.0);
-                let y = r.bottom() - 12.0 - button::HEIGHT;
+                let y = r.bottom() - 12.0 - tk::BTN_H;
                 for (k, ((_, label, enabled), kind)) in acts.iter().zip(&kinds).enumerate() {
-                    let br = Rect::new(x, y, widths[k], button::HEIGHT);
+                    let br = Rect::new(x, y, widths[k], tk::BTN_H);
                     let hot = rd.hover_part == Some(Part::Banner(i as u8, k as u8));
                     button::draw(p, &pal, br, label, *kind, button::Look { hovered: hot, disabled: !enabled, ..Default::default() });
                     rd.geo.parts.push((Part::Banner(i as u8, k as u8), to_screen(br)));
@@ -1893,8 +1894,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 let hot = rd.hover_part == Some(Part::Att(i as u16));
                 att_card(p, cols, m, card, a, hot, true);
                 // the buttons (kit `.btn.xs.icon`): download, then more, 28 wide each
-                let more = Rect::new(card.right() - 6.0 - 28.0, card.cy() - 14.0, 28.0, 28.0);
-                let save = Rect::new(more.x - 4.0 - 28.0, card.cy() - 14.0, 28.0, 28.0);
+                let more = Rect::new(card.right() - 6.0 - tk::BTN_H_SMALL, card.cy() - tk::BTN_H_SMALL / 2.0, tk::BTN_H_SMALL, tk::BTN_H_SMALL);
+                let save = Rect::new(more.x - 4.0 - tk::BTN_H_SMALL, card.cy() - tk::BTN_H_SMALL / 2.0, tk::BTN_H_SMALL, tk::BTN_H_SMALL);
                 if rd.hover_part == Some(Part::AttSave(i as u16)) { p.rbox(save, m.radius, pal.line); }
                 p.icon(mdshared_ui::glyph::DOWNLOAD, 14.0, save.cx(), save.cy(), pal.muted);
                 if rd.hover_part == Some(Part::AttMore(i as u16)) { p.rbox(more, m.radius, pal.line); }
@@ -2167,7 +2168,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: us
     let nw = p.text(Face::Semibold, m.text, x, r.cy(), &t.sender, pal.text, room).min(room);
     let mut px = av.right() + 12.0 + nw + 12.0;
     if t.draft { px += p.text(Face::Semibold, m.text, px, r.cy(), "Draft", pal.danger, 80.0) + 10.0; }
-    if t.unread { p.rbox(Rect::new(r.x + 5.0, r.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    if t.unread { p.rbox(Rect::new(r.x + 5.0, r.cy() - 3.0, 6.0, 6.0), tk::RADIUS_XS, pal.accent); }
     p.text(Face::Ui, m.text, px, r.cy(), &t.preview, pal.muted, (r.right() - dw - 15.0 - 12.0 - px).max(0.0));
     p.text_right(Face::Ui, m.text_small, r.right() - 15.0, r.cy(), &t.date, pal.muted);
     if let Some(c) = cl { p.restore(c); } else { focus_mark(p, &pal, m, rd, i, r); }
@@ -2211,13 +2212,13 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
     rd.geo.parts.push((Part::Thread(i as u16), to_screen(Rect::new(r.x, r.y, r.w, l.head_h.min(r.h)))));
     // its page's remote pictures are blocked: a quiet line offers them
     if let Some(iy) = l.images_y {
-        let br = Rect::new(tx, r.y + iy, g.bw, 30.0);
-        p.rbox(br, m.radius, pal.bar);
-        p.icon(icons::INFO, 14.0, br.x + 16.0, br.cy(), pal.accent);
+        let strip = Rect::new(tx, r.y + iy, g.bw, 30.0);
+        p.rbox(strip, m.radius, pal.bar);
+        p.icon(icons::INFO, 14.0, strip.x + 16.0, strip.cy(), pal.accent);
         let label = "Show images";
         let lw = p.measure(Face::Semibold, m.text_small, label) + 16.0;
-        let lr = Rect::new(br.right() - 8.0 - lw, br.cy() - 11.0, lw, 22.0);
-        p.text(Face::Ui, m.text_small, br.x + 30.0, br.cy(), "Remote images are blocked.", pal.muted, (lr.x - br.x - 38.0).max(0.0));
+        let lr = Rect::new(strip.right() - 8.0 - lw, strip.cy() - 11.0, lw, 22.0);
+        p.text(Face::Ui, m.text_small, strip.x + 30.0, strip.cy(), "Remote images are blocked.", pal.muted, (lr.x - strip.x - 38.0).max(0.0));
         if rd.hover_part == Some(Part::CardImages(i as u16)) { p.rbox(lr, m.radius, pal.hover); }
         p.text_center(Face::Semibold, m.text_small, lr, label, pal.accent);
         rd.geo.parts.push((Part::CardImages(i as u16), to_screen(lr)));
@@ -2295,7 +2296,7 @@ fn draw_card(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i: u
 fn quote_pill(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, hover: Option<Part>, x: f32, y: f32, open: bool, part: Part) -> Rect {
     let label = if open { "\u{2022}\u{2022}\u{2022}  Hide quoted text" } else { "\u{2022}\u{2022}\u{2022}  Show quoted text" };
     let r = Rect::new(x, y, p.measure(Face::Ui, m.text_small, label) + 20.0, 20.0);
-    if hover == Some(part) { p.rbox(r, 10.0, pal.hover); }
+    if hover == Some(part) { p.rbox(r, tk::RADIUS_CHIP, pal.hover); }
     p.text_center(Face::Ui, m.text_small, r, label, pal.muted);
     r
 }
@@ -2310,11 +2311,11 @@ fn att_card(p: &mut Painter, cols: &Colours, m: &Metrics, card: Rect, a: &AttRow
     match &a.thumb {
         Some(t) => p.image(t.as_raw(), t.width(), t.height(), tile, 6.0, 1.0),
         None => {
-            p.rbox(tile, 6.0, a.kind.colour());
-            p.icon(a.kind.icon(), 16.0, tile.cx(), tile.cy(), [255, 255, 255]);
+            p.rbox(tile, tk::RADIUS_CARD, a.kind.colour());
+            p.icon(a.kind.icon(), 16.0, tile.cx(), tile.cy(), tk::INK_WHITE);
         }
     }
-    let end = if buttons { card.right() - 6.0 - 28.0 - 4.0 - 28.0 } else { card.right() - 8.0 };
+    let end = if buttons { card.right() - 6.0 - tk::BTN_H_SMALL - 4.0 - tk::BTN_H_SMALL } else { card.right() - 8.0 };
     let tw = (end - tile.right() - 14.0).max(10.0);
     let scale = m.text_scale.max(1.0);
     p.text(Face::Ui, m.text, tile.right() + 10.0, card.cy() - 8.0 * scale, &a.name, pal.text, tw);

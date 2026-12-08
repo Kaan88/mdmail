@@ -2,6 +2,7 @@
 //! an 18 px heading and one sentence, centred in the pane's body. The mockup adds one action under
 //! them; the block is placed as if it were there (171 px tall), so the tile and the text stand
 //! where the mockup has them, and a pane without an action leaves that room empty.
+use crate::ui::tokens as tk;
 use super::metrics::Metrics;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::theme::Palette;
@@ -25,7 +26,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, body: Rect, glyph: &str
     p.frame(t, TILE_RADIUS, pal.pane, pal.line);
     p.icon(glyph, 28.0, t.cx(), t.cy(), pal.muted);
     let w = (body.w - 48.0).max(0.0);
-    p.text_center(Face::Semibold, 18.0, Rect::new(body.x + 24.0, t.y + HEADING_AT - 12.0, w, 24.0), heading, pal.text);
+    p.text_center(Face::Semibold, tk::TEXT_LARGE_TITLE, Rect::new(body.x + 24.0, t.y + HEADING_AT - 12.0, w, 24.0), heading, pal.text);
     p.text_center(Face::Ui, m.text, Rect::new(body.x + 24.0, t.y + TEXT_AT - 10.0, w.min(320.0).max(0.0) + (w - w.min(320.0)) / 2.0, 20.0), text, pal.muted);
 }
 

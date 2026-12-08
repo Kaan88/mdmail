@@ -14,6 +14,7 @@
 //!   the same path as any action, so the undo toast follows. The target row lights up, a small
 //!   card with the count follows the pointer, Escape cancels. The drag is the toolkit's
 //!   `dnd::Drag` model.
+use crate::ui::tokens as tk;
 use super::*;
 use super::winmenu::WinMenu;
 use mdshared_ui::submenu::MarkedNode;
@@ -1173,7 +1174,7 @@ impl Shell {
         if target.zone == "inside" { return; }
         let x = row.x + 40.0 + (depth.max(1) - 1) as f32 * self.m.indent;
         let y = if target.zone == "before" { row.y } else { row.bottom() - 2.0 };
-        p.rbox(Rect::new(x, y, (row.right() - x - 8.0).max(2.0), 2.0), 1.0, self.col.pal.accent);
+        p.rbox(Rect::new(x, y, (row.right() - x - 8.0).max(2.0), 2.0), tk::RADIUS_HAIR, self.col.pal.accent);
     }
 
     /// A plain press on list row `r`: a drag may start from it. True when the click waits for
@@ -1300,7 +1301,7 @@ impl Shell {
                 let r = Rect::new(x + 14.0, y + 10.0, w + 46.0, 32.0);
                 let pal = self.col.pal;
                 crate::ui::elevation::mid(p, r, 8.0, pal.dark);
-                p.frame(r, 8.0, pal.popup, pal.popup_line);
+                p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
                 p.icon(icons::FOLDER, self.m.icon, r.x + 16.0, r.cy(), pal.muted);
                 p.text(Face::Ui, self.m.text, r.x + 32.0, r.cy(), &label, pal.text, w);
             }
@@ -1320,14 +1321,14 @@ impl Shell {
         let image = dnd::Image { rect: card.inset(-24.0), opacity: img.opacity };
         let under = dnd::begin_image(p, &image);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
-        p.frame(card, 8.0, pal.popup, pal.popup_line);
+        p.frame(card, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         p.icon(icons::MAIL, m.icon, card.x + 16.0, card.cy(), pal.muted);
         p.text(Face::Ui, m.text, card.x + 32.0, card.cy(), &text, pal.text, tw);
         if n > 1 {
             let label = n.to_string();
             let bw = (p.measure(Face::Semibold, m.text_small, &label) + 10.0).max(18.0);
             let badge = Rect::new(card.right() - bw / 2.0 - 2.0, card.y - 9.0 + 2.0, bw, 18.0);
-            p.rbox(badge, 9.0, pal.accent);
+            p.rbox(badge, tk::RADIUS_TILE, pal.accent);
             p.text_center(Face::Semibold, m.text_small, badge, &label, pal.on_accent);
         }
         dnd::end_image(p, &under, &image);
