@@ -4936,13 +4936,12 @@ impl App for Shell {
             settings::register_live(Arc::new(std::sync::Mutex::new(prefs)));
             crate::device_sync::init(Box::new(|keys| {
                 post::hop(move |shell, cx| {
-                    let history_changed = keys.iter().any(|key| key == "deviceSync.history");
                     for key in keys {
                         if crate::retention::role_of_key(&key).is_none() { shell.settings_applied(cx, &key); }
                     }
                     shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::SYNC || (history_changed && page.tab_id() == crate::settings::page::AI)) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::SYNC || page.tab_id() == crate::settings::page::AI) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));

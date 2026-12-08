@@ -28,6 +28,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     note: String::new(),
     devices: Vec::new(),
     keys_locked: false,
+    keys_ready: false,
 });
 
 #[derive(Clone, Default)]
@@ -35,6 +36,9 @@ pub(crate) struct Status {
     pub(crate) note: String,
     pub(crate) devices: Vec<(String, i64)>,
     pub(crate) keys_locked: bool,
+    /// The last sync opened the key envelope (or made one), so API keys do sync. False until a
+    /// passphrase exists on this device, and while sync is off.
+    pub(crate) keys_ready: bool,
 }
 
 enum Request {
@@ -57,6 +61,28 @@ fn send(request: Request) {
 
 pub(crate) fn status() -> Status {
     STATUS.lock().unwrap().clone()
+}
+
+/// API keys can sync on this device: the last sync used the key envelope, or (before the first
+/// sync, or offline) the selected account's passphrase is already stored here.
+pub(crate) fn keys_ready() -> bool {
+    let stored = || {
+        let active = ACTIVE.lock().unwrap().clone()?;
+        let slot = format!("device-sync-passphrase/{}", selected(&active));
+        checked_secret(&slot).ok().flatten()
+    };
+    keys_look_ready(status().keys_ready, || stored().is_some())
+}
+
+fn keys_look_ready(synced: bool, stored: impl FnOnce() -> bool) -> bool {
+    synced || stored()
+}
+
+#[test]
+fn keys_count_as_ready_from_a_stored_passphrase_before_any_sync() {
+    assert!(!keys_look_ready(false, || false));
+    assert!(keys_look_ready(false, || true), "startup or offline, passphrase stored");
+    assert!(keys_look_ready(true, || unreachable!("no keystore read once a sync opened the keys")));
 }
 
 pub(crate) fn account_choices() -> Vec<(String, String)> {
@@ -293,6 +319,7 @@ fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
                     note: String::new(),
                     devices: Vec::new(),
                     keys_locked: false,
+                    keys_ready: false,
                 },
                 Vec::new(),
             ),
@@ -302,6 +329,7 @@ fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
         let refresh = previous.note != status.note
             || previous.devices != status.devices
             || previous.keys_locked != status.keys_locked
+            || previous.keys_ready != status.keys_ready
             || !changes.is_empty();
         *previous = status;
         drop(previous);
@@ -735,6 +763,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             checkpoint.applied.insert(block, values);
         }
         let locked = merged.keys.is_some() && key_plan.is_none();
+        let keys_ready = key_plan.is_some();
         if let Some(KeyPlan {
             before,
             items,
@@ -775,6 +804,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             .map(|device| (device.label.clone(), device.last_sync))
             .collect();
         let keys_locked = locked || key_error.is_some();
+        let keys_ready = keys_ready && key_error.is_none();
         let mut note = match key_error {
             Some(error) => {
                 format!("Preferences synced. AI API keys are locked or unavailable. {error}")
@@ -791,6 +821,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
                 note,
                 devices,
                 keys_locked,
+                keys_ready,
             },
             changes,
         ));
