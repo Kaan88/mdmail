@@ -47,6 +47,27 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+**Stalwart 1.x follow-ups (release check 0.16.27 → v1.2.4, 2026-12-08)**
+
+mdmail already runs on Stalwart 1.x (x: objects, managed vacation script, photo blobs). Todo:
+- **S1 (fix).** OAuth sign-in doesn't request the Stalwart scopes added in v1.0.2 (`urn:stalwart:oauth:scope:security`, `…:settings`); without them, app passwords, API keys and account settings (`security.rs`) are likely refused. Request them in `oauth.rs` `pick_scope` (lines 61-69) when `scopes_supported` lists them; not `…:full`. Password and app-password sign-ins are unaffected. Confirm against the live server.
+- **S2 (check).** v1.0.1 renamed metrics to OpenTelemetry/Prometheus names; open the Admin dashboard (`dashboard.rs:679-687`, `x:Metric`) against 1.2.x once and fix ids if empty.
+- **S3.** Restore deleted calendar events, contacts, files and Sieve scripts via `x:ArchivedItem` (v1.2.3), as mail already does (S).
+- **S4.** Security page: list and revoke connected OAuth applications (v1.0.0) (S–M).
+- **S5.** Block sender / never junk through server `x:BlockedSender` and `x:SafeSender` (v1.2.0) (S–M). First run the server once with `STALWART_UPDATE_ROLE_PERMISSIONS=true`.
+- **S6.** Read receipts through `MDN/send`, and show incoming ones with `MDN/parse` (`urn:ietf:params:jmap:mdn`, v1.2.0), replacing the hand-built receipt in `mdn.rs` (S–M).
+- **S7.** Resume large blob downloads with HTTP `Range`/`ETag` (v1.2.2) (S).
+- **S8 (maybe).** Working hours from `x:CalendarSettings` (M); server mail rules `x:MailRule` instead of mdmail's own Sieve (L, design choice). Passkeys skipped.
+
+**Later: Bulwark 1.21.3 → 1.22.2 items (owner: later, 2026-12-08)**
+
+- **Bug, repeating tasks:** ticking a repeating task completes the whole series (`calendar_view.rs:1030`, `:1449`) and the grid shows only the base due date (`calendar.rs:536-549`). Bulwark 1.22.0-1.22.2 marks the occurrence in `recurrenceOverrides` and lists each series at its next open occurrence (M).
+- Replying marks the original read, with a setting (1.21.3) (S). Withdraw a new-mail notification once the message is read in the app (1.22.2) (S/M).
+- Folders: favourites (S), hide unsubscribed via `Mailbox.isSubscribed` (S), Empty folder for user folders reusing `empty_mailbox_snapshot` (S), saved searches synced per account (M).
+- Mail: Edit as new (S), Archive after replying (S), Delete conversation (S), show received High/Low importance (S), delivery notifications by default (S), "No tags" search filter (S), Ctrl+Shift+V plain paste if unbound (S).
+- Calendar: create event from a message (S/M), default event length (S), event status (S), copy from a read-only calendar (S), location on tiles (S), per-event colour (S), overlap warning (S). Tasks: subtasks (M).
+- Unverified Bulwark fixes to check: marking a conversation read from its row; draft marker ignoring a draft in Trash; Empty Trash continuing past a refused message.
+
 **External review fixes (ChatGPT review of 0.6.2 → 0.8.0, PR #18; verified against the code 2026-12-08)**
 
 Fix first:
