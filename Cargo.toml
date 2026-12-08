@@ -51,10 +51,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # The window, its widgets and painter (U4, docs/UI-TOOLKIT-EVAL.md): the owner's toolkit, pinned
 # by commit (K10 IME, F6 focus groups, outline, splitter strips, L18 Cx::gfx, K8 drag and drop).
 # mdshared-app at the same commit for the backdrop type the host takes.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2e5eec9c13544c2127bc1653274454fc0eb2eb28", features = ["host", "a11y"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2e5eec9c13544c2127bc1653274454fc0eb2eb28" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9", features = ["host", "host-shadow", "client-margin", "a11y"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9" }
 # the picture type the toolkit's tray takes (mdshared-ui does not re-export it); same commit
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "2e5eec9c13544c2127bc1653274454fc0eb2eb28" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "6aef65ec3b56039ff8cbc7b4dd81de6720f5d0b9" }
 # The window's own type for a size asked for and a move seen (src/ui/window.rs): the version and
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
@@ -149,3 +149,11 @@ maintainer-scripts = "packaging/linux/debian"
 [package.metadata.wix]
 # per-user MSI from wix/main.wxs
 eula = false
+
+# The Linux window shadow drawn by the toolkit's host (mdshared-ui `host-shadow`): its rounded,
+# client-drawn route (`client-margin`) needs these winit and softbuffer forks, which add a content
+# margin and premultiplied alpha (markdown-shared-rs docs/LINUX.md). Drop the two lines below and
+# `client-margin` to build against stock crates: KDE then keeps KWin's square shadow.
+[patch.crates-io]
+winit = { git = "https://github.com/Kaan88/winit", rev = "89ace86e65387b44cec55730e5691e894b451722" }
+softbuffer = { git = "https://github.com/Kaan88/softbuffer", rev = "dd18fec9d08e2f466c42d4c2cece62aa0ee1eba9" }
