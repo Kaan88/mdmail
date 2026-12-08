@@ -1448,6 +1448,8 @@ impl Shell {
                 let q = page.find.text().to_string();
                 page.search(&q);
                 self.settings_server_load();
+                // a field the search took the page from: its write and any "was not saved" go now
+                self.settings_run_deferred(cx);
                 cx.request_redraw_all();
                 return true;
             }
@@ -1462,6 +1464,7 @@ impl Shell {
                         page.find_focus = false;
                         if !page.enter_search_result() { let _ = page.key(&KeyName::Tab, Mods::default(), None); }
                         self.settings_server_load();
+                        self.settings_run_deferred(cx);
                     }
                     Some(KeyName::Escape) => page.find_focus = false,
                     _ => return false,
@@ -1561,6 +1564,13 @@ impl Shell {
         if act == Act::Unused { return false; }
         self.settings_act(cx, act);
         true
+    }
+
+    /// What the page did without the window hearing it (a search or a page change flushed a
+    /// field: its server write, the note that a refused text was not saved) is handled now.
+    fn settings_run_deferred(&mut self, cx: &mut Cx<'_, Msg>) {
+        let acts = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
+        for a in acts { self.settings_act(cx, a); }
     }
 
     /// The text rows' drag past a row's ends scrolls its text on this timer.
@@ -1759,7 +1769,9 @@ impl Shell {
             "search" => {
                 page.find.field_mut().set_text(arg);
                 page.search(arg);
-                let page = { self.settings_server_load(); self.settings_page.as_mut().unwrap() };
+                self.settings_server_load();
+                self.settings_run_deferred(cx);
+                let Some(page) = self.settings_page.as_mut() else { return "error the settings view closed".into() };
                 let shown: Vec<String> = page.shown().iter().map(|&i| page.tabs[i].id.clone()).collect();
                 format!("tab {} shown {}", page.tab_id(), shown.join(" "))
             }
@@ -1913,6 +1925,39 @@ mod tests {
         let mut quitting = typed();
         assert!(quitting.settings_quit_asks(), "the user's quit asks too");
         assert!(quitting.settings_page.as_ref().unwrap().ai_dirty());
+    }
+
+    #[test]
+    fn a_search_that_leaves_a_typed_field_runs_its_write_and_note_at_once() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        // the reply's subject typed, the keyboard still in it, then a search for another page
+        let mut shell = shell_on_the_reply();
+        let page = shell.settings_page.as_mut().unwrap();
+        let id = page.row_by_key(settings::page::RULES, "server.vacation.subject").expect("the subject") as u32;
+        let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
+            Rect::new(0.0, 0.0, 1280.0, 1600.0), true);
+        assert!(page.form.focus_row(id));
+        page.key(&KeyName::Char('B'), Mods::default(), Some("Back Monday"));
+        page.search("appearance");
+        assert_ne!(page.tab_id(), settings::page::RULES, "the search took the page away");
+        // the page keeps what it did for the window: the search's handler must run it now
+        let acts = page.take_deferred();
+        assert!(matches!(acts.as_slice(), [Act::Server(key, _)] if key == "server.vacation.subject"), "{acts:?}");
+        assert!(shell.settings_plain_acts(acts).is_none());
+        assert!(crate::server_settings::unsaved(&shell.srv), "the subject reached the reply's section");
+        // both search routes of the view (typing, and Enter / Tab / Down into the results) and
+        // the automation's search run it, rather than leaving it for the next click
+        let view = include_str!("settings_view.rs");
+        let event = view.split("fn settings_event").nth(1).unwrap().split("fn settings_text_timer").next().unwrap();
+        let typed = event.split("FieldOutcome::Edited").nth(1).unwrap().split("return true;").next().unwrap();
+        assert!(typed.contains("page.search(&q)") && typed.contains("self.settings_run_deferred(cx)"), "{typed}");
+        let entered = event.split("KeyName::Enter) if !k.mods.shift").nth(1).unwrap().split("Some(KeyName::Escape)").next().unwrap();
+        assert!(entered.contains("enter_search_result") && entered.contains("self.settings_run_deferred(cx)"), "{entered}");
+        let command = view.split("\"search\" => {").nth(1).unwrap().split('}').next().unwrap();
+        assert!(command.contains("self.settings_run_deferred(cx)"), "{command}");
     }
 
     #[test]
