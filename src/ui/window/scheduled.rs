@@ -15,6 +15,9 @@ use crate::ui::composer_dialog::{Action as DialogAction, Dialog};
 pub struct SchedUi {
     dialog: Option<(Dialog, String, String)>,
     busy: bool,
+    /// (row, submission) of a reschedule the server did not answer: its banner waits for the
+    /// list to be read again, as a new time may be set already.
+    unsure: Option<(String, String)>,
 }
 
 const NOT_CONNECTED: &str = "That account is not connected right now.";
@@ -27,9 +30,18 @@ impl Shell {
         let id = id?;
         let row = mail::email(id);
         let (title, actions) = crate::schedule::reader_banner(self.open.as_deref(), row.as_ref())?;
-        let message = if self.sched.busy { "Working on it\u{2026}".to_string() } else { "It has not been sent yet.".to_string() };
-        let actions = actions.into_iter().map(|(a, l, _)| (a, l, !self.sched.busy)).collect();
+        let unsure = self.sched_unsure(id);
+        let message = if self.sched.busy { "Working on it\u{2026}" }
+            else if unsure { "The server did not answer. Refresh to see whether the new time was set." }
+            else { "It has not been sent yet." }.to_string();
+        let actions = actions.into_iter().map(|(a, l, _)| (a, l, !self.sched.busy && !unsure)).collect();
         Some(BannerView { key: "scheduled".into(), severity: Severity::Info, title, message, actions, closable: false })
+    }
+
+    /// Whether `row` still shows the submission of a reschedule the server did not answer.
+    fn sched_unsure(&self, row: &str) -> bool {
+        self.sched.unsure.as_ref().is_some_and(|(r, submission)| r == row
+            && crate::schedule::submission_of(row).is_some_and(|(now, _)| now == *submission))
     }
 
     /// A banner button of the scheduled banner.
@@ -37,6 +49,10 @@ impl Shell {
         let Some(act) = Act::from_id(id) else { return };
         if self.sched.busy { return; }
         let Some(row) = self.reader.guard.current().map(String::from) else { return };
+        if self.sched_unsure(&row) {
+            self.status = "Refresh first: the server did not say whether the new time was set.".as_warning();
+            return cx.request_redraw_all();
+        }
         let Some((submission, current)) = crate::schedule::submission_of(&row) else {
             self.status = "This message is no longer scheduled.".as_warning();
             return;
@@ -151,9 +167,14 @@ impl Shell {
             post::hop(move |sh, cx| {
                 sh.sched.busy = false;
                 if !sh.is_live(&client) { sh.refresh_banners(); return cx.request_redraw_all(); }
+                let unknown = res.as_ref().is_err_and(|e| e == jmap::RESCHEDULE_UNKNOWN);
                 sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
+                if unknown {
+                    // nothing more was changed: the row stays, its buttons off until the list says
+                    sh.sched.unsure = Some((row, submission));
+                }
                 // the row has a new submission (or is back in Drafts): the list is the server's again
-                if sh.reader.guard.current() == Some(row.as_str()) { sh.close_reader(cx); }
+                else if sh.reader.guard.current() == Some(row.as_str()) { sh.close_reader(cx); }
                 sh.reload_list();
                 sh.reload_folders_from(true);
                 sh.refresh_banners();
@@ -191,12 +212,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn held_row(id: &str) {
+    fn held_row(id: &str) { held_row_as(id, "sub-1") }
+
+    fn held_row_as(id: &str, submission: &str) {
         mail::install_mailboxes("acc", "acc", vec![json!({"id": "in", "role": "inbox", "name": "Inbox"})]);
         let load = mail::start_list(json!({"scheduled": true}));
         let emails = vec![json!({"id": id, "threadId": id, "mailboxIds": {"in": true}, "keywords": {"$seen": true},
-            "submissionId": "sub-1", "receivedAt": "2030-01-02T09:00:00Z"})];
+            "submissionId": submission, "receivedAt": "2030-01-02T09:00:00Z"})];
         mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 1, ..Default::default() });
+    }
+
+    #[test]
+    fn an_unanswered_reschedule_keeps_the_row_but_holds_its_buttons_until_the_list_is_read() {
+        held_row("held4");
+        let mut shell = Shell::new(true);
+        shell.open = Some("__scheduled".into());
+        shell.sched.unsure = Some(("held4".into(), "sub-1".into()));
+        let b = shell.scheduled_banner_of(Some("held4")).expect("the row keeps its banner");
+        assert!(b.actions.iter().all(|a| !a.2), "no Cancel or Reschedule on a submission that may be gone");
+        assert!(b.message.contains("Refresh"), "{}", b.message);
+        // the list read again: the server's new submission, so the buttons are back
+        held_row_as("held4", "sub-2");
+        let b = shell.scheduled_banner_of(Some("held4")).unwrap();
+        assert!(b.actions.iter().all(|a| a.2));
+        assert_eq!(b.message, "It has not been sent yet.");
     }
 
     #[test]

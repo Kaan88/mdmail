@@ -2861,7 +2861,9 @@ impl Client {
     /// the original first (servers may allow one active submission per message), then submit
     /// the same message again with HOLDFOR for the new time and the original envelope. When
     /// that fails the original is put back at its old time; when even that fails the message
-    /// goes back to Drafts so it does not sit in Sent looking sent.
+    /// goes back to Drafts so it does not sit in Sent looking sent. Only a clear refusal leads
+    /// to those fallbacks: a create whose answer was lost may still have been made, so the
+    /// server is asked first, and when it cannot say, nothing more is done ([`RESCHEDULE_UNKNOWN`]).
     pub fn reschedule_submission(&self, id: &str, at_ms: i64) -> R<String> {
         let acc = self.account_for("urn:ietf:params:jmap:submission");
         let max = self.max_delayed_send();
@@ -2888,7 +2890,7 @@ impl Client {
         let from = if from.is_empty() { self.username.clone() } else { from };
         let roles = self.role_ids()?;
         let sent = roles.get("sent").cloned();
-        let create = |until: Option<i64>| -> R<String> {
+        let create = |until: Option<i64>| -> Resubmit {
             let mut mail_from = json!({"email": from});
             if let Some(t) = until {
                 let secs = ((t - chrono::Utc::now().timestamp_millis()) as f64 / 1000.0).ceil().max(1.0) as u64;
@@ -2898,20 +2900,33 @@ impl Client {
             if let Some(sent) = &sent {
                 args["onSuccessUpdateEmail"] = json!({"#n": {"mailboxIds": { sent.as_str(): true }, "keywords/$draft": null}});
             }
-            let r = self.call(json!([["EmailSubmission/set", args, "s"]]))?;
-            created_id(&r[0][1], "n")
+            match resubmit_reply(self.operation_request(json!([["EmailSubmission/set", args, "s"]]))) {
+                // the answer was lost: the server says whether it made one
+                Resubmit::Lost => match self.live_submission_of(&acc, &email_id, id) {
+                    Ok(Some(n)) => Resubmit::Made(n),
+                    Ok(None) => Resubmit::Refused("the server did not confirm it".into()),
+                    Err(_) => Resubmit::Lost,
+                },
+                made => made,
+            }
         };
         let c = self.call(json!([["EmailSubmission/set", {"accountId": acc, "update": { id: {"undoStatus": "canceled"} }}, "c"]]))?;
         if let Some(err) = c[0][1]["notUpdated"].get(id) { return Err(set_error(err)); }
         let res = match create(Some(at_ms)) {
-            Ok(n) => Ok(n),
-            Err(e) => {
+            Resubmit::Made(n) => Ok(n),
+            // it may be scheduled at the new time: a fallback could send it twice
+            Resubmit::Lost => return Err(RESCHEDULE_UNKNOWN.into()),
+            Resubmit::Refused(e) => {
                 let mut out = Err(format!("Reschedule failed and the message is no longer scheduled: {e}"));
                 for step in reschedule_fallbacks(old_at, chrono::Utc::now().timestamp_millis()) {
                     match step {
-                        RescheduleFallback::Recreate(t) => if create(Some(t)).is_ok() {
-                            out = Err(format!("Nothing was changed: {e}. The message is still scheduled."));
-                            break;
+                        RescheduleFallback::Recreate(t) => match create(Some(t)) {
+                            Resubmit::Made(_) => {
+                                out = Err(format!("Nothing was changed: {e}. The message is still scheduled."));
+                                break;
+                            }
+                            Resubmit::Lost => return Err(RESCHEDULE_UNKNOWN.into()),
+                            Resubmit::Refused(_) => {}
                         },
                         RescheduleFallback::RestoreDraft => {
                             // the message lives in the submission's account (RFC 8621 §7)
@@ -2927,6 +2942,19 @@ impl Client {
         // the canceled record is housekeeping only (counts against the submission limit)
         let _ = self.call(json!([["EmailSubmission/set", {"accountId": acc, "destroy": [id]}, "d"]]));
         res
+    }
+
+    /// A submission of `email` other than `except` that is still held or already went out
+    /// (what a create whose answer was lost may have made); None when there is none.
+    fn live_submission_of(&self, acc: &str, email: &str, except: &str) -> R<Option<String>> {
+        let ids = self.query_all("EmailSubmission/query", acc, json!({"filter": {"emailIds": [email]}}))?;
+        let ids: Vec<Value> = ids.into_iter().filter(|s| s != except).collect();
+        if ids.is_empty() { return Ok(None); }
+        let list = self.get_all("EmailSubmission/get", acc, &ids, Some(&json!(["id", "emailId", "undoStatus", "deliveryStatus"])))?;
+        Ok(list.iter().find(|s| s["id"] != except && s["emailId"] == email && (
+            matches!(s["undoStatus"].as_str(), Some("pending" | "final"))
+                || s["deliveryStatus"].as_object().is_some_and(|d| d.values().any(|r| r["delivered"] == "yes"))
+        )).and_then(|s| s["id"].as_str()).map(String::from))
     }
 
     /// Return a canceled message to Drafts while preserving any other memberships.
@@ -3624,6 +3652,39 @@ pub fn http_date(v: &str) -> Option<i64> {
 /// (a restore), and it would then answer with an empty delta. Re-fetch in full instead.
 pub fn went_back(since: &str, new: &str) -> bool {
     matches!((stalwart_change_id(since), stalwart_change_id(new)), (Some(a), Some(b)) if b < a)
+}
+
+/// A reschedule whose new submission may or may not exist: nothing more was changed.
+pub const RESCHEDULE_UNKNOWN: &str = "The server did not answer, and mdmail could not check whether the message is still scheduled. Nothing else was changed. Refresh to check before you try again.";
+
+/// What became of one submission create in `reschedule_submission`.
+#[derive(Debug, PartialEq)]
+enum Resubmit {
+    Made(String),
+    /// The server said no (a SetError or a refused request): nothing was made.
+    Refused(String),
+    /// No clear answer: it may have been made.
+    Lost,
+}
+
+/// Reads the answer to a reschedule's `EmailSubmission/set` (create `n`, call tag `s`).
+fn resubmit_reply(replies: Result<Option<Vec<Value>>, String>) -> Resubmit {
+    let replies = match replies {
+        Err(e) => return Resubmit::Refused(e),
+        Ok(None) => return Resubmit::Lost,
+        Ok(Some(replies)) => replies,
+    };
+    let Some(r) = replies.iter().find(|r| r[2] == "s") else { return Resubmit::Lost };
+    if r[0] == "error" {
+        return if definite_write_refusal(&r[1]) { Resubmit::Refused(method_error(&r[1])) } else { Resubmit::Lost };
+    }
+    if r[0] != "EmailSubmission/set" { return Resubmit::Lost; }
+    if let Some(id) = r[1]["created"]["n"]["id"].as_str() { return Resubmit::Made(id.into()); }
+    // a SetError says it was not created
+    match r[1]["notCreated"].get("n") {
+        Some(err) => Resubmit::Refused(set_error(err)),
+        None => Resubmit::Lost,
+    }
 }
 
 /// What `reschedule_submission` tries when the new submission cannot be created, in order.
@@ -4983,6 +5044,92 @@ mod tests {
         // the old time has passed (or is about to): straight back to Drafts
         assert_eq!(reschedule_fallbacks(Some(10_000), 10_000), vec![RestoreDraft]);
         assert_eq!(reschedule_fallbacks(None, 0), vec![RestoreDraft]);
+    }
+
+    /// How the fake server answers a reschedule's new submission and the check after it.
+    #[derive(Clone, Copy)]
+    enum CreateAnswer { Lost, Refused, ServerFail }
+    #[derive(Clone, Copy)]
+    enum CheckAnswer { Pending, None, Fails }
+
+    /// Reschedules held submission `sub` of email `mail` against a fake server: the first create
+    /// answers `first`, a create after it is made; the result and the calls made, by kind.
+    fn reschedule_against(first: CreateAnswer, check: CheckAnswer) -> (R<String>, Vec<String>) {
+        let calls_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = calls_seen.clone();
+        let creates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Client::fake("https://reschedule.example.test", "a", &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            if let Some(r) = composition_reply(method, tag) { return Ok(vec![r]); }
+            let kind = match method {
+                "EmailSubmission/set" if args["create"].is_object() => "create",
+                "EmailSubmission/set" if args["destroy"].is_array() => "destroy",
+                "EmailSubmission/set" => "cancel",
+                "EmailSubmission/get" if args["ids"] == json!(["sub"]) => "get",
+                "EmailSubmission/get" => "check-get",
+                "EmailSubmission/query" => "check",
+                "Email/set" => "restore",
+                _ => panic!("unexpected {method}"),
+            };
+            seen.lock().unwrap().push(kind.into());
+            Ok(vec![match kind {
+                "get" => json!([method, {"list": [{"id": "sub", "emailId": "mail", "identityId": "identity",
+                    "undoStatus": "pending", "sendAt": (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+                    "envelope": {"mailFrom": {"email": "ann@example.test"}, "rcptTo": [{"email": "bob@example.test"}]}}]}, tag]),
+                "cancel" => json!([method, {"updated": {"sub": null}}, tag]),
+                "create" if creates.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 => match first {
+                    CreateAnswer::Lost => return Err("The request timed out.".into()),
+                    CreateAnswer::Refused => json!([method, {"notCreated": {"n": {"type": "forbiddenToSend"}}}, tag]),
+                    CreateAnswer::ServerFail => json!(["error", {"type": "serverFail"}, tag]),
+                },
+                "create" => json!([method, {"created": {"n": {"id": "again"}}}, tag]),
+                "check" => {
+                    assert_eq!(args["filter"], json!({"emailIds": ["mail"]}));
+                    match check {
+                        CheckAnswer::Pending => json!([method, {"ids": ["sub", "made"], "total": 2}, tag]),
+                        CheckAnswer::None => json!([method, {"ids": ["sub"], "total": 1}, tag]),
+                        CheckAnswer::Fails => return Err("Connection lost.".into()),
+                    }
+                }
+                "check-get" => json!([method, {"list": [{"id": "made", "emailId": "mail", "undoStatus": "pending"}]}, tag]),
+                "destroy" => json!([method, {"destroyed": ["sub"]}, tag]),
+                _ => json!([method, {"updated": {"mail": null}}, tag]),
+            }])
+        });
+        c.set_live_session(json!({"apiUrl": "https://reschedule.example.test/jmap/", "state": "s0",
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"},
+            "capabilities": {"urn:ietf:params:jmap:submission": {"maxDelayedSend": 86400, "submissionExtensions": {"FUTURERELEASE": []}}}}));
+        let res = c.reschedule_submission("sub", (chrono::Utc::now() + chrono::Duration::hours(5)).timestamp_millis());
+        let calls = calls_seen.lock().unwrap().clone();
+        (res, calls)
+    }
+
+    #[test]
+    fn a_lost_reschedule_reply_that_the_server_made_counts_as_done() {
+        let (res, calls) = reschedule_against(CreateAnswer::Lost, CheckAnswer::Pending);
+        assert_eq!(res.unwrap(), "made");
+        assert_eq!(calls, ["get", "cancel", "create", "check", "check-get", "destroy"], "no second create, no Drafts");
+        // a method error that is not a clear refusal is checked the same way
+        let (res, calls) = reschedule_against(CreateAnswer::ServerFail, CheckAnswer::Pending);
+        assert_eq!(res.unwrap(), "made");
+        assert_eq!(calls.iter().filter(|c| *c == "create").count(), 1);
+    }
+
+    #[test]
+    fn a_lost_reschedule_reply_that_cannot_be_checked_changes_nothing() {
+        let (res, calls) = reschedule_against(CreateAnswer::Lost, CheckAnswer::Fails);
+        assert_eq!(res.unwrap_err(), RESCHEDULE_UNKNOWN);
+        assert_eq!(calls, ["get", "cancel", "create", "check"], "no fallback and no clean-up");
+    }
+
+    #[test]
+    fn a_lost_reschedule_reply_with_nothing_made_falls_back_and_a_refusal_goes_straight_there() {
+        let (res, calls) = reschedule_against(CreateAnswer::Lost, CheckAnswer::None);
+        assert!(res.unwrap_err().ends_with("The message is still scheduled."));
+        assert_eq!(calls, ["get", "cancel", "create", "check", "create", "destroy"]);
+        let (res, calls) = reschedule_against(CreateAnswer::Refused, CheckAnswer::Fails);
+        assert!(res.unwrap_err().contains("This account may not send mail."));
+        assert_eq!(calls, ["get", "cancel", "create", "create", "destroy"], "a SetError needs no check");
     }
 
     #[test]
