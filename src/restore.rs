@@ -76,6 +76,8 @@ pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
             expires: None,
             token_endpoint: v["endpoint"].as_str().unwrap_or("").into(),
             client_id: v["client"].as_str().unwrap_or("").into(),
+            scope: v["scope"].as_str().unwrap_or("").into(),
+            scopes_offered: v["scopesOffered"].as_bool().unwrap_or(false),
             user: v["loginId"].as_str().unwrap_or("").to_owned(),
         };
         crate::jmap::Client::connect_oauth(server, t)

@@ -3146,7 +3146,7 @@ fn an_oauth_login_descriptor_uses_the_jmap_username_instead_of_the_hint() {
     bob.session["username"] = json!("bob");
     bob.oauth = Some(Arc::new(std::sync::Mutex::new(crate::oauth::Tokens {
         access: "fixture".into(), refresh: Some("fixture".into()), expires: None,
-        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), user: String::new(),
+        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), scope: String::new(), scopes_offered: false, user: String::new(),
     })));
     let id = bob.login_descriptor("https://mx.example.test/Case", "alice");
     assert_eq!((&*id.user, &*id.kind, &*id.server), ("bob", "oauth", "https://mx.example.test/Case"));
@@ -3557,12 +3557,16 @@ fn busy_problem(s: u16, value: &Value, status: &mut Option<u16>) -> String {
     if s == 429 { "The server is rate limiting requests; try again shortly.".into() } else { problem_message(s, value) }
 }
 
+/// The message for a JMAP `forbidden` method error.
+pub const NO_PERMISSION: &str = "You do not have permission to do that.";
+
 pub fn method_error(err: &Value) -> String {
     let t = err["type"].as_str().unwrap_or("error");
     let d = err["description"].as_str().unwrap_or("");
     match t {
         "unknownMethod" | "unknownCapability" => format!("The server does not support this ({t})."),
-        "forbidden" | "accountReadOnly" => "You do not have permission to do that.".into(),
+        "forbidden" => NO_PERMISSION.into(),
+        "accountReadOnly" => "This account is read-only.".into(),
         "accountNotFound" | "accountNotSupportedByMethod" => "This account does not support that.".into(),
         "requestTooLarge" => "Too many items in one request.".into(),
         "cannotCalculateChanges" => "The list changed too much; reload.".into(),
@@ -5746,7 +5750,7 @@ mod tests {
         });
         let tokens_in = crate::oauth::Tokens {
             access: "old-access".into(), refresh: Some("r1".into()), expires: None,
-            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "mdmail-test".into(), user: String::new(),
+            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "mdmail-test".into(), scope: String::new(), scopes_offered: false, user: String::new(),
         };
         let c = Client::connect_oauth(&format!("http://127.0.0.1:{port}"), tokens_in).unwrap();
         assert_eq!(tokens.load(Ordering::SeqCst), 0);

@@ -155,6 +155,17 @@ pub fn update_encryption_calls(account: &str, kind: &str, public_key: Option<&st
 
 // ---------------------------------------------------------------- response parsing
 
+/// Stalwart answers `forbidden` both for a token without the security or settings scope and for a
+/// role without the permission. Only the first is cured by signing in again, so the hint is added
+/// (to the `forbidden` message only, not to `accountReadOnly` or others) for a browser sign-in whose
+/// granted scope lacks one of the two, when the sign-in had asked for them because the server offered
+/// them, or when no scope was recorded (a session saved before the scopes were requested).
+fn explain(err: String, tokens: Option<&crate::oauth::Tokens>) -> String {
+    let lacks = |t: &crate::oauth::Tokens| ["urn:stalwart:oauth:scope:security", "urn:stalwart:oauth:scope:settings"].iter().any(|n| !t.scope.split_whitespace().any(|g| g == *n));
+    let curable = tokens.is_some_and(|t| lacks(t) && (t.scope.is_empty() || t.scopes_offered));
+    if curable && err == crate::jmap::NO_PERMISSION { format!("{err} If you signed in with your browser, sign in again to allow this.") } else { err }
+}
+
 /// The arguments of the first `method` response; else the server's method error; else a note.
 pub fn result_of<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
     if let Some(r) = responses.iter().find(|r| r[0] == method) { return Ok(&r[1]); }
@@ -639,7 +650,7 @@ fn run(st: &mut State, work: impl FnOnce(&Client) -> Result<Update, String> + Se
         if !owns(&k.lock().unwrap_or_else(|e| e.into_inner()).sec, epoch, &owner, &c.state_key()) {
             return Err("The account changed. Open the page again.".into());
         }
-        let r = work(c);
+        let r = work(c).map_err(|e| explain(e, c.tokens().as_ref()));
         let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
         if g.sec.epoch != epoch { return r.map(|_| ()); }
         match r { Ok(update) => { update(&mut g.sec); Ok(()) } Err(e) => Err(e) }
@@ -907,6 +918,10 @@ pub fn append_status(current: &str, msg: &str) -> String {
 /// Read what the page shows. Runs on a background thread; the error, if any, is the page's.
 /// Its result is dropped when the page was reset (another account, Settings closed) while it ran.
 pub fn load(c: &Client, cache: &Shared) -> Result<(), String> {
+    load_page(c, cache).map_err(|e| explain(e, c.tokens().as_ref()))
+}
+
+fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     let cap = management_capability(&c.session, &c.account);
     let password_session = c.tokens().is_none();
     let key = c.state_key();
@@ -960,6 +975,21 @@ pub fn load(c: &Client, cache: &Shared) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_again_is_said_only_for_a_forbidden_browser_sign_in_missing_an_offered_scope() {
+        let plain = crate::jmap::method_error(&json!({"type": "forbidden"}));
+        let tok = |scope: &str, offered: bool| crate::oauth::Tokens { access: String::new(), refresh: None, expires: None, token_endpoint: String::new(), client_id: String::new(), scope: scope.into(), scopes_offered: offered, user: String::new() };
+        let all = "openid urn:stalwart:oauth:scope:security urn:stalwart:oauth:scope:settings";
+        assert!(explain(plain.clone(), Some(&tok("openid", true))).contains("sign in again"));
+        assert!(explain(plain.clone(), Some(&tok("", false))).contains("sign in again"), "a session from before the scopes were recorded");
+        assert_eq!(explain(plain.clone(), Some(&tok("openid", false))), plain, "the server never offered them");
+        assert_eq!(explain(plain.clone(), Some(&tok(all, true))), plain);
+        assert_eq!(explain(plain.clone(), None), plain);
+        let ro = crate::jmap::method_error(&json!({"type": "accountReadOnly"}));
+        assert_ne!(ro, plain);
+        assert_eq!(explain(ro.clone(), Some(&tok("", false))), ro);
+    }
 
     fn session(cap: Option<&str>) -> Value {
         let caps = match cap { Some(c) => json!({"urn:ietf:params:jmap:mail": {}, c: {}}), None => json!({"urn:ietf:params:jmap:mail": {}}) };

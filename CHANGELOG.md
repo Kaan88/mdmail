@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Signing in with the browser now also asks Stalwart to let mdmail manage app passwords, API keys, passkeys, your password and account settings, when the server offers it. If one of those is refused after an earlier browser sign-in, mdmail says to sign in again to allow it.
 - Windows no longer offers the Mica and Acrylic window backdrop (Settings > Appearance > Window backdrop is gone): the title bar, rail and folder pane are a plain colour on every system. An old choice in your settings or a backup is ignored.
 - Settings > Appearance no longer has Corner radius: it changed only parts of the mail window and nothing in Calendar, Contacts, Files, Admin or Settings. An old choice is ignored.
 - A picture in a message that fails to load no longer shows the engine's bordered box with a question mark at the picture's full size. A web picture that could not be fetched takes no room (its alt text, if any, shows as plain text); an inline picture the message does not contain, or that was too large to show, draws as the same quiet box as a blocked picture.

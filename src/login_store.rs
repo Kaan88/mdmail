@@ -261,7 +261,7 @@ impl<'a> Store<'a> {
 
     fn credential(v: &Value) -> Value {
         let mut secret = serde_json::Map::new();
-        for key in ["pass", "refresh", "endpoint", "client", "authUser"] {
+        for key in ["pass", "refresh", "endpoint", "client", "scope", "scopesOffered", "authUser"] {
             if let Some(value) = v.get(key) { secret.insert(key.into(), value.clone()); }
         }
         Value::Object(secret)
