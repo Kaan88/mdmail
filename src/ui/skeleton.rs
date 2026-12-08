@@ -8,6 +8,7 @@
 //! whose motion is reduced shows them still, and the drawing asks for nothing when no skeleton
 //! shows. A skeleton only shows once a load has taken [`SHOW_AFTER`]: a fast load (or a cached
 //! page) is never seen as a skeleton, and the rows then arrive in one frame.
+use crate::ui::tokens as tk;
 use super::metrics::{Colours, Metrics};
 use mdshared_ui::anim::Periodic;
 use super::states::mix;
@@ -172,12 +173,12 @@ pub fn contact_detail(p: &mut Painter, cols: &Colours, x: f32, y: f32, w: f32, p
     bar(p, c, tx, y + 18.0, (x + w - tx) * 0.4, 20.0);
     bar(p, c, tx, y + 42.0, (x + w - tx) * 0.3, 10.0);
     let by = av.bottom() + 16.0;
-    p.rbox(Rect::new(x, by, 84.0, 28.0), 6.0, c);
-    p.rbox(Rect::new(x + 92.0, by, 72.0, 28.0), 6.0, c);
+    p.rbox(Rect::new(x, by, 84.0, 28.0), tk::RADIUS_CARD, c);
+    p.rbox(Rect::new(x + 92.0, by, 72.0, 28.0), tk::RADIUS_CARD, c);
     let cy = by + 28.0 + 16.0;
     let half = ((w - 16.0) / 2.0).floor();
-    p.rbox(Rect::new(x, cy, half, 120.0), 8.0, card);
-    p.rbox(Rect::new(x + half + 16.0, cy, half, 120.0), 8.0, card);
+    p.rbox(Rect::new(x, cy, half, 120.0), tk::RADIUS_POPUP, card);
+    p.rbox(Rect::new(x + half + 16.0, cy, half, 120.0), tk::RADIUS_POPUP, card);
 }
 
 #[cfg(test)]

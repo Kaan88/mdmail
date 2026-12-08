@@ -5,6 +5,7 @@
 //! Every input has a timer of its own, named `mdmail.field.*` (a single-line box) or
 //! `mdmail.area.*` (a text area), so a timer goes to the box that set it and no other.
 
+use crate::ui::tokens as tk;
 use super::*;
 use crate::ui::composer::Part;
 use crate::ui::textin::{self, Fields};
@@ -24,11 +25,11 @@ impl Shell {
         if let Some(page) = self.cal.page.as_mut() {
             if textin::timer(cx, page, name) { return true; }
             if let Some(ed) = page.editor.as_mut() {
-                let area = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
+                let area = Area::new(ed.notes_rect, Face::Ui, tk::TEXT, scale);
                 if ed.notes.on_timer(cx, area, name).taken() { return true; }
             }
             if let Some(tp) = page.task_panel.as_mut() {
-                let area = Area::new(tp.notes_rect, Face::Ui, 13.0, scale);
+                let area = Area::new(tp.notes_rect, Face::Ui, tk::TEXT, scale);
                 if tp.notes.on_timer(cx, area, name).taken() { return true; }
             }
         }
@@ -39,7 +40,7 @@ impl Shell {
         if let Some(page) = self.admin.page.as_mut() {
             if textin::timer(cx, page, name) { return true; }
             if let Some((ta, r, _)) = page.message_area() {
-                if ta.on_timer(cx, Area::new(r, Face::Ui, 13.0, scale), name).taken() { return true; }
+                if ta.on_timer(cx, Area::new(r, Face::Ui, tk::TEXT, scale), name).taken() { return true; }
             }
         }
         let text = self.m.text;
@@ -86,12 +87,12 @@ impl Shell {
                 let page = self.cal.page.as_mut()?;
                 if page.has_ask_pub() { return None; }
                 if let Some(ed) = page.editor.as_mut().filter(|e| e.notes_focused() && !e.busy && !e.overlay_open()) {
-                    let a = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
+                    let a = Area::new(ed.notes_rect, Face::Ui, tk::TEXT, scale);
                     return textin::area_ime(cx, &mut ed.notes, a);
                 }
                 if page.editor.is_none() && page.dlg.is_none() && page.view == crate::ui::calendar_page::View::Tasks {
                     if let Some(tp) = page.task_panel.as_mut().filter(|t| t.notes_focused() && !t.overlay_open()) {
-                        let a = Area::new(tp.notes_rect, Face::Ui, 13.0, scale);
+                        let a = Area::new(tp.notes_rect, Face::Ui, tk::TEXT, scale);
                         return textin::area_ime(cx, &mut tp.notes, a);
                     }
                 }
@@ -117,7 +118,7 @@ impl Shell {
             _ if self.admin_view() && (focused == Some(Fid::Admin) || self.admin_modal()) => {
                 let page = self.admin.page.as_mut()?;
                 if let Some((ta, r, true)) = page.message_area() {
-                    return textin::area_ime(cx, ta, Area::new(r, Face::Ui, 13.0, scale));
+                    return textin::area_ime(cx, ta, Area::new(r, Face::Ui, tk::TEXT, scale));
                 }
                 textin::ime_rect(page, scale)
             }

@@ -43,6 +43,7 @@ pub const TEXT_SECONDARY: f32 = 12.5;
 pub const TEXT_SMALL: f32 = 12.0;
 pub const TEXT_CAPTION: f32 = 11.5;
 pub const TEXT_LABEL: f32 = 11.0;
+pub const TEXT_LARGE_TITLE: f32 = 18.0;
 pub const TEXT_TINY: f32 = 10.5;
 /// The day number in the calendar header.
 pub const TEXT_DATE_NUM: f32 = 22.0;
@@ -57,6 +58,8 @@ pub const SCRIM: Rgb = [0, 0, 0];
 /// A calendar without a colour, and the "accepted" green.
 pub const CAL_DEFAULT: Rgb = [0x3b, 0x82, 0xf6];
 pub const SUCCESS: Rgb = [0x2e, 0x8b, 0x57];
+/// The starred / flagged mark.
+pub const STAR: Rgb = [0xc2, 0x8a, 0x00];
 
 /// The scrim's opacity behind a dialog, and behind a dialog opened over another.
 pub fn scrim_alpha(dark: bool) -> f32 { if dark { 0.45 } else { 0.28 } }
@@ -105,7 +108,7 @@ mod tests {
         "files_page.rs",
         "contacts_page.rs", "contacts_page/editor.rs",
         "code_dialog.rs", "confirm.rs", "composer_dialog.rs",
-        "kit/mod.rs", "kit/menu.rs", "kit/scroll.rs", "kit/specimen.rs",
+        "list.rs", "folder_tree.rs", "reader_pane.rs", "thread_view.rs", "composer.rs", "composer_format.rs", "composer_rich.rs", "composer_spell.rs", "composer_writing.rs", "window.rs", "window/list_head.rs", "window/centre.rs", "window/dock.rs", "window/status.rs", "window/toasts.rs", "window/reading.rs", "window/composing.rs", "window/overlays.rs", "window/tips.rs", "window/winmenu.rs", "window/folder_menu.rs", "window/reader_actions.rs", "window/thread_web.rs", "window/textboxes.rs", "window/scheduled.rs", "window/undoing.rs", "window/searching.rs", "desk.rs", "body_menu.rs", "popup.rs", "empty.rs", "skeleton.rs", "kit/mod.rs", "kit/menu.rs", "kit/scroll.rs", "kit/specimen.rs",
     ];
     /// Justified exceptions: a colour that is data, not design (an event colour mixes, the
     /// toolkit takes a literal icon-button radius).
