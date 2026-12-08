@@ -1151,6 +1151,13 @@ pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<
             applied.push((name.clone(), val));
             continue;
         }
+        if name == "connections" {
+            let value = if value.is_array() { value.clone() } else { json!([]) };
+            let (list, baseline) = connections_by_id(&before[name], expected, &value);
+            next[name] = without_paths(json!({"connections": list}))["connections"].take();
+            applied.push((name.clone(), baseline));
+            continue;
+        }
         if before[name] != *expected { continue; }
         // Keep the recorded type and the machine-specific CLI path. Restore a default on deletion.
         let value = if value.is_null() { &defaults[name] } else { value };
@@ -1173,6 +1180,35 @@ pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<
     }
     if assistant_changed || desktop_changed { write_file(&file)?; }
     Ok(applied)
+}
+
+/// `connections` applied by id: a connection this device changed, added or removed since the sync
+/// read `expected` keeps this device's version; every other one takes `incoming`'s (changed,
+/// added or removed). Returns the list to save, in this device's order with additions after it,
+/// and the list to record as applied: a connection kept here counts as `expected`'s, so its edit
+/// goes out with the next sync.
+pub(crate) fn connections_by_id(local: &Value, expected: &Value, incoming: &Value) -> (Value, Value) {
+    fn by_id(list: &Value) -> Vec<(&str, &Value)> {
+        list.as_array().into_iter().flatten().filter_map(|c| Some((c["id"].as_str()?, c))).collect()
+    }
+    let (here, read, there) = (by_id(local), by_id(expected), by_id(incoming));
+    let find = |list: &[(&str, &Value)], id: &str| list.iter().find(|(i, _)| *i == id).map(|(_, c)| (*c).clone());
+    let taken = |id: &str| find(&here, id) == find(&read, id);
+    let mut list = Vec::new();
+    for c in local.as_array().into_iter().flatten() {
+        match c["id"].as_str() {
+            Some(id) if taken(id) => list.extend(find(&there, id)),
+            _ => list.push(c.clone()),
+        }
+    }
+    list.extend(there.iter().filter(|(id, _)| find(&here, id).is_none() && taken(id)).map(|(_, c)| (*c).clone()));
+    let mut ids: Vec<&str> = here.iter().chain(&read).chain(&there).map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let baseline = ids.into_iter()
+        .filter_map(|id| if taken(id) { find(&there, id) } else { find(&read, id) })
+        .collect();
+    (Value::Array(list), Value::Array(baseline))
 }
 
 /// Whether the connection's key may go to `base_url`, read from the keystore: refused when it is
@@ -2577,6 +2613,20 @@ mod tests {
         assert_eq!((c.model.as_str(), c.path.as_str()), ("default", "C:/here/claude.exe"));
         assert_eq!(st.instructions, "a");
         clean_store();
+    }
+
+    #[test]
+    fn synced_connections_apply_by_id_around_an_edit_made_during_the_sync() {
+        let c = |id: &str, name: &str| json!({"id": id, "type": "openai", "name": name});
+        // the sync read ca, cb, cc; meanwhile this device renamed ca, removed cb and added cd
+        let expected = json!([c("ca", "A"), c("cb", "B"), c("cc", "C")]);
+        let local = json!([c("ca", "A here"), c("cc", "C"), c("cd", "D")]);
+        // the merged list renames ca and cb, removes cc and adds ce
+        let incoming = json!([c("ca", "A there"), c("cb", "B there"), c("ce", "E")]);
+        let (list, applied) = connections_by_id(&local, &expected, &incoming);
+        assert_eq!(list, json!([c("ca", "A here"), c("cd", "D"), c("ce", "E")]));
+        // the connections kept here are recorded as read, so their edits go out next
+        assert_eq!(applied, json!([c("ca", "A"), c("cb", "B"), c("ce", "E")]));
     }
 
     #[test]
