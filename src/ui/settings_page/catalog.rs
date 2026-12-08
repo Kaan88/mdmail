@@ -199,14 +199,19 @@ pub(super) struct Scopes<'a> {
     prefs: &'a Settings,
     inbox: bool,
     multiple_accounts: bool,
+    /// Key sync can run: a sync passphrase exists on this device and the last sync used it.
+    keys_ready: bool,
 }
 
 impl<'a> Scopes<'a> {
     pub(super) fn new(prefs: &'a Settings, inbox_supported: bool, multiple_accounts: bool) -> Self {
         let inbox = inbox_supported && !prefs.bool(crate::settings_sync::DISABLED_KEY, false)
             && !prefs.bool(crate::settings_sync::FILES_MIGRATED, false);
-        Self { prefs, inbox, multiple_accounts }
+        Self { prefs, inbox, multiple_accounts, keys_ready: crate::device_sync::status().keys_ready }
     }
+
+    #[cfg(test)]
+    fn keys_ready(mut self, ready: bool) -> Self { self.keys_ready = ready; self }
 
     fn files(&self, section: &str) -> bool {
         self.prefs.bool(crate::device_sync::ENABLED, false)
@@ -246,7 +251,9 @@ impl<'a> Scopes<'a> {
                     Some((_, "key")) => "keys",
                     _ => "assistant",
                 };
-                return Some(if self.files(section) { Synced } else { Device });
+                // API keys sync only once a passphrase unlocked the key envelope
+                let ready = section != "keys" || self.keys_ready;
+                return Some(if ready && self.files(section) { Synced } else { Device });
             }
             _ => (key, false),
         };
@@ -312,6 +319,20 @@ mod tests {
             let toggle = SettingRow { key: "emailNotificationsEnabled".into(), kind: "toggle".into(), ..SettingRow::default() };
             assert_eq!(scopes.page("notifications", &[toggle, action], ""), ("Synced".into(), false));
         }
+    }
+
+    #[test]
+    fn api_key_rows_say_synced_only_when_key_sync_can_run() {
+        let prefs = Settings::with_prefs(serde_json::json!({"deviceSync.enabled": true}).as_object().unwrap().clone());
+        let row = |key: &str| SettingRow { key: key.into(), kind: "password".into(), ..SettingRow::default() };
+        let key = row("ai.c.openai.key");
+        let model = row("ai.c.openai.model");
+        let before = Scopes::new(&prefs, false, false).keys_ready(false);
+        assert_eq!(before.row(&key), Some(Scope::Device), "no passphrase yet");
+        assert_eq!(before.row(&model), Some(Scope::Synced), "the connection itself syncs");
+        assert_eq!(Scopes::new(&prefs, false, false).keys_ready(true).row(&key), Some(Scope::Synced));
+        let paused = Settings::with_prefs(serde_json::json!({"deviceSync.enabled": true, "deviceSync.only.keys": true}).as_object().unwrap().clone());
+        assert_eq!(Scopes::new(&paused, false, false).keys_ready(true).row(&key), Some(Scope::Device));
     }
 
     #[test]
