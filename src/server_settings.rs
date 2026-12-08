@@ -376,7 +376,7 @@ pub fn save_raw_script(c: &Client, text: &str, before: &str) -> Result<(), Strin
         let script = read_filter_script(c)?;
         if script.text != before { return Err("The script changed on the server. Reopen it to see the latest version.".into()); }
         if standalone_vacation(&script.scripts) {
-            return Err("Turn off automatic replies before replacing the Sieve script with raw text.".into());
+            return Err("Turn off automatic replies before replacing the mail filter script.".into());
         }
         save_script_at(c, text, &script.scripts, &script.state).map(|_| ())
     })
@@ -763,7 +763,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 k.identities = ids;
                 k.ids_loaded = true;
             }
-            "composing" => {
+            "addresses" => {
                 let owner = claim_client(cache, c);
                 let ids = c.identities()?;
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -785,7 +785,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
     // a load for an account the pages are no longer for leaves their error line alone, and a
     // failed load of another account's page does not speak for this one
     if k.account != key { return; }
-    if matches!(tab, "account" | "composing" | "security") && k.owner != key { return; }
+    if matches!(tab, "account" | "addresses" | "composing" | "security") && k.owner != key { return; }
     if tab == "filters" && res.is_err() { k.filters_loaded = false; }
     k.error = res.err().unwrap_or_default();
 }
@@ -804,6 +804,7 @@ pub fn security_answered_empty(cache: &Shared) -> bool {
 /// Composing keep their own rows.
 pub fn offline_note(part: &str) -> Option<SettingRow> {
     let (label, desc) = match part {
+        "addresses" => ("Your addresses", "Sign in to edit sending addresses and their signatures."),
         "security" => ("Password & sign-in", "Your password, two-step sign-in and app passwords are kept on your mail server. Sign in to an account to change them."),
         "vacation" => ("Out of office", "The automatic reply is kept on your mail server. Sign in to an account to set it."),
         "filters" => ("Filters", "Sign in to see and change the filters for incoming mail."),
@@ -821,6 +822,8 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
 pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
     let mut out = vec![offline_note(part)?];
     if part == "security" {
+        out.push(row("section", "", "Two-step sign-in", "Sign in to manage verification codes for your account.", "", false));
+        out.push(row("section", "", "App passwords", "Sign in to create or remove passwords for other mail apps.", "", false));
         out.push(row("section", "", "API keys", "Keys for scripts and integrations that talk to the server directly.", "", false));
         out.push(row("value", "", "API keys", "They are created on your mail server. Sign in to an account to create and delete them.", "Needs a server", false));
         out.push(row("section", "", "Encryption at rest", "Encrypt the mail the server stores for you with your public key (S/MIME or PGP).", "", false));
@@ -868,17 +871,17 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("empty", "", "No filters yet", "Add a filter to act on incoming mail.", "filter", false));
             }
             if k.rules_locked {
-                out.push(row("value", "", "Edit these filters in Bulwark", "Bulwark would treat this script as edited by hand (unknown version or options, or a date it cannot read). The script below still works.", "", false));
+                out.push(row("value", "", "Edit the mail filter script", "These filters use options the rules editor does not recognise. The server still runs the script below.", "", false));
             } else if k.filters_loaded || k.demo || k.rule_editor.is_some() {
                 crate::rule_settings::rows(&k, &mut out);
             } else if !k.error.is_empty() {
                 out.push(row("button", "server.rule.reload", "Filters and folders", "Read the filters and available folders again.", "Retry", false));
             }
             if k.rule_editor.is_some() { return Some(out); }
-            out.push(row("section", "", "Script", "The Sieve script the server runs (advanced).", "", false));
+            out.push(row("section", "", "Script", "The mail filter script your server runs (advanced).", "", false));
             if let Some(script) = crate::vacation::target_script(&k.scripts) {
                 let label = if script["isActive"] == true { "Active script" } else { "Filters script" };
-                let name = script["name"].as_str().unwrap_or("Sieve");
+                let name = script["name"].as_str().unwrap_or("Mail filters");
                 out.push(row("value", "", &format!("{label}: {name}"), "", "", false));
             } else if k.error.is_empty() {
                 out.push(row("empty", "", "No active script", "Edit the script to write your own mail filters.", "doc", false));
@@ -966,15 +969,15 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     out.push(row("button", &format!("server.folder.delete:{id}"), "", "", "Delete", false));
                 }
                 let subscribed = m["isSubscribed"] != false;
-                out.push(row("button", &format!("folder.subscribe:{id}"), "Subscription", "", if subscribed { "Unsubscribe" } else { "Subscribe" }, false));
+                out.push(row("button", &format!("folder.subscribe:{id}"), "Folder subscription", "", if subscribed { "Unsubscribe" } else { "Subscribe" }, false));
                 let icon = icons.and_then(|v| v[id].as_str()).unwrap_or("Default icon");
                 out.push(row("button", &format!("folder.icon:{id}"), "Folder icon", "", icon, false));
                 let count = counts.and_then(|v| v[id].as_str())
                     .and_then(crate::folders::CountMode::parse).map_or("Default", |mode| mode.label());
-                out.push(row("button", &format!("folder.counter:{id}"), "Counter", "", count, false));
+                out.push(row("button", &format!("folder.counter:{id}"), "Folder message count", "", count, false));
             }
         }
-        "account" | "composing" if !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
+        "account" | "addresses" if !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
             if tab == "account" { out.extend(quota); }
             let list = ordered_identities(&k);
             let edit_label = |id: &str| -> &str {
@@ -982,7 +985,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 else if k.confirm_delete == format!("identedit:{id}") { "Click again to discard what you typed" }
                 else { "Edit" }
             };
-            if tab == "account" && (k.ids_loaded || !k.identities.is_empty()) {
+            if tab == "addresses" && (k.ids_loaded || !k.identities.is_empty()) {
                 // Bulwark's identity manager: the first is the primary (default) sender
                 out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
                 if list.is_empty() { out.push(row("value", "", "No addresses yet", "", "", false)); }
@@ -1429,7 +1432,7 @@ type EditJob = Box<dyn FnOnce(&Client) -> Result<(), String> + Send>;
 
 fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
     use crate::vacation as vac;
-    out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away. Shared with Bulwark.", "", false));
+    out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away.", "", false));
     // another account's reply is never shown (an edit would write it to this one)
     // still being read; a failed read says so above and is never "Loading…" for good
     let Some(v) = k.vacation.as_ref().filter(|_| vac_current(k)) else {
@@ -1480,9 +1483,7 @@ fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
             else { "Not saved yet: press Save forwarding." };
         out.push(row("text", "server.vacation.forwardTo", "Forward to", hint, &k.fwd_to, false));
         out.push(row("button", "server.vacation.forwardSave", "", "", "Save forwarding", false));
-        if k.fwd_enabled {
-            out.push(row("toggle", "server.vacation.forwardKeep", "Keep in inbox", "Keep a copy here as well as forwarding it.", "", k.fwd_keep));
-        }
+        out.push(row("toggle", "server.vacation.forwardKeep", "Keep in inbox", "Keep a copy here as well as forwarding it.", "", k.fwd_keep));
     }
     out
 }
@@ -1980,10 +1981,14 @@ mod tests {
         assert!(rows("account", &cache_with(vec![], vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
         let q = vec![json!({"resourceType": "octets", "used": 1, "hardLimit": 2})];
         assert!(rows("composing", &cache_with(q.clone(), vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
-        // with identities the storage lines come first, then the identities
+        // The account page keeps storage and the address page shows identities.
         let ids = vec![json!({"id": "i1", "email": "ann@example.test", "name": "Ann"})];
-        let r = rows("account", &cache_with(q, ids), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let cache = cache_with(q, ids);
+        let r = rows("account", &cache, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         assert_eq!(r[0].kind.as_str(), "meter");
+        assert!(r.iter().all(|x| x.kind != "identity"));
+        let r = rows("addresses", &cache, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        assert!(r.iter().all(|x| x.kind != "meter"));
         assert!(r.iter().any(|x| x.label.as_str() == "Ann" && x.desc.as_str().starts_with("ann@example.test")));
     }
 
@@ -2019,7 +2024,7 @@ mod tests {
 
     #[test]
     fn the_identity_list_puts_the_login_first_and_guards_the_primary() {
-        let r = rows("account", &identities_page(), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let r = rows("addresses", &identities_page(), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         let ids: Vec<&SettingRow> = r.iter().filter(|x| x.kind.as_str() == "identity").collect();
         // one row per address, the login's own first
         assert_eq!(ids.iter().map(|x| x.key.as_str()).collect::<Vec<_>>(), ["server.ident.edit:ann", "server.ident.edit:team", "server.ident.edit:alias"]);
@@ -2041,7 +2046,7 @@ mod tests {
         let c = identities_page();
         assert!(button("server.ident.delete:alias", &c).is_some());
         assert_eq!(c.lock().unwrap_or_else(|e| e.into_inner()).confirm_delete, "ident:alias");
-        let again = rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let again = rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         assert!(again.iter().any(|x| x.key.as_str() == "server.ident.edit:alias" && x.options.iter().any(|f| f == IDENT_ARMED)));
     }
 
@@ -2056,13 +2061,13 @@ mod tests {
         assert!(button("server.ident.save", &c).is_some());
         let err = c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().error.clone();
         assert!(err.contains("valid email address") && err.contains("nope"), "{err}");
-        assert!(rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.label.as_str() == "Not saved"));
+        assert!(rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.label.as_str() == "Not saved"));
         // typing clears the error; one click on another identity does not throw the input away
         edit("server.ident.f.email", &json!("new@example.test"), &c);
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().error.is_empty());
         button("server.ident.edit:alias", &c);
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().id.is_empty(), "the first click only asks");
-        assert!(rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.key.as_str() == "server.ident.edit:alias" && x.text.as_str() == "Click again to discard what you typed"));
+        assert!(rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.key.as_str() == "server.ident.edit:alias" && x.text.as_str() == "Click again to discard what you typed"));
         button("server.ident.edit:alias", &c);
         let k = c.lock().unwrap_or_else(|e| e.into_inner());
         let x = k.id_form.as_ref().unwrap();
@@ -2082,7 +2087,7 @@ mod tests {
         edit("server.ident.f.email", &json!("other@example.test"), &c);
         assert_eq!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().f.email, "new@example.test");
         assert!(button("server.ident.cancel", &c).is_none() && button("server.ident.edit:alias", &c).is_none() && button("server.ident.delete:alias", &c).is_none());
-        let r = rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let r = rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         assert!(r.iter().any(|x| x.label.as_str() == "Saving…"));
         assert!(!r.iter().any(|x| x.key.starts_with("server.ident.f.") || x.key.as_str() == "server.ident.save" || x.key.starts_with("server.ident.delete:")));
         // an answer for another account's page changes nothing here
@@ -2115,7 +2120,7 @@ mod tests {
     fn a_delete_waits_too_and_a_missing_may_delete_is_kept() {
         let c = identities_page();
         c.lock().unwrap_or_else(|e| e.into_inner()).identities.push(json!({"id": "nokey", "email": "old@example.test", "name": ""}));
-        let r = rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let r = rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         // no mayDelete is no: its menu has no Delete
         assert!(r.iter().any(|x| x.key.as_str() == "server.ident.edit:nokey" && !x.options.iter().any(|f| f == IDENT_DELETE)));
         // refused before anything is sent
@@ -2125,7 +2130,7 @@ mod tests {
         button("server.ident.delete:alias", &c);
         assert!(button("server.ident.delete:alias", &c).is_some());
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_busy);
-        assert!(rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.label.as_str() == "Deleting…"));
+        assert!(rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.label.as_str() == "Deleting…"));
         let g = c.lock().unwrap_or_else(|e| e.into_inner()).id_gen;
         identity_done(&mut c.lock().unwrap_or_else(|e| e.into_inner()), "A", g, &Ok(()), false, Some("alias"));
         assert!(!c.lock().unwrap_or_else(|e| e.into_inner()).id_busy && !c.lock().unwrap_or_else(|e| e.into_inner()).id_deleting);
@@ -2133,7 +2138,7 @@ mod tests {
         button("server.ident.edit:team", &c);
         button("server.ident.delete:alias", &c);
         button("server.ident.delete:alias", &c);
-        let r = rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let r = rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         assert!(r.iter().any(|x| x.label.as_str() == "Deleting…") && !r.iter().any(|x| x.label.as_str() == "Saving…"));
     }
 
@@ -2207,7 +2212,7 @@ mod tests {
         edit("server.ident.f.html", &json!(true), &c);
         let sig = c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().f.signature.clone();
         assert!(sig.contains('<') && sig.contains("Sales"), "{sig}");
-        let r = rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        let r = rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         assert!(r.iter().any(|x| x.key.as_str() == "server.ident.f.sig" && x.label.as_str() == "Signature (HTML)"));
         assert!(r.iter().any(|x| x.label.as_str() == "Plain-text version" && x.desc.as_str().contains("Sales")));
         edit("server.ident.f.html", &json!(false), &c);
@@ -2230,7 +2235,7 @@ mod tests {
         assert_eq!((k.owner.as_str(), k.owner_key.as_str()), ("B", "account:B\nmail"));
         drop(k);
         // nothing of A's shows for B while B's list loads
-        assert!(rows("account", &c, &crate::settings::Settings::with_prefs(Default::default())).is_none());
+        assert!(rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).is_none());
         assert!(rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).is_none());
     }
 

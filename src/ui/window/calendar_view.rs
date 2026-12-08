@@ -286,7 +286,7 @@ impl Shell {
 
     /// The rail's Calendar.
     pub(super) fn open_calendar(&mut self) {
-        self.leave_settings();
+        let notice = self.leave_settings_notice();
         self.view = RailItem::Calendar;
         self.status.clear();
         if self.cal.page.is_none() { self.cal.page = Some(self.cal_new_page()); }
@@ -294,6 +294,7 @@ impl Shell {
         // the calendar settings may have changed while away (Settings is a view of its own)
         self.cal_sync();
         if let Some(p) = self.cal.page.as_mut() { p.unpeek(); }
+        if let Some(notice) = notice { self.status = notice; }
         self.focus.focus(Fid::Calendar);
     }
 

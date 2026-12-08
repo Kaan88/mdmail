@@ -688,8 +688,14 @@ impl Shell {
                 let text = if kids { "Its subfolders go too.\nMessages only in them move to Trash." } else { "Messages only in it move to Trash." };
                 (format!("Delete the folder \u{201c}{}\u{201d}?", folder(id)), text.into(), "Delete")
             }
-            Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))),
-                "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete"),
+            Ask::TagDelete(id) => {
+                let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
+                let defs = crate::tags::defs_for(&login);
+                let path = defs.iter().find(|tag| tag.id == *id)
+                    .map_or_else(|| id.clone(), |tag| crate::tags::full_path(&defs, tag));
+                (format!("Delete the tag “{path}”?"),
+                    "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete")
+            }
             Ask::MergeContacts { sets } => (
                 if sets.len() == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {} sets of duplicate contacts?", sets.len()) },
                 "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
@@ -1642,8 +1648,18 @@ mod careful_tests {
 
     #[test]
     fn deleting_a_tag_explains_that_keywords_remain() {
-        let sh = Shell::new(true);
-        let (_, text, _) = sh.ask_words(&Ask::TagDelete("work".into()));
+        let _scope = crate::settings::CacheScope::new();
+        let mut sh = Shell::new(true);
+        let login = "tag-delete-test";
+        let mut defs = vec![];
+        crate::tags::add_path(&mut defs, "Work", "blue").unwrap();
+        let id = crate::tags::add_path(&mut defs, "Work/Clients", "blue").unwrap();
+        crate::tags::save_for(login, &defs);
+        let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
+        page.login = Some(login.into());
+        sh.settings_page = Some(page);
+        let (title, text, _) = sh.ask_words(&Ask::TagDelete(id));
+        assert_eq!(title, "Delete the tag “Work / Clients”?");
         assert!(text.contains("No message is changed on the server."));
         assert!(text.contains("If you create a tag with the same name later, messages that still carry it will show it again."));
     }

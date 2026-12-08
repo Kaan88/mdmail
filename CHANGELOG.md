@@ -7,6 +7,12 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Settings search finds headings, earlier names and controls on pages you have never opened, including app passwords and two-step sign-in.
+- Dependent settings stay under their parent and explain when they are available. Turning a parent on or off keeps the rows in place.
+- Settings groups account, app, mail and maintenance pages by what they control. Scope chips identify account, device and synced settings. Existing page links and names still resolve.
+- Settings uses clearer labels and consistent spelling. Each tag takes one row, with its full path, colour menu and delete action.
+- Settings shows the scope of each control on mixed pages, including preferences synced through Inbox or Files. Switching accounts from Settings reopens the same page. System notification settings leave in-app controls available, and calendar hours and forwarding options stay editable where they still apply.
+
 - Calendar, Contacts, Files, Admin and the notification centre now use the shared hover and press animations. Their scrollbars and the reader’s scrollbar support dragging, track paging and Escape to cancel. Dragging to the end of Calendar’s Agenda loads more dates when Free scrolling is enabled.
 - Settings commit changes in three ways only: toggles, choices and buttons apply at once; a one-line text applies when you leave it or press Enter; rows in a section with its own Save (AI Assistant, out of office, an address being edited, a new tag, calendar, address book, folder or masked address, a multi-line editor) wait for that Save. A wrong value in a field (retention days, the sub-address delimiter, a tag name) now shows an error under the field and keeps what you typed, instead of a passing message that put the old value back; retention days outside 0 to 3650 are refused instead of quietly capped. The multi-line editor inside a saved section says Done instead of Apply to draft.
 - Design tokens, rest: the mail list, folder menu, reader, composer, notification centre, shortcuts and risky-action panels, empty and loading states now take their colours, type sizes, corner radii and button heights from the shared token module, and the lint test covers them. No visible change: the screens are pixel-identical in light and dark. Only names changed (star colour, warning fill, scrim, white-on-colour ink, the 28 px and 32 px buttons).

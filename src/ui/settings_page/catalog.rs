@@ -1,0 +1,364 @@
+//! Settings search uses row descriptions and destinations, without opening pages or reading
+//! their live data. Lists of user-created objects are represented by the controls that manage them.
+
+use crate::{settings::{self, Settings}, ui_types::SettingRow};
+use std::sync::OnceLock;
+
+struct PageEntry {
+    id: &'static str,
+    rows: Vec<SettingRow>,
+}
+
+fn index() -> &'static [PageEntry] {
+    static INDEX: OnceLock<Vec<PageEntry>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let prefs = Settings::with_prefs(Default::default());
+        settings::PAGES.iter().map(|page| {
+            PageEntry { id: page.id, rows: prefs.index_rows(page) }
+        }).collect()
+    })
+}
+
+// These headings are also destinations for fields that require a live account, a capability,
+// or an open editor. Keep the field aliases here so search can route before any of them are drawn.
+fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
+    match page {
+        "account" => &[
+            ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts"),
+            ("Account", "storage usage quota"),
+            ("All mail", "All mail view All mail folder selection Show Hide Include Exclude Use defaults"),
+        ],
+        "addresses" => &[
+            ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version"),
+            ("My other addresses", "personal addresses new address remove address"),
+        ],
+        "privacy" => &[
+            ("Change password", "current password new password confirm new password verification code"),
+            ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key setup link copy link"),
+            ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
+            ("API keys", "key name expires allowed IPs create API key revoke"),
+            ("Encryption at rest", "encryption algorithm encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
+            ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption"),
+            ("Masked addresses", "edit copy enable disable delete masked address description save description"),
+            ("Create masked address", "new masked address website (optional) description (optional) refresh"),
+        ],
+        "rules" => &[
+            ("Out of office", "vacation automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
+            ("Message", "subject message HTML unsaved message save message discard edits"),
+            ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
+            ("Filters", "rules new filter add filter edit filter reload retry apply filter to matching messages cancel preview add condition remove condition add action remove action move up move down check inbox delete filter"),
+            ("Script", "Sieve active script edit the mail filter script"),
+            ("Filter options", "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter"),
+        ],
+        "folders" => &[
+            ("Email tags", "new tag tag name rename tag colour color delete tag"),
+            ("Your folders", "new folder create rename delete folder folder subscription counter folder message count folder icon"),
+            ("Standard folder roles", "inbox drafts sent trash archive spam junk"),
+        ],
+        "retention" => &[("Recover deleted items", "restore recoverable messages deleted mail")],
+        "calendar" => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
+        "contacts" => &[("Address books", "new address book create address book name default address book set as default delete address book")],
+        "ai" => &[
+            ("Connections", "show save API key test connection base URL endpoint local Claude connections menu"),
+            ("Assistant memory", "memory & history saved note delete note"),
+            ("Chat history", "view transcript saved chat"),
+        ],
+        _ => &[],
+    }
+}
+
+fn contains(text: &str, q: &str) -> bool { text.to_lowercase().contains(q) }
+
+pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
+    if id == "privacy" && q == "privacy" { return false; }
+    contains(label, q)
+        || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
+            page.aliases.iter().any(|alias| contains(&alias.replace('_', " "), q))
+        }))
+        || (q.len() > 1 && match id {
+            "account" => contains("Account & addresses", q),
+            "privacy" => contains("Privacy & security; Password & sign-in", q),
+            "rules" => contains("Filters & out of office", q),
+            "sync" | "backup" => contains("About & backup; Backup & reset", q),
+            _ => false,
+        })
+}
+
+pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
+    [&row.label, &row.desc].into_iter().chain(&row.options)
+        .chain(matches!(row.kind.as_str(), "button" | "value").then_some(&row.text))
+        .any(|text| contains(text, q))
+        || row_aliases(&row.key).iter().any(|alias| contains(alias, q))
+}
+
+fn row_aliases(key: &str) -> &'static [&'static str] {
+    match key {
+        "theme" => &["Light or dark"],
+        crate::trust::POLICY_KEY => &["Privacy", "Privacy & security"],
+        "hoverActionsMode" => &["Hover and swipe actions", "Message row hover actions"],
+        "notificationSoundChoice" => &["Tone"],
+        "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
+        "filenameSpaceReplacement" => &["Spaces"],
+        "ai.effort" => &["Effort"],
+        "senderFavicons" => &["Sender pictures from the web"],
+        "showAvatarsInJunk" => &["Show avatars in Spam"],
+        "tintListRowsByTag" => &["Tint list rows by tag color"],
+        "calendarTintedEvents" => &["Light event colors"],
+        "calendarDayEndHour" => &["Visible hours"],
+        "admin.key" => &["Stalwart admin key", "admin access token"],
+        key if super::ai::key_test(key).is_some() => &["Test connection"],
+        key if matches!(super::ai::conn_field(key), Some((_, "base"))) => &["Base URL", "Endpoint"],
+        key if key.starts_with("folder.subscribe:") => &["Subscription"],
+        key if key.starts_with("folder.counter:") => &["Counter"],
+        _ => &[],
+    }
+}
+
+pub(super) fn page_has_rows(id: &str, q: &str, store: bool) -> bool {
+    sections(id, q).next().is_some() || index().iter().find(|page| page.id == id).is_some_and(|page| page.rows.iter().any(|row| {
+        (store || !(row.key == "admin.key" || row.label == "Stalwart admin" || row.key.starts_with("deviceSync.")))
+            && row_hit(row, q)
+    }))
+}
+
+pub(super) fn sections<'a>(id: &str, q: &'a str) -> impl Iterator<Item = &'static str> + 'a {
+    extra(id).iter().filter(move |(heading, terms)| contains(heading, q) || contains(terms, q))
+        .map(|&(heading, _)| heading)
+}
+
+// The reason doubles as enabled help, so switching a parent does not change row height.
+pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
+    use crate::notify::{DEVICE_KEY, PREVIEW_KEY, TONE_KEY};
+    Some(match key {
+        "desktop.startMinimized" => ("desktop.startAtLogin", "Available when the app starts at sign-in."),
+        "calendarDayEndHour" => ("calendarLimitHours", "Available when Limit visible hours is on."),
+        "showTasksOnCalendar" => ("enableCalendarTasks", "Available when Tasks is on."),
+        "signaturePosition" => ("signatureReplyForwardEnabled", "Available when signatures on replies and forwards are on."),
+        "signatureSeparatorEnabled" => ("signature", "Available when signatures are on."),
+        "replyIdentityMatch" => ("autoSelectReplyIdentity", "Available when you reply from the receiving address."),
+        "unifiedCrossAccount" | "tintListRowsByAccount" | "all-mail:all:" => ("enableUnifiedMailbox", "Available when Unified mailbox is on."),
+        key if key.starts_with("all-mail:") => ("all-mail:all:", "Available when All mail view is shown."),
+        "unreadBadgeAllAccounts" => ("faviconUnreadBadge", "Available when the taskbar unread count is on."),
+        "emailNotificationSound" | "pushNotifyInboxOnly" => ("emailNotificationsEnabled", "Available when mail notifications are on."),
+        "calendarNotificationSound" => ("calendarNotificationsEnabled", "Available when event notifications are on."),
+        TONE_KEY | PREVIEW_KEY => (DEVICE_KEY, "Available when system notifications are on."),
+        "mvUnreadSectionSize" => ("mvInboxType", "Available when Inbox type is Unread first."),
+        "hoverActionsCorner" => ("hoverActionsMode", "Available when actions float in a corner."),
+        "accentCustom" => ("accent", "Available when you choose a custom accent colour."),
+        key if key.starts_with("deviceSync.") && !matches!(key, "deviceSync.enabled" | "deviceSync.status") =>
+            ("deviceSync.enabled", "Available when Sync between devices is on."),
+        _ => return None,
+    })
+}
+
+pub(super) fn parent_off(rows: &[SettingRow], parent: &str) -> bool {
+    let on = |key| rows.iter().find(|row| row.key == key).is_none_or(|row| row.on);
+    if parent == "signature" { return !on("signatureNewMailEnabled") && !on("signatureReplyForwardEnabled"); }
+    let Some(row) = rows.iter().find(|row| row.key == parent) else { return false };
+    let enabled = match parent {
+        "mvInboxType" | "hoverActionsMode" => row.index == 1,
+        "all-mail:all:" => row.text == "Hide",
+        "accent" => row.options.get(row.index as usize).is_some_and(|label| label == "Custom colour"),
+        _ => row.on,
+    };
+    !enabled || dependency(parent).is_some_and(|(ancestor, _)| parent_off(rows, ancestor))
+}
+
+pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
+    let fixed = match key {
+        "all-mail:all:" => Some(("account", "All mail view")),
+        "externalContentPolicy" => Some(("reading", "Remote content")),
+        "trustedSenders" | "trustedSendersText" => Some(("reading", "Trusted senders")),
+        "recover-deleted-items" => Some(("retention", "Recover deleted items")),
+        _ => None,
+    };
+    if let Some((page, label)) = fixed { return Some((page, label.into())); }
+    if key.is_empty() { return None; }
+    index().iter().find_map(|page| {
+        page.rows.iter().find(|row| row.key == key).map(|row| (page.id, row.label.clone()))
+    })
+}
+
+pub(super) fn account_page(id: &str) -> bool { matches!(id, "addresses" | "privacy" | "folders" | "rules") }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
+
+impl Scope {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Device => "This device",
+            Self::Synced => "Synced",
+            Self::Account => "This account",
+            Self::SyncedAccount => "Synced for this account",
+        }
+    }
+}
+
+pub(super) struct Scopes<'a> {
+    prefs: &'a Settings,
+    inbox: bool,
+    multiple_accounts: bool,
+}
+
+impl<'a> Scopes<'a> {
+    pub(super) fn new(prefs: &'a Settings, inbox_supported: bool, multiple_accounts: bool) -> Self {
+        let inbox = inbox_supported && !prefs.bool(crate::settings_sync::DISABLED_KEY, false)
+            && !prefs.bool(crate::settings_sync::FILES_MIGRATED, false);
+        Self { prefs, inbox, multiple_accounts }
+    }
+
+    fn files(&self, section: &str) -> bool {
+        self.prefs.bool(crate::device_sync::ENABLED, false)
+            && !self.prefs.bool(&format!("deviceSync.only.{section}"), false)
+    }
+
+    fn preference(&self, key: &str) -> bool {
+        crate::device_sync::preference_section(key).is_some_and(|section| self.files(section))
+            || (self.inbox && crate::settings_sync::inbox_syncs(key, self.multiple_accounts))
+    }
+
+    pub(super) fn row(&self, row: &SettingRow) -> Option<Scope> {
+        use Scope::*;
+        let key = row.key.as_str();
+        if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details")
+            || matches!(key, "settings.account" | super::ai::TAB) || key.starts_with(super::ai::SELECT) {
+            return None;
+        }
+        let (pref, account) = match key {
+            crate::trustbook::TEXT_KEY => return Some(Account),
+            "all-mail:all:" => (crate::shared_mail::ALL_VIEW, false),
+            key if key.starts_with("all-mail:") => (crate::shared_mail::ALL_FOLDERS, true),
+            key if key.starts_with("tag.") => ("emailKeywords", true),
+            key if key.starts_with("other-address.") => ("myOtherAddresses", true),
+            key if key.starts_with("folder.icon:") => ("folderIcons", true),
+            key if key.starts_with("folder.counter:") => ("folderCountModes", true),
+            key if key.starts_with("server.") || key.starts_with("folder.") || row.kind == "rule" => return Some(Account),
+            key if key.starts_with("files:") => ("filesSettings", false),
+            key if key.starts_with("workday:") => ("calendarWorkingDays", false),
+            key if key.starts_with("hoverAction:") => ("hoverActions", false),
+            key if key.starts_with("memory.") || key.starts_with("chat.") =>
+                return Some(if self.files("history") { SyncedAccount } else { Account }),
+            "spam.showClean" => return Some(if self.files("preferences") { Synced } else { Device }),
+            key if key.starts_with("ai.") => {
+                let section = match super::ai::conn_field(key) {
+                    Some((_, "path")) => return Some(Device),
+                    Some((_, "key")) => "keys",
+                    _ => "assistant",
+                };
+                return Some(if self.files(section) { Synced } else { Device });
+            }
+            _ => (key, false),
+        };
+        Some(match (self.preference(pref), account) {
+            (true, true) => SyncedAccount,
+            (true, false) => Synced,
+            (false, true) => Account,
+            (false, false) => Device,
+        })
+    }
+
+    /// Use a single scope only when the controls agree. Otherwise each row carries its own label.
+    pub(super) fn page(&self, id: &str, rows: &[SettingRow], email: &str) -> (String, bool) {
+        let mut scopes = rows.iter().filter_map(|row| self.row(row));
+        let first = scopes.next().unwrap_or(if account_page(id) { Scope::Account } else { Scope::Device });
+        if scopes.any(|scope| scope != first) {
+            return (if !email.is_empty() && account_page(id) { format!("Mixed scope · {email}") }
+                else { "Mixed scope".into() }, true);
+        }
+        let label = match first {
+            Scope::Account if !email.is_empty() => format!("Account: {email}"),
+            Scope::SyncedAccount if !email.is_empty() => format!("Synced · {email}"),
+            _ => first.label().into(),
+        };
+        (label, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preference_scopes_follow_the_sync_engine_for_every_indexed_key() {
+        for &(paused, _) in crate::device_sync::SECTIONS {
+            let mut prefs = Settings::with_prefs(Default::default());
+            prefs.prefs.insert(crate::device_sync::ENABLED.into(), serde_json::json!(true));
+            prefs.prefs.insert(format!("deviceSync.only.{paused}"), serde_json::json!(true));
+            let scopes = Scopes::new(&prefs, false, true);
+            for page in index() {
+                for row in &page.rows {
+                    // The plain preference keys go directly through the engine. Composite and
+                    // server-backed rows are covered by their own assertions below.
+                    if row.key.is_empty() || row.key.contains(['.', ':']) || row.kind == "button" {
+                        continue;
+                    }
+                    let Some(scope) = scopes.row(row) else { continue };
+                    let section = crate::device_sync::preference_section(&row.key);
+                    let expected = if section.is_some_and(|section| section != paused) { Scope::Synced } else { Scope::Device };
+                    assert_eq!(scope, expected, "{} / {} with {paused} paused", page.id, row.key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn actions_do_not_claim_a_scope_or_make_a_page_mixed() {
+        let prefs = Settings::with_prefs(Default::default());
+        let scopes = Scopes::new(&prefs, true, false);
+        for key in ["a11y.reset", "backup.import", "backup.reset", "contacts.import", "contacts.export"] {
+            let action = SettingRow { key: key.into(), kind: "button".into(), ..SettingRow::default() };
+            assert_eq!(scopes.row(&action), None, "{key}");
+            let toggle = SettingRow { key: "emailNotificationsEnabled".into(), kind: "toggle".into(), ..SettingRow::default() };
+            assert_eq!(scopes.page("notifications", &[toggle, action], ""), ("Synced".into(), false));
+        }
+    }
+
+    #[test]
+    fn scopes_distinguish_inbox_sync_files_sync_and_server_rows() {
+        let prefs = |object: serde_json::Value| Settings::with_prefs(object.as_object().unwrap().clone());
+        let row = |key: &str| SettingRow { key: key.into(), kind: "toggle".into(), ..SettingRow::default() };
+        let empty = prefs(serde_json::json!({}));
+        let inbox = Scopes::new(&empty, true, false);
+        assert_eq!(inbox.row(&row("markAsReadDelay")), Some(Scope::Synced));
+        assert_eq!(inbox.row(&row("emailNotificationsEnabled")), Some(Scope::Synced));
+        assert_eq!(inbox.row(&row(crate::trust::TRUSTED_KEY)), Some(Scope::Device));
+        assert_eq!(inbox.row(&row(crate::trustbook::TEXT_KEY)), Some(Scope::Account));
+        assert_eq!(Scopes::new(&empty, true, true).row(&row("enableUnifiedMailbox")), Some(Scope::Device));
+        for blocked in [serde_json::json!({"settingsSyncDisabled": true}), serde_json::json!({"deviceSync.migrated": true})] {
+            assert_eq!(Scopes::new(&prefs(blocked), true, false).row(&row("markAsReadDelay")), Some(Scope::Device));
+        }
+        let file_prefs = prefs(serde_json::json!({"deviceSync.enabled": true, "deviceSync.only.calendar": true}));
+        let files = Scopes::new(&file_prefs, false, false);
+        assert_eq!(files.row(&row("markAsReadDelay")), Some(Scope::Synced));
+        assert_eq!(files.row(&row("calendarLimitHours")), Some(Scope::Device));
+        assert_eq!(files.row(&row("showWeekNumbers")), Some(Scope::Synced));
+        assert_eq!(files.row(&row("workday:1")), Some(Scope::Device));
+        assert_eq!(files.row(&row("trustedSenders")), Some(Scope::Synced));
+        let rows = [row(crate::notify::DEVICE_KEY), row("emailNotificationsEnabled")];
+        assert_eq!(inbox.page("notifications", &rows, ""), ("Mixed scope".into(), true));
+        assert_eq!(inbox.page("privacy", &[row("server.sec.app.create")], "ann@example.test"),
+            ("Account: ann@example.test".into(), false));
+    }
+
+    #[test]
+    fn settings_copy_uses_plain_platform_neutral_wording() {
+        let mut copy = Vec::new();
+        for page in index() {
+            copy.push((page.id, super::super::subtitle(page.id)));
+            for row in &page.rows {
+                assert!(!["Tone", "Spaces", "Counter", "Subscription", "Effort"].contains(&row.label.as_str()),
+                    "{}: vague label {}", page.id, row.label);
+                copy.extend([row.label.as_str(), &row.desc, &row.text].into_iter()
+                    .chain(row.options.iter().map(String::as_str)).map(|text| (page.id, text)));
+            }
+        }
+        for (page, text) in copy {
+            let text = text.replace("Windows 11", "").replace("Windows Default apps", "").replace("Open Windows settings", "").replace("Windows Credential Manager", "").replace("Windows spell checker", "");
+            let words: Vec<_> = text.split(|c: char| !c.is_alphanumeric()).collect();
+            assert!(!words.iter().any(|w| ["PC", "Windows", "Bulwark"].iter().any(|bad| w.eq_ignore_ascii_case(bad))),
+                "{page}: {text}");
+            assert!(!text.to_lowercase().contains(concat!("not built", " yet")), "{page}: {text}");
+        }
+    }
+}

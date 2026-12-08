@@ -180,6 +180,11 @@ pub(crate) fn preference_names() -> impl Iterator<Item = &'static str> {
     kinds().keys().map(String::as_str).chain(DENY.iter().copied())
 }
 
+/// Whether this preference can travel through Inbox sync for this account list.
+pub(crate) fn inbox_syncs(key: &str, multiple_accounts: bool) -> bool {
+    is_synced(key) && publishable(key, multiple_accounts)
+}
+
 pub(crate) fn is_preference(key: &str) -> bool { is_synced(key) || DENY.contains(&key) }
 
 fn same_number(a: &Value, b: &Value) -> bool { matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if x == y) }

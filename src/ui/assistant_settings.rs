@@ -221,6 +221,13 @@ fn summary(c: &Connection, show_address: bool) -> String {
 
 pub(super) fn connection_caption(c: &Connection) -> String { summary(c, false) }
 
+pub(crate) fn index_rows() -> Vec<SettingRow> {
+    let mut settings = Settings::default();
+    settings.connections = [Kind::OpenAi, Kind::Anthropic, Kind::Claude].into_iter()
+        .map(|kind| Connection::new(kind.id(), kind)).collect();
+    rows(&settings, &View { all: true, ..View::default() })
+}
+
 pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     let mut rows = Vec::new();
     if !view.all {
@@ -246,7 +253,7 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     }
     if view.all || view.tab == Tab::Memory {
         rows.push(row("section", "", "Memory", "", ""));
-        rows.push(toggle("ai.memory", "Remember notes for later chats", "Notes are stored on this PC for the active account.", s.memory));
+        rows.push(toggle("ai.memory", "Remember notes for later chats", "Notes are stored on this device for the active account.", s.memory));
     }
     rows
 }
@@ -313,7 +320,7 @@ fn assistant_rows(s: &Settings) -> Vec<SettingRow> {
     vec![
         row("section", "", "Assistant", "", ""),
         lines("ai.instructions", "Instructions for the assistant", "Added to every request. Include your tone, sign-off, language and anything the assistant should know.", &s.instructions),
-        choice("ai.effort", "Effort", "How long supported Claude models may think before answering.", &["Model default", "Low", "Medium", "High", "Max"], EFFORT.iter().position(|e| *e == s.effort).unwrap_or(0)),
+        choice("ai.effort", "Thinking effort", "How long supported Claude models may think before answering.", &["Model default", "Low", "Medium", "High", "Max"], EFFORT.iter().position(|e| *e == s.effort).unwrap_or(0)),
         row("text", "ai.translateTo", "Translate to", "Default language for translation.", &s.translate_to),
         toggle("ai.lookups", "Let the assistant look things up", "Includes mail, calendar and contacts.", s.lookups),
         choice("ai.actions", "Actions", "Sending and deleting always ask for approval.", &["Off", "Ask first", "Automatic"], ACTIONS.iter().position(|a| *a == s.actions).unwrap_or(1)),

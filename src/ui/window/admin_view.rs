@@ -87,8 +87,11 @@ impl Shell {
     /// The rail's Admin.
     pub(super) fn open_admin(&mut self, cx: &mut Cx<'_, Msg>) {
         // leaving Settings reads the key again: it may have just been removed there
-        self.leave_settings();
-        if !self.admin_on() { return; }
+        let notice = self.leave_settings_notice();
+        if !self.admin_on() {
+            if let Some(notice) = notice { self.status = notice; }
+            return;
+        }
         self.set_view(cx, RailItem::Admin);
         self.search.clear();
         self.status.clear();
@@ -99,6 +102,7 @@ impl Shell {
             self.admin.page = Some(p);
             self.admin_load();
         }
+        if let Some(notice) = notice { self.status = notice; }
         self.focus.focus(Fid::Admin);
     }
 

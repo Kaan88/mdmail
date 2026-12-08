@@ -30,7 +30,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     keys_locked: false,
 });
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Status {
     pub(crate) note: String,
     pub(crate) devices: Vec<(String, i64)>,

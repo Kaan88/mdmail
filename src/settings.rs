@@ -244,7 +244,7 @@ pub(crate) fn retry_save() -> Result<(), String> {
 
 /// What the window says when a write failed (the one wording, for the notice and the tests).
 pub(crate) fn write_failure_notice(error: &str) -> String {
-    format!("Could not save your settings: {error}. They apply until you quit. Choose Save settings again under About & backup to retry.")
+    format!("Could not save your settings: {error}. They apply until you quit. Choose Save settings again under About & updates to retry.")
 }
 
 /// The keys whose value differs between two sets of prefs (set, changed or removed), sorted.
@@ -515,7 +515,7 @@ pub const ACCENT_KEY: &str = "accent";
 pub const ACCENT_CUSTOM_KEY: &str = "accentCustom";
 /// The accent choices: the value saved and the label. The swatches are the mockups' (settings-appearance).
 pub const ACCENTS: [(&str, &str); 10] = [
-    ("theme", "Default (brand)"), ("system", "Windows accent"), ("#0f6cbd", "Blue"), ("#0f7b5f", "Green"), ("#7a3fbf", "Purple"),
+    ("theme", "Default (brand)"), ("system", "System accent"), ("#0f6cbd", "Blue"), ("#0f7b5f", "Green"), ("#7a3fbf", "Purple"),
     ("#c42b1c", "Red"), ("#c8590a", "Orange"), ("#a0287a", "Magenta"), ("#4a5560", "Slate"), ("custom", "Custom colour"),
 ];
 const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6, "Soft"), (8, "Default"), (10, "Round"), (12, "Rounder"), (16, "Roundest")];
@@ -610,9 +610,16 @@ pub const TAG_NEW_CREATE: &str = "tag.new.create";
 
 /// Settings that Bulwark shows on two pages: the one page mdmail shows each on (the schema row on
 /// any other page is left out; the home page builds or borrows it, see `Settings::arrange`).
-pub const HOME: [(&str, &str); 6] = [
-    ("fontSize", "appearance"), ("plainTextFont", "reading"), ("sendConfirmation", "composing"),
-    ("confirmDelete", "message_list"), ("confirmArchive", "message_list"), ("mailViewMode", "reading"),
+pub const HOME: &[(&str, &str)] = &[
+    ("fontSize", "appearance"), ("mailTextScale", "appearance"), ("plainTextFont", "reading"),
+    ("sendConfirmation", "composing"), ("mailViewMode", "reading"), ("toastDuration", "notifications"),
+    ("showRowActionButton", "message_list"), ("unreadCountStyle", "message_list"),
+    ("autoSelectReplyIdentity", "addresses"), ("replyIdentityMatch", "addresses"),
+    ("signaturePosition", "addresses"), ("signatureNewMailEnabled", "addresses"),
+    ("signatureReplyForwardEnabled", "addresses"), ("signatureSeparatorEnabled", "addresses"),
+    ("deleteAction", "retention"), ("archiveMode", "retention"), ("confirmDelete", "retention"),
+    ("confirmArchive", "retention"), ("confirmBulkDelete", "retention"), ("permanentlyDeleteJunk", "retention"),
+    ("retentionTrashDays", "retention"), ("retentionJunkDays", "retention"),
 ];
 
 fn home_elsewhere(key: &str, tab: &str) -> bool { HOME.iter().any(|(k, h)| *k == key && *h != tab) }
@@ -693,26 +700,32 @@ pub mod page {
     pub const CONTACTS: &str = "contacts";
     pub const FILES: &str = "files";
     pub const AI: &str = "ai";
+    pub const ADDRESSES: &str = "addresses";
+    pub const SYNC: &str = "sync";
     pub const BACKUP: &str = "backup";
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
-pub const PAGES: [PageDef; 15] = [
-    PageDef { id: page::ACCOUNT, label: "Account & addresses", group: "top", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[] },
+pub const PAGES: [PageDef; 19] = [
+    PageDef { id: page::ACCOUNT, label: "Accounts", group: "accounts", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[] },
+    PageDef { id: page::ADDRESSES, label: "Addresses & signatures", group: "accounts", parts: &[all("addresses")], aliases: &["identities"] },
+    PageDef { id: page::PRIVACY, label: "Security", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["security", "admin"] },
     PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &["desktop"] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[] },
-    PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[] },
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[] },
-    PageDef { id: page::PRIVACY, label: "Privacy & security", group: "top", parts: &[all("security"), all("privacy"), all("spam")], aliases: &["security", "spam"] },
-    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("message_list"), all("reading")], aliases: &["message_list"] },
+    PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[] },
+    PageDef { id: "message_list", label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[] },
+    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("privacy"), all("spam")], aliases: &["spam"] },
     PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
-    PageDef { id: page::RULES, label: "Filters & out of office", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
-    PageDef { id: page::FOLDERS, label: "Folders", group: "mail", parts: &[all("organize"), all("recover")], aliases: &["organize", "recover"] },
+    PageDef { id: "retention", label: "Deleting & retention", group: "mail", parts: &[all("retention"), all("recover")], aliases: &["recover"] },
+    PageDef { id: page::RULES, label: "Rules & auto-reply", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
+    PageDef { id: page::FOLDERS, label: "Folders & tags", group: "mail", parts: &[all("organize")], aliases: &["organize"] },
     PageDef { id: page::CALENDAR, label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
     PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },
     PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[] },
     PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[] },
-    PageDef { id: page::BACKUP, label: "About & backup", group: "bottom", parts: &[all("backup")], aliases: &["about", "admin", "troubleshooting"] },
+    PageDef { id: page::SYNC, label: "Sync & backup", group: "bottom", parts: &[all("sync")], aliases: &["backup & reset"] },
+    PageDef { id: page::BACKUP, label: "About & updates", group: "bottom", parts: &[all("backup")], aliases: &["about", "troubleshooting"] },
 ];
 
 /// The page `id` names, by its own id or one of the old ones it took in.
@@ -726,31 +739,46 @@ type Group = (&'static str, &'static str, &'static [&'static str]);
 
 const APPEARANCE: [Group; 6] = [
     ("Theme", "", &["theme"]),
-    ("Text & layout", "", &["fontSize", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
+    ("Text & layout", "", &["fontSize", "mailTextScale", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
     ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
-    ("Shape", "How round the corners are, how much popup menus lift off the page, and on Windows what shows through the window frame.", &["cornerRadius", "menuShadow", "backdrop"]),
+    ("Shape", "Set corner shape, menu shadow and the window backdrop.", &["cornerRadius", "menuShadow", "backdrop"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 3] = [
     ("Message list", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "emailsPerPage", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
-    ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmDelete", "confirmArchive", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
+    ("Quick actions", "Choose the buttons shown when you point at a message.", &["showRowActionButton", "hoverAction:", "hoverActionsMode", "hoverActionsCorner", "unreadCountStyle"]),
     ("Search", "", &["searchDefaultScope", "clearSearchOnFolderChange"]),
+];
+const RETENTION: [Group; 1] = [
+    ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmDelete", "confirmArchive", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
+];
+const ADDRESSES: [Group; 2] = [
+    ("Reply address", "", &["autoSelectReplyIdentity", "replyIdentityMatch"]),
+    ("Signatures", "Edit a signature with its sending address above.", &["signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
 ];
 const READING: [Group; 3] = [
     ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
     ("Message display", "", &["mailViewMode", "messageSpacing", "plainTextFont", "emailAlwaysLightMode"]),
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
 ];
-const COMPOSING: [Group; 4] = [
+const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
-    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch"]),
-    ("Signatures", "Each address has its own signature, edited with the address on Account & addresses.", &["signaturePosition", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signatureSeparatorEnabled"]),
+    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
 ];
+const NOTIFICATIONS: [Group; 7] = [
+    ("Notifications", "", &[crate::notify::DEVICE_KEY]),
+    ("New mail", "", &["emailNotificationsEnabled", "pushNotifyInboxOnly", "emailNotificationSound"]),
+    ("Calendar reminders", "", &["calendarNotificationsEnabled", "calendarNotificationSound"]),
+    ("Sound and previews", "", &[crate::notify::TONE_KEY, crate::notify::PREVIEW_KEY]),
+    ("Do not disturb", "", &["doNotDisturb"]),
+    ("Taskbar badge", "", &["faviconUnreadBadge", "unreadBadgeAllAccounts"]),
+    ("In-app notices", "", &["toastDuration"]),
+];
 const CALENDAR: [Group; 3] = [
-    ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "calendarHideNonWorkingDays", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
-    ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["workday:"]),
+    ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
+    ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["calendarHideNonWorkingDays", "workday:"]),
     ("Birthdays & tasks", "", &[ "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
 
@@ -759,8 +787,10 @@ fn layout(tab: &str) -> Option<&'static [Group]> {
         "appearance" => &APPEARANCE,
         "message_list" => &MESSAGE_LIST,
         "reading" => &READING,
+        "retention" => &RETENTION,
         "composing" => &COMPOSING,
         "calendar" => &CALENDAR,
+        "notifications" => &NOTIFICATIONS,
         _ => return None,
     })
 }
@@ -1027,7 +1057,7 @@ impl Settings {
     }
 
     pub(crate) fn import_backup_for(&mut self, v: &Value, client: Option<&crate::jmap::Client>) -> Result<ImportSummary, String> {
-        let not_export = || "This file is not a mdmail or Bulwark settings export.".to_string();
+        let not_export = || "Choose a settings export file.".to_string();
         let obj = if v["app"] == "mdmail" || v["app"] == "barbican" || v["settings"].is_object() {
             v["settings"].as_object().cloned().ok_or_else(not_export)?
         } else {
@@ -1215,7 +1245,7 @@ impl Settings {
         let mut last = String::new();
         for (id, label, group, icon, indent) in self.tab_list() {
             let header = if group != last {
-                let h = match group.as_str() { "mail" => "Mail", "apps" => "Apps", "bottom" => "-", _ => "" };
+                let h = match group.as_str() { "accounts" => "Accounts", "top" => "App", "mail" => "Mail", "apps" => "Apps", "bottom" => "Maintenance", _ => "" };
                 last = group.clone();
                 h.to_string()
             } else { String::new() };
@@ -1295,20 +1325,6 @@ impl Settings {
                 // About > Fix problems > Refresh cached data (Bulwark clearCachedData, S-keyless-063)
                 "info" if label == "Refresh cached data" => out.push(text("button", "cache.refresh", label,
                     "Reload contacts, calendars and folders from the server. You stay signed in.", "Refresh")),
-                "info" if label == "Hover and swipe actions" => {
-                    out.push(row("section", "", "Message row hover actions", "Choose the quick actions shown when you point at a row."));
-                    let active = self.hover_actions();
-                    for (key, name) in HOVER_ACTIONS {
-                        out.push(toggle(&format!("hoverAction:{key}"), name, "", active.iter().any(|a| a == key)));
-                    }
-                    let mode = self.str("hoverActionsMode", "inline");
-                    out.push(select("hoverActionsMode", "Action placement", "", &["In the row", "Floating in a corner"], i32::from(mode == "floating")));
-                    if mode == "floating" {
-                        let corner = self.str("hoverActionsCorner", "top-right");
-                        let index = ["top-right", "top-left", "bottom-right", "bottom-left"].iter().position(|s| *s == corner).unwrap_or(0);
-                        out.push(select("hoverActionsCorner", "Floating corner", "", &["Top right", "Top left", "Bottom right", "Bottom left"], index as i32));
-                    }
-                }
                 // Calendar > Working days (Bulwark calendarWorkingDays: 0 = Sunday .. 6 = Saturday)
                 "info" if label == "Working days" => {
                     out.push(row("section", "", label, desc));
@@ -1356,11 +1372,12 @@ impl Settings {
             }
         };
         for t in &tags {
-            out.push(text("text", &format!("tag.rename:{}", t.id), &t.label,
-                &format!("{} \u{00b7} {}", t.id, crate::tags::colour_label(&t.color)), &t.label));
-            let (opts, index) = options(&t.color);
-            out.push(select(&format!("tag.colour:{}", t.id), "Colour", "", &opts.iter().map(String::as_str).collect::<Vec<_>>(), index));
-            out.push(text("button", &format!("tag.delete:{}", t.id), "", "", "Delete"));
+            let label = crate::tags::full_path(&tags, t);
+            let mut tag = text("text", &format!("tag.rename:{}", t.id), &label, "", &t.label);
+            let (colours, index) = options(&t.color);
+            tag.options = colours;
+            tag.index = index;
+            out.push(tag);
         }
         if tags.is_empty() { out.push(text("value", "", "No tags yet.", "", "")); }
         out.push(text("text", TAG_NEW_NAME, "New tag",
@@ -1385,39 +1402,54 @@ impl Settings {
     /// The rows of one source: a tab of the schema with what mdmail adds to it, or a page mdmail
     /// builds itself (account, ai, backup, spam, desktop, mailapp).
     pub(crate) fn source_rows(&self, tab: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
+        self.source_rows_for(tab, cfg, acc, false)
+    }
+
+    /// Build the fixed row descriptions without consulting the account, OS or credential store.
+    pub(crate) fn index_rows(&self, def: &PageDef) -> Vec<SettingRow> {
+        def.parts.iter().flat_map(|part| {
+            part.pick(self.source_rows_for(part.tab, &Config::default(), &Account::default(), true))
+        }).collect()
+    }
+
+    fn source_rows_for(&self, tab: &str, cfg: &Config, acc: &Account, indexing: bool) -> Vec<SettingRow> {
         let mut out = vec![];
         match tab {
             "account" => {
                 out.push(row("section", "", "Account", "The account you are signed in with."));
                 out.push(text("value", "", "Email address", "", &acc.email));
-                if !acc.username.is_empty() { out.push(text("value", "", "Username", "The name used to sign in.", &acc.username)); }
-                if !acc.kind.is_empty() && !acc.email.is_empty() { out.push(text("value", "", "Account type", "", &acc.kind)); }
-                out.push(text("value", "", "JMAP server", "", &acc.server));
+                if indexing || !acc.username.is_empty() { out.push(text("value", "", "Username", "The name used to sign in.", &acc.username)); }
+                if indexing || (!acc.kind.is_empty() && !acc.email.is_empty()) { out.push(text("value", "", "Account type", "", &acc.kind)); }
+                out.push(text("value", "", "Mail server", "", &acc.server));
                 out.push(text("value", "", "Authentication", "", &acc.auth));
                 out.push(toggle("hideAccountSwitcher", "Hide account switcher", "Hide the account choices in the profile menu.", self.bool("hideAccountSwitcher", false)));
+            }
+            "addresses" => {
                 out.push(row("section", "", "Sub-addressing", "Use a tag to make variations of an address. Your mail server determines which delimiter it accepts."));
                 out.push(text("text", "subAddressDelimiter", "Sub-address delimiter", "One punctuation character, usually +, as in name+shopping@example.com.", &self.str("subAddressDelimiter", "+")));
             }
+            "ai" if indexing => out.extend(crate::ui::assistant_settings::index_rows()),
             "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file(), &Default::default())),
-            // About & backup: sync, the backup file, fixing problems, updates, the admin key, the version
-            "backup" => {
+            "sync" => {
                 out.push(row("section", "", "Device sync", "Use your own Stalwart Files to share settings and history between mdmail installs."));
                 let enabled = self.bool(crate::device_sync::ENABLED, false);
-                let status = crate::device_sync::status();
+                let status = if indexing { Default::default() } else { crate::device_sync::status() };
                 out.push(toggle(crate::device_sync::ENABLED, "Sync between devices", &status.note, enabled));
-                if !status.note.is_empty() {
+                if indexing || !status.note.is_empty() {
                     out.push(text("details", "deviceSync.status", "Device sync status", "", &status.note));
                 }
                 if !self.bool(crate::settings_sync::FILES_MIGRATED, false) {
                     let key = crate::settings_sync::DISABLED_KEY;
-                    out.push(toggle(key, "Settings sync", &crate::settings_sync::row_desc(), !self.bool(key, false)));
+                    let desc = if indexing { "Share preferences through the account’s Inbox.".into() } else { crate::settings_sync::row_desc() };
+                    out.push(toggle(key, "Settings sync", &desc, !self.bool(key, false)));
                 }
-                if enabled {
-                    let logins = crate::device_sync::account_choices();
+                {
+                    let logins = if indexing { vec![] } else { crate::device_sync::account_choices() };
                     let selected = self.str(crate::device_sync::ACCOUNT, "");
                     let index = logins.iter().position(|(key, _)| *key == selected).unwrap_or(0) as i32;
-                    let labels: Vec<_> = logins.iter().map(|(_, label)| label.as_str()).collect();
-                    if !labels.is_empty() { out.push(select(crate::device_sync::ACCOUNT, "Sync account", "The file lives in this account’s personal Files.", &labels, index)); }
+                    let mut labels: Vec<_> = logins.iter().map(|(_, label)| label.as_str()).collect();
+                    if labels.is_empty() { labels.push("No account available"); }
+                    out.push(select(crate::device_sync::ACCOUNT, "Sync account", "The file lives in this account’s personal Files.", &labels, index));
                     out.push(text("button", "deviceSync.refresh", "Sync now", "Check for changes in the selected account’s Files.", "Sync now"));
                     out.push(text("password", "deviceSync.passphrase", "Sync passphrase", "Enter your current passphrase, or use at least 12 characters to create one.", ""));
                     out.push(text("button", "deviceSync.unlock", "Set or enter passphrase", "Remember the passphrase in this device’s OS secret store.", "Set or unlock"));
@@ -1434,20 +1466,23 @@ impl Settings {
                     }
                 }
                 out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));
-                out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your mdmail and Bulwark settings (API keys are not included).", "Export"));
+                out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your settings (API keys are not included).", "Export"));
                 out.push(text("button", "backup.import", "Import settings", "Adds the settings in a file you exported to yours: each one in the file replaces the same setting here, and the rest stay.", "Import"));
+            }
+            "backup" => {
                 out.push(row("section", "", "Fix problems", ""));
                 // Bulwark clearCachedData (S-keyless-063)
                 out.push(text("button", "cache.refresh", "Refresh cached data", "Reload contacts, calendars and folders from the server. You stay signed in.", "Refresh"));
-                if write_failure().is_some() {
+                if indexing || write_failure().is_some() {
                     out.push(text("button", "settings.retry", "Save settings again", "The last change could not be written to the settings file. Try again now.", "Save"));
                 }
                 out.push(text("button", "backup.reset", "Reset settings", "Puts every setting back to its default. Your mail is not touched.", "Reset"));
-                out.extend(crate::desktop::settings_rows("about", self));
-                // only with the keystore (the page drops it otherwise)
-                out.push(row("section", "", "Stalwart admin", "Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports."));
-                out.push(text("password", "admin.key", "Admin API key", &format!("Kept in {}. Leave empty to hide the admin tab.", crate::platform::keystore_name()), &crate::admin::key()));
+                out.extend(crate::desktop::settings_rows_for("about", self, indexing));
                 out.push(row("section", "", "About", &format!("mdmail {}: mail, calendar and contacts for Stalwart.", crate::updater::VERSION)));
+            }
+            "admin" => {
+                out.push(row("section", "", "Stalwart admin", "Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports."));
+                out.push(text("password", "admin.key", "Admin API key", &format!("Kept in {}. Leave empty to hide the admin tab.", crate::platform::keystore_name()), &if indexing { String::new() } else { crate::admin::key() }));
             }
             // General > Default mail app (Bulwark protocol-handler-settings / desktop "Default mail app")
             "mailapp" => {
@@ -1458,7 +1493,7 @@ impl Settings {
                 out.push(select("protocolOpenMode", "How links open", "Choose what happens when mdmail opens an email or calendar link.", &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), selected));
                 use crate::protocol_links::CalendarStatus;
                 #[cfg(target_os = "macos")]
-                match crate::protocol_links::calendar_status() {
+                match if indexing { CalendarStatus::Unknown } else { crate::protocol_links::calendar_status() } {
                     CalendarStatus::Registered => out.push(text("value", "", "Calendar links and iCalendar files", "", "Open in mdmail")),
                     _ => out.push(text("button", "mailapp.calendar", "Use mdmail for calendar links and iCalendar files", "Sets mdmail as the default for webcal links and .ics files.", "Set as default")),
                 }
@@ -1474,15 +1509,15 @@ impl Settings {
                         out.push(text("button", "mailapp.calendar.remove", "Remove calendar link registration", "", "Remove"));
                     }
                 }
-                if crate::mailto::is_default() {
+                if !indexing && crate::mailto::is_default() {
                     out.push(text("value", "", "mailto: links", "", "Open in mdmail"));
                 } else {
-                    let help = if cfg!(windows) { "Registers mdmail for your Windows account, then opens Default apps so you can choose it." }
+                    let help = if cfg!(windows) { "Opens Windows Default apps so you can choose mdmail." }
                         else if cfg!(target_os = "macos") { "Sets mdmail as the default for mailto: links in macOS." }
                         else { "Adds mdmail.desktop and sets it as the mailto: handler." };
                     out.push(text("button", "mailapp.register", "Use mdmail for mailto: links", help, "Set as default"));
                 }
-                if crate::mailto::is_registered() {
+                if indexing || crate::mailto::is_registered() {
                     out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes mdmail's registration for mailto: links from this account.", "Remove"));
                 }
             }
@@ -1501,10 +1536,8 @@ impl Settings {
                 if tab == "appearance" {
                     // The app and the message body use the same size unless the body has its own preference.
                     out.push(sel_pref("fontSize", "Text size", "Size of text in the app. Messages use this size unless you set their scale separately."));
-                    out.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. Windows accent follows your Windows colour."));
-                    if self.str(ACCENT_KEY, "theme") == "custom" {
-                        out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
-                    }
+                    out.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. System accent follows your device colour."));
+                    out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
                     out.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
                     out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
                     if cfg!(windows) {
@@ -1517,27 +1550,35 @@ impl Settings {
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {
-                    out.push(row("section", "", "This PC", ""));
-                    out.push(toggle(crate::notify::DEVICE_KEY, "Turn on for this device", "Shows system notifications on this PC. Each device keeps its own setting.", self.bool(crate::notify::DEVICE_KEY, true)));
-                    // mdmail's own: Windows can show a toast on the lock screen
-                    let at = out.iter().position(|r| r.key == "emailNotificationSound").map_or(out.len(), |i| i + 1);
-                    out.insert(at, toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
-                        "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\": Windows can show notifications on the lock screen.",
+                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device.", self.bool(crate::notify::DEVICE_KEY, true)));
+                    out.push(toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
+                        "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\". Notifications may appear on your lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));
                 }
+                if tab == "message_list" {
+                    let active = self.hover_actions();
+                    for (key, name) in HOVER_ACTIONS {
+                        out.push(toggle(&format!("hoverAction:{key}"), name, "", active.iter().any(|a| a == key)));
+                    }
+                    let mode = self.str("hoverActionsMode", "inline");
+                    out.push(select("hoverActionsMode", "Action placement", "", &["In the row", "Floating in a corner"], i32::from(mode == "floating")));
+                    let corner = self.str("hoverActionsCorner", "top-right");
+                    let index = ["top-right", "top-left", "bottom-right", "bottom-left"].iter().position(|s| *s == corner).unwrap_or(0);
+                    out.push(select("hoverActionsCorner", "Floating corner", "", &["Top right", "Top left", "Bottom right", "Bottom left"], index as i32));
+                }
                 if tab == "calendar" {
-                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "The first hour of the day and week views while Limit visible hours is on; otherwise they open an hour above it."));
+                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "Where the day and week views start. With limited hours, earlier events are hidden."));
                     // Bulwark's "Visible hours" is the start and end pair; the start is the row above
                     if let Some(r) = out.iter_mut().find(|r| r.key == "calendarDayEndHour") {
                         r.label = "Day ends at".into();
-                        r.desc = "The last hour of the day and week views while Limit visible hours is on.".into();
+                        r.desc = "The last hour shown in the day and week views.".into();
                     }
                     if let Some(r) = out.iter_mut().find(|r| r.key == "calendarFreeScroll") {
                         r.desc = "The wheel moves the month a week at a time, Shift+wheel the day and week a day; the agenda reads on at its end.".into();
                     }
                 }
                 // Desktop app page, and Updates under About (src/desktop.rs)
-                out.extend(crate::desktop::settings_rows(tab, self));
+                out.extend(crate::desktop::settings_rows_for(tab, self, indexing));
                 if tab == "privacy" {
                     out.insert(0, row("section", "", "Remote content", "Images and other content loaded from the internet can tell senders when you read their mail."));
                     // Bulwark externalContentPolicy (stores/settings-store.ts:444): ask / block / allow
@@ -1546,9 +1587,11 @@ impl Settings {
                         &crate::trust::ContentPolicy::ALL.map(|p| p.label()), crate::trust::ContentPolicy::ALL.iter().position(|p| *p == policy).unwrap_or(0) as i32));
                     // Bulwark trustedSendersAddressBook (default on): the list lives in the server's
                     // "Trusted Senders" address book; off keeps it on this computer only
-                    let in_book = crate::trustbook::in_book(&self.prefs);
+                    let in_book = !indexing && crate::trustbook::in_book(&self.prefs);
                     let mut trust_rows: Vec<SettingRow> = vec![];
-                    if in_book {
+                    if indexing {
+                        trust_rows.push(text("textarea", crate::trust::TRUSTED_KEY, "Trusted senders", "Images from these addresses always load.", ""));
+                    } else if in_book {
                         let shown = crate::trustbook::view_list(&self.prefs);
                         // what this drawing shows is what a later "Save changes" is compared with
                         crate::trustbook::note_shown(&shown);
@@ -1556,7 +1599,7 @@ impl Settings {
                     } else {
                         trust_rows.push(text("textarea", crate::trust::TRUSTED_KEY, "Trusted senders", "Images from these addresses always load. One address per line; \"Trust sender\" in a message adds it here, and removing a line stops trusting it.", &crate::trust::list_text(&crate::trust::trusted_list(&self.prefs))));
                     }
-                    let book_desc = if crate::trustbook::unavailable() && crate::trustbook::setting_on(&self.prefs) {
+                    let book_desc = if !indexing && crate::trustbook::unavailable() && crate::trustbook::setting_on(&self.prefs) {
                         "Not available: this account can't keep address books on the server. The list stays on this computer."
                     } else {
                         "Store trusted senders in a dedicated \"Trusted Senders\" address book so they sync across all your devices"
@@ -1570,7 +1613,7 @@ impl Settings {
                     // mdmail is in English and follows Windows' time zone: the heading names what is here
                     for r in out.iter_mut().filter(|r| r.kind == "section" && r.label == "Language, region & time") {
                         r.label = "Dates & times".into();
-                        r.desc = "mdmail is in English; the time zone follows Windows.".into();
+                        r.desc = "mdmail is in English; the time zone follows your device.".into();
                     }
                 }
                 if tab == "files" {
@@ -1583,21 +1626,25 @@ impl Settings {
                 out = self.arrange(tab, out);
             }
         }
+        if tab == "addresses" {
+            out = regroup(self.arrange(tab, out), &ADDRESSES);
+            if let Some(index) = out.iter().position(|r| r.kind == "section" && r.label == "Sub-addressing") {
+                out.rotate_left(index);
+            }
+        }
         out
     }
 
     /// A source's rows in the sections Settings shows them in ([`layout`]), with the rows whose
     /// home is this source but whose schema row sits on another tab ([`HOME`]).
     fn arrange(&self, tab: &str, mut rows: Vec<SettingRow>) -> Vec<SettingRow> {
-        for (key, home) in HOME {
+        for &(key, home) in HOME {
             if home != tab || rows.iter().any(|r| r.key == key) { continue; }
             let from = self.schema["tabs"].as_array().into_iter().flatten()
                 .find(|t| t["rows"].as_array().is_some_and(|a| a.iter().any(|r| r["key"] == key)))
                 .and_then(|t| t["id"].as_str());
             if let Some(r) = from.and_then(|id| self.schema_rows_in(id, false).into_iter().find(|r| r.key == key)) { rows.push(r); }
         }
-        // the unread section's size means nothing for the plain Inbox
-        if tab == "message_list" && inbox_type(&self.prefs) != "unread-first" { rows.retain(|r| r.key != "mvUnreadSectionSize"); }
         match layout(tab) { Some(spec) => regroup(rows, spec), None => rows }
     }
 
@@ -1799,7 +1846,7 @@ mod tests {
     #[test]
     fn the_settings_sync_row_is_live() {
         let s = Settings::with_prefs(Map::new());
-        let rows = s.rows("backup", &Config::default(), &Account::default());
+        let rows = s.rows("sync", &Config::default(), &Account::default());
         let r = rows.iter().find(|r| r.key == crate::device_sync::ENABLED).expect("row");
         assert!(!r.on, "full device sync is opt-in");
         assert!(!s.is_inverted(crate::device_sync::ENABLED));
@@ -1869,7 +1916,7 @@ mod tests {
         let mut prefs = Map::new();
         prefs.insert("retentionTrashDays".into(), json!(30));
         let s = Settings::with_prefs(prefs);
-        let rows = s.schema_rows("message_list");
+        let rows = s.rows("retention", &Config::default(), &Account::default());
         let t = rows.iter().find(|r| r.key == "retentionTrashDays").unwrap();
         assert_eq!(t.label.as_str(), "Trash retention (days)");
         assert_eq!(t.text.as_str(), "30");

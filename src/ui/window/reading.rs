@@ -40,6 +40,8 @@ pub enum Pick {
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
     Edit(mdshared_ui::textarea::MenuAction),
+    SettingsAccount(String),
+    SettingsTag { login: String, tag: String, choice: usize },
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }
@@ -751,7 +753,7 @@ impl Shell {
                 let mut acts = Vec::new();
                 if o.load_once { acts.push(("show".to_string(), "Show images".to_string(), true)); }
                 if o.trust { acts.push(("trust".to_string(), "Always from this sender".to_string(), true)); }
-                let message = if acts.is_empty() { "Your privacy settings block remote content (Settings > Privacy)." } else { "Pictures from the web are not loaded, so the sender cannot tell that you opened this message." };
+                let message = if acts.is_empty() { "Your privacy settings block remote content (Settings > Reading > Remote content)." } else { "Pictures from the web are not loaded, so the sender cannot tell that you opened this message." };
                 v.push(BannerView { key: "images".into(), severity: Severity::Warning, title: "Remote images are blocked".into(), message: message.into(), actions: acts, closable: true });
             }
         }

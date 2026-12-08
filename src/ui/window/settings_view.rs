@@ -27,7 +27,7 @@ const LIST_KEYS: [&str; 12] = [
 
 fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate::ui_types::SettingRow> {
     use crate::ui_types::SettingRow;
-    let mut rows = vec![SettingRow { kind: "section".into(), label: "Accounts".into(), ..Default::default() }];
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Signed-in accounts".into(), ..Default::default() }];
     let button = |key: String, label: String, desc: String, text: &str| SettingRow {
         kind: "button".into(), key, label, desc, text: text.into(), ..Default::default()
     };
@@ -158,6 +158,10 @@ impl Shell {
 
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.open_settings_at(cx, None);
+    }
+
+    pub(super) fn open_settings_at(&mut self, cx: &mut Cx<'_, Msg>, tab: Option<&str>) {
         // A later chat uses the settings the user is about to edit, even if a
         // navigation tool hid the dialog with a conversation still in memory.
         self.ai.reset();
@@ -198,7 +202,7 @@ impl Shell {
             _ => (false, settings::Account::from_client(None)),
         };
         // what was typed on the page open before is kept
-        self.leave_settings();
+        let notice = self.leave_settings_notice();
         let login = self.rec_account();
         let login = (!login.is_empty()).then_some(login);
         let page = match self.settings_page.take() {
@@ -214,6 +218,8 @@ impl Shell {
         };
         let mut page = page;
         page.login = login;
+        page.inbox_sync_supported = matches!(&self.session, Session::Live { client, .. } if crate::settings_sync::supported(client));
+        if let Some(tab) = tab { page.open_id(tab); }
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
@@ -252,7 +258,7 @@ impl Shell {
         self.refresh_account_rows();
         self.settings_server_tab = String::new();
         self.set_view(cx, RailItem::Settings);
-        self.status.clear();
+        self.status = notice.unwrap_or_default();
         self.focus.focus(Fid::Settings);
         // the page is read from the server again before any change to it is taken
         self.settings_server_load();
@@ -409,7 +415,13 @@ impl Shell {
     /// changed AI form stay in memory for this account (`settings_may_leave` asks first where
     /// the user leaves on purpose).
     pub(super) fn leave_settings(&mut self) {
-        let Some(p) = self.settings_page.as_mut() else { return };
+        if let Some(notice) = self.leave_settings_notice() { self.status = notice; }
+    }
+
+    /// Flush the fields before changing views. The destination shows the notice after clearing
+    /// its old status and doing its initial setup.
+    pub(super) fn leave_settings_notice(&mut self) -> Option<Status> {
+        let p = self.settings_page.as_mut()?;
         let mut acts = p.take_deferred();
         acts.push(p.flush());
         // text a field refused is not saved: said, not dropped silently
@@ -417,10 +429,11 @@ impl Shell {
         acts.extend(p.take_deferred());
         if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         p.forget_typed_secrets();
+        let mut notice = None;
         for a in acts {
             match a {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
-                Act::Say(t) => self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() },
+                Act::Say(t) => notice = Some(if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }),
                 Act::Applied(key) if key.starts_with("tag.rename:") => {
                     let rows = mail::folder_rows();
                     let tags = mail::tag_rows();
@@ -430,9 +443,10 @@ impl Shell {
             }
         }
         self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
-        // the admin key may have been entered or removed (Settings > About & backup): the rail's
+        // the admin key may have been entered or removed (Settings > Security): the rail's
         // Admin follows it
         self.admin_recheck();
+        notice
     }
 
     /// A server row's change: written by `server_settings::edit` on the job worker, or kept in
@@ -510,13 +524,17 @@ impl Shell {
         let parts = sp::server_parts(&tab);
         if parts.is_empty() { return; }
         let (c, srv) = (client.clone(), self.srv.clone());
+        if let Some(page) = self.settings_page.as_mut() {
+            page.server_loading = true;
+            page.load();
+        }
         // through the write queue: a read never lands after a later write and puts back old data
         server_queue(Box::new(move || {
             // every server part of the page; the first failure is the page's error
             let ok = load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = ok; p.load(); }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = ok; p.server_loading = false; p.load(); }
                 cx.request_redraw_all();
             });
         }));
@@ -560,7 +578,7 @@ impl Shell {
                     return;
                 }
                 let ok = r.is_ok();
-                if tab == crate::settings::page::ACCOUNT && ok { sh.load_sender_identities(); }
+                if matches!(tab.as_str(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES) && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
                     Ok(()) => Status::success("Saved."),
@@ -640,7 +658,7 @@ impl Shell {
         if self.reload_update_page() { cx.request_redraw_all(); }
     }
 
-    /// The updater's state changed: the About & backup page, when it is open, reads its rows again.
+    /// The updater's state changed: the About & updates page, when it is open, reads its rows again.
     /// Whether it did.
     pub(crate) fn reload_update_page(&mut self) -> bool {
         match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::BACKUP) {
@@ -826,6 +844,37 @@ impl Shell {
         if changed { page.load(); cx.request_redraw_all(); }
     }
 
+    fn settings_tag_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == "folders") else { return };
+        let key = format!("tag.rename:{id}");
+        let Some(index) = page.row_by_key("folders", &key) else { return };
+        let row = &page.rows[index];
+        let anchor = page.form_rows_ref().iter().position(|r| r.id() == Some(index as u32))
+            .map(|i| page.row_rect(i)).unwrap_or_default();
+        let login = page.login.clone().unwrap_or_else(crate::mail::view_login);
+        let pick = |choice| Pick::SettingsTag { login: login.clone(), tag: id.into(), choice };
+        let mut items: Vec<MarkedItem<Pick>> = row.options.iter().enumerate().map(|(i, label)| {
+            let mut item = Item::new(pick(i), label.as_str());
+            item.checkable = true;
+            item.checked = row.index == i as i32;
+            item.into()
+        }).collect();
+        let mut delete = Item::new(pick(usize::MAX), "Delete tag");
+        delete.separator_before = true;
+        items.push(delete.into());
+        let mut menu = Menu::new_marked(items, anchor.right(), anchor.bottom(), true);
+        menu.set_high_contrast(cx.high_contrast());
+        self.menu = Some(menu.into());
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn settings_tag_pick(&mut self, cx: &mut Cx<'_, Msg>, login: &str, tag: &str, choice: usize) {
+        if let Some(page) = self.settings_page.as_mut() {
+            let action = page.tag_menu_pick(login, tag, choice);
+            self.settings_act(cx, action);
+        }
+    }
+
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
@@ -845,6 +894,17 @@ impl Shell {
             return;
         }
         match key {
+            "settings.account" => {
+                let Some(anchor) = self.settings_page.as_ref().and_then(|page| page.row_rect_for_key(key)) else { return };
+                let items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, account)| {
+                    Item::new(Pick::SettingsAccount(account.login.key.clone()), mdshared_ui::menu::escape_access(&account.name))
+                        .radio(i == self.active).detail(account.email.clone())
+                }).collect();
+                let mut menu = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor);
+                menu.set_high_contrast(cx.high_contrast());
+                self.menu = Some(menu.into());
+                cx.request_redraw_all();
+            }
             crate::settings::TAG_NEW_CREATE => {
                 let Some(page) = self.settings_page.as_mut() else { return };
                 self.status = match page.create_tag() {
@@ -854,6 +914,7 @@ impl Shell {
                 self.folders_changed(cx);
                 cx.request_redraw_all();
             }
+            k if let Some(id) = k.strip_prefix("tag.menu:") => self.settings_tag_menu(cx, id),
             // deleting asks first (`Ask::TagDelete`): the list only, never the messages
             k if k.starts_with("tag.delete:") => self.ask_open(super::folder_menu::Ask::TagDelete(k["tag.delete:".len()..].to_string())),
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
@@ -1361,7 +1422,8 @@ impl Shell {
                 match k.name {
                     Some(KeyName::Down | KeyName::Tab | KeyName::Enter) if !k.mods.shift => {
                         page.find_focus = false;
-                        let _ = page.key(&KeyName::Tab, Mods::default(), None);
+                        if !page.enter_search_result() { let _ = page.key(&KeyName::Tab, Mods::default(), None); }
+                        self.settings_server_load();
                     }
                     Some(KeyName::Escape) => page.find_focus = false,
                     _ => return false,
@@ -1717,6 +1779,21 @@ pub(super) fn update_ready_notice(announced: &mut String, ready: bool, version: 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_refused_field_returns_a_notice_when_leaving_settings() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let mut shell = Shell::new(true);
+        let mut page = sp::Page::new(false, settings::Account::default());
+        assert!(page.open_id("retention"));
+        let row = page.row_by_key("retention", "retentionTrashDays").unwrap();
+        assert_eq!(page.apply(row as u32, mdshared_ui::settings::Value::Text("abc".into())), Act::Redraw);
+        shell.settings_page = Some(page);
+        let notice = shell.leave_settings_notice().expect("the refused value is reported");
+        assert_eq!(notice.text(), "Trash retention (days) was not saved: Enter a whole number of days, or leave it empty.");
+        assert!(shell.leave_settings_notice().is_none(), "the notice is consumed once");
+    }
+
+    #[test]
     fn a_ready_update_is_announced_once() {
         use super::*;
         use crate::ui::window::status::{StatusAction, StatusKind};
@@ -1760,7 +1837,7 @@ mod tests {
         use super::*;
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
-        assert!(page.open_id("account"));
+        assert!(page.open_id("addresses"));
         let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
         page.rows[i].options.push(crate::server_settings::IDENT_ARMED.into());
         page.form.show_with_controls(i as u32, mdshared_ui::settings::RowControls::new().more_items_full([

@@ -269,6 +269,7 @@ pub struct Shell {
     switch_hint: bool,
     switch_since: Option<std::time::Instant>,
     switch_then: Option<crate::notify::MailRef>,
+    switch_settings_tab: Option<String>,
     /// A reply or forward of another login's message waits for that login to come up (`composing::answer_in_owner_login`).
     answer_then: Option<(String, super::actions::Kind)>,
     active: usize,
@@ -533,6 +534,7 @@ impl Shell {
             switch_hint: false,
             switch_since: None,
             switch_then: None,
+            switch_settings_tab: None,
             answer_then: None,
             active: 0,
             shared: Arc::new(std::sync::Mutex::new(None)),
@@ -781,7 +783,7 @@ impl Shell {
     fn install_sender_identities(&mut self, cx: &mut Cx<'_, Msg>, client: &jmap::Client, ids: &[Value]) {
         crate::set_identities(client, ids);
         self.compose_identities_changed(ids);
-        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::COMPOSING)) { page.load(); }
+        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES)) { page.load(); }
         cx.request_redraw_all();
     }
 
@@ -997,6 +999,7 @@ impl Shell {
         self.switch_since = None;
         self.switch_status.clear();
         self.answer_then = None;
+        self.switch_settings_tab = None;
         self.switch_then.take()
     }
 
@@ -1070,8 +1073,14 @@ impl Shell {
 
     /// All switches to an existing row, including notification clicks, use the same guard.
     fn switch_account(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>) {
+        self.switch_account_to(cx, i, then, None);
+    }
+
+    fn switch_account_to(&mut self, cx: &mut Cx<'_, Msg>, i: usize, then: Option<crate::notify::MailRef>, settings_tab: Option<String>) {
         let Some(account) = self.accounts.get(i).cloned() else { return; };
-        if !self.guard_editor_change(cx, dock::AccountChange::Switch(account.login.key.clone(), then.clone())) { return; }
+        if !self.guard_editor_change(cx, dock::AccountChange::Switch {
+            login: account.login.key.clone(), message: then.clone(), settings_tab: settings_tab.clone(),
+        }) { return; }
         let Some(gen) = self.begin_account_transition(cx, format!("Switching to {}…", account.name)) else { return; };
         if self.demo {
             let delay = Duration::from_millis(std::env::var("MDMAIL_DEMO_SWITCH_DELAY_MS")
@@ -1088,6 +1097,7 @@ impl Shell {
                     }
                     sh.switch_demo(cx, index);
                     if let Some(message) = then { sh.open_here(cx, message, true); }
+                    if let Some(tab) = settings_tab { sh.open_settings_at(cx, Some(&tab)); }
                 }
             };
             if delay.is_zero() { finish(self, cx); }
@@ -1096,6 +1106,7 @@ impl Shell {
         }
         app::before_switch();
         self.switch_then = then;
+        self.switch_settings_tab = settings_tab;
         Self::restore_saved_account(account, gen, true);
     }
 
@@ -1507,6 +1518,7 @@ impl Shell {
 
     fn commit_account_view(&mut self, cx: &mut Cx<'_, Msg>, session: app::Session, load: mail::MailboxLoad, saved: Vec<crate::oauth::SavedLogin>) {
         let answer = self.answer_then.take();
+        let settings_tab = self.switch_settings_tab.take();
         let then = self.finish_account_transition();
         self.account_left(cx);
         self.settings_page = None;
@@ -1517,6 +1529,7 @@ impl Shell {
         // the message itself left unopened (opening it would take the focus from the composer)
         if let Some((id, kind)) = answer { self.card_answer_id(cx, kind, &id); }
         self.show_restored_editors(cx, &login);
+        if let Some(tab) = settings_tab { self.open_settings_at(cx, Some(&tab)); }
     }
 
     /// A restored session is up (UI thread): its folders, the accounts, live updates.
@@ -2899,11 +2912,12 @@ impl Shell {
             Target::Rail(RailItem::Contacts) => self.open_contacts(cx),
             Target::Rail(RailItem::Admin) => self.open_admin(cx),
             Target::Rail(i) if i.is_view() => {
-                self.leave_settings();
+                let notice = self.leave_settings_notice();
                 self.set_view(cx, i);
                 self.status.clear();
                 self.compact_side_open = false;
                 if i == RailItem::Mail && self.composer.is_none() { self.selection_changed(cx); }
+                if let Some(notice) = notice { self.status = notice; }
             }
             Target::Rail(_) => {}
             Target::Head => { let r = self.side_parts(self.frame(cx).side).head; self.open_menu(r, cx.size().1, cx.high_contrast()); }
@@ -3016,6 +3030,17 @@ impl Shell {
             Pick::Folder(login, c) => return self.folder_cmd(cx, &login, c),
             Pick::Body(c) => return self.body_chose(cx, c),
             Pick::Edit(a) => return self.settings_edit(cx, a),
+            Pick::SettingsAccount(login) => {
+                let Some(i) = self.accounts.iter().position(|account| account.login.key == login) else { return };
+                if i == self.active || self.view != RailItem::Settings { return; }
+                if self.accounts[i].needs_attention {
+                    self.manage_accounts(cx);
+                } else if let Some(tab) = self.settings_page.as_ref().map(|page| page.tab_id().to_owned()) {
+                    self.switch_account_to(cx, i, None, Some(tab));
+                }
+                return;
+            }
+            Pick::SettingsTag { login, tag, choice } => return self.settings_tag_pick(cx, &login, &tag, choice),
             Pick::Admin(i) => return self.admin_range(cx, i),
         };
         match a {
@@ -4904,7 +4929,7 @@ impl App for Shell {
             crate::settings_sync::init(&prefs.prefs, Box::new(|| {
                 post::hop(|shell, cx| {
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::BACKUP)) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::SYNC | crate::settings::page::BACKUP)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));
@@ -4917,7 +4942,7 @@ impl App for Shell {
                     }
                     shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || (history_changed && page.tab_id() == crate::settings::page::AI)) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::SYNC || (history_changed && page.tab_id() == crate::settings::page::AI)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));

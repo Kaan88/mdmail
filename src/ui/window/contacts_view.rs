@@ -50,13 +50,14 @@ impl Shell {
 
     /// The rail's Contacts.
     pub(super) fn open_contacts(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.leave_settings();
+        let notice = self.leave_settings_notice();
         self.set_view(cx, RailItem::Contacts);
         self.search.clear();
         self.status.clear();
         if self.contacts.page.is_none() { self.contacts.page = Some(Page::new()); }
         if let Some(p) = self.contacts.page.as_mut() { p.set_query(""); }
         self.contacts_load(false);
+        if let Some(notice) = notice { self.status = notice; }
         self.focus.focus(Fid::Contacts);
     }
 
