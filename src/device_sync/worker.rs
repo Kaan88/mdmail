@@ -63,6 +63,28 @@ pub(crate) fn status() -> Status {
     STATUS.lock().unwrap().clone()
 }
 
+/// API keys can sync on this device: the last sync used the key envelope, or (before the first
+/// sync, or offline) the selected account's passphrase is already stored here.
+pub(crate) fn keys_ready() -> bool {
+    let stored = || {
+        let active = ACTIVE.lock().unwrap().clone()?;
+        let slot = format!("device-sync-passphrase/{}", selected(&active));
+        checked_secret(&slot).ok().flatten()
+    };
+    keys_look_ready(status().keys_ready, || stored().is_some())
+}
+
+fn keys_look_ready(synced: bool, stored: impl FnOnce() -> bool) -> bool {
+    synced || stored()
+}
+
+#[test]
+fn keys_count_as_ready_from_a_stored_passphrase_before_any_sync() {
+    assert!(!keys_look_ready(false, || false));
+    assert!(keys_look_ready(false, || true), "startup or offline, passphrase stored");
+    assert!(keys_look_ready(true, || unreachable!("no keystore read once a sync opened the keys")));
+}
+
 pub(crate) fn account_choices() -> Vec<(String, String)> {
     let active = ACTIVE.lock().unwrap().clone();
     let rows = if let Some(client) = active {

@@ -207,7 +207,7 @@ impl<'a> Scopes<'a> {
     pub(super) fn new(prefs: &'a Settings, inbox_supported: bool, multiple_accounts: bool) -> Self {
         let inbox = inbox_supported && !prefs.bool(crate::settings_sync::DISABLED_KEY, false)
             && !prefs.bool(crate::settings_sync::FILES_MIGRATED, false);
-        Self { prefs, inbox, multiple_accounts, keys_ready: crate::device_sync::status().keys_ready }
+        Self { prefs, inbox, multiple_accounts, keys_ready: crate::device_sync::keys_ready() }
     }
 
     #[cfg(test)]
