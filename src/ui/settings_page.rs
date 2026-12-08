@@ -601,7 +601,7 @@ impl Page {
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
         }
-        if self.tab != was { self.server_ready = false; }
+        if self.tab != was { self.server_ready = false; self.drop_refused(); }
         self.form = Form::new("", vec![]);
         self.load();
         // the list changed (or the page did): its page is scrolled into view at the next draw,
@@ -1103,7 +1103,7 @@ impl Page {
         if i >= self.tabs.len() || !self.shown.contains(&i) { return false; }
         self.flush_deferred();
         self.stash_lines();
-        if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); self.refused.clear(); }
+        if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
         self.tab = i;
         self.ai_split.wide = false;
         self.ai_reveal_focus = None;
@@ -1375,6 +1375,21 @@ impl Page {
         Act::Redraw
     }
 
+    /// The page is left with text its fields refused: the text goes, and the window is told
+    /// (`take_deferred`) that it was not saved.
+    pub fn drop_refused(&mut self) {
+        for x in std::mem::take(&mut self.refused) {
+            let label = self.rows.iter().find(|r| r.key == x.key).map(|r| r.label.clone())
+                .filter(|l| !l.is_empty()).unwrap_or_else(|| "A setting".into());
+            self.deferred.push(Act::Say(format!("{label} was not saved: {}", x.message)));
+        }
+    }
+
+    /// What a field shows as its value: the refused text is not the saved one.
+    pub fn refused_text(&self, key: &str) -> Option<&str> {
+        self.refused.iter().find(|x| x.tab == self.tab_id() && x.key == key).map(|x| x.text.as_str())
+    }
+
     /// The error under field `key`, when it refused what was typed (tests and the automation).
     pub fn field_error(&self, key: &str) -> Option<&str> {
         self.refused.iter().find(|x| x.tab == self.tab_id() && x.key == key).map(|x| x.message.as_str())
@@ -1432,7 +1447,7 @@ impl Page {
                     _ => Act::None,
                 }
             }
-            Outcome::Closed => { self.flush_deferred(); Act::Close }
+            Outcome::Closed => { self.flush_deferred(); self.drop_refused(); Act::Close }
         }
     }
 
@@ -1634,9 +1649,20 @@ impl Page {
             self.open(self.shown[j]);
             return Act::Redraw;
         }
+        // Escape in a field showing refused text puts back the saved value
+        if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.pending.is_none() {
+            let tab = self.tab_id().to_string();
+            let refused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone())
+                .filter(|k| self.refused.iter().any(|x| x.tab == tab && &x.key == k));
+            if let Some(k) = refused {
+                self.refused.retain(|x| !(x.tab == tab && x.key == k));
+                self.load();
+                return Act::Redraw;
+            }
+        }
         // Escape in a text box puts back what was there before the typing
         if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.pending.is_some() && self.form.focus_id() == self.pending.as_ref().map(|p| p.id) {
-            self.pending = None;
+            if let Some(p) = self.pending.take() { self.refused.retain(|x| !(x.tab == p.tab && x.key == p.key)); }
             self.load();
             return Act::Redraw;
         }
@@ -1947,6 +1973,7 @@ impl Page {
     /// One pane wide: back to the list of pages (what a typed row had is applied first).
     fn show_list(&mut self) {
         self.flush_deferred();
+        self.drop_refused();
         self.stash_lines();
         let _ = self.form.key_with_repeat(&KeyName::Escape, Mods::default(), None, false);
         self.back_list = true;
@@ -3124,6 +3151,49 @@ mod tests {
     }
 
     #[test]
+    fn leaving_a_page_with_refused_text_says_it_was_not_saved() {
+        let _scope = crate::settings::CacheScope::new();
+        let (mut p, i) = page_with("subAddressDelimiter");
+        let here = p.tab_id().to_string();
+        let other = p.tabs.iter().map(|t| t.id.clone()).find(|t| *t != here).unwrap();
+        // typed and left by a page change: flushed, refused, and said
+        p.pending = Some(Typed { id: i as u32, key: "subAddressDelimiter".into(), tab: here.clone(), text: "ab".into() });
+        p.open_id(&other);
+        assert!(matches!(p.take_deferred().as_slice(), [Act::Say(m)] if m.contains("not saved") && m.contains("delimiter")));
+        assert_eq!(Settings::load().str("subAddressDelimiter", ""), "");
+        // refused in place, then left one pane wide by Back
+        p.open_id(&here);
+        let i = p.rows.iter().position(|r| r.key == "subAddressDelimiter").unwrap();
+        p.apply(i as u32, FormValue::Text("ab".into()));
+        assert!(p.take_deferred().is_empty(), "inline only while on the page");
+        p.show_list();
+        assert!(matches!(p.take_deferred().as_slice(), [Act::Say(_)]));
+        assert_eq!(p.field_error("subAddressDelimiter"), None);
+        // left by a search that opens another page
+        p.open_id(&here);
+        let i = p.rows.iter().position(|r| r.key == "subAddressDelimiter").unwrap();
+        p.apply(i as u32, FormValue::Text("ab".into()));
+        let label = p.tabs.iter().find(|t| t.id == other).unwrap().label.clone();
+        p.search(&label);
+        if p.tab_id() != here { assert!(matches!(p.take_deferred().as_slice(), [Act::Say(_)])); }
+        assert!(p.refused.iter().all(|x| x.tab == p.tab_id()));
+    }
+
+    #[test]
+    fn escape_in_a_refused_field_puts_the_saved_value_back() {
+        let _scope = crate::settings::CacheScope::new();
+        let (mut p, i) = page_with("retentionJunkDays");
+        assert!(matches!(p.apply(i as u32, FormValue::Text("7".into())), Act::Applied(_)));
+        p.apply(i as u32, FormValue::Text("5000".into()));
+        assert_eq!(p.rows[i].text, "5000");
+        assert!(p.form.focus_row(i as u32));
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert_eq!(p.field_error("retentionJunkDays"), None);
+        assert_eq!(p.rows[i].text, "7");
+        assert!(p.take_deferred().is_empty());
+    }
+
+    #[test]
     fn a_wrong_delimiter_is_said_under_its_field_not_in_a_toast() {
         let _scope = crate::settings::CacheScope::new();
         let (mut p, i) = page_with("subAddressDelimiter");
@@ -3147,7 +3217,7 @@ mod tests {
                 assert_eq!(commit::of(r).is_some(), control, "{id}: {} ({})", r.key, r.kind);
                 // a toggle or a choice outside a saved section applies at once; text is a field or a form
                 match r.kind.as_str() {
-                    "toggle" | "select" if !r.key.starts_with("ai.") && !r.key.starts_with("server.vacation.") && !r.key.starts_with("tag.new") && !r.key.starts_with("server.ident.f.") =>
+                    "toggle" | "select" if !r.key.starts_with("ai.") && !r.key.starts_with("server.vacation.") && !r.key.starts_with("tag.new") && !r.key.starts_with("server.ident.f.") && !r.key.starts_with("server.rule.") =>
                         assert_eq!(commit::of(r), Some(commit::Commit::Immediate), "{id}: {}", r.key),
                     "text" | "password" => assert_ne!(commit::of(r), Some(commit::Commit::Immediate), "{id}: {}", r.key),
                     _ => {}

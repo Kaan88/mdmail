@@ -17,10 +17,13 @@ pub enum Commit { Immediate, Field, Form }
 
 /// Keys of rows that are part of a section saved by its own button (see [`Commit::Form`]).
 fn in_form(key: &str) -> bool {
-    const PREFIXES: [&str; 6] = ["server.vacation.", "server.ident.f.", "server.masked.new", "ai.", "tag.new", "other-address.input"];
+    const PREFIXES: [&str; 8] = ["server.vacation.", "server.ident.f.", "server.masked.new", "server.masked.desc", "server.rule.", "ai.", "tag.new", "other-address.input"];
     const KEYS: [&str; 3] = ["server.cal.newname", "server.book.newname", "server.folder.newname"];
-    // the AI page's tab strip only changes the view
-    key != crate::ui::assistant_settings::TAB && (PREFIXES.iter().any(|p| key.starts_with(p)) || KEYS.contains(&key))
+    // written to the server the moment they change, not with the reply's Save
+    const AT_ONCE: [&str; 3] = ["server.vacation.isEnabled", "server.vacation.fromDate", "server.vacation.toDate"];
+    // the AI page's tab strip only changes the view; a filter's delete and the list's reload act at once
+    key != crate::ui::assistant_settings::TAB && !AT_ONCE.contains(&key) && !key.starts_with("server.rule.delete:") && key != "server.rule.reload"
+        && (PREFIXES.iter().any(|p| key.starts_with(p)) || KEYS.contains(&key))
 }
 
 /// The commit model of row `r`; None for a row with no control (a heading, a note, a value, a meter).
@@ -67,7 +70,8 @@ mod tests {
     #[test]
     fn toggles_choices_and_buttons_apply_at_once() {
         for (kind, key) in [("toggle", "showPreview"), ("select", "theme"), ("rule", "r1"), ("model", "ai.show-model.x"), ("button", "settings.retry"),
-            ("identity", "server.ident.edit:a"), ("details", "x"), ("select", crate::ui::assistant_settings::TAB)] {
+            ("identity", "server.ident.edit:a"), ("details", "x"), ("select", crate::ui::assistant_settings::TAB),
+            ("toggle", "server.vacation.isEnabled"), ("button", "server.rule.delete:r1"), ("button", "server.rule.reload")] {
             let want = if key.starts_with("ai.show") { Commit::Form } else { Commit::Immediate };
             assert_eq!(of(&row(kind, key)), Some(want), "{kind} {key}");
         }
@@ -75,19 +79,25 @@ mod tests {
 
     #[test]
     fn one_line_texts_are_fields() {
-        for key in ["retentionTrashDays", "subAddressDelimiter", "tag.rename:work", "server.cal.rename:c1", "server.folder.rename:f", "server.masked.desc:m"] {
+        for key in ["retentionTrashDays", "subAddressDelimiter", "tag.rename:work", "server.cal.rename:c1", "server.folder.rename:f"] {
             assert_eq!(of(&row("text", key)), Some(Commit::Field), "{key}");
         }
     }
 
     #[test]
     fn sections_with_their_own_save_are_forms() {
-        for (kind, key) in [("text", "ai.c.x.base"), ("password", "ai.c.x.key"), ("toggle", "server.vacation.isEnabled"), ("text", "server.vacation.subject"),
+        for (kind, key) in [("text", "ai.c.x.base"), ("password", "ai.c.x.key"), ("text", "server.vacation.subject"), ("text", "server.masked.desc"), ("text", "server.rule.name"), ("text", "server.rule.condition.value:0"), ("text", "server.rule.condition.header:1"),
             ("text", "server.ident.f.name"), ("toggle", "server.ident.f.html"), ("text", "server.cal.newname"), ("text", "server.book.newname"),
             ("text", "server.folder.newname"), ("text", "server.masked.newsite"), ("text", crate::settings::TAG_NEW_NAME), ("select", crate::settings::TAG_NEW_COLOUR),
             ("text", "other-address.input"), ("textarea", "server.sieve.text"), ("textarea", "signature")] {
             assert_eq!(of(&row(kind, key)), Some(Commit::Form), "{kind} {key}");
         }
+    }
+
+    #[test]
+    fn the_reply_s_dates_are_fields_written_at_once() {
+        // they reach the server when typed, not with the reply's Save
+        for key in ["server.vacation.fromDate", "server.vacation.toDate"] { assert_eq!(of(&row("text", key)), Some(Commit::Field), "{key}"); }
     }
 
     #[test]
