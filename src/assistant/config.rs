@@ -917,6 +917,8 @@ impl Settings {
         let before_ids: Vec<String> = file.get("assistant").filter(|a| a.is_object())
             .map(|a| Settings::from_value(a, &|_| None).connections.into_iter().filter_map(|c| c.slot()).collect())
             .unwrap_or_default();
+        // the one-time migration: the file has no `connections` array yet
+        let migrating = file.get("assistant").and_then(|a| a.get("connections")).is_none();
         let mut object = file.get("assistant").and_then(Value::as_object).cloned().unwrap_or_default();
         for k in V2_FIELDS { object.remove(k); }
         if let Value::Object(fields) = self.to_value() { object.extend(fields); }
@@ -928,7 +930,10 @@ impl Settings {
             let Some(slot) = c.slot() else { continue };
             slots.push((slot, c.key.trim().to_string(), c.bound_origin(&c.base_url)?));
         }
-        for gone in before_ids.into_iter().chain([OPENAI_SECRET.to_string(), ANTHROPIC_SECRET.to_string()]) {
+        // the legacy slots go only in the migration: afterwards one may hold a key synced from
+        // another device (key sync on, Assistant sync paused) that no local connection names yet
+        let legacy = [OPENAI_SECRET.to_string(), ANTHROPIC_SECRET.to_string()];
+        for gone in before_ids.into_iter().chain(legacy.into_iter().filter(|_| migrating)) {
             if !slots.iter().any(|(s, _, _)| *s == gone) { slots.push((gone, String::new(), String::new())); }
         }
         let before: Vec<Option<String>> = slots.iter().map(|(name, _, _)| crate::secrets::get(name)).collect();
@@ -1784,6 +1789,31 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path()).unwrap(), "{not json");
         let _ = std::fs::remove_file(path());
         crate::secrets::delete(ANTHROPIC_SECRET);
+    }
+
+    #[test]
+    fn a_save_after_the_migration_leaves_the_legacy_key_slots_alone() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        // key sync brought a legacy slot; Assistant sync is paused so no local connection names it
+        write_file(&json!({"assistant": {"version": 3, "connections": [
+            {"id": "c2", "type": "openai", "name": "Two", "baseUrl": "https://two.example.test/v1"}],
+            "defaultConnection": "c2"}})).unwrap();
+        assert!(write_entry(ANTHROPIC_SECRET, "sk-synced-ant", "https://api.anthropic.com"));
+        let mut s = Settings::load();
+        s.set_key("c2", "sk-two");
+        s.save().unwrap();
+        assert!(crate::secrets::get(ANTHROPIC_SECRET).is_some(), "the synced key survives a save");
+        assert!(crate::secrets::get(&secret_name("c2")).is_some());
+        // the migration itself still removes a legacy slot nothing uses
+        clean_store();
+        write_file(&json!({"assistant": {"version": 2, "openaiBaseUrl": "https://one.example.test/v1"}})).unwrap();
+        assert!(write_entry(OPENAI_SECRET, "sk-one", "https://one.example.test"));
+        let mut s = Settings::load();
+        s.remove_connection("openai");
+        s.save().unwrap();
+        assert_eq!(crate::secrets::get(OPENAI_SECRET), None);
+        clean_store();
     }
 
     #[test]
