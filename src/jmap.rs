@@ -2983,13 +2983,18 @@ impl Client {
     }
 
     /// A submission of `email` other than `except` that is still held or already went out
-    /// (what a create whose answer was lost may have made); None when there is none.
+    /// (what a create whose answer was lost may have made); None when there is none. Err when
+    /// the server's answers do not add up (a record it listed but did not return).
     /// With it, its release time (Unix ms) when the server gives one.
     fn live_submission_of(&self, acc: &str, email: &str, except: &str) -> R<Option<(String, Option<i64>)>> {
         let ids = self.query_all("EmailSubmission/query", acc, json!({"filter": {"emailIds": [email]}}))?;
         let ids: Vec<Value> = ids.into_iter().filter(|s| s != except).collect();
         if ids.is_empty() { return Ok(None); }
         let list = self.get_all("EmailSubmission/get", acc, &ids, Some(&json!(["id", "emailId", "undoStatus", "deliveryStatus", "sendAt"])))?;
+        let returned = list.iter().filter(|s| ids.contains(&s["id"])).map(|s| &s["id"]).collect::<HashSet<_>>();
+        if returned.len() != ids.len() || list.iter().any(|s| s["emailId"] != email) {
+            return Err("The server's list of scheduled sends did not add up.".into());
+        }
         Ok(list.iter().find(|s| s["id"] != except && s["emailId"] == email && (
             matches!(s["undoStatus"].as_str(), Some("pending" | "final"))
                 || s["deliveryStatus"].as_object().is_some_and(|d| d.values().any(|r| r["delivered"] == "yes"))
@@ -5273,6 +5278,10 @@ mod tests {
         let (res, calls) = reschedule_against(&[Create::Lost], &[Check::Fails]);
         assert_eq!(res.unwrap_err(), RESCHEDULE_UNKNOWN);
         assert_eq!(calls, ["get", "cancel", "create", "check"], "no fallback and no clean-up");
+        // listed but not returned does not add up: unknown, not "none"
+        let (res, calls) = reschedule_against(&[Create::Lost], &[Check::Short]);
+        assert_eq!(res.unwrap_err(), RESCHEDULE_UNKNOWN);
+        assert_eq!(calls, ["get", "cancel", "create", "check", "check-get"]);
     }
 
     #[test]
