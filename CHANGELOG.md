@@ -9,6 +9,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - AI connections: saving them no longer deletes an API key that came in by device sync while Assistant sync is paused on this device.
 - Settings > AI Assistant labels an API key "This device" until a sync passphrase exists and key sync can run, instead of "Synced".
+- Settings > AI Assistant: typing an API key again, even the same one, to re-check which address it is for now counts as a change you can save or discard.
 
 ## 0.8.0 — 2026-12-08
 

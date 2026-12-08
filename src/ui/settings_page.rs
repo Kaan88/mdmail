@@ -748,7 +748,8 @@ impl Page {
             let mut s = s.clone();
             for c in &mut s.connections {
                 c.model_list.clear();
-                c.binding = None;
+                // a key typed again (to bind it to the address) is an edit, though its text is the same
+                c.binding = matches!(c.binding, Some(crate::assistant::config::KeyBinding::Entered(_))).then(|| crate::assistant::config::KeyBinding::Entered(String::new()));
             }
             s
         };
@@ -3170,6 +3171,22 @@ mod tests {
         assert!(again.ai_dirty());
         again.ai_was_saved();
         assert!(!again.has_unsaved());
+    }
+
+    #[test]
+    fn typing_the_same_key_again_counts_as_an_edit_only_when_it_rebinds_the_key() {
+        use crate::assistant::config::{Kind, KeyBinding};
+        let mut p = Page::new(false, settings::Account::default());
+        let mut form = ai::for_file();
+        let id = form.add_named("anthropic", Kind::Anthropic, "").unwrap();
+        // a stored key whose origin is unknown must be entered again
+        form.set_key(&id, "sk-same");
+        form.conn_mut(&id).unwrap().binding = Some(KeyBinding::Saved { slot: "ai-anthropic-key".into(), origin: String::new() });
+        p.ai_saved = Some(form.clone());
+        p.ai_form = Some(form);
+        assert!(!p.ai_dirty(), "an untouched field is not an edit");
+        p.ai_form.as_mut().unwrap().set_key(&id, "sk-same");
+        assert!(p.ai_dirty(), "re-entering the same key re-verifies its origin and can be saved");
     }
 
     #[test]
