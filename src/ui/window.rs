@@ -780,7 +780,7 @@ impl Shell {
     fn install_sender_identities(&mut self, cx: &mut Cx<'_, Msg>, client: &jmap::Client, ids: &[Value]) {
         crate::set_identities(client, ids);
         self.compose_identities_changed(ids);
-        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::COMPOSING)) { page.load(); }
+        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES)) { page.load(); }
         cx.request_redraw_all();
     }
 
@@ -3015,6 +3015,7 @@ impl Shell {
             Pick::Folder(login, c) => return self.folder_cmd(cx, &login, c),
             Pick::Body(c) => return self.body_chose(cx, c),
             Pick::Edit(a) => return self.settings_edit(cx, a),
+            Pick::SettingsTag { login, tag, choice } => return self.settings_tag_pick(cx, &login, &tag, choice),
             Pick::Admin(i) => return self.admin_range(cx, i),
         };
         match a {
@@ -4916,7 +4917,7 @@ impl App for Shell {
                     }
                     shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || (history_changed && page.tab_id() == crate::settings::page::AI)) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::SYNC || (history_changed && page.tab_id() == crate::settings::page::AI)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));

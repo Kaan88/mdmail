@@ -25,6 +25,7 @@ use mdshared_ui::menu::{Item, MarkedItem};
 use serde_json::{json, Value};
 
 mod ai_split;
+mod catalog;
 
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
 pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
@@ -136,7 +137,7 @@ pub const SERVER_WAIT: &str = "Still reading this page from the server: try agai
 
 /// The parts of pages whose rows come from the server, in part or whole (`server_settings::rows`),
 /// each read by `server_settings::load` under its own name.
-pub const SERVER_PARTS: [&str; 9] = ["account", "security", "composing", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
+pub const SERVER_PARTS: [&str; 9] = ["account", "addresses", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
 
 /// The server-backed parts of page `id` (`settings::PAGES`), in the page's order.
 pub fn server_parts(id: &str) -> Vec<&'static str> {
@@ -218,12 +219,14 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
 pub const NOTE_ID: u32 = 1 << 20;
 pub const VALUE_ID: u32 = 1 << 21;
 const AI_MODEL: u32 = 1 << 22;
+const CHILD_ID: u32 = 1 << 23;
 /// Claude on this computer's model row (`ai.c.<id>.claudeModel`).
 fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai::CLAUDE_MODEL) }
 
 /// A settings row as the form's row; `id` is its index in the page (with `NOTE_ID` or `VALUE_ID`
-/// for a note or a read-only value), apart from the Claude model row whose ID is fixed.
+/// for a note or a read-only value), with a separate range for child marks. The Claude model ID is fixed.
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
+    let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
         "section" | "empty" => Row::header(r.label.clone()),
         "toggle" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
@@ -292,21 +295,24 @@ fn lines_preview(text: &str, desc: &str) -> String {
 /// The line under a page's title (`docs/mockups/settings-*.html`).
 pub fn subtitle(id: &str) -> &'static str {
     match id {
-        "account" => "The account you are looking at, the addresses you send from, and your other accounts.",
-        "privacy" => "Your password and sign-in, remote content, senders outside your organisation and read receipts.",
+        "account" => "Manage sign-ins and mail across accounts.",
+        "addresses" => "Choose the addresses and signatures you send from.",
+        "privacy" => "Passwords, sign-in and access to your mail account.",
         "notifications" => "New mail, reminders and the sound they make.",
-        "general" => "Times, starting with Windows and the default mail app.",
+        "general" => "Dates, times, startup and links.",
         "appearance" => "Customise the look and feel of mdmail.",
         "accessibility" => "Reading, contrast, motion and the keyboard.",
-        "reading" => "The message list, opening messages, attachments and deleting.",
-        "composing" => "Writing, replying, signatures and sending.",
+        "reading" => "Opening messages, attachments and remote content.",
+        "composing" => "Writing, replying and sending.",
         "rules" => "The automatic reply while you are away, and the filters the server runs on new mail.",
-        "folders" => "Your folders, and messages deleted for good that the server can still put back.",
+        "folders" => "Organise mail with folders and tags.",
         "calendar" => "Views, working days, calendars and tasks.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
         "ai" => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
-        "backup" => "Settings sync, backup, fixing problems, updates and the version.",
+        "retention" => "Choose how mail is archived, deleted and recovered.",
+        "sync" => "Sync settings between devices and back them up.",
+        "backup" => "Check for updates, refresh cached data or reset settings.",
         _ => "",
     }
 }
@@ -315,18 +321,18 @@ pub fn subtitle(id: &str) -> &'static str {
 pub fn tab_icon(id: &str) -> &'static str {
     use crate::ui::icons as i;
     match id {
-        "account" => i::USER,
+        "account" | "addresses" => i::USER,
         "privacy" => i::SHIELD,
         "notifications" => i::BELL,
         "accessibility" => i::EYE,
-        "reading" => i::MAIL,
+        "reading" | "message_list" => i::MAIL,
         "composing" => i::EDIT,
         "rules" => i::FILTER,
         "folders" => i::FOLDER,
         "files" => i::FOLDER_OPEN,
         "calendar" => i::CALENDAR,
         "contacts" => i::CONTACTS,
-        "backup" => i::ARCHIVE,
+        "backup" | "retention" | "sync" => i::ARCHIVE,
         "appearance" => i::PALETTE,
         "ai" => i::STAR,
         _ => i::GEAR,
@@ -344,23 +350,24 @@ pub fn page_matches(label: &str, q: &str) -> bool {
 /// them when `q` is empty or the page's own name matches.
 pub fn filter_rows(rows: Vec<SettingRow>, q: &str, page: &str) -> Vec<SettingRow> {
     if q.is_empty() || page_matches(page, q) { return rows; }
-    // a button's or a value's own text too ("Export", "Sign out")
-    let hit = |r: &SettingRow| [&r.label, &r.desc].into_iter().chain(r.options.iter())
-        .chain(matches!(r.kind.as_str(), "button" | "value").then_some(&r.text)).any(|t| t.to_lowercase().contains(q))
-        || (ai::key_test(&r.key).is_some() && "test connection".contains(q))
-        || (matches!(ai::conn_field(&r.key), Some((_, "base"))) && "base url".contains(q));
-    let mut out: Vec<SettingRow> = vec![];
-    let mut section: Option<SettingRow> = None;
-    let mut addresses_match = false;
-    for r in rows {
-        if r.kind == "section" {
-            addresses_match = r.key == OTHER_ADDRESSES_SECTION && hit(&r);
-            section = Some(r);
-            continue;
-        }
-        if addresses_match || hit(&r) {
-            if let Some(h) = section.take() { out.push(h); }
-            out.push(r);
+    matching_rows(rows, q, &[])
+}
+
+fn matching_rows(rows: Vec<SettingRow>, q: &str, sections: &[&str]) -> Vec<SettingRow> {
+    let mut out = Vec::new();
+    let mut section = None;
+    let mut section_matches = false;
+    let section_hit = |row: &SettingRow| row.label.to_lowercase().contains(q) || sections.contains(&row.label.as_str());
+    let has_section_hit = rows.iter().any(|row| row.kind == "section" && section_hit(row));
+    for row in rows {
+        let hit = catalog::row_hit(&row, q);
+        if row.kind == "section" {
+            section_matches = section_hit(&row) || (!has_section_hit && hit);
+            section = Some(row);
+            if section_matches { out.extend(section.take()); }
+        } else if section_matches || hit {
+            out.extend(section.take());
+            out.push(row);
         }
     }
     out
@@ -431,6 +438,10 @@ pub struct Page {
     form_tab: Option<usize>,
     /// The page's rows, by the form's id.
     pub rows: Vec<SettingRow>,
+    disabled: std::collections::HashSet<String>,
+    reveal_match: bool,
+    match_flash: Option<usize>,
+    scope: String,
     /// The keystore may be read and written (a live session outside the automation).
     pub store: bool,
     /// The account page's lines.
@@ -490,6 +501,7 @@ pub struct Page {
     /// The page's server data has been read since it was shown: until then a server row's
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
+    pub(super) server_loading: bool,
     deferred: Vec<Act>,
     /// When the Filters list was last read again on its own (`settings_filters_refresh`).
     pub(super) refreshed: Option<std::time::Instant>,
@@ -519,9 +531,9 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
+            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, server_loading: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -584,20 +596,20 @@ impl Page {
         self.hide_ai_keys();
         let was = self.tab;
         self.query = q;
+        self.reveal_match = !self.query.is_empty() && !self.in_list();
+        self.match_flash = None;
         self.ai_split.wide = false;
         self.ai_reveal_focus = None;
-        let s = Settings::load();
-        // the AI page's rows read the assistant's file only, never the keystore, to match
-        let cfg = crate::ai::Config::load_local();
         self.shown = (0..self.tabs.len()).filter(|&i| {
             let t = &self.tabs[i];
-            // the page's own name matches even when its rows come from the server
-            self.query.is_empty() || page_matches(&t.label, &self.query) || !filter_rows(self.rows_of(&s, &t.id, &cfg), &self.query, &t.label).is_empty()
+            self.query.is_empty() || catalog::page_hit(&t.id, &t.label, &self.query)
+                || (!self.accounts_only && catalog::page_has_rows(&t.id, &self.query, self.store))
+                || (t.id == "account" && self.managed_accounts.iter().any(|r| catalog::row_hit(r, &self.query)))
         }).collect();
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
         }
-        if self.tab != was { self.server_ready = false; }
+        if self.tab != was { self.server_ready = false; self.server_loading = false; }
         self.form = Form::new("", vec![]);
         self.load();
         // the list changed (or the page did): its page is scrolled into view at the next draw,
@@ -605,8 +617,26 @@ impl Page {
         self.nav_reveal = true;
     }
 
+    /// Transfer keyboard focus from Search settings to the matching row.
+    pub(super) fn enter_search_result(&mut self) -> bool {
+        if self.query.is_empty() || self.shown.is_empty() { return false; }
+        if self.in_list() && !self.open(self.tab) { return false; }
+        self.kb = true;
+        self.reveal_match = true;
+        true
+    }
+
     /// The pages the list shows (all, or those the search matched).
     pub fn shown(&self) -> &[usize] { &self.shown }
+
+    pub(super) fn changes_dependents(&self, form_index: usize) -> bool {
+        self.form.rows().get(form_index).and_then(Row::id).and_then(|id| self.form_row_index(id))
+            .is_some_and(|i| {
+                let key = self.rows[i].key.as_str();
+                matches!(key, "signatureNewMailEnabled" | "signatureReplyForwardEnabled")
+                    || self.rows.iter().any(|row| catalog::dependency(&row.key).is_some_and(|(parent, _)| key == parent))
+            })
+    }
 
     /// The page shown now.
     /// Whether the system's contrast theme is on (the form and the nav hover then change at once).
@@ -635,7 +665,28 @@ impl Page {
             self.ai_saved = self.ai_form.clone();
         }
         let rows = self.rows_of(&s, &id, &self.config());
-        let rows = filter_rows(rows, &self.query, &self.title_of(&id));
+        self.disabled = rows.iter().filter_map(|r| {
+            let (parent, _) = catalog::dependency(&r.key)?;
+            catalog::parent_off(&rows, parent).then(|| r.key.clone())
+        }).collect();
+        let label = self.title_of(&id);
+        let rows = if self.query.is_empty() || catalog::page_hit(&id, &label, &self.query) {
+            rows
+        } else {
+            let sections: Vec<_> = catalog::sections(&id, &self.query).collect();
+            let mut filtered = matching_rows(rows, &self.query, &sections);
+            if filtered.is_empty() && !self.shown.is_empty() {
+                let (heading, desc) = if self.server_loading {
+                    ("Loading settings…", "Reading this page from your mail server.")
+                } else {
+                    (sections.first().copied().unwrap_or("Setting unavailable"),
+                     "This setting is unavailable for the current account or device.")
+                };
+                filtered.push(row_of("section", String::new(), heading, desc, ""));
+            }
+            filtered
+        };
+        self.scope = catalog::scope(&s, &id, &self.account.email, self.accounts_only);
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
         let editor_changed = (is_editor(&self.rows) || is_editor(&rows))
             && !self.rows.iter().map(|r| (&r.key, &r.kind)).eq(rows.iter().map(|r| (&r.key, &r.kind)));
@@ -833,8 +884,7 @@ impl Page {
     }
 
     /// Page `id`'s rows: each part with what the server has for it, or a note without a server;
-    /// the keystore's rows only with the keystore. The search finds rows by these too (API keys
-    /// and the like come from the server).
+    /// the keystore's rows only with the keystore.
     fn rows_of(&self, s: &Settings, id: &str, cfg: &crate::ai::Config) -> Vec<SettingRow> {
         if self.accounts_only { return self.managed_accounts.clone(); }
         let srv = self.srv.clone();
@@ -884,17 +934,32 @@ impl Page {
                 }
             }
         }
-        if id == "account" {
+        if id == "addresses" {
             if let Some(login) = &self.login { rows.extend(self.other_address_rows(s, login)); }
-            rows.splice(0..0, self.managed_accounts.iter().cloned());
         }
-        if id == "appearance" { rows.extend(crate::shared_mail::settings_rows(s)); }
+        if id == "account" {
+            rows.splice(0..0, self.managed_accounts.iter().cloned());
+            rows.extend(crate::shared_mail::settings_rows(s));
+        }
         if id == "ai" && self.store && crate::device_sync::status().keys_locked {
             for row in rows.iter_mut().filter(|row| row.kind == "password" && row.key.starts_with("ai.c.")) {
                 row.desc.push_str(" Synced keys are locked on this device.");
             }
         }
         if !self.store { rows.retain(|row| !row.key.starts_with("deviceSync.")); }
+        if catalog::account_page(id) && self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1 {
+            rows.insert(0, row_of("button", "settings.account".into(), "", "", "Switch account"));
+        }
+        for row in &mut rows {
+            if let Some(scope) = catalog::row_scope(s, id, row) {
+                if !row.desc.is_empty() { row.desc.push(' '); }
+                row.desc.push_str(scope);
+                row.desc.push('.');
+            }
+            if let Some((_, reason)) = catalog::dependency(&row.key) {
+                row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
+            }
+        }
         without_store_rows(rows, self.store)
     }
 
@@ -915,7 +980,7 @@ impl Page {
     pub(super) fn edit_other_addresses(&mut self, key: &str) -> Option<Result<(), String>> {
         let add = key == OTHER_ADDRESS_ADD;
         let address = if add { &self.other_address_input } else { key.strip_prefix(OTHER_ADDRESS_REMOVE)? };
-        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == crate::settings::page::ACCOUNT);
+        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == crate::settings::page::ADDRESSES);
         let result = login.ok_or_else(|| "Sign in to manage your other addresses.".to_string())
             .and_then(|login| crate::other_addresses::edit(login, address, add));
         if result.is_ok() {
@@ -923,6 +988,16 @@ impl Page {
             self.load();
         }
         Some(result)
+    }
+
+    pub(super) fn tag_menu_pick(&mut self, login: &str, tag: &str, choice: usize) -> Act {
+        if self.tab_id() != "folders" || self.login.clone().unwrap_or_else(crate::mail::view_login) != login {
+            return Act::None;
+        }
+        if self.row_by_key("folders", &format!("tag.rename:{tag}")).is_none() { return Act::None; }
+        if choice == usize::MAX { return Act::Button(format!("tag.delete:{tag}")); }
+        let row = row_of("select", format!("tag.colour:{tag}"), "Colour", "", "");
+        self.tag_apply(&row, FormValue::Choice(choice))
     }
 
     /// A change on the Email tags section's own rows: the new tag's name and colour (kept on the
@@ -1005,6 +1080,10 @@ impl Page {
             let row = &self.rows[r];
             let control = form_row(r as u32, row);
             if let Some(id) = control.as_ref().and_then(Row::id) {
+                if catalog::dependency(&row.key).is_some() {
+                    self.form.show_as_child(id);
+                    self.form.set_disabled(id, self.disabled.contains(&row.key).then(|| row.desc.clone()));
+                }
                 if matches!(control, Some(Row::Toggle { .. })) {
                     if row.kind == "model" {
                         self.form.show_as_checkbox(id);
@@ -1017,6 +1096,8 @@ impl Page {
                 if matches!(control, Some(Row::Text { .. })) {
                     let suffix = if ai::key_test(&row.key).is_some() {
                         FieldSuffix::new().show_secret("Show", "Hide").button("Test connection")
+                    } else if row.key.starts_with("tag.rename:") {
+                        FieldSuffix::new().button(row.options.get(row.index as usize).map_or("Colour", String::as_str))
                     } else { FieldSuffix::default() };
                     self.form.show_with_suffix(id, suffix);
                 }
@@ -1042,7 +1123,7 @@ impl Page {
                     if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
                     if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
                 }
-                self.form.show_with_controls(r as u32, c);
+                self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
             if is_ai_model(&row.key) && row.kind == "text" {
                 self.form.show_as_combo(AI_MODEL, crate::assistant::config::CLAUDE_MODELS.iter()
@@ -1056,7 +1137,7 @@ impl Page {
             // through `set_rows`, and the id may now be another row
             if matches!(control, Some(Row::Action { .. })) {
                 let help = action_help(row);
-                self.form.describe_action(r as u32, help);
+                self.form.describe_action(control.as_ref().and_then(Row::id).unwrap(), help);
             }
         }
         // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
@@ -1091,8 +1172,10 @@ impl Page {
         if i >= self.tabs.len() || !self.shown.contains(&i) { return false; }
         self.flush_deferred();
         self.stash_lines();
-        if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); }
+        if i != self.tab { self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); }
         self.tab = i;
+        self.reveal_match = !self.query.is_empty();
+        self.match_flash = None;
         self.ai_split.wide = false;
         self.ai_reveal_focus = None;
         self.back_list = false;
@@ -1107,7 +1190,20 @@ impl Page {
     /// Shows the page with this id (or the old id of a page it took in: "vacation" opens Rules &
     /// out of office).
     pub fn open_id(&mut self, id: &str) -> bool {
-        let id = settings::page_def(id).map_or(id, |d| d.id);
+        let (page, key) = id.split_once('/').unwrap_or((id, ""));
+        if let Some((destination, label)) = catalog::deep_link(if key.is_empty() { page } else { key }) {
+            let Some(i) = self.tabs.iter().position(|tab| tab.id == destination) else { return false };
+            self.search("");
+            if self.open(i) {
+                self.find.field_mut().set_text(&label);
+                self.search(&label);
+                self.back_list = false;
+                self.reveal_match = true;
+                return true;
+            }
+            return false;
+        }
+        let id = settings::page_def(page).map_or(page, |d| d.id);
         match self.tabs.iter().position(|t| t.id == id) { Some(i) => self.open(i), None => false }
     }
 
@@ -1129,7 +1225,7 @@ impl Page {
 
     fn form_row_index(&self, id: u32) -> Option<usize> {
         if id == AI_MODEL { (self.tab_id() == "ai").then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
-        else { self.rows.get(id as usize).map(|_| id as usize) }
+        else { let index = (id & !CHILD_ID) as usize; self.rows.get(index).map(|_| index) }
     }
 
     /// [`flush`](Self::flush) where the window does not hear the answer at once: kept for it
@@ -1212,7 +1308,7 @@ impl Page {
         use mdshared_ui::menu::ChipTone;
         let (message, ok) = self.ai_feedback.get(&ai::key_test(&row.key).unwrap_or_else(|| row.key.clone()))?;
         let tone = match ok { Some(true) => ChipTone::Success, Some(false) => ChipTone::Error, None => ChipTone::Neutral };
-        let text = if row.desc == ai::KEY_REENTRY { format!("{} {message}", row.desc) } else { message.clone() };
+        let text = if row.desc.starts_with(ai::KEY_REENTRY) { format!("{} {message}", ai::KEY_REENTRY) } else { message.clone() };
         Some((text, tone))
     }
 
@@ -1240,8 +1336,9 @@ impl Page {
     }
 
     /// Applies a change of the form's row `id`.
-    pub fn apply(&mut self, id: u32, v: FormValue) -> Act {        let Some(r) = self.rows.get(id as usize).cloned() else { return Act::None };
-        if r.key.is_empty() { return Act::None; }
+    pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
+        let Some(r) = self.form_row_index(id).map(|i| self.rows[i].clone()) else { return Act::None };
+        if r.key.is_empty() || self.disabled.contains(&r.key) { return Act::None; }
         if r.key.starts_with("deviceSync.") && !self.store { return Act::None; }
         if r.key == "deviceSync.passphrase" {
             if let FormValue::Text(value) = v { self.sync_passphrase = zeroize::Zeroizing::new(value); }
@@ -1331,7 +1428,7 @@ impl Page {
         // registers with Windows: not from the demo or a test run
         if needs_system(&r.key) && !self.store {
             self.load();
-            return Act::Say("Not in the demo: this would change what Windows starts.".into());
+            return Act::Say("The demo cannot change which apps start at sign-in.".into());
         }
         // Start with Windows: registered first, so a refusal leaves the setting as it was
         if needs_system(&r.key) {
@@ -1373,7 +1470,7 @@ impl Page {
             Outcome::Action(id) => {
                 // set_rows clears the completed press. Keep the row key and the slot first.
                 let press = self.form.take_control_press();
-                let Some(key) = self.rows.get(id as usize).map(|r| r.key.clone()) else { return Act::None };
+                let Some(key) = self.form_row_index(id).map(|i| self.rows[i].key.clone()) else { return Act::None };
                 let tab = self.tab_id().to_string();
                 self.flush_deferred();
                 let Some(r) = self.row_by_key(&tab, &key).and_then(|i| self.rows.get(i)) else { return Act::None };
@@ -1381,6 +1478,9 @@ impl Page {
                     return if matches!(press, Some(ControlPress { slot: Slot::Button, .. })) {
                         Act::Button(test)
                     } else { Act::None };
+                }
+                if let Some(id) = key.strip_prefix("tag.rename:") {
+                    return Act::Button(format!("tag.menu:{id}"));
                 }
                 match r.kind.as_str() {
                     "textarea" | "details" => {
@@ -1515,7 +1615,7 @@ impl Page {
     /// What a released button does.
     fn button_act(&mut self, h: SetHit) -> Act {
         match h {
-            SetHit::Nav(i) => { if i != self.tab || self.back_list { self.open(i); } self.back_list = false; Act::Redraw }
+            SetHit::Nav(i) => { if i != self.tab || self.back_list || !self.query.is_empty() { self.open(i); } self.back_list = false; Act::Redraw }
             SetHit::Back => { self.show_list(); Act::Redraw }
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
@@ -2086,7 +2186,14 @@ impl Page {
         if !sub.is_empty() {
             p.text(Face::Ui, m.text, page.x + pad - 3.0, page.y + 64.0 + title_extra + subtitle_extra / 2.0, sub, pal.muted, width);
         }
-        let body_top = page.y + TITLE_H + title_extra + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
+        let scope_y = page.y + TITLE_H + title_extra + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
+        let chip_height = super::tokens::CHIP_H_LARGE * m.text_scale;
+        let chip_pad = super::tokens::CHIP_H / 2.0;
+        let chip_width = (p.measure(Face::Ui, m.text_small, &self.scope) + 2.0 * chip_pad).min(width);
+        let chip = Rect::new(page.x + pad, scope_y, chip_width, chip_height);
+        p.rbox(chip, super::tokens::RADIUS_CHIP, pal.on);
+        p.text(Face::Ui, m.text_small, chip.x + chip_pad, chip.cy(), &self.scope, pal.text, (chip.w - 2.0 * chip_pad).max(0.0));
+        let body_top = chip.bottom() + chip_pad;
         // the find box has the keyboard: no caret in the page (two carets otherwise)
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
@@ -2122,6 +2229,20 @@ impl Page {
             self.form.layout(p, body);
             self.form.focus_row(id);
         }
+        if self.reveal_match {
+            self.reveal_match = self.server_loading && self.rows.iter().any(|r| r.label == "Loading settings…");
+            let matched = self.rows.iter().position(|row| row.kind != "section" && catalog::row_hit(row, &self.query));
+            let index = matched.or_else(|| self.rows.iter().position(|row| row.kind != "section")).unwrap_or_default();
+            self.form.layout(p, body);
+            let control = self.form.rows().get(index).and_then(Row::id);
+            if !self.find_focus {
+                if let Some(id) = control { self.form.focus_row(id); }
+            }
+            if let Some(index) = self.form.rows().get(index).map(|_| index) {
+                self.match_flash = Some(index);
+                anim.set("settings-search-result", 1.0);
+            }
+        }
         // the focused text row's caret (the find box has its own), redrawn alone
         let want = caret_on && !self.find_focus && self.focused_text_row().is_some();
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
@@ -2143,6 +2264,16 @@ impl Page {
             p.restore(clip);
         }
         self.draw_meters(p, pal, body);
+        if let Some(index) = self.match_flash.filter(|_| !self.dropdown_open()) {
+            let strength = anim.value("settings-search-result", 0.0, fluent::MOVE);
+            if strength > 0.0 {
+                let clip = p.clip(body);
+                p.rbox_a(self.form.rect_of_row(index), super::tokens::RADIUS, pal.accent, strength * super::tokens::SEARCH_HIGHLIGHT_ALPHA);
+                p.restore(clip);
+            } else {
+                self.match_flash = None;
+            }
+        }
     }
 
     /// Draws each usage meter's bar (kit `.progress`, 220 px, 4 px high) over its row's button;
@@ -2243,9 +2374,9 @@ mod tests {
     fn first_identity_click_survives_a_pending_text_change_and_form_rebuild() {
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
-        assert!(page.open_id("account"));
-        let id = page.row_by_key("account", "subAddressDelimiter").unwrap() as u32;
-        let identity = page.row_by_key("account", "server.ident.edit:i2").unwrap();
+        assert!(page.open_id("addresses"));
+        let id = page.row_by_key("addresses", "subAddressDelimiter").unwrap() as u32;
+        let identity = page.row_by_key("addresses", "server.ident.edit:i2").unwrap();
         let fi = page.form_index(identity).unwrap();
         let mut bitmap = mdshared_text::Bitmap::new(1280, 1600);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -2313,7 +2444,7 @@ mod tests {
     fn identity_overflow_pointer_escape_and_focus_after_reload() {
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
-        assert!(page.open_id("account"));
+        assert!(page.open_id("addresses"));
         let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
         let fi = page.form_index(i).unwrap();
         let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
@@ -2554,7 +2685,7 @@ mod tests {
         ));
         assert!(page.open_id("ai"));
         let row = page.rows[page.row_by_key("ai", "ai.c.openai.key").unwrap()].clone();
-        assert_eq!(row.desc, ai::KEY_REENTRY);
+        assert!(row.desc.starts_with(ai::KEY_REENTRY));
         let test = "ai.test.openai";
         page.set_ai_feedback(test.into(), "Testing…", None);
         assert!(!page.expire_ai_feedback(test));
@@ -2562,7 +2693,7 @@ mod tests {
         assert_eq!(page.row_status(&row), Some((format!("{} ••• denied", ai::KEY_REENTRY), ChipTone::Error)));
         assert!(page.expire_ai_feedback(test));
         assert_eq!(page.row_status(&row), None);
-        assert_eq!(page.rows[page.row_by_key("ai", "ai.c.openai.key").unwrap()].desc, ai::KEY_REENTRY);
+        assert!(page.rows[page.row_by_key("ai", "ai.c.openai.key").unwrap()].desc.starts_with(ai::KEY_REENTRY));
     }
 
     #[test]
@@ -2817,7 +2948,7 @@ mod tests {
     fn typed_trusted_senders(login: Option<&str>) -> (Page, String) {
         let mut p = Page::new(false, settings::Account::default());
         p.login = login.map(String::from);
-        assert!(p.open_id(crate::settings::page::PRIVACY));
+        assert!(p.open_id(crate::settings::page::READING));
         let i = p.rows.iter().position(|r| r.kind == "textarea" && r.label == "Trusted senders").expect("the editor's row");
         let key = p.rows[i].key.clone();
         assert_eq!(p.open_lines(i), Act::Redraw);
@@ -2842,7 +2973,7 @@ mod tests {
         assert!(p.has_unsaved(), "the draft is kept while the search hides it");
         // clearing the search brings it back with its text
         p.search("");
-        p.open_id(crate::settings::page::PRIVACY);
+        p.open_id(crate::settings::page::READING);
         assert_eq!(open_text(&p), Some((key.as_str(), typed.as_str())));
     }
 
@@ -2853,13 +2984,13 @@ mod tests {
         assert!(p.open_id(crate::settings::page::GENERAL));
         assert!(p.lines.is_none());
         assert!(p.has_unsaved());
-        assert!(p.open_id(crate::settings::page::PRIVACY));
+        assert!(p.open_id(crate::settings::page::READING));
         assert_eq!(open_text(&p), Some((key.as_str(), typed.as_str())));
         // an editor opened and not typed into closes as before
         p.lines.as_mut().unwrap().area = TextArea::with_text(&p.lines.as_ref().unwrap().original.clone());
         assert!(!p.has_unsaved());
         assert!(p.open_id(crate::settings::page::GENERAL));
-        assert!(p.open_id(crate::settings::page::PRIVACY));
+        assert!(p.open_id(crate::settings::page::READING));
         assert!(p.lines.is_none());
     }
 
@@ -2870,13 +3001,13 @@ mod tests {
         // the rail's Settings reads a fresh page: the same account's drafts move into it
         let mut again = Page::new(false, settings::Account::default());
         again.login = Some("a@example.test".into());
-        again.open_id(crate::settings::page::PRIVACY);
+        again.open_id(crate::settings::page::READING);
         again.adopt_unsaved(p.take_unsaved());
         assert_eq!(open_text(&again), Some((key.as_str(), typed.as_str())));
         // another account's page never takes them
         let mut other = Page::new(false, settings::Account::default());
         other.login = Some("b@example.test".into());
-        other.open_id(crate::settings::page::PRIVACY);
+        other.open_id(crate::settings::page::READING);
         other.adopt_unsaved(again.take_unsaved());
         assert!(other.lines.is_none());
         assert!(!other.has_unsaved());
@@ -2891,12 +3022,12 @@ mod tests {
         p.begin_save();
         assert!(p.save_next_draft().is_none(), "nothing is applied");
         p.end_save();
-        assert!(!p.open_id(crate::settings::page::PRIVACY) || p.lines.is_none(), "the draft does not open for the other account");
+        assert!(!p.open_id(crate::settings::page::READING) || p.lines.is_none(), "the draft does not open for the other account");
         // the account change itself drops them
         p.discard_unsaved();
         assert!(!p.has_unsaved());
         p.login = Some("a@example.test".into());
-        p.open_id(crate::settings::page::PRIVACY);
+        p.open_id(crate::settings::page::READING);
         assert!(p.lines.is_none());
     }
 
@@ -2906,7 +3037,7 @@ mod tests {
         let srv = crate::server_settings::demo_identities();
         crate::server_settings::button("server.ident.edit:i1", &srv);
         p.srv = Some(srv);
-        assert!(p.open_id(crate::settings::page::ACCOUNT));
+        assert!(p.open_id(crate::settings::page::ADDRESSES));
         p.server_ready = true;
         p.load();
         let i = p.rows.iter().position(|r| r.key == "server.ident.f.sig").expect("the signature editor");
@@ -2930,7 +3061,7 @@ mod tests {
         let srv = crate::server_settings::demo_identities();
         crate::server_settings::button("server.ident.edit:i1", &srv);
         p.srv = Some(srv);
-        assert!(p.open_id(crate::settings::page::ACCOUNT));
+        assert!(p.open_id(crate::settings::page::ADDRESSES));
         p.server_ready = true;
         p.load();
         let i = p.rows.iter().position(|r| r.key == "server.ident.f.sig").unwrap();
@@ -2979,7 +3110,7 @@ mod tests {
     #[test]
     fn device_sync_details_open_with_the_full_status() {
         let mut page = Page::new(false, settings::Account::default());
-        assert!(page.open_id("backup"));
+        assert!(page.open_id("sync"));
         let key = "deviceSync.status";
         let status = format!("Could not send Inbox settings. {}\nNamespace values must be objects.", "Long error details. ".repeat(100));
         page.rows.retain(|row| row.key != key);
@@ -2992,6 +3123,75 @@ mod tests {
         assert_eq!(page.lines.as_ref().unwrap().area.text(), status);
         assert_eq!(page.close_lines(true), Act::Redraw);
         assert!(page.lines.is_none());
+    }
+
+    #[test]
+    fn a_fresh_search_routes_unopened_settings_and_section_headings() {
+        for (query, destination, label) in [
+            ("app password", "privacy", "App passwords"),
+            ("two-step", "privacy", "Two-step sign-in"),
+            ("Starting and closing", "general", "Starting and closing"),
+            ("Theme", "appearance", "Theme"),
+            ("new address", "addresses", "My other addresses"),
+            ("add address", "addresses", "Your addresses"),
+            ("Notification duration", "notifications", "Notification duration"),
+            ("Spaces", "files", "Spaces in file names"),
+        ] {
+            let mut page = Page::new(false, settings::Account::default());
+            page.search(query);
+            assert_eq!(page.tab_id(), destination, "{query}");
+            assert!(page.rows.iter().any(|row| row.label == label), "{query}: {:?}", page.rows);
+        }
+        for q in ["API address", "API key", "Base URL", "Test connection", "Thinking effort", "Saved prompts", "Path to claude", "Chat history"] {
+            assert!(catalog::page_has_rows("ai", &q.to_lowercase(), true), "{q}");
+        }
+    }
+
+    #[test]
+    fn dependent_rows_keep_their_geometry_and_leave_keyboard_focus_when_off() {
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id("calendar"));
+        let child = page.row_by_key("calendar", "calendarDayStartHour").unwrap();
+        let parent = page.row_by_key("calendar", "calendarLimitHours").unwrap();
+        assert!(parent < child);
+        let child_id = form_row(child as u32, &page.rows[child]).unwrap().id().unwrap();
+        assert!(page.form.disabled_reason(child_id).unwrap().contains("Limit visible hours"));
+        assert!(!page.form.focus_row(child_id));
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(900, 720);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let rect = Rect::new(0.0, 0.0, 900.0, 720.0);
+        page.form.layout(&mut painter, rect);
+        let before = (0..page.form.rows().len()).map(|i| page.form.rect_of_row(i)).collect::<Vec<_>>();
+        assert_eq!(page.apply(parent as u32, FormValue::Bool(true)), Act::Applied("calendarLimitHours".into()));
+        page.form.layout(&mut painter, rect);
+        let after = (0..page.form.rows().len()).map(|i| page.form.rect_of_row(i)).collect::<Vec<_>>();
+        assert_eq!(before, after);
+        assert!(page.form.disabled_reason(child_id).is_none());
+        assert!(page.form.focus_row(child_id));
+        page.apply(parent as u32, FormValue::Bool(false));
+        assert_ne!(page.form.focus_id(), Some(child_id));
+    }
+
+    #[test]
+    fn moved_settings_keep_row_links_and_scope_labels() {
+        let prefs = Settings::with_prefs(serde_json::json!({"deviceSync.enabled": true, "deviceSync.only.calendar": true}).as_object().unwrap().clone());
+        assert_eq!(catalog::scope(&prefs, "appearance", "", false), "Synced");
+        assert_eq!(catalog::scope(&prefs, "calendar", "", false), "This device");
+        assert_eq!(catalog::scope(&prefs, "privacy", "ann@example.test", false), "Account: ann@example.test");
+        let mut page = Page::new(false, settings::Account::default());
+        for (link, destination, key) in [
+            ("accessibility/mailTextScale", "appearance", "mailTextScale"),
+            ("accessibility/toastDuration", "notifications", "toastDuration"),
+            ("composing/signaturePosition", "addresses", "signaturePosition"),
+            ("message_list/confirmDelete", "retention", "confirmDelete"),
+            ("privacy/externalContentPolicy", "reading", "externalContentPolicy"),
+        ] {
+            assert!(page.open_id(link), "{link}");
+            assert_eq!(page.tab_id(), destination);
+            assert!(page.rows.iter().any(|row| row.key == key), "{link}: {:?}", page.rows);
+        }
     }
 
     #[test]
@@ -3065,12 +3265,12 @@ mod tests {
         assert!(at(&p, crate::settings::TAG_NEW_CREATE).is_some());
         let fresh = crate::tags::defs_for(login);
         assert_eq!(fresh.len(), 7);
-        assert!(at(&p, "tag.rename:red").is_some() && at(&p, "tag.delete:pink").is_some());
+        assert!(at(&p, "tag.rename:red").is_some() && at(&p, "tag.rename:pink").is_some());
         // a tag, then one nested under it
         p.tag_name = "Work".into();
         p.tag_colour = "teal".into();
         assert_eq!(p.create_tag().unwrap(), "work");
-        assert!(at(&p, "tag.rename:work").is_some() && at(&p, "tag.colour:work").is_some() && at(&p, "tag.delete:work").is_some());
+        assert_eq!(p.rows.iter().filter(|r| r.key.ends_with(":work")).count(), 1);
         p.tag_name = "Work/Clients".into();
         assert_eq!(p.create_tag().unwrap(), "work/clients");
         p.tag_name = "Work/Budget".into();
@@ -3090,8 +3290,9 @@ mod tests {
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Clients"));
         assert!(matches!(p.apply(i as u32, FormValue::Text("Customers".into())), Act::Applied(_)));
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Customers"));
-        let c = at(&p, "tag.colour:work").unwrap();
-        assert!(matches!(p.apply(c as u32, FormValue::Choice(4)), Act::Applied(_)));
+        assert!(matches!(p.tag_menu_pick(login, "work", 4), Act::Applied(_)));
+        assert!(matches!(p.tag_menu_pick("other-login", "work", usize::MAX), Act::None));
+        assert_eq!(p.tag_menu_pick(login, "work", usize::MAX), Act::Button("tag.delete:work".into()));
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work").map(|t| t.color.clone()), Some(crate::tags::PALETTE[4].to_string()));
         // delete (the window asks, then removes): the tag leaves the page's list only
         let mut defs = crate::tags::defs_for(login);
@@ -3123,7 +3324,7 @@ mod tests {
         p.srv = Some(srv);
         assert!(p.open_id("account"));
         let at = |l: &str| p.rows.iter().position(|r| r.label == l).unwrap_or(usize::MAX);
-        assert_eq!(at("Storage usage") + 1, at("JMAP server"), "{:?}", p.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>());
+        assert_eq!(at("Storage usage") + 1, at("Mail server"), "{:?}", p.rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>());
     }
 
     #[test]
@@ -3222,7 +3423,8 @@ b@x.org
         let notes = s.rows("notifications", &cfg, &acc);
         let at = |k: &str| notes.iter().position(|r| r.key == k);
         let preview = at(crate::notify::PREVIEW_KEY).expect("the preview switch");
-        assert_eq!(Some(preview), at("emailNotificationSound").map(|i| i + 1));
+        assert_eq!(at(crate::notify::DEVICE_KEY), Some(1));
+        assert_eq!(Some(preview), at(crate::notify::TONE_KEY).map(|i| i + 1));
         assert!(notes[preview].on);
         // every row of the two pages has a form row
         for (i, r) in notes.iter().enumerate() { assert!(form_row(i as u32, r).is_some(), "{}", r.key); }

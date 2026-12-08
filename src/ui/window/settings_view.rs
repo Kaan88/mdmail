@@ -27,7 +27,7 @@ const LIST_KEYS: [&str; 12] = [
 
 fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate::ui_types::SettingRow> {
     use crate::ui_types::SettingRow;
-    let mut rows = vec![SettingRow { kind: "section".into(), label: "Accounts".into(), ..Default::default() }];
+    let mut rows = vec![SettingRow { kind: "section".into(), label: "Signed-in accounts".into(), ..Default::default() }];
     let button = |key: String, label: String, desc: String, text: &str| SettingRow {
         kind: "button".into(), key, label, desc, text: text.into(), ..Default::default()
     };
@@ -507,13 +507,17 @@ impl Shell {
         let parts = sp::server_parts(&tab);
         if parts.is_empty() { return; }
         let (c, srv) = (client.clone(), self.srv.clone());
+        if let Some(page) = self.settings_page.as_mut() {
+            page.server_loading = true;
+            page.load();
+        }
         // through the write queue: a read never lands after a later write and puts back old data
         server_queue(Box::new(move || {
             // every server part of the page; the first failure is the page's error
             let ok = load_parts(&parts, &c, &srv);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = ok; p.load(); }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == tab) { p.server_ready = ok; p.server_loading = false; p.load(); }
                 cx.request_redraw_all();
             });
         }));
@@ -557,7 +561,7 @@ impl Shell {
                     return;
                 }
                 let ok = r.is_ok();
-                if tab == crate::settings::page::ACCOUNT && ok { sh.load_sender_identities(); }
+                if matches!(tab.as_str(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES) && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
                     Ok(()) => Status::success("Saved."),
@@ -823,6 +827,37 @@ impl Shell {
         if changed { page.load(); cx.request_redraw_all(); }
     }
 
+    fn settings_tag_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
+        let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == "folders") else { return };
+        let key = format!("tag.rename:{id}");
+        let Some(index) = page.row_by_key("folders", &key) else { return };
+        let row = &page.rows[index];
+        let anchor = page.form_rows_ref().iter().position(|r| r.id() == Some(index as u32))
+            .map(|i| page.row_rect(i)).unwrap_or_default();
+        let login = page.login.clone().unwrap_or_else(crate::mail::view_login);
+        let pick = |choice| Pick::SettingsTag { login: login.clone(), tag: id.into(), choice };
+        let mut items: Vec<MarkedItem<Pick>> = row.options.iter().enumerate().map(|(i, label)| {
+            let mut item = Item::new(pick(i), label.as_str());
+            item.checkable = true;
+            item.checked = row.index == i as i32;
+            item.into()
+        }).collect();
+        let mut delete = Item::new(pick(usize::MAX), "Delete tag");
+        delete.separator_before = true;
+        items.push(delete.into());
+        let mut menu = Menu::new_marked(items, anchor.right(), anchor.bottom(), true);
+        menu.set_high_contrast(cx.high_contrast());
+        self.menu = Some(menu.into());
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn settings_tag_pick(&mut self, cx: &mut Cx<'_, Msg>, login: &str, tag: &str, choice: usize) {
+        if let Some(page) = self.settings_page.as_mut() {
+            let action = page.tag_menu_pick(login, tag, choice);
+            self.settings_act(cx, action);
+        }
+    }
+
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
@@ -842,6 +877,17 @@ impl Shell {
             return;
         }
         match key {
+            "settings.account" => {
+                let Some(anchor) = self.settings_page.as_ref().and_then(|page| page.row_rect_for_key(key)) else { return };
+                let items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, account)| {
+                    Item::new(Pick::Acct(Acct::Switch(i)), mdshared_ui::menu::escape_access(&account.name))
+                        .radio(i == self.active).detail(account.email.clone())
+                }).collect();
+                let mut menu = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor);
+                menu.set_high_contrast(cx.high_contrast());
+                self.menu = Some(menu.into());
+                cx.request_redraw_all();
+            }
             crate::settings::TAG_NEW_CREATE => {
                 let Some(page) = self.settings_page.as_mut() else { return };
                 self.status = match page.create_tag() {
@@ -851,6 +897,7 @@ impl Shell {
                 self.folders_changed(cx);
                 cx.request_redraw_all();
             }
+            k if let Some(id) = k.strip_prefix("tag.menu:") => self.settings_tag_menu(cx, id),
             // deleting asks first (`Ask::TagDelete`): the list only, never the messages
             k if k.starts_with("tag.delete:") => self.ask_open(super::folder_menu::Ask::TagDelete(k["tag.delete:".len()..].to_string())),
             k if let Some((draft, login)) = k.strip_prefix("recovery.restore:").and_then(|key| key.rsplit_once(':')) => {
@@ -1358,7 +1405,8 @@ impl Shell {
                 match k.name {
                     Some(KeyName::Down | KeyName::Tab | KeyName::Enter) if !k.mods.shift => {
                         page.find_focus = false;
-                        let _ = page.key(&KeyName::Tab, Mods::default(), None);
+                        if !page.enter_search_result() { let _ = page.key(&KeyName::Tab, Mods::default(), None); }
+                        self.settings_server_load();
                     }
                     Some(KeyName::Escape) => page.find_focus = false,
                     _ => return false,
@@ -1751,7 +1799,7 @@ mod tests {
         use super::*;
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
-        assert!(page.open_id("account"));
+        assert!(page.open_id("addresses"));
         let i = page.rows.iter().position(|r| r.key == "server.ident.edit:i2").unwrap();
         page.rows[i].options.push(crate::server_settings::IDENT_ARMED.into());
         page.form.show_with_controls(i as u32, mdshared_ui::settings::RowControls::new().more_items_full([

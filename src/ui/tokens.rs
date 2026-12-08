@@ -11,6 +11,8 @@ pub const BTN_H: f32 = 32.0;
 pub const BTN_H_SMALL: f32 = 28.0;
 /// A text field's height and a chip's.
 pub const FIELD_H: f32 = 32.0;
+pub const SEARCH_HIGHLIGHT_ALPHA: f32 = 0.20;
+
 pub const CHIP_H: f32 = 18.0;
 pub const CHIP_H_LARGE: f32 = 24.0;
 

@@ -666,10 +666,10 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             // the storage meter sits in the account's card above the server, as the mockup has it
             // (settings-accounts: Storage usage, then JMAP server)
             let (meters, rest): (Vec<_>, Vec<_>) = extra.into_iter().partition(|r| r.kind == "meter");
-            let at = rows.iter().position(|r| r.label == "JMAP server").unwrap_or(rows.len());
+            let at = rows.iter().position(|r| r.label == "Mail server").unwrap_or(rows.len());
             rows.splice(at..at, meters);
             rows.extend(rest);
-        } else if tab == "composing" { rows.extend(extra); }
+        } else if matches!(tab, "composing" | "addresses") { rows.splice(0..0, extra); }
         else if tab == "organize" {
             // the server describes the folders; the tags are mdmail's own rows (Bulwark's Email
             // tags section, which holds Show tags as a tree) and stand at the page's top, where
@@ -705,6 +705,7 @@ pub fn with_offline_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> V
 /// The rows of a server-backed page that are mdmail's own rather than the server's: the tags
 /// (Bulwark's Email tags section). Kept whatever comes back for the rest of the page.
 fn own_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
+    if tab == "addresses" { return rows; }
     if tab != "organize" { return vec![]; }
     rows.into_iter().filter(|r| r.key == "nestedTags" || (r.kind == "section" && r.label == "Email tags")).collect()
 }

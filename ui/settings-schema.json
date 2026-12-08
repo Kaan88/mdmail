@@ -143,7 +143,7 @@
     },
     {
      "kind": "toggle",
-     "label": "Sender pictures from the web",
+     "label": "Show sender logos",
      "desc": "Show company website icons and BIMI logos when Remote content allows it. Looks up the sender's domain with the icon service and DNS.",
      "key": "senderFavicons",
      "default": false
@@ -164,7 +164,7 @@
     },
     {
      "kind": "toggle",
-     "label": "Show avatars in Spam",
+     "label": "Show sender pictures in Spam",
      "desc": "Allow contact photos and enabled web pictures in Spam. Remote content still controls web lookups.",
      "key": "showAvatarsInJunk",
      "default": false
@@ -259,7 +259,7 @@
     },
     {
      "kind": "select",
-     "label": "Tone",
+     "label": "Notification sound",
      "desc": "Select a notification tone and click the speaker icon to preview it",
      "key": "notificationSoundChoice",
      "options": [],
@@ -268,7 +268,7 @@
     {
      "kind": "section",
      "label": "Notifications when {appName} is closed",
-     "desc": "Receive system notifications for new mail when this site is closed. Delivered via the Bulwark push relay; the relay never sees mail content."
+     "desc": "Receive notifications for new mail when the app is closed."
     },
     {
      "kind": "toggle",
@@ -545,7 +545,7 @@
     {
      "kind": "toggle",
      "label": "Colourful sidebar icons",
-     "desc": "Give folder and tag icons colors (blue Inbox, red Spam, green Sent and so on). Turn this off for gray icons.",
+     "desc": "Give folder and tag icons colours (blue Inbox, red Spam, green Sent and so on). Turn this off for gray icons.",
      "key": "colorfulSidebarIcons",
      "default": false
     },
@@ -585,7 +585,7 @@
     {
      "kind": "select",
      "label": "Tell accounts apart",
-     "desc": "In the unified views, mark each message with the color of the account it came from.",
+     "desc": "In the unified views, mark each message with the colour of the account it came from.",
      "key": "tintListRowsByAccount",
      "options": [
       [
@@ -946,7 +946,7 @@
     {
      "kind": "button",
      "label": "Reset accessibility settings",
-     "desc": "Puts the settings on this page back to their defaults. Settings shown on other pages (text size, conversation view, delete and archive confirmations) and Do not disturb are not changed.",
+     "desc": "Restore the default settings for reading access, motion and keyboard shortcuts.",
      "key": "a11y.reset",
      "text": "Reset"
     }
@@ -1012,8 +1012,8 @@
     },
     {
      "kind": "toggle",
-     "label": "Tint list rows by tag color",
-     "desc": "Shade each message row with its first tag color. Disable to keep rows plain; tag dots and chips still show the color.",
+     "label": "Tint list rows by tag colour",
+     "desc": "Shade each message row with its first tag colour. Disable to keep rows plain; tag dots and chips still show the colour.",
      "key": "tintListRowsByTag",
      "default": false
     },
@@ -1681,7 +1681,7 @@
     },
     {
      "kind": "toggle",
-     "label": "Light event colors",
+     "label": "Tint events with calendar colours",
      "desc": "Show events in a light tint of their calendar colour with a coloured bar at the start, instead of solid blocks.",
      "key": "calendarTintedEvents",
      "default": true
@@ -1959,7 +1959,7 @@
     },
     {
      "kind": "select",
-     "label": "Spaces",
+     "label": "Spaces in file names",
      "desc": "Replace spaces in the resulting filename with another character.",
      "key": "filenameSpaceReplacement",
      "options": [

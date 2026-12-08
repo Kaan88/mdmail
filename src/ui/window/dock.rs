@@ -1097,13 +1097,13 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 mod tests {
     use super::*;
 
-    /// A shell in Settings whose privacy page has a typed, unsaved Trusted senders editor.
+    /// A shell in Settings whose Reading page has a typed, unsaved Trusted senders editor.
     fn shell_with_settings_draft() -> Shell {
         let mut shell = Shell::new(true);
         shell.session = Session::Demo { account: 0 };
         let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
         page.login = Some(shell.rec_account());
-        assert!(page.open_id(crate::settings::page::PRIVACY));
+        assert!(page.open_id(crate::settings::page::READING));
         let i = page.rows.iter().position(|r| r.kind == "textarea").expect("an editor row");
         page.open_lines(i);
         page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("typed@example.test");

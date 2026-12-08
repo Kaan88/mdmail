@@ -347,22 +347,19 @@ fn setting(kind: &str, key: String, label: &str, text: &str) -> SettingRow {
 pub fn settings_rows(p: &Settings) -> Vec<SettingRow> {
     let owner = mail::folder_scope();
     if owner.is_empty() { return vec![]; }
-    let mut rows = Vec::new();
-    if unified::enabled() {
-        let on = p.bool(ALL_VIEW, false);
-        rows.push(setting("section", String::new(), "All mail", ""));
-        rows.push(setting("button", format!("{ACTION}all:"), "All mail view", if on { "Hide" } else { "Show" }));
-        if on {
-            let boxes = mail::mailboxes();
-            let selected = all_folder_ids(p, &owner, crate::livesync::current().as_deref()).unwrap_or_else(|| default_all_folders(&boxes));
-            for b in &boxes {
-                let Some((id, name)) = b["id"].as_str().zip(b["name"].as_str()) else { continue };
-                rows.push(setting("button", format!("{ACTION}folder:{id}"), name,
-                    if selected.iter().any(|f| f == id) { "Exclude" } else { "Include" }));
-            }
-            rows.push(setting("button", format!("{ACTION}reset:"), "All mail folder selection", "Use defaults"));
-        }
+    let on = p.bool(ALL_VIEW, false);
+    let mut rows = vec![
+        setting("section", String::new(), "All mail", ""),
+        setting("button", format!("{ACTION}all:"), "All mail view", if on { "Hide" } else { "Show" }),
+    ];
+    let boxes = mail::mailboxes();
+    let selected = all_folder_ids(p, &owner, crate::livesync::current().as_deref()).unwrap_or_else(|| default_all_folders(&boxes));
+    for b in &boxes {
+        let Some((id, name)) = b["id"].as_str().zip(b["name"].as_str()) else { continue };
+        rows.push(setting("button", format!("{ACTION}folder:{id}"), name,
+            if selected.iter().any(|f| f == id) { "Exclude" } else { "Include" }));
     }
+    rows.push(setting("button", format!("{ACTION}reset:"), "All mail folder selection", "Use defaults"));
     rows
 }
 

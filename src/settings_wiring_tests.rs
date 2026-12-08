@@ -352,7 +352,7 @@ fn the_accent_and_the_shape_persist_and_reach_the_colours() {
     assert_eq!(shown(&s, "cornerRadius"), "Default");
     assert_eq!(shown(&s, "menuShadow"), "Normal");
     assert_eq!(s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "backdrop"), cfg!(windows), "the backdrop row is Windows' alone");
-    assert!(!s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "accentCustom"), "no colour box until Custom");
+    assert!(s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "accentCustom"), "the field keeps its place");
     // a swatch
     let green = s.select_value("accent", settings::ACCENTS.iter().position(|a| a.1 == "Green").unwrap() as i32);
     assert_eq!(green, json!("#0f7b5f"));
@@ -360,7 +360,7 @@ fn the_accent_and_the_shape_persist_and_reach_the_colours() {
     assert_eq!(shown(&s, "accent"), "Green");
     let accent = s.str("accent", "theme");
     assert_ne!(Colours::resolve("light", None, &accent, "").pal.accent, branded(false).accent);
-    // custom: the colour box appears, and its text is the accent
+    // Custom colour takes its value from the text field.
     s.set("accent", json!("custom"), &mut cfg);
     assert!(s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "accentCustom"));
     s.set("accentCustom", json!("#7a3fbf"), &mut cfg);
@@ -424,7 +424,7 @@ fn group_by_date_shows_on_like_the_list_and_a_change_is_saved() {
     let mut s = Settings::load();
     // a fresh profile: the list is grouped, and the row says so
     assert!(s.flag("groupListByDate"));
-    assert!(row_on(&s, "reading", "groupListByDate").on);
+    assert!(row_on(&s, "message_list", "groupListByDate").on);
     // the limit on the calendar's hours is off until chosen, as the calendar draws it
     assert!(!row_on(&s, "calendar", "calendarLimitHours").on);
     s.set("groupListByDate", json!(false), &mut cfg);
@@ -432,22 +432,22 @@ fn group_by_date_shows_on_like_the_list_and_a_change_is_saved() {
     assert_eq!(disk["groupListByDate"], json!(false));
     let again = Settings::load();
     assert!(!again.flag("groupListByDate"));
-    assert!(!row_on(&again, "reading", "groupListByDate").on);
+    assert!(!row_on(&again, "message_list", "groupListByDate").on);
 }
 
 #[test]
 fn the_inbox_type_works_in_every_layout_and_shows_what_applies() {
     let mut cfg = crate::ai::Config::default();
     let mut s = Settings::with_prefs(Map::new());
-    let chosen = |s: &Settings| { let r = row_on(s, "reading", "mvInboxType"); r.options[r.index as usize].clone() };
+    let chosen = |s: &Settings| { let r = row_on(s, "message_list", "mvInboxType"); r.options[r.index as usize].clone() };
     assert_eq!(settings::inbox_type(&s.prefs), "default");
     assert_eq!(chosen(&s), "Default");
     // the section size only means something for the unread-first Inbox
-    assert!(!page_rows(&s, "reading").iter().any(|r| r.key == "mvUnreadSectionSize"));
+    assert!(page_rows(&s, "message_list").iter().any(|r| r.key == "mvUnreadSectionSize"));
     s.set("mvInboxType", s.select_value("mvInboxType", 1), &mut cfg);
     assert_eq!(settings::inbox_type(&s.prefs), "unread-first");
     assert_eq!(chosen(&s), "Unread first");
-    assert!(page_rows(&s, "reading").iter().any(|r| r.key == "mvUnreadSectionSize"));
+    assert!(page_rows(&s, "message_list").iter().any(|r| r.key == "mvUnreadSectionSize"));
     // a profile that chose Bulwark's Mountain View layout keeps its unread-first Inbox
     let old = Settings::with_prefs([("interfaceLayout".to_string(), json!("mountain-view"))].into_iter().collect());
     assert_eq!(settings::inbox_type(&old.prefs), "unread-first");
@@ -474,7 +474,7 @@ fn every_setting_has_one_page() {
 
 #[test]
 fn the_pages_are_few_and_none_is_empty() {
-    assert!(settings::PAGES.len() <= 15);
+    assert!(settings::PAGES.len() <= 19);
     let mut p = crate::ui::settings_page::Page::new(false, acc());
     let ids: Vec<String> = p.tabs.iter().map(|t| t.id.clone()).collect();
     // the demo's list: no keystore pages
@@ -488,14 +488,14 @@ fn the_pages_are_few_and_none_is_empty() {
         assert!(!p.title.is_empty(), "{id} has a title");
     }
     // without the keystore the admin key is not offered
-    assert!(p.open_id("backup"));
+    assert!(p.open_id("admin"));
     assert!(!p.rows.iter().any(|r| r.key == "admin.key"));
 }
 
 #[test]
 fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
-    for (old, new) in [("message_list", "reading"), ("security", "privacy"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
-        ("recover", "folders"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("about", "backup"), ("spam", "privacy")] {
+    for (old, new) in [("message_list", "message_list"), ("security", "privacy"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
+        ("recover", "retention"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("about", "backup"), ("spam", "reading")] {
         assert_eq!(settings::page_def(old).map(|d| d.id), Some(new), "{old}");
     }
     let mut p = crate::ui::settings_page::Page::new(false, acc());
@@ -506,7 +506,7 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     assert_eq!(p.tab_id(), "composing");
     assert!(p.rows.iter().any(|r| r.key == "sendDelaySeconds"));
     p.search("trash retention");
-    assert!(shown(&p).contains(&"reading".to_string()));
+    assert!(shown(&p).contains(&"retention".to_string()));
     p.search("out of office");
     assert!(shown(&p).contains(&"rules".to_string()));
     p.search("start when you sign in");
@@ -775,7 +775,7 @@ fn accessibility_reset_touches_only_what_its_page_is_home_of() {
     let mut s = Settings::with_prefs(Map::new());
     let page_keys: Vec<String> = page_rows(&s, "accessibility").into_iter().map(|r| r.key).collect();
     for k in crate::a11y::reset_keys() { assert!(page_keys.iter().any(|p| p == k), "{k} is reset but not on the Accessibility page"); }
-    for k in ["fontSize", "plainTextFont", "mailViewMode", "confirmDelete", "confirmArchive", "doNotDisturb"] {
+    for k in ["fontSize", "plainTextFont", "mailViewMode", "mailTextScale", "toastDuration", "showRowActionButton", "unreadCountStyle", "confirmDelete", "confirmArchive", "doNotDisturb"] {
         assert!(!crate::a11y::reset_keys().contains(&k), "{k} belongs to another page");
     }
     let before = serde_json::json!({
@@ -786,7 +786,7 @@ fn accessibility_reset_touches_only_what_its_page_is_home_of() {
     let start = s.prefs.clone();
     s.set("a11y.reset", serde_json::Value::Null, &mut crate::ai::Config::default());
     let changed = settings::changed_keys(&start, &settings::snapshot());
-    assert_eq!(changed, ["mailTextScale", "underlineLinks"]);
+    assert_eq!(changed, ["underlineLinks"]);
     let after = settings::snapshot();
     for k in ["fontSize", "plainTextFont", "mailViewMode", "confirmDelete", "doNotDisturb", "theme"] { assert_eq!(after.get(k), start.get(k), "{k}"); }
 }

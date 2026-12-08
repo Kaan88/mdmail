@@ -70,17 +70,23 @@ fn row(kind: &str, key: &str, label: &str, desc: &str) -> crate::ui_types::Setti
 /// Rows of the Desktop app page and the Updates section of About (Bulwark desktop-os-settings.tsx,
 /// desktop-update-settings.tsx).
 pub fn settings_rows(tab: &str, p: &settings::Settings) -> Vec<crate::ui_types::SettingRow> {
+    settings_rows_for(tab, p, false)
+}
+
+pub(crate) fn settings_rows_for(tab: &str, p: &settings::Settings, indexing: bool) -> Vec<crate::ui_types::SettingRow> {
     let mut out = vec![];
     let toggle = |key: &str, label: &str, desc: &str, on: bool| { let mut r = row("toggle", key, label, desc); r.on = on; r };
     match tab {
         "desktop" => {
             out.push(row("section", "", "Starting and closing", "How the app works with your computer."));
-            let login = start_at_login_shown(p);
+            let login = !indexing && start_at_login_shown(p);
             out.push(toggle("desktop.startAtLogin", "Start when you sign in to your computer", "The app starts by itself when you sign in.", login));
-            if login {
-                out.push(toggle("desktop.startMinimized", "Start in the tray", "No window opens at sign-in. Use the tray icon to open it.", p.bool("desktop.startMinimized", false)));
-            }
+            out.push(toggle("desktop.startMinimized", "Start in the tray", "No window opens at sign-in. Use the tray icon to open it.", p.bool("desktop.startMinimized", false)));
             out.push(toggle("desktop.closeToTray", "Keep running in the tray when closed", "New mail and reminders keep coming after you close the window.", p.bool("desktop.closeToTray", CLOSE_TO_TRAY_DEFAULT)));
+        }
+        "about" if indexing => {
+            out.push(row("section", "", "Updates", "Check now, download, restart to update or install on next start."));
+            out.push(toggle("desktop.autoUpdate", "Check for updates automatically", "", true));
         }
         "about" => out.extend(about_rows(updater::enabled(), p)),
         _ => {}
@@ -201,8 +207,8 @@ mod tests {
         let mut m = serde_json::Map::new();
         let p = settings::Settings::with_prefs(m.clone());
         let keys: Vec<String> = settings_rows("desktop", &p).iter().map(|r| r.key.to_string()).collect();
-        // "Start in the tray" only under "Start when you sign in"
-        assert_eq!(keys, ["", "desktop.startAtLogin", "desktop.closeToTray"]);
+        // "Start in the tray" keeps its position while start at sign-in is off.
+        assert_eq!(keys, ["", "desktop.startAtLogin", "desktop.startMinimized", "desktop.closeToTray"]);
         m.insert("desktop.startAtLogin".into(), serde_json::json!(true));
         let p = settings::Settings::with_prefs(m);
         let keys: Vec<String> = settings_rows("desktop", &p).iter().map(|r| r.key.to_string()).collect();

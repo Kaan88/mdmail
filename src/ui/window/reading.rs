@@ -40,6 +40,7 @@ pub enum Pick {
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
     Edit(mdshared_ui::textarea::MenuAction),
+    SettingsTag { login: String, tag: String, choice: usize },
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }

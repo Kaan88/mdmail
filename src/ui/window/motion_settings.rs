@@ -173,7 +173,7 @@ impl Shell {
         // a popup, the multi-line editor or the focus ring involved: not only rows
         if page.click_state() != state || state.2 || state.3 { return None; }
         let at = value_changes(&before, page.form_rows_ref())?;
-        if at.is_empty() { return None; }
+        if at.is_empty() || at.iter().any(|&i| page.changes_dependents(i)) { return None; }
         let rects: Vec<Rect> = at.into_iter().map(|i| page.row_rect(i)).collect();
         hot_rect(&rects)
     }
