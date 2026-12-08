@@ -11,6 +11,7 @@ use crate::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     path::Path,
     sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -400,18 +401,35 @@ fn checked_secret(slot: &str) -> Result<Option<String>, String> {
 /// The key entries a sync looks at: the connections' in the file, and every connection key entry
 /// named by the envelope, the last applied baseline or a snapshot (a connection another device
 /// added, or one removed here), so a key is never seen as missing only because the file does not
-/// name it.
-fn key_slot_set<'a>(extra: impl Iterator<Item = &'a String>) -> Vec<String> {
+/// name it. The second set holds the entries of connections the synced list has removed
+/// (`connections`, the merged per-connection records, when Assistant sync is on here): those keys
+/// count as removed, so the removal syncs and no key outlives its connection.
+fn key_slot_set<'a>(
+    extra: impl Iterator<Item = &'a String>,
+    connections: Option<&Items>,
+) -> (Vec<String>, BTreeSet<String>) {
     let mut slots = config::key_slots();
     for slot in extra {
         if config::is_key_slot(slot) && !slots.contains(slot) { slots.push(slot.clone()); }
     }
-    slots
+    let removed = slots
+        .iter()
+        .filter(|slot| {
+            local::key_connection(slot)
+                .and_then(|id| connections?.get(&id))
+                .is_some_and(|record| record.value.is_none())
+        })
+        .cloned()
+        .collect();
+    (slots, removed)
 }
 
-fn key_snapshot(slots: &[String]) -> Result<Values, String> {
+fn key_snapshot(slots: &[String], removed: &BTreeSet<String>) -> Result<Values, String> {
     let mut keys = Values::new();
     for slot in slots {
+        if removed.contains(slot) {
+            continue;
+        }
         let slot = slot.as_str();
         if let Some(raw) = checked_secret(slot)? {
             keys.insert(slot.into(), json!(raw));
@@ -425,16 +443,32 @@ fn persist_keys(
     items: &Items,
     baseline: &mut std::collections::BTreeMap<String, String>,
     hash: &dyn Fn(&Value) -> String,
+    connections: Option<&Items>,
 ) -> Result<bool, String> {
     let _guard = config::SYNC_SETTINGS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     // only connection key entries: never another secret
-    let slots = key_slot_set(items.keys().chain(before.keys()).chain(baseline.keys()));
-    let mut current = key_snapshot(&slots)?;
+    let (slots, removed) = key_slot_set(
+        items.keys().chain(before.keys()).chain(baseline.keys()),
+        connections,
+    );
+    let mut current = key_snapshot(&slots, &removed)?;
     let mut changed = false;
     for slot in &slots {
         let slot = slot.as_str();
+        if removed.contains(slot) {
+            // the connection is gone: its key goes with it, whatever the envelope holds
+            if checked_secret(slot)?.is_some() {
+                secrets::delete(slot);
+                if checked_secret(slot)?.is_some() {
+                    return Err("Could not delete an AI API key from the OS secret store.".into());
+                }
+                changed = true;
+            }
+            baseline.remove(slot);
+            continue;
+        }
         if current.get(slot) != before.get(slot) {
             continue;
         }
@@ -498,6 +532,8 @@ fn plan_keys<'a>(
     login: &str,
     checkpoint: &mut Checkpoint,
     stamp: &Stamp,
+    connections: Option<&Items>,
+    revived: &BTreeSet<String>,
 ) -> Result<Option<KeyPlan<'a>>, String> {
     let pass = match operation {
         Some(Passphrase::Enter(pass)) => Some(pass.as_str()),
@@ -538,8 +574,11 @@ fn plan_keys<'a>(
         let _guard = config::SYNC_SETTINGS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let slots = key_slot_set(items.keys().chain(checkpoint.applied.get(KEY_BLOCK).into_iter().flat_map(|b| b.keys())));
-        key_snapshot(&slots)?
+        let (slots, removed) = key_slot_set(
+            items.keys().chain(checkpoint.applied.get(KEY_BLOCK).into_iter().flat_map(|b| b.keys())),
+            connections,
+        );
+        key_snapshot(&slots, &removed)?
     };
     let old = items.clone();
     merge_items(
@@ -548,6 +587,7 @@ fn plan_keys<'a>(
             secret_digest(&marker, value)
         }),
     );
+    keep_revived_keys(&mut items, &old, &before, revived, stamp);
     let envelope = match existing {
         Some(existing) if !rotate && items == old => existing.clone(),
         _ => crypto::Envelope::seal(&items, next)?,
@@ -559,6 +599,36 @@ fn plan_keys<'a>(
         marker,
         remember: operation.map(|_| next),
     }))
+}
+
+/// A connection whose removal lost to an edit (see `local::revived_connections`) keeps its key:
+/// the removal's key tombstone gives way to the envelope's live key, or to this device's.
+fn keep_revived_keys(
+    items: &mut Items,
+    old: &Items,
+    before: &Values,
+    revived: &BTreeSet<String>,
+    stamp: &Stamp,
+) {
+    let slots: BTreeSet<String> = old.keys().chain(before.keys()).cloned().collect();
+    for slot in slots {
+        if !local::key_connection(&slot).is_some_and(|id| revived.contains(&id))
+            || items.get(&slot).is_some_and(|record| record.value.is_some())
+        {
+            continue;
+        }
+        if let Some(record) = old.get(&slot).filter(|record| record.value.is_some()) {
+            items.insert(slot, record.clone());
+        } else if let Some(value) = before.get(&slot) {
+            items.insert(
+                slot,
+                super::Record {
+                    stamp: stamp.clone(),
+                    value: Some(value.clone()),
+                },
+            );
+        }
+    }
 }
 
 fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<String>), String> {
@@ -653,12 +723,22 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             merged.items = imported.clone().unwrap_or_default();
         }
         snapshot.reconcile_connections(&mut merged.items);
+        let remote_connections = merged.items.get(local::CONNECTION_ITEMS).cloned();
         for (name, items) in &edits {
             merge_items(merged.items.entry(name.clone()).or_default(), items);
         }
         snapshot.merge_pending_inbox(&pending_inbox, &mut merged.items, &stamp);
         snapshot.compact(&mut merged.items);
         snapshot.publish_connections(&mut merged.items);
+        let revived = local::revived_connections(
+            remote_connections.as_ref(),
+            edits.get(local::CONNECTION_ITEMS),
+            &merged.items,
+        );
+        let assistant_synced = !local::blocked(&prefs, "assistant");
+        let connections = assistant_synced
+            .then(|| merged.items.get(local::CONNECTION_ITEMS))
+            .flatten();
 
         let planned = if keys_allowed {
             plan_keys(
@@ -668,6 +748,8 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
                 client.login_key(),
                 &mut checkpoint,
                 &stamp,
+                connections,
+                &revived,
             )
         } else {
             Ok(None)
@@ -775,9 +857,12 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         }) = key_plan
         {
             let baseline = checkpoint.applied.entry(KEY_BLOCK.into()).or_default();
+            let connections = assistant_synced
+                .then(|| merged.items.get(local::CONNECTION_ITEMS))
+                .flatten();
             match persist_keys(&before, &items, baseline, &|value| {
                 secret_digest(&marker, value)
-            }) {
+            }, connections) {
                 Ok(changed) => {
                     checkpoint.pending.remove(KEY_BLOCK);
                     checkpoint.landing.remove(KEY_BLOCK);
@@ -991,7 +1076,7 @@ fn inbox_handoff_carries_pending_edits_when_disabled_or_rejected() {
 #[cfg(test)]
 mod connection_key_tests {
     use super::*;
-    use crate::device_sync::Record;
+    use crate::device_sync::{Checkpoint, Record};
 
     fn record(value: Option<&str>) -> Record {
         Record { stamp: Stamp(1, "other-device".into()), value: value.map(|v| json!(v)) }
@@ -1007,7 +1092,8 @@ mod connection_key_tests {
         let hash = |v: &Value| v.to_string();
         // the last sync applied both; this device has only the removed one
         let mut baseline = std::collections::BTreeMap::from([(removed.to_string(), "old".to_string())]);
-        let before = key_snapshot(&key_slot_set(baseline.keys())).unwrap();
+        let (slots, removed_slots) = key_slot_set(baseline.keys(), None);
+        let before = key_snapshot(&slots, &removed_slots).unwrap();
         assert!(before.contains_key(removed), "a baseline entry is read though the file does not name it");
         // another device added one connection (M3) and removed another (M2); neither is in the file
         let items = Items::from([
@@ -1015,14 +1101,75 @@ mod connection_key_tests {
             (removed.to_string(), record(None)),
             ("admin-key".to_string(), record(Some("not a connection key"))),
         ]);
-        assert!(persist_keys(&before, &items, &mut baseline, &hash).unwrap());
+        assert!(persist_keys(&before, &items, &mut baseline, &hash, None).unwrap());
         assert!(secrets::get(added).is_some(), "a synced connection's key is written");
         assert_eq!(secrets::get(removed), None, "a connection removed elsewhere loses its key here");
         assert_eq!(secrets::get("admin-key"), None, "only connection key entries are written");
         assert!(baseline.contains_key(added) && !baseline.contains_key(removed));
         // the next snapshot still sees the received key, so it is not synced back as deleted
-        let next = key_snapshot(&key_slot_set(baseline.keys())).unwrap();
+        let (slots, removed_slots) = key_slot_set(baseline.keys(), None);
+        let next = key_snapshot(&slots, &removed_slots).unwrap();
         assert!(next.contains_key(added));
         secrets::delete(added);
+    }
+
+    /// The per-connection records: `kept` live, `gone` removed.
+    fn connections(kept: &str, gone: &str) -> Items {
+        let id = |slot: &str| local::key_connection(slot).unwrap();
+        Items::from([
+            (id(kept), Record { stamp: Stamp(30, "b".into()), value: Some(json!({"id": "x"})) }),
+            (id(gone), Record { stamp: Stamp(30, "a".into()), value: None }),
+        ])
+    }
+
+    #[test]
+    fn a_synced_key_follows_its_connection() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(crate::config_dir().join("settings.json"));
+        let (kept, gone) = ("ai-ckept1-key", "ai-cgone1-key");
+        let conns = connections(kept, gone);
+        let hash = |v: &Value| v.to_string();
+        let key = |k: &str| json!(format!(r#"{{"key":"{k}","origin":"https://x.test"}}"#));
+
+        // A connection removed in the synced list: its key here counts as removed, so the next
+        // edit is a tombstone, and the key is deleted though the envelope still holds it.
+        assert!(secrets::set(gone, key("sk-stored-gone").as_str().unwrap()));
+        let mut checkpoint = Checkpoint::default();
+        checkpoint.applied.insert(KEY_BLOCK.into(), [(gone.to_string(), "old".to_string())].into());
+        let (slots, removed) = key_slot_set(checkpoint.applied[KEY_BLOCK].keys(), Some(&conns));
+        assert!(removed.contains(gone) && !removed.contains(kept));
+        let before = key_snapshot(&slots, &removed).unwrap();
+        assert!(!before.contains_key(gone));
+        let edits = checkpoint.edits(KEY_BLOCK, &before, &Stamp(40, "here".into()), &hash);
+        assert_eq!(edits[gone].value, None, "the removal syncs");
+        let envelope = Items::from([(gone.to_string(), record(Some(key("sk-stored-gone").as_str().unwrap())))]);
+        let mut baseline = checkpoint.applied[KEY_BLOCK].clone();
+        assert!(persist_keys(&before, &envelope, &mut baseline, &hash, Some(&conns)).unwrap());
+        assert_eq!(secrets::get(gone), None, "no key outlives its connection");
+        assert!(!baseline.contains_key(gone));
+
+        // A removal that lost to an edit (see `local::revived_connections`): the key stays.
+        let revived = BTreeSet::from([local::key_connection(kept).unwrap()]);
+        let stamp = Stamp(50, "here".into());
+        // here the edit won over the document's removal: this device's key goes out again
+        let old = Items::from([(kept.to_string(), Record { stamp: Stamp(20, "a".into()), value: None })]);
+        let mut items = old.clone();
+        let here = Values::from([(kept.to_string(), key("sk-stored-kept"))]);
+        keep_revived_keys(&mut items, &old, &here, &revived, &stamp);
+        assert_eq!(items[kept], Record { stamp: stamp.clone(), value: Some(key("sk-stored-kept")) });
+        // here the removal lost: its key tombstone gives way to the envelope's key, which lands
+        let old = Items::from([(kept.to_string(), record(Some(key("sk-stored-kept").as_str().unwrap())))]);
+        let mut items = Items::from([(kept.to_string(), Record { stamp: Stamp(25, "here".into()), value: None })]);
+        keep_revived_keys(&mut items, &old, &Values::new(), &revived, &stamp);
+        assert_eq!(items[kept], old[kept]);
+        secrets::delete(kept);
+        let mut baseline = std::collections::BTreeMap::from([(kept.to_string(), "old".to_string())]);
+        assert!(persist_keys(&Values::new(), &items, &mut baseline, &hash, Some(&conns)).unwrap());
+        assert!(secrets::get(kept).is_some(), "the kept connection has its key");
+        // a removal that did not lose is left alone
+        let mut items = Items::from([(gone.to_string(), Record { stamp: Stamp(25, "here".into()), value: None })]);
+        keep_revived_keys(&mut items, &envelope, &Values::new(), &revived, &stamp);
+        assert_eq!(items[gone].value, None);
+        secrets::delete(kept);
     }
 }

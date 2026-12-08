@@ -1213,6 +1213,36 @@ fn publish_connections(items: &mut Blocks<Record>) {
     );
 }
 
+/// The item ids (see `item_id`) of connections that are live after this merge although a
+/// removal was part of it: the document held a tombstone this device's edit overrode, or this
+/// device's removal lost to a newer edit. Their keys must not be deleted with the removal.
+pub(super) fn revived_connections(
+    remote: Option<&Items>,
+    local: Option<&Items>,
+    merged: &Blocks<Record>,
+) -> std::collections::BTreeSet<String> {
+    let removed = |items: Option<&Items>, id: &str| {
+        items
+            .and_then(|items| items.get(id))
+            .is_some_and(|record| record.value.is_none())
+    };
+    merged
+        .get(CONNECTION_ITEMS)
+        .into_iter()
+        .flatten()
+        .filter(|(id, record)| {
+            record.value.is_some() && (removed(remote, id) || removed(local, id))
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The item id of the connection a key entry `ai-<id>-key` belongs to.
+pub(super) fn key_connection(slot: &str) -> Option<String> {
+    let id = slot.strip_prefix("ai-")?.strip_suffix("-key")?;
+    config::is_key_slot(slot).then(|| digest(id.as_bytes()))
+}
+
 fn hashes(shape: &Shape, value: &Value) -> BTreeMap<String, String> {
     let items = split(shape, value);
     if *shape == Shape::Search {
@@ -1815,5 +1845,24 @@ mod connection_merge_tests {
         let mut fresh = Blocks::new();
         snapshot.carry_connection_baseline(&mut fresh);
         assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn a_removal_that_loses_to_an_edit_marks_the_connection_revived() {
+        let id = item_id(&Shape::Set, &conn("ca", ""));
+        let record = |time, value: Option<Value>| Record { stamp: Stamp(time, "x".into()), value };
+        let tombstone = Items::from([(id.clone(), record(20, None))]);
+        let live = Items::from([(id.clone(), record(30, Some(conn("ca", "edited"))))]);
+        let merged = Blocks::from([(CONNECTION_ITEMS.into(), live.clone())]);
+        // the document held the removal, this device's edit won
+        assert!(revived_connections(Some(&tombstone), Some(&live), &merged).contains(&id));
+        // this device's removal lost to the document's edit
+        assert!(revived_connections(Some(&live), Some(&tombstone), &merged).contains(&id));
+        // no removal involved
+        assert!(revived_connections(Some(&live), None, &merged).is_empty());
+        let removed = Blocks::from([(CONNECTION_ITEMS.into(), tombstone.clone())]);
+        assert!(revived_connections(Some(&live), Some(&tombstone), &removed).is_empty());
+        assert_eq!(key_connection("ai-ca-key"), Some(id));
+        assert_eq!(key_connection("device-sync-passphrase/x"), None);
     }
 }
