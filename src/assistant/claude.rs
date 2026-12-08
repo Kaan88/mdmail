@@ -597,7 +597,7 @@ fn authorize_in(executable: Executable, root: &Path, cancel: &Cancel, approval: 
 impl Session {
     pub(super) fn authorize(&mut self, settings: &Settings, ctx: Option<&Ctx>, cancel: &Cancel) -> Result<Executable, ProviderError> {
         if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-        let executable = Executable::read(find(&settings.claude_path)?)?;
+        let executable = Executable::read(find(&settings.claude_path())?)?;
         #[cfg(test)]
         if ctx.is_none() { return Ok(executable); } // find() accepts only explicit test fixtures in this build
         let root = approval_dir(&executable.path);
@@ -646,7 +646,7 @@ fn base_command(path: &Path, cwd: &Path) -> Command {
 
 pub fn ping(settings: &Settings, cancel: &Cancel, approval: Option<&mut dyn FnMut(&Path) -> bool>) -> Result<(String, PathBuf), ProviderError> {
     if cancel.is_cancelled() { return Err(ProviderError::aborted()); }
-    let executable = Executable::read(find(&settings.claude_path)?)?;
+    let executable = Executable::read(find(&settings.claude_path())?)?;
     #[cfg(test)]
     if approval.is_none() { return Ok((ping_path(&executable, cancel)?, executable.path)); }
     let root = approval_dir(&executable.path);
@@ -1144,7 +1144,7 @@ if (!($args -contains '--model=fixture')) { exit 9 }
     let cwd = workspace.cwd.clone();
     let project = workspace.project.clone().unwrap();
     let mut session = Session { workspace: Some(workspace) };
-    let settings = Settings { claude_path: cli.to_string_lossy().into_owned(), ..Settings::default() };
+    let settings = Settings::from(crate::assistant::config::Slots { claude_path: cli.to_string_lossy().into_owned(), ..Default::default() });
     let provider = Provider { id: "fixture".into(), kind: super::config::Kind::Claude, label: "Claude".into(),
         title: None, model: "fixture".into(), base_url: String::new() };
     let mut history = vec![Entry::User { text: "first".into() }];

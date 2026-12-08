@@ -525,7 +525,7 @@ mod tests {
     fn popup_streams_clean_text_without_a_tool_or_a_real_host() {
         let reply = |text| format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"content":text}}]})).into_bytes();
         let server = FakeServer::start(vec![Reply::stream(200, vec![reply("<text>Revised "), reply("draft</text>"), b"data: [DONE]\n\n".to_vec()])]);
-        let mut settings = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(), instructions: "Keep it brief.".into(), ..Default::default() };
+        let mut settings = config::Settings::from(config::Slots { openai_base_url: server.base.clone(), openai_model: "fake".into(), instructions: "Keep it brief.".into(), ..Default::default() });
         let mut popup = Popup::new(target(), settings.clone(), false);
         let job = popup.open_job(Entry::Rewrite("improve")).unwrap();
         popup.start(job.clone());
@@ -536,7 +536,7 @@ mod tests {
         let request: serde_json::Value = serde_json::from_str(&server.requests()[0].body).unwrap();
         assert!(request.get("tools").is_none());
         assert!(request["messages"][1]["content"].as_str().unwrap().contains("Keep it brief."));
-        settings.openai_base_url = "https://writing.invalid/v1".into();
+        settings.conn_mut("openai").unwrap().base_url = "https://writing.invalid/v1".into();
         let mut outside = Popup::new(target(), settings, false);
         outside.start(job);
         finish(&mut outside);
@@ -552,8 +552,8 @@ mod tests {
         let server = FakeServer::start(vec![Reply::stream(200, vec![
             sse(&format!("<text>Echo {}", &key[..16])), sse(&format!("{}</text>", &key[16..])), b"data: [DONE]\n\n".to_vec(),
         ]).gate_chunks(chunks)]);
-        let settings = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(),
-            anthropic_key: key.into(), ..Default::default() };
+        let settings = config::Settings::from(config::Slots { openai_base_url: server.base.clone(), openai_model: "fake".into(),
+            anthropic_key: key.into(), ..Default::default() });
         let mut popup = Popup::new(target(), settings, false);
         popup.start(Job::Rewrite { how: "Make it shorter.".into() });
         for expected in [format!("<text>Echo {}", &key[..16]), "<text>Echo [redacted key]</text>".into()] {
@@ -581,7 +581,7 @@ mod tests {
         let server = FakeServer::start(vec![Reply::stream(200, vec![
             sse("First "), sse("part"), b"data: [DONE]\n\n".to_vec(),
         ]).gate_chunks(chunks)]);
-        let settings = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(), ..Default::default() };
+        let settings = config::Settings::from(config::Slots { openai_base_url: server.base.clone(), openai_model: "fake".into(), ..Default::default() });
         let mut writing = Popup::new(target(), settings, false);
         writing.ask.set_text("Keep the details.");
         writing.start(Job::Rewrite { how: "Make it shorter.".into() });
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn suspending_the_composer_cancels_the_stream_and_discards_any_late_result() {
         let server = FakeServer::start(vec![Reply::stream(200, vec![]).then_pause(500)]);
-        let config = config::Settings { openai_base_url: server.base.clone(), openai_model: "fake".into(), ..Default::default() };
+        let config = config::Settings::from(config::Slots { openai_base_url: server.base.clone(), openai_model: "fake".into(), ..Default::default() });
         let mut popup = Popup::new(target(), config, false);
         popup.start(Job::Rewrite { how: "Make it shorter.".into() });
         let run = popup.running.as_ref().unwrap();

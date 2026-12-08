@@ -198,7 +198,13 @@ impl Panel {
     }
 
     fn configure(&mut self, settings: config::Settings) {
-        if self.settings.default_provider != settings.default_provider || self.settings.claude_model != settings.claude_model {
+        let chosen = |s: &config::Settings| s.default_conn().map(|c| (c.id.clone(), c.chosen_model()));
+        // the remembered pick names a connection by id: forget it when that id is gone or now
+        // means another service (another type or address)
+        let same = |s: &config::Settings, id: &str| s.conn(id).map(|c| (c.kind, c.base_url.trim().trim_end_matches('/').to_string()));
+        let moved = self.preferred.as_deref().map(|p| p.split(':').next().unwrap_or(""))
+            .is_some_and(|id| same(&settings, id).is_none() || same(&self.settings, id) != same(&settings, id));
+        if moved || chosen(&self.settings) != chosen(&settings) {
             self.preferred = None;
         }
         if self.log.set_redactor(settings.provider_redactor()) { self.view.invalidate_geometry(&mut self.log); }
@@ -825,10 +831,10 @@ impl Shell {
             return;
         }
         let settings = if self.demo {
-            config::Settings {
+            config::Settings::from(config::Slots {
                 openai_base_url: "http://127.0.0.1:1/v1".into(), openai_model: "Demo".into(),
                 claude_local: true, ..Default::default()
-            }
+            })
         } else { config::Settings::load() };
         if settings.hidden { return; }
         if self.view != RailItem::Mail { self.go_view(cx, RailItem::Mail); }

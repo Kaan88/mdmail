@@ -14,6 +14,14 @@ pub const FIELD_H: f32 = 32.0;
 pub const CHIP_H: f32 = 18.0;
 pub const CHIP_H_LARGE: f32 = 24.0;
 
+pub const AI_CONNECTION_LIST_W: f32 = 256.0;
+/// Room for the Form's API key field, its suffix buttons and their label.
+pub const AI_CONNECTION_DETAILS_MIN_W: f32 = 450.0;
+pub const AI_CONNECTION_ROW_H: f32 = 48.0;
+pub const AI_PANE_GAP: f32 = 16.0;
+pub const AI_ROW_INSET: f32 = 10.0;
+pub const AI_ROW_GAP: f32 = 4.0;
+
 /// Corner radii: a small chip or bar, a control or row (`Metrics::radius`), a card, a popup, a dialog.
 pub const RADIUS_XS: f32 = 3.0;
 pub const RADIUS_SM: f32 = 4.0;
@@ -110,7 +118,7 @@ mod tests {
         "calendar_page.rs", "calendar_editor.rs", "cal_dialogs.rs", "calendar_dropdown.rs",
         "admin_page.rs",
         "files_page.rs",
-        "contacts_page.rs", "contacts_page/editor.rs",
+        "contacts_page.rs", "contacts_page/editor.rs", "settings_page/ai_split.rs",
         "code_dialog.rs", "confirm.rs", "composer_dialog.rs",
         "list.rs", "folder_tree.rs", "reader_pane.rs", "thread_view.rs", "composer.rs", "composer_format.rs", "composer_rich.rs", "composer_spell.rs", "composer_writing.rs", "window.rs", "window/list_head.rs", "window/centre.rs", "window/dock.rs", "window/status.rs", "window/toasts.rs", "window/reading.rs", "window/composing.rs", "window/overlays.rs", "window/tips.rs", "window/winmenu.rs", "window/folder_menu.rs", "window/reader_actions.rs", "window/thread_web.rs", "window/textboxes.rs", "window/scheduled.rs", "window/undoing.rs", "window/searching.rs", "desk.rs", "body_menu.rs", "popup.rs", "empty.rs", "skeleton.rs", "kit/mod.rs", "kit/menu.rs", "kit/scroll.rs", "kit/specimen.rs",
     ];

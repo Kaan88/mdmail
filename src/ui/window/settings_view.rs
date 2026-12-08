@@ -1171,10 +1171,16 @@ impl Shell {
             return;
         }
         page.flush();
+        if page.ai_connection_button(key) {
+            cx.request_redraw_all();
+            return;
+        }
         if key == ai_setup::SAVE {
             page.cancel_ai_check();
+            let base = page.ai_saved.clone();
             let Some(form) = page.ai_form.as_mut() else { return };
-            let result = ai_setup::validate(form).and_then(|()| form.save());
+            let base = base.unwrap_or_else(|| form.clone());
+            let result = ai_setup::validate(form).and_then(|()| form.save_since(&base));
             let (status, ok) = match result {
                 Ok(()) => ("Saved.".into(), true),
                 Err(e) => (e, false),
@@ -1196,7 +1202,7 @@ impl Shell {
         let cancel = crate::assistant::sse::Cancel::new().with_timeout(ai_setup::TEST_TIMEOUT);
         let token = Arc::new(());
         page.ai_check = Some((key.clone(), cancel.clone(), token.clone()));
-        page.set_ai_feedback(key.clone(), check.starting(), None);
+        page.set_ai_feedback(key.clone(), check.starting(&form), None);
         page.load();
         cx.request_redraw_all();
         std::thread::spawn(move || {
@@ -1225,14 +1231,17 @@ impl Shell {
                 let (key, token) = (key.clone(), token.clone());
                 post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, status, None, None));
             }, Some(&mut approve));
-            let models = (ok && check == ai_setup::Check::Models).then_some(form.anthropic_model_list);
+            let models = match &check {
+                ai_setup::Check::Models(id) if ok => form.conn(id).map(|c| (id.clone(), c.model_list.clone())),
+                _ => None,
+            };
             post::hop(move |sh, cx| sh.finish_assistant_check(cx, key, &token, message, Some(ok), models));
         });
     }
 
     fn finish_assistant_check(
         &mut self, cx: &mut Cx<'_, Msg>, key: String, token: &Arc<()>, message: String,
-        ok: Option<bool>, models: Option<Vec<crate::assistant::anthropic::ModelInfo>>,
+        ok: Option<bool>, models: Option<(String, Vec<crate::assistant::anthropic::ModelInfo>)>,
     ) {
         let Some(page) = self.settings_page.as_mut() else { return };
         page.flush();
@@ -1244,8 +1253,8 @@ impl Shell {
                 self.fm.claude_reply = None;
             }
         }
-        if let (Some(form), Some(models)) = (&mut page.ai_form, models) {
-            form.anthropic_model_list = models;
+        if let (Some(form), Some((id, models))) = (&mut page.ai_form, models) {
+            if let Some(c) = form.conn_mut(&id) { c.model_list = models; }
             if let Err(e) = form.save_model_menu() {
                 let timer = format!("{ASSISTANT_CHECK_FEEDBACK_TIMER}{key}");
                 page.set_ai_feedback(key, &e, Some(false));
@@ -1302,6 +1311,7 @@ impl Shell {
         let keyed = self.focus.focused() == Some(Fid::Settings);
         self.settings_note_input(&f, event);
         let page = self.settings_page.as_mut().unwrap();
+        if page.ai_list_scroll_event(cx, event) { return true; }
         if keyed {
             if let Event::Key(k) = event {
                 if k.name.as_ref().is_some_and(|name| page.search_owns_key_repeat(name, k.repeat)) { return true; }
@@ -1461,6 +1471,7 @@ impl Shell {
     /// The settings view's text timers: a text row's edge scroll, the search field's. True: taken.
     pub(super) fn settings_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         let Some(page) = self.settings_page.as_mut() else { return false };
+        if page.ai_list_scroll_timer(cx, name) { return true; }
         if name == ASSISTANT_SAVED_TIMER {
             page.ai_feedback.remove(ai_setup::SAVE);
             cx.request_redraw_all();
@@ -1548,7 +1559,7 @@ impl Shell {
             "tab" => if page.open_id(arg) { format!("tab {}", page.tab_id()) } else { format!("error no page {arg}") },
             "rows" => page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
                 match r.kind.as_str() {
-                    _ if matches!(r.key.as_str(), "ai.openaiKey" | "ai.anthropicKey") => String::new(),
+                    "password" if r.key.starts_with("ai.") => String::new(),
                     "toggle" | "model" => r.on.to_string(),
                     "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
                     _ => r.text.clone(),
@@ -1575,7 +1586,7 @@ impl Shell {
             // presses the row's control where it is drawn (after a frame); folder controls
             // also accept their key so a probe does not depend on the account's folder order
             "press" => {
-                let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key) == Some(arg));
+                let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg));
                 let Some(i) = test_key.or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
                     return "usage: settings press N|KEY".into();
                 };
@@ -1585,9 +1596,8 @@ impl Shell {
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
                 }
-                let fi = page.rows.iter().take(i).filter(|r| crate::ui::settings_page::form_row(0, r).is_some()).count();
-                let r = if test_key.is_some() { page.form.slot_rect(fi, mdshared_ui::settings::Slot::Button) } else { page.form.control_rect(fi) };
-                if r.w <= 0.0 || r.h <= 0.0 { return "error control is not drawn".into(); }
+                let slot = test_key.map(|_| mdshared_ui::settings::Slot::Button);
+                let Some(r) = page.control_rect_of(i, slot) else { return "error control is not drawn".into(); };
                 let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
                 let b = page.release(r.cx(), r.cy());
                 self.settings_act(cx, a);

@@ -360,7 +360,7 @@ fn reviewed_forward_matches_its_email_set_and_secret_messages_get_only_a_refusal
         .blob("private-attachment", &format!("{{\"credential\":\"{KEY}\"}}"));
     let host = Arc::new(fake::TestHost::new(true));
     let mut ctx = context(&store, Actions::Ask, host.clone());
-    Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, KEY);
     let forward = |id| json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});
     assert_eq!(run(&ctx, "send_message", forward("M1")).unwrap().content, "Sent.");
     let writes = store.calls("Email/set").len();
@@ -407,7 +407,7 @@ fn binary_attachments_are_checked_before_either_send_or_save() {
     }
     let host = Arc::new(fake::TestHost::new(true));
     let mut ctx = context(&store, Actions::Auto, host.clone());
-    Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, KEY);
     let forward = |id| json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});
     for tool in ["send_message", "save_draft"] {
         for (id, _) in &examples[..4] {
@@ -422,10 +422,10 @@ fn binary_attachments_are_checked_before_either_send_or_save() {
     assert_eq!(host.refused.lock().unwrap().as_slice(), cards.repeat(2));
     assert!(store.calls("Email/set").is_empty());
     assert!(store.calls("EmailSubmission/set").is_empty());
-    Arc::make_mut(&mut ctx.settings).openai_key.clear();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, "");
     assert_eq!(run(&ctx, "save_draft", forward("oversized")).unwrap_err(), UNREADABLE_ATTACHMENT);
     assert!(store.calls("Email/set").is_empty());
-    Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, KEY);
     run(&ctx, "save_draft", forward("safe")).unwrap();
     run(&ctx, "send_message", forward("safe")).unwrap();
     let creates: Vec<_> = store.calls("Email/set").into_iter().filter(|args| args["create"].is_object()).collect();
@@ -459,7 +459,7 @@ fn outgoing_text_attachments_are_checked_in_their_declared_charset() {
     }
     let host = Arc::new(fake::TestHost::new(true));
     let mut ctx = context(&store, Actions::Auto, host.clone());
-    Arc::make_mut(&mut ctx.settings).openai_key = KEY.into();
+    Arc::make_mut(&mut ctx.settings).test_key(crate::assistant::config::Kind::OpenAi, KEY);
     for tool in ["send_message", "save_draft"] {
         for (id, reason) in [("unlabelled", OUTGOING_KEY), ("le", OUTGOING_KEY), ("be", OUTGOING_KEY), ("mime", OUTGOING_KEY), ("broken", UNREADABLE_ATTACHMENT)] {
             let args = json!({"forward":fake::message(id),"to":["review@example.test"],"body":"For review"});

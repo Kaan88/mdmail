@@ -137,10 +137,7 @@ mod tests {
     }
 
     fn settings(base: &str) -> Settings {
-        let mut s = Settings::default();
-        s.openai_base_url = format!("{base}/v1");
-        s.openai_model = "gpt-4o-mini".into();
-        s
+        Settings::from(crate::assistant::config::Slots { openai_base_url: format!("{base}/v1"), openai_model: "gpt-4o-mini".into(), ..Default::default() })
     }
 
     /// One streamed reply: the events, then `[DONE]`.
