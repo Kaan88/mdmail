@@ -79,11 +79,11 @@ pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: 
 }
 
 /// Single sign-on in the browser (blocking). `client_id` empty: mdmail's own.
-pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64) -> Result<(jmap::Client, security::FormEntry), String> {
+pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64, note: &dyn Fn(&str)) -> Result<(jmap::Client, security::FormEntry), String> {
     if user.is_empty() { restore::check_server(server)?; } else { restore::check_login(server, user)?; }
     let client = if client_id.trim().is_empty() { "mdmail" } else { client_id.trim() };
     let base = jmap::normalize_base(server);
-    let client = oauth::sign_in(&base, user, client, gen).and_then(|t| jmap::Client::connect_oauth(&base, t))?;
+    let client = oauth::sign_in(&base, user, client, gen, note).and_then(|t| jmap::Client::connect_oauth(&base, t))?;
     let resolved_user = &client.username;
     restore::check_login(server, resolved_user)?;
     let entry = if remember { security::FormEntry::Remember(json!({"kind": "oauth"})) } else { security::FormEntry::Nothing };

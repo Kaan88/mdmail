@@ -1476,7 +1476,11 @@ impl Shell {
                     let r = app::sign_in_form(&server, &user, &pass, &totp, remember);
                     (server, user, r)
                 }
-                Attempt::Sso { server, user, remember } => { let r = app::sign_in_sso(&server, &user, "", remember, gen); (server, user, r) }
+                Attempt::Sso { server, user, remember } => { let note = move |m: &str| {
+                    let m = m.to_string();
+                    post::hop(move |sh, cx| { if app::is_attempt(gen) && sh.signin.attempt == id { sh.signin.status = m; cx.request_redraw_all(); } });
+                };
+                let r = app::sign_in_sso(&server, &user, "", remember, gen, &note); (server, user, r) }
             };
             let (c, entry) = match res {
                 Ok(session) => session,

@@ -130,39 +130,18 @@ fn random(n: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
-fn clients_path() -> std::path::PathBuf {
-    crate::account_data_dir().join("oauth-clients.json")
-}
-
 fn has_stalwart_scope(scope: &str) -> bool { scope.split_whitespace().any(|w| STALWART_SCOPES.contains(&w)) }
 
 fn without_stalwart_scopes(scope: &str) -> String {
     scope.split_whitespace().filter(|w| !STALWART_SCOPES.contains(w)).collect::<Vec<_>>().join(" ")
 }
 
-/// A cached client id that can ask for `want`. Stalwart ties a dynamically registered client to the
-/// scopes it registered with, so an id without a stored scope (an older cache entry) only covers a
-/// request that has none of the Stalwart scopes.
-fn cached_client(cache: &Value, reg: &str, want: &str) -> Option<String> {
-    match &cache[reg] {
-        Value::String(id) => (!has_stalwart_scope(want)).then(|| id.clone()),
-        Value::Object(o) => {
-            let have = o.get("scope").and_then(Value::as_str).unwrap_or("");
-            let covered = want.split_whitespace().all(|w| have.split_whitespace().any(|h| h == w));
-            o.get("id").and_then(Value::as_str).filter(|_| covered).map(String::from)
-        }
-        _ => None,
-    }
-}
-
-/// A client id for this authorization server: registered dynamically when possible, else the
-/// configured one. The flag says the id is a dynamic one (it can be dropped and registered again).
-/// `renew` skips the cached id.
-fn client_id(m: &Meta, redirect: &str, fallback: &str, scope: &str, renew: bool) -> (String, bool) {
-    let Some(reg) = &m.registration else { return (fallback.to_string(), false) };
-    let mut cache: Value = std::fs::read_to_string(clients_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
-    if !cache.is_object() { cache = json!({}); }
-    if !renew { if let Some(id) = cached_client(&cache, reg, scope) { return (id, true); } }
+/// A client id for this authorization server: a new one registered on every sign-in, else the
+/// configured one. Stalwart signs a self-registered id with its OAuth key, so an id kept from an
+/// earlier sign-in stops decoding after a reinstall or key change, and the browser then stops at
+/// `invalid_client` without coming back. Nothing is kept; `oauth-clients.json` is no longer used.
+fn client_id(m: &Meta, redirect: &str, fallback: &str, scope: &str) -> String {
+    let Some(reg) = &m.registration else { return fallback.to_string() };
     let body = json!({
         "client_name": "mdmail",
         "redirect_uris": [redirect, "http://127.0.0.1:8791/callback", "http://127.0.0.1/callback"],
@@ -173,27 +152,12 @@ fn client_id(m: &Meta, redirect: &str, fallback: &str, scope: &str, renew: bool)
         "scope": scope,
     });
     match http().post(reg).json(&body).send().and_then(|r| r.json::<Value>()) {
-        Ok(v) => match v["client_id"].as_str() {
-            Some(id) => {
-                cache[reg.as_str()] = json!({"id": id, "scope": scope});
-                let _ = crate::settings::write_text(&clients_path(), &cache.to_string());
-                (id.to_string(), true)
-            }
-            None => (fallback.to_string(), false),
-        },
-        Err(_) => (fallback.to_string(), false),
+        Ok(v) => v["client_id"].as_str().map(String::from).unwrap_or_else(|| fallback.to_string()),
+        Err(_) => fallback.to_string(),
     }
 }
 
-/// What a refused scope leads to.
-#[derive(Debug, PartialEq)]
-enum Retry { Register, Reduce, GiveUp }
-
-/// After `invalid_scope`: register a dynamic client again once (its id may predate the scope), else
-/// ask without the Stalwart scopes (a configured client cannot be registered again), else stop.
-fn after_invalid_scope(dynamic: bool, renewed: bool, scope: &str) -> Retry {
-    if dynamic && !renewed { Retry::Register } else if has_stalwart_scope(scope) { Retry::Reduce } else { Retry::GiveUp }
-}
+const REDUCED_NOTE: &str = "The server refused the account-security permissions. Continue in your browser to sign in without them.";
 
 pub fn open_browser(url: &str) {
     crate::platform::open_url(url);
@@ -202,7 +166,7 @@ pub fn open_browser(url: &str) {
 /// Run the interactive browser sign-in. Blocks until the browser comes back (5 minutes max).
 /// `gen`: the session generation the sign-in belongs to (`app::session_gen`); a Cancel or a
 /// sign-out bumps it, and the sign-in then stops before the browser opens or while it waits.
-pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Result<Tokens, String> {
+pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64, note: &dyn Fn(&str)) -> Result<Tokens, String> {
     let cancelled = || !crate::app::is_attempt(gen);
     if cancelled() { return Err("Sign-in cancelled.".into()); }
     let meta = discover(base, account)?;
@@ -211,15 +175,14 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64) -> Re
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
     let mut scope = meta.scope.clone();
-    let mut renew = false;
     loop {
-        let (client, dynamic) = client_id(&meta, &redirect, fallback_client, &scope, renew);
+        let client = client_id(&meta, &redirect, fallback_client, &scope);
         match authorize(&meta, &listener, &redirect, &client, &scope, account, gen) {
-            Err(e) if e.contains("invalid_scope") => match after_invalid_scope(dynamic, renew, &scope) {
-                Retry::Register => renew = true,
-                Retry::Reduce => scope = without_stalwart_scopes(&scope),
-                Retry::GiveUp => return Err(e),
-            },
+            // this server (or this configured client) refuses the Stalwart scopes: ask without them
+            Err(e) if e.contains("invalid_scope") && has_stalwart_scope(&scope) => {
+                scope = without_stalwart_scopes(&scope);
+                note(REDUCED_NOTE);
+            }
             r => return r,
         }
     }
@@ -813,27 +776,45 @@ pub fn remembered() -> Option<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_cached_client_is_reused_only_when_its_scope_covers_the_request() {
-        let want = "openid urn:stalwart:oauth:scope:security";
-        let old = json!({"r": "old-id"});
-        assert_eq!(cached_client(&old, "r", want), None);
-        assert_eq!(cached_client(&old, "r", "openid email"), Some("old-id".into()));
-        let narrow = json!({"r": {"id": "n", "scope": "openid"}});
-        assert_eq!(cached_client(&narrow, "r", want), None);
-        let wide = json!({"r": {"id": "w", "scope": "openid urn:stalwart:oauth:scope:security offline_access"}});
-        assert_eq!(cached_client(&wide, "r", want), Some("w".into()));
-        assert_eq!(cached_client(&wide, "other", want), None);
+    /// A registration endpoint that hands out a new id per request and counts them.
+    fn fake_registration() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/register", l.local_addr().unwrap());
+        let n = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = n.clone();
+        std::thread::spawn(move || {
+            for sock in l.incoming() {
+                let mut sock = sock.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                let id = count.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = format!("{{\"client_id\":\"dyn-{id}\"}}");
+                let _ = sock.write_all(format!("HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        (url, n)
     }
 
     #[test]
-    fn a_refused_scope_registers_again_once_then_asks_for_less() {
-        let full = "openid urn:stalwart:oauth:scope:security";
-        assert_eq!(after_invalid_scope(true, false, full), Retry::Register);
-        assert_eq!(after_invalid_scope(true, true, full), Retry::Reduce);
-        assert_eq!(after_invalid_scope(false, false, full), Retry::Reduce);
-        assert_eq!(after_invalid_scope(false, false, "openid"), Retry::GiveUp);
-        assert_eq!(without_stalwart_scopes(full), "openid");
+    fn a_client_is_registered_on_every_sign_in_and_never_reused() {
+        let (url, n) = fake_registration();
+        let meta = Meta { authorization: String::new(), token: String::new(), registration: Some(url), revocation: None, scope: String::new(), external: false };
+        let a = client_id(&meta, "http://127.0.0.1:1/callback", "mdmail", "openid");
+        let b = client_id(&meta, "http://127.0.0.1:1/callback", "mdmail", "openid");
+        assert_eq!((a.as_str(), b.as_str()), ("dyn-1", "dyn-2"));
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let none = Meta { registration: None, ..meta.clone() };
+        assert_eq!(client_id(&none, "http://127.0.0.1:1/callback", "mdmail", "openid"), "mdmail");
+        let dead = Meta { registration: Some("http://127.0.0.1:1/register".into()), ..meta };
+        assert_eq!(client_id(&dead, "http://127.0.0.1:1/callback", "mdmail", "openid"), "mdmail");
+    }
+
+    #[test]
+    fn stalwart_scopes_are_told_apart_and_removed_for_the_retry() {
+        let full = "openid urn:stalwart:oauth:scope:security urn:ietf:params:oauth:scope:mail";
+        assert!(has_stalwart_scope(full) && !has_stalwart_scope("openid mail"));
+        assert_eq!(without_stalwart_scopes(full), "openid urn:ietf:params:oauth:scope:mail");
     }
 
     #[test]
