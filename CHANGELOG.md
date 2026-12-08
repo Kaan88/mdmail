@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Calendar, Contacts, Files, Admin and the notification centre now use the shared hover and press animations. Their scrollbars and the reader’s scrollbar support dragging, track paging and Escape to cancel. Dragging to the end of Calendar’s Agenda loads more dates when Free scrolling is enabled.
 - Design tokens, rest: the mail list, folder menu, reader, composer, notification centre, shortcuts and risky-action panels, empty and loading states now take their colours, type sizes, corner radii and button heights from the shared token module, and the lint test covers them. No visible change: the screens are pixel-identical in light and dark. Only names changed (star colour, warning fill, scrim, white-on-colour ink, the 28 px and 32 px buttons).
 - Settings > AI Assistant shows the connection list beside the selected connection on wide windows. Smaller windows stack the list above the details. Use Up and Down to select a connection and Enter to move to its details.
 

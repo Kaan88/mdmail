@@ -515,7 +515,9 @@ impl Shell {
     }
 
     /// The occurrences of the range on screen, the agenda and the task list.
-    fn cal_expand(&mut self) {
+    fn cal_expand(&mut self) { self.cal_expand_range(false); }
+
+    fn cal_expand_range(&mut self, extend_agenda: bool) {
         let mut cpf = self.cal.prefs.clone().unwrap_or_else(calendar::cal_prefs);
         // the mockups' grid shows events only
         if demo::mockups() { cpf.tasks_on_calendar = false; }
@@ -524,6 +526,7 @@ impl Shell {
         if !has_events {
             self.cal.expansion = None;
             self.cal.next_expansion = None;
+            page.agenda_extending = false;
             page.recurrence_limited = false;
             page.occs.clear();
             page.month_days = None;
@@ -531,7 +534,7 @@ impl Shell {
             page.tasks.clear();
             return;
         }
-        page.begin_expansion();
+        if !extend_agenda { page.begin_expansion(); }
         let (from, to) = page.range();
         let people = if cpf.birthdays { cal_extra::people() } else { Default::default() };
         let job = CalExpansion { events: self.cal.events.clone(), prefs: cpf, from, to, people,
@@ -565,6 +568,7 @@ impl Shell {
     fn cal_expanded(&mut self, result: CalRows) {
         let Some(page) = self.cal.page.as_mut() else { return };
         page.loading = false;
+        page.agenda_extending = false;
         page.occs = result.occs;
         page.recurrence_limited = result.limited;
         page.month_days = result.month_days;
@@ -691,6 +695,7 @@ impl Shell {
             Act::None | Act::Redraw | Act::Unused => {}
             Act::Say(t) => self.status = t.as_warning(),
             Act::Range => self.cal_expand(),
+            Act::ExtendAgenda => self.cal_expand_range(true),
             Act::Refresh => {
                 self.status = REREAD.as_info();
                 // Bulwark refreshCalendar: the subscriptions too, every one of them

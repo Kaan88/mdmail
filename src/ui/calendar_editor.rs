@@ -87,7 +87,7 @@ pub enum EdAct {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Location, Guests, Notes }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum EHit {
     Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, AddReminderButton, Location, Guests, Notes, Send,
     Delete, FreeBusy, Cancel, Save, Backdrop, Sugg(usize),
@@ -712,8 +712,14 @@ impl Editor {
             for i in 0..7 {
                 let r = Rect::new(x0 + 96.0 + i as f32 * 36.0, y, 32.0, ROW);
                 let on = c.days[i];
-                let hot = self.hover == Some(EHit::CDay(i));
-                if on { p.rbox(r, r.h / 2.0, pal.accent); } else { p.frame(r, r.h / 2.0, if hot { pal.hover } else { pal.field }, mix(pal.line, pal.text, 0.3)); }
+                let hit = EHit::CDay(i);
+                let ix = super::kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit));
+                if on {
+                    p.rbox(r, r.h / 2.0, pal.accent);
+                } else {
+                    let fill = super::kit::tint(super::kit::key(("event-editor", hit)), r, pal.field, pal.hover, pal.press, ix);
+                    p.frame(r, r.h / 2.0, fill, mix(pal.line, pal.text, 0.3));
+                }
                 p.text_center(Face::Semibold, tk::TEXT_SMALL, r, DAY_LETTERS[i], if on { pal.on_accent } else { pal.text });
                 self.hits.push((EHit::CDay(i), r));
             }
@@ -1169,9 +1175,11 @@ impl Editor {
         let active = self.drop.as_mut().filter(|d| d.kind == DropKind::AddReminderButton);
         let focused = active.is_some();
         let open = active.is_some_and(|drop| { drop.set_anchor(r); drop.is_open() });
-        let hovered = self.hover == Some(EHit::AddReminderButton);
-        button::draw_with_icon(p, pal, r, Some(icons::PLUS), "Add", button::Kind::Subtle,
-            button::Look { hovered, focused, open, ..Default::default() });
+        let hit = EHit::AddReminderButton;
+        let ix = super::kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit));
+        super::kit::animate(p, super::kit::key(("event-editor", hit)), r.inset(-tk::RADIUS), ix, |p, hovered, pressed| {
+            button::draw_with_icon(p, pal, r, Some(icons::PLUS), "Add", button::Kind::Subtle, button::Look { hovered, pressed, focused, open, ..Default::default() });
+        });
         self.hits.push((EHit::AddReminderButton, r));
     }
 
@@ -1240,7 +1248,9 @@ impl Editor {
                 let label = reminders::row_label(&self.rows[i].row);
                 self.dropdown(p, pal, Rect::new(bx + 32.0, ry, 220.0, ROW), &label, EHit::Reminder(i), None);
                 let xr = Rect::new(bx + 32.0 + 224.0, ry, 28.0, ROW);
-                if self.hover == Some(EHit::RemoveReminder(i)) { p.rbox(xr.inset(2.0), tk::RADIUS, pal.hover); }
+                let hit = EHit::RemoveReminder(i);
+                super::kit::fill(p, super::kit::key(("event-editor", hit)), xr.inset(2.0), tk::RADIUS, pal.hover, pal.press,
+                    super::kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit)));
                 p.icon(icons::CROSS, 12.0, xr.cx(), xr.cy(), pal.muted);
                 self.hits.push((EHit::RemoveReminder(i), xr));
                 if i == 0 {
@@ -1284,7 +1294,8 @@ impl Editor {
         if self.deletable() {
             let w = button::width_with_icon(p, "Delete", button::Kind::Subtle);
             let dr = Rect::new(fx, by, w, 32.0);
-            button::draw_with_icon(p, pal, dr, Some(icons::DELETE), "Delete", button::Kind::Subtle, button::Look { hovered: self.hover == Some(EHit::Delete), pressed: self.pressed == Some(EHit::Delete), ..Default::default() });
+            super::kit::button(p, pal, super::kit::key(("event-editor", EHit::Delete)), dr, Some(icons::DELETE), "Delete",
+                super::kit::Role::Subtle, super::kit::Ix::of(self.hover == Some(EHit::Delete), self.pressed == Some(EHit::Delete)));
             self.hits.push((EHit::Delete, dr));
             fx = dr.right() + 8.0;
         }

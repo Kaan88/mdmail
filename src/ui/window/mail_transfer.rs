@@ -67,7 +67,7 @@ impl Shell {
         true
     }
 
-    fn transfer_card(&self, cx: &Cx<'_, Msg>) -> Rect {
+    pub(super) fn transfer_card(&self, cx: &Cx<'_, Msg>) -> Rect {
         let content = self.frame(cx).content;
         let width = 340.0_f32.min((content.w - 48.0).max(0.0));
         Rect::new(content.right() - width - 24.0, content.y + 24.0, width, 66.0)

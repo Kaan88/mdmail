@@ -15,7 +15,7 @@ use crate::notify;
 use crate::notices::{self, Entry, Kind, Level};
 use mdshared_ui::menu::Item as MItem;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CHit {
     Filter(usize),
     MarkAll,
@@ -30,6 +30,7 @@ enum CHit {
 pub(super) struct Centre {
     filter: usize,
     scroll: f32,
+    bar: crate::ui::kit::scroll::Scroll,
     hits: Vec<(CHit, Rect)>,
     hover: Option<CHit>,
     /// The control a press is on, until the release.
@@ -39,6 +40,25 @@ pub(super) struct Centre {
     rect: Rect,
     list: Rect,
     content_h: f32,
+}
+
+impl Centre {
+    fn new() -> Self {
+        Self {
+            filter: 0, scroll: 0.0, bar: kit::scroll::Scroll::new("centre-bar"),
+            hits: vec![], hover: None, press: Default::default(), kfocus: None,
+            rect: Rect::default(), list: Rect::default(), content_h: 0.0,
+        }
+    }
+
+    fn scroll_extent(&self) -> crate::ui::kit::scroll::Extent {
+        crate::ui::kit::scroll::Extent::vertical(self.list, self.content_h, self.scroll)
+    }
+
+    fn scroll_to(&mut self, offset: f64) {
+        self.scroll = offset as f32;
+        self.hover = None;
+    }
 }
 
 /// The centre's menu (its "..." button).
@@ -174,7 +194,7 @@ impl Shell {
         if self.ov.centre.is_some() { self.ov.centre = None; return cx.request_redraw_all(); }
         if self.signed_out() || self.ov.modal() { return; }
         self.menu = None;
-        self.ov.centre = Some(Centre { filter: 0, scroll: 0.0, hits: vec![], hover: None, press: Default::default(), kfocus: None, rect: Rect::default(), list: Rect::default(), content_h: 0.0 });
+        self.ov.centre = Some(Centre::new());
         cx.request_redraw_all();
     }
 
@@ -280,7 +300,15 @@ impl Shell {
 
     /// The centre's events. True: taken.
     pub(super) fn centre_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
+        if self.modal_open() || self.cal_modal() { return false; }
         let Some(c) = self.ov.centre.as_mut() else { return false };
+        let extent = c.scroll_extent();
+        let out = c.bar.event(cx, extent, event, c.rect);
+        if let Some(offset) = out.offset { c.scroll_to(offset); }
+        if out.taken {
+            if c.hover.take().is_some() { cx.request_redraw(c.rect); }
+            return true;
+        }
         let at = |hits: &[(CHit, Rect)], x: f32, y: f32| hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         match event {
             Event::Key(k) => match k.name {
@@ -301,6 +329,7 @@ impl Shell {
                 // the keys of the rest of the window are not the centre's
                 _ => return false,
             },
+            Event::PointerLeave => { if c.hover.take().is_some() { cx.request_redraw(c.rect); } return false; }
             Event::PointerMove { x, y } => {
                 let h = at(&c.hits, *x, *y);
                 if h != c.hover { c.hover = h; cx.request_redraw_all(); }
@@ -317,7 +346,7 @@ impl Shell {
                 let inside = match event { Event::Press { x, y, .. } | Event::Release { x, y, .. } => c.rect.contains(*x, *y), _ => false };
                 let (press, hits) = (&mut c.press, &c.hits);
                 match press.event_with(event, |x, y| at(hits, x, y), |h| matches!(h, CHit::Dismiss(_))) {
-                    Some(Pressed::Armed(_)) => { c.kfocus = None; }
+                    Some(Pressed::Armed(hit)) => { c.hover = Some(hit); c.kfocus = None; }
                     Some(Pressed::Fire(h)) => { self.centre_hit(cx, h); }
                     Some(Pressed::Cancelled) => {}
                     None => return inside,
@@ -333,6 +362,15 @@ impl Shell {
         true
     }
 
+    pub(super) fn centre_bar_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let blocked = self.modal_open() || self.cal_modal() || self.menu.is_some();
+        let Some(c) = self.ov.centre.as_mut() else { return };
+        if blocked { c.bar.block(cx); return; }
+        let extent = c.scroll_extent();
+        let out = c.bar.timer(cx, extent, name, c.rect);
+        if let Some(offset) = out.offset { c.scroll_to(offset); }
+    }
+
     pub(super) fn draw_centre(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
         if self.ov.centre.is_none() { return; }
         let size = cx.size();
@@ -343,14 +381,13 @@ impl Shell {
         let entries: Vec<_> = notices::center(self.centre_login(), |c| c.entries.iter().cloned().collect());
         let unread = entries.iter().filter(|e| !e.read).count();
         let now = chrono::Local::now();
-        let ptr = self.pointer;
-        let tile = |name: &str| self.col.tile(name);
         let Some(c) = self.ov.centre.as_mut() else { return };
         c.rect = card;
         c.hits.clear();
         let hov = |c: &Centre, h: &CHit| c.hover.as_ref() == Some(h);
-        // a control held down under the pointer shows pressed
-        let shade = |c: &Centre, h: &CHit| if c.press.is(h) && hov(c, h) { pal.press } else { pal.hover };
+        let fill = |p: &mut Painter, c: &Centre, hit: &CHit, rect: Rect, radius: f32| {
+            kit::fill(p, kit::key(("centre", hit)), rect, radius, pal.hover, pal.press, kit::Ix::of(hov(c, hit), c.press.is(hit)));
+        };
         crate::ui::elevation::mid(p, card, 10.0, pal.dark);
         p.frame(card, tk::RADIUS_CHIP, pal.popup, pal.popup_line);
         // the head: title, the unread count, Mark all read, More
@@ -358,13 +395,13 @@ impl Shell {
         p.fill(Rect::new(card.x + 1.0, card.y + HEAD_H, card.w - 2.0, px), pal.popup_line);
         p.text(Face::Semibold, tk::TEXT_HEAD, card.x + 16.0, card.y + HEAD_H / 2.0, "Notifications", pal.text, 150.0);
         let more = Rect::new(card.right() - 10.0 - 28.0, card.y + (HEAD_H - 28.0) / 2.0, 28.0, 28.0);
-        if hov(c, &CHit::More) { p.rbox(more, m.radius, shade(c, &CHit::More)); }
+        fill(p, c, &CHit::More, more, m.radius);
         p.icon(icons::MORE, m.icon, more.cx(), more.cy(), pal.muted);
         c.hits.push((CHit::More, more));
         let mw = p.measure(Face::Ui, tk::TEXT, "Mark all read") + 20.0;
         let mark = Rect::new(more.x - 4.0 - mw, more.y, mw, 28.0);
         if unread > 0 {
-            if hov(c, &CHit::MarkAll) { p.rbox(mark, m.radius, shade(c, &CHit::MarkAll)); }
+            fill(p, c, &CHit::MarkAll, mark, m.radius);
             p.text_center(Face::Ui, tk::TEXT, mark, "Mark all read", pal.text);
             c.hits.push((CHit::MarkAll, mark));
         }
@@ -377,7 +414,7 @@ impl Shell {
         let mut x = seg.x;
         for (i, l) in LABELS.iter().enumerate() {
             let r = Rect::new(x, seg.y, widths[i], seg.h);
-            if i == c.filter { p.rbox(r.inset(1.0), tk::RADIUS, pal.on); } else if hov(c, &CHit::Filter(i)) { p.rbox(r.inset(1.0), tk::RADIUS, shade(c, &CHit::Filter(i))); }
+            if i == c.filter { p.rbox(r.inset(1.0), tk::RADIUS, pal.on); } else { fill(p, c, &CHit::Filter(i), r.inset(1.0), tk::RADIUS); }
             p.text_center(if i == c.filter { Face::Semibold } else { Face::Ui }, tk::TEXT, r, l, pal.text);
             c.hits.push((CHit::Filter(i), r));
             x += widths[i];
@@ -385,20 +422,18 @@ impl Shell {
         // the foot
         let foot = Rect::new(card.x + 1.0, card.bottom() - FOOT_H, card.w - 2.0, FOOT_H - 1.0);
         p.fill(Rect::new(foot.x, foot.y, foot.w, px), pal.popup_line);
-        let dw = p.measure(Face::Ui, tk::TEXT, "Do not disturb") + 20.0 + 36.0;
-        let dr = Rect::new(foot.x + 9.0, foot.y + 8.0, dw, 28.0);
-        if hov(c, &CHit::Dnd) { p.rbox(dr, m.radius, shade(c, &CHit::Dnd)); }
+        use mdshared_ui::toggle::{TOGGLE_H, TOGGLE_W};
+        let dw = p.measure(Face::Ui, tk::TEXT, "Do not disturb") + 28.0 + TOGGLE_W;
+        let dr = Rect::new(foot.x + 9.0, foot.y + 8.0, dw, tk::BTN_H_SMALL);
+        fill(p, c, &CHit::Dnd, dr, m.radius);
         p.text(Face::Ui, tk::TEXT, dr.x + 10.0, dr.cy(), "Do not disturb", pal.text, dw);
-        // the switch: a pill, on in the accent
-        let sw = Rect::new(dr.right() - 10.0 - 28.0, dr.cy() - 8.0, 28.0, 16.0);
-        p.rbox(sw, tk::RADIUS_POPUP, if dnd { pal.accent } else { mix(pal.popup, pal.text, 0.25) });
-        let knob = if dnd { sw.right() - 8.0 } else { sw.x + 8.0 };
-        p.rbox(Rect::new(knob - 6.0, sw.cy() - 6.0, 12.0, 12.0), tk::RADIUS_CARD, if dnd { pal.on_accent } else { pal.popup });
+        let sw = Rect::new(dr.right() - 10.0 - TOGGLE_W, dr.cy() - TOGGLE_H / 2.0, TOGGLE_W, TOGGLE_H);
+        kit::toggle(p, &pal, kit::key("centre-dnd"), sw, dnd, kit::Ix::of(hov(c, &CHit::Dnd), c.press.is(&CHit::Dnd)));
         c.hits.push((CHit::Dnd, dr));
         let sl = "Notification settings";
         let sw_ = p.measure(Face::Ui, tk::TEXT, sl) + 20.0 + 22.0;
         let sr = Rect::new(foot.right() - 9.0 - sw_, foot.y + 8.0, sw_, 28.0);
-        if hov(c, &CHit::Settings) { p.rbox(sr, m.radius, shade(c, &CHit::Settings)); }
+        fill(p, c, &CHit::Settings, sr, m.radius);
         p.icon(icons::GEAR, 14.0, sr.x + 18.0, sr.cy(), pal.muted);
         p.text(Face::Ui, tk::TEXT, sr.x + 32.0, sr.cy(), sl, pal.text, sr.w - 36.0);
         c.hits.push((CHit::Settings, sr));
@@ -407,7 +442,7 @@ impl Shell {
         c.list = list;
         let rows = rows(&entries, c.filter, now);
         let text_x = 12.0 + 32.0 + 12.0;
-        let text_w = list.w - text_x - 12.0;
+        let text_w = list.w - text_x - 12.0 - kit::scroll::GUTTER;
         // each row's height first
         let mut heights: Vec<(f32, Vec<String>)> = vec![];
         for r in &rows {
@@ -435,13 +470,13 @@ impl Shell {
             match r {
                 Row::Day(d) => { p.text(Face::Semibold, m.text_label, list.x + 8.0, y + 16.0, d, pal.muted, list.w - 16.0); }
                 Row::Item(e) => {
-                    let ir = Rect::new(list.x, y, list.w, *h - 2.0);
+                    let ir = Rect::new(list.x, y, list.w - kit::scroll::GUTTER, *h - 2.0);
                     let id = e.id.clone();
                     let hit = CHit::Item(id.clone());
                     let dismiss = CHit::Dismiss(id);
                     let row_hovered = hov(c, &hit) || hov(c, &dismiss);
                     let show_dismiss = row_hovered || c.kfocus.as_ref() == Some(&dismiss);
-                    if row_hovered { p.rbox(ir, m.radius, shade(c, &hit)); }
+                    kit::fill(p, kit::key(("centre-item", &e.id)), ir, m.radius, pal.hover, pal.press, kit::Ix::of(row_hovered, c.press.is(&hit)));
                     if !e.read { p.rbox(Rect::new(ir.x + 3.0, ir.y + 15.0, 6.0, 6.0), tk::RADIUS_XS, pal.accent); }
                     // the tile: an avatar for mail, an icon for the rest
                     let t = Rect::new(ir.x + 12.0, ir.y + 10.0, 32.0, 32.0);
@@ -457,7 +492,6 @@ impl Shell {
                             p.icon(if e.kind == Kind::Calendar { icons::CALENDAR } else if e.level == Level::Info { icons::INFO } else { icons::SPAM }, 16.0, t.cx(), t.cy(), ink);
                         }
                     }
-                    let _ = tile;
                     let tx = ir.x + text_x;
                     let when = time_label(now, e.time);
                     let ww = p.measure(Face::Ui, tk::TEXT_CAPTION, &when);
@@ -467,7 +501,7 @@ impl Shell {
                     p.text(Face::Semibold, m.text, tx, ir.y + 19.0, &e.title, pal.text,
                         (right - tx - ww - 8.0).max(0.0));
                     if show_dismiss {
-                        if hov(c, &dismiss) { p.rbox(close, m.radius, pal.on); }
+                        kit::fill(p, kit::key(("centre-dismiss", &e.id)), close, m.radius, pal.on, pal.press, kit::Ix::of(hov(c, &dismiss), c.press.is(&dismiss)));
                         p.icon(icons::CROSS, 13.0, close.cx(), close.cy(), pal.muted);
                     }
                     for (li, l) in lines.iter().enumerate() {
@@ -484,9 +518,28 @@ impl Shell {
             y += h;
         }
         p.restore(old);
-        let _ = ptr;
+        c.bar.draw(p, &pal, c.scroll_extent(), false);
         if let Some(r) = c.kfocus.as_ref().and_then(|f| c.hits.iter().find(|(h, _)| h == f).map(|(_, r)| *r)) {
             p.outline(r.inset(1.0), m.radius, pal.accent);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_centre_bar_pages_and_drags_inside_the_list() {
+        let mut centre = Centre::new();
+        centre.rect = Rect::new(48.0, 0.0, 400.0, 400.0);
+        centre.list = Rect::new(54.0, 88.0, 388.0, 260.0);
+        centre.content_h = 1400.0;
+        let extent = centre.scroll_extent();
+        let (track, _) = extent.bar().unwrap();
+        assert!(track.y >= centre.list.y && track.bottom() <= centre.list.bottom());
+        let bottom = kit::scroll::exercise_vertical_bar(&mut centre.bar, extent);
+        centre.scroll_to(bottom);
+        assert_eq!(f64::from(centre.scroll), bottom);
     }
 }

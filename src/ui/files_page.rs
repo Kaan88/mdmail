@@ -9,6 +9,7 @@
 //! mode: the same folders, files get a check box, and the footer has Cancel and Attach (n); it
 //! keeps its own folder, so the Files view's place is left alone (Bulwark).
 
+use super::kit;
 use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::icons;
@@ -23,7 +24,6 @@ use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, mix};
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::pane;
 use mdshared_ui::table::{self, Align, Column, HeaderHit, Sort, Table};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::textfield::FieldInput;
@@ -49,7 +49,7 @@ const GRID_GAP: f32 = 10.0;
 const PAD: f32 = 16.0;
 
 /// A toolbar button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool { Upload, EmptyTrash, New, NewFolder, NewFile, Download, Zip, Rename, Move, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize }
 
 impl Tool {
@@ -145,7 +145,7 @@ pub struct Edit {
 }
 
 /// What the pointer can hit.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
     Tool(Tool), Crumb(usize), Row(usize), Check(usize), EditOk, EditCancel, Field,
     /// A sidebar row (My files, Recent, ..., a folder of the tree), its chevron, the Folders head.
@@ -231,6 +231,7 @@ pub struct Page {
     /// The tiles per row of the grid as last drawn.
     cols: usize,
     scroll: f32,
+    pub(super) bar: crate::ui::kit::scroll::Scroll,
     hits: Vec<(Hit, Rect)>,
     list_area: Rect,
     list_row_h: f32,
@@ -239,7 +240,15 @@ pub struct Page {
     new_rect: Option<Rect>,
 }
 
+fn control_key(hit: Hit) -> u64 {
+    kit::key(("files", hit))
+}
+
 impl Page {
+    fn ix(&self, hit: Hit) -> kit::Ix {
+        kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit))
+    }
+
     /// How far the folder is scrolled: a change of it is new pixels, not a motion.
     pub fn scroll_key(&self) -> f32 { self.scroll }
 
@@ -256,7 +265,7 @@ impl Page {
         ]);
         table.set_sort(Some(Sort { column: match fs.sort_key { SortKey::Name => COL_NAME, SortKey::Modified => COL_MODIFIED, SortKey::Size => COL_SIZE }, descending: fs.sort_dir == Dir::Desc }));
         Page { pick, login: files::view_login(), cwd: String::new(), rows: vec![], crumbs: vec![], sel: None, selected_keys: HashSet::new(), ctx: None, anchor: None, thumbs: crate::files_view::Lru::new(256, 24 * 1024 * 1024), drag: Default::default(), deferred: None, picked: vec![], edit: None,
-            note: None, note_retry: false, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: pick || crate::settings::bool_pref(crate::files_view::DETAILS_KEY, true), grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
+            note: None, note_retry: false, loading: false, skel: None, quota: None, separate_quota: false, busy: None, zip_progress: None, hover: None, details: pick || crate::settings::bool_pref(crate::files_view::DETAILS_KEY, true), grid: fs.grid, side_open: true, nav_at: 0, query: String::new(), side_on: false, nav: vec![], meter: None, table, sort: (fs.sort_key, fs.sort_dir), more_rect: None, toolbar_more: None, selection_more: None, sort_rect: None, cols: 1, scroll: 0.0, bar: crate::ui::kit::scroll::Scroll::new("files-bar"), hits: vec![], list_area: Rect::default(), list_row_h: LIST_ROW_H, pressed: None, new_rect: None, edit_in: textin::input("mdmail.field.files-name") }
     }
 
     /// Reads the folder on screen again from the nodes held in memory. A folder that went away
@@ -731,9 +740,10 @@ impl Page {
 
     pub fn press(&mut self, x: f32, y: f32, clicks: u8, mods: Mods) -> Act {
         let h = self.hit(x, y);
+        self.hover = h;
         self.pressed = h;
         match h {
-            Some(Hit::Retry) => Act::Refresh,
+            Some(Hit::Retry) => Act::Redraw,
             Some(Hit::Nav(i)) => { self.nav_at = i; Act::Redraw }
             Some(Hit::Row(i)) => {
                 let Some(row) = self.rows.get(i) else { self.pressed = None; return Act::None };
@@ -786,6 +796,7 @@ impl Page {
         }
         if self.hit(x, y) != Some(p) { return Act::Redraw; }
         match p {
+            Hit::Retry => Act::Refresh,
             Hit::Tool(t) => self.tool(t),
             Hit::Crumb(i) => { let k = self.crumbs.get(i).map(|c| c.0.clone()).unwrap_or_default(); self.open(&k); Act::Redraw }
             Hit::Nav(i) => {
@@ -952,7 +963,7 @@ impl Page {
             let w = p.measure(face, text, name).min((head.right() - x).max(0.0));
             let crumb = Rect::new(x - 4.0, head.cy() - 13.0, w + 8.0, 26.0);
             if i != last {
-                if self.hover == Some(Hit::Crumb(i)) { p.rbox(crumb, tk::RADIUS_SM, pal.hover); }
+                kit::fill(p, control_key(Hit::Crumb(i)), crumb, tk::RADIUS_SM, pal.hover, pal.press, self.ix(Hit::Crumb(i)));
                 self.hits.push((Hit::Crumb(i), crumb));
             }
             p.text(face, text, x, head.cy(), name, if i == last { pal.text } else { pal.muted }, w);
@@ -974,10 +985,10 @@ impl Page {
             crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
             self.hits.push((Hit::Field, fr));
             let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, tk::BTN_H);
-            button::draw(p, pal, okr, "OK", button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::EditOk), ..Default::default() });
+            kit::button(p, pal, control_key(Hit::EditOk), okr, None, "OK", kit::Role::Primary, self.ix(Hit::EditOk));
             self.hits.push((Hit::EditOk, okr));
             let cr = Rect::new(okr.right() + 8.0, fr.y, cancel_w, tk::BTN_H);
-            button::draw(p, pal, cr, "Cancel", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::EditCancel), ..Default::default() });
+            kit::button(p, pal, control_key(Hit::EditCancel), cr, None, "Cancel", kit::Role::Secondary, self.ix(Hit::EditCancel));
             self.hits.push((Hit::EditCancel, cr));
             y = row.bottom();
         }
@@ -986,7 +997,7 @@ impl Page {
         if let Some(n) = self.note.clone() {
             let area = Rect::new(inner.x, y, inner.w, (foot.y - y).max(0.0));
             if self.note_retry {
-                let r = crate::ui::states::load_error(p, pal, text, area, &n, self.hover == Some(Hit::Retry));
+                let r = crate::ui::states::load_error(p, pal, text, area, &n, control_key(Hit::Retry), self.ix(Hit::Retry));
                 self.hits.push((Hit::Retry, r));
             } else {
                 p.text_center(Face::Ui, text, area, &n, pal.muted);
@@ -1032,7 +1043,8 @@ impl Page {
                 let rr = Rect::new(area.x, area.y + i as f32 * ROW_H - self.scroll, area.w, ROW_H);
                 if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
                 let picked = self.pick && self.picked.contains(&row.id);
-                if self.sel == Some(i) { p.rbox(rr, tk::RADIUS_SM, pal.selection); } else if self.hover == Some(Hit::Row(i)) || self.hover == Some(Hit::Check(i)) { p.rbox(rr, tk::RADIUS_SM, pal.hover); }
+                if self.sel == Some(i) { p.rbox(rr, tk::RADIUS_SM, pal.selection); }
+                else { kit::fill(p, kit::key(("file-picker-row", &row.id)), rr, tk::RADIUS_SM, pal.hover, pal.press, kit::Ix::of(matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i), matches!(self.pressed, Some(Hit::Row(j) | Hit::Check(j)) if j == i))); }
                 let mut ix = rr.x + 10.0;
                 if self.pick {
                     let cb = Rect::new(ix, rr.cy() - 8.0, 16.0, 16.0);
@@ -1076,8 +1088,7 @@ impl Page {
         for (tool, rect, label, kind) in [(Tool::Cancel, cancel_r, "Cancel", button::Kind::Secondary), (Tool::Attach, ar, &attach, button::Kind::Primary)] {
             let hit = Hit::Tool(tool);
             let disabled = tool == Tool::Attach && (self.picked.is_empty() || self.busy.is_some());
-            let look = button::Look { hovered: self.hover == Some(hit), pressed: self.pressed == Some(hit), disabled, ..Default::default() };
-            button::draw(p, pal, rect, label, kind, look);
+            kit::button(p, pal, control_key(hit), rect, None, label, kind.into(), self.ix(hit).disabled(disabled));
             if !disabled { self.hits.push((hit, rect)); }
         }
     }
@@ -1112,10 +1123,10 @@ impl Page {
             crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut e.field, field::Look { focused, ..Default::default() }, crate::ui::caret::on(focused, fr));
             self.hits.push((Hit::Field, fr));
             let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, tk::BTN_H);
-            button::draw(p, pal, okr, "OK", button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::EditOk), ..Default::default() });
+            kit::button(p, pal, control_key(Hit::EditOk), okr, None, "OK", kit::Role::Primary, self.ix(Hit::EditOk));
             self.hits.push((Hit::EditOk, okr));
             let cr = Rect::new(okr.right() + 8.0, fr.y, cancel_w, tk::BTN_H);
-            button::draw(p, pal, cr, "Cancel", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::EditCancel), ..Default::default() });
+            kit::button(p, pal, control_key(Hit::EditCancel), cr, None, "Cancel", kit::Role::Secondary, self.ix(Hit::EditCancel));
             self.hits.push((Hit::EditCancel, cr));
             y = row.bottom();
         }
@@ -1123,7 +1134,7 @@ impl Page {
         let body = Rect::new(main.x, y, main.w, (main.bottom() - foot_h - y).max(0.0));
         if let Some(n) = self.note.clone() {
             if self.note_retry {
-                let r = crate::ui::states::load_error(p, pal, text, body, &n, self.hover == Some(Hit::Retry));
+                let r = crate::ui::states::load_error(p, pal, text, body, &n, control_key(Hit::Retry), self.ix(Hit::Retry));
                 self.hits.push((Hit::Retry, r));
             } else {
                 p.text_center(Face::Ui, text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
@@ -1145,9 +1156,7 @@ impl Page {
                 p.text(Face::Ui, small, foot.x, foot.cy() - 2.0, b, pal.muted, bar.w);
                 p.rbox(bar, tk::RADIUS_BAR, pal.line);
                 p.rbox(Rect::new(bar.x, bar.y, bar.w * fraction.clamp(0.0, 1.0), 3.0), tk::RADIUS_BAR, pal.accent);
-                button::draw(p, pal, cancel, "Cancel", button::Kind::Secondary, button::Look {
-                    hovered: self.hover == Some(hit), pressed: self.pressed == Some(hit), ..Default::default()
-                });
+                kit::button(p, pal, control_key(hit), cancel, None, "Cancel", kit::Role::Secondary, self.ix(hit));
                 self.hits.push((hit, cancel));
             } else {
                 p.text(Face::Ui, small, foot.x, foot.cy(), b, pal.muted, foot.w);
@@ -1165,7 +1174,7 @@ impl Page {
             for (&t, w) in tools[..shown].iter().zip(widths) {
                 let rect = Rect::new(x, foot.y, w - 4.0, foot.h);
                 let h = Hit::Tool(t);
-                button::draw(p, pal, rect, t.label(), button::Kind::Subtle, button::Look { hovered: self.hover == Some(h), ..Default::default() });
+                kit::button(p, pal, control_key(h), rect, None, t.label(), kit::Role::Subtle, self.ix(h));
                 self.hits.push((h, rect));
                 x += w;
             }
@@ -1178,7 +1187,7 @@ impl Page {
                 let selection = MenuSelection { cwd: self.cwd.clone(), ids: self.selection() };
                 self.selection_more = Some((rect, items, selection));
                 let hit = Hit::Tool(Tool::SelectionMore);
-                button::draw_with_icon(p, pal, rect, Some(icons::MORE), "", button::Kind::Subtle, button::Look { hovered: self.hover == Some(hit), ..Default::default() });
+                kit::button(p, pal, control_key(hit), rect, Some(icons::MORE), "", kit::Role::Subtle, self.ix(hit));
                 self.hits.push((hit, rect));
             }
         }
@@ -1231,7 +1240,6 @@ impl Page {
         x = sep.x - 6.0;
         let lbl_w = |p: &mut Painter, t: &str, chev: bool| 10.0 + 16.0 + 6.0 + p.measure(Face::Ui, button::TEXT, t) + if chev { 4.0 + 12.0 } else { 0.0 } + 10.0;
         let can_make = !self.in_trash() && !self.in_list();
-        let look = |s: &Page, h: Hit| button::Look { hovered: s.hover == Some(h), pressed: s.pressed == Some(h), ..Default::default() };
         let widths = [lbl_w(p, "New", true) + 6.0, lbl_w(p, "Upload", false) + 6.0];
         let shown = if can_make {
             super::layout::toolbar_prefix(x - head.x - 88.0, &widths, sq + 6.0, false)
@@ -1261,7 +1269,7 @@ impl Page {
             let w = p.measure(face, m.text_title, name).min((limit - cx - 12.0).max(0.0));
             let crumb = Rect::new(cx, cy - 14.0, w + 12.0, tk::BTN_H_SMALL);
             if i != last {
-                if self.hover == Some(Hit::Crumb(i)) { p.rbox(crumb, tk::RADIUS, pal.hover); }
+                kit::fill(p, control_key(Hit::Crumb(i)), crumb, tk::RADIUS, pal.hover, pal.press, self.ix(Hit::Crumb(i)));
                 self.hits.push((Hit::Crumb(i), crumb));
             }
             p.text(face, m.text_title, cx + 6.0, cy - 1.0, name, if i == last { pal.text } else { pal.text }, w);
@@ -1275,7 +1283,7 @@ impl Page {
         for (t, rect) in actions.into_iter().rev() {
             let h = Hit::Tool(t);
             let (icon, label) = if t == Tool::New { (icons::PLUS, "New") } else { (icons::UPLOAD, "Upload") };
-            button::draw_with_icon(p, pal, rect, Some(icon), label, button::Kind::Subtle, look(self, h));
+            kit::button(p, pal, control_key(h), rect, Some(icon), label, kit::Role::Subtle, self.ix(h));
             if t == Tool::New {
                 self.new_rect = Some(rect);
                 p.icon(icons::DOWN, 12.0, rect.right() - 16.0, cy, pal.muted);
@@ -1284,28 +1292,28 @@ impl Page {
         }
         if let Some(br) = more {
             let hit = Hit::Tool(Tool::ToolbarMore);
-            button::draw_with_icon(p, pal, br, Some(icons::MORE), "", button::Kind::Subtle, look(self, hit));
+            kit::button(p, pal, control_key(hit), br, Some(icons::MORE), "", kit::Role::Subtle, self.ix(hit));
             self.hits.push((hit, br));
         }
         if can_make { p.fill(Rect::new(sep.x + 4.0, sep.y + 8.0, 1.0, sep.h - 16.0), pal.line); }
         // Sort
         let h = Hit::Tool(Tool::Sort);
         self.sort_rect = Some(sort);
-        button::draw_with_icon(p, pal, sort, Some(if self.sort.1 == Dir::Desc { icons::SORT_DESC } else { icons::SORT }), "", button::Kind::Subtle, look(self, h));
+        kit::button(p, pal, control_key(h), sort, Some(if self.sort.1 == Dir::Desc { icons::SORT_DESC } else { icons::SORT }), "", kit::Role::Subtle, self.ix(h));
         self.hits.push((h, sort));
         // the grid / list switch
         p.frame(seg, tk::RADIUS_CARD, pal.popup, pal.popup_line);
         for (k, (grid, icon)) in [(true, icons::GRID), (false, icons::LIST)].into_iter().enumerate() {
             let cell = Rect::new(seg.x + 1.0 + k as f32 * 32.0, seg.y + 1.0, 32.0, seg.h - 2.0);
             let on = self.grid == grid;
-            if on { p.rbox(cell, tk::RADIUS, pal.accent); } else if self.hover == Some(Hit::View(grid)) { p.rbox(cell, tk::RADIUS, pal.hover); }
+            if on { p.rbox(cell, tk::RADIUS, pal.accent); } else { kit::fill(p, control_key(Hit::View(grid)), cell, tk::RADIUS, pal.hover, pal.press, self.ix(Hit::View(grid))); }
             p.icon(icon, 14.0, cell.cx(), cell.cy(), if on { pal.on_accent } else { pal.text });
             self.hits.push((Hit::View(grid), cell));
         }
         // Details
         if self.details { p.rbox(info, tk::RADIUS, if self.hover == Some(Hit::Info) { mix(pal.on, pal.text, 0.06) } else { pal.on }); }
         let h = Hit::Info;
-        button::draw_with_icon(p, pal, info, Some(icons::INFO), "", button::Kind::Subtle, if self.details { button::Look::default() } else { look(self, h) });
+        kit::button(p, pal, control_key(h), info, Some(icons::INFO), "", kit::Role::Subtle, self.ix(h));
         self.hits.push((h, info));
     }
 
@@ -1315,7 +1323,8 @@ impl Page {
     fn draw_empty(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, text: f32) {
         let searching = !self.query.trim().is_empty();
         if !searching && !self.in_trash() && !self.in_list() && !self.pick && self.note.is_none() {
-            let button = super::states::Extra::Button { icon: icons::UPLOAD, label: "Upload" };
+            let hit = Hit::Tool(Tool::Upload);
+            let button = super::states::Extra::Button { icon: icons::UPLOAD, label: "Upload", key: kit::key("files-empty-upload"), ix: self.ix(hit) };
             if let Some(r) = super::states::empty(p, pal, m, area, icons::FOLDER, None, "This folder is empty", "Upload files, or make a folder from New.", button) {
                 self.hits.push((Hit::Tool(Tool::Upload), r));
             }
@@ -1363,7 +1372,7 @@ impl Page {
             if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
-            pane::draw_row_fill(p, pal, rr, hot, hot && self.pressed.is_some(), selected);
+            kit::row_fill(p, pal, kit::key(("files-row", &row.id)), rr, selected, kit::Ix::of(hot, matches!(self.pressed, Some(Hit::Row(j) | Hit::Check(j)) if j == i)));
             if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, rr, 5.0); }
             let cy = rr.cy();
             let c0 = cell(&self.table, rr, 0);
@@ -1389,7 +1398,7 @@ impl Page {
         }
         p.restore(clip);
         let _ = small;
-        self.draw_scroll(p, pal, area);
+        self.bar.draw(p, pal, self.scroll_extent(), false);
     }
 
     /// The table's skeleton: rows at the real pitch, a bar where each cell's text goes.
@@ -1415,14 +1424,17 @@ impl Page {
         p.restore(clip);
     }
 
-    /// The thin scroll bar at the right of a list that is longer than its area.
-    fn draw_scroll(&self, p: &mut Painter, pal: &Palette, area: Rect) {
-        let content = self.content_h();
-        if content <= area.h || area.h < 40.0 { return; }
-        let track = Rect::new(area.right(), area.y + 4.0, 0.0, area.h - 8.0);
-        let th = (track.h * area.h / content).clamp(28.0, track.h);
-        let ty = track.y + (track.h - th) * (self.scroll / (content - area.h)).clamp(0.0, 1.0);
-        mdshared_ui::scroll::draw_scrollbar(p, pal, track, Rect::new(track.x, ty, 0.0, th), false);
+    pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
+        super::kit::scroll::Extent::vertical(self.list_area, self.content_h(), self.scroll)
+    }
+
+    pub(super) fn scroll_to(&mut self, offset: f64) {
+        self.scroll = offset as f32;
+    }
+
+    pub(super) fn clear_hover(&mut self) -> super::fx::Redraw {
+        let Some(hit) = self.hover.take() else { return super::fx::Redraw::Nothing };
+        self.rect_of(hit).map(|r| super::fx::Redraw::Rect(r.inset(-4.0))).unwrap_or(super::fx::Redraw::Whole)
     }
 
     pub fn visible_images(&self) -> Vec<String> {
@@ -1475,7 +1487,8 @@ impl Page {
             if t.bottom() < area.y || t.y > area.bottom() { continue; }
             let selected = self.selected_keys.contains(&row.id);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Check(j)) if j == i);
-            if selected { p.frame(t, tk::RADIUS_POPUP, pal.on, mix(pal.on, pal.accent, 0.40)); } else if hot { p.rbox(t, tk::RADIUS_POPUP, pal.hover); }
+            if selected { p.frame(t, tk::RADIUS_POPUP, pal.on, mix(pal.on, pal.accent, 0.40)); }
+            else { kit::fill(p, kit::key(("files-tile", &row.id)), t, tk::RADIUS_POPUP, pal.hover, pal.press, kit::Ix::of(hot, matches!(self.pressed, Some(Hit::Row(j) | Hit::Check(j)) if j == i))); }
             if !selected && self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, pal, t, tk::RADIUS_POPUP); }
             let th = Rect::new(t.x + 9.0, t.y + 9.0, t.w - 18.0, thumb_h);
             if !row.folder { p.frame(th, tk::RADIUS_CARD, pal.pane, pal.line); }
@@ -1492,7 +1505,7 @@ impl Page {
             self.hits.push((Hit::Check(i), Rect::new(t.x + 6.0, t.y + 6.0, 32.0, 32.0)));
         }
         p.restore(clip);
-        self.draw_scroll(p, pal, area);
+        self.bar.draw(p, pal, self.scroll_extent(), false);
     }
 
     /// The Details panel: the preview, the name, the actions, the facts.
@@ -1505,7 +1518,7 @@ impl Page {
         p.text(Face::Semibold, m.text_title, head.x + 14.0, head.cy() - 1.0, "Details", pal.text, head.w - 60.0);
         let close = Rect::new(head.right() - 8.0 - 28.0, head.cy() - 14.0, 28.0, 28.0);
         let ch = Hit::CloseDetails;
-        button::draw_with_icon(p, pal, close, Some(icons::CROSS), "", button::Kind::Subtle, button::Look { hovered: self.hover == Some(ch), pressed: self.pressed == Some(ch), ..Default::default() });
+        kit::button(p, pal, control_key(ch), close, Some(icons::CROSS), "", kit::Role::Subtle, self.ix(ch));
         self.hits.push((ch, close));
         if self.selected_keys.len() > 1 {
             p.text_center(Face::Ui, small, Rect::new(r.x, head.bottom(), r.w, 60.0), &format!("{} items selected", self.selected_keys.len()), pal.muted);
@@ -1538,8 +1551,7 @@ impl Page {
 
             let br = Rect::new(bx, y, bw, tk::BTN_H_SMALL);
             let h = Hit::Tool(t);
-            let look = button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() };
-            if icon.is_empty() { button::draw(p, pal, br, "Open", kind, look); } else { button::draw_with_icon(p, pal, br, Some(icon), "", kind, look); }
+            kit::button(p, pal, control_key(h), br, (!icon.is_empty()).then_some(icon), if icon.is_empty() { "Open" } else { "" }, kind.into(), self.ix(h));
             self.hits.push((h, br));
             if t == Tool::More { self.more_rect = Some(br); }
             bx += bw + 8.0;
@@ -1577,7 +1589,7 @@ impl Page {
         let up = Rect::new(s.compose.x, s.compose.y, up_w.min(s.compose.w.max(up_w)), s.compose.h);
         let h = Hit::Tool(Tool::Upload);
         if can_upload {
-            button::draw_with_icon(p, pal, up, Some(icons::UPLOAD), "Upload", button::Kind::Primary, button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() });
+            kit::button(p, pal, control_key(h), up, Some(icons::UPLOAD), "Upload", kit::Role::Primary, self.ix(h));
             self.hits.push((h, up));
         }
         // the rows
@@ -1597,10 +1609,9 @@ impl Page {
             y += m.row_pitch;
             if b.bottom() < area.y || b.y > area.bottom() { continue; }
             let selected = self.cwd == n.loc && !(n.loc.is_empty() && n.depth > 0);
-            let hot = self.hover == Some(Hit::Nav(i));
             if !self.side_on && selected { self.nav_at = i; }
             self.hits.push((Hit::Nav(i), b));
-            pane::draw_row_fill(p, pal, b, hot, hot && self.pressed == Some(Hit::Nav(i)), selected);
+            kit::row_fill(p, pal, control_key(Hit::Nav(i)), b, selected, self.ix(Hit::Nav(i)));
             if self.side_on && self.nav_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
             let (icon_cx, text_x);
             if n.depth == 0 {
@@ -1639,7 +1650,7 @@ impl Page {
 
     /// The Folders section's head: a chevron and the title.
     fn draw_section(&mut self, p: &mut Painter, pal: &Palette, b: Rect) {
-        if self.hover == Some(Hit::NavHead) { p.rbox(b, tk::RADIUS_CARD, pal.hover); }
+        kit::fill(p, control_key(Hit::NavHead), b, tk::RADIUS_CARD, pal.hover, pal.press, self.ix(Hit::NavHead));
         glyph_chevron(p, b.x + 16.0, b.cy(), 12.0, self.side_open, pal.muted);
         p.text(Face::Semibold, tk::TEXT_SMALL, b.x + 30.0, b.cy() - 2.0, "Folders", pal.muted, b.w - 40.0);
         self.hits.push((Hit::NavHead, b));
@@ -1789,6 +1800,30 @@ mod tests {
             json!({"id": "f2", "parentId": null, "name": "notes.txt", "@type": "File", "blobId": "b2", "size": 10, "mediaType": "text/plain"}),
         ];
         files::install(nodes, "A");
+    }
+
+    #[test]
+    fn files_table_and_grid_have_draggable_bars() {
+        let _prefs = crate::settings::CacheScope::new();
+        let nodes = (0..80).map(|i| json!({
+            "id": format!("file-{i}"), "parentId": null, "name": format!("File {i}"),
+            "@type": "File", "blobId": "demo", "size": 10
+        })).collect();
+        files::install(nodes, "A");
+        let mut page = Page::new(false);
+        page.refresh();
+        let mut bmp = mdshared_text::Bitmap::new(800, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        for grid in [false, true] {
+            page.grid = grid;
+            page.scroll = 0.0;
+            page.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &mdshared_ui::theme::LIGHT,
+                Rect::default(), Rect::new(0.0, 0.0, 800.0, 480.0), &Metrics::DEFAULT, true);
+            let extent = page.scroll_extent();
+            let bottom = kit::scroll::exercise_vertical_bar(&mut page.bar, extent);
+            page.scroll_to(bottom);
+            assert_eq!(f64::from(page.scroll), bottom);
+        }
     }
 
     #[test]

@@ -74,6 +74,17 @@ impl Role {
     }
 }
 
+impl From<button::Kind> for Role {
+    fn from(kind: button::Kind) -> Self {
+        match kind {
+            button::Kind::Primary => Self::Primary,
+            button::Kind::Secondary => Self::Secondary,
+            button::Kind::Subtle => Self::Subtle,
+            button::Kind::Destructive => Self::Danger,
+        }
+    }
+}
+
 /// The kit's state on the window's thread: its animator and what moved this frame.
 struct State {
     anim: Animator,
@@ -113,7 +124,7 @@ pub fn key(k: impl Hash) -> u64 {
 pub fn begin_frame(now: Instant, animates: bool, high_contrast: bool) {
     KIT.with(|k| {
         let mut k = k.borrow_mut();
-        k.anim.set_policy(if animates { mdshared_ui::anim::Policy::Always } else { mdshared_ui::anim::Policy::Never });
+        k.anim.set_policy(if animates && !high_contrast { mdshared_ui::anim::Policy::Always } else { mdshared_ui::anim::Policy::Never });
         k.anim.begin_frame(now);
         k.in_frame = true;
         k.snap = false;
@@ -221,6 +232,17 @@ pub fn hover_press(k: u64, area: Rect, ix: Ix) -> (f32, f32) {
     let th = flag(k ^ 0x68, h, HOVER, area);
     let tp = flag(k ^ 0x70, pr, PRESS, area);
     (th, tp)
+}
+
+/// Forget an interaction whose control no longer exists in its surface.
+pub fn forget_interaction(key: u64) {
+    let _ = KIT.try_with(|kit| {
+        let mut kit = kit.borrow_mut();
+        for id in [key ^ 0x68, key ^ 0x70] {
+            kit.on.remove(&id);
+            kit.anim.forget(Id::new(id));
+        }
+    });
 }
 
 /// Draws a control whose drawing takes plain flags (`draw(p, hovered, pressed)`), its hover and
@@ -357,6 +379,36 @@ mod tests {
         assert!(end_frame().is_none());
         begin_frame(t0, false, false);
         assert_eq!(flag(key("r"), true, HOVER, r), 1.0);
+        assert!(end_frame().is_none());
+    }
+
+    #[test]
+    fn hover_and_press_fade_out_and_stop_scheduling_frames() {
+        let mut now = Instant::now();
+        let area = Rect::new(0.0, 0.0, 40.0, 28.0);
+        let key = key("settling-control");
+        begin_frame(now, true, false);
+        snap();
+        assert_eq!(hover_press(key, area, Ix::of(true, true)), (1.0, 1.0));
+        assert!(end_frame().is_none());
+
+        now += Duration::from_millis(16);
+        begin_frame(now, true, false);
+        hover_press(key, area, Ix::REST);
+        assert!(end_frame().is_some());
+        now += Duration::from_millis(32);
+        begin_frame(now, true, false);
+        let (hover, press) = hover_press(key, area, Ix::REST);
+        assert!(hover > 0.0 && hover < 1.0 && press > 0.0 && press < 1.0);
+        assert!(end_frame().is_some());
+        for _ in 0..12 {
+            now += Duration::from_millis(16);
+            begin_frame(now, true, false);
+            hover_press(key, area, Ix::REST);
+            end_frame();
+        }
+        begin_frame(now + Duration::from_millis(16), true, false);
+        assert_eq!(hover_press(key, area, Ix::REST), (0.0, 0.0));
         assert!(end_frame().is_none());
     }
 

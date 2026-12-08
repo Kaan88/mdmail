@@ -5,9 +5,13 @@
 //! back the one the pointer asked for.
 use mdshared_ui::gfx::{Painter, Rect};
 use mdshared_ui::host::{Cx, Event};
+use mdshared_ui::keys::KeyName;
 use mdshared_ui::scroll::{self, BarOutcome, BarPointer};
 use mdshared_ui::theme::Palette;
 use mdshared_ui::viewport::Viewport;
+
+/// The horizontal hit width of the toolkit's overlay track.
+pub const GUTTER: f32 = 12.0;
 
 /// Where a surface's bar runs, and what it scrolls: `area` is the strip the track lies in (its
 /// right edge is the bar's), `content` and `view` the heights, `offset` how far it is scrolled.
@@ -20,8 +24,13 @@ pub struct Extent {
 }
 
 impl Extent {
+    pub fn vertical(area: Rect, content: f32, offset: f32) -> Self {
+        Self { area, content: f64::from(content), view: f64::from(area.h), offset: f64::from(offset) }
+    }
+
     /// The track and thumb, or none when everything fits.
     pub fn bar(&self) -> Option<(Rect, Rect)> {
+        if self.area.w <= 0.0 { return None; }
         scroll::scrollbar(self.area, self.content as f32, self.view as f32, self.offset as f32)
     }
 
@@ -29,6 +38,22 @@ impl Extent {
         let mut vp = Viewport::new((0.0, self.content), (0.0, self.view));
         vp.offset.1 = self.offset;
         vp
+    }
+}
+
+/// The two host entry points for a scrollbar.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    Event(&'a Event),
+    Timer(&'a str),
+}
+
+impl Input<'_> {
+    pub fn handle<M: 'static>(self, cx: &mut Cx<'_, M>, bar: &mut Scroll, extent: Extent, surface: Rect) -> Outcome {
+        match self {
+            Self::Event(event) => bar.event(cx, extent, event, surface),
+            Self::Timer(name) => bar.timer(cx, extent, name, surface),
+        }
     }
 }
 
@@ -76,6 +101,10 @@ impl Scroll {
         let mut vp = ext.viewport();
         let bars = (ext.bar(), None);
         let out = match event {
+            Event::Key(k) if k.name == Some(KeyName::Escape) && self.holding() => {
+                self.cancel();
+                return Outcome { taken: true, redraw: true, offset: None };
+            }
             Event::Press { x, y, button: Button::Left, .. } => self.bar.press(&mut vp, bars, *x, *y, now),
             Event::Release { x, y, button: Button::Left } => self.bar.release(bars, *x, *y),
             Event::Press { x, y, .. } => self.bar.other_press_taken(bars, *x, *y),
@@ -131,6 +160,12 @@ impl Scroll {
     /// Drops a press (Escape, the surface went away).
     pub fn cancel(&mut self) { let _ = self.bar.cancel(); }
 
+    /// Stop capture and repeat when another layer takes ownership of the surface.
+    pub fn block<M: 'static>(&mut self, cx: &mut Cx<'_, M>) {
+        if self.bar.cancel() { cx.request_redraw_all(); }
+        self.arm(cx);
+    }
+
     /// Draws the bar: thin at rest, wide under the pointer (`near`: the pointer is over the
     /// surface, as the old bars showed) or while held.
     pub fn draw(&self, p: &mut Painter, pal: &Palette, ext: Extent, near: bool) {
@@ -143,6 +178,39 @@ impl Scroll {
         let active = self.bar.active().0 || self.bar.held().is_some() || near;
         super::with_anim(track, |a| scroll::draw_scrollbar_animated(p, pal, a, mdshared_ui::anim::Id::new(k), track, thumb, active));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_vertical_bar(bar: &mut Scroll, mut extent: Extent) -> f64 {
+    use mdshared_ui::host::{Button, KeyPress};
+    use mdshared_ui::keys::Mods;
+    use std::time::Instant;
+
+    let now = Instant::now();
+    extent.offset = 0.0;
+    let (track, thumb) = extent.bar().expect("the drawn content overflows");
+    let press = |x, y| Event::Press { x, y, button: Button::Left, clicks: 1 };
+    let release = |x, y| Event::Release { x, y, button: Button::Left };
+    let x = track.cx();
+    let y = track.bottom() - 1.0;
+    assert!(!bar.route(extent, &press(track.x - 1.0, y), now).taken);
+    assert!(!bar.route(extent, &release(track.x - 1.0, y), now).taken);
+    let paged = bar.route(extent, &press(x, y), now);
+    assert!(paged.taken);
+    assert_eq!(paged.offset, Some(extent.view.min(extent.content - extent.view)));
+    assert!(bar.route(extent, &release(x, y), now).taken);
+
+    assert!(bar.route(extent, &press(x, thumb.cy()), now).taken);
+    assert!(bar.holding());
+    let dragged = bar.route(extent, &Event::PointerMove { x, y: track.bottom() + thumb.h }, now);
+    assert_eq!(dragged.offset, Some(extent.content - extent.view));
+    extent.offset = dragged.offset.unwrap();
+    let escape = Event::Key(KeyPress { name: Some(KeyName::Escape), mods: Mods::default(), text: None, repeat: false });
+    assert!(bar.route(extent, &escape, now).taken);
+    assert!(!bar.holding());
+    assert!(bar.route(extent, &Event::PointerMove { x, y: 0.0 }, now).offset.is_none());
+    assert!(!bar.route(extent, &release(x, y), now).taken);
+    extent.offset
 }
 
 #[cfg(test)]

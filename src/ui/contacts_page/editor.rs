@@ -72,6 +72,7 @@ pub struct Editor {
     pub groups: Vec<(String, String, bool, bool)>,
     pub error: Option<String>,
     pub scroll: f32,
+    pub(super) bar: super::kit::scroll::Scroll,
     area: Rect,
     content_h: f32,
     initials: String,
@@ -101,7 +102,7 @@ impl Editor {
         let mut e = Editor {
             orig: card.cloned(), fields, notes: crate::ui::caret::style(TextArea::with_text(&form.notes)).tab_key(TabKey::MoveFocus).placeholder("Anything to remember").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.contact-notes"),
             form, initial, inputs: vec![], notes_rect: Rect::default(), kb: Kb::Input(0), photo: PhotoEdit::Unchanged, has_photo,
-            book, books, groups, error: None, scroll: 0.0, area: Rect::default(), content_h: 0.0,
+            book, books, groups, error: None, scroll: 0.0, bar: super::kit::scroll::Scroll::new("contact-editor-bar"), area: Rect::default(), content_h: 0.0,
             initials: String::new(), name_for_tile: name,
         };
         e.build_inputs();
@@ -322,11 +323,21 @@ impl Editor {
         }
     }
 
-    pub fn wheel(&mut self, dy: f32) { self.scroll = (self.scroll - dy).clamp(0.0, (self.content_h - (self.area.h - BAR_H - FOOT_H)).max(0.0)); }
+    fn body(&self) -> Rect {
+        Rect::new(self.area.x, self.area.y + BAR_H, self.area.w, (self.area.h - BAR_H - FOOT_H).max(0.0))
+    }
+
+    pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
+        super::kit::scroll::Extent::vertical(self.body(), self.content_h, self.scroll)
+    }
+
+    pub fn wheel(&mut self, dy: f32) {
+        self.scroll = (self.scroll - dy).clamp(0.0, (self.content_h - self.body().h).max(0.0));
+    }
 
     // ---------------- drawing ----------------
 
-    pub fn draw(&mut self, p: &mut Painter, cols: &Colours, area: Rect, m: &Metrics, hover: Option<Hit>, hits: &mut Vec<(Hit, Rect)>, focused: bool) {
+    pub fn draw(&mut self, p: &mut Painter, cols: &Colours, area: Rect, m: &Metrics, hover: Option<Hit>, pressed: Option<Hit>, hits: &mut Vec<(Hit, Rect)>, focused: bool) {
         let pal = cols.pal;
         let (text, small) = (m.text, m.text_small);
         self.area = area;
@@ -334,15 +345,14 @@ impl Editor {
         for i in &mut self.inputs { i.r = Rect::default(); }
         self.notes_rect = Rect::default();
         let hot = |h: Hit| hover == Some(h);
-        let look = |h: Hit| button::Look { hovered: hover == Some(h), ..Default::default() };
+        let ix = |h: Hit| super::kit::Ix::of(hover == Some(h), pressed == Some(h));
         // the body, scrolled, under the command bar
-        let body = Rect::new(area.x, area.y + BAR_H, area.w, (area.h - BAR_H - FOOT_H).max(0.0));
+        let body = self.body();
         let first_hit = hits.len();
         let clip = p.clip(body);
         let w = (body.w - 56.0).clamp(240.0, 720.0);
         let x = body.x + 28.0;
         let mut y = body.y + 20.0 - self.scroll;
-        let top = y;
         if let Some(e) = self.error.clone() { p.text(Face::Ui, small, x, y + 6.0, &e, pal.danger, w); y += 24.0; }
         // photo
         let av = Rect::new(x, y, 80.0, 80.0);
@@ -351,7 +361,7 @@ impl Editor {
         p.text_center(Face::Semibold, tk::TEXT_AVATAR_XL, av, if self.initials.is_empty() { "?" } else { &self.initials }, tk::INK_WHITE);
         let pw = button::width_with_icon(p, "Change photo", button::Kind::Secondary);
         let pb = Rect::new(av.right() + 18.0, y + 8.0, pw, 28.0);
-        button::draw_with_icon(p, &pal, pb, Some(icons::IMAGE), "Change photo", button::Kind::Secondary, look(Hit::EdPhoto));
+        super::kit::button(p, &pal, super::control_key(Hit::EdPhoto), pb, Some(icons::IMAGE), "Change photo", super::kit::Role::Secondary, ix(Hit::EdPhoto));
         hits.push((Hit::EdPhoto, pb));
         if self.has_photo {
             let rr = Rect::new(pb.x, pb.bottom() + 8.0, 110.0, 20.0);
@@ -393,7 +403,7 @@ impl Editor {
                 p.icon(icons::DOWN, 12.0, kr.right() - 14.0, kr.cy(), pal.muted);
                 hits.push((kh, kr));
                 let xr = Rect::new(x + w - FIELD_H, y, FIELD_H, FIELD_H);
-                button::draw_with_icon(p, &pal, xr, Some(icons::CROSS), "", button::Kind::Subtle, look(Hit::EdRemove(i)));
+                super::kit::button(p, &pal, super::control_key(Hit::EdRemove(i)), xr, Some(icons::CROSS), "", super::kit::Role::Subtle, ix(Hit::EdRemove(i)));
                 hits.push((Hit::EdRemove(i), xr));
                 let fx = kr.right() + GAP;
                 let fw = (xr.x - GAP - fx).max(40.0);
@@ -413,7 +423,7 @@ impl Editor {
             if section == "email" {
                 let aw = button::width_with_icon(p, add_label, button::Kind::Subtle);
                 let ar = Rect::new(x, y, aw, 28.0);
-                button::draw_with_icon(p, &pal, ar, Some(icons::PLUS), add_label, button::Kind::Subtle, look(Hit::EdAdd("email")));
+                super::kit::button(p, &pal, super::control_key(Hit::EdAdd("email")), ar, Some(icons::PLUS), add_label, super::kit::Role::Subtle, ix(Hit::EdAdd("email")));
                 hits.push((Hit::EdAdd("email"), ar));
                 y += 28.0 + 10.0;
             }
@@ -425,7 +435,7 @@ impl Editor {
             if bx + bw > x + w { bx = x; y += 32.0; }
             let r = Rect::new(bx, y, bw, 28.0);
             let h = Hit::EdAdd(section);
-            button::draw_with_icon(p, &pal, r, Some(icons::PLUS), label, button::Kind::Subtle, look(h));
+            super::kit::button(p, &pal, super::control_key(h), r, Some(icons::PLUS), label, super::kit::Role::Subtle, ix(h));
             hits.push((h, r));
             bx = r.right() + GAP;
         }
@@ -465,13 +475,13 @@ impl Editor {
                 bx = chip.right() + 6.0;
             }
             let pr = Rect::new(bx, y + 2.0, 28.0, 28.0);
-            button::draw_with_icon(p, &pal, pr, Some(icons::PLUS), "", button::Kind::Subtle, look(Hit::EdGroups));
+            super::kit::button(p, &pal, super::control_key(Hit::EdGroups), pr, Some(icons::PLUS), "", super::kit::Role::Subtle, ix(Hit::EdGroups));
             hits.push((Hit::EdGroups, pr));
         }
         y += FIELD_H + 24.0;
-        self.content_h = y - top + 20.0 + self.scroll * 0.0;
         self.content_h = (y + self.scroll) - body.y;
         p.restore(clip);
+        self.bar.draw(p, &pal, self.scroll_extent(), false);
         for (_, r) in &mut hits[first_hit..] {
             let bottom = r.bottom().min(body.bottom());
             r.y = r.y.max(body.y);
@@ -489,8 +499,8 @@ impl Editor {
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
         let sr = Rect::new(foot.right() - 16.0 - sw, foot.cy() - tk::BTN_H_SMALL / 2.0, sw, tk::BTN_H_SMALL);
         let cr = Rect::new(sr.x - 8.0 - cw, sr.y, cw, tk::BTN_H_SMALL);
-        button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, look(Hit::EdCancel));
-        button::draw(p, &pal, sr, "Save", button::Kind::Primary, look(Hit::EdSave));
+        super::kit::button(p, &pal, super::control_key(Hit::EdCancel), cr, None, "Cancel", super::kit::Role::Secondary, ix(Hit::EdCancel));
+        super::kit::button(p, &pal, super::control_key(Hit::EdSave), sr, None, "Save", super::kit::Role::Primary, ix(Hit::EdSave));
         hits.push((Hit::EdCancel, cr));
         hits.push((Hit::EdSave, sr));
         // the boxes' own menus last

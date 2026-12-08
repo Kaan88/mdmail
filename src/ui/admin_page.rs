@@ -10,6 +10,7 @@
 //! (docs/mockups/admin.html): the kit's sidebar rows and expander heads, `.set-card` panels,
 //! `.thead`/`.trow` tables, the dialog of `overlay`.
 
+use super::kit;
 use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::icons;
@@ -25,7 +26,6 @@ use mdshared_ui::gfx::{mix, Face, Painter, Path, Rect, Rgb};
 use mdshared_ui::infobar::{severity_colors, Severity};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay;
-use mdshared_ui::pane;
 use mdshared_ui::segments;
 use mdshared_ui::table::{self, Align, Column, Table};
 use mdshared_ui::textarea::{Area, AreaColors, TabKey, TextArea};
@@ -132,7 +132,7 @@ fn panel_icon(glyph: &str) -> &'static str {
 }
 
 /// Where a press or the pointer is.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
     /// An expander head of the sidebar: true the dashboard's, false the management's.
     Group(bool),
@@ -259,6 +259,7 @@ pub struct Page {
     pub side_on: bool,
     nav_at: usize,
     scroll: f32,
+    pub(super) bar: crate::ui::kit::scroll::Scroll,
     content_h: f32,
     body: Rect,
     pub sel: Option<usize>,
@@ -285,12 +286,20 @@ pub struct Page {
     tbl_for: String,
 }
 
+fn control_key(hit: Hit) -> u64 {
+    kit::key(("admin", hit))
+}
+
 impl Page {
+    fn ix(&self, hit: Hit) -> kit::Ix {
+        kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit))
+    }
+
     pub fn new() -> Page {
         Page {
             nav: Nav::Dash(0), sub: String::new(), range: 1, dash: vec![], table: AdminPage::default(), error: None, info: String::new(),
             loading: false, skel: None, host: String::new(), queue_n: None, dash_open: true, mgmt_open: true, side_on: false, nav_at: 0,
-            scroll: 0.0, content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
+            scroll: 0.0, bar: crate::ui::kit::scroll::Scroll::new("admin-bar"), content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
             hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], dlg_focus: 0, dlg_opened: None, tip_rect: None, tip_key: None, tbl: Table::new(vec![]), tbl_for: String::new(),
         }
     }
@@ -368,6 +377,7 @@ impl Page {
 
     pub fn press(&mut self, x: f32, y: f32, clicks: u8) -> Act {
         let h = self.hit_at(x, y);
+        self.hover = h;
         self.pressed = h;
         // a delete asked about is confirmed only by the very next press on it
         if !matches!(h, Some(Hit::Delete(_))) { self.confirm = None; }
@@ -642,7 +652,7 @@ impl Page {
             if !dash { y += 6.0; }
             let b = Rect::new(area.x, y, area.w, EXP_H);
             let open = if dash { self.dash_open } else { self.mgmt_open };
-            if self.hover == Some(Hit::Group(dash)) { p.rbox(b, tk::RADIUS_CARD, pal.hover); }
+            kit::fill(p, control_key(Hit::Group(dash)), b, tk::RADIUS_CARD, pal.hover, pal.press, self.ix(Hit::Group(dash)));
             mdshared_ui::glyph::draw_disclosure(p, b.x + 16.0, b.cy(), 12.0, if open { 1.0 } else { 0.0 }, pal.muted);
             p.text(Face::Semibold, tk::TEXT_SECONDARY, b.x + 30.0, b.cy() - 1.0, label, pal.muted, b.w - 40.0);
             self.hits.push((Hit::Group(dash), b));
@@ -654,8 +664,7 @@ impl Page {
                 let b = Rect::new(area.x, y, area.w, m.row_h);
                 y += m.row_pitch;
                 let selected = n == self.nav;
-                let hot = self.hover == Some(Hit::Nav(n));
-                pane::draw_row_fill(p, pal, b, hot, hot && self.pressed == Some(Hit::Nav(n)), selected);
+                kit::row_fill(p, pal, control_key(Hit::Nav(n)), b, selected, self.ix(Hit::Nav(n)));
                 if self.side_on && self.nav_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
                 p.icon(n.icon(), m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
                 let count = if n.section() == "queue" { self.queue_n.filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default() } else { String::new() };
@@ -694,21 +703,22 @@ impl Page {
             let sr = Rect::new(lx, cy - 14.0, sw, 28.0);
             let sel = subs.iter().position(|(k, _)| *k == self.sub);
             let hov = match self.hover { Some(Hit::Sub(i)) => Some(i), _ => None };
-            for (i, rr) in segments::draw_selector(p, pal, sr, &labels, sel, hov).into_iter().enumerate() { self.hits.push((Hit::Sub(i), rr)); }
+            for (i, rr) in kit::segments(p, pal, kit::key(("admin-subnav", self.nav.section())), sr, &labels, sel, hov).into_iter().enumerate() { self.hits.push((Hit::Sub(i), rr)); }
             lx = sr.right() + 8.0;
         }
         // the right side, from the end: padding 12, gap 8
         let mut x = head.right() - 12.0;
-        let look = |s: &Page, h: Hit| button::Look { hovered: s.hover == Some(h), pressed: s.pressed == Some(h) && s.hover == Some(h), ..Default::default() };
         if dash {
             let rf = Rect::new(x - 32.0, cy - 16.0, 32.0, 32.0);
-            button::draw_with_icon(p, pal, rf, Some(icons::RELOAD), "", button::Kind::Subtle, look(self, Hit::Refresh));
+            kit::button(p, pal, control_key(Hit::Refresh), rf, Some(icons::RELOAD), "", kit::Role::Subtle, self.ix(Hit::Refresh));
             self.hits.push((Hit::Refresh, rf));
             x = rf.x - 8.0;
             // the kit's .dropdown: the range
             let dd = Rect::new(x - 156.0, cy - 14.0, 156.0, 28.0);
-            let hot = self.hover == Some(Hit::Range);
-            p.frame(dd, tk::RADIUS_CARD, if hot { mix(pal.field, pal.text, 0.04) } else { pal.field }, if hot { mix(pal.line, pal.text, 0.25) } else { pal.line });
+            kit::animate(p, control_key(Hit::Range), dd, self.ix(Hit::Range), |p, hot, pressed| {
+                let bg = if pressed { pal.press } else if hot { mix(pal.field, pal.text, 0.04) } else { pal.field };
+                p.frame(dd, tk::RADIUS_CARD, bg, if hot { mix(pal.line, pal.text, 0.25) } else { pal.line });
+            });
             p.icon(icons::CLOCK, 14.0, dd.x + 10.0 + 7.0, cy, pal.text);
             p.text(Face::Ui, m.text, dd.x + 10.0 + 14.0 + 6.0, cy - 1.0, dashboard::RANGES[self.range.min(3)], pal.text, dd.w - 60.0);
             p.icon(icons::DOWN, 12.0, dd.right() - 10.0 - 6.0, cy, pal.muted);
@@ -717,7 +727,7 @@ impl Page {
         } else {
             let bw = button::width_with_icon(p, "Refresh", button::Kind::Subtle).min(110.0);
             let rf = Rect::new(x - bw, cy - 16.0, bw, 32.0);
-            button::draw_with_icon(p, pal, rf, Some(icons::RELOAD), "Refresh", button::Kind::Subtle, look(self, Hit::Refresh));
+            kit::button(p, pal, control_key(Hit::Refresh), rf, Some(icons::RELOAD), "Refresh", kit::Role::Subtle, self.ix(Hit::Refresh));
             self.hits.push((Hit::Refresh, rf));
             x = rf.x - 12.0;
         }
@@ -794,7 +804,7 @@ impl Page {
         // the hover's tip, over every panel (drawn last, so no later row paints over it)
         self.tip_rect = None;
         if !self.loading { self.draw_dash_tip(p, cols, m, body); }
-        self.draw_scroll(p, &pal, body, self.content_h);
+        self.bar.draw(p, &pal, self.scroll_extent(), false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1093,6 +1103,7 @@ impl Page {
         let th = Rect::new(body.x, body.y, body.w, table::HEADER_H);
         table::draw_header(p, &pal, &self.tbl, th, None, false);
         let area = Rect::new(body.x, th.bottom(), body.w, (body.bottom() - th.bottom()).max(0.0));
+        self.scroll = self.scroll.clamp(0.0, (self.content_h_table() - area.h).max(0.0));
         let clip = p.clip(area);
         let ncols = spec.len();
         let cell = |t: &Table, row: Rect, k: usize| -> Rect { let c = t.cell(th, k); Rect::new(c.x - if k == 0 { 0.0 } else { 4.0 }, row.y, if k == 0 { c.w - 4.0 } else { c.w }, row.h) };
@@ -1123,7 +1134,7 @@ impl Page {
             if rr.bottom() < area.y || rr.y > area.bottom() { continue; }
             let selected = self.sel == Some(i);
             let hot = matches!(self.hover, Some(Hit::Row(j) | Hit::Delete(j) | Hit::Run(j)) if j == i);
-            pane::draw_row_fill(p, &pal, rr, hot, hot && self.pressed.is_some(), selected);
+            kit::row_fill(p, &pal, kit::key(("admin-row", section, &row.id)), rr, selected, kit::Ix::of(hot, matches!(self.pressed, Some(Hit::Row(j) | Hit::Delete(j) | Hit::Run(j)) if j == i)));
             self.hits.push((Hit::Row(i), rr));
             let vals = [&row.c1, &row.c2, &row.c3, &row.c4];
             for k in 0..ncols {
@@ -1135,7 +1146,8 @@ impl Page {
                     let armed = self.confirm.as_deref() == Some(row.id.as_str());
                     // asked once: the error colours until the second press (the mockup's armed button)
                     let sc = severity_colors(Severity::Error, &pal);
-                    if self.hover == Some(h) || armed { p.rbox(b, tk::RADIUS, if armed { sc.fill } else { pal.hover }); }
+                    if armed { p.rbox(b, tk::RADIUS, sc.fill); }
+                    else { kit::fill(p, control_key(h), b, tk::RADIUS, pal.hover, pal.press, self.ix(h)); }
                     p.icon(icons::DELETE, 14.0, b.cx(), b.cy(), if armed { sc.ink } else if self.hover == Some(h) { pal.text } else { pal.muted });
                     self.hits.push((h, b));
                     continue;
@@ -1143,7 +1155,7 @@ impl Page {
                 if section == "actions" && k == 3 {
                     let b = Rect::new(cr.x + 6.0, cy - tk::BTN_H_SMALL / 2.0, (cr.w - 16.0).min(70.0), tk::BTN_H_SMALL);
                     let h = Hit::Run(i);
-                    button::draw(p, &pal, b, "Run\u{2026}", button::Kind::Secondary, button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() });
+                    kit::button(p, &pal, control_key(h), b, None, "Run\u{2026}", kit::Role::Secondary, self.ix(h));
                     self.hits.push((h, b));
                     continue;
                 }
@@ -1170,23 +1182,30 @@ impl Page {
         p.restore(clip);
         // the rows lent out for the frame go back
         if !self.loading { self.table.rows = rows; }
-        let h = self.content_h_table();
-        self.draw_scroll(p, &pal, area, h);
+        self.bar.draw(p, &pal, self.scroll_extent(), false);
     }
 
-    fn draw_scroll(&self, p: &mut Painter, pal: &Palette, area: Rect, content: f32) {
-        if content <= area.h || area.h < 40.0 { return; }
-        let track = Rect::new(area.right() - 2.0, area.y + 4.0, 0.0, area.h - 8.0);
-        let th = (track.h * area.h / content).clamp(28.0, track.h);
-        let ty = track.y + (track.h - th) * (self.scroll / (content - area.h)).clamp(0.0, 1.0);
-        mdshared_ui::scroll::draw_scrollbar(p, pal, track, Rect::new(track.x, ty, 0.0, th), false);
+    pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
+        let (area, content) = if matches!(self.nav, Nav::Dash(_)) {
+            (self.body, self.content_h)
+        } else {
+            let area = Rect::new(self.body.x, self.body.y + table::HEADER_H, self.body.w, self.list_h());
+            (area, if self.loading { 0.0 } else { self.content_h_table() })
+        };
+        super::kit::scroll::Extent::vertical(area, content, self.scroll)
     }
+
+    pub(super) fn scroll_to(&mut self, offset: f64) {
+        self.scroll = offset as f32;
+    }
+
+    pub(super) fn clear_hover(&mut self) -> bool { self.hover.take().is_some() }
 
     // ---------------------------------------------------------------- the dialog
 
     /// The action dialog over the whole window (`w` x `h`), with its backdrop.
     pub fn draw_dialog(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, w: f32, h: f32, focused: bool) {
-        use super::{confirm, dialog};
+        use super::dialog;
         self.dlg_hits.clear();
         let Some(d) = self.dialog.as_mut() else { return };
         let win = Rect::new(0.0, 0.0, w, h);
@@ -1469,6 +1488,26 @@ mod tests {
         p.go(Nav::Sec(2), "");
         p.set_table(crate::ui::demo_admin::section("queue", ""));
         p
+    }
+
+    #[test]
+    fn the_admin_table_bar_starts_below_its_column_headers() {
+        let mut page = queue_page();
+        let seed = page.table.rows[0].clone();
+        page.table.rows = (0..80).map(|i| {
+            let mut row = seed.clone();
+            row.id = format!("queue-{i}");
+            row
+        }).collect();
+        let mut bmp = mdshared_text::Bitmap::new(800, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        page.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &Colours::new(false),
+            Rect::default(), Rect::new(0.0, 0.0, 800.0, 480.0), &Metrics::DEFAULT, true);
+        let extent = page.scroll_extent();
+        assert_eq!(extent.area.y, page.body.y + table::HEADER_H);
+        let bottom = kit::scroll::exercise_vertical_bar(&mut page.bar, extent);
+        page.scroll_to(bottom);
+        assert_eq!(f64::from(page.scroll), bottom);
     }
 
     #[test]

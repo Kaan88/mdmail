@@ -48,7 +48,7 @@ fn wrap(p: &mut Painter, size: f32, w: f32, text: &str) -> Vec<String> {
 pub enum Extra<'a> {
     None,
     /// A standard small button (28 high) with its icon.
-    Button { icon: &'a str, label: &'a str },
+    Button { icon: &'a str, label: &'a str, key: u64, ix: super::kit::Ix },
     /// "j k to move, Enter to open".
     Keys,
     /// Keys and what they do ("c to write, / to search"): each key's cap, then its words.
@@ -79,11 +79,11 @@ pub fn empty(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, glyph: &st
     }
     match extra {
         Extra::None => None,
-        Extra::Button { icon, label } => {
+        Extra::Button { icon, label, key, ix } => {
             y += 10.0;
             let w = button::width_with_icon(p, label, button::Kind::Secondary);
             let r = Rect::new((area.cx() - w / 2.0).round(), y, w, 28.0);
-            button::draw_with_icon(p, pal, r, Some(icon), label, button::Kind::Secondary, button::Look::default());
+            super::kit::button(p, pal, key, r, Some(icon), label, super::kit::Role::Secondary, ix);
             Some(r)
         }
         Extra::Keys => {
@@ -222,7 +222,7 @@ pub fn error_pane(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, host:
 
 /// A pane's load failure (Calendar, Contacts, Files): `text` centred near the top of `area` and
 /// a "Try again" button under it, the mail view's retry. Returns the button.
-pub fn load_error(p: &mut Painter, pal: &Palette, size: f32, area: Rect, text: &str, hovered: bool) -> Rect {
+pub fn load_error(p: &mut Painter, pal: &Palette, size: f32, area: Rect, text: &str, key: u64, ix: super::kit::Ix) -> Rect {
     let lines = wrap(p, size, (area.w - 48.0).clamp(120.0, 420.0), text);
     let block = lines.len() as f32 * 18.0 + 12.0 + 28.0;
     let mut y = (area.y + (area.h.min(200.0) - block) / 2.0).max(area.y + 8.0).round();
@@ -233,6 +233,6 @@ pub fn load_error(p: &mut Painter, pal: &Palette, size: f32, area: Rect, text: &
     y += 12.0;
     let w = button::width_with_icon(p, "Try again", button::Kind::Secondary);
     let r = Rect::new((area.cx() - w / 2.0).round(), y, w, 28.0);
-    button::draw_with_icon(p, pal, r, Some(mdshared_ui::glyph::RELOAD), "Try again", button::Kind::Secondary, button::Look { hovered, ..Default::default() });
+    super::kit::button(p, pal, key, r, Some(mdshared_ui::glyph::RELOAD), "Try again", super::kit::Role::Secondary, ix);
     r
 }
