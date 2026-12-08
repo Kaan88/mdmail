@@ -43,6 +43,9 @@ pub struct Cache {
     pub vac_from_pending: bool,
     pub vac_to_pending: bool,
     pub vac_reply_dirty: bool,
+    /// A write did not send the reply change (refused, or failed): it waits for a Save, and the
+    /// unsaved guard counts it. A change whose write is only queued is not counted.
+    vac_reply_waits: bool,
     pub vac_forward_dirty: bool,
     pub vac_template: usize,
     vac_message: Option<Value>,
@@ -455,6 +458,7 @@ fn keep_vacation(g: &mut Cache, old: Cache) {
     g.vac_src = old.vac_src;
     (g.vac_from_txt, g.vac_to_txt, g.vac_from_pending, g.vac_to_pending) = (old.vac_from_txt, old.vac_to_txt, old.vac_from_pending, old.vac_to_pending);
     (g.vac_reply_dirty, g.vac_forward_dirty, g.vac_audience_dirty) = (old.vac_reply_dirty, old.vac_forward_dirty, old.vac_audience_dirty);
+    g.vac_reply_waits = old.vac_reply_waits;
     (g.vac_sync_dirty, g.fwd_typed, g.vac_off_failed) = (old.vac_sync_dirty, old.fwd_typed, old.vac_off_failed);
 }
 
@@ -510,6 +514,7 @@ fn clear_vacation(k: &mut Cache) {
     (k.vac_from_txt, k.vac_to_txt, k.vac_from_pending, k.vac_to_pending) = (None, None, false, false);
     (k.vac_reply_dirty, k.vac_forward_dirty, k.vac_audience_dirty) = (false, false, None);
     (k.vac_sync_dirty, k.fwd_typed, k.vac_off_failed) = (false, false, false);
+    k.vac_reply_waits = false;
 }
 
 /// The out-of-office fields are loaded and belong to the account the pages are for.
@@ -689,7 +694,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                     k.vac_domains = domains;
                     k.vac_saved = Some(reply_of(&vac, on));
                     if !(ours && k.vac_reply_dirty) {
-                        k.vac_reply_dirty = false;
+                        (k.vac_reply_dirty, k.vac_reply_waits) = (false, false);
                         k.vac_src = 0;
                         k.vacation = Some(vac.clone());
                     }
@@ -1525,7 +1530,7 @@ fn vacation_draft_dirty(k: &Cache) -> bool {
 pub struct UnsavedForm { pub page: &'static str, pub save: &'static str, pub label: &'static str }
 
 /// What the server pages hold that their own Save has not sent yet: the out-of-office message
-/// (subject and text) and the address form. Only what the cache holds for the account shown;
+/// (subject and text), a reply change not written, and the address form. Only what the cache holds for the account shown;
 /// a form whose save is on its way is not counted.
 pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1534,6 +1539,9 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
         // the reply switched while the message was typed: its Save confirms both, as on the page
         let save = if vac_switch_pending(&k) { "server.vacation.saveAndSwitch" } else { "server.vacation.saveMessage" };
         out.push(UnsavedForm { page: crate::settings::page::RULES, save, label: "Out-of-office message" });
+    } else if vac_current(&k) && k.vac_reply_dirty && k.vac_reply_waits {
+        // a reply change not written (refused, or its write failed): written again with the rest
+        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.vacation.retry", label: "Automatic reply" });
     }
     if !k.id_busy && form_dirty(&k) {
         out.push(UnsavedForm { page: crate::settings::page::ADDRESSES, save: "server.ident.save", label: "Address" });
@@ -1549,6 +1557,8 @@ pub fn unsaved(cache: &Shared) -> bool { !unsaved_forms(cache).is_empty() }
 pub fn discard_unsaved(cache: &Shared) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     (k.vac_message, k.vac_message_switch) = (None, None);
+    // a reply change not written: the page reads what the server has again
+    if vac_current(&k) && k.vac_reply_dirty { clear_vacation(&mut k); }
     if !k.id_busy && form_dirty(&k) {
         k.id_form = None;
         k.id_gen += 1;
@@ -1820,7 +1830,11 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
                 return if k.account == key && k.vacation.is_none() { Ok(()) } else { Err(OTHER_ACCOUNT.into()) };
             }
             // a refused plan leaves what is typed waiting, and the page as it is
-            match take_run_plan(&mut k) { Ok(Some(p)) => (p, epoch), Ok(None) => return Ok(()), Err(e) => return Err(e) }
+            match take_run_plan(&mut k) {
+                Ok(Some(p)) => { k.vac_reply_waits = false; (p, epoch) }
+                Ok(None) => return Ok(()),
+                Err(e) => { k.vac_reply_waits |= k.vac_reply_dirty; return Err(e) }
+            }
         };
         if !plan.patch.is_empty() {
             let acc = c.account_for("urn:ietf:params:jmap:vacationresponse");
@@ -1876,7 +1890,7 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
 /// A write that did not go through: what it took from the page waits again. `reply`: the
 /// reply itself too (it was not written).
 fn wait_again(k: &mut Cache, plan: &RunPlan, reply: bool) {
-    if reply { k.vac_reply_dirty |= plan.reply_dirty; }
+    if reply { k.vac_reply_dirty |= plan.reply_dirty; k.vac_reply_waits |= plan.reply_dirty; }
     k.vac_forward_dirty |= plan.forward.is_some();
     if matches!(plan.forward, Some(Some(_))) { k.fwd_typed = true; }
     if k.vac_audience_dirty.is_none() { k.vac_audience_dirty = plan.audience.clone(); }
@@ -2496,6 +2510,40 @@ mod tests {
         assert_eq!(s[0]["update"]["singleton"]["isEnabled"], true, "the switch went with the message");
         assert_eq!(s[0]["update"]["singleton"]["textBody"], "Back on Monday");
         assert!(!unsaved(&shared));
+    }
+
+    #[test]
+    fn a_reply_change_not_written_counts_as_unsaved_until_written_or_discarded() {
+        // a change the server refused waits
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Back on Monday")));
+        let refusing = fake("A", &Log::default(), |m, _| match m {
+            "VacationResponse/set" => json!({"notUpdated": {"singleton": {"type": "invalidProperties", "description": "No"}}}),
+            "VacationResponse/get" => json!({"list": [{"id": "singleton", "isEnabled": false, "subject": "Away", "textBody": "Back on Monday", "htmlBody": null, "fromDate": null, "toDate": null}]}),
+            _ => json!({}),
+        });
+        let job = edit("server.vacation.fromDate", &json!("2026-10-02"), &shared).expect("the write");
+        assert!(!unsaved(&shared), "queued, not refused yet");
+        assert!(job(&refusing).is_err());
+        let forms = unsaved_forms(&shared);
+        assert_eq!(forms.iter().map(|f| f.save).collect::<Vec<_>>(), ["server.vacation.retry"], "the guard sees it");
+        // its Save writes it again: still refused, still unsaved
+        assert!(button(forms[0].save, &shared).expect("the Save")(&refusing, &shared).is_err());
+        assert!(unsaved(&shared));
+        // Discard drops it: the page reads the server again
+        discard_unsaved(&shared);
+        assert!(!unsaved(&shared) && shared.lock().unwrap().vacation.is_none());
+        let log = Log::default();
+        let c = fake("A", &log, server(json!({})));
+        // a change whose write is only queued is not counted; one left waiting is, and the
+        // guard's Save writes it
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Back on Monday")));
+        shared.lock().unwrap().vac_reply_dirty = true;
+        assert!(!unsaved(&shared), "its write is on its way");
+        shared.lock().unwrap().vac_reply_waits = true;
+        assert!(unsaved(&shared));
+        button(unsaved_forms(&shared)[0].save, &shared).expect("the Save")(&c, &shared).unwrap();
+        assert!(!unsaved(&shared), "written");
+        assert!(!sets(&log).is_empty());
     }
 
     #[test]
