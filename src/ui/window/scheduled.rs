@@ -133,10 +133,10 @@ impl Shell {
                 if !sh.is_live(&client) { sh.refresh_banners(); return cx.request_redraw_all(); }
                 match res {
                     Err(e) if e == jmap::DRAFTS_RESTORE_FAILED => {
-                        // it is no longer held: the Scheduled list loses it, Retry moves only it
+                        // it is no longer held: the reader closes and the Scheduled list loses
+                        // it, as after a cancel that worked; Retry moves only it
+                        sh.sched_gone(cx, &row);
                         sh.sched_not_restored(client, submission);
-                        sh.reload_list();
-                        sh.reload_folders_from(true);
                     }
                     Err(e) => {
                         let sent = e.contains("already been sent");
