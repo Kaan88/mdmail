@@ -591,6 +591,7 @@ impl Shell {
         self.settings_write_started();
         // the write is counted done when this goes, even if the job panics
         struct WriteEnds { ok: bool }
+        impl WriteEnds { fn answered(&mut self, ok: bool) { self.ok = ok; } }
         impl Drop for WriteEnds {
             fn drop(&mut self) { let ok = self.ok; post::hop(move |sh, cx| sh.settings_write_done(cx, ok)); }
         }
@@ -599,7 +600,8 @@ impl Shell {
             let r = job(&c, &srv);
             // what the server has now
             load_parts(&parts, &c, &srv);
-            ends.ok = r.is_ok();
+            // a method on the whole guard: the closure owns it, so it ends with the job
+            ends.answered(r.is_ok());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { sh.fm.settings_write_failed = true; }
                 if !sh.is_live(&c) {
