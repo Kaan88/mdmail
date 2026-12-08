@@ -365,8 +365,12 @@ impl Shell {
     fn settings_saved_state(&mut self, cx: &mut Cx<'_, Msg>, show: bool) -> Option<bool> {
         let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
         if self.fm.settings_write_failed || kept {
-            self.status = if kept { "Some settings could not be saved. Your text is still there." }
-                else { "Some settings could not be saved on the server. Check them in Settings." }.as_warning();
+            // the server's own refusal ("Not saved: …") says more than a summary: it stays
+            let refused = self.fm.settings_write_failed && self.status.kind() == super::status::StatusKind::Error;
+            if !refused {
+                self.status = if kept { "Some settings could not be saved. Your text is still there." }
+                    else { "Some settings could not be saved on the server. Check them in Settings." }.as_warning();
+            }
             if show && self.view != RailItem::Settings { self.set_view(cx, RailItem::Settings); }
             return Some(false);
         }
@@ -1791,6 +1795,54 @@ mod tests {
         let notice = shell.leave_settings_notice().expect("the refused value is reported");
         assert_eq!(notice.text(), "Trash retention (days) was not saved: Enter a whole number of days, or leave it empty.");
         assert!(shell.leave_settings_notice().is_none(), "the notice is consumed once");
+    }
+
+    /// A shell in Settings on Rules & auto-reply, the reply read into the server cache.
+    fn shell_on_the_reply() -> super::Shell {
+        use super::*;
+        let mut shell = Shell::new(true);
+        shell.session = Session::Demo { account: 0 };
+        let srv = crate::server_settings::demo_identities();
+        {
+            let mut k = srv.lock().unwrap();
+            // a live account's cache (the demo's shows no reply)
+            (k.demo, k.account, k.vac_account) = (false, "demo".into(), "demo".into());
+            k.vacation = Some(json!({"isEnabled": false, "subject": "Away", "textBody": "Back soon", "htmlBody": null, "fromDate": null, "toDate": null}));
+        }
+        shell.srv = srv.clone();
+        let mut page = sp::Page::new(false, settings::Account::default());
+        page.login = Some(shell.rec_account());
+        page.srv = Some(srv);
+        assert!(page.open_id(settings::page::RULES));
+        page.server_ready = true;
+        page.load();
+        shell.settings_page = Some(page);
+        shell.view = RailItem::Settings;
+        shell
+    }
+
+    #[test]
+    fn a_message_put_in_the_reply_by_done_asks_before_leaving() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let mut shell = shell_on_the_reply();
+        let page = shell.settings_page.as_mut().unwrap();
+        let i = page.rows.iter().position(|r| r.key == "server.vacation.textBody").expect("the message editor");
+        page.open_lines(i);
+        // ime: a test fixture; the editor reports its caret through `page_ime_rect` (lines_area)
+        page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("Back on Monday");
+        // Done: the text goes into the reply's section, whose own Save sends it
+        let Act::Server(key, value) = page.close_lines(true) else { panic!("Done hands the text on") };
+        shell.settings_server_edit(&key, value);
+        assert!(shell.settings_page.as_ref().unwrap().lines.is_none());
+        assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "the unsent message asks");
+        assert!(matches!(shell.fm.ask, Some(super::super::folder_menu::Ask::SaveEditor(super::super::folder_menu::EditorKind::Settings))));
+        // Discard drops it: leaving then goes on
+        shell.fm.ask = None;
+        shell.fm.settings_leave = None;
+        shell.drop_settings_drafts();
+        assert!(shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false));
+        assert_eq!(shell.srv.lock().unwrap().vacation.as_ref().unwrap()["textBody"], "Back soon");
     }
 
     #[test]

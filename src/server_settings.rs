@@ -1509,6 +1509,41 @@ fn vacation_draft_dirty(k: &Cache) -> bool {
     })
 }
 
+/// A section of a server page typed into and not sent: its page, the key of its own Save
+/// button, and how a note names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnsavedForm { pub page: &'static str, pub save: &'static str, pub label: &'static str }
+
+/// What the server pages hold that their own Save has not sent yet: the out-of-office message
+/// (subject and text) and the address form. Only what the cache holds for the account shown;
+/// a form whose save is on its way is not counted.
+pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
+    let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = vec![];
+    if vac_current(&k) && vacation_draft_dirty(&k) {
+        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.vacation.saveMessage", label: "Out-of-office message" });
+    }
+    if !k.id_busy && form_dirty(&k) {
+        out.push(UnsavedForm { page: crate::settings::page::ADDRESSES, save: "server.ident.save", label: "Address" });
+    }
+    out
+}
+
+/// Whether a server page holds typing its Save has not sent ([`unsaved_forms`]).
+pub fn unsaved(cache: &Shared) -> bool { !unsaved_forms(cache).is_empty() }
+
+/// Drops what [`unsaved_forms`] reports (the asked Discard, or an account change). A form being
+/// saved is left to its answer.
+pub fn discard_unsaved(cache: &Shared) {
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    (k.vac_message, k.vac_message_switch) = (None, None);
+    if !k.id_busy && form_dirty(&k) {
+        k.id_form = None;
+        k.id_gen += 1;
+        if k.confirm_delete.starts_with("ident") { k.confirm_delete.clear(); }
+    }
+}
+
 fn edit_vacation_message(k: &mut Cache, field: &str, text: &str) {
     if !vac_current(k) { return; }
     let Some(v) = k.vacation.as_ref() else { return };
@@ -2461,6 +2496,47 @@ mod tests {
             if what == "isEnabled" { assert_eq!(s[0]["update"]["singleton"]["isEnabled"], true); }
             assert!(!shared.lock().unwrap_or_else(|e| e.into_inner()).vac_reply_dirty);
         }
+    }
+
+    #[test]
+    fn the_message_and_the_address_form_count_as_unsaved_until_their_save_runs() {
+        // the out-of-office message: typed (an editor's Done puts it here), unsaved until sent
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(true, "Old message")));
+        assert!(!unsaved(&shared));
+        assert!(edit("server.vacation.subject", &json!("Back Monday"), &shared).is_none(), "the message waits for its Save");
+        assert!(edit("server.vacation.textBody", &json!("Back on Monday"), &shared).is_none());
+        let forms = unsaved_forms(&shared);
+        assert_eq!(forms.iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::RULES, "server.vacation.saveMessage")]);
+        let log = Log::default();
+        let c = fake("A", &log, server(json!({})));
+        button(forms[0].save, &shared).expect("the message's Save")(&c, &shared).unwrap();
+        assert_eq!(sets(&log).len(), 1);
+        assert_eq!(sets(&log)[0]["update"]["singleton"]["subject"], "Back Monday");
+        assert!(!unsaved(&shared), "sent: nothing left to save");
+        // Discard drops a typed message; another account's never counts
+        edit("server.vacation.subject", &json!("Typed"), &shared);
+        assert!(unsaved(&shared));
+        discard_unsaved(&shared);
+        assert!(!unsaved(&shared));
+        assert_eq!(shared.lock().unwrap().vacation.as_ref().unwrap()["subject"], "Back Monday");
+        edit("server.vacation.subject", &json!("Typed"), &shared);
+        set_account(&shared, &key_of("B"));
+        assert!(!unsaved(&shared));
+
+        // the address form: open and unchanged is nothing; typed is unsaved until its Save goes
+        let ids = demo_identities();
+        button("server.ident.edit:i2", &ids);
+        assert!(!unsaved(&ids));
+        edit("server.ident.f.name", &json!("Robin (desk)"), &ids);
+        assert_eq!(unsaved_forms(&ids).iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::ADDRESSES, "server.ident.save")]);
+        let job = button("server.ident.save", &ids).expect("the form's Save");
+        assert!(!unsaved(&ids), "a save on its way is not counted");
+        // refused (here: it reached another account's session): unsaved again, the error on the form
+        assert!(job(&fake("A", &Log::default(), |_, _| json!({})), &ids).is_err());
+        assert!(unsaved(&ids));
+        assert!(!ids.lock().unwrap().id_form.as_ref().unwrap().error.is_empty());
+        discard_unsaved(&ids);
+        assert!(!unsaved(&ids) && ids.lock().unwrap().id_form.is_none());
     }
 
     #[test]
