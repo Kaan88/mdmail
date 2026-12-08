@@ -211,6 +211,21 @@ mod reader_page_tests {
     }
 
     #[test]
+    fn a_plain_light_message_with_pictures_gets_no_script_and_the_frame_stays_sandboxed_as_before() {
+        let prefs = settings::Snapshot::default();
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        set_dark(false);
+        for images in [false, true] {
+            let (h, script, _) = page("<p><img src=\"cid:logo\" width=600 height=300 alt=\"Logo\"></p>", images, true, &prefs, &a);
+            assert!(!script && !h.contains("<script>"), "no script of ours for a message with pictures: {h}");
+            assert!(h.contains("script-src 'none'"), "{h}");
+            assert!(h.contains("img[data-blocked]{") && h.contains("img[data-broken]{display:none!important}"), "{h}");
+        }
+        assert_eq!(mailview::mail_sandbox(false), "allow-same-origin allow-popups allow-popups-to-escape-sandbox");
+        set_dark(true);
+    }
+
+    #[test]
     fn the_body_sits_on_the_page_colour() {
         let prefs = settings::Snapshot::default();
         let a = a11y::A11y::from(&prefs, a11y::System::default());
@@ -665,7 +680,7 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };
-    let blocked_css = if images { "" } else { mailview::BLOCKED_IMG_CSS };
+    let blocked_css = format!("{}{}", mailview::BLOCKED_IMG_CSS, mailview::BROKEN_IMG_CSS);
     let extra = format!("<style>{}{off_css}{blocked_css}</style>{}", a.mail_css(dark), script.map(|s| format!("<script>{s}</script>")).unwrap_or_default());
     let csp = format!("{csp}{extra}");
     // Bulwark plainTextFont: sans (default) or mono for text/plain bodies

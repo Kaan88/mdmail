@@ -349,9 +349,8 @@ fn the_accent_and_the_shape_persist_and_reach_the_colours() {
     let mut s = Settings::with_prefs(Map::new());
     let mut cfg = crate::ai::Config::default();
     assert_eq!(shown(&s, "accent"), "Default (brand)");
-    assert_eq!(shown(&s, "cornerRadius"), "Default");
     assert_eq!(shown(&s, "menuShadow"), "Normal");
-    assert_eq!(s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "backdrop"), cfg!(windows), "the backdrop row is Windows' alone");
+    assert!(!s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "backdrop"), "the backdrop row is gone");
     assert!(s.rows("appearance", &cfg, &acc()).iter().any(|r| r.key == "accentCustom"), "the field keeps its place");
     // a swatch
     let green = s.select_value("accent", settings::ACCENTS.iter().position(|a| a.1 == "Green").unwrap() as i32);
@@ -367,18 +366,12 @@ fn the_accent_and_the_shape_persist_and_reach_the_colours() {
     assert_eq!(s.str("accentCustom", ""), "#7a3fbf");
     assert_eq!(Colours::resolve("dark", None, &s.str("accent", ""), &s.str("accentCustom", "")).pal, Colours::resolve("dark", None, "#7a3fbf", "").pal);
     // shape
-    s.set("cornerRadius", json!(0), &mut cfg);
-    assert_eq!(shown(&s, "cornerRadius"), "Square");
-    assert_eq!(s.int("cornerRadius", 8), 0);
     s.set("menuShadow", json!("none"), &mut cfg);
     assert_eq!(shown(&s, "menuShadow"), "None");
-    s.set("backdrop", json!("acrylic"), &mut cfg);
-    assert_eq!(s.str("backdrop", "mica"), "acrylic");
-    if cfg!(windows) { assert_eq!(shown(&s, "backdrop"), "Acrylic"); }
     // all of it round trips through a backup
     let mut other = Settings::with_prefs(Map::new());
     assert_eq!(other.import(&s.export()).unwrap(), 0, "nothing was left out");
-    for k in ["accent", "accentCustom", "cornerRadius", "menuShadow", "backdrop"] { assert_eq!(other.prefs.get(k), s.prefs.get(k), "{k}"); }
+    for k in ["accent", "accentCustom", "menuShadow"] { assert_eq!(other.prefs.get(k), s.prefs.get(k), "{k}"); }
 }
 
 // ---------------- v28-settings: one default per setting, fewer pages ----------------

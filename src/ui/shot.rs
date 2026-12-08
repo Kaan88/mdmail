@@ -1,7 +1,6 @@
 //! The automation channel's `screenshot PATH`: the frame the window just drew, written as a PNG.
 //! The host draws into a premultiplied BGRA bitmap (`mdshared_text::Bitmap`, the painter's
-//! `bmp`); the chrome marked for the backdrop carries a key in its alpha, so the picture is
-//! written opaque, as the window looks without Mica behind it.
+//! `bmp`), written opaque.
 
 /// Where a `screenshot PATH` may write: a `.png` file under the profile's folder (`config`) or
 /// under the folder `MDMAIL_SHOTS_DIR` names (`shots`), with no `..` in the path. The answer

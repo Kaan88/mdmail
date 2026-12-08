@@ -77,7 +77,6 @@ use super::signin::{self, Attempt, SignIn};
 use super::timers::{refresh_for, Change, Timer, Timers};
 use super::{background, demo, icons, kit, post, shot, skeleton, states, Msg};
 use crate::{app, jmap, mail, settings};
-use mdshared_app::backdrop::Backdrop;
 use mdshared_ui::chrome::WinButton;
 #[cfg(not(target_os = "macos"))]
 use mdshared_ui::chrome;
@@ -503,7 +502,7 @@ impl Shell {
         }
     }
     pub fn new(demo: bool) -> Shell {
-        let mut m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
+        let mut m = Metrics::DEFAULT;
         let prefs = settings::Settings::load();
         m.apply_readability(&prefs);
         let mut mlist = MessageList::new(mail::row_height(&prefs), m.list_head);
@@ -2363,11 +2362,10 @@ impl Shell {
         Colours::resolve(theme, system_dark, &settings::str_pref("accent", "theme"), &settings::str_pref("accentCustom", ""))
     }
 
-    /// A menu's look: the corner radius and the shadow Settings > Appearance chose (the defaults
-    /// are the toolkit's own rounded look).
+    /// A menu's look: the shadow Settings > Appearance chose (the defaults are the toolkit's own
+    /// rounded look).
     fn menu_look() -> mdshared_ui::menu::Look {
         let mut a = mdshared_ui::appearance::Appearance::DEFAULT;
-        a.radius = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
         a.shadow = Self::shadow_strength(&settings::str_pref("menuShadow", "normal"));
         a.menu_look()
     }
@@ -2380,32 +2378,24 @@ impl Shell {
         match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
     }
 
-    /// The look settings that are not colours: the corner radius of rows, buttons and menus (8 px
-    /// is the mockups'), and how strong the popup shadow is.
-    fn apply_shape(&mut self) {
-        let r = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
-        self.m.radius = Metrics::DEFAULT.radius * r / 8.0;
-    }
-
     /// The page colour of the mail body in light mode: the theme's own (Warm, Cool), Light's when
     /// the theme is dark (Always show emails in light mode). True when it changed.
     fn sync_light_page(&self) -> bool {
         crate::mailview::set_light_page(&light_page_hex(&self.col))
     }
 
-    /// The theme's colours (or, while a page holds them, the wait for it), then the window's
-    /// backdrop and dark/light mode for the colours the window really has now: a hold that
-    /// defers the colours defers the mode, which `apply_theme_colours` sets with them. Runs
-    /// whether or not the colours changed (a change of Windows' app mode alone).
+    /// The theme's colours (or, while a page holds them, the wait for it); a hold that defers
+    /// the colours defers the window's dark/light mode, which `apply_theme_colours` sets with
+    /// them. Runs whether or not the colours changed (a change of Windows' app mode alone).
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
         self.set_theme_colours(cx);
-        self.apply_backdrop(cx);
+        #[cfg(windows)]
+        self.restore_window_mode(cx);
     }
 
     fn set_theme_colours(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
         let colours = Self::colours_for(&self.theme, self.system_dark);
-        self.apply_shape();
         cx.request_redraw_all();
         // the same colours asked for again while they wait for the page: the hold goes on
         if self.rx.theme_hold.as_ref().is_some_and(|(c, d)| c.pal == colours.pal && *d == dark) { return; }
@@ -2450,28 +2440,25 @@ impl Shell {
         cx.cancel_timer(THEME_HOLD_TIMER);
         self.col = colours;
         cx.set_dark(dark);
-        self.apply_backdrop(cx);
+        #[cfg(windows)]
+        self.restore_window_mode(cx);
         cx.request_redraw_all();
+    }
+
+    /// Windows: the window's dark flag (the 1px border and the system menus) back at mdmail's own
+    /// theme. winit sets it from Windows' app mode on every setting change (unlock, accent,
+    /// taskbar) without remembering what the app asked for, and the toolkit writes it only when
+    /// the app's mode changes. Runs on a theme change and when the window gets focus; a "system"
+    /// theme follows Windows, so nothing is put back.
+    #[cfg(windows)]
+    fn restore_window_mode(&self, cx: &Cx<'_, Msg>) {
+        if self.theme == "system" { return; }
+        if let Some(h) = window_hwnd(cx.window()) { mdshared_ui::platform::style_window(h, self.col.pal.dark); }
     }
 
     /// The page in the new colours was revealed, or it took too long: the window follows.
     pub(super) fn end_theme_hold(&mut self, cx: &mut Cx<'_, Msg>) {
         if let Some((colours, dark)) = self.rx.theme_hold.take() { self.apply_theme_colours(cx, colours, dark); }
-    }
-
-    /// The backdrop Settings > Appearance chose, and the window's dark/light held at mdmail's
-    /// palette. Windows draws Mica and Acrylic in the window's DWM dark mode, and winit sets that
-    /// from Windows' app mode on every setting change without remembering a theme: a light
-    /// palette on dark Mica smears its text. `platform::win::hold_window_mode` puts mdmail's
-    /// mode back after winit's handler (a "system" theme follows Windows, so nothing is held).
-    /// Runs at start and on every `set_theme` (the system theme event, Settings and the test
-    /// hooks), palette change or not; the window's focus reasserts it too.
-    fn apply_backdrop(&self, cx: &mut Cx<'_, Msg>) {
-        cx.set_backdrop(backdrop_for(cfg!(windows), &settings::str_pref("backdrop", "mica")), &self.col.pal);
-        #[cfg(windows)]
-        if let Some(h) = window_hwnd(cx.window()) {
-            crate::platform::win::hold_window_mode(h, (self.theme != "system").then_some(self.col.pal.dark));
-        }
     }
 
     fn toggle_fold(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -4223,7 +4210,6 @@ impl Shell {
         let m = self.m;
         p.fill(f.title, pal.title);
         self.search.set_placeholder(self.search_hint());
-        cx.frost(p, f.title);
         #[cfg(target_os = "macos")]
         let inset = crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset);
         #[cfg(not(target_os = "macos"))]
@@ -4310,11 +4296,10 @@ impl Shell {
         layout::rail_items(rail, &self.m, self.admin_on(), self.assistant_rail_on())
     }
 
-    fn draw_rail(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
+    fn draw_rail(&mut self, p: &mut Painter, f: &Frame) {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.rail, pal.title);
-        cx.frost(p, f.rail);
         let inbox_unread = self.accounts.get(self.active).map(|a| a.unread).unwrap_or(0);
         for (it, r) in self.rail_items(f.rail) {
             let t = Target::Rail(it);
@@ -4360,7 +4345,6 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         p.fill(f.side, pal.title);
-        cx.frost(p, f.side);
         self.tree_bar_at = None;
         if !self.has_folders() { return; }
         if self.settings_side() { return self.draw_settings_list(p, f, cx.anim()); }
@@ -4414,8 +4398,8 @@ impl Shell {
             self.draw_folder_drop(p, &row.id, b, row.depth);
             if lit > 0.0 {
                 mdshared_ui::dnd::draw_lit(p, &pal, b, lit);
-                // The drop mark has no label and can blend directly over frosted chrome.
-                p.rbox_a_over_chrome(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), 1.5, pal.accent, lit.min(1.0));
+                // The drop mark has no label.
+                p.rbox_a(Rect::new(b.x + 1.0, b.y + 6.0, 3.0, b.h - 12.0), tk::RADIUS_BAR, pal.accent, lit.min(1.0));
             }
             let x = b.x + row.depth as f32 * m.indent;
             // the top-level system folders (Inbox, Starred, Drafts...) have no chevron gutter, as
@@ -4899,7 +4883,6 @@ impl App for Shell {
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
-        self.apply_backdrop(cx);
         crate::set_dark(self.dark());
         self.sync_light_page();
         self.blink = platform::caret_blink_time();
@@ -5444,9 +5427,7 @@ impl App for Shell {
             }
             Event::Focus(_) | Event::Scale(_) => {
                 #[cfg(windows)]
-                if matches!(event, Event::Focus(true)) {
-                    if let Some(h) = window_hwnd(cx.window()) { crate::platform::win::reassert_window_mode(h); }
-                }
+                if matches!(event, Event::Focus(true)) { self.restore_window_mode(cx); }
                 // back from another app or client: the filters list is read from the server again
                 if matches!(event, Event::Focus(true)) { self.settings_filters_refresh(); }
                 cx.request_redraw_all()
@@ -5736,11 +5717,9 @@ impl App for Shell {
             };
             signin::draw(p, &pal, &self.m, area, &mut self.signin, &look);
         } else {
-            // the rail's and the sidebar's hover fills fade over the Mica chrome (`kit::fill`):
-            // their ink is laid over those fills as the compositor shows them
-            if meets(damage, f.rail) { p.over_chrome_ink(|p| self.draw_rail(cx, p, &f)); }
+            if meets(damage, f.rail) { self.draw_rail(p, &f); }
             if meets(damage, f.side) || meets(damage, f.side_grip) {
-                p.over_chrome_ink(|p| self.draw_sidebar(cx, p, &f));
+                self.draw_sidebar(cx, p, &f);
                 let hot = matches!(self.hover, Some(Target::SideGrip)) || self.side.dragging();
                 if self.auto_sidebar() {
                     p.fill(Rect::new(f.side.right() - layout::SPLIT, f.side.y, layout::SPLIT, f.side.h), pal.line);
@@ -5976,32 +5955,6 @@ mod list_menu_key_tests {
         assert_eq!(list_menu_key_target(Some(Fid::RowActions), None), ListMenuKey::Nothing);
         assert_eq!(list_menu_key_target(Some(Fid::Reader), Some(1)), ListMenuKey::Nothing);
         assert_eq!(list_menu_key_target(None, Some(1)), ListMenuKey::Nothing);
-    }
-}
-
-#[cfg(windows)]
-fn window_hwnd(w: &winit::window::Window) -> Option<isize> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match w.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(h) => Some(h.hwnd.get()), _ => None }
-}
-
-/// The window backdrop for the setting's value ("mica", "acrylic", "off"). Only Windows has the
-/// setting; elsewhere the toolkit's Mica stays as it was.
-fn backdrop_for(windows: bool, pref: &str) -> Backdrop {
-    if windows { Backdrop::parse(pref).unwrap_or(Backdrop::Mica) } else { Backdrop::Mica }
-}
-
-#[cfg(test)]
-mod backdrop_tests {
-    use super::{backdrop_for, Backdrop};
-
-    #[test]
-    fn the_setting_picks_the_backdrop_on_windows_only() {
-        assert_eq!(backdrop_for(true, "mica"), Backdrop::Mica);
-        assert_eq!(backdrop_for(true, "acrylic"), Backdrop::Acrylic);
-        assert_eq!(backdrop_for(true, "off"), Backdrop::Off);
-        assert_eq!(backdrop_for(true, "nonsense"), Backdrop::Mica);
-        assert_eq!(backdrop_for(false, "off"), Backdrop::Mica, "not Windows: unchanged");
     }
 }
 
@@ -6296,4 +6249,10 @@ mod tests {
         assert_eq!(super::initials("Robin (work)"), "RW");
         assert_eq!(super::initials(""), "?");
     }
+}
+
+#[cfg(windows)]
+fn window_hwnd(w: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(h) => Some(h.hwnd.get()), _ => None }
 }

@@ -120,7 +120,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("birthdayCalendarColor", "text"),
     ("defaultReplyMode", "oneof"), ("hideAccountSwitcher", "bool"),
     // Settings > Appearance > Colour and Shape (src/ui/metrics.rs, window.rs)
-    ("accent", "oneof"), ("accentCustom", "text"), ("cornerRadius", "oneof"), ("menuShadow", "oneof"), ("backdrop", "oneof"),
+    ("accent", "oneof"), ("accentCustom", "text"), ("menuShadow", "oneof"),
     ("emailKeywords", "arr"), (crate::other_addresses::KEY, "arr"), ("sharedCalendarColors", "obj"),
     ("folderIcons", "obj"), ("folderCountModes", "obj"),
     ("preferredIdentityIds", "obj"),
@@ -1547,7 +1547,7 @@ mod tests {
 
     #[test]
     fn warm_and_cool_themes_survive_validate() {
-        let raw = json!({"theme":"warm","accent":"#0f7b5f","accentCustom":"#7a3fbf","cornerRadius":0,"menuShadow":"none"});
+        let raw = json!({"theme":"warm","accent":"#0f7b5f","accentCustom":"#7a3fbf","menuShadow":"none"});
         assert_eq!(Value::Object(validate(raw.as_object().unwrap())), raw);
         let cool = json!({"theme":"cool"});
         assert_eq!(Value::Object(validate(cool.as_object().unwrap())), cool);
