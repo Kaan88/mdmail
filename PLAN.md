@@ -5,6 +5,19 @@ The long plan is `ROADMAP.md`. The UI milestones are U0-U12 in `docs/UI-TOOLKIT-
 in flight, what has been decided, and what is still open. Keep it current. A chat history is not the
 record.
 
+## settings-guard — Settings' unsaved-changes guard (ROADMAP R1, R4, R5, R6; 2026-12-09)
+
+Fits the L21d form model (a section with its own Save) and the settings-drafts guard (leave, quit and account change ask Save / Discard / Cancel).
+
+- R1: the out-of-office message (subject, text, HTML) and the address form live in the server cache until their own Save (`server.vacation.saveMessage`, `server.ident.save`); a multi-line editor's Done only puts text there. `server_settings::unsaved_forms` reports them (only the shown account's cache; a form whose save is on its way is not counted), `Page::has_unsaved` counts them, Discard drops them (`server_settings::discard_unsaved`). The dialog's Save, after the drafts, opens each section's page and presses its Save once per run (`Page::save_next_form`, through `save_next_draft`, so `settings_save_unsaved` and its wait on writes are unchanged). A refusal stays on the form (the address error line) and keeps Settings open; `settings_saved_state` no longer replaces the server's own "Not saved: …" with its summary.
+- R4: `settings_commit_typing` flushes the focused field (and anything deferred) as leaving does, on the shown account's page only, before `has_unsaved` in `settings_may_leave`, the user's quit (`settings_quit_asks`), the account-change prompt and the dialog's Save. Its act handling is shared with `leave_settings_notice` (`settings_plain_acts`).
+- R5: `request_remove_login` asks first for the shown account (`AccountChange::Remove`, resumed after Save or Discard); the removal's transition keeps Settings and its edits, which `sign_out` drops when the removal finishes.
+- R6: `settings_run_deferred` runs the page's deferred acts after a search (typing, Enter / Tab / Down into results, the automation's `settings search`).
+- Tests: `the_message_and_the_address_form_count_as_unsaved_until_their_save_runs`, `the_save_presses_each_server_section_s_own_save_after_the_drafts`, `a_message_put_in_the_reply_by_done_asks_before_leaving`, `one_ai_field_still_being_typed_in_asks_before_leaving_or_quitting`, `removing_the_shown_account_asks_about_settings_edits_before_anything_is_dropped`, `a_search_that_leaves_a_typed_field_runs_its_write_and_note_at_once`. R5 and R6 are partly checked by reading the source (no test window context exists for the event and account paths).
+- Also fixed (found by rustc 1.100's warnings, the release build's only ones): `settings_server_job`'s `WriteEnds` guard was dropped when the job was queued (the closure copied its `ok` field only), so every Settings server write was reported done and failed at once and Save never waited for it. The job now owns the guard.
+- Demo screenshot (`review/settings-guard/unsaved-dialog-demo.png`): the dialog via a Trusted senders draft. The R1 triggers cannot be reached in the demo: its reply section is hidden and the address editor writes to the window's cache, not the page's, and a page change leaves the demo page "still reading".
+- Not verified: a live Stalwart save of the message or address from the dialog (no server here; the jobs are the buttons' own, tested with the fake client). In the demo an address Save says "Not in the demo" and leaves the form busy, as the button always did.
+
 ## v35-aitext
 
 - Assistant user messages and answer segments each own a persistent RichView inside the Feed.

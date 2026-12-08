@@ -270,6 +270,8 @@ impl Shell {
     pub(super) fn settings_may_leave(&mut self, then: SettingsLeave, anywhere: bool) -> bool {
         self.settings_drop_foreign_drafts();
         if !anywhere && self.view != RailItem::Settings { return true; }
+        // a field typed into and not left yet (an AI connection's name) is part of the form
+        self.settings_commit_typing();
         if !self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) { return true; }
         if self.fm.ask.is_some() {
             // another question is open: say so rather than refuse without a word
@@ -285,14 +287,34 @@ impl Shell {
     /// The user's quit (the window's close, the tray's Quit): with unsaved Settings edits the
     /// window is shown and asks first. Quits from outside (Hub's installer, an update) never ask.
     pub(super) fn quit_asking(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.settings_drop_foreign_drafts();
-        if self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) {
+        if self.settings_quit_asks() {
             self.show_main(cx);
             self.settings_may_leave(SettingsLeave::Quit, true);
             cx.request_redraw_all();
             return;
         }
         self.quit(cx);
+    }
+
+    /// Whether the user's quit asks first: Settings holds unsaved edits, the field still being
+    /// typed in included.
+    pub(super) fn settings_quit_asks(&mut self) -> bool {
+        self.settings_drop_foreign_drafts();
+        self.settings_commit_typing();
+        self.settings_page.as_ref().is_some_and(|p| p.has_unsaved())
+    }
+
+    /// The text field being typed in is committed as leaving it would (an AI field goes into
+    /// the AI form, a server row into its cache or to the server), so the unsaved check sees it.
+    /// Only on the page of the account shown.
+    pub(super) fn settings_commit_typing(&mut self) {
+        let login = self.rec_account();
+        let login = (!login.is_empty()).then_some(login);
+        let Some(p) = self.settings_page.as_mut().filter(|p| p.login == login) else { return };
+        let mut acts = p.take_deferred();
+        acts.push(p.flush());
+        acts.extend(p.take_deferred());
+        if let Some(notice) = self.settings_plain_acts(acts) { self.status = notice; }
     }
 
     /// Drafts typed for an account that is no longer the one shown go, never applied to it.
@@ -338,6 +360,7 @@ impl Shell {
     pub(super) fn settings_save_unsaved(&mut self, cx: &mut Cx<'_, Msg>) -> Option<bool> {
         self.settings_drop_foreign_drafts();
         if self.settings_page.is_none() { return Some(true); }
+        self.settings_commit_typing();
         self.fm.settings_write_failed = false;
         if let Some(p) = self.settings_page.as_mut() { p.begin_save(); }
         // each draft's act is handled at once: a script's save reads its own editor
@@ -363,11 +386,23 @@ impl Shell {
     /// Whether the Save went through. `show`: a failure brings Settings back (not after a wait,
     /// when the user may have moved on).
     fn settings_saved_state(&mut self, cx: &mut Cx<'_, Msg>, show: bool) -> Option<bool> {
+        let verdict = self.settings_verdict();
+        if verdict == Some(false) && show && self.view != RailItem::Settings { self.set_view(cx, RailItem::Settings); }
+        verdict
+    }
+
+    /// [`settings_saved_state`](Self::settings_saved_state) without the window: Some(true)
+    /// saved, Some(false) something stays unsaved or failed (the status says so), None writes
+    /// are still running.
+    pub(super) fn settings_verdict(&mut self) -> Option<bool> {
         let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
         if self.fm.settings_write_failed || kept {
-            self.status = if kept { "Some settings could not be saved. Your text is still there." }
-                else { "Some settings could not be saved on the server. Check them in Settings." }.as_warning();
-            if show && self.view != RailItem::Settings { self.set_view(cx, RailItem::Settings); }
+            // the server's own refusal ("Not saved: …") says more than a summary: it stays
+            let refused = self.fm.settings_write_failed && self.status.kind() == super::status::StatusKind::Error;
+            if !refused {
+                self.status = if kept { "Some settings could not be saved. Your text is still there." }
+                    else { "Some settings could not be saved on the server. Check them in Settings." }.as_warning();
+            }
             return Some(false);
         }
         if self.fm.settings_writes > 0 { return None; }
@@ -380,11 +415,7 @@ impl Shell {
     /// A Settings write ended: when the last one ends, a leave or account change waiting on a
     /// Save goes on (or stays, when something failed).
     pub(super) fn settings_write_done(&mut self, cx: &mut Cx<'_, Msg>, ok: bool) {
-        self.fm.settings_writes = self.fm.settings_writes.saturating_sub(1);
-        if !ok { self.fm.settings_write_failed = true; }
-        if self.fm.settings_writes > 0 { return; }
-        let Some(after) = self.fm.settings_after.take() else { return };
-        let saved = self.settings_saved_state(cx, false) == Some(true);
+        let Some((after, saved)) = self.settings_write_ended(ok) else { return };
         match after {
             super::folder_menu::AfterSave::Leave(then) => {
                 if saved { self.settings_continue(cx, then); }
@@ -393,6 +424,23 @@ impl Shell {
             super::folder_menu::AfterSave::Account => self.editor_save_done(cx, super::folder_menu::EditorKind::Settings, saved),
         }
         cx.request_redraw_all();
+    }
+
+    /// The bookkeeping of [`settings_write_done`](Self::settings_write_done): when the last write
+    /// ended and a leave or account change waits on it, what waited and whether all was saved.
+    pub(super) fn settings_write_ended(&mut self, ok: bool) -> Option<(super::folder_menu::AfterSave, bool)> {
+        self.fm.settings_writes = self.fm.settings_writes.saturating_sub(1);
+        if !ok { self.fm.settings_write_failed = true; }
+        if self.fm.settings_writes > 0 { return None; }
+        let after = self.fm.settings_after.take()?;
+        // a leave goes on only from Settings: elsewhere, the user has moved on
+        if let super::folder_menu::AfterSave::Leave(then) = after {
+            if self.view != RailItem::Settings {
+                if then == SettingsLeave::Quit { self.settings_quit_stays(); }
+                return None;
+            }
+        }
+        Some((after, self.settings_verdict() == Some(true)))
     }
 
     fn settings_continue(&mut self, cx: &mut Cx<'_, Msg>, then: SettingsLeave) {
@@ -421,6 +469,11 @@ impl Shell {
     /// Flush the fields before changing views. The destination shows the notice after clearing
     /// its old status and doing its initial setup.
     pub(super) fn leave_settings_notice(&mut self) -> Option<Status> {
+        // a leave waiting on Save's writes is the user's no more: they went elsewhere themselves
+        if let Some(super::folder_menu::AfterSave::Leave(then)) = self.fm.settings_after {
+            self.fm.settings_after = None;
+            if then == SettingsLeave::Quit { self.settings_quit_stays(); }
+        }
         let p = self.settings_page.as_mut()?;
         let mut acts = p.take_deferred();
         acts.push(p.flush());
@@ -429,6 +482,17 @@ impl Shell {
         acts.extend(p.take_deferred());
         if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         p.forget_typed_secrets();
+        let notice = self.settings_plain_acts(acts);
+        self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
+        // the admin key may have been entered or removed (Settings > Security): the rail's
+        // Admin follows it
+        self.admin_recheck();
+        notice
+    }
+
+    /// The acts a flush of typed text gives, handled where no window context is at hand: server
+    /// rows are written, a note is returned for the status line.
+    fn settings_plain_acts(&mut self, acts: Vec<Act>) -> Option<Status> {
         let mut notice = None;
         for a in acts {
             match a {
@@ -442,10 +506,6 @@ impl Shell {
                 _ => {}
             }
         }
-        self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
-        // the admin key may have been entered or removed (Settings > Security): the rail's
-        // Admin follows it
-        self.admin_recheck();
         notice
     }
 
@@ -555,17 +615,8 @@ impl Shell {
         // script, so a later one must not reach the server first
         let parts = sp::server_parts(&tab);
         self.settings_write_started();
-        // the write is counted done when this goes, even if the job panics
-        struct WriteEnds { ok: bool }
-        impl Drop for WriteEnds {
-            fn drop(&mut self) { let ok = self.ok; post::hop(move |sh, cx| sh.settings_write_done(cx, ok)); }
-        }
-        let mut ends = WriteEnds { ok: false };
-        server_queue(Box::new(move || {
-            let r = job(&c, &srv);
-            // what the server has now
-            load_parts(&parts, &c, &srv);
-            ends.ok = r.is_ok();
+        let ends = WriteEnds::reporting(|ok| { post::hop(move |sh, cx| sh.settings_write_done(cx, ok)); });
+        queue_settings_write(job, c.clone(), srv, parts, ends, move |r| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { sh.fm.settings_write_failed = true; }
                 if !sh.is_live(&c) {
@@ -594,7 +645,7 @@ impl Shell {
                 }
                 cx.request_redraw_all();
             });
-        }));
+        });
     }
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
@@ -1154,6 +1205,9 @@ impl Shell {
     }
 
     pub(super) fn request_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        // the shown account's unsaved edits are asked about first (Save, Discard or Cancel),
+        // never dropped by a removal that is then cancelled
+        if !self.removal_keeps_settings(login) && !self.guard_editor_change(cx, dock::AccountChange::Remove(login.clone())) { return; }
         if !self.prepare_account_change(cx) { return; }
         match crate::recovery::unsent_count(&login.key) {
             Ok(0) => self.remove_login_confirmed(cx, login),
@@ -1166,9 +1220,10 @@ impl Shell {
     }
 
     pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
-        // removing an account that is not the one shown leaves Settings and its drafts alone
-        let keep = self.removal_keeps_settings(login);
-        let Some(gen) = self.begin_account_transition_keeping(cx, "Checking for pending settings changes…".into(), keep) else { return; };
+        // the account stays until the removal finishes (the question about pending synced
+        // settings can still cancel it): Settings and its edits are left alone here. Removing
+        // the shown account ends in `sign_out`, which drops them after its own question.
+        let Some(gen) = self.begin_account_transition_keeping(cx, "Checking for pending settings changes…".into(), true) else { return; };
         let login = login.clone();
         std::thread::spawn(move || {
             let count = crate::settings_sync::flush_before_removal(&login.key, Duration::from_secs(5));
@@ -1410,6 +1465,8 @@ impl Shell {
                 let q = page.find.text().to_string();
                 page.search(&q);
                 self.settings_server_load();
+                // a field the search took the page from: its write and any "was not saved" go now
+                self.settings_run_deferred(cx);
                 cx.request_redraw_all();
                 return true;
             }
@@ -1424,6 +1481,7 @@ impl Shell {
                         page.find_focus = false;
                         if !page.enter_search_result() { let _ = page.key(&KeyName::Tab, Mods::default(), None); }
                         self.settings_server_load();
+                        self.settings_run_deferred(cx);
                     }
                     Some(KeyName::Escape) => page.find_focus = false,
                     _ => return false,
@@ -1523,6 +1581,13 @@ impl Shell {
         if act == Act::Unused { return false; }
         self.settings_act(cx, act);
         true
+    }
+
+    /// What the page did without the window hearing it (a search or a page change flushed a
+    /// field: its server write, the note that a refused text was not saved) is handled now.
+    fn settings_run_deferred(&mut self, cx: &mut Cx<'_, Msg>) {
+        let acts = self.settings_page.as_mut().map(|p| p.take_deferred()).unwrap_or_default();
+        for a in acts { self.settings_act(cx, a); }
     }
 
     /// The text rows' drag past a row's ends scrolls its text on this timer.
@@ -1721,7 +1786,9 @@ impl Shell {
             "search" => {
                 page.find.field_mut().set_text(arg);
                 page.search(arg);
-                let page = { self.settings_server_load(); self.settings_page.as_mut().unwrap() };
+                self.settings_server_load();
+                self.settings_run_deferred(cx);
+                let Some(page) = self.settings_page.as_mut() else { return "error the settings view closed".into() };
                 let shown: Vec<String> = page.shown().iter().map(|&i| page.tabs[i].id.clone()).collect();
                 format!("tab {} shown {}", page.tab_id(), shown.join(" "))
             }
@@ -1730,6 +1797,35 @@ impl Shell {
         cx.request_redraw_all();
         out
     }
+}
+
+/// Reports a Settings write as done when it goes: with the job's own outcome once the job ran
+/// ([`answered`](Self::answered)), as failed when it never finished (a panicking job). The job's
+/// closure owns it, so the report comes after the job and never before.
+pub(super) struct WriteEnds { ok: bool, report: Option<Box<dyn FnOnce(bool) + Send>> }
+
+impl WriteEnds {
+    pub(super) fn reporting(report: impl FnOnce(bool) + Send + 'static) -> WriteEnds { WriteEnds { ok: false, report: Some(Box::new(report)) } }
+    fn answered(&mut self, ok: bool) { self.ok = ok; }
+}
+
+impl Drop for WriteEnds {
+    fn drop(&mut self) { if let Some(report) = self.report.take() { report(self.ok); } }
+}
+
+/// A Settings server write on the write queue: the job, then the page's server `parts` read
+/// again (what the server has now); `then` gets the job's result, and `ends` reports it done.
+pub(super) fn queue_settings_write(
+    job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>,
+    c: Arc<jmap::Client>, srv: crate::server_settings::Shared, parts: Vec<&'static str>, mut ends: WriteEnds,
+    then: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    server_queue(Box::new(move || {
+        let r = job(&c, &srv);
+        load_parts(&parts, &c, &srv);
+        ends.answered(r.is_ok());
+        then(r);
+    }));
 }
 
 /// Runs server writes one at a time, in the order they were made, on one worker.
@@ -1791,6 +1887,123 @@ mod tests {
         let notice = shell.leave_settings_notice().expect("the refused value is reported");
         assert_eq!(notice.text(), "Trash retention (days) was not saved: Enter a whole number of days, or leave it empty.");
         assert!(shell.leave_settings_notice().is_none(), "the notice is consumed once");
+    }
+
+    /// A shell in Settings on Rules & auto-reply, the reply read into the server cache.
+    fn shell_on_the_reply() -> super::Shell {
+        use super::*;
+        let mut shell = Shell::new(true);
+        shell.session = Session::Demo { account: 0 };
+        let srv = crate::server_settings::demo_identities();
+        {
+            let mut k = srv.lock().unwrap();
+            // a live account's cache (the demo's shows no reply)
+            (k.demo, k.account, k.vac_account) = (false, "demo".into(), "demo".into());
+            k.vacation = Some(json!({"isEnabled": false, "subject": "Away", "textBody": "Back soon", "htmlBody": null, "fromDate": null, "toDate": null}));
+        }
+        shell.srv = srv.clone();
+        let mut page = sp::Page::new(false, settings::Account::default());
+        page.login = Some(shell.rec_account());
+        page.srv = Some(srv);
+        assert!(page.open_id(settings::page::RULES));
+        page.server_ready = true;
+        page.load();
+        shell.settings_page = Some(page);
+        shell.view = RailItem::Settings;
+        shell
+    }
+
+    #[test]
+    fn a_message_put_in_the_reply_by_done_asks_before_leaving() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let mut shell = shell_on_the_reply();
+        let page = shell.settings_page.as_mut().unwrap();
+        let i = page.rows.iter().position(|r| r.key == "server.vacation.textBody").expect("the message editor");
+        page.open_lines(i);
+        // ime: a test fixture; the editor reports its caret through `page_ime_rect` (lines_area)
+        page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("Back on Monday");
+        // Done: the text goes into the reply's section, whose own Save sends it
+        let Act::Server(key, value) = page.close_lines(true) else { panic!("Done hands the text on") };
+        shell.settings_server_edit(&key, value);
+        assert!(shell.settings_page.as_ref().unwrap().lines.is_none());
+        assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "the unsent message asks");
+        assert!(matches!(shell.fm.ask, Some(super::super::folder_menu::Ask::SaveEditor(super::super::folder_menu::EditorKind::Settings))));
+        // Discard drops it: leaving then goes on
+        shell.fm.ask = None;
+        shell.fm.settings_leave = None;
+        shell.drop_settings_drafts();
+        assert!(shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false));
+        assert_eq!(shell.srv.lock().unwrap().vacation.as_ref().unwrap()["textBody"], "Back soon");
+    }
+
+    #[test]
+    fn one_ai_field_still_being_typed_in_asks_before_leaving_or_quitting() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let typed = || {
+            let mut shell = Shell::new(true);
+            shell.session = Session::Demo { account: 0 };
+            let mut page = sp::Page::new(true, settings::Account::default());
+            page.login = Some(shell.rec_account());
+            page.ai_form = Some(crate::assistant::config::Settings::from(crate::assistant::config::Slots {
+                openai_model: "draft-model".into(), ..Default::default()
+            }));
+            page.ai_saved = page.ai_form.clone();
+            assert!(page.open_id(settings::page::AI));
+            let id = page.row_by_key("ai", "ai.c.openai.name").expect("the connection's name") as u32;
+            let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
+                Rect::new(0.0, 0.0, 1280.0, 800.0), true);
+            assert!(page.form.focus_row(id));
+            page.key(&KeyName::Char('W'), Mods::default(), Some("Work"));
+            // the keyboard is still in the field: nothing is in the AI form yet
+            assert!(!page.ai_dirty());
+            shell.settings_page = Some(page);
+            shell.view = RailItem::Settings;
+            shell
+        };
+        let mut shell = typed();
+        assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "the typed name asks");
+        assert!(matches!(shell.fm.ask, Some(super::super::folder_menu::Ask::SaveEditor(_))));
+        assert!(shell.settings_page.as_ref().unwrap().ai_dirty(), "the name is in the form, still unsaved");
+        let mut quitting = typed();
+        assert!(quitting.settings_quit_asks(), "the user's quit asks too");
+        assert!(quitting.settings_page.as_ref().unwrap().ai_dirty());
+    }
+
+    #[test]
+    fn a_search_that_leaves_a_typed_field_runs_its_write_and_note_at_once() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        // the reply's subject typed, the keyboard still in it, then a search for another page
+        let mut shell = shell_on_the_reply();
+        let page = shell.settings_page.as_mut().unwrap();
+        let id = page.row_by_key(settings::page::RULES, "server.vacation.subject").expect("the subject") as u32;
+        let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
+            Rect::new(0.0, 0.0, 1280.0, 1600.0), true);
+        assert!(page.form.focus_row(id));
+        page.key(&KeyName::Char('B'), Mods::default(), Some("Back Monday"));
+        page.search("appearance");
+        assert_ne!(page.tab_id(), settings::page::RULES, "the search took the page away");
+        // the page keeps what it did for the window: the search's handler must run it now
+        let acts = page.take_deferred();
+        assert!(matches!(acts.as_slice(), [Act::Server(key, _)] if key == "server.vacation.subject"), "{acts:?}");
+        assert!(shell.settings_plain_acts(acts).is_none());
+        assert!(crate::server_settings::unsaved(&shell.srv), "the subject reached the reply's section");
+        // both search routes of the view (typing, and Enter / Tab / Down into the results) and
+        // the automation's search run it, rather than leaving it for the next click
+        let view = include_str!("settings_view.rs");
+        let event = view.split("fn settings_event").nth(1).unwrap().split("fn settings_text_timer").next().unwrap();
+        let typed = event.split("FieldOutcome::Edited").nth(1).unwrap().split("return true;").next().unwrap();
+        assert!(typed.contains("page.search(&q)") && typed.contains("self.settings_run_deferred(cx)"), "{typed}");
+        let entered = event.split("KeyName::Enter) if !k.mods.shift").nth(1).unwrap().split("Some(KeyName::Escape)").next().unwrap();
+        assert!(entered.contains("enter_search_result") && entered.contains("self.settings_run_deferred(cx)"), "{entered}");
+        let command = view.split("\"search\" => {").nth(1).unwrap().split('}').next().unwrap();
+        assert!(command.contains("self.settings_run_deferred(cx)"), "{command}");
     }
 
     #[test]
@@ -1855,6 +2068,137 @@ mod tests {
         assert!(!page.dropdown_open());
         assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open()));
     }
+    /// A client of a fake server: Identity/set answers `set`, everything else `{}`.
+    fn identity_server(set: serde_json::Value) -> std::sync::Arc<crate::jmap::Client> {
+        std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"], move |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    let m = c[0].as_str().unwrap_or("");
+                    serde_json::json!([m, if m == "Identity/set" { set.clone() } else { serde_json::json!({}) }, c[2]])
+                }).collect())
+            }))
+    }
+
+    #[test]
+    fn a_settings_write_is_reported_done_only_after_its_job_with_its_own_result() {
+        use std::time::Duration;
+        for result in [Ok(()), Err("refused".to_string())] {
+            let (gate_tx, gate) = std::sync::mpsc::channel::<()>();
+            let (tx, done) = std::sync::mpsc::channel();
+            let want = result.is_ok();
+            let job: Box<dyn FnOnce(&crate::jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send> =
+                Box::new(move |_, _| { let _ = gate.recv_timeout(Duration::from_secs(5)); result });
+            super::queue_settings_write(job, identity_server(serde_json::json!({})), Default::default(), vec![],
+                super::WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), |_| {});
+            // the job is still running: nothing is reported yet (the guard once went with the queueing)
+            assert!(done.recv_timeout(Duration::from_millis(200)).is_err(), "reported before the job ran");
+            gate_tx.send(()).unwrap();
+            assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(want), "the job's own outcome");
+        }
+    }
+
+    #[test]
+    fn the_dialog_s_save_of_an_address_waits_for_the_server_then_goes_on_or_stays() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        for (answer, saved) in [(json!({"updated": {"i2": null}}), true),
+            (json!({"notUpdated": {"i2": {"type": "invalidProperties", "description": "Name too long"}}}), false)] {
+            let client = identity_server(answer);
+            let mut shell = shell_on_the_reply();
+            let srv = shell.srv.clone();
+            srv.lock().unwrap().owner = client.state_key();
+            crate::server_settings::button("server.ident.edit:i2", &srv);
+            crate::server_settings::edit("server.ident.f.name", &json!("Robin (desk)"), &srv);
+            assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "the typed address asks");
+            // Save: the run reaches the address section and presses its own Save
+            let page = shell.settings_page.as_mut().unwrap();
+            page.begin_save();
+            let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the section's Save") };
+            assert_eq!(key, "server.ident.save");
+            let job = crate::server_settings::button(&key, &srv).expect("the address write");
+            shell.settings_write_started();
+            let page = shell.settings_page.as_mut().unwrap();
+            assert_eq!(page.save_next_draft(), None);
+            page.end_save();
+            assert_eq!(shell.settings_verdict(), None, "it waits for the write");
+            shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
+            // the write, on the queue, against the fake server
+            let (tx, done) = std::sync::mpsc::channel();
+            queue_settings_write(job, client, srv.clone(), vec![], WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), |_| {});
+            let ok = done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(ok, saved);
+            let (after, went) = shell.settings_write_ended(ok).expect("the leave was waiting");
+            assert_eq!(after, AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
+            assert_eq!(went, saved, "goes on only when the server took it");
+            let k = srv.lock().unwrap();
+            if saved { assert!(k.id_form.is_none(), "a saved form closes"); }
+            else { assert!(k.id_form.as_ref().is_some_and(|f| f.error.contains("Name too long")), "the form stays with the server's reason"); }
+        }
+    }
+
+    #[test]
+    fn the_dialog_s_save_of_a_refused_address_fails_with_its_reason_on_its_page() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        let mut shell = shell_on_the_reply();
+        let srv = shell.srv.clone();
+        crate::server_settings::button("server.ident.edit:i2", &srv);
+        crate::server_settings::edit("server.ident.f.bcc", &json!("nope"), &srv);
+        assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false));
+        let page = shell.settings_page.as_mut().unwrap();
+        page.begin_save();
+        let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the section's Save") };
+        let job = crate::server_settings::button(&key, &srv).expect("the refusal");
+        shell.settings_write_started();
+        let page = shell.settings_page.as_mut().unwrap();
+        assert_eq!(page.save_next_draft(), None);
+        page.end_save();
+        assert_eq!(page.tab_id(), settings::page::ADDRESSES, "the Save stops on the form's page");
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
+        let (tx, done) = std::sync::mpsc::channel();
+        let (rtx, result) = std::sync::mpsc::channel();
+        queue_settings_write(job, identity_server(json!({})), srv.clone(), vec![],
+            WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), move |r| { let _ = rtx.send(r); });
+        let reason = srv.lock().unwrap().id_form.as_ref().unwrap().error.clone();
+        assert!(!reason.is_empty());
+        assert_eq!(result.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Err(reason), "the form's own reason, not Saved.");
+        let ok = done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(!ok, "counted as a failed write");
+        let (_, went) = shell.settings_write_ended(ok).expect("the leave was waiting");
+        assert!(!went, "the leave does not go on");
+    }
+
+    #[test]
+    fn a_leave_waiting_on_save_is_dropped_once_the_user_leaves_settings() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        // left before the write ended: the leave is cleared
+        let mut shell = shell_on_the_reply();
+        shell.settings_write_started();
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+        shell.leave_settings();
+        shell.view = RailItem::Mail;
+        assert_eq!(shell.fm.settings_after, None, "leaving clears it");
+        assert_eq!(shell.settings_write_ended(true), None, "nothing goes on");
+        // elsewhere by another way (no leave hook): the write's end does not act on it
+        let mut shell = shell_on_the_reply();
+        shell.settings_write_started();
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+        shell.view = RailItem::Mail;
+        assert_eq!(shell.settings_write_ended(true), None, "not from another view");
+        // still in Settings: it goes on; an account change waiting is not the leave's to drop
+        let mut shell = shell_on_the_reply();
+        shell.settings_write_started();
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+        assert_eq!(shell.settings_write_ended(true), Some((AfterSave::Leave(SettingsLeave::Quit), true)));
+        shell.fm.settings_after = Some(AfterSave::Account);
+        shell.leave_settings();
+        assert_eq!(shell.fm.settings_after, Some(AfterSave::Account));
+    }
+
     #[test]
     fn the_write_queue_survives_a_panicking_job_and_keeps_its_order() {
         let (tx, rx) = std::sync::mpsc::channel();

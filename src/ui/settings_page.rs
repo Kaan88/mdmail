@@ -191,7 +191,8 @@ fn unify(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A save of every draft in progress: the page and search to come back to, the drafts left.
-struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines> }
+/// `forms`: the server sections whose Save this run has already asked for.
+struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str> }
 
 /// What Settings holds that is not saved: multi-line drafts and the AI page's form (with the
 /// form as it was read). In memory only, and only for the account it was typed for.
@@ -759,12 +760,15 @@ impl Page {
     /// The AI form was saved: it is the new baseline.
     pub(super) fn ai_was_saved(&mut self) { self.ai_saved = self.ai_form.clone(); }
 
-    /// Typing that leaving Settings would lose: a changed editor, a draft put aside, the AI form.
-    /// A script being saved is not counted (its save is on its way).
+    /// Typing that leaving Settings would lose: a changed editor, a draft put aside, the AI form,
+    /// and a server section its own Save has not sent (the out-of-office message, the address
+    /// form: an editor's Done puts its text there). A script or a form being saved is not
+    /// counted (its save is on its way).
     pub fn has_unsaved(&self) -> bool {
         self.lines.as_ref().is_some_and(|l| l.dirty() && l.saving.is_none())
             || self.drafts.iter().any(|d| d.saving.is_none())
             || self.ai_dirty()
+            || self.srv.as_ref().is_some_and(crate::server_settings::unsaved)
     }
 
     /// Discards every unsaved edit (the asked Discard, or an account change).
@@ -773,6 +777,7 @@ impl Page {
         self.forget_ai_form();
         if self.lines.as_ref().is_some_and(|l| l.saving.is_none()) { self.lines = None; }
         self.drafts.retain(|d| d.saving.is_some());
+        if let Some(cache) = &self.srv { crate::server_settings::discard_unsaved(cache); }
         self.load();
     }
 
@@ -786,7 +791,7 @@ impl Page {
         let (saving, queue): (Vec<Lines>, Vec<Lines>) = std::mem::take(&mut self.drafts).into_iter()
             .filter(|d| d.login == login).partition(|d| d.saving.is_some());
         self.drafts = saving;
-        self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue });
+        self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![] });
         if !self.query.is_empty() {
             self.query.clear();
             self.shown = (0..self.tabs.len()).collect();
@@ -794,11 +799,13 @@ impl Page {
     }
 
     /// Saves the next draft: its act, for the window to handle now. None when all are done.
-    /// A draft whose save is refused stays, with its text.
+    /// A draft whose save is refused stays, with its text. After the drafts (an editor's Done
+    /// may have put its text into one), each server section with unsent typing is saved by its
+    /// own Save button, on its page.
     pub fn save_next_draft(&mut self) -> Option<Act> {
         // the one before: kept when refused (still changed) or saving
         self.stash_lines();
-        let d = self.save_run.as_mut()?.queue.pop()?;
+        let Some(d) = self.save_run.as_mut()?.queue.pop() else { return self.save_next_form() };
         if !self.open_id(&d.tab) {
             let said = format!("{}: its page is not available, so it was not saved.", d.label);
             self.drafts.push(d);
@@ -813,11 +820,37 @@ impl Page {
         Some(self.close_lines(true))
     }
 
-    /// Saving is over: back to the page and the search shown before.
+    /// The next server section to save ([`save_next_draft`](Self::save_next_draft)): its page is
+    /// opened and its Save pressed, once per run. A refusal (a wrong address) is shown on the
+    /// form, which then still counts as unsaved.
+    fn save_next_form(&mut self) -> Option<Act> {
+        let cache = self.srv.clone()?;
+        let done = &self.save_run.as_ref()?.forms;
+        let form = crate::server_settings::unsaved_forms(&cache).into_iter().find(|f| !done.contains(&f.save))?;
+        self.save_run.as_mut()?.forms.push(form.save);
+        if !self.open_id(form.page) {
+            return Some(Act::Say(format!("{}: its page is not available, so it was not saved.", form.label)));
+        }
+        // `open` may have reopened a draft: it goes back aside
+        self.stash_lines();
+        // the section was typed against what the cache holds; its save checks the account itself
+        self.server_ready = true;
+        Some(Act::Button(form.save.into()))
+    }
+
+    /// Saving is over: back to the page and the search shown before, unless a server section
+    /// pressed in this run is still unsaved (its check refused it): its page stays, with the
+    /// reason on its form.
     pub fn end_save(&mut self) {
         self.stash_lines();
         let Some(run) = self.save_run.take() else { return };
         self.drafts.extend(run.queue);
+        let stuck = self.srv.as_ref().and_then(|c| crate::server_settings::unsaved_forms(c).into_iter().find(|f| run.forms.contains(&f.save)));
+        if let Some(form) = stuck {
+            self.open_id(form.page);
+            self.load();
+            return;
+        }
         if !run.query.is_empty() { self.search(&run.query); }
         self.open_id(&run.back);
         if self.tab_id() == run.back { self.server_ready = run.ready; }
@@ -3019,6 +3052,65 @@ mod tests {
         let act = p.save_next_draft().expect("the draft's save");
         assert!(matches!(&act, Act::Server(key, _) if key == "server.ident.f.sig"), "{act:?}");
         assert!(p.save_next_draft().is_none());
+        p.end_save();
+        assert_eq!(p.tab_id(), crate::settings::page::GENERAL, "back on the page shown");
+        assert!(!p.has_unsaved());
+    }
+
+    /// A page with the out-of-office reply and the addresses in its server cache, as a live page
+    /// has them once read.
+    pub(crate) fn page_with_server_forms() -> Page {
+        let mut p = Page::new(false, settings::Account::default());
+        let srv = crate::server_settings::demo_identities();
+        {
+            let mut k = srv.lock().unwrap();
+            // a live account's cache (the demo's shows no reply)
+            (k.demo, k.account, k.vac_account) = (false, "demo".into(), "demo".into());
+            k.vacation = Some(json!({"isEnabled": false, "subject": "Away", "textBody": "Back soon", "htmlBody": null, "fromDate": null, "toDate": null}));
+        }
+        p.srv = Some(srv);
+        p
+    }
+
+    #[test]
+    fn the_save_presses_each_server_section_s_own_save_after_the_drafts() {
+        let mut p = page_with_server_forms();
+        let srv = p.srv.clone().unwrap();
+        assert!(!p.has_unsaved());
+        // the message's editor: its Done only puts the text into the reply's section
+        assert!(p.open_id(crate::settings::page::RULES));
+        p.server_ready = true;
+        p.load();
+        let i = p.rows.iter().position(|r| r.key == "server.vacation.textBody").expect("the message editor");
+        p.open_lines(i);
+        p.lines.as_mut().unwrap().area = TextArea::with_text("Back on Monday");
+        let Act::Server(key, value) = p.close_lines(true) else { panic!("Done hands the text on") };
+        assert!(crate::server_settings::edit(&key, &value, &srv).is_none(), "nothing is sent by Done");
+        p.load();
+        assert!(p.lines.is_none());
+        assert!(p.has_unsaved(), "the message is not on the server yet");
+        // and an address typed into
+        crate::server_settings::button("server.ident.edit:i2", &srv);
+        crate::server_settings::edit("server.ident.f.name", &json!("Robin (desk)"), &srv);
+        // Save from another page: each section's page opens and its Save is pressed, once
+        assert!(p.open_id(crate::settings::page::GENERAL));
+        p.begin_save();
+        assert_eq!(p.save_next_draft(), Some(Act::Button("server.vacation.saveMessage".into())));
+        assert_eq!(p.tab_id(), crate::settings::page::RULES);
+        assert!(!p.waits_for_key("server.vacation.saveMessage"));
+        assert_eq!(p.save_next_draft(), Some(Act::Button("server.ident.save".into())));
+        assert_eq!(p.tab_id(), crate::settings::page::ADDRESSES);
+        assert!(!p.waits_for_key("server.ident.save"), "the form's own data is in the cache");
+        assert_eq!(p.save_next_draft(), None, "a Save the window could not send is not pressed again");
+        // neither Save was sent (the window does that): the first section still unsaved stays shown
+        p.end_save();
+        assert_eq!(p.tab_id(), crate::settings::page::RULES, "a section still unsaved keeps its page");
+        // both sent (the window presses each Save): a Save from another page ends back there
+        assert!(crate::server_settings::button("server.vacation.saveMessage", &srv).is_some());
+        assert!(crate::server_settings::button("server.ident.save", &srv).is_some());
+        assert!(p.open_id(crate::settings::page::GENERAL));
+        p.begin_save();
+        assert_eq!(p.save_next_draft(), None);
         p.end_save();
         assert_eq!(p.tab_id(), crate::settings::page::GENERAL, "back on the page shown");
         assert!(!p.has_unsaved());
