@@ -30,6 +30,14 @@ pub(crate) const SECTIONS: &[(&str, &str)] = &[
 
 pub(super) static FILES: Mutex<()> = Mutex::new(());
 
+/// The AI connections, one record per connection (keyed by the digest of its id), with
+/// tombstones for removed ones.
+pub(super) const CONNECTION_ITEMS: &str = "assistant/connectionItems";
+const CONNECTION_ITEMS_NAME: &str = "connectionItems";
+/// The whole list as one record: what builds before `CONNECTION_ITEMS` read and write. This build
+/// writes it from the items (so it never lags them) and turns an older build's write into items.
+pub(super) const CONNECTIONS: &str = "assistant/connections";
+
 const PROVIDER_EXCLUDED: &[&str] = &["claudePath", "openaiKey", "anthropicKey"];
 const SCOPED: &[&str] = &[
     "preferredIdentityIds",
@@ -636,6 +644,46 @@ impl Snapshot {
         }
     }
 
+    fn syncs_connections(&self) -> bool {
+        self.blocks.contains_key(CONNECTION_ITEMS)
+    }
+
+    /// Before this device's edits are merged: an older build's write of the whole list becomes
+    /// per-connection records, and a document without them gets them from the list.
+    pub(super) fn reconcile_connections(&self, items: &mut Blocks<Record>) {
+        if self.syncs_connections() {
+            reconcile_connections(items);
+        }
+    }
+
+    /// After the merge: the whole list for older builds, from the merged per-connection records.
+    pub(super) fn publish_connections(&self, items: &mut Blocks<Record>) {
+        if self.syncs_connections() {
+            publish_connections(items);
+        }
+    }
+
+    /// The first sync of a profile an older build synced: its whole-list baseline becomes the
+    /// per-connection one, so connections not edited since are not sent as edits. A list changed
+    /// since that sync counts as edited in full, as the older build would have sent it.
+    pub(super) fn carry_connection_baseline(&self, applied: &mut Blocks<String>) {
+        let Some(block) = self.blocks.get(CONNECTION_ITEMS) else {
+            return;
+        };
+        if applied.contains_key(CONNECTION_ITEMS) {
+            return;
+        }
+        let Some(whole) = applied.get(CONNECTIONS) else {
+            return;
+        };
+        let items = if *whole == hashes(&Shape::Value, &block.value) {
+            hashes(&Shape::Set, &block.value)
+        } else {
+            BTreeMap::new()
+        };
+        applied.insert(CONNECTION_ITEMS.into(), items);
+    }
+
     pub(super) fn read(client: &Client) -> Result<Self, String> {
         let prefs = Settings::load();
         let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
@@ -670,13 +718,19 @@ impl Snapshot {
                 .into_iter()
                 .filter(|key| !PROVIDER_EXCLUDED.contains(key))
             {
+                // The connections sync one record per connection; `assistant/connections` is
+                // written from them for older builds (see `publish_connections`).
+                let (name, shape) = match key {
+                    "connections" => (CONNECTION_ITEMS_NAME, Shape::Set),
+                    _ => (key, Shape::Value),
+                };
                 add(
                     &mut blocks,
                     &prefs,
                     "assistant",
-                    key,
+                    name,
                     Source::Assistant(key.into()),
-                    Shape::Value,
+                    shape,
                     assistant[key].clone(),
                 );
             }
@@ -1036,6 +1090,13 @@ impl Snapshot {
                 );
             }
             let section = if desktop { "preferences" } else { "assistant" };
+            if field == "connections" {
+                // `value` is the list as applied, by id (see `config::connections_by_id`). The
+                // whole-list baseline is kept too, for an older build of this profile.
+                applied.insert(CONNECTION_ITEMS.into(), hashes(&Shape::Set, &value));
+                applied.insert(CONNECTIONS.into(), hashes(&Shape::Value, &value));
+                continue;
+            }
             applied.insert(format!("{section}/{field}"), hashes(&Shape::Value, &value));
         }
         Ok((applied, changed))
@@ -1082,6 +1143,74 @@ impl Snapshot {
         }
         imported
     }
+}
+
+fn live_connections(items: &Items) -> Values {
+    items
+        .iter()
+        .filter_map(|(id, record)| Some((id.clone(), record.value.clone()?)))
+        .collect()
+}
+
+/// When the whole-list record is newer than every per-connection record, an older build wrote
+/// it (this build stamps it with the newest item's stamp), or the document has no items yet. It
+/// replaced a list equal to the items, so the items are the base of a three-way diff: each
+/// connection it changed, added or removed gets a record with its stamp. A connection edited on
+/// this device since is not in the document yet, so it is not reverted.
+fn reconcile_connections(items: &mut Blocks<Record>) {
+    let Some(whole) = items.get(CONNECTIONS).and_then(|block| block.get("")).cloned() else {
+        return;
+    };
+    let current = items.entry(CONNECTION_ITEMS.into()).or_default();
+    if current.values().any(|record| record.stamp >= whole.stamp) {
+        return;
+    }
+    let base = live_connections(current);
+    let written = split(&Shape::Set, whole.value.as_ref().unwrap_or(&Value::Null));
+    let changes: Items = base
+        .keys()
+        .chain(written.keys())
+        .filter(|id| base.get(*id) != written.get(*id))
+        .map(|id| {
+            (
+                id.clone(),
+                Record {
+                    stamp: whole.stamp.clone(),
+                    value: written.get(id).cloned(),
+                },
+            )
+        })
+        .collect();
+    super::merge_items(current, &changes);
+    if current.is_empty() {
+        items.remove(CONNECTION_ITEMS);
+    }
+}
+
+/// The whole-list record from the merged items: the document's order, then additions; stamped
+/// with the newest item's stamp (never older than the record it replaces), so an older build's
+/// next write is newer than every item and is recognised by `reconcile_connections`.
+fn publish_connections(items: &mut Blocks<Record>) {
+    let Some(current) = items.get(CONNECTION_ITEMS).filter(|block| !block.is_empty()) else {
+        return;
+    };
+    let previous = items.get(CONNECTIONS).and_then(|block| block.get(""));
+    let order = previous.and_then(|r| r.value.clone()).unwrap_or_default();
+    let value = assemble(&Shape::Set, current, &order);
+    let stamp = current
+        .values()
+        .map(|record| &record.stamp)
+        .chain(previous.map(|record| &record.stamp))
+        .max()
+        .cloned()
+        .unwrap_or_default();
+    items.entry(CONNECTIONS.into()).or_default().insert(
+        String::new(),
+        Record {
+            stamp,
+            value: Some(value),
+        },
+    );
 }
 
 fn hashes(shape: &Shape, value: &Value) -> BTreeMap<String, String> {
@@ -1404,4 +1533,287 @@ fn mcp_registry_projection_leaves_credentials_and_local_process_arguments_out() 
         mcp_list(&config),
         json!({"local":{"type":"stdio"},"remote":{"type":"http","url":"https://mcp.example.test/api"},"private":{}})
     );
+}
+
+#[cfg(test)]
+mod connection_merge_tests {
+    use super::*;
+    use crate::device_sync::{merge_items, Checkpoint, Stamp};
+
+    fn conn(id: &str, name: &str) -> Value {
+        json!({"id": id, "type": "openai", "name": name, "baseUrl": "https://ai.example.test/v1"})
+    }
+
+    fn names(list: &Value) -> Vec<(String, String)> {
+        let mut names: Vec<_> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap().into(), c["name"].as_str().unwrap().into()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn list(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(id, name)| ((*id).into(), (*name).into())).collect()
+    }
+
+    /// The whole list older builds read is the merged items, connection for connection.
+    fn array_matches_items(doc: &Blocks<Record>) {
+        let array = doc[CONNECTIONS][""].value.clone().unwrap();
+        assert_eq!(split(&Shape::Set, &array), live_connections(&doc[CONNECTION_ITEMS]));
+        let newest = doc[CONNECTION_ITEMS].values().map(|r| &r.stamp).max().unwrap();
+        assert!(doc[CONNECTIONS][""].stamp >= *newest, "never older than an item");
+    }
+
+    /// A device of this build: the steps of `worker::sync` for the connections, then the apply.
+    struct Device {
+        name: &'static str,
+        checkpoint: Checkpoint,
+        list: Value,
+    }
+
+    impl Device {
+        fn new(name: &'static str, list: Value) -> Device {
+            Device { name, checkpoint: Checkpoint::default(), list }
+        }
+
+        fn sync(&mut self, doc: &mut Blocks<Record>, time: i64) {
+            let stamp = Stamp(time, self.name.into());
+            let edits = self.checkpoint.edits(
+                CONNECTION_ITEMS,
+                &split(&Shape::Set, &self.list),
+                &stamp,
+                &value_digest,
+            );
+            reconcile_connections(doc);
+            merge_items(doc.entry(CONNECTION_ITEMS.into()).or_default(), &edits);
+            publish_connections(doc);
+            array_matches_items(doc);
+            let next = assemble(&Shape::Set, &doc[CONNECTION_ITEMS], &self.list);
+            let (list, applied) = config::connections_by_id(&self.list, &self.list, &next);
+            self.list = list;
+            self.checkpoint
+                .applied
+                .insert(CONNECTION_ITEMS.into(), hashes(&Shape::Set, &applied));
+            self.checkpoint.pending.remove(CONNECTION_ITEMS);
+        }
+
+        fn rename(&mut self, id: &str, name: &str) {
+            for c in self.list.as_array_mut().unwrap() {
+                if c["id"] == id {
+                    c["name"] = json!(name);
+                }
+            }
+        }
+
+        fn remove(&mut self, id: &str) {
+            self.list.as_array_mut().unwrap().retain(|c| c["id"] != id);
+        }
+    }
+
+    /// A build before `connectionItems`: the list is one record (`Shape::Value`).
+    struct OlderBuild {
+        checkpoint: Checkpoint,
+        list: Value,
+    }
+
+    impl OlderBuild {
+        fn sync(&mut self, doc: &mut Blocks<Record>, time: i64) {
+            let edits = self.checkpoint.edits(
+                CONNECTIONS,
+                &split(&Shape::Value, &self.list),
+                &Stamp(time, "older".into()),
+                &value_digest,
+            );
+            merge_items(doc.entry(CONNECTIONS.into()).or_default(), &edits);
+            self.list = assemble(&Shape::Value, &doc[CONNECTIONS], &self.list);
+            self.checkpoint
+                .applied
+                .insert(CONNECTIONS.into(), hashes(&Shape::Value, &self.list));
+            self.checkpoint.pending.remove(CONNECTIONS);
+        }
+    }
+
+    /// Two devices that synced `[ca, cb]` at times 10 and 11.
+    fn pair(doc: &mut Blocks<Record>) -> (Device, Device) {
+        let mut a = Device::new("a", json!([conn("ca", "A"), conn("cb", "B")]));
+        let mut b = Device::new("b", json!([]));
+        a.sync(doc, 10);
+        b.sync(doc, 11);
+        assert_eq!(names(&b.list), list(&[("ca", "A"), ("cb", "B")]));
+        (a, b)
+    }
+
+    #[test]
+    fn edits_of_different_connections_on_two_devices_both_survive() {
+        let mut doc = Blocks::new();
+        let (mut a, mut b) = pair(&mut doc);
+        a.rename("ca", "A on a");
+        b.rename("cb", "B on b");
+        a.sync(&mut doc, 20);
+        b.sync(&mut doc, 21);
+        a.sync(&mut doc, 22);
+        let both = list(&[("ca", "A on a"), ("cb", "B on b")]);
+        assert_eq!(names(&a.list), both);
+        assert_eq!(names(&b.list), both);
+        assert_eq!(names(doc[CONNECTIONS][""].value.as_ref().unwrap()), both);
+    }
+
+    #[test]
+    fn the_same_connection_edited_on_both_keeps_the_newer_edit() {
+        for a_first in [true, false] {
+            let mut doc = Blocks::new();
+            let (mut a, mut b) = pair(&mut doc);
+            a.rename("ca", "older");
+            b.rename("ca", "newer");
+            // the edit's stamp is its sync's, taken before the document is read
+            if a_first {
+                a.sync(&mut doc, 20);
+                b.sync(&mut doc, 30);
+            } else {
+                b.sync(&mut doc, 30);
+                a.sync(&mut doc, 20);
+            }
+            a.sync(&mut doc, 40);
+            assert_eq!(names(&a.list), list(&[("ca", "newer"), ("cb", "B")]), "{a_first}");
+            assert_eq!(names(&b.list), list(&[("ca", "newer"), ("cb", "B")]));
+        }
+    }
+
+    /// A removal and an edit of the same connection: the later one wins, by the rule of every
+    /// synced list (the removal is a tombstone record with its stamp). An edit made after the
+    /// removal keeps the connection; a removal made after the edit removes it.
+    #[test]
+    fn a_removal_and_an_edit_of_one_connection_keep_the_later_one() {
+        for removal_later in [true, false] {
+            let mut doc = Blocks::new();
+            let (mut a, mut b) = pair(&mut doc);
+            a.remove("ca");
+            b.rename("ca", "edited");
+            let (removed_at, edited_at) = if removal_later { (30, 20) } else { (20, 30) };
+            a.sync(&mut doc, removed_at);
+            b.sync(&mut doc, edited_at);
+            a.sync(&mut doc, 40);
+            b.sync(&mut doc, 41);
+            let expected = if removal_later {
+                list(&[("cb", "B")])
+            } else {
+                list(&[("ca", "edited"), ("cb", "B")])
+            };
+            assert_eq!(names(&a.list), expected, "{removal_later}");
+            assert_eq!(names(&b.list), expected, "{removal_later}");
+            let removed = live_connections(&doc[CONNECTION_ITEMS]).len() == 1;
+            assert_eq!(removed, removal_later);
+        }
+    }
+
+    #[test]
+    fn a_removal_reaches_every_device_and_does_not_come_back() {
+        let mut doc = Blocks::new();
+        let (mut a, mut b) = pair(&mut doc);
+        let mut c = Device::new("c", json!([]));
+        c.sync(&mut doc, 12);
+        let old_items = doc[CONNECTION_ITEMS].clone();
+        a.remove("cb");
+        a.sync(&mut doc, 20);
+        // b and c still hold cb, unchanged: it is removed there, not sent back
+        c.sync(&mut doc, 30);
+        b.sync(&mut doc, 31);
+        a.sync(&mut doc, 32);
+        c.sync(&mut doc, 33);
+        for device in [&a, &b, &c] {
+            assert_eq!(names(&device.list), list(&[("ca", "A")]), "{}", device.name);
+        }
+        let tombstone = &doc[CONNECTION_ITEMS][&item_id(&Shape::Set, &conn("cb", ""))];
+        assert_eq!(tombstone.value, None, "the removal stays as a tombstone");
+        // an old replica of the items cannot restore it
+        let mut items = doc[CONNECTION_ITEMS].clone();
+        merge_items(&mut items, &old_items);
+        assert_eq!(items, doc[CONNECTION_ITEMS]);
+        assert_eq!(names(doc[CONNECTIONS][""].value.as_ref().unwrap()), list(&[("ca", "A")]));
+    }
+
+    #[test]
+    fn an_older_builds_whole_list_write_is_merged_by_connection() {
+        let mut doc = Blocks::new();
+        let (mut a, _) = pair(&mut doc);
+        let mut older = OlderBuild { checkpoint: Checkpoint::default(), list: json!([]) };
+        older.sync(&mut doc, 12);
+        assert_eq!(names(&older.list), list(&[("ca", "A"), ("cb", "B")]), "it reads the list");
+        // a edits cb, offline; the older build then renames ca, adds cc and removes nothing
+        a.rename("cb", "B on a");
+        let mut edited = older.list.clone();
+        for c in edited.as_array_mut().unwrap() {
+            if c["id"] == "ca" {
+                c["name"] = json!("A on older");
+            }
+        }
+        edited.as_array_mut().unwrap().push(conn("cc", "C"));
+        older.list = edited;
+        older.sync(&mut doc, 30);
+        // a's edit is older than the older build's write, and still not reverted by it
+        a.sync(&mut doc, 20);
+        let all = list(&[("ca", "A on older"), ("cb", "B on a"), ("cc", "C")]);
+        assert_eq!(names(&a.list), all);
+        older.sync(&mut doc, 40);
+        assert_eq!(names(&older.list), all, "the older build gets every connection");
+        // the older build removes cc: the removal becomes a tombstone
+        older.list.as_array_mut().unwrap().retain(|c| c["id"] != "cc");
+        older.sync(&mut doc, 50);
+        a.sync(&mut doc, 51);
+        assert_eq!(names(&a.list), list(&[("ca", "A on older"), ("cb", "B on a")]));
+        let cc = &doc[CONNECTION_ITEMS][&item_id(&Shape::Set, &conn("cc", ""))];
+        assert_eq!((cc.value.as_ref(), cc.stamp.0), (None, 50));
+    }
+
+    #[test]
+    fn first_contact_seeds_the_items_from_the_list() {
+        let mut doc = Blocks::new();
+        let mut older = OlderBuild {
+            checkpoint: Checkpoint::default(),
+            list: json!([conn("ca", "A"), conn("cb", "B")]),
+        };
+        // an older build that synced an empty list before
+        older.checkpoint.applied.insert(CONNECTIONS.into(), BTreeMap::new());
+        older.sync(&mut doc, 5);
+        assert!(!doc.contains_key(CONNECTION_ITEMS));
+        let mut fresh = Device::new("fresh", json!([conn("ca", "A here"), conn("cz", "Z")]));
+        fresh.sync(&mut doc, 6);
+        // the established list wins on first contact; a connection only here is added
+        let seeded = &doc[CONNECTION_ITEMS];
+        assert_eq!(seeded[&item_id(&Shape::Set, &conn("cb", ""))].stamp, Stamp(5, "older".into()));
+        let all = list(&[("ca", "A"), ("cb", "B"), ("cz", "Z")]);
+        assert_eq!(names(&fresh.list), all);
+        older.sync(&mut doc, 7);
+        assert_eq!(names(&older.list), all);
+    }
+
+    #[test]
+    fn an_upgraded_profile_keeps_its_whole_list_baseline_per_connection() {
+        let value = json!([conn("ca", "A"), conn("cb", "B")]);
+        let snapshot = Snapshot {
+            blocks: BTreeMap::from([(
+                CONNECTION_ITEMS.into(),
+                Block {
+                    source: Source::Assistant("connections".into()),
+                    shape: Shape::Set,
+                    value: value.clone(),
+                },
+            )]),
+            values: Blocks::new(),
+        };
+        let mut unchanged = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &value))]);
+        snapshot.carry_connection_baseline(&mut unchanged);
+        assert_eq!(unchanged[CONNECTION_ITEMS], hashes(&Shape::Set, &value));
+        // edited before the upgrade and not synced: every connection here counts as edited
+        let mut edited = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &json!([])))]);
+        snapshot.carry_connection_baseline(&mut edited);
+        assert!(edited[CONNECTION_ITEMS].is_empty());
+        // never synced: first contact, no baseline
+        let mut fresh = Blocks::new();
+        snapshot.carry_connection_baseline(&mut fresh);
+        assert!(fresh.is_empty());
+    }
 }
