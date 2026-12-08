@@ -61,13 +61,28 @@ function dget(n){return Object.getOwnPropertyDescriptor(DP,n).get}
 var gURL=dget('URL'),gBody=dget('body'),gDE=dget('documentElement'),gView=dget('defaultView'),gReady=dget('readyState'),
 qsa=DP.querySelectorAll,addL=ET.addEventListener,setAttr=EP.setAttribute,
 gCls=Object.getOwnPropertyDescriptor(EP,'classList').get,cHas=DOMTokenList.prototype.contains,seen=new WeakSet(),
-gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').get;
+gImgDone=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'complete').get,
+gNW=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'naturalWidth').get,getA=EP.getAttribute,rmA=EP.removeAttribute,aft=EP.after,mkTx=DP.createTextNode;
+// a picture that failed to load (a web picture the engine could not get, a `cid:` part that is not
+// there or was too big to inline): the engine would draw a bordered box with a glyph at its given
+// size, and its alt text in dark ink. A `cid:` one becomes the quiet placeholder of a blocked
+// picture (`data-blocked`, its src dropped); a web one collapses (`data-broken`) and, with alt text,
+// leaves that text as plain inline text in the page's colour. Done from here, so the message's frame
+// runs no script of its own for it.
+function failed(im){try{if(!gImgDone.call(im)||gNW.call(im)!==0)return false;var s=getA.call(im,'src');return !!s&&!/^data:image\/svg|\.svg([?#]|$)/i.test(s)}catch(e){return false}}
+function markBroken(im,d){try{if(getA.call(im,'data-broken')!==null||getA.call(im,'data-blocked')!==null)return;
+var s=getA.call(im,'src')||'',alt=(getA.call(im,'alt')||'').trim();
+if(/^\s*cid:/i.test(s)){setAttr.call(im,'data-blocked','1');rmA.call(im,'src');rmA.call(im,'srcset');if(alt){setAttr.call(im,'role','img');setAttr.call(im,'aria-label',alt)}return}
+setAttr.call(im,'data-broken','1');
+if(alt){var sp=mkEl.call(d,'span');addC.call(sp,mkTx.call(d,alt));setAttr.call(sp,'data-broken-alt','1');aft.call(im,sp)}}catch(e){}}
+function markFailed(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(failed(im[i]))markBroken(im[i],d)}}catch(e){}}
 // the message's images have what they need to lay out (loaded, failed or blocked): the page will
 // not reflow under the reader once it shows (a few hundred at most are looked at)
-function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false}return true}catch(e){return true}}
-function fix(d,f){try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
+function imgsDone(d){try{var im=qsa.call(d,'img');for(var i=0;i<im.length&&i<300;i++){if(!gImgDone.call(im[i]))return false;if(failed(im[i]))markBroken(im[i],d)}return true}catch(e){return true}}
+function fix(d,f){markFailed(d);try{var a=qsa.call(d,'a,area,form');for(var i=0;i<a.length;i++){try{setAttr.call(a[i],'target','_blank')}catch(e){}}}catch(e){}
 try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAnimationFrame(function(){t=0;post('dirty')})};
 INPUT.forEach(function(n){addL.call(d,n,input,{passive:true,capture:true})});
+addL.call(d,'error',function(e){var t=e.target;try{if(gTN.call(t)==='IMG'&&failed(t))markBroken(t,d)}catch(x){}},true);
 addL.call(d,'keydown',function(e){kd(e,f)},true);
 if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'auxclick',function(e){cardLink(e,f,1)},true)}
 addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
@@ -455,6 +470,12 @@ pub fn sanitize_mail_html(html: &str) -> String { sanitize_mail_html_opts(html, 
 /// Style for a blocked remote picture (`blocked_images`): a quiet box of the size the message
 /// gave it, in both themes, in place of the engine's broken-image glyph and alt text.
 pub const BLOCKED_IMG_CSS: &str = "img[data-blocked]{display:inline-block;box-sizing:border-box;background:rgba(128,128,128,.16)!important;border-radius:2px;color:transparent;font-size:0;overflow:hidden;vertical-align:middle}";
+
+/// The page's style for a picture the shell found failed (`data-broken`, in the shell's script):
+/// it takes no room. Its alt text, if any, is a span the shell put after it. WebKit (macOS, Linux)
+/// and Chromium otherwise draw a bordered box with a glyph at the picture's full given size.
+/// (A failed `cid:` picture is marked `data-blocked` and drawn by `BLOCKED_IMG_CSS`.)
+pub const BROKEN_IMG_CSS: &str = "img[data-broken]{display:none!important}";
 
 /// `html` with each `<img>` that points at the web (`http:`, `https:` or `//`) made a placeholder
 /// while remote content is blocked: its `src` and `srcset` are kept as `data-blocked-src` and
@@ -1290,7 +1311,7 @@ console.log('RESULT'+JSON.stringify({{accepted:accepted,refused:__bb.codes()[0].
 
 #[cfg(test)]
 mod blocked_image_tests {
-    use super::blocked_images;
+    use super::{blocked_images, BROKEN_IMG_CSS};
 
     #[test]
     fn a_blocked_remote_picture_becomes_a_placeholder_and_the_rest_stay() {
@@ -1303,6 +1324,24 @@ mod blocked_image_tests {
         assert!(!o.contains(" src=\"http"), "{o}");
         assert!(o.contains("<img alt=\"a > b\" src=\"cid:logo\">"), "a quoted > and a cid: picture are left: {o}");
         assert!(matches!(blocked_images("<p>x <img src=\"x.png\"></p>"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_shell_marks_pictures_that_fail_to_load_and_the_frame_runs_no_script() {
+        assert!(BROKEN_IMG_CSS.contains("img[data-broken]") && BROKEN_IMG_CSS.contains("display:none"));
+        let js = super::SHELL_JS;
+        // a capturing `error` listener on the frame's document (the event does not bubble), a scan
+        // of finished pictures with no width and a src, and the reveal check marks them too
+        assert!(js.contains("addL.call(d,'error'") && js.contains("failed(t))markBroken(t,d)"), "the error listener");
+        assert!(js.contains("gNW.call(im)!==0") && js.contains("gImgDone.call(im)"), "complete and naturalWidth 0");
+        assert!(js.contains("function fix(d,f){markFailed(d);"), "the scan on every fix");
+        assert!(js.contains("if(failed(im[i]))markBroken(im[i],d)}return true}"), "a failed picture is marked before the page counts as done");
+        // the cid: picture takes the blocked placeholder and loses its src; a web one collapses, its alt text stays as a span
+        assert!(js.contains("setAttr.call(im,'data-blocked','1');rmA.call(im,'src')"));
+        assert!(js.contains("setAttr.call(im,'data-broken','1')") && js.contains("setAttr.call(sp,'data-broken-alt','1')"));
+        // an SVG (it can have no size of its own) and a src-less (blocked) picture are not failed
+        assert!(js.contains("data:image\\/svg"));
+        assert!(js.contains("return !!s&&"));
     }
 
     /// ` alt=` or ` src=` inside another attribute's quoted value is that value's text, not an
