@@ -2389,6 +2389,8 @@ impl Shell {
     /// them. Runs whether or not the colours changed (a change of Windows' app mode alone).
     fn set_theme(&mut self, cx: &mut Cx<'_, Msg>) {
         self.set_theme_colours(cx);
+        #[cfg(windows)]
+        self.restore_window_mode(cx);
     }
 
     fn set_theme_colours(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2438,7 +2440,20 @@ impl Shell {
         cx.cancel_timer(THEME_HOLD_TIMER);
         self.col = colours;
         cx.set_dark(dark);
+        #[cfg(windows)]
+        self.restore_window_mode(cx);
         cx.request_redraw_all();
+    }
+
+    /// Windows: the window's dark flag (the 1px border and the system menus) back at mdmail's own
+    /// theme. winit sets it from Windows' app mode on every setting change (unlock, accent,
+    /// taskbar) without remembering what the app asked for, and the toolkit writes it only when
+    /// the app's mode changes. Runs on a theme change and when the window gets focus; a "system"
+    /// theme follows Windows, so nothing is put back.
+    #[cfg(windows)]
+    fn restore_window_mode(&self, cx: &Cx<'_, Msg>) {
+        if self.theme == "system" { return; }
+        if let Some(h) = window_hwnd(cx.window()) { mdshared_ui::platform::style_window(h, self.col.pal.dark); }
     }
 
     /// The page in the new colours was revealed, or it took too long: the window follows.
@@ -5411,6 +5426,8 @@ impl App for Shell {
                 cx.request_redraw_all();
             }
             Event::Focus(_) | Event::Scale(_) => {
+                #[cfg(windows)]
+                if matches!(event, Event::Focus(true)) { self.restore_window_mode(cx); }
                 // back from another app or client: the filters list is read from the server again
                 if matches!(event, Event::Focus(true)) { self.settings_filters_refresh(); }
                 cx.request_redraw_all()
@@ -6232,4 +6249,10 @@ mod tests {
         assert_eq!(super::initials("Robin (work)"), "RW");
         assert_eq!(super::initials(""), "?");
     }
+}
+
+#[cfg(windows)]
+fn window_hwnd(w: &winit::window::Window) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match w.window_handle().ok()?.as_raw() { RawWindowHandle::Win32(h) => Some(h.hwnd.get()), _ => None }
 }
