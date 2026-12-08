@@ -165,7 +165,7 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [x0, y0, x1 - x0, y1 - y0]
 }
 
-/// Premultiplied BGRA as an RGBA PNG with its alpha (the frosted chrome's key shows as alpha < 255).
+/// Premultiplied BGRA as an RGBA PNG with its alpha.
 fn write_fast_png(path: &std::path::Path, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
     let mut rgba = Vec::with_capacity(bgra.len());
     for px in bgra.chunks_exact(4) { rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]); }

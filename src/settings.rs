@@ -484,8 +484,6 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         // the accent: the brand's own, Windows', a swatch of the mockups, or a colour typed
         ACCENT_KEY => ACCENTS.iter().map(|(v, l)| (json!(v), *l)).collect(),
         "cornerRadius" => RADII.iter().map(|(v, l)| (json!(v), *l)).collect(),
-        // Windows only: the frame's backdrop (the toolkit's `Backdrop` keys, "off" shown as None)
-        "backdrop" => vec![(json!("mica"), "Mica"), (json!("acrylic"), "Acrylic"), (json!("off"), "None")],
         "menuShadow" => vec![(json!("none"), "None"), (json!("soft"), "Soft"), (json!("normal"), "Normal"), (json!("strong"), "Strong")],
         // Bulwark FONT_SIZES
         "fontSize" => vec![(json!("small"), "Small (87%)"), (json!("medium"), "Normal (100%)"), (json!("large"), "Large (112%)"), (json!("x-large"), "Larger (125%)"),
@@ -536,7 +534,7 @@ pub const NOT_APPLICABLE: [(&str, &str); 1] = [
 pub(crate) fn removed_key(key: &str) -> bool { REMOVED_KEYS.contains(&key) }
 
 /// The keys [`removed_key`] knows.
-pub(crate) const REMOVED_KEYS: [&str; 42] = [
+pub(crate) const REMOVED_KEYS: [&str; 43] = [
     // accessibility keys of Bulwark that were imported, defaulted and synced but never read
     "reduceTransparency", "showColorNames", "appFont", "readingMask", "pauseAnimatedImages",
     "focusRing", "focusAlwaysVisible", "largeTargets", "largeCursor", "openOnHover",
@@ -551,6 +549,8 @@ pub(crate) const REMOVED_KEYS: [&str; 42] = [
     "composePlacement", "timeZone", "showAdvancedSettings",
     // old copies: the assistant file's reader switches, and top-level aliases of other settings
     "renderMode", "remoteImages", "showHiddenFiles", "autoTrustSenders", "vacationCalendarBlocks",
+    // Windows' Mica and Acrylic window backdrop: gone, the window draws opaque everywhere
+    "backdrop",
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
@@ -742,7 +742,7 @@ const APPEARANCE: [Group; 6] = [
     ("Text & layout", "", &["fontSize", "mailTextScale", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
     ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
-    ("Shape", "Set corner shape, menu shadow and the window backdrop.", &["cornerRadius", "menuShadow", "backdrop"]),
+    ("Shape", "Set corner shape and menu shadow.", &["cornerRadius", "menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 3] = [
@@ -1139,9 +1139,6 @@ impl Settings {
         }
         // the custom accent's row only shows once "Custom colour" is chosen
         out.insert(ACCENT_CUSTOM_KEY.to_string(), "text".to_string());
-        // the Windows-only backdrop row: kept in a backup and by sync on every system, so the
-        // choice survives a round trip through a Mac or Linux install
-        out.insert("backdrop".to_string(), "select".to_string());
         if let Some(prefs) = self.schema["preferences"].as_object() {
             out.extend(prefs.iter().filter_map(|(key, kind)| Some((key.clone(), kind.as_str()?.into()))));
         }
@@ -1540,9 +1537,6 @@ impl Settings {
                     out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
                     out.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
                     out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
-                    if cfg!(windows) {
-                        out.push(sel_pref("backdrop", "Window backdrop", "What shows through the title bar, rail and folder pane: Windows 11's Mica or Acrylic, or None for a plain colour. It follows mdmail's theme."));
-                    }
                 }
                 if tab == "composing" {
                     out.push(toggle("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident.", self.bool("sendConfirmation", false)));

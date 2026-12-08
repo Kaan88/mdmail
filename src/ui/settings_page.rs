@@ -2219,11 +2219,9 @@ impl Page {
         let h = if self.hc { anim.forget(("settings-nav-hover", i)); if want { 1.0 } else { 0.0 } } else { anim.toggle(("settings-nav-hover", i), want, document::HOVER) };
         let indent = if t.indent > 0 { 14.0 } else { 0.0 };
         let ink = if i == self.tab { pal.text } else { pal.muted };
-        p.rbox_a_over_chrome(r, radius, fill, h);
-        p.over_chrome_ink(|p| {
-            p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
-            p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
-        });
+        p.rbox_a(r, radius, fill, h);
+        p.icon(tab_icon(&t.id), 16.0, r.x + 22.0 + indent, r.cy(), ink);
+        p.text(Face::Ui, text, r.x + 39.0 + indent, r.cy() - 1.0, &t.label, ink, r.w - 46.0 - indent);
     }
 
     /// The page inline, as the mockups: its title at the top left and the toolkit's inline form
@@ -2539,101 +2537,6 @@ mod tests {
         assert_eq!(page.open_identity_menu(i), Act::Redraw);
         assert!(page.dismiss_popup());
         assert!(!page.dropdown_open());
-    }
-
-    /// v32-flicker: the nav row's hover fade over the frosted side pane, as the screen shows it:
-    /// drawn by the toolkit's painter on chrome marked for the backdrop (`frost::mark`), taken off
-    /// the key as the host's present does (`frost::key_out`) and laid over a Mica colour `mica`
-    /// as the compositor does (premultiplied over). Answers the shade at the row's right end for
-    /// each `h` (the chrome-aware hover or the old ordinary alpha fill), and the frames as BGRA rows.
-    fn frosted_hover(dark: bool, mica: [u8; 3], old: bool, hs: &[f32]) -> (Vec<[u8; 3]>, Vec<Vec<u8>>) {
-        use mdshared_ui::frost::{self, Key};
-        let pal = crate::ui::metrics::Colours::resolve(if dark { "dark" } else { "light" }, None, "theme", "").pal;
-        let key = Key::new(frost::key_colour(&pal), frost::veil(mdshared_app::backdrop::Backdrop::Mica));
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let (w, h) = (220u32, 42u32);
-        let row = Rect::new(4.0, 4.0, 212.0, 34.0);
-        let (mut shades, mut frames) = (vec![], vec![]);
-        for &t in hs {
-            let mut bmp = mdshared_text::Bitmap::new(w, h);
-            {
-                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-                p.set_frost_key(Some(key));
-                // the side pane: flat chrome, marked (`draw_sidebar`: the fill, then `cx.frost`)
-                p.fill(Rect::new(0.0, 0.0, w as f32, h as f32), pal.title);
-                frost::mark(p.bmp, (0, 0, w as i32, h as i32));
-                let label = |p: &mut Painter| {
-                    p.icon(tab_icon("appearance"), 16.0, row.x + 22.0, row.cy(), pal.muted);
-                    p.text(Face::Ui, 14.0, row.x + 39.0, row.cy() - 1.0, "Appearance", pal.muted, 160.0);
-                };
-                if old {
-                    if t > 0.0 { p.rbox_a(row, 6.0, pal.hover, t); }
-                    label(&mut p);
-                } else {
-                    p.rbox_a_over_chrome(row, 6.0, pal.hover, t);
-                    p.over_chrome_ink(label);
-                }
-            }
-            // the present: marked pixels off the key; then the compositor: premultiplied over Mica
-            let mut px: Vec<u32> = bmp.pixels.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            frost::key_out(&key, &mut px, w as usize, (0, 0, w as usize, h as usize));
-            let out: Vec<u8> = px.iter().flat_map(|&v| {
-                let a = v >> 24;
-                let over = |c: u32, d: u8| (c + (255 - a) * d as u32 / 255).min(255) as u8;
-                [over(v & 0xff, mica[2]), over((v >> 8) & 0xff, mica[1]), over((v >> 16) & 0xff, mica[0]), 255]
-            }).collect();
-            let at = ((row.cy() as u32 * w + 200) * 4) as usize;
-            shades.push([out[at + 2], out[at + 1], out[at]]);
-            frames.push(out);
-        }
-        (shades, frames)
-    }
-
-    /// The largest change of any channel between two neighbouring frames, and the later frame.
-    fn largest_step(shades: &[[u8; 3]]) -> (i32, usize) {
-        shades.windows(2).enumerate()
-            .map(|(i, s)| ((0..3).map(|c| (s[1][c] as i32 - s[0][c] as i32).abs()).max().unwrap(), i + 1))
-            .max().unwrap()
-    }
-
-    #[test]
-    fn a_nav_hover_over_frosted_chrome_fades_without_a_step() {
-        // a light and a dark Mica tinted by a blue wallpaper (the backdrop is not the flat key)
-        let hs: Vec<f32> = (0..=20).map(|i| i as f32 / 20.0).collect();
-        for (dark, mica) in [(false, [226u8, 232, 242]), (true, [30u8, 34, 46])] {
-            let (before, bf) = frosted_hover(dark, mica, true, &hs);
-            let (after, af) = frosted_hover(dark, mica, false, &hs);
-            let (old_step, at) = largest_step(&before);
-            let (new_step, _) = largest_step(&after);
-            // the old fill jumps on the fade's last frame (from the tinted backdrop to the flat grey)
-            assert_eq!(at, hs.len() - 1, "dark {dark}: {before:?}");
-            assert!(old_step >= 8, "dark {dark}: the old fill's last step {old_step}: {before:?}");
-            // The chrome-aware fill fades smoothly and leaves the corner outside the row.
-            assert!(new_step <= 3, "dark {dark}: a step of {new_step}: {after:?}");
-            let corner = (4 * 220 + 4) * 4;
-            for frame in &af {
-                assert_eq!(&frame[corner..corner + 4], &af[0][corner..corner + 4], "dark {dark}");
-            }
-            // both start on the backdrop and end on the same flat hover colour
-            assert_eq!(before[0], after[0]);
-            assert_eq!(before.last(), after.last());
-            // Export the rendered frames as a strip when MDMAIL_FLICKER_OUT is set.
-            if let Some(dir) = std::env::var_os("MDMAIL_FLICKER_OUT") {
-                let strip = |fr: &[Vec<u8>]| -> Vec<u8> {
-                    let mut v = Vec::new();
-                    for y in 0..42usize { for f in fr { v.extend_from_slice(&f[y * 220 * 4..(y + 1) * 220 * 4]); } }
-                    v
-                };
-                let n = hs.len() as u32;
-                let dir = std::path::PathBuf::from(dir);
-                let theme = if dark { "dark" } else { "light" };
-                crate::ui::shot::write_png(&dir.join(format!("settings-hover-mica-{theme}-before.png")), 220 * n, 42, &strip(&bf)).unwrap();
-                crate::ui::shot::write_png(&dir.join(format!("settings-hover-mica-{theme}-after.png")), 220 * n, 42, &strip(&af)).unwrap();
-                let line = |v: &[[u8; 3]]| v.iter().map(|c| format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2])).collect::<Vec<_>>().join(" ");
-                let hs_line = hs.iter().map(|h| format!("{h:.2}  ")).collect::<String>();
-                std::fs::write(dir.join(format!("settings-hover-mica-{theme}.txt")), format!("h:      {hs_line}\nbefore: {}\nafter:  {}\n", line(&before), line(&after))).unwrap();
-            }
-        }
     }
 
     fn tab(id: &str) -> SettingTab { SettingTab { id: id.into(), label: id.into(), ..Default::default() } }

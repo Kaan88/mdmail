@@ -267,11 +267,8 @@ pub fn animate(p: &mut Painter, k: u64, area: Rect, ix: Ix, mut draw: impl FnMut
 /// rest; faded. The fill of a row, a rail button, a toolbar button.
 pub fn fill(p: &mut Painter, k: u64, r: Rect, radius: f32, hover: Rgb, press: Rgb, ix: Ix) {
     let (th, tp) = hover_press(k, r, ix);
-    // over the Mica chrome (the rail, the sidebar) the fill lets the backdrop through less and
-    // less, with no step at the end; over opaque pixels this is `rbox_a`, pixel for pixel. Ink
-    // on it belongs in `Painter::over_chrome_ink`.
-    if th > 0.0 { p.rbox_a_over_chrome(r, radius, hover, th); }
-    if tp > 0.0 { p.rbox_a_over_chrome(r, radius, press, tp); }
+    if th > 0.0 { p.rbox_a(r, radius, hover, th); }
+    if tp > 0.0 { p.rbox_a(r, radius, press, tp); }
 }
 
 /// The colour `rest` takes toward `hover` and `press` as the control is used, faded: for a
