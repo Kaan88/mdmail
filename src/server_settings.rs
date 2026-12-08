@@ -1471,7 +1471,7 @@ fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
     out.push(row("textarea", "server.vacation.htmlBody", "Message (HTML)", "The formatted version recipients see. Only basic formatting and http, https and mailto links are kept. The plain text is made from it.", msg["htmlBody"].as_str().unwrap_or(""), false));
     if vacation_draft_dirty(k) {
         out.push(row("button", "server.vacation.saveMessage", "Unsaved message", VACATION_DRAFT_FIRST, "Save message", false));
-        if let Some(on) = k.vac_message_switch.filter(|on| *on != (v["isEnabled"] == true)) {
+        if let Some(on) = k.vac_message_switch.filter(|_| vac_switch_pending(k)) {
             let label = if on { "Save message and turn on" } else { "Save message and turn off" };
             out.push(row("button", "server.vacation.saveAndSwitch", "", "Confirms the message and automatic reply change together.", label, false));
         }
@@ -1507,6 +1507,12 @@ fn vacation_template_rows(k: &Cache, v: &Value, out: &mut Vec<SettingRow>) {
 
 const VACATION_DRAFT_FIRST: &str = "Save or discard your message edits first.";
 
+/// The reply was switched on or off while the message was typed, and waits for the message's
+/// Save ("Save message and turn on/off").
+fn vac_switch_pending(k: &Cache) -> bool {
+    k.vac_message_switch.zip(k.vacation.as_ref()).is_some_and(|(on, v)| on != (v["isEnabled"] == true))
+}
+
 fn vacation_draft_dirty(k: &Cache) -> bool {
     k.vac_message.as_ref().zip(k.vacation.as_ref()).is_some_and(|(draft, saved)| {
         ["subject", "textBody", "htmlBody"].iter().any(|&field| draft[field].as_str().unwrap_or("") != saved[field].as_str().unwrap_or(""))
@@ -1525,7 +1531,9 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = vec![];
     if vac_current(&k) && vacation_draft_dirty(&k) {
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.vacation.saveMessage", label: "Out-of-office message" });
+        // the reply switched while the message was typed: its Save confirms both, as on the page
+        let save = if vac_switch_pending(&k) { "server.vacation.saveAndSwitch" } else { "server.vacation.saveMessage" };
+        out.push(UnsavedForm { page: crate::settings::page::RULES, save, label: "Out-of-office message" });
     }
     if !k.id_busy && form_dirty(&k) {
         out.push(UnsavedForm { page: crate::settings::page::ADDRESSES, save: "server.ident.save", label: "Address" });
@@ -2470,6 +2478,24 @@ mod tests {
         assert_eq!(k.vac_account, key_of("B"));
         assert_eq!(k.vacation.as_ref().unwrap()["subject"], "B away");
         assert_eq!(k.vac_saved.as_ref().map(|s| s.is_enabled), Some(true));
+    }
+
+    #[test]
+    fn a_switch_made_while_the_message_was_typed_is_saved_with_it_by_the_guard() {
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Old message")));
+        assert!(edit_vacation("textBody", &json!("Back on Monday"), &mut shared.lock().unwrap(), shared.clone()).is_none());
+        assert_eq!(unsaved_forms(&shared)[0].save, "server.vacation.saveMessage");
+        // the switch waits for the message
+        assert!(edit_vacation("isEnabled", &json!(true), &mut shared.lock().unwrap(), shared.clone()).is_some());
+        let forms = unsaved_forms(&shared);
+        assert_eq!(forms.iter().map(|f| f.save).collect::<Vec<_>>(), ["server.vacation.saveAndSwitch"], "the page's own Save for both");
+        let log = Log::default();
+        let c = fake("A", &log, server(json!({})));
+        button(forms[0].save, &shared).expect("the Save")(&c, &shared).unwrap();
+        let s = sets(&log);
+        assert_eq!(s[0]["update"]["singleton"]["isEnabled"], true, "the switch went with the message");
+        assert_eq!(s[0]["update"]["singleton"]["textBody"], "Back on Monday");
+        assert!(!unsaved(&shared));
     }
 
     #[test]
