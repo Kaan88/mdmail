@@ -11,6 +11,22 @@ pub(super) fn hidden(command: &mut Command) -> &mut Command {
     command
 }
 
+/// Spawns `command`, retrying while Linux says "Text file busy": the executable was just written
+/// (a copy for launch, a test's fake CLI) and a child another thread forked meanwhile still holds
+/// the write handle until it execs.
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * tries));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(super) struct Process {
     pub child: Child,
     finished: bool,
@@ -28,7 +44,7 @@ impl Process {
         }
         #[cfg(windows)]
         let tree = Job::new().ok();
-        let child = command.spawn()?;
+        let child = spawn(command)?;
         #[cfg(windows)]
         let tree = tree.filter(|job| job.add(&child).is_ok());
         Ok(Self { child, finished: false, #[cfg(windows)] tree })
@@ -96,4 +112,25 @@ impl Drop for Job {
     fn drop(&mut self) {
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_spawn_waits_out_text_file_busy() {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("mdmail-busy-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cli.sh");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    // the write handle stays open for a moment, as in a child forked while it was written
+    let held = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(file);
+    });
+    let mut child = spawn(&mut Command::new(&path)).expect("the spawn retries until the file is free");
+    assert!(child.wait().unwrap().success());
+    held.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
 }
