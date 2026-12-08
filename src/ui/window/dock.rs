@@ -12,7 +12,7 @@ use mdshared_ui::controls::button;
 use super::folder_menu::{Ask, EditorKind};
 
 pub(super) enum AccountChange {
-    Switch(String, Option<crate::notify::MailRef>),
+    Switch { login: String, message: Option<crate::notify::MailRef>, settings_tab: Option<String> },
     Add,
     Repair(Account),
     SignOut,
@@ -598,9 +598,9 @@ impl Shell {
 
     fn resume_editor_change(&mut self, cx: &mut Cx<'_, Msg>, change: AccountChange) {
         match change {
-            AccountChange::Switch(login, message) => {
+            AccountChange::Switch { login, message, settings_tab } => {
                 if let Some(index) = self.accounts.iter().position(|row| row.login.key == login) {
-                    self.switch_account(cx, index, message);
+                    self.switch_account_to(cx, index, message, settings_tab);
                 } else { self.status = "That account is no longer available.".as_warning(); }
             }
             AccountChange::Add => self.add_account(cx),
@@ -1133,9 +1133,11 @@ mod tests {
     #[test]
     fn an_account_switch_asks_about_settings_drafts_and_drops_them_on_change() {
         let mut shell = shell_with_settings_draft();
-        let ask = shell.editor_change_prompt(AccountChange::Switch("b@example.test".into(), None));
+        let ask = shell.editor_change_prompt(AccountChange::Switch { login: "b@example.test".into(), message: None, settings_tab: Some("reading".into()) });
         assert!(matches!(ask, Ok(Some(Ask::SaveEditor(EditorKind::Settings)))));
         assert!(shell.dock.editor_change.as_ref().is_some_and(|c| c.editor == EditorKind::Settings));
+        assert!(matches!(&shell.dock.editor_change.as_ref().unwrap().change,
+            AccountChange::Switch { settings_tab: Some(tab), .. } if tab == "reading"));
         // the change itself (after Discard, or any route that changes accounts) drops them
         shell.drop_settings_drafts();
         assert!(!shell.settings_page.as_ref().unwrap().has_unsaved());

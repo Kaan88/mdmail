@@ -70,6 +70,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
 fn contains(text: &str, q: &str) -> bool { text.to_lowercase().contains(q) }
 
 pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
+    if id == "privacy" && q == "privacy" { return false; }
     contains(label, q)
         || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
             page.aliases.iter().any(|alias| contains(&alias.replace('_', " "), q))
@@ -93,9 +94,10 @@ pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
 fn row_aliases(key: &str) -> &'static [&'static str] {
     match key {
         "theme" => &["Light or dark"],
+        crate::trust::POLICY_KEY => &["Privacy", "Privacy & security"],
         "hoverActionsMode" => &["Hover and swipe actions", "Message row hover actions"],
         "notificationSoundChoice" => &["Tone"],
-        "desktop.notificationsEnabled" => &["Turn on for this device", "This PC"],
+        "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
         "filenameSpaceReplacement" => &["Spaces"],
         "ai.effort" => &["Effort"],
         "senderFavicons" => &["Sender pictures from the web"],
@@ -129,20 +131,17 @@ pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
     use crate::notify::{DEVICE_KEY, PREVIEW_KEY, TONE_KEY};
     Some(match key {
         "desktop.startMinimized" => ("desktop.startAtLogin", "Available when the app starts at sign-in."),
-        "calendarDayStartHour" | "calendarDayEndHour" => ("calendarLimitHours", "Available when Limit visible hours is on."),
-        key if key.starts_with("workday:") => ("calendarHideNonWorkingDays", "Available when Hide non-working days is on."),
+        "calendarDayEndHour" => ("calendarLimitHours", "Available when Limit visible hours is on."),
         "showTasksOnCalendar" => ("enableCalendarTasks", "Available when Tasks is on."),
         "signaturePosition" => ("signatureReplyForwardEnabled", "Available when signatures on replies and forwards are on."),
         "signatureSeparatorEnabled" => ("signature", "Available when signatures are on."),
         "replyIdentityMatch" => ("autoSelectReplyIdentity", "Available when you reply from the receiving address."),
         "unifiedCrossAccount" | "tintListRowsByAccount" | "all-mail:all:" => ("enableUnifiedMailbox", "Available when Unified mailbox is on."),
         key if key.starts_with("all-mail:") => ("all-mail:all:", "Available when All mail view is shown."),
-        "server.vacation.forwardKeep" => ("server.vacation.forwardEnabled", "Available when Forward messages is on."),
         "unreadBadgeAllAccounts" => ("faviconUnreadBadge", "Available when the taskbar unread count is on."),
         "emailNotificationSound" | "pushNotifyInboxOnly" => ("emailNotificationsEnabled", "Available when mail notifications are on."),
         "calendarNotificationSound" => ("calendarNotificationsEnabled", "Available when event notifications are on."),
-        "doNotDisturb" | "emailNotificationsEnabled" | "calendarNotificationsEnabled"
-        | "faviconUnreadBadge" | "toastDuration" | TONE_KEY | PREVIEW_KEY => (DEVICE_KEY, "Available when notifications are on for this device."),
+        TONE_KEY | PREVIEW_KEY => (DEVICE_KEY, "Available when system notifications are on."),
         "mvUnreadSectionSize" => ("mvInboxType", "Available when Inbox type is Unread first."),
         "hoverActionsCorner" => ("hoverActionsMode", "Available when actions float in a corner."),
         "accentCustom" => ("accent", "Available when you choose a custom accent colour."),
@@ -180,56 +179,155 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn scope(prefs: &Settings, id: &str, email: &str, accounts_only: bool) -> String {
-    if accounts_only { return "This device".into(); }
-    if account_page(id) {
-        return if email.is_empty() { "This account".into() } else { format!("Account: {email}") };
-    }
-    let section = match id {
-        "general" | "appearance" | "accessibility" => "preferences",
-        "reading" | "composing" | "message_list" | "files" | "retention" => "mail",
-        "calendar" => "calendar",
-        "ai" => "assistant",
-        _ => return "This device".into(),
-    };
-    if synced(prefs, section) {
-        "Synced".into()
-    } else {
-        "This device".into()
-    }
-}
-
 pub(super) fn account_page(id: &str) -> bool { matches!(id, "addresses" | "privacy" | "folders" | "rules") }
 
-fn synced(prefs: &Settings, section: &str) -> bool {
-    prefs.bool(crate::device_sync::ENABLED, false) && !prefs.bool(&format!("deviceSync.only.{section}"), false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
+
+impl Scope {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Device => "This device",
+            Self::Synced => "Synced",
+            Self::Account => "This account",
+            Self::SyncedAccount => "Synced for this account",
+        }
+    }
 }
 
-// Exceptions to the page scope on pages that mix app preferences and account controls.
-pub(super) fn row_scope(prefs: &Settings, tab: &str, row: &SettingRow) -> Option<&'static str> {
-    match (tab, row.key.as_str()) {
-        ("privacy", "admin.key") | ("general", "desktop.startAtLogin" | "desktop.startMinimized") => Some("This device"),
-        ("general", key) if key.starts_with("mailapp.") => Some("This device"),
-        ("retention", key) if key.starts_with("server.restore:") => Some("This account"),
-        ("reading", "trusted.bookText") => Some("This account"),
-        ("reading", "trustedSenders") => Some("This device"),
-        ("addresses", "subAddressDelimiter" | "signaturePosition" | "signatureNewMailEnabled"
-            | "signatureReplyForwardEnabled" | "signatureSeparatorEnabled" | "autoSelectReplyIdentity" | "replyIdentityMatch") =>
-            Some(if synced(prefs, "preferences") { "Synced" } else { "This device" }),
-        ("calendar", key) if key.starts_with("server.cal.") => Some("This account"),
-        ("contacts", key) if key.starts_with("server.book.") => Some("This account"),
-        ("ai", key) if key == "ai.memory" || key.starts_with("memory.") || key.starts_with("chat.") =>
-            Some(if synced(prefs, "history") { "Synced for this account" } else { "This account on this device" }),
-        ("ai", key) if super::ai::conn_field(key).is_some_and(|(_, field)| field == "path") => Some("This device"),
-        ("ai", key) if super::ai::key_test(key).is_some() =>
-            Some(if synced(prefs, "keys") { "Synced" } else { "This device" }),
-        _ => None,
+pub(super) struct Scopes<'a> {
+    prefs: &'a Settings,
+    inbox: bool,
+    multiple_accounts: bool,
+}
+
+impl<'a> Scopes<'a> {
+    pub(super) fn new(prefs: &'a Settings, inbox_supported: bool, multiple_accounts: bool) -> Self {
+        let inbox = inbox_supported && !prefs.bool(crate::settings_sync::DISABLED_KEY, false)
+            && !prefs.bool(crate::settings_sync::FILES_MIGRATED, false);
+        Self { prefs, inbox, multiple_accounts }
+    }
+
+    fn files(&self, section: &str) -> bool {
+        self.prefs.bool(crate::device_sync::ENABLED, false)
+            && !self.prefs.bool(&format!("deviceSync.only.{section}"), false)
+    }
+
+    fn preference(&self, key: &str) -> bool {
+        crate::device_sync::preference_section(key).is_some_and(|section| self.files(section))
+            || (self.inbox && crate::settings_sync::inbox_syncs(key, self.multiple_accounts))
+    }
+
+    pub(super) fn row(&self, row: &SettingRow) -> Option<Scope> {
+        use Scope::*;
+        let key = row.key.as_str();
+        if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value")
+            || matches!(key, "settings.account" | super::ai::TAB) || key.starts_with(super::ai::SELECT) {
+            return None;
+        }
+        let (pref, account) = match key {
+            crate::trustbook::TEXT_KEY => return Some(Account),
+            "all-mail:all:" => (crate::shared_mail::ALL_VIEW, false),
+            key if key.starts_with("all-mail:") => (crate::shared_mail::ALL_FOLDERS, true),
+            key if key.starts_with("tag.") => ("emailKeywords", true),
+            key if key.starts_with("other-address.") => ("myOtherAddresses", true),
+            key if key.starts_with("folder.icon:") => ("folderIcons", true),
+            key if key.starts_with("folder.counter:") => ("folderCountModes", true),
+            key if key.starts_with("server.") || key.starts_with("folder.") || row.kind == "rule" => return Some(Account),
+            key if key.starts_with("files:") => ("filesSettings", false),
+            key if key.starts_with("workday:") => ("calendarWorkingDays", false),
+            key if key.starts_with("hoverAction:") => ("hoverActions", false),
+            key if key.starts_with("memory.") || key.starts_with("chat.") =>
+                return Some(if self.files("history") { SyncedAccount } else { Account }),
+            "spam.showClean" => return Some(if self.files("preferences") { Synced } else { Device }),
+            key if key.starts_with("ai.") => {
+                let section = match super::ai::conn_field(key) {
+                    Some((_, "path")) => return Some(Device),
+                    Some((_, "key")) => "keys",
+                    _ => "assistant",
+                };
+                return Some(if self.files(section) { Synced } else { Device });
+            }
+            _ => (key, false),
+        };
+        Some(match (self.preference(pref), account) {
+            (true, true) => SyncedAccount,
+            (true, false) => Synced,
+            (false, true) => Account,
+            (false, false) => Device,
+        })
+    }
+
+    /// Use a single scope only when the controls agree. Otherwise each row carries its own label.
+    pub(super) fn page(&self, id: &str, rows: &[SettingRow], email: &str) -> (String, bool) {
+        let mut scopes = rows.iter().filter_map(|row| self.row(row));
+        let first = scopes.next().unwrap_or(if account_page(id) { Scope::Account } else { Scope::Device });
+        if scopes.any(|scope| scope != first) {
+            return (if !email.is_empty() && account_page(id) { format!("Mixed scope · {email}") }
+                else { "Mixed scope".into() }, true);
+        }
+        let label = match first {
+            Scope::Account if !email.is_empty() => format!("Account: {email}"),
+            Scope::SyncedAccount if !email.is_empty() => format!("Synced · {email}"),
+            _ => first.label().into(),
+        };
+        (label, false)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preference_scopes_follow_the_sync_engine_for_every_indexed_key() {
+        for &(paused, _) in crate::device_sync::SECTIONS {
+            let mut prefs = Settings::with_prefs(Default::default());
+            prefs.prefs.insert(crate::device_sync::ENABLED.into(), serde_json::json!(true));
+            prefs.prefs.insert(format!("deviceSync.only.{paused}"), serde_json::json!(true));
+            let scopes = Scopes::new(&prefs, false, true);
+            for page in index() {
+                for row in &page.rows {
+                    // The plain preference keys go directly through the engine. Composite and
+                    // server-backed rows are covered by their own assertions below.
+                    if row.key.is_empty() || row.key.contains(['.', ':']) || row.kind == "button" {
+                        continue;
+                    }
+                    let Some(scope) = scopes.row(row) else { continue };
+                    let section = crate::device_sync::preference_section(&row.key);
+                    let expected = if section.is_some_and(|section| section != paused) { Scope::Synced } else { Scope::Device };
+                    assert_eq!(scope, expected, "{} / {} with {paused} paused", page.id, row.key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scopes_distinguish_inbox_sync_files_sync_and_server_rows() {
+        let prefs = |object: serde_json::Value| Settings::with_prefs(object.as_object().unwrap().clone());
+        let row = |key: &str| SettingRow { key: key.into(), kind: "toggle".into(), ..SettingRow::default() };
+        let empty = prefs(serde_json::json!({}));
+        let inbox = Scopes::new(&empty, true, false);
+        assert_eq!(inbox.row(&row("markAsReadDelay")), Some(Scope::Synced));
+        assert_eq!(inbox.row(&row("emailNotificationsEnabled")), Some(Scope::Synced));
+        assert_eq!(inbox.row(&row(crate::trust::TRUSTED_KEY)), Some(Scope::Device));
+        assert_eq!(inbox.row(&row(crate::trustbook::TEXT_KEY)), Some(Scope::Account));
+        assert_eq!(Scopes::new(&empty, true, true).row(&row("enableUnifiedMailbox")), Some(Scope::Device));
+        for blocked in [serde_json::json!({"settingsSyncDisabled": true}), serde_json::json!({"deviceSync.migrated": true})] {
+            assert_eq!(Scopes::new(&prefs(blocked), true, false).row(&row("markAsReadDelay")), Some(Scope::Device));
+        }
+        let file_prefs = prefs(serde_json::json!({"deviceSync.enabled": true, "deviceSync.only.calendar": true}));
+        let files = Scopes::new(&file_prefs, false, false);
+        assert_eq!(files.row(&row("markAsReadDelay")), Some(Scope::Synced));
+        assert_eq!(files.row(&row("calendarLimitHours")), Some(Scope::Device));
+        assert_eq!(files.row(&row("showWeekNumbers")), Some(Scope::Synced));
+        assert_eq!(files.row(&row("workday:1")), Some(Scope::Device));
+        assert_eq!(files.row(&row("trustedSenders")), Some(Scope::Synced));
+        let rows = [row(crate::notify::DEVICE_KEY), row("emailNotificationsEnabled")];
+        assert_eq!(inbox.page("notifications", &rows, ""), ("Mixed scope".into(), true));
+        assert_eq!(inbox.page("privacy", &[row("server.sec.app.create")], "ann@example.test"),
+            ("Account: ann@example.test".into(), false));
+    }
 
     #[test]
     fn settings_copy_uses_plain_platform_neutral_wording() {

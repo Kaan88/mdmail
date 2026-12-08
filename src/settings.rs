@@ -244,7 +244,7 @@ pub(crate) fn retry_save() -> Result<(), String> {
 
 /// What the window says when a write failed (the one wording, for the notice and the tests).
 pub(crate) fn write_failure_notice(error: &str) -> String {
-    format!("Could not save your settings: {error}. They apply until you quit. Choose Save settings again under About & backup to retry.")
+    format!("Could not save your settings: {error}. They apply until you quit. Choose Save settings again under About & updates to retry.")
 }
 
 /// The keys whose value differs between two sets of prefs (set, changed or removed), sorted.
@@ -777,7 +777,7 @@ const NOTIFICATIONS: [Group; 7] = [
     ("In-app notices", "", &["toastDuration"]),
 ];
 const CALENDAR: [Group; 3] = [
-    ("Views", "", &["calendarViewMode", "calendarLimitHours", "calendarDayStartHour", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
+    ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
     ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["calendarHideNonWorkingDays", "workday:"]),
     ("Birthdays & tasks", "", &[ "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
@@ -1372,7 +1372,8 @@ impl Settings {
             }
         };
         for t in &tags {
-            let mut tag = text("text", &format!("tag.rename:{}", t.id), &t.label, "", &t.label);
+            let label = crate::tags::full_path(&tags, t);
+            let mut tag = text("text", &format!("tag.rename:{}", t.id), &label, "", &t.label);
             let (colours, index) = options(&t.color);
             tag.options = colours;
             tag.index = index;
@@ -1429,7 +1430,6 @@ impl Settings {
             }
             "ai" if indexing => out.extend(crate::ui::assistant_settings::index_rows()),
             "ai" => out.extend(crate::ui::assistant_settings::rows(&crate::ui::assistant_settings::for_file(), &Default::default())),
-            // About & backup: sync, the backup file, fixing problems, updates, the admin key, the version
             "sync" => {
                 out.push(row("section", "", "Device sync", "Use your own Stalwart Files to share settings and history between mdmail installs."));
                 let enabled = self.bool(crate::device_sync::ENABLED, false);
@@ -1550,7 +1550,7 @@ impl Settings {
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {
-                    out.push(toggle(crate::notify::DEVICE_KEY, "Show notifications on this device", "Each device keeps its own setting.", self.bool(crate::notify::DEVICE_KEY, true)));
+                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device.", self.bool(crate::notify::DEVICE_KEY, true)));
                     out.push(toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
                         "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\". Notifications may appear on your lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));
@@ -1567,7 +1567,7 @@ impl Settings {
                     out.push(select("hoverActionsCorner", "Floating corner", "", &["Top right", "Top left", "Bottom right", "Bottom left"], index as i32));
                 }
                 if tab == "calendar" {
-                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "The first hour shown in the day and week views."));
+                    out.insert(1.min(out.len()), sel_pref("calendarDayStartHour", "Day starts at", "Where the day and week views start. With limited hours, earlier events are hidden."));
                     // Bulwark's "Visible hours" is the start and end pair; the start is the row above
                     if let Some(r) = out.iter_mut().find(|r| r.key == "calendarDayEndHour") {
                         r.label = "Day ends at".into();

@@ -216,7 +216,7 @@ pub fn apply(rules: &[Value], candidate: &Value) -> Outcome {
 /// never rewritten), Ok(Err(toast)) when nothing needs saving, else the new rules and the toast.
 #[allow(clippy::type_complexity)]
 pub fn plan(p: &crate::sieve::Parsed, candidate: &Value) -> Result<Result<(Vec<Value>, String), String>, String> {
-    if p.locked { return Err("Your filters were edited by hand. Change them in Settings › Filters.".into()); }
+    if p.locked { return Err("Your filters were edited by hand. Change them in Settings › Rules & auto-reply.".into()); }
     let rules = p.metadata["rules"].as_array().cloned().unwrap_or_default();
     Ok(match apply(&rules, candidate) {
         Outcome::Covered(n) => Err(format!("Already covered by \"{n}\"")),

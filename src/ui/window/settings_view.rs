@@ -158,6 +158,10 @@ impl Shell {
 
     /// The rail's Settings: a fresh page (it reads the settings as they are now).
     pub(super) fn open_settings(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.open_settings_at(cx, None);
+    }
+
+    pub(super) fn open_settings_at(&mut self, cx: &mut Cx<'_, Msg>, tab: Option<&str>) {
         // A later chat uses the settings the user is about to edit, even if a
         // navigation tool hid the dialog with a conversation still in memory.
         self.ai.reset();
@@ -214,6 +218,8 @@ impl Shell {
         };
         let mut page = page;
         page.login = login;
+        page.inbox_sync_supported = matches!(&self.session, Session::Live { client, .. } if crate::settings_sync::supported(client));
+        if let Some(tab) = tab { page.open_id(tab); }
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
             page.tabs.retain(|tab| tab.id == "account");
@@ -430,7 +436,7 @@ impl Shell {
             }
         }
         self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
-        // the admin key may have been entered or removed (Settings > About & backup): the rail's
+        // the admin key may have been entered or removed (Settings > Security): the rail's
         // Admin follows it
         self.admin_recheck();
     }
@@ -644,7 +650,7 @@ impl Shell {
         if self.reload_update_page() { cx.request_redraw_all(); }
     }
 
-    /// The updater's state changed: the About & backup page, when it is open, reads its rows again.
+    /// The updater's state changed: the About & updates page, when it is open, reads its rows again.
     /// Whether it did.
     pub(crate) fn reload_update_page(&mut self) -> bool {
         match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::BACKUP) {
@@ -883,7 +889,7 @@ impl Shell {
             "settings.account" => {
                 let Some(anchor) = self.settings_page.as_ref().and_then(|page| page.row_rect_for_key(key)) else { return };
                 let items: Vec<MarkedItem<Pick>> = self.accounts.iter().enumerate().map(|(i, account)| {
-                    Item::new(Pick::Acct(Acct::Switch(i)), mdshared_ui::menu::escape_access(&account.name))
+                    Item::new(Pick::SettingsAccount(account.login.key.clone()), mdshared_ui::menu::escape_access(&account.name))
                         .radio(i == self.active).detail(account.email.clone())
                 }).collect();
                 let mut menu = Menu::new_marked(items, anchor.x, anchor.bottom(), false).around(anchor);

@@ -277,7 +277,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
 }
 
 /// Without the keystore (the demo, the automation) the rows kept in it are not shown: the admin
-/// key and its heading on About & backup.
+/// key and its heading on Security.
 pub fn without_store_rows(mut rows: Vec<SettingRow>, store: bool) -> Vec<SettingRow> {
     if !store { rows.retain(|r| r.key != "admin.key" && !(r.kind == "section" && r.label == "Stalwart admin")); }
     rows
@@ -503,6 +503,7 @@ pub struct Page {
     /// change is refused (it would be written over data the page has not seen).
     pub server_ready: bool,
     pub(super) server_loading: bool,
+    pub(super) inbox_sync_supported: bool,
     deferred: Vec<Act>,
     /// When the Filters list was last read again on its own (`settings_filters_refresh`).
     pub(super) refreshed: Option<std::time::Instant>,
@@ -537,7 +538,7 @@ impl Page {
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, server_loading: false, deferred: vec![],
+            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
@@ -669,12 +670,16 @@ impl Page {
             self.ai_saved = self.ai_form.clone();
         }
         let rows = self.rows_of(&s, &id, &self.config());
+        let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
+            self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
+        let (scope, mixed) = scopes.page(&id, &rows, &self.account.email);
+        self.scope = scope;
         self.disabled = rows.iter().filter_map(|r| {
             let (parent, _) = catalog::dependency(&r.key)?;
             catalog::parent_off(&rows, parent).then(|| r.key.clone())
         }).collect();
         let label = self.title_of(&id);
-        let rows = if self.query.is_empty() || catalog::page_hit(&id, &label, &self.query) {
+        let mut rows = if self.query.is_empty() || catalog::page_hit(&id, &label, &self.query) {
             rows
         } else {
             let sections: Vec<_> = catalog::sections(&id, &self.query).collect();
@@ -690,7 +695,17 @@ impl Page {
             }
             filtered
         };
-        self.scope = catalog::scope(&s, &id, &self.account.email, self.accounts_only);
+        for row in &mut rows {
+            if let Some(scope) = mixed.then(|| scopes.row(row)).flatten() {
+                let label = scope.label();
+                row.desc = if row.desc.is_empty() { format!("{label}.") }
+                    else if row.desc.starts_with(ai::KEY_REENTRY) { format!("{} {label}.", row.desc) }
+                    else { format!("{label}. {}", row.desc) };
+            }
+            if let Some((_, reason)) = catalog::dependency(&row.key) {
+                row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
+            }
+        }
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
         let editor_changed = (is_editor(&self.rows) || is_editor(&rows))
             && !self.rows.iter().map(|r| (&r.key, &r.kind)).eq(rows.iter().map(|r| (&r.key, &r.kind)));
@@ -958,16 +973,6 @@ impl Page {
         if !self.store { rows.retain(|row| !row.key.starts_with("deviceSync.")); }
         if catalog::account_page(id) && self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1 {
             rows.insert(0, row_of("button", "settings.account".into(), "", "", "Switch account"));
-        }
-        for row in &mut rows {
-            if let Some(scope) = catalog::row_scope(s, id, row) {
-                if !row.desc.is_empty() { row.desc.push(' '); }
-                row.desc.push_str(scope);
-                row.desc.push('.');
-            }
-            if let Some((_, reason)) = catalog::dependency(&row.key) {
-                row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
-            }
         }
         without_store_rows(rows, self.store)
     }
@@ -2288,13 +2293,14 @@ impl Page {
         if self.reveal_match {
             self.reveal_match = self.server_loading && self.rows.iter().any(|r| r.label == "Loading settings…");
             let matched = self.rows.iter().position(|row| row.kind != "section" && catalog::row_hit(row, &self.query));
-            let index = matched.or_else(|| self.rows.iter().position(|row| row.kind != "section")).unwrap_or_default();
+            let row = matched.or_else(|| self.rows.iter().position(|row| row.kind != "section")).unwrap_or_default();
+            let index = self.form_index(row);
             self.form.layout(p, body);
-            let control = self.form.rows().get(index).and_then(Row::id);
+            let control = index.and_then(|i| self.form.rows().get(i)).and_then(Row::id);
             if !self.find_focus {
                 if let Some(id) = control { self.form.focus_row(id); }
             }
-            if let Some(index) = self.form.rows().get(index).map(|_| index) {
+            if let Some(index) = index {
                 self.match_flash = Some(index);
                 anim.set("settings-search-result", 1.0);
             }
@@ -3189,6 +3195,8 @@ mod tests {
         for (query, destination, label) in [
             ("app password", "privacy", "App passwords"),
             ("two-step", "privacy", "Two-step sign-in"),
+            ("privacy", "reading", "Remote content"),
+            ("remote content", "reading", "Remote content"),
             ("Starting and closing", "general", "Starting and closing"),
             ("Theme", "appearance", "Theme"),
             ("new address", "addresses", "My other addresses"),
@@ -3207,16 +3215,38 @@ mod tests {
     }
 
     #[test]
+    fn search_reveals_the_form_row_when_the_source_contains_an_undrawn_row() {
+        let mut page = Page::new(false, settings::Account::default());
+        page.query = "needle".into();
+        page.reveal_match = true;
+        page.set_form_rows(vec![
+            row_of("info", String::new(), "Undrawn", "", ""),
+            row_of("toggle", "first".into(), "First", "", ""),
+            row_of("toggle", "needle".into(), "Needle", "", ""),
+        ]);
+        assert!(page.form.focus_row(1));
+        let mut bitmap = mdshared_text::Bitmap::new(900, 720);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let pal = super::super::metrics::Colours::new(false).pal;
+        page.draw_page(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), &pal,
+            Rect::new(0.0, 0.0, 900.0, 720.0), &Metrics::DEFAULT, true, &mut Animator::new());
+        assert_eq!(page.form.focus_id(), Some(2));
+    }
+
+    #[test]
     fn dependent_rows_keep_their_geometry_and_leave_keyboard_focus_when_off() {
         let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         assert!(page.open_id("calendar"));
-        let child = page.row_by_key("calendar", "calendarDayStartHour").unwrap();
+        let child = page.row_by_key("calendar", "calendarDayEndHour").unwrap();
         let parent = page.row_by_key("calendar", "calendarLimitHours").unwrap();
         assert!(parent < child);
         let child_id = form_row(child as u32, &page.rows[child]).unwrap().id().unwrap();
         assert!(page.form.disabled_reason(child_id).unwrap().contains("Limit visible hours"));
         assert!(!page.form.focus_row(child_id));
+        for key in ["calendarDayStartHour", "workday:1"] {
+            assert!(!page.disabled.contains(key), "{key} still affects the calendar");
+        }
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(900, 720);
         let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
@@ -3234,11 +3264,26 @@ mod tests {
     }
 
     #[test]
-    fn moved_settings_keep_row_links_and_scope_labels() {
-        let prefs = Settings::with_prefs(serde_json::json!({"deviceSync.enabled": true, "deviceSync.only.calendar": true}).as_object().unwrap().clone());
-        assert_eq!(catalog::scope(&prefs, "appearance", "", false), "Synced");
-        assert_eq!(catalog::scope(&prefs, "calendar", "", false), "This device");
-        assert_eq!(catalog::scope(&prefs, "privacy", "ann@example.test", false), "Account: ann@example.test");
+    fn system_notification_toggle_leaves_independent_rows_usable() {
+        use crate::notify::{DEVICE_KEY, PREVIEW_KEY, TONE_KEY};
+        let _scope = settings::CacheScope::new();
+        let (mut page, master) = page_with(DEVICE_KEY);
+        page.apply(master as u32, FormValue::Bool(false));
+        for key in ["emailNotificationsEnabled", "emailNotificationSound", "pushNotifyInboxOnly",
+            "calendarNotificationsEnabled", "calendarNotificationSound", "faviconUnreadBadge",
+            "unreadBadgeAllAccounts", "toastDuration", "doNotDisturb"] {
+            let i = page.row_by_key("notifications", key).unwrap();
+            let id = form_row(i as u32, &page.rows[i]).unwrap().id().unwrap();
+            assert!(page.form.focus_row(id), "{key}");
+        }
+        for key in [PREVIEW_KEY, TONE_KEY] {
+            assert!(page.disabled.contains(key), "{key} needs system notifications");
+        }
+        assert!(catalog::dependency("server.vacation.forwardKeep").is_none());
+    }
+
+    #[test]
+    fn moved_settings_keep_row_links() {
         let mut page = Page::new(false, settings::Account::default());
         for (link, destination, key) in [
             ("accessibility/mailTextScale", "appearance", "mailTextScale"),
@@ -3455,11 +3500,18 @@ mod tests {
             .filter(|t| t.id == "work" || t.id == "work/clients" || t.id == "work/budget").collect::<Vec<_>>();
         assert_eq!(mine(login).iter().map(|t| (t.id.as_str(), t.label.as_str(), t.color.as_str())).collect::<Vec<_>>(),
             vec![("work", "Work", "teal"), ("work/clients", "Clients", "teal"), ("work/budget", "Budget", "teal")]);
+        // Identical leaf names can share the table without sharing a path or an edit value.
+        p.tag_name = "Home/Clients".into();
+        assert_eq!(p.create_tag().unwrap(), "home/clients");
+        for (id, path) in [("work/clients", "Work / Clients"), ("home/clients", "home / Clients")] {
+            let row = &p.rows[at(&p, &format!("tag.rename:{id}")).unwrap()];
+            assert_eq!((&*row.label, &*row.text), (path, "Clients"));
+        }
         // a name taken at that level is refused, and the typed name stays for a correction
         p.tag_name = "work/CLIENTS".into();
         assert!(p.create_tag().is_err());
         assert_eq!(p.tag_name, "work/CLIENTS");
-        assert_eq!(crate::tags::defs_for(login).len(), 10);
+        assert_eq!(crate::tags::defs_for(login).len(), 11);
         // rename and colour through the section's rows (the page saves them at once)
         let i = at(&p, "tag.rename:work/clients").unwrap();
         // a sibling has that name: said under the field (the field model), which keeps the text

@@ -112,6 +112,11 @@ fn pref_section(key: &str) -> &'static str {
     }
 }
 
+/// The section that carries this stored preference, including per-login preferences.
+pub(crate) fn preference_section(key: &str) -> Option<&'static str> {
+    (pref_allowed(key) || SCOPED.contains(&key)).then(|| pref_section(key))
+}
+
 pub(super) fn blocked(prefs: &Settings, section: &str) -> bool {
     prefs.bool(&format!("deviceSync.only.{section}"), false)
 }
