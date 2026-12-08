@@ -9,6 +9,7 @@ use mdshared_ui::infobar::Severity;
 use mdshared_ui::theme::Palette;
 use crate::schedule::Act;
 use crate::ui::composer_dialog::{Action as DialogAction, Dialog};
+use super::status::StatusAction;
 
 /// The window's part of it: the Reschedule picker (row, submission) and a write under way.
 #[derive(Default)]
@@ -18,9 +19,18 @@ pub struct SchedUi {
     /// (row, submission) of a reschedule the server did not answer: its banner waits for the
     /// list to be read again, as a new time may be set already.
     unsure: Option<(String, String)>,
+    /// A cancelled send whose message did not go back to Drafts: the client and submission
+    /// its Retry moves it with.
+    restore: Option<(Arc<jmap::Client>, String)>,
 }
 
 const NOT_CONNECTED: &str = "That account is not connected right now.";
+
+/// The line for a cancel that went through whose message stayed out of Drafts, with its Retry.
+fn not_restored_status(submission: String) -> Status {
+    Status::error("The send is cancelled, but the message could not be moved back to Drafts. It is in Sent for now.")
+        .with_action(StatusAction::RetryDraftRestore(submission))
+}
 
 impl Shell {
     /// The banner of the open message when it is a held send in the Scheduled view.
@@ -110,6 +120,12 @@ impl Shell {
                 sh.sched.busy = false;
                 if !sh.is_live(&client) { sh.refresh_banners(); return cx.request_redraw_all(); }
                 match res {
+                    Err(e) if e == jmap::DRAFTS_RESTORE_FAILED => {
+                        // it is no longer held: the Scheduled list loses it, Retry moves only it
+                        sh.sched_not_restored(client, submission);
+                        sh.reload_list();
+                        sh.reload_folders_from(true);
+                    }
                     Err(e) => {
                         let sent = e.contains("already been sent");
                         sh.status = format!("Could not cancel the send: {e}").as_error();
@@ -135,6 +151,48 @@ impl Shell {
                     }
                 }
                 sh.refresh_banners();
+                cx.request_redraw_all();
+            });
+        });
+        cx.request_redraw_all();
+    }
+
+    /// The send `submission` was cancelled but its message is not back in Drafts: say so, with Retry.
+    fn sched_not_restored(&mut self, client: Arc<jmap::Client>, submission: String) {
+        self.sched.restore = Some((client, submission.clone()));
+        self.status = not_restored_status(submission);
+    }
+
+    /// Retry on [`not_restored_status`]: the message of cancelled send `submission` goes back
+    /// to Drafts; the send is not cancelled again.
+    pub(super) fn sched_retry_restore(&mut self, cx: &mut Cx<'_, Msg>, submission: String) {
+        let Some((client, _)) = self.sched.restore.clone().filter(|(_, s)| *s == submission) else {
+            self.status = "Nothing to retry: look for the message in Sent.".as_warning();
+            return cx.request_redraw_all();
+        };
+        if !self.is_live(&client) {
+            self.status = Status::warning("Switch back to that account to try again.");
+            return cx.request_redraw_all();
+        }
+        self.status = "Moving the message back to Drafts\u{2026}".as_info();
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let res = c.restore_canceled_submission(&submission);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&client) { return; }
+                match res {
+                    Ok(_) => {
+                        sh.sched.restore = None;
+                        sh.status = Status::success("The message is back in Drafts.");
+                    }
+                    Err(e) if e == jmap::DRAFTS_RESTORE_FAILED => sh.sched_not_restored(client, submission),
+                    Err(e) => {
+                        sh.sched.restore = None;
+                        sh.status = format!("Could not move the message back to Drafts: {e}").as_error();
+                    }
+                }
+                sh.reload_list();
+                sh.reload_folders_from(true);
                 cx.request_redraw_all();
             });
         });
@@ -220,6 +278,15 @@ mod tests {
         let emails = vec![json!({"id": id, "threadId": id, "mailboxIds": {"in": true}, "keywords": {"$seen": true},
             "submissionId": submission, "receivedAt": "2030-01-02T09:00:00Z"})];
         mail::list_landed_local(load.generation, crate::jmap::ListPage { emails, total: 1, ..Default::default() });
+    }
+
+    #[test]
+    fn a_cancel_whose_move_failed_says_the_send_is_cancelled_and_offers_retry() {
+        let status = not_restored_status("sub-9".into());
+        assert!(status.text().starts_with("The send is cancelled, but the message could not be moved back to Drafts."), "{}", status.text());
+        assert!(!status.text().contains("Could not cancel"));
+        assert_eq!(status.action(), Some(&StatusAction::RetryDraftRestore("sub-9".into())));
+        assert_eq!(status.action().unwrap().label(), "Retry");
     }
 
     #[test]

@@ -2006,7 +2006,7 @@ impl Shell {
                     if let Some(m) = self.demo_out.thread.pop() { if let Some(i) = m["id"].as_str() { self.demo_out.gone.insert(i.to_string()); } }
                 }
                 let result = if std::mem::take(&mut self.demo_out.fail_undo_restore) {
-                    Err("Drafts restore failed. The server kept the message.".into())
+                    Err(jmap::DRAFTS_RESTORE_FAILED.into())
                 } else { Ok(None) };
                 self.undone(cx, result, u);
             }

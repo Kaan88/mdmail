@@ -27,6 +27,9 @@ pub(super) enum StatusAction {
     Undo { login: String, op: UndoOp },
     /// Restart now: the update that was downloaded is ready.
     Restart,
+    /// Move the message of canceled scheduled send `submission` back to Drafts again (the cancel
+    /// went through, the move did not).
+    RetryDraftRestore(String),
 }
 
 /// A change the toast's Undo link reverses, with what it needs to do so.
@@ -56,7 +59,7 @@ pub(super) struct MailRetry {
 impl StatusAction {
     /// The label of the toast's link.
     pub(super) fn label(&self) -> &'static str {
-        match self { StatusAction::RetryMail(_) => "Retry", StatusAction::Undo { .. } => "Undo", StatusAction::Restart => "Restart to update" }
+        match self { StatusAction::RetryMail(_) | StatusAction::RetryDraftRestore(_) => "Retry", StatusAction::Undo { .. } => "Undo", StatusAction::Restart => "Restart to update" }
     }
 }
 

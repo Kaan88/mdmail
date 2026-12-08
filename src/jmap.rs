@@ -2983,12 +2983,30 @@ impl Client {
             }
             return Err("The server could not confirm the cancellation.".into());
         }
+        self.restore_canceled(&acc, submission)
+    }
+
+    /// Retry of a cancel whose move back to Drafts failed ([`DRAFTS_RESTORE_FAILED`]): only the
+    /// move, for submission `id` that the server says is canceled; nothing is canceled again.
+    pub fn restore_canceled_submission(&self, id: &str) -> R<Option<DraftLocation>> {
+        let acc = self.account_for("urn:ietf:params:jmap:submission");
+        let replies = self.call(json!([["EmailSubmission/get", {
+            "accountId": acc, "ids": [id], "properties": ["id", "emailId", "undoStatus"]
+        }, "g"]]))?;
+        let submission = replies[0][1]["list"].as_array().into_iter().flatten().find(|s| s["id"] == id)
+            .ok_or("The canceled send is no longer on the server. Look for the message in Sent.")?;
+        if submission["undoStatus"] == "final" { return Err("The message has already been sent.".into()); }
+        if submission["undoStatus"] != "canceled" { return Err("This send is not cancelled.".into()); }
+        self.restore_canceled(&acc, submission)
+    }
+
+    /// The canceled `submission`'s message back to Drafts; its record goes only once it is there.
+    fn restore_canceled(&self, acc: &str, submission: &Value) -> R<Option<DraftLocation>> {
+        let id = submission["id"].as_str().unwrap_or_default();
         let eid = submission["emailId"].as_str().ok_or("The server did not identify the canceled message.")?;
-        if !self.restore_draft_in(&acc, eid) {
-            return Err("Drafts restore failed. The server kept the message.".into());
-        }
+        if !self.restore_draft_in(acc, eid) { return Err(DRAFTS_RESTORE_FAILED.into()); }
         let _ = self.call(json!([["EmailSubmission/set", {"accountId": acc, "destroy": [id]}, "d"]]));
-        Ok(Some(DraftLocation { account: acc, id: eid.into() }))
+        Ok(Some(DraftLocation { account: acc.into(), id: eid.into() }))
     }
 
     /// Move a message back to Drafts with `$draft`; retry once with fresh folder roles.
@@ -3653,6 +3671,10 @@ pub fn http_date(v: &str) -> Option<i64> {
 pub fn went_back(since: &str, new: &str) -> bool {
     matches!((stalwart_change_id(since), stalwart_change_id(new)), (Some(a), Some(b)) if b < a)
 }
+
+/// A cancel that went through whose message could not be moved back to Drafts: the canceled
+/// record stays so the move can be tried again ([`Client::restore_canceled_submission`]).
+pub const DRAFTS_RESTORE_FAILED: &str = "Drafts restore failed. The server kept the message.";
 
 /// A reschedule whose new submission may or may not exist: nothing more was changed.
 pub const RESCHEDULE_UNKNOWN: &str = "The server did not answer, and mdmail could not check whether the message is still scheduled. Nothing else was changed. Refresh to check before you try again.";
@@ -5044,6 +5066,41 @@ mod tests {
         // the old time has passed (or is about to): straight back to Drafts
         assert_eq!(reschedule_fallbacks(Some(10_000), 10_000), vec![RestoreDraft]);
         assert_eq!(reschedule_fallbacks(None, 0), vec![RestoreDraft]);
+    }
+
+    #[test]
+    fn a_cancel_whose_drafts_move_fails_keeps_the_record_and_retry_only_moves() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let move_fails = Arc::new(AtomicBool::new(true));
+        let fails = move_fails.clone();
+        let c = Client::fake("https://cancel-move.example.test", "a", &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            if let Some(r) = composition_reply(method, tag) { return Ok(vec![r]); }
+            let kind = match method {
+                "EmailSubmission/set" if args["destroy"].is_array() => "destroy",
+                "EmailSubmission/set" => "cancel",
+                "EmailSubmission/get" => "get",
+                "Email/set" => "move",
+                _ => panic!("unexpected {method}"),
+            };
+            log.lock().unwrap().push(kind.into());
+            Ok(vec![match kind {
+                "cancel" => json!([method, {"updated": {"sub": null}}, tag]),
+                "get" => json!([method, {"list": [{"id": "sub", "emailId": "mail", "undoStatus": "canceled"}]}, tag]),
+                "move" if fails.load(Ordering::Relaxed) => json!([method, {"notUpdated": {"mail": {"type": "forbidden"}}}, tag]),
+                "move" => json!([method, {"updated": {"mail": null}}, tag]),
+                _ => json!([method, {"destroyed": ["sub"]}, tag]),
+            }])
+        });
+        assert_eq!(c.cancel_submission("sub").unwrap_err(), DRAFTS_RESTORE_FAILED);
+        assert!(!seen.lock().unwrap().contains(&"destroy".to_string()), "the canceled record stays for Retry");
+        seen.lock().unwrap().clear();
+        move_fails.store(false, Ordering::Relaxed);
+        let back = c.restore_canceled_submission("sub").unwrap().unwrap();
+        assert_eq!((back.account.as_str(), back.id.as_str()), ("a", "mail"));
+        assert_eq!(*seen.lock().unwrap(), ["get", "move", "destroy"], "Retry does not cancel again");
     }
 
     /// How the fake server answers a reschedule's new submission and the check after it.
