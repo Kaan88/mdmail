@@ -3389,6 +3389,37 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   per-item records by a three-way diff against the array record it replaced, not against the
   current items (otherwise an item edited here since is reverted).
 
+## ai-connections-merge — AI connections sync by connection id (R11)
+
+- Built as designed under ai-key-sync R11, both caveats in. `assistant/connectionItems` is a
+  `Shape::Set` block (`Source::Assistant("connections")`, item id `digest(id)`) and replaces the
+  `Shape::Value` `assistant/connections` block in the snapshot. In `worker::sync`, on the document
+  as read: `reconcile_connections` (a list record newer than every item record, or no items yet,
+  is three-way diffed against the live items, which are what it replaced, and merged in with the
+  list's stamp); then this device's edits; then `publish_connections` writes the list from the
+  merged items (the document's order, then additions) with the newest item's stamp, never older
+  than the record it replaces. A local edit not yet synced is not in the items, so an older
+  build's write cannot revert it.
+- Apply: `config::connections_by_id` applies by id; a connection changed here during the sync
+  keeps this device's version, and the applied baseline records it as read, so it goes out next.
+  The whole-list baseline is kept too (for a downgrade). `carry_connection_baseline`: a profile an
+  older build synced gets a per-item baseline from it when the list is unchanged since; a list
+  edited before the upgrade and not synced counts as edited in full (the older build's behaviour;
+  a removal in it is lost and the connection comes back: unlikely, the edit's sync runs 2 s after
+  it and at exit).
+- Removal vs edit: the later change wins, as in every synced list (a tombstone is a record with
+  its stamp). Keys: `key_slot_set` returns the entries of tombstoned connections as removed (out
+  of the snapshot, so a tombstone syncs; deleted in `persist_keys` whatever the envelope holds),
+  only while Assistant sync is on here. `revived_connections` (a document tombstone this device's
+  edit overrode, or this device's removal that lost) feeds `keep_revived_keys`: the removal's key
+  tombstone gives way to the envelope's live key, else this device's key with the sync's stamp.
+- Mixed versions: an older build ignores `connectionItems` (kept in the document), reads and
+  writes the whole list as before; its writes are merged per connection, but a write from a stale
+  list still reverts connections it had not seen change (as before R11).
+- Unlikely, not handled: key sync locked during the sync where a removal loses (the key can be
+  lost); a connection removed elsewhere and edited here in the same sub-second window (its key is
+  deleted while the connection stays).
+
 ## appearance-cleanup
 
 - A1: Mica and Acrylic are gone. The "backdrop" setting is a removed key (`REMOVED_KEYS`: an old value in a settings file, backup or sync payload loads and is ignored; sync no longer lists it). `Shell::apply_backdrop`, `backdrop_for` and its test, the `cx.frost` marks, the over-chrome fills (`kit::fill`, the settings nav row, the rail and sidebar ink), `platform::win::hold_window_mode` with its test and the frosted-hover test are removed. The toolkit's backdrop defaults to Off and mdmail never asks for another, so the chrome is opaque everywhere. Windows: the window's dark flag is put back at mdmail's theme (`Shell::restore_window_mode`) on a theme change and when the window gets focus, since winit resets it on a setting change.
