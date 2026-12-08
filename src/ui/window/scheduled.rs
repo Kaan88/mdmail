@@ -26,6 +26,18 @@ pub struct SchedUi {
 
 const NOT_CONNECTED: &str = "That account is not connected right now.";
 
+/// What a Retry of the move back to Drafts says, and whether Retry stays: only an answer that
+/// settles it (done, gone, sent, not cancelled) ends it; a timeout or any other failure keeps it.
+fn restore_retry_answer(submission: &str, res: Result<(), String>) -> (bool, Status) {
+    match res {
+        Ok(()) => (false, Status::success("The message is back in Drafts.")),
+        Err(e) if e == jmap::DRAFTS_RESTORE_FAILED => (true, not_restored_status(submission.into())),
+        Err(e) if jmap::restore_retry_settled(&e) => (false, format!("Could not move the message back to Drafts: {e}").as_error()),
+        Err(e) => (true, Status::error(format!("Could not move the message back to Drafts: {e} It is in Sent for now."))
+            .with_action(StatusAction::RetryDraftRestore(submission.into()))),
+    }
+}
+
 /// The line for a cancel that went through whose message stayed out of Drafts, with its Retry.
 fn not_restored_status(submission: String) -> Status {
     Status::error("The send is cancelled, but the message could not be moved back to Drafts. It is in Sent for now.")
@@ -180,17 +192,9 @@ impl Shell {
             let res = c.restore_canceled_submission(&submission);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&client) { return; }
-                match res {
-                    Ok(_) => {
-                        sh.sched.restore = None;
-                        sh.status = Status::success("The message is back in Drafts.");
-                    }
-                    Err(e) if e == jmap::DRAFTS_RESTORE_FAILED => sh.sched_not_restored(client, submission),
-                    Err(e) => {
-                        sh.sched.restore = None;
-                        sh.status = format!("Could not move the message back to Drafts: {e}").as_error();
-                    }
-                }
+                let (keep, status) = restore_retry_answer(&submission, res.map(|_| ()));
+                sh.sched.restore = keep.then(|| (client, submission));
+                sh.status = status;
                 sh.reload_list();
                 sh.reload_folders_from(true);
                 cx.request_redraw_all();
@@ -287,6 +291,23 @@ mod tests {
         assert!(!status.text().contains("Could not cancel"));
         assert_eq!(status.action(), Some(&StatusAction::RetryDraftRestore("sub-9".into())));
         assert_eq!(status.action().unwrap().label(), "Retry");
+    }
+
+    #[test]
+    fn a_retry_that_times_out_keeps_retry_and_only_a_settled_answer_ends_it() {
+        let retry = Some(StatusAction::RetryDraftRestore("sub-9".into()));
+        let (keep, status) = restore_retry_answer("sub-9", Err("The request timed out.".into()));
+        assert!(keep, "a timeout says nothing about the message: Retry stays");
+        assert_eq!(status.action(), retry.as_ref());
+        let (keep, status) = restore_retry_answer("sub-9", Err(jmap::DRAFTS_RESTORE_FAILED.into()));
+        assert!(keep);
+        assert_eq!(status.action(), retry.as_ref());
+        for settled in [jmap::CANCELED_SEND_GONE, jmap::ALREADY_SENT, jmap::SEND_NOT_CANCELLED] {
+            let (keep, status) = restore_retry_answer("sub-9", Err(settled.into()));
+            assert!(!keep && status.action().is_none(), "{settled}");
+        }
+        let (keep, status) = restore_retry_answer("sub-9", Ok(()));
+        assert!(!keep && status.action().is_none());
     }
 
     #[test]

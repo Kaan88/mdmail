@@ -3039,9 +3039,9 @@ impl Client {
             "accountId": acc, "ids": [id], "properties": ["id", "emailId", "undoStatus"]
         }, "g"]]))?;
         let submission = replies[0][1]["list"].as_array().into_iter().flatten().find(|s| s["id"] == id)
-            .ok_or("The canceled send is no longer on the server. Look for the message in Sent.")?;
-        if submission["undoStatus"] == "final" { return Err("The message has already been sent.".into()); }
-        if submission["undoStatus"] != "canceled" { return Err("This send is not cancelled.".into()); }
+            .ok_or(CANCELED_SEND_GONE)?;
+        if submission["undoStatus"] == "final" { return Err(ALREADY_SENT.into()); }
+        if submission["undoStatus"] != "canceled" { return Err(SEND_NOT_CANCELLED.into()); }
         self.restore_canceled(&acc, submission)
     }
 
@@ -3730,6 +3730,16 @@ pub fn went_back(since: &str, new: &str) -> bool {
 /// A cancel that went through whose message could not be moved back to Drafts: the canceled
 /// record stays so the move can be tried again ([`Client::restore_canceled_submission`]).
 pub const DRAFTS_RESTORE_FAILED: &str = "Drafts restore failed. The server kept the message.";
+
+/// [`Client::restore_canceled_submission`]'s answers that settle it: trying again changes nothing.
+pub const CANCELED_SEND_GONE: &str = "The canceled send is no longer on the server. Look for the message in Sent.";
+pub const ALREADY_SENT: &str = "The message has already been sent.";
+pub const SEND_NOT_CANCELLED: &str = "This send is not cancelled.";
+
+/// Whether a failed move back to Drafts is settled (the server said so) rather than worth a Retry.
+pub fn restore_retry_settled(error: &str) -> bool {
+    [CANCELED_SEND_GONE, ALREADY_SENT, SEND_NOT_CANCELLED].contains(&error)
+}
 
 /// A reschedule whose new submission may or may not exist: nothing more was changed.
 pub const RESCHEDULE_UNKNOWN: &str = "The server did not answer, and mdmail could not check whether the message is still scheduled. Nothing else was changed. Refresh to check before you try again.";
