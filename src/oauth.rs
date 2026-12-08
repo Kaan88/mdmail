@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 const DATA_SCOPE_PREFIX: &str = "urn:ietf:params:oauth:scope:";
 const WANTED: [&str; 4] = ["openid", "email", "profile", "offline_access"];
+/// Stalwart scopes (v1.0.2+) that gate app passwords, API keys, passkeys, password change (`security`)
+/// and account settings and encryption keys (`settings`). `...:full` is never requested.
+const STALWART_SCOPES: [&str; 2] = ["urn:stalwart:oauth:scope:security", "urn:stalwart:oauth:scope:settings"];
 
 #[derive(Clone, Debug)]
 pub struct Meta {
@@ -64,6 +67,7 @@ fn pick_scope(supported: &Value) -> String {
     let data: Vec<&str> = list.iter().filter_map(|x| x.as_str()).filter(|s| s.starts_with(DATA_SCOPE_PREFIX)).collect();
     let mut out: Vec<String> = WANTED.iter().filter(|s| has(s)).map(|s| s.to_string()).collect();
     out.extend(data.iter().map(|s| s.to_string()));
+    out.extend(STALWART_SCOPES.iter().filter(|s| has(s)).map(|s| s.to_string()));
     out.dedup();
     out.join(" ")
 }
@@ -750,6 +754,20 @@ pub fn remembered() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_asks_for_security_and_settings_when_offered_and_never_full() {
+        let all = json!(["openid","offline_access","urn:ietf:params:oauth:scope:mail","urn:stalwart:oauth:scope:security","urn:stalwart:oauth:scope:settings","urn:stalwart:oauth:scope:full"]);
+        let got = pick_scope(&all);
+        let l: Vec<&str> = got.split(' ').collect();
+        assert!(l.contains(&"urn:stalwart:oauth:scope:security") && l.contains(&"urn:stalwart:oauth:scope:settings"));
+        assert!(l.contains(&"urn:ietf:params:oauth:scope:mail") && l.contains(&"openid"));
+        assert!(!got.contains(":full"));
+        let old = json!(["openid","urn:ietf:params:oauth:scope:mail","urn:stalwart:oauth:scope:full"]);
+        let got = pick_scope(&old);
+        assert!(!got.contains("stalwart") && got.contains("mail"));
+        assert!(!pick_scope(&Value::Null).contains("stalwart"));
+    }
     use crate::secrets::testkit::Fake;
 
     #[test]

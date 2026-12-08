@@ -155,10 +155,16 @@ pub fn update_encryption_calls(account: &str, kind: &str, public_key: Option<&st
 
 // ---------------------------------------------------------------- response parsing
 
+/// Stalwart refuses these calls to a browser sign-in made before the security and settings scopes were requested.
+const NEEDS_SIGN_IN_AGAIN: &str = "You do not have permission to do that. If you signed in with your browser, sign in again to allow this.";
+
 /// The arguments of the first `method` response; else the server's method error; else a note.
 pub fn result_of<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
     if let Some(r) = responses.iter().find(|r| r[0] == method) { return Ok(&r[1]); }
-    if let Some(e) = responses.iter().find(|r| r[0] == "error") { return Err(crate::jmap::method_error(&e[1])); }
+    if let Some(e) = responses.iter().find(|r| r[0] == "error") {
+        if e[1]["type"] == "forbidden" { return Err(NEEDS_SIGN_IN_AGAIN.into()); }
+        return Err(crate::jmap::method_error(&e[1]));
+    }
     Err(format!("The server's answer had no {method} part."))
 }
 
@@ -960,6 +966,12 @@ pub fn load(c: &Client, cache: &Shared) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forbidden_security_call_says_to_sign_in_again() {
+        let r = vec![json!(["error", {"type": "forbidden"}, "c"])];
+        assert!(result_of(&r, "x:AppPassword/get").unwrap_err().contains("sign in again"));
+    }
 
     fn session(cap: Option<&str>) -> Value {
         let caps = match cap { Some(c) => json!({"urn:ietf:params:jmap:mail": {}, c: {}}), None => json!({"urn:ietf:params:jmap:mail": {}}) };
