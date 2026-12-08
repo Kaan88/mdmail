@@ -774,6 +774,7 @@ impl Shell {
             Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),
             Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(Op::TaskPatch(id, patch), String::new()),
             Act::Seq(acts) => { for a in acts { self.cal_act(cx, a); } }
+            Act::CloseEditor => self.ask_close_editor(cx, super::folder_menu::EditorKind::Calendar),
             Act::NewTask(text) => {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
                 match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(Op::NewTask(t, d), "Task added.".into()), None => {} }
@@ -878,6 +879,23 @@ impl Shell {
     /// Runs a change: on the server through the write queue, or on the demo's events. The page
     /// shows "Saving..." until it is done; `ok` is the status line after it.
     fn cal_write(&mut self, op: Op, ok: String) {
+        // a drag that moved an event offers Undo, but not for a series moved whole or from here on: its
+        // occurrences take new ids once the start moves, so a move back could not find them
+        let undo = match &op {
+            Op::Move { id, scope, .. } if move_undoable(id, *scope) => self.cal.page.as_ref().and_then(|p| p.occurrence_start(id))
+                .map(|(to, all_day)| UndoOp::CalendarMove { id: id.clone(), to, all_day, scope: *scope }),
+            _ => None,
+        };
+        self.cal_write_with(op, ok, undo);
+    }
+
+    /// Undo of a drag: the occurrence goes back to its old start (this write offers no Undo itself).
+    pub(super) fn cal_undo_move(&mut self, id: String, to: NaiveDateTime, all_day: bool, scope: i32) {
+        self.cal_write_with(Op::Move { id, to, all_day, scope }, "Move undone.".into(), None);
+    }
+
+    fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
+        let undo = undo.map(|u| self.undo_action(u));
         self.cal_bind_notes();
         let note = match (&op, self.cal.page.as_mut()) {
             (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str).map(|text| {
@@ -912,7 +930,7 @@ impl Shell {
                         if sh.is_live(&c) {
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                             let saved = res.is_ok();
-                            sh.cal_written(res, message, save);
+                            sh.cal_written(res, message, save, undo);
                             if save { sh.editor_save_done(cx, super::folder_menu::EditorKind::Calendar, saved); }
                         }
                         cx.request_redraw_all();
@@ -925,7 +943,7 @@ impl Shell {
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
                 let res = res.map(|_| ());
                 if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
-                self.cal_written(res, message, save);
+                self.cal_written(res, message, save, undo);
             }
         }
     }
@@ -954,13 +972,13 @@ impl Shell {
 
     /// A write is done (or failed): the editor closes or says why not after its own save
     /// (`save`), the data is read again.
-    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool) {
+    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool, undo: Option<StatusAction>) {
         if let Some(p) = self.cal.page.as_mut() {
             p.busy = None;
             if save { p.editor_done(res.clone()); }
         }
         match &res {
-            Ok(()) => { if !ok.is_empty() { self.status = Status::success(ok); } }
+            Ok(()) => { if !ok.is_empty() { self.status = match undo { Some(a) => Status::success(ok).with_action(a), None => Status::success(ok) }; } }
             Err(e) => self.status = format!("Could not save the change: {e}").as_error(),
         }
         if matches!(self.session, Session::Live { .. }) {
@@ -2274,5 +2292,24 @@ mod tests {
         // a series' first occurrence: "this and following" is all of it
         let first = plan_save(&master, "2026-11-02T09:00:00", &data, 1, None, &[]);
         assert!(matches!(&first.0[..], [Step::Update(..)]));
+    }
+}
+
+/// Whether a move of occurrence `id` in `scope` (0 this one, 1 this and following, 2 all) can be undone: a
+/// series' own occurrences only (a plain event has no occurrences to lose).
+fn move_undoable(id: &str, scope: i32) -> bool {
+    match calendar::rid_of(id) { Some(_) => scope == 0, None => true }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::move_undoable;
+
+    #[test]
+    fn only_a_move_that_can_be_found_again_offers_undo() {
+        assert!(move_undoable("e", 2), "a plain event moves back by its id");
+        assert!(move_undoable("s|2040-02-07T09:00:00", 0), "one occurrence is an override with the same id");
+        assert!(!move_undoable("s|2040-02-07T09:00:00", 2), "a whole series gets new occurrence ids");
+        assert!(!move_undoable("s|2040-02-07T09:00:00", 1), "this and following splits the series");
     }
 }

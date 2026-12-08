@@ -138,6 +138,8 @@ pub enum Act {
     New(NaiveDateTime, NaiveDateTime, bool),
     /// Open the editor for an occurrence (its id).
     Edit(String),
+    /// Esc or Cancel on the event editor with unsaved changes: the window asks Save, Discard or Cancel.
+    CloseEditor,
     PreviewSplit(String),
     ConfirmSplit(String, Option<crate::cal_editor::FinishSplit>),
     KeepOriginalSplit(String),
@@ -939,6 +941,9 @@ impl Page {
 
     fn occ(&self, id: &str) -> Option<&Occ> { self.occs.iter().find(|o| o.id == id) }
 
+    /// Where occurrence `id` starts as shown, and whether it is all-day: what a drag's Undo puts it back to.
+    pub fn occurrence_start(&self, id: &str) -> Option<(NaiveDateTime, bool)> { self.occ(id).map(|o| (o.start, o.all_day)) }
+
     /// Whether the list of task `id` takes changes.
     fn task_writable(&self, id: &str) -> bool { self.tasks.iter().find(|t| t.id == id).is_none_or(|t| self.writable(&t.form.list)) }
 
@@ -1574,6 +1579,7 @@ impl Page {
         let Some(ed) = self.editor.as_mut() else { return a };
         match ed.take_act() {
             EdAct::None | EdAct::Redraw => a,
+            EdAct::Close if ed.has_unsaved_changes() => Act::CloseEditor,
             EdAct::Close => { self.editor = None; Act::Redraw }
             EdAct::Delete(id) => { self.editor = None; self.ask_delete(id) }
             EdAct::Save => match ed.save_out() {
@@ -1848,7 +1854,8 @@ impl Page {
                 };
             }
             return match name {
-                KeyName::Escape => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
+                // Cancel is the dialog's only button: Escape, Enter and Space answer it
+                KeyName::Escape | KeyName::Enter | KeyName::Space => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
                 KeyName::Char('1') => self.answer_scope(0),
                 KeyName::Char('2') => self.answer_scope(1),
                 KeyName::Char('3') => self.answer_scope(2),
@@ -2167,22 +2174,22 @@ impl Page {
             let title = if let Ask::Unsubscribe(id) = &ask { self.cals.iter().find(|c| &c.id == id).map(|c| format!("Unsubscribe from \u{201c}{}\u{201d}?", c.name)).unwrap_or(title) } else { title };
             let action = match ask { Ask::Unsubscribe(_) => "Unsubscribe", Ask::FinishSplit { .. } => "Finish split", _ => "Delete" };
             let hover = match self.hover { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None };
-            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, action, hover, match self.pressed { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None }, self.confirm_focus);
+            // deleting and unsubscribing are red; finishing a split is careful (Cancel the default)
+            let tone = match ask { Ask::FinishSplit { .. } => super::confirm::Tone::Careful, _ => super::confirm::Tone::Destructive };
+            let (cancel, del) = super::confirm::draw(p, pal, w, m.text, &title, text, action, tone, hover, match self.pressed { Some(Hit::ConfirmYes) => Some(true), Some(Hit::ConfirmNo) => Some(false), _ => None }, self.confirm_focus);
             self.hits.push((Hit::ConfirmYes, del));
             self.hits.push((Hit::ConfirmNo, cancel));
             return;
         }
-        p.fill_a(w, tk::SCRIM, tk::scrim_alpha(pal.dark));
-        let body_h = 100.0 + opts.len() as f32 * 36.0;
-        let c0 = overlay::dialog_card(420.0, body_h + overlay::DIALOG_FOOTER, w.w, w.h);
-        let card = Rect::new(c0.x + w.x, c0.y + w.y, c0.w, c0.h);
-        let foot = crate::ui::elevation::dialog_card(p, pal, card);
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, card.x + overlay::DIALOG_PAD, card.y + 34.0, title, pal.text, card.w - 2.0 * overlay::DIALOG_PAD);
-        p.text(Face::Ui, m.text, card.x + overlay::DIALOG_PAD, card.y + 66.0, text, pal.muted, card.w - 2.0 * overlay::DIALOG_PAD);
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let mut y = card.y + 90.0;
+        // which occurrences: a line, one row per answer, and Cancel (the only button, so the default)
+        let dlg = scope_dialog(title, opts.len());
+        let look = super::dialog::Look { disabled: 0, hover: (self.hover == Some(Hit::ScopeCancel)).then_some(0), pressed: None, focus: Some(dlg.default_focus()) };
+        let (frame, _) = dlg.frame(p, pal, w, m.text, look, 1.0, super::kit::key("cal-scope"));
+        let c = frame.content;
+        p.text(Face::Ui, m.text, c.x, c.y + 10.0, text, pal.muted, c.w);
+        let mut y = c.y + 28.0;
         for (label, n) in &opts {
-            let r = Rect::new(card.x + overlay::DIALOG_PAD, y, card.w - 2.0 * overlay::DIALOG_PAD, 32.0);
+            let r = Rect::new(c.x, y, c.w, 32.0);
             let disabled = *n == 1 && self.following_refusal.is_some();
             let hot = !disabled && self.hover == Some(Hit::ScopeOpt(*n));
             p.frame(r, tk::RADIUS, if hot { pal.hover } else { mix(pal.popup, pal.text, 0.04) }, pal.popup_line);
@@ -2191,15 +2198,15 @@ impl Page {
             self.hits.push((Hit::ScopeOpt(*n), r));
             y += 36.0;
         }
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(foot.right() - overlay::DIALOG_PAD - cw, by, cw, tk::BTN_H);
-        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ScopeCancel), false);
-        self.hits.push((Hit::ScopeCancel, cancel));
+        dlg.finish(p, pal, &frame);
+        self.hits.push((Hit::ScopeCancel, frame.buttons[0]));
     }
 
     // ---------------- sidebar ----------------
 
     fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+        // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
+        if side.w <= 0.0 {  return; }
         let s = layout::side_parts(side, m, false, false);
         let label = if self.view == View::Tasks { "New task" } else { "New event" };
         let bw = button::width_with_icon(p, label, button::Kind::Primary) + 10.0;
@@ -3236,6 +3243,12 @@ impl Fields for Page {
             || self.editor.as_ref().is_some_and(|e| e.text_menu_open())
             || self.task_panel.as_ref().is_some_and(|t| t.text_menu_open())
     }
+}
+
+/// The "which events" question as a dialog of the builder: a line and `n` answer rows of its
+/// own, and Cancel alone (Escape and Enter answer it).
+pub(super) fn scope_dialog(title: &str, n: usize) -> super::dialog::Dialog {
+    super::dialog::Dialog::new(title, "").content(28.0 + n as f32 * 36.0).button(super::dialog::Role::Cancel, "Cancel")
 }
 
 #[cfg(test)]

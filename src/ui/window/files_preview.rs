@@ -5,6 +5,7 @@ use crate::files_view::{self as model, Kind, Shown};
 use crate::ui::webview::{self, FileFailure, LinkAct, MailWeb, Place, WebEvent};
 use mdshared_ui::controls::button;
 use mdshared_ui::gfx::Wrap;
+use mdshared_ui::theme::Palette;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control { Close, Previous, Next, Download, Details, Fit, ZoomIn, ZoomOut, Rotate, Image(usize) }
@@ -67,13 +68,20 @@ impl FilePreview {
         self.scroll = (self.scroll + by).clamp(0.0, self.scroll_limit);
     }
 
-    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, notice_height: f32) {
+    fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, notice_height: f32, pal: &Palette) {
         self.hits.clear();
-        let pal = &mdshared_ui::theme::DARK;
-        let r = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
+        let window = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
+        // the window's title row stays its own (dimmed, not written over): the preview's header
+        // starts under it
+        let r = Rect::new(0.0, f.title.bottom(), window.w, (window.h - f.title.bottom()).max(0.0));
         let head = Rect::new(r.x, r.y, r.w, 52.0);
         let stage = Rect::new(r.x, head.bottom(), r.w, (r.h - head.h).max(1.0));
-        p.fill_a(r, [0, 0, 0], 0.82);
+        // a dark scrim over the dark theme, the page's own colour over the light one
+        // (the title row is dimmed less: it stays readable, and its buttons are still the window's)
+        let bar = Rect::new(0.0, 0.0, window.w, r.y);
+        for (area, a) in [(bar, 0.6), (r, 0.94)] {
+            if pal.dark { p.fill_a(area, [0, 0, 0], a); } else { p.fill_a(area, pal.page, a); }
+        }
         p.icon(icons::IMAGE, 16.0, r.x + 26.0, head.cy(), pal.text);
         let pos = self.order.iter().position(|key| key == &self.key).map_or(1, |i| i + 1);
         let position = format!("{pos} of {} · {}", self.order.len(), self.sub);
@@ -95,7 +103,7 @@ impl FilePreview {
         ] {
             if !self.image() && !matches!(id, Control::Close | Control::Details | Control::Download) { continue; }
             right -= w;
-            self.button(p, id, Rect::new(right, head.y + 12.0, w, 32.0), label, icon, pointer);
+            self.button(p, pal, id, Rect::new(right, head.y + 12.0, w, 32.0), label, icon, pointer);
             right -= 6.0;
         }
         let strip_h = self.gallery_height();
@@ -111,7 +119,7 @@ impl FilePreview {
             Some(Shown::Text(text, cut)) => {
                 let note = if *cut { model::CUT_NOTE } else if text.is_empty() { "This file is empty." } else { "" };
                 let start = std::time::Instant::now();
-                self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll, &mut self.text_layout);
+                self.scroll_limit = Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout);
                 self.text_draw_us = start.elapsed().as_micros();
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
@@ -126,7 +134,7 @@ impl FilePreview {
                 let text = self.fallback_text.get_or_insert_with(|| model::doc_text(html, head.as_ref()));
                 let error = if cfg!(target_os = "linux") { "WebKitGTK could not display this document." } else { "WebView2 could not display this document." };
                 let note = if *cut { model::CUT_NOTE } else { error };
-                self.scroll_limit = Self::draw_text(p, body, text, note, &mut self.scroll, &mut self.text_layout);
+                self.scroll_limit = Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout);
             }
             Some(Shown::Pdf(_)) => p.text_center(Face::Ui, 14.0, body, if cfg!(target_os = "linux") {
                 "WebKitGTK could not display this PDF. Download it to open it."
@@ -164,7 +172,7 @@ impl FilePreview {
             for i in start..end {
                 let tile = Rect::new(x + (i - start) as f32 * 70.0, stage.bottom() - 66.0, 64.0, 48.0);
                 let same = self.order[i] == self.key;
-                p.frame(tile, 5.0, pal.pane, if same { [220, 123, 83] } else { pal.line });
+                p.frame(tile, 5.0, pal.pane, if same { pal.accent } else { pal.line });
                 let image = files::node(&self.order[i]).and_then(|n| model::thumb_key(&n)).and_then(|key| page.thumbs.get(&key)).flatten();
                 if let Some(image) = image {
                     files_page::draw_thumb_raster(p, &image, tile.inset(2.0));
@@ -174,8 +182,7 @@ impl FilePreview {
         }
     }
 
-    fn draw_text(p: &mut Painter, area: Rect, text: &str, note: &str, scroll: &mut f32, layout: &mut TextLayout) -> f32 {
-        let pal = &mdshared_ui::theme::DARK;
+    fn draw_text(p: &mut Painter, pal: &Palette, area: Rect, text: &str, note: &str, scroll: &mut f32, layout: &mut TextLayout) -> f32 {
         let col = area.inset(16.0);
         let view_h = (col.h - if note.is_empty() { 0.0 } else { 26.0 }).max(0.0);
         if layout.width != col.w {
@@ -215,8 +222,7 @@ impl FilePreview {
         limit
     }
 
-    fn button(&mut self, p: &mut Painter, id: Control, r: Rect, label: &str, icon: &str, pointer: (f32, f32)) {
-        let pal = &mdshared_ui::theme::DARK;
+    fn button(&mut self, p: &mut Painter, pal: &Palette, id: Control, r: Rect, label: &str, icon: &str, pointer: (f32, f32)) {
         let look = button::Look { hovered: r.contains(pointer.0, pointer.1), pressed: self.pressed == Some(id), ..Default::default() };
         button::draw_with_icon(p, pal, r, (!icon.is_empty()).then_some(icon), if icon.is_empty() { label } else { "" }, button::Kind::Subtle, look);
         self.hits.push((id, r));
@@ -366,6 +372,7 @@ impl Shell {
 
     pub(crate) fn files_web_event(&mut self, cx: &mut Cx<'_, Msg>, tag: u32, event: WebEvent) {
         if event.is_user_input() && self.ai_cancel_link_check() { cx.request_redraw_all(); }
+        if self.page_event_in_switch(cx, &event) { return; }
         if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
         if matches!(event, WebEvent::Input) && self.page_took_pointer(cx) { return; }
         if matches!(event, WebEvent::Link(_)) && self.popups().any() { return; }
@@ -512,7 +519,7 @@ impl Shell {
         let covered = self.files_preview_covered(slot);
         if covered { self.files_capture_cover(cx, true); }
         if let Some(web) = &self.files.preview_web {
-            let use_web = !self.account_transition_active() && web.file_clear_ready() && self.files.preview.as_ref().is_some_and(|p| p.use_web);
+            let use_web = !self.signing_out && web.file_clear_ready() && self.files.preview.as_ref().is_some_and(|p| p.use_web);
             let mut place = webview::placement(slot, use_web, covered);
             // coming on screen: this frame's pixels under it first (`MailWeb::prime_show`), or the
             // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
@@ -608,7 +615,7 @@ impl Shell {
         let notice_height = if toast_height > 0.0 { self.files_toast_offset() + toast_height }
             else if self.files_can_undo() { FILES_STATUS_INSET + 8.0 } else { 0.0 };
         if let (Some(preview), Some(page)) = (self.files.preview.as_mut(), self.files.page.as_mut()) {
-            preview.draw(p, f, self.pointer, page, notice_height);
+            preview.draw(p, f, self.pointer, page, notice_height, &self.col.pal);
         }
     }
 

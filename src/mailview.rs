@@ -277,6 +277,17 @@ pub fn reader_bg() -> String {
     if crate::DARK.with(|d| d.get()) { conv_bg().unwrap_or_else(|| "#202020".into()) } else { light_page() }
 }
 
+/// The CSS that draws a message page's scrollbar as the window draws its own (`kit::scroll`):
+/// no arrow buttons, a 12 px strip, a 3 px thumb 3 px in from the edge at rest and an 8 px one
+/// under the pointer, in the palette's thumb colour. The window's bar fades between the two; the
+/// page's changes at once. (No `scrollbar-width` or `scrollbar-color`: Chromium ignores the
+/// `::-webkit-scrollbar` rules on a page that sets either.)
+pub fn scrollbar_css(dark: bool) -> String {
+    let pal = if dark { mdshared_ui::theme::DARK } else { mdshared_ui::theme::LIGHT };
+    let [r, g, b] = pal.thumb;
+    format!("::-webkit-scrollbar{{width:12px;height:12px;background:transparent}}::-webkit-scrollbar-button{{display:none;width:0;height:0}}::-webkit-scrollbar-corner{{background:transparent}}::-webkit-scrollbar-track{{background:transparent}}::-webkit-scrollbar-thumb{{background-color:rgba({r},{g},{b},.55);background-clip:padding-box;border:solid transparent;border-width:0 3px 0 6px;border-radius:6px;min-height:28px}}::-webkit-scrollbar-thumb:horizontal{{border-width:6px 0 3px 0;min-width:28px}}::-webkit-scrollbar-thumb:hover,::-webkit-scrollbar-thumb:active{{background-color:rgba({r},{g},{b},.85);border-width:0 3px 0 1px}}::-webkit-scrollbar-thumb:horizontal:hover,::-webkit-scrollbar-thumb:horizontal:active{{border-width:1px 0 3px 0}}")
+}
+
 /// Chromium (WebView2) resolves the host names of a page's links ahead of a click unless the page
 /// turns it off; the shell and every message or file page do (main.rs csp_with).
 pub const NO_DNS_PREFETCH: &str = "<meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">";
@@ -440,6 +451,110 @@ fn is_html_ws(b: u8) -> bool { matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) 
 /// to scan is not rendered as HTML at all.
 #[cfg(test)]
 pub fn sanitize_mail_html(html: &str) -> String { sanitize_mail_html_opts(html, false) }
+
+/// Style for a blocked remote picture (`blocked_images`): a quiet box of the size the message
+/// gave it, in both themes, in place of the engine's broken-image glyph and alt text.
+pub const BLOCKED_IMG_CSS: &str = "img[data-blocked]{display:inline-block;box-sizing:border-box;background:rgba(128,128,128,.16)!important;border-radius:2px;color:transparent;font-size:0;overflow:hidden;vertical-align:middle}";
+
+/// `html` with each `<img>` that points at the web (`http:`, `https:` or `//`) made a placeholder
+/// while remote content is blocked: its `src` and `srcset` are kept as `data-blocked-src` and
+/// `data-blocked-srcset`, its `alt` becomes its `aria-label`, and the tag says `data-blocked` (`BLOCKED_IMG_CSS` draws it). The engine
+/// would draw a broken-image glyph on a light box in both themes. A picture with no size of its
+/// own is no box (a spacer stays a spacer). "Show images" shows the message again without this.
+pub fn blocked_images(html: &str) -> std::borrow::Cow<'_, str> {
+    let lower = html.to_ascii_lowercase();
+    let b = html.as_bytes();
+    let mut out = String::new();
+    let mut at = 0;
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<img").map(|k| k + from) {
+        from = i + 4;
+        if !b.get(i + 4).is_some_and(|&c| is_html_ws(c) || c == b'/' || c == b'>') { continue; }
+        let Some((attrs, end)) = tag_attrs(html, i + 4) else { break };
+        let remote = attrs.iter().any(|a| (a.name == "src" || a.name == "srcset") && {
+            let v = a.value(html).to_ascii_lowercase();
+            v.starts_with("http:") || v.starts_with("https:") || v.starts_with("//")
+        });
+        if !remote { from = end; continue; }
+        out.push_str(&html[at..i]);
+        // rebuilt attribute by attribute: only an attribute's own name is renamed, so a value that
+        // happens to contain ` alt=` or ` src=` is left alone; the alt text becomes a new, escaped
+        // aria-label (the engine would draw it beside its glyph)
+        out.push_str("<img data-blocked=\"1\"");
+        let mut cur = i + 4;
+        for a in &attrs {
+            out.push_str(&html[cur..a.start]);
+            cur = a.end;
+            match a.name.as_str() {
+                "alt" => {
+                    let l = a.value(html).replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+                    out.push_str(&format!("role=\"img\" aria-label=\"{l}\""));
+                }
+                "src" | "srcset" => { out.push_str("data-blocked-"); out.push_str(&html[a.start..a.end]); }
+                _ => out.push_str(&html[a.start..a.end]),
+            }
+        }
+        out.push_str(&html[cur..end]);
+        at = end;
+        from = end;
+    }
+    if at == 0 { return std::borrow::Cow::Borrowed(html); }
+    out.push_str(&html[at..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// One attribute of a start tag as written: its lowercase name, where it starts and ends (value
+/// included) and where its name ends.
+struct TagAttr { name: String, start: usize, name_end: usize, end: usize }
+
+impl TagAttr {
+    /// The value without its quotes (empty for none), as written.
+    fn value<'a>(&self, html: &'a str) -> &'a str {
+        let rest = html[self.name_end..self.end].trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
+        let Some(v) = rest.strip_prefix('=') else { return "" };
+        let v = v.trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8));
+        match v.chars().next() {
+            Some(q @ ('"' | '\'')) => v[1..].strip_suffix(q).unwrap_or(&v[1..]),
+            _ => v,
+        }
+    }
+}
+
+/// The attributes of the start tag whose name ends at `from`, split as the HTML tokenizer does
+/// (as `sanitize_pass` does), and the index of the `>` that ends the tag. `None` when the text
+/// ends first.
+fn tag_attrs(s: &str, from: usize) -> Option<(Vec<TagAttr>, usize)> {
+    let b = s.as_bytes();
+    let mut attrs = Vec::new();
+    let mut p = from;
+    loop {
+        while p < b.len() && (is_html_ws(b[p]) || b[p] == b'/') { p += 1; }
+        if p >= b.len() { return None; }
+        if b[p] == b'>' { return Some((attrs, p)); }
+        let start = p;
+        p += 1;
+        while p < b.len() && !is_html_ws(b[p]) && b[p] != b'/' && b[p] != b'>' && b[p] != b'=' { p += 1; }
+        let name_end = p;
+        let name = s.get(start..p).unwrap_or("").to_ascii_lowercase();
+        let mut q = p;
+        while q < b.len() && is_html_ws(b[q]) { q += 1; }
+        if q < b.len() && b[q] == b'=' {
+            q += 1;
+            while q < b.len() && is_html_ws(b[q]) { q += 1; }
+            if q < b.len() && (b[q] == b'"' || b[q] == b'\'') {
+                let quote = b[q];
+                q += 1;
+                while q < b.len() && b[q] != quote { q += 1; }
+                if q >= b.len() { return None; }
+                q += 1;
+            } else {
+                while q < b.len() && !is_html_ws(b[q]) && b[q] != b'>' { q += 1; }
+            }
+            p = q;
+        }
+        attrs.push(TagAttr { name, start, name_end, end: p });
+    }
+}
 
 /// `sanitize_mail_html`, and with `links_off` (a message reported as phishing, `$phishing`) every
 /// `<a>` and `<area>` also loses its address (`href`, `xlink:href`, and with them `target`,
@@ -1170,5 +1285,42 @@ console.log('RESULT'+JSON.stringify({{accepted:accepted,refused:__bb.codes()[0].
         assert!(super::links_off());
         super::set_links_off(false);
         assert!(!super::links_off());
+    }
+}
+
+#[cfg(test)]
+mod blocked_image_tests {
+    use super::blocked_images;
+
+    #[test]
+    fn a_blocked_remote_picture_becomes_a_placeholder_and_the_rest_stay() {
+        let h = "<p><img src=\"data:image/png;base64,AAA\" width=\"9\"> <img width=96 height=48 alt=\"[x]\" src=\"http://e.x/a.png\" srcset=\"//e.x/b.png 2x\"></p><img alt=\"a > b\" src=\"cid:logo\">";
+        let o = blocked_images(h);
+        assert!(o.contains("<img src=\"data:image/png;base64,AAA\" width=\"9\">"), "{o}");
+        assert!(o.contains("data-blocked=\"1\"") && o.contains(" data-blocked-src=\"http://e.x/a.png\"") && o.contains(" data-blocked-srcset=\"//e.x/b.png 2x\""), "{o}");
+        assert_eq!(o.matches("data-blocked=").count(), 1, "{o}");
+        assert!(o.contains("width=96 height=48") && o.contains("role=\"img\" aria-label=\"[x]\""), "the size stays, the alt text is its label: {o}");
+        assert!(!o.contains(" src=\"http"), "{o}");
+        assert!(o.contains("<img alt=\"a > b\" src=\"cid:logo\">"), "a quoted > and a cid: picture are left: {o}");
+        assert!(matches!(blocked_images("<p>x <img src=\"x.png\"></p>"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    /// ` alt=` or ` src=` inside another attribute's quoted value is that value's text, not an
+    /// attribute: nothing is spliced there, so no quote is added and nothing the sanitizer
+    /// stripped comes back as an attribute.
+    #[test]
+    fn attribute_names_inside_a_quoted_value_are_left_alone() {
+        let h = "<img title=\"x alt= z name=createElement w src=\" src=\"http://e.x/a.png\" alt=\"a \"b\" <c\">";
+        let o = blocked_images(h);
+        assert!(o.contains("title=\"x alt= z name=createElement w src=\""), "the title is as written: {o}");
+        assert!(o.contains(" data-blocked-src=\"http://e.x/a.png\""), "{o}");
+        assert_eq!(o.matches("data-blocked-src").count(), 1, "{o}");
+        // the alt text is one escaped value: no attribute comes of it
+        let h = "<img src=\"http://e.x/a.png\" alt='x\" onerror=\"y'>";
+        let o = blocked_images(h);
+        assert!(o.contains("aria-label=\"x&quot; onerror=&quot;y\""), "{o}");
+        assert!(o.contains("<img data-blocked=\"1\" data-blocked-src=\"http://e.x/a.png\" role=\"img\""), "the label sits where alt was: {o}");
+        // a name without a value and an alt-less picture
+        assert!(blocked_images("<img src=http://e.x/a.png>").contains("data-blocked-src=http://e.x/a.png"));
     }
 }

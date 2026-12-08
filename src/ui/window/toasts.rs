@@ -69,11 +69,13 @@ pub(super) struct Toasts {
     undo_keys: Vec<(u64, u64)>,
     send_restore: Vec<(u64, String)>,
     send_restore_toast: Option<(u64, u64)>,
+    /// The version whose "ready to install" notice was already said (once per version).
+    pub(super) update_announced: String,
 }
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None }
+        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None, update_announced: String::new() }
     }
 
     /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
@@ -133,6 +135,7 @@ impl Shell {
     /// and asks for a wake when the next toast is due to go.
     pub(super) fn sync_toasts(&mut self, cx: &mut Cx<'_, Msg>) {
         let now = Instant::now();
+        let hint_wait = self.switch_hint_due();
         let undo = self.undo_offered();
         let mail_undo = self.toasts.undo_next.take();
         // a toast that went (its time, its close button) takes its Undo link with it
@@ -154,11 +157,13 @@ impl Shell {
                 // the line was cleared (Escape): its toast goes; said again: the old one keeps its
                 // time, or goes when it had none
                 let err = self.status.is_problem();
+                // a switch's line stays for the whole switch, and has no close button
+                let pinned = self.switch_line_shown();
                 let next = (!self.status.is_empty()).then(|| {
                     let secs = crate::a11y::toast_secs(&settings::Settings::load().prefs);
-                    let until = if undo { None } else { toast_shows(secs, err).map(|d| now + d) };
+                    let until = if undo || pinned { None } else { toast_shows(secs, err).map(|d| now + d) };
                     // a toast with no end time can always be closed
-                    (self.status_toast(undo, err || (!undo && until.is_none())), until)
+                    (self.status_toast(undo, err || (!undo && !pinned && until.is_none())), until)
                 });
                 // a problem with no end time stays until it is closed (it has its close button): only
                 // an ordinary toast with no end time gives way to the next line
@@ -178,6 +183,8 @@ impl Shell {
         if let Some(at) = self.toasts.stack.deadline() {
             self.timers.arm_in(Timer::Toast, cx.now(), at.saturating_duration_since(now));
         }
+        // the Esc hint of a slow switch is due: the timer wakes this again
+        if let Some(wait) = hint_wait { self.timers.arm_in(Timer::Toast, cx.now(), wait); }
     }
 
     pub(super) fn offer_send_restore_retry(&mut self, submission: u64, error: &str) {
@@ -219,6 +226,8 @@ impl Shell {
                 self.status.clear();
                 self.toasts.seen.clear();
                 self.toasts.key = None;
+                // the switch's own line comes back when another one that replaced it is gone
+                if self.switching && self.switch_line { self.set_switch_line(); self.sync_toasts(cx); }
             }
         }
         cx.request_redraw_all();
@@ -311,9 +320,33 @@ impl Shell {
                 }
                 self.act_in(cx, r.ids, &r.action, &r.folder, r.confirmed, r.expanded);
             }
+            StatusAction::Undo { login, op } => {
+                if login != self.retry_login() {
+                    self.status = Status::warning("Switch back to that account to undo it.");
+                    return cx.request_redraw_all();
+                }
+                self.run_undo_op(cx, op);
+            }
+            StatusAction::Restart => {
+                #[cfg(windows)]
+                if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
+                self.refresh_update_settings(cx);
+            }
         }
         cx.request_redraw_all();
     }
+
+    /// The Undo link of a drag's toast: the change is put back as it was.
+    fn run_undo_op(&mut self, cx: &mut Cx<'_, Msg>, op: UndoOp) {
+        match op {
+            UndoOp::CalendarMove { id, to, all_day, scope } => self.cal_undo_move(id, to, all_day, scope),
+            UndoOp::FolderOrder(patches) => self.folder_undo_order(cx, patches),
+            UndoOp::FilesMove(plans) => self.files_undo_move(cx, plans),
+        }
+    }
+
+    /// An Undo link for the change just made, for the account on screen.
+    pub(super) fn undo_action(&self, op: UndoOp) -> StatusAction { StatusAction::Undo { login: self.retry_login(), op } }
 
     /// The login of the account on screen ("" when none is live): what a Retry belongs to.
     pub(super) fn retry_login(&self) -> String {

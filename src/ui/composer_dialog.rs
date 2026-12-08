@@ -12,7 +12,7 @@ use mdshared_ui::{
     theme::Palette,
 };
 
-use super::{caret, elevation, fieldstyle, icons, textin};
+use super::{caret, fieldstyle, icons, textin};
 
 const MONDAY: u8 = 0;
 
@@ -72,6 +72,16 @@ pub struct Dialog {
     window: Rect,
     pointer: (f32, f32),
     title: &'static str,
+    /// When it came up (an ordinary question takes no Enter for a moment).
+    opened: std::time::Instant,
+}
+
+/// The scheduling question as a dialog of the builder: an ordinary one, Cancel then the action in
+/// the accent (the keyboard starts on Cancel until a time is picked).
+pub(super) fn schedule_dialog(title: &str, window_w: f32) -> super::dialog::Dialog {
+    super::dialog::Dialog::new(title, "").width(560.0f32.min(window_w - 20.0))
+        .content(482.0 - 56.0 - 20.0 - overlay::DIALOG_FOOTER)
+        .button(super::dialog::Role::Cancel, "Cancel").button(super::dialog::Role::Primary, title)
 }
 
 fn toolkit_date(date: NaiveDate) -> Date { Date::new(date.year(), date.month() as u8, date.day() as u8).unwrap() }
@@ -90,6 +100,7 @@ impl Dialog {
             pressed: None, hover: None, parts: Vec::new(), stops: Vec::new(),
             picker_rect: Rect::default(), window: Rect::default(), pointer: (0.0, 0.0),
             title: "Schedule send",
+            opened: std::time::Instant::now(),
         }
     }
 
@@ -251,7 +262,7 @@ impl Dialog {
                     if let CalendarOutcome::Picked(date) = self.schedule.calendar.key(k, key.mods, MONDAY) { self.select_date(date); }
                     return Action::Stay;
                 }
-                if !key.repeat && matches!(k, KeyName::Enter | KeyName::Space) && !matches!(self.focus, Control::Field(_)) {
+                if !key.repeat && matches!(k, KeyName::Enter | KeyName::Space) && !matches!(self.focus, Control::Field(_)) && self.opened.elapsed() >= super::dialog::SETTLE {
                     return self.act(self.focus);
                 }
             }
@@ -262,16 +273,17 @@ impl Dialog {
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, window: Rect, hc: bool) {
         self.window = window;
-        let card = overlay::dialog_card(560.0f32.min(window.w - 20.0), 482.0, window.w, window.h);
-        overlay::draw_backdrop(p, pal, window.w, window.h);
-        let foot = elevation::dialog_card(p, pal, card);
-        let x = card.x + 25.0;
-        let w = card.w - 50.0;
-        let y = card.y + 60.0;
+        let dlg = schedule_dialog(self.title(), window.w);
+        let at = |c: Option<Control>| match c { Some(Control::Cancel) => Some(0), Some(Control::Confirm) => Some(1), _ => None };
+        let look = super::dialog::Look { disabled: 0, hover: at(self.hover), pressed: at(self.pressed), focus: at(self.keyboard.then_some(self.focus)) };
+        let (frame, _) = dlg.frame(p, pal, window, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("schedule-dialog"));
+        let foot = frame.foot;
+        let x = frame.content.x;
+        let w = frame.content.w;
+        let y = frame.content.y + 4.0;
         self.parts.clear();
         self.stops.clear();
         for f in &mut self.fields { f.rect = Rect::default(); }
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x, card.y + 35.0, self.title(), pal.text, w);
         let Schedule { calendar, today, presets, selected, .. } = &self.schedule;
         let (calendar, today, presets, selected) = (*calendar, *today, presets.clone(), *selected);
         let left_w = (w - 22.0) * 0.537;
@@ -296,10 +308,9 @@ impl Dialog {
         if !self.error.is_empty() {
             p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y - 13.0, &self.error, pal.danger, w);
         }
-        let mut right = card.right() - 25.0;
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        self.footer(p, pal, &mut right, by, Control::Confirm, self.title(), true);
-        self.footer(p, pal, &mut right, by, Control::Cancel, "Cancel", false);
+        self.register(Control::Confirm, frame.buttons[1], true);
+        self.register(Control::Cancel, frame.buttons[0], true);
+        dlg.finish(p, pal, &frame);
         for f in self.fields.iter_mut().filter(|f| f.rect.w > 0.0) {
             f.input.draw_menu(p, pal, window);
         }
@@ -392,15 +403,6 @@ impl Dialog {
 
     fn ring(&self, p: &mut Painter, pal: &Palette, c: Control, r: Rect) {
         if self.keyboard && self.focus == c { mdshared_ui::focus::draw_ring(p, pal, r, 5.0); }
-    }
-
-    fn footer(&mut self, p: &mut Painter, pal: &Palette, right: &mut f32, y: f32, c: Control, label: &str, primary: bool) {
-        let w = overlay::dialog_button_w(p, label);
-        let r = Rect::new(*right - w, y, w, 32.0);
-        overlay::draw_dialog_button(p, pal, r, label, primary, self.hover == Some(c), self.pressed == Some(c));
-        self.ring(p, pal, c, r);
-        self.register(c, r, true);
-        *right -= w + 8.0;
     }
 }
 

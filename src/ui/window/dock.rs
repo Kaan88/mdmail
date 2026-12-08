@@ -16,6 +16,8 @@ pub(super) enum AccountChange {
     Add,
     Repair(Account),
     SignOut,
+    /// Esc or Cancel on a changed editor: nothing more to do once it is saved or discarded.
+    CloseEditor,
 }
 
 struct EditorChange { source: String, editor: EditorKind, change: AccountChange }
@@ -515,6 +517,19 @@ impl Shell {
         Ok(Some(if scope { Ask::DiscardCalendarScope } else { Ask::SaveEditor(editor) }))
     }
 
+    /// Esc or Cancel on an editor with unsaved changes: Save, Discard or Cancel (the account-change question).
+    pub(super) fn ask_close_editor(&mut self, cx: &mut Cx<'_, Msg>, editor: EditorKind) {
+        if self.dock.editor_change.is_some() { return; }
+        self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor, change: AccountChange::CloseEditor });
+        self.ask_open(Ask::SaveEditor(editor));
+        cx.request_redraw_all();
+    }
+
+    /// Whether the editor question is about closing the editor (not changing accounts).
+    pub(super) fn editor_change_is_close(&self) -> bool {
+        self.dock.editor_change.as_ref().is_some_and(|p| matches!(p.change, AccountChange::CloseEditor))
+    }
+
     fn editor_change_source(&self) -> String {
         match &self.session {
             Session::Live { client } => client.state_key(),
@@ -591,6 +606,7 @@ impl Shell {
             AccountChange::Add => self.add_account(cx),
             AccountChange::Repair(account) => self.repair_account_row(cx, &account),
             AccountChange::SignOut => self.sign_out(cx),
+            AccountChange::CloseEditor => {}
         }
     }
 
@@ -1148,6 +1164,59 @@ mod tests {
         let begin = window.split("fn begin_account_transition_keeping").nth(1).unwrap().split("self.menu = None").next().unwrap();
         assert!(begin.contains("if !keep_settings {"), "{begin}");
         assert!(shell.settings_page.as_ref().unwrap().has_unsaved());
+    }
+
+    fn switching_shell() -> Shell {
+        let mut shell = shell_with_settings_draft();
+        shell.switching = true;
+        shell.switch_status = "Switching to a…".into();
+        shell.switch_since = Some(std::time::Instant::now());
+        shell.set_switch_line();
+        shell
+    }
+
+    #[test]
+    fn the_switch_line_is_pinned_and_cleared_when_the_switch_ends() {
+        let mut shell = switching_shell();
+        assert!(shell.switch_line_shown(), "pinned: the toast gets no end time while it is the line");
+        assert_eq!(shell.status.text(), "Switching to a…");
+        shell.finish_account_transition();
+        assert!(!shell.switching && shell.status.text().is_empty() && !shell.switch_line && !shell.switch_line_shown());
+        // another message said meanwhile (an error) is not the switch's: it stays and is not pinned
+        let mut shell = switching_shell();
+        shell.status = "Something failed".to_owned().as_error();
+        assert!(!shell.switch_line_shown());
+        shell.finish_account_transition();
+        assert_eq!(shell.status.text(), "Something failed");
+    }
+
+    #[test]
+    fn a_slow_switch_says_how_to_cancel_after_two_seconds() {
+        let mut shell = switching_shell();
+        assert!(shell.switch_hint_due().is_some_and(|w| w <= Duration::from_secs(2)), "not yet");
+        assert_eq!(shell.status.text(), "Switching to a…");
+        shell.switch_since = Some(std::time::Instant::now() - Duration::from_secs(3));
+        assert!(shell.switch_hint_due().is_none());
+        assert_eq!(shell.status.text(), "Switching to a… Press Esc to cancel.");
+        assert!(shell.switch_line_shown(), "the hinted line is still the switch's own");
+        shell.finish_account_transition();
+        assert!(shell.status.text().is_empty());
+    }
+
+    #[test]
+    fn a_late_cancel_updates_the_visible_line_and_the_end_clears_it() {
+        let mut shell = switching_shell();
+        shell.switch_since = Some(std::time::Instant::now() - Duration::from_secs(3));
+        shell.switch_hint_due();
+        // what Escape does after the attempt was sealed (`cancel_account_transition`)
+        shell.switch_status = "Finishing account change…".into();
+        shell.switch_hint = false;
+        shell.switch_since = None;
+        shell.set_switch_line();
+        assert_eq!(shell.status.text(), "Finishing account change…");
+        assert!(shell.switch_hint_due().is_none(), "no hint on a line Escape cannot act on");
+        shell.finish_account_transition();
+        assert!(shell.status.text().is_empty());
     }
 
     #[test]

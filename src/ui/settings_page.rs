@@ -418,7 +418,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), AiSave, LinesSave, LinesCancel }
+enum SetHit { Nav(usize), Back, AiSave, LinesSave, LinesCancel }
 
 /// The settings view's state.
 pub struct Page {
@@ -451,6 +451,18 @@ pub struct Page {
     nav_content: f32,
     /// The chosen page's row is scrolled into view at the next draw.
     nav_reveal: bool,
+    /// The window is one pane wide (`layout::Responsive::single`), set before each draw: the list
+    /// and the page take turns (the list first, a page's Back returns to it).
+    pub single: bool,
+    /// One pane wide: the list shows, not a page.
+    back_list: bool,
+    /// The list showed one pane wide and the page's rows were put away (applied, the open editor
+    /// stashed, the form emptied): the page's rows are read again when a page shows.
+    list_wiped: bool,
+    /// The last draw was one pane wide: narrowing from two panes starts at the list.
+    drew_single: Option<bool>,
+    /// The Back button over a page when one pane wide (after a draw).
+    back: Rect,
     /// The page's title, drawn at the top left.
     pub title: String,
     /// "Search settings" above the list, and whether the keyboard is in it.
@@ -502,7 +514,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
@@ -1063,6 +1075,8 @@ impl Page {
         self.stash_lines();
         if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); }
         self.tab = i;
+        self.back_list = false;
+        self.list_wiped = false;
         self.form = Form::new("", vec![]);
         self.load();
         // the list scrolls to it at the next draw, when its height is known
@@ -1451,6 +1465,7 @@ impl Page {
     /// The button at a point: a page in the list, the editor's Save and Cancel, or the AI page's Save.
     fn button_at(&self, x: f32, y: f32) -> Option<SetHit> {
         if let Some(i) = self.nav_at(x, y) { return Some(SetHit::Nav(i)); }
+        if self.single && !self.back_list && self.back.contains(x, y) { return Some(SetHit::Back); }
         if let Some(l) = self.lines.as_ref() {
             return if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
         }
@@ -1460,7 +1475,8 @@ impl Page {
     /// What a released button does.
     fn button_act(&mut self, h: SetHit) -> Act {
         match h {
-            SetHit::Nav(i) => { if i != self.tab { self.open(i); } Act::Redraw }
+            SetHit::Nav(i) => { if i != self.tab || self.back_list { self.open(i); } self.back_list = false; Act::Redraw }
+            SetHit::Back => { self.show_list(); Act::Redraw }
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.close_lines(false),
@@ -1500,7 +1516,18 @@ impl Page {
         self.key_with_repeat(key, mods, typed, false)
     }
 
+    /// One pane wide with the list showing: no page is on screen, so its rows get no key or
+    /// pointer (a background read may have filled the form again).
+    fn in_list(&self) -> bool { self.single && self.back_list }
+
     pub fn key_with_repeat(&mut self, key: &KeyName, mods: Mods, typed: Option<&str>, repeat: bool) -> Act {
+        if self.in_list() {
+            // Enter or Down from the search field (the window sends Tab): the first page shown
+            return match (key, self.shown.first().copied()) {
+                (KeyName::Tab | KeyName::Enter | KeyName::Down, Some(i)) if !repeat && !self.lines.is_some() => { self.open(i); Act::Redraw }
+                _ => Act::Unused,
+            };
+        }
         // Escape while a button is held only lets go of it
         if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
         if self.lines.is_some() {
@@ -1571,6 +1598,8 @@ impl Page {
         if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
         // a page in the list and the AI page's Save act on release over the one the press was on
         if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
+        if self.in_list() { return Act::None; }
+        if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y) {
             self.press.arm(Some(SetHit::AiSave));
             return Act::Redraw;
@@ -1595,7 +1624,7 @@ impl Page {
             let at = self.button_at(x, y);
             return match self.press.release(at) { Some(h) => self.button_act(h), None => Act::Redraw };
         }
-        if self.lines.is_some() { return Act::None; }
+        if self.lines.is_some() || self.in_list() { return Act::None; }
         let o = match ptr {
             Some((now, gfx, _)) => self.form.pointer_release((x, y), now, gfx),
             None => self.form.release(x, y),
@@ -1822,9 +1851,52 @@ impl Page {
         p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), &hint, pal.muted, (l.cancel.x - x - 14.0).max(0.0));
     }
 
-    /// The list in `area`'s left column, the page in the rest (the side pane is folded).
+    /// One pane wide: back to the list of pages (what a typed row had is applied first).
+    fn show_list(&mut self) {
+        self.flush_deferred();
+        self.stash_lines();
+        let _ = self.form.key_with_repeat(&KeyName::Escape, Mods::default(), None, false);
+        self.back_list = true;
+        self.back = Rect::default();
+    }
+
+    /// The list in `area`'s left column, the page in the rest (the side pane is folded). One pane
+    /// wide, the list fills `area` or a page does, under a Back button.
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, area: Rect, m: &Metrics, caret_on: bool, anim: &mut Animator) {
         p.fill(area, pal.page);
+        // narrowing from two panes starts at the list; a page opened for the first time while
+        // narrow (a deep link) stays what it opened
+        if self.single && self.drew_single == Some(false) { self.back_list = true; }
+        self.drew_single = Some(self.single);
+        if self.single {
+            if self.back_list {
+                self.draw_list(p, pal, area, m.text, m.radius, caret_on, anim);
+                // no page shows: its rows must not answer a pointer or a key. What was typed is
+                // applied and an open editor put aside first (the window narrowed under it).
+                if !self.list_wiped {
+                    self.show_list();
+                    self.form = Form::new("", vec![]);
+                    self.list_wiped = true;
+                }
+                self.back = Rect::default();
+                return;
+            }
+            self.nav.clear();
+            self.nav_area = Rect::default();
+            self.find_rect = Rect::default();
+            self.find_focus = false;
+            let bar = Rect::new(area.x, area.y, area.w, button::HEIGHT + 16.0);
+            let back = Rect::new(bar.x + 8.0, bar.y + 8.0, button::width_with_icon(p, "Settings", button::Kind::Subtle), button::HEIGHT);
+            self.back = back;
+            let look = button::Look { hovered: false, pressed: self.press.is(&SetHit::Back), ..Default::default() };
+            button::draw_with_icon(p, pal, back, Some(super::icons::CHEV_LEFT), "Settings", button::Kind::Subtle, look);
+            p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), pal.line);
+            let page = Rect::new(area.x, bar.bottom(), area.w, (area.bottom() - bar.bottom()).max(0.0));
+            self.draw_page(p, pal, page, m, caret_on, anim);
+            return;
+        }
+        // the window widened over the list: the page it had is back
+        if self.list_wiped { self.list_wiped = false; self.back_list = false; self.load(); }
         let nav = Rect::new(area.x, area.y, NAV_W.min(area.w * 0.4), area.h);
         p.fill(Rect::new(nav.right() - 1.0, nav.y, 1.0, nav.h), pal.line);
         self.draw_list(p, pal, nav, m.text, m.radius, caret_on, anim);
@@ -2488,6 +2560,88 @@ mod tests {
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.pending.is_none());
         assert_eq!(p.rows[id as usize].text, "");
+    }
+
+    /// One pane wide the page list fills the view, a page shows under a Back button, and Back
+    /// returns to the list (the page's rows answer no pointer while the list shows).
+    #[test]
+    fn one_pane_wide_the_list_and_a_page_take_turns() {
+        let mut p = Page::new(false, settings::Account::default());
+        p.single = true;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut anim = Animator::new();
+        let area = Rect::new(0.0, 0.0, 472.0, 440.0);
+        let mut paint = |p: &mut Page| {
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.draw(&mut pt, &mdshared_ui::theme::LIGHT, area, &crate::ui::metrics::Metrics::DEFAULT, true, &mut anim);
+        };
+        paint(&mut p);
+        let privacy = p.tabs.iter().position(|t| t.id == "privacy").unwrap();
+        let nav = p.nav_rect(privacy).expect("the list shows");
+        assert!(nav.w > 400.0, "the list is the view's width: {nav:?}");
+        assert!(p.back.w <= 0.0 && p.form.body_rect().w <= 0.0, "no page, no Back");
+        p.press(nav.cx(), nav.cy(), Mods::default(), 1);
+        p.release(nav.cx(), nav.cy());
+        paint(&mut p);
+        assert_eq!(p.tab_id(), "privacy");
+        assert!(p.back.w > 0.0 && p.nav_rect(privacy).is_none(), "the page shows under a Back button");
+        assert!(p.form.body_rect().w > 300.0, "the page is the view's width: {:?}", p.form.body_rect());
+        let back = p.back;
+        p.press(back.cx(), back.cy(), Mods::default(), 1);
+        p.release(back.cx(), back.cy());
+        paint(&mut p);
+        assert!(p.nav_rect(privacy).is_some() && p.back.w <= 0.0, "back at the list");
+        // two panes in a wide window: the list at the left, the page beside it
+        p.single = false;
+        paint(&mut p);
+        assert!(p.nav_rect(privacy).is_some_and(|r| r.w < 250.0) && p.form.body_rect().w > 0.0);
+        assert!(!p.form.rows().is_empty(), "widening over the list brings the page back, not an empty one");
+        // narrowing over an open page shows the list, applying what was typed and putting the
+        // open editor away; the page's rows answer nothing until a page is chosen
+        p.single = true;
+        paint(&mut p);
+        assert!(p.nav_rect(privacy).is_some() && p.form.rows().is_empty() && p.lines.is_none());
+        p.single = false;
+        paint(&mut p);
+        assert!(!p.form.rows().is_empty());
+    }
+
+    /// A page opened by name while the window is narrow (a deep link) shows that page, and with
+    /// the list showing the page's rows take no keys: Enter from the search opens the first page.
+    #[test]
+    fn narrow_deep_links_open_their_page_and_the_list_takes_no_row_keys() {
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut anim = Animator::new();
+        let area = Rect::new(0.0, 0.0, 472.0, 440.0);
+        let mut paint = |p: &mut Page| {
+            let mut bmp = mdshared_text::Bitmap::new(520, 480);
+            let mut pt = Painter::new(&mut bmp, &mut gfx, 1.0);
+            p.draw(&mut pt, &mdshared_ui::theme::LIGHT, area, &crate::ui::metrics::Metrics::DEFAULT, true, &mut anim);
+        };
+        let mut p = Page::new(false, settings::Account::default());
+        p.single = true;
+        assert!(p.open_id("privacy"));
+        paint(&mut p);
+        assert_eq!(p.tab_id(), "privacy");
+        assert!(p.back.w > 0.0 && !p.form.rows().is_empty(), "the page, not the list");
+        // the list: a background read refills the form, yet no key or press reaches a row
+        p.show_list();
+        paint(&mut p);
+        p.load();
+        assert!(p.in_list());
+        assert_eq!(p.key(&KeyName::Char('a'), Mods::default(), Some("a")), Act::Unused);
+        assert!(p.form.focus_id().is_none() && p.pending.is_none(), "no hidden row took the key");
+        let _ = p.press(1.0, 1.0, Mods::default(), 1);
+        p.release(1.0, 1.0);
+        assert!(p.form.focus_id().is_none());
+        // Enter from the search (the window sends Tab) opens the first page the search shows
+        p.search("privacy");
+        let first = p.shown()[0];
+        assert!(matches!(p.key(&KeyName::Tab, Mods::default(), None), Act::Redraw));
+        paint(&mut p);
+        assert_eq!(p.tab, first);
+        assert!(p.back.w > 0.0, "the page shows under Back");
     }
 
     #[test]

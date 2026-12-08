@@ -23,6 +23,10 @@ pub struct TagNew {
     pub expand: bool,
     /// The button a press is on, until the release (it acts only if released on it).
     pub press: Press<TagHit>,
+    /// Cancel and Create as the last frame drew them (the builder places them).
+    pub buttons: Option<(Rect, Rect)>,
+    /// When it came up (Enter makes the tag only after the settle).
+    pub opened: std::time::Instant,
 }
 
 /// What a press on the card can be on: the buttons, or the dimmed window around it.
@@ -31,7 +35,7 @@ pub enum TagHit { Create, Cancel, Outside }
 
 impl TagNew {
     pub fn new(ids: Vec<String>, expand: bool, login: String) -> TagNew {
-        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand, login, press: Press::new() }
+        TagNew { field: TextField::default(), input: crate::ui::textin::input("mdmail.field.tag-new"), error: String::new(), ids, expand, login, press: Press::new(), buttons: None, opened: std::time::Instant::now() }
     }
 
     /// The name typed, without the spaces around it.
@@ -42,6 +46,13 @@ const W: f32 = 340.0;
 const ROW: f32 = 30.0;
 const CANCEL_W: f32 = 88.0;
 const CREATE_W: f32 = 96.0;
+
+/// The card as a dialog of the builder: an ordinary question, Cancel then Create in the accent
+/// (Enter in the name field makes the tag), `extra` more high when an error line shows.
+pub(super) fn new_tag_dialog(w: f32, extra: f32) -> crate::ui::dialog::Dialog {
+    crate::ui::dialog::Dialog::new("New tag", "").width(W.min(w)).content(74.0 + ROW + 18.0 + extra + 20.0 - 56.0 - 20.0)
+        .button(crate::ui::dialog::Role::Cancel, "Cancel").button(crate::ui::dialog::Role::Primary, "Create")
+}
 
 /// Where the card's parts are.
 struct TagNewGeo { card: Rect, field: Rect, cancel: Rect, create: Rect }
@@ -67,15 +78,18 @@ impl Shell {
         let t = self.rx.tag_new.as_ref()?;
         let f = self.frame(cx);
         let extra = if t.error.is_empty() { 0.0 } else { 22.0 };
-        let body = 74.0 + ROW + 18.0 + extra + 20.0;
+        let te = crate::ui::dialog::Dialog::title_extra(self.m.text);
+        let body = 74.0 + te + ROW + 18.0 + extra + 20.0;
         let c0 = overlay::dialog_card(W.min(f.content.w - 32.0), body + overlay::DIALOG_FOOTER, f.content.w, f.content.h);
         let card = Rect::new(c0.x + f.content.x, c0.y + f.content.y, c0.w, c0.h);
         let x = card.x + overlay::DIALOG_PAD;
         let w = card.w - 2.0 * overlay::DIALOG_PAD;
-        let field = Rect::new(x, card.y + 74.0, w, ROW);
+        let field = Rect::new(x, card.y + 74.0 + te, w, ROW);
         let by = card.bottom() - overlay::DIALOG_FOOTER + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
         let create = Rect::new(card.right() - overlay::DIALOG_PAD - CREATE_W, by, CREATE_W, 32.0);
         let cancel = Rect::new(create.x - 8.0 - CANCEL_W, by, CANCEL_W, 32.0);
+        // the builder's own buttons once a frame has drawn them
+        let (cancel, create) = t.buttons.unwrap_or((cancel, create));
         Some(TagNewGeo { card, field, cancel, create })
     }
 
@@ -96,12 +110,22 @@ impl Shell {
         let m = self.m;
         let hot = |r: Rect| r.contains(self.pointer.0, self.pointer.1);
         let area = self.tag_new_area(&g, p.scale);
+        let content = self.frame(cx).content;
         let Some(t) = self.rx.tag_new.as_mut() else { return };
-        crate::ui::elevation::dialog_card(p, &pal, g.card);
+        let extra = if t.error.is_empty() { 0.0 } else { 22.0 };
+        let dlg = new_tag_dialog(g.card.w, extra);
+        let armed = t.press.armed().copied();
+        let look = crate::ui::dialog::Look { disabled: 0,
+            hover: if hot(g.cancel) { Some(0) } else if hot(g.create) { Some(1) } else { None },
+            pressed: if armed == Some(TagHit::Cancel) && hot(g.cancel) { Some(0) } else if armed == Some(TagHit::Create) && hot(g.create) { Some(1) } else { None },
+            focus: None,
+        };
+        let (fr, _) = dlg.frame(p, &pal, content, m.text, look, 1.0, crate::ui::kit::key("tag-new"));
+        dlg.finish(p, &pal, &fr);
+        t.buttons = Some((fr.buttons[0], fr.buttons[1]));
         let x = g.card.x + overlay::DIALOG_PAD;
         let w = g.card.w - 2.0 * overlay::DIALOG_PAD;
-        p.text(Face::Semibold, m.text_title, x, g.card.y + 34.0, "New tag", pal.text, w);
-        p.text(Face::Semibold, m.text_small, x, g.card.y + 60.0, "Name", pal.muted, w);
+        p.text(Face::Semibold, m.text_small, x, g.card.y + 60.0 + crate::ui::dialog::Dialog::title_extra(m.text), "Name", pal.muted, w);
         // the field, the card's own (it has the keyboard while it is up)
         p.frame(g.field, 6.0, pal.field, pal.accent);
         let caret = crate::ui::caret::on(cx.focused(), g.field);
@@ -111,9 +135,6 @@ impl Shell {
             ("A slash nests the tag: Work/Clients sits under Work.", pal.muted)
         } else { (t.error.as_str(), pal.danger) };
         p.text(Face::Ui, m.text_small, x, g.field.bottom() + 16.0, note, ink, w);
-        let armed = t.press.armed().copied();
-        overlay::draw_dialog_button(p, &pal, g.cancel, "Cancel", false, hot(g.cancel), armed == Some(TagHit::Cancel) && hot(g.cancel));
-        overlay::draw_dialog_button(p, &pal, g.create, "Create", true, hot(g.create), armed == Some(TagHit::Create) && hot(g.create));
     }
 
     /// The card's events: the field, its buttons, Enter to make the tag and Escape to give it up.
@@ -164,7 +185,7 @@ impl Shell {
             Event::Press { x, y, button: Button::Right, .. } if !g.card.contains(*x, *y) => self.tag_new_close(cx),
             Event::Key(k) => match k.name {
                 Some(KeyName::Escape) => self.tag_new_close(cx),
-                Some(KeyName::Enter) if !k.repeat => self.tag_new_create(cx),
+                Some(KeyName::Enter) if !k.repeat && self.rx.tag_new.as_ref().is_some_and(|t| t.opened.elapsed() >= crate::ui::dialog::SETTLE) => self.tag_new_create(cx),
                 _ => {}
             },
             Event::PointerMove { .. } | Event::Release { .. } | Event::Text(_) | Event::Wheel { .. } => {}

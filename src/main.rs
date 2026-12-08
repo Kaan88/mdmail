@@ -196,6 +196,21 @@ mod reader_page_tests {
     use super::*;
 
     #[test]
+    fn every_message_page_draws_the_windows_scrollbar() {
+        let prefs = settings::Snapshot::default();
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        for dark in [true, false] {
+            set_dark(dark);
+            for body in ["<p>x</p>", "<pre>x</pre>", "<style>p{color:#333}</style><p>x</p>"] {
+                let (h, _, _) = page(body, false, true, &prefs, &a);
+                assert!(h.contains("::-webkit-scrollbar-button{display:none"), "{h}");
+                assert!(!h.contains("scrollbar-width") && !h.contains("scrollbar-color"), "the standard properties switch the webkit rules off");
+            }
+        }
+        set_dark(true);
+    }
+
+    #[test]
     fn the_body_sits_on_the_page_colour() {
         let prefs = settings::Snapshot::default();
         let a = a11y::A11y::from(&prefs, a11y::System::default());
@@ -210,6 +225,12 @@ mod reader_page_tests {
         // light: the page colour, white only under a mail that paints its own background
         assert_eq!(page("<p style=\"color:red\">x</p>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<body bgcolor=\"#fff\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
+        // a picture's or a cell's background is not the page's
+        assert_eq!(page("<p><img src=\"x.png\" style=\"background:#e8eef7\"></p>", false, true, &prefs, &a).2, "#fbfbfb");
+        assert_eq!(page("<table><tr><td bgcolor=\"#fff\">x</td></tr></table>", false, true, &prefs, &a).2, "#fbfbfb");
+        assert_eq!(page("<style>body{background:#fff}</style><p>x</p>", false, true, &prefs, &a).2, "#ffffff");
+        assert_eq!(page("<style>td.a{background:#eee}</style><p>x</p>", false, true, &prefs, &a).2, "#fbfbfb");
+        assert_eq!(page("<body style=\"background:#eee\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
         set_dark(true);
     }
 
@@ -549,7 +570,33 @@ pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &sett
 /// Whether a mail paints a background of its own (then it keeps the white it was made on).
 fn html_sets_background(h: &str) -> bool {
     let l = h.to_ascii_lowercase();
-    l.contains("background") || l.contains("bgcolor")
+    // the page's own: a background on the body or html tag, or a rule for body, html or :root.
+    // A picture's or a table cell's background is the message's box on the reader's page colour,
+    // not a page that is white around it
+    let tag_sets = |name: &str| {
+        let mut from = 0;
+        while let Some(at) = l[from..].find(name).map(|i| i + from) {
+            from = at + name.len();
+            let boundary = l[from..].chars().next().is_some_and(|c| c == '>' || c.is_whitespace());
+            if !boundary { continue; }
+            let tag = &l[from..l[from..].find('>').map_or(l.len(), |e| from + e)];
+            if tag.contains("bgcolor") || tag.contains("background") { return true; }
+        }
+        false
+    };
+    if tag_sets("<body") || tag_sets("<html") { return true; }
+    let mut from = 0;
+    while let Some(at) = l[from..].find("background").map(|i| i + from) {
+        from = at + "background".len();
+        // inside a rule: the selector is the text before the nearest `{` back from here
+        let Some(open) = l[..at].rfind('{') else { continue };
+        if l[open..at].contains('}') { continue; }
+        let start = l[..open].rfind(['}', '{', ';', '>']).map_or(0, |i| i + 1);
+        let selector = &l[start..open];
+        let word = |w: &str| selector.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == ':')).any(|x| x == w);
+        if word("body") || word("html") || word(":root") || selector.trim() == "*" { return true; }
+    }
+    false
 }
 
 /// HTML without colours, backgrounds or a stylesheet: simple prose (most personal mail).
@@ -595,7 +642,9 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     // already applied on the fetch thread); in a message reported as phishing also no link
     // address (mailview::links_off), applied at render since that state can arrive later
     let links_off = mailview::links_off();
-    let body = sanitized_body;
+    // remote pictures that are blocked draw as quiet boxes, not the engine's broken-image glyph
+    let placed = (!images).then(|| mailview::blocked_images(sanitized_body));
+    let body: &str = placed.as_deref().unwrap_or(sanitized_body);
     let dark = DARK.with(|d| d.get()) && !settings::get_bool(prefs, "emailAlwaysLightMode", false);
     let plain = body.starts_with("<pre>");
     let themed = dark && (plain || html_uncolored(body));
@@ -616,7 +665,8 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     let csp = csp_with(images, script.as_deref());
     // a link with no address (a reported message) reads as plain text, and says it is off
     let off_css = if links_off { "a:not([href]),area:not([href]){color:inherit!important;text-decoration:underline dotted!important;cursor:not-allowed!important}" } else { "" };
-    let extra = format!("<style>{}{off_css}</style>{}", a.mail_css(dark), script.map(|s| format!("<script>{s}</script>")).unwrap_or_default());
+    let blocked_css = if images { "" } else { mailview::BLOCKED_IMG_CSS };
+    let extra = format!("<style>{}{off_css}{blocked_css}</style>{}", a.mail_css(dark), script.map(|s| format!("<script>{s}</script>")).unwrap_or_default());
     let csp = format!("{csp}{extra}");
     // Bulwark plainTextFont: sans (default) or mono for text/plain bodies
     let pre_font = if settings::get_str(prefs, "plainTextFont", "sans") == "mono" { "ui-monospace,Consolas,'Cascadia Mono',monospace" } else { "inherit" };
@@ -627,17 +677,19 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
         "always" => 16,
         _ => if !plain && full_bleed() { 0 } else { 16 },
     };
+    // the page's own scrollbar looks like the window's (V6): thin, no arrows, the theme's thumb
+    let bars = mailview::scrollbar_css(crate::DARK.with(|d| d.get()));
     if themed {
         // plain text, and HTML that sets no colours of its own, take the dark reader's colours
-        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg);
+        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg);
     }
     if recolor {
         // the mail's own dark styles follow the app's theme, not the OS (resolveColorSchemeMedia)
         // and the page is dark, so its scrollbar is too (dark_mail::css paints the canvas)
         let body = dark_mail::resolve_color_scheme_media(body, true);
-        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
+        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
     }
-    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}</style></head><body>{body}</body></html>"), has_script, bg)
+    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
 }
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;

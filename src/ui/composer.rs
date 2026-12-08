@@ -2323,15 +2323,19 @@ impl SendWarn {
 const WARN_W: f32 = 500.0;
 const WARN_PAD: f32 = 24.0;
 
+/// The send warning as a dialog of the builder: Sending anyway is risky but no deletion, so
+/// Back to editing is the accent and the default.
+pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialog {
+    super::confirm::dialog_with(heading, "", "Back to editing", "Send anyway", super::confirm::Tone::Careful).width(WARN_W).content(content_h.max(1.0))
+}
+
 /// Draws the send warnings dialog over the window and lays out its parts.
 fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
     use mdshared_ui::infobar::{self, InfoBar, Severity};
-    use mdshared_ui::overlay;
     // this frame's parts only (nothing else clears them while another view is up)
     c.parts.retain(|(p, _)| !matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend));
     let Some(w) = c.warn.clone() else { return };
-    // the card has a 1 px border; the body and the footer pad from inside it (kit `.dialog`)
-    let inner_w = WARN_W - 2.0 * WARN_PAD - 2.0;
+    let inner_w = WARN_W - 2.0 * mdshared_ui::overlay::DIALOG_PAD;
     // the row's own icon, as the mockup has them (the attachment's clip)
     let bar = (w.kind != WarnKind::Confirm).then(|| {
         let b = InfoBar::new(Severity::Warning, w.title.clone(), w.msg.clone()).closable(false);
@@ -2341,18 +2345,19 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
         }
     });
     let bar_h = bar.as_ref().map(|b| b.height(p, inner_w)).unwrap_or(0.0);
-    // kit `.dlg-body`: the title (17 px, a 25 px line), 14 px between its rows, the check row 30 px
-    let title_h = 25.0;
     // a warning no setting turns off has no "Don't warn me" check
     let check_h = if w.kind == WarnKind::Missing { 0.0 } else { 30.0 };
-    let body_h = 1.0 + WARN_PAD + title_h + 14.0 + if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h + WARN_PAD;
-    let card = overlay::dialog_card(WARN_W, body_h + overlay::DIALOG_FOOTER, window.w, window.h);
-    overlay::draw_backdrop(p, pal, window.w, window.h);
-    let foot = crate::ui::elevation::dialog_card(p, pal, card);
-    let x = card.x + 1.0 + WARN_PAD;
-    let mut y = card.y + 1.0 + WARN_PAD;
-    p.text(Face::Semibold, 17.0, x, y + title_h / 2.0, w.heading(), pal.text, inner_w);
-    y += title_h + 14.0;
+    let content_h = if bar.is_some() { bar_h + 14.0 } else { 0.0 } + check_h;
+    let dlg = warn_dialog(w.heading(), content_h);
+    let is = |part| w.hover == Some(part);
+    let look = super::dialog::Look { disabled: 0,
+        hover: if is(Part::WarnBack) { Some(0) } else if is(Part::WarnSend) { Some(1) } else { None },
+        pressed: match w.pressed { Some(Part::WarnBack) => Some(0), Some(Part::WarnSend) => Some(1), _ => None },
+        focus: (w.kbd || high_contrast).then_some(if w.focus == Part::WarnSend { 1 } else { 0 }).filter(|_| w.focus != Part::WarnDont),
+    };
+    let (frame, _) = dlg.frame(p, pal, window, 13.0, look, 1.0, super::kit::key("send-warn"));
+    let (x, mut y) = (frame.content.x, frame.content.y);
+    let inner_w = frame.content.w;
     if let Some(b) = &bar {
         let r = Rect::new(x, y, inner_w, bar_h);
         infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
@@ -2372,27 +2377,11 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
         }
         p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
         c.parts.push((Part::WarnDont, cr));
+        if (w.kbd || high_contrast) && w.focus == Part::WarnDont { mdshared_ui::focus::draw_ring(p, pal, cr, 5.0); }
     }
-    // the footer: Back to editing, Send anyway
-    let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-    let sw = overlay::dialog_button_w(p, "Send anyway") + 20.0;
-    let bw = overlay::dialog_button_w(p, "Back to editing");
-    let sr = Rect::new(card.right() - 1.0 - WARN_PAD - sw, by, sw, 32.0);
-    let br = Rect::new(sr.x - 8.0 - bw, by, bw, 32.0);
-    overlay::draw_dialog_button(p, pal, br, "Back to editing", false, w.hover == Some(Part::WarnBack), false);
-    overlay::draw_dialog_button(p, pal, sr, "", true, w.hover == Some(Part::WarnSend), false);
-    let tw = p.measure(Face::Semibold, 13.0, "Send anyway");
-    let gx = sr.cx() - (16.0 + 6.0 + tw) / 2.0;
-    p.icon(icons::SEND, 16.0, gx + 8.0, sr.cy(), pal.on_accent);
-    p.text(Face::Semibold, 13.0, gx + 22.0, sr.cy(), "Send anyway", pal.on_accent, tw + 1.0);
-    c.parts.push((Part::WarnBack, br));
-    c.parts.push((Part::WarnSend, sr));
-    // the keyboard's place shows once the keyboard moved in the dialog (the mockup draws none at
-    // first: Back to editing is the default, and Enter and Escape say so)
-    if w.kbd || high_contrast {
-        let r = match w.focus { Part::WarnDont => cr, Part::WarnSend => sr, _ => br };
-        mdshared_ui::focus::draw_ring(p, pal, r, 5.0);
-    }
+    dlg.finish(p, pal, &frame);
+    c.parts.push((Part::WarnBack, frame.buttons[0]));
+    c.parts.push((Part::WarnSend, frame.buttons[1]));
 }
 
 /// How it is drawn this frame.

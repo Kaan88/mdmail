@@ -297,7 +297,7 @@ impl Shell {
             HeadPart::Refresh => tip::keyed("Refresh", Cmd::Refresh),
             HeadPart::Sel(a) => {
                 let cmd = match a { SelAct::Archive => Cmd::Archive, SelAct::Delete => Cmd::Delete, SelAct::Read => Cmd::Read, SelAct::Move => Cmd::Move, SelAct::Tag => Cmd::Tag, SelAct::Spam => Cmd::Spam };
-                tip::keyed(a.tip_label(), cmd)
+                tip::keyed(self.sel_label(a, &self.targets(true)), cmd)
             }
             p => p.tip_label()?.to_string(),
         })

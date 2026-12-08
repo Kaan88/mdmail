@@ -57,6 +57,8 @@ pub enum FCmd {
 pub enum Ask {
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
+    /// Merge duplicate contacts: each set to merge, by its cards' ids.
+    MergeContacts { sets: Vec<Vec<String>> },
     Files(Vec<(String, bool)>),
     Draft(u64),
     MaskedAddress(u64),
@@ -100,8 +102,28 @@ pub enum SettingsLeave { Rail(crate::ui::layout::RailItem), Close, Quit }
 pub enum AfterSave { Leave(SettingsLeave), Account }
 
 impl Ask {
-    fn default_choice(&self) -> crate::ui::confirm::Choice {
-        crate::ui::confirm::Choice::Cancel
+    fn default_choice(&self) -> crate::ui::confirm::Choice { self.tone().default_choice() }
+
+    /// The cancel button's words: "Cancel" unless that would read like the action.
+    pub(super) fn cancel_label(&self) -> &'static str { if matches!(self, Ask::CancelSend { .. }) { "Keep scheduled" } else { "Cancel" } }
+
+    /// The action's role (V3): red only for delete, discard, empty and remove; a dangerous
+    /// question that is not a deletion keeps Cancel as its accented default (D8); an ordinary
+    /// one puts the accent and the default on its action.
+    pub(super) fn tone(&self) -> crate::ui::confirm::Tone {
+        use crate::ui::confirm::Tone::{Careful, Destructive, Plain};
+        match self {
+            Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
+            | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SettingsDelete { .. }
+            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) => Destructive,
+            // the opt-in archive question guards against stray keys: Cancel stays its default
+            Ask::Mail { action, permanent, .. } => if permanent.is_empty() && action == "archive" { Careful } else { Destructive },
+            Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
+            Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
+            Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
+            | Ask::SettingsReset | Ask::A11yReset | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
+            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } => Careful,
+        }
     }
 }
 
@@ -126,6 +148,8 @@ pub struct FolderUi {
     ask_hover: Option<AskHit>,
     ask_press: crate::ui::press::Press<AskHit>,
     ask_hits: Vec<(AskHit, Rect)>,
+    /// The question on screen, kept until its exit has played (`dialog::Shown`).
+    pub(super) ask_shown: crate::ui::dialog::Shown,
     pub rename: Option<(Naming, Rename)>,
     /// Leaving Settings asked about unsaved edits: where it was going, and the account the page
     /// belongs to.
@@ -169,7 +193,9 @@ pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500
 /// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
 /// for retention and the asynchronous After export prompt).
 pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
-    matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_)) && since.is_some_and(|d| d < ASK_SETTLE)
+    // a question whose Enter runs its action can come up a moment after the user's own act (a
+    // copy waiting for its rows): it takes no stray key until it settles
+    (a.tone() == crate::ui::confirm::Tone::Plain || matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_))) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
 impl Shell {
@@ -470,13 +496,26 @@ impl Shell {
         self.folder_write_status(move |c| run(c).map(|()| done), demo_status);
     }
 
+    /// Like [`Self::folder_write`], for a move that can be put back: the toast offers Undo with each
+    /// folder's old place (`undo`: the `Mailbox/set` patches that restore it).
+    pub(super) fn folder_write_undoable(&mut self, run: impl FnOnce(&jmap::Client) -> Result<(), String> + Send + 'static, done: String, undo: Vec<(String, Value)>) {
+        let demo_status = done.clone();
+        self.folder_write_status_undo(move |c| run(c).map(|()| done), demo_status, Some(undo));
+    }
+
     fn folder_write_status(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String) {
-        let Session::Live { client, .. } = &self.session else { self.status = demo_status.into(); return };
+        self.folder_write_status_undo(run, demo_status, None);
+    }
+
+    fn folder_write_status_undo(&mut self, run: impl FnOnce(&jmap::Client) -> Result<String, String> + Send + 'static, demo_status: String, undo: Option<Vec<(String, Value)>>) {
+        let action = undo.filter(|u| !u.is_empty()).map(|u| self.undo_action(UndoOp::FolderOrder(u)));
+        let with_undo = move |s: Status| match action { Some(a) => s.with_action(a), None => s };
+        let Session::Live { client, .. } = &self.session else { self.status = with_undo(Status::success(demo_status)); return };
         let c = client.clone();
         crate::writeq::other(crate::writeq::global(), client, run, move |res| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                sh.status = match res { Ok(status) => Status::success(status), Err(e) => Status::error(format!("Could not change the folder: {e}")) };
+                sh.status = match res { Ok(status) => with_undo(Status::success(status)), Err(e) => Status::error(format!("Could not change the folder: {e}")) };
                 crate::ctxmenu::folders_changed(&crate::unified::login_of(&c));
                 if sh.view == RailItem::Settings {
                     sh.settings_server_tab.clear();
@@ -570,13 +609,14 @@ impl Shell {
         if !crate::folders::can_move_folder(&mail::mailboxes(), id, target) { self.status = "The folder cannot go there.".as_warning(); return; }
         let name = self.tree.label(&Key::Folder(id.to_string()));
         let parent = (!target.is_empty()).then(|| target.to_string());
+        let undo = old_places(&mail::mailboxes(), &[(id.to_string(), json!({"parentId": parent}))]);
         mail::patch_mailboxes(|l| { if let Some(m) = l.iter_mut().find(|m| m["id"] == id) { m["parentId"] = json!(parent); } });
         self.folders_changed(cx);
         // the folder shows where it went: its new parent opens
         if let Some(p) = &parent { self.tree.outline.reveal(&Key::Folder(p.clone())); self.tree.outline.expand(&Key::Folder(p.clone())); }
         let where_ = if target.is_empty() { "the top level".to_string() } else { self.tree.label(&Key::Folder(target.to_string())) };
         let id2 = id.to_string();
-        self.folder_write(move |c| c.move_mailbox(&id2, parent.as_deref()), format!("{name} moved to {where_}"));
+        self.folder_write_undoable(move |c| c.move_mailbox(&id2, parent.as_deref()), format!("{name} moved to {where_}"), undo);
     }
 
     // ---------------- the confirm dialog ----------------
@@ -619,6 +659,8 @@ impl Shell {
     pub(super) fn ask_open(&mut self, a: Ask) {
         self.fm.empty_request += 1;
         self.fm.ask_focus = a.default_choice();
+        // nothing fading out: the question enters afresh
+        if !self.fm.ask_shown.leaving() { crate::ui::dialog::restart(crate::ui::kit::key("folder-ask")); }
         self.fm.save_focus = Default::default();
         self.fm.claude_reply = None;
         // a new question replaces the Settings one: its answer must not leave later
@@ -647,6 +689,9 @@ impl Shell {
             }
             Ask::TagDelete(id) => (format!("Delete the tag \u{201c}{}\u{201d}?", self.tree.label(&Key::Tag(id.clone()))),
                 "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete"),
+            Ask::MergeContacts { sets } => (
+                if sets.len() == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {} sets of duplicate contacts?", sets.len()) },
+                "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
             Ask::Contact(id) => {
                 let name = crate::contacts::card(id).map(|c| crate::contacts::display_name(&c)).unwrap_or_default();
                 (format!("Delete contact “{name}”?"), "This removes the contact from its address book.".into(), "Delete")
@@ -747,7 +792,7 @@ impl Shell {
                 else { "Save or discard what you typed in Settings before changing accounts." }.into(), "Save"),
             Ask::SaveEditor(editor) => (
                 match editor { EditorKind::Contact => "Save changes to this contact?", _ => "Save changes to this event?" }.into(),
-                "Save or discard your changes before changing accounts.".into(), "Save"),
+                (if self.editor_change_is_close() { "Your changes have not been saved." } else { "Save or discard your changes before changing accounts." }).into(), "Save"),
             Ask::DiscardCalendarScope => ("Discard the pending calendar change?".into(),
                 "Cancel to return to the calendar question.".into(), "Discard"),
             Ask::Retention { label, role, days, .. } => { let (q, x) = crate::retention::question(role, *days, label); (q, x, "Turn on") }
@@ -836,6 +881,7 @@ impl Shell {
                 }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
+            Ask::MergeContacts { sets } => self.contacts_merge(cx, sets),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
@@ -879,24 +925,34 @@ impl Shell {
     }
 
     fn draw_folder_ask(&mut self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        use crate::ui::confirm;
         self.fm.ask_hits.clear();
-        let Some(a) = self.fm.ask.clone() else { return };
-        let (title, text, yes) = self.ask_words(&a);
         let (w, h) = cx.size();
+        let win = Rect::new(0.0, 0.0, w, h);
+        let key = crate::ui::kit::key("folder-ask");
+        let Some(a) = self.fm.ask.clone() else {
+            let _ = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, None, Default::default());
+            return;
+        };
+        let (title, text, yes) = self.ask_words(&a);
         // pressed only while the pointer is still over it
         let press = self.fm.ask_press.armed().copied().filter(|h| self.fm.ask_hover == Some(*h));
         if matches!(a, Ask::SaveEditor(_)) {
             let hover = match self.fm.ask_hover { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
             let pressed = match press { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
-            let hits = crate::ui::confirm::draw_save(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-                self.m.text, &title, &text, hover, pressed, self.fm.save_focus);
-            self.fm.ask_hits.extend(hits.map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
+            let d = confirm::save_dialog(&title, &text);
+            let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), confirm::save_look(hover, pressed, self.fm.save_focus));
+            self.fm.ask_hits.extend(confirm::save_hits(&rects).into_iter().map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
         }
-        let (cancel, ok) = crate::ui::confirm::draw(p, &self.col.pal, Rect::new(0.0, 0.0, w, h),
-            self.m.text, &title, &text, yes, self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
-        self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)];
+        let d = confirm::dialog_with(&title, &text, a.cancel_label(), yes, a.tone());
+        let look = confirm::look(self.fm.ask_hover.map(|h| h == AskHit::Yes), press.map(|h| h == AskHit::Yes), self.fm.ask_focus);
+        let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), look);
+        if let [cancel, ok] = rects[..] { self.fm.ask_hits = vec![(AskHit::Yes, ok), (AskHit::No, cancel)]; }
     }
+
+    /// A closed question is still fading out (the pages stay parked under it).
+    pub(super) fn ask_leaving(&self) -> bool { self.fm.ask.is_none() && self.fm.ask_shown.leaving() }
 
     // ---------------- events ----------------
 
@@ -935,13 +991,14 @@ impl Shell {
                 }
                 Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
                     use crate::ui::confirm::SaveChoice;
-                    let choice = match k.name {
-                        Some(KeyName::Tab) => { self.fm.save_focus = self.fm.save_focus.step(k.mods.shift); None }
-                        Some(KeyName::Left | KeyName::Up) => { self.fm.save_focus = self.fm.save_focus.step(true); None }
-                        Some(KeyName::Right | KeyName::Down) => { self.fm.save_focus = self.fm.save_focus.step(false); None }
-                        Some(KeyName::Enter | KeyName::Space) if !k.repeat => Some(self.fm.save_focus),
-                        Some(KeyName::Escape) => Some(SaveChoice::Cancel),
-                        _ => None,
+                    use crate::ui::dialog::Key as DKey;
+                    let order = [SaveChoice::Cancel, SaveChoice::Discard, SaveChoice::Save];
+                    let at = order.iter().position(|c| *c == self.fm.save_focus).unwrap_or(0);
+                    let d = crate::ui::confirm::save_dialog("", "");
+                    let choice = match k.name.as_ref().and_then(|name| d.on_key(at, name, k.mods.shift, k.repeat)) {
+                        Some(DKey::Move(i)) => { self.fm.save_focus = order[i]; None }
+                        Some(DKey::Answer(i)) => Some(order[i]),
+                        None => None,
                     };
                     if let (Some(choice), Ask::SaveEditor(editor)) = (choice, a) {
                         self.fm.ask = None;
@@ -1069,6 +1126,8 @@ impl Shell {
     fn reorder_folder(&mut self, cx: &mut Cx<'_, Msg>, source: String, target: FolderDrop) {
         let boxes = mail::mailboxes();
         let pins = pinned_ids(&boxes);
+        // what each folder the drop changes has now: the toast's Undo writes it back
+        let undo = plan_reorder(&boxes, &pins, &source, &target).map(|patches| old_places(&boxes, &patches)).unwrap_or_default();
         if self.demo {
             let Ok(patches) = plan_reorder(&boxes, &pins, &source, &target) else { return };
             mail::patch_mailboxes(|boxes| for (id, patch) in patches {
@@ -1080,13 +1139,33 @@ impl Shell {
             self.folders_changed(cx);
             if target.zone == "inside" { self.tree.outline.expand(&Key::Folder(target.id.clone())); }
         }
-        self.folder_write(move |c| {
+        self.folder_write_undoable(move |c| {
             let patches = plan_reorder(&c.mailboxes()?, &pins, &source, &target)?;
             let expected = patches.len();
             let (n, bad) = c.update("Mailbox/set", &c.account, patches)?;
             if n == expected { Ok(()) } else if bad.is_empty() { Err("The server did not reorder every folder.".into()) }
             else { Err(bad.join("; ")) }
-        }, "Folder order updated".into());
+        }, "Folder order updated".into(), undo);
+    }
+
+    /// Puts the folders back where they were (the Undo of a drag or a move): each one's `parentId`
+    /// and `sortOrder` as they were before it.
+    pub(super) fn folder_undo_order(&mut self, cx: &mut Cx<'_, Msg>, patches: Vec<(String, Value)>) {
+        if self.demo {
+            mail::patch_mailboxes(|boxes| for (id, patch) in &patches {
+                if let Some(m) = boxes.iter_mut().find(|m| m["id"] == *id) {
+                    if let Some(parent) = patch.get("parentId") { m["parentId"] = parent.clone(); }
+                    if let Some(order) = patch.get("sortOrder") { m["sortOrder"] = order.clone(); }
+                }
+            });
+            self.folders_changed(cx);
+        }
+        self.folder_write(move |c| {
+            let expected = patches.len();
+            let (n, bad) = c.update("Mailbox/set", &c.account, patches)?;
+            if n == expected { Ok(()) } else if bad.is_empty() { Err("The server did not put every folder back.".into()) }
+            else { Err(bad.join("; ")) }
+        }, "Folder move undone".into());
     }
 
     pub(super) fn draw_folder_drop(&self, p: &mut Painter, key: &Key, row: Rect, depth: usize) {
@@ -1363,6 +1442,19 @@ fn pinned_ids(boxes: &[Value]) -> HashSet<String> {
         .filter(|id| pins.contains(&mail::pin_key_of(id))).map(String::from).collect()
 }
 
+/// Each folder a plan changes, with the `parentId` and `sortOrder` it has now (only the keys the plan sets):
+/// the patches that put it back.
+pub(super) fn old_places(boxes: &[Value], patches: &[(String, Value)]) -> Vec<(String, Value)> {
+    patches.iter().filter_map(|(id, patch)| {
+        let m = boxes.iter().find(|m| m["id"] == id.as_str())?;
+        let mut old = serde_json::Map::new();
+        for key in ["parentId", "sortOrder"] {
+            if patch.get(key).is_some() { old.insert(key.into(), m.get(key).cloned().unwrap_or(if key == "sortOrder" { json!(0) } else { Value::Null })); }
+        }
+        Some((id.clone(), Value::Object(old)))
+    }).collect()
+}
+
 fn plan_reorder(boxes: &[Value], pins: &HashSet<String>, id: &str, target: &FolderDrop) -> Result<Vec<(String, Value)>, String> {
     let source = boxes.iter().find(|m| m["id"] == id).ok_or("The folder is gone.")?;
     let dest = boxes.iter().find(|m| m["id"] == target.id).ok_or("The destination folder is gone.")?;
@@ -1396,6 +1488,156 @@ fn undoable(mut r: Rename) -> Rename { r.field_mut().set_undo(true); r }
 mod careful_tests {
     use super::*;
     use crate::ui::confirm::{Choice, Key};
+
+    /// V3's table: every sidebar question instantiated through the dialog builder, with its
+    /// button order and heights, what Enter and Escape answer, and red only on delete, discard,
+    /// empty and remove.
+    #[test]
+    fn every_question_has_its_roles_order_and_keys() {
+        use crate::ui::confirm::{self, Tone};
+        use crate::ui::dialog::{Key as DKey, Role};
+        let sh = Shell::new(true);
+        let login = || crate::login_store::LoginId::from_entry(&json!({"user": "ann@example.com", "loginId": "k"}));
+        let dest = crate::copymsg::Dest { place: crate::copymsg::Place { login: "k".into(), account: "a".into() }, mailbox: "m".into() };
+        let mail = |action: &str, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>| Ask::Mail { ids: vec!["m1".into(), "m2".into()], action: action.into(), generation: 0, card: false, permanent, conversations: None };
+        // (question, tone, Enter at the default focus runs the action)
+        let table: Vec<(Ask, Tone)> = vec![
+            (Ask::Empty { folder: "t".into(), ids: Arc::from([]) }, Tone::Destructive),
+            (Ask::Delete("f".into()), Tone::Destructive),
+            (Ask::TagDelete("work".into()), Tone::Destructive),
+            (Ask::Contact("c".into()), Tone::Destructive),
+            (Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] }, Tone::Careful),
+            (Ask::Files(vec![("n".into(), false)]), Tone::Destructive),
+            (Ask::Files(vec![("n".into(), true)]), Tone::Destructive),
+            (Ask::Draft(1), Tone::Destructive),
+            (Ask::MaskedAddress(1), Tone::Plain),
+            (Ask::SendWithoutRecovery { gen: 0, key: 0, at: None }, Tone::Careful),
+            (Ask::RepeatUnconfirmedSend, Tone::Careful),
+            (Ask::Recovered(vec!["d".into()]), Tone::Destructive),
+            (Ask::RemoveLogin { login: login(), count: 0 }, Tone::Destructive),
+            (Ask::RemoveOldSignIns, Tone::Destructive),
+            (Ask::LoseSettings { login: login(), count: 1 }, Tone::Careful),
+            (Ask::SettingsDelete { key: "k".into(), title: "Delete this rule?".into(), body: "It goes.", epoch: 0, rule_state: None }, Tone::Destructive),
+            (Ask::SettingsReset, Tone::Careful),
+            (Ask::CancelSend { row: "r".into(), submission: "s".into() }, Tone::Careful),
+            (Ask::A11yReset, Tone::Careful),
+            (Ask::SettingsImport, Tone::Plain),
+            (Ask::ClaudeExecutable("claude.exe".into()), Tone::Careful),
+            (Ask::OpenLink("mailto:bob@example.com".into()), Tone::Careful),
+            (Ask::FolderRole { role: "inbox".into(), target: None, assignments: vec![], label: "Inbox".into() }, Tone::Careful),
+            (Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "archive", summary: String::new() }, Tone::Careful),
+            (Ask::AfterFolderExport { folder: "p".into(), ids: vec!["m1".into()], action: "delete", summary: String::new() }, Tone::Destructive),
+            (mail("archive", vec![]), Tone::Careful),
+            (mail("delete", vec![]), Tone::Destructive),
+            (mail("delete", vec![("m1".into(), None), ("m2".into(), None)]), Tone::Destructive),
+            (mail("delete", vec![("m1".into(), None)]), Tone::Destructive),
+            (Ask::CopyConversation { ids: vec!["m1".into()], dest, generation: 0, conversations: 1 }, Tone::Plain),
+            (Ask::BlockSender { id: "m".into(), sender: "spam@example.com".into(), rule: json!({}) }, Tone::Careful),
+            (Ask::ReplaceContact { name: "A".into(), address: "a@example.com".into() }, Tone::Destructive),
+            (Ask::DiscardCalendarScope, Tone::Destructive),
+            (Ask::Retention { account: "k".into(), label: "ann".into(), role: "trash".into(), folder: "t".into(), days: 30, revision: 0 }, Tone::Careful),
+        ];
+        let red_words = ["delete", "discard", "empty", "remove", "trash"];
+        let mut bmp = mdshared_text::Bitmap::new(1000, 700);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let win = Rect::new(0.0, 0.0, 1000.0, 700.0);
+        for (ask, tone) in table {
+            assert_eq!(ask.tone(), tone, "{ask:?}");
+            let (title, body, action) = sh.ask_words(&ask);
+            let d = confirm::dialog_with(&title, &body, ask.cancel_label(), action, tone);
+            assert_eq!(d.buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), [ask.cancel_label(), action], "{ask:?}");
+            // a question Enter answers yes to takes no key for a moment after it shows
+            if tone == Tone::Plain { assert!(settling(&ask, Some(Duration::from_millis(100))) && !settling(&ask, Some(ASK_SETTLE)), "{ask:?}"); }
+            let red = d.buttons.iter().any(|b| b.role == Role::Destructive);
+            let named = red_words.iter().any(|w| title.to_lowercase().contains(w) || action.to_lowercase().contains(w));
+            assert_eq!(red, tone == Tone::Destructive, "{ask:?}");
+            if red { assert!(named, "red without a deletion: {title} / {action}"); }
+            // Cancel left of the action, both right-aligned, one height
+            let r = d.draw(&mut p, &mdshared_ui::theme::LIGHT, win, 14.0, Default::default(), 1.0, 0);
+            assert!(r[0].right() < r[1].x && r[1].x > 500.0, "{ask:?}");
+            assert!(r.iter().all(|r| r.h == crate::ui::tokens::BTN_H));
+            // focus starts where the tone says; Enter answers it, Escape answers Cancel
+            let focus = d.default_focus();
+            assert_eq!(focus, if tone == Tone::Plain { 1 } else { 0 }, "{ask:?}");
+            assert_eq!(confirm::Choice::from_index(focus), ask.default_choice());
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, false), Some(DKey::Answer(focus)));
+            assert_eq!(d.on_key(1, &KeyName::Escape, false, false), Some(DKey::Answer(0)));
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, true), None);
+        }
+        // the unsaved-changes question: Cancel, Discard (red), Save (the accent)
+        let d = confirm::save_dialog("Save changes to this contact?", "");
+        assert_eq!(d.buttons.iter().map(|b| (b.role, b.label.as_str())).collect::<Vec<_>>(),
+            [(Role::Cancel, "Cancel"), (Role::Destructive, "Discard"), (Role::Primary, "Save")]);
+        assert_eq!(d.default_focus(), 0);
+        assert_eq!(d.on_key(2, &KeyName::Escape, false, false), Some(DKey::Answer(0)));
+        assert_eq!(d.on_key(0, &KeyName::Tab, true, false), Some(DKey::Move(2)));
+    }
+
+    /// V3's table for the dialogs with a body of their own (the second slice): each is built by
+    /// its module's dialog function, so the roles, the order, where the keyboard starts and what
+    /// Escape answers are the ones drawn. Red appears only on removing; a risky action is never
+    /// the default; no single Enter answers a destructive button from the start.
+    #[test]
+    fn every_migrated_dialog_has_its_roles_order_and_keys() {
+        use crate::ui::dialog::{Dialog, Key as DKey, Role};
+        use crate::ui::{admin_page, cal_dialogs, calendar_editor, calendar_page, code_dialog, composer, composer_dialog, composer_format};
+        use super::super::{files_view, reading, tag_new};
+        // (dialog, its buttons left to right, the one the keyboard starts on, the one Escape answers)
+        let table: Vec<(&str, Dialog, Vec<(Role, &str)>, &str, Option<&str>)> = vec![
+            ("calendar scope", calendar_page::scope_dialog("Delete a repeating event", 3), vec![(Role::Cancel, "Cancel")], "Cancel", Some("Cancel")),
+            ("send warning", composer::warn_dialog("Send this message anyway?", 60.0),
+                vec![(Role::SafeDefault, "Back to editing"), (Role::Secondary, "Send anyway")], "Back to editing", Some("Back to editing")),
+            ("copy code", code_dialog::copy_dialog(700.0, 500.0), vec![(Role::SafeDefault, "Cancel"), (Role::Secondary, "Copy")], "Cancel", Some("Cancel")),
+            ("schedule send", composer_dialog::schedule_dialog("Schedule send", 1000.0), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Schedule send")], "Schedule send", Some("Cancel")),
+            ("insert link", composer_format::link_dialog(false), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Apply")], "Apply", Some("Cancel")),
+            ("edit link", composer_format::link_dialog(true),
+                vec![(Role::Cancel, "Cancel"), (Role::Destructive, "Remove link"), (Role::Primary, "Apply")], "Cancel", Some("Cancel")),
+            ("admin run", admin_page::run_dialog(false, 20.0), vec![(Role::SafeDefault, "Cancel"), (Role::Secondary, "Run")], "Cancel", Some("Cancel")),
+            ("admin running", admin_page::run_dialog(true, 20.0), vec![], "", None),
+            ("admin form", admin_page::form_dialog("Spam Filter: Classify a message", 300.0), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Run")], "Run", Some("Cancel")),
+            ("admin result", admin_page::result_dialog("Reload", 20.0), vec![(Role::Primary, "Done")], "Done", None),
+            ("calendar import", cal_dialogs::built("Import calendar", 560.0, 300.0, "Cancel", false, "Import 3 events"),
+                vec![(Role::Cancel, "Cancel"), (Role::Primary, "Import 3 events")], "Import 3 events", Some("Cancel")),
+            ("calendar import, results pending", cal_dialogs::built("Import calendar", 560.0, 300.0, "Dismiss remaining", true, "Import"),
+                vec![(Role::Cancel, "Dismiss remaining"), (Role::Secondary, "Check results"), (Role::Primary, "Import")], "Import", Some("Dismiss remaining")),
+            ("custom repeat", calendar_editor::custom_repeat_dialog(3), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Done")], "Done", Some("Cancel")),
+            ("event editor", calendar_editor::event_dialog(300.0, "Save"), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Save")], "Save", Some("Cancel")),
+            ("upload conflict", files_view::conflict_dialog("a.txt", 480.0),
+                vec![(Role::Cancel, "Skip"), (Role::SafeDefault, "Keep both"), (Role::Secondary, "Replace")], "Keep both", None), // Escape gives the whole upload up: the window answers it, not a button
+            ("new tag", tag_new::new_tag_dialog(340.0, 0.0), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Create")], "Create", Some("Cancel")),
+            ("risky attachment", reading::risky_dialog(460.0), vec![(Role::SafeDefault, "Cancel"), (Role::Secondary, "Open anyway")], "Cancel", Some("Cancel")),
+        ];
+        let mut bmp = mdshared_text::Bitmap::new(1200, 800);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        for (name, d, buttons, start, escape) in table {
+            let got: Vec<(Role, &str)> = d.buttons.iter().map(|b| (b.role, b.label.as_str())).collect();
+            assert_eq!(got, buttons, "{name}");
+            // red only for removing, and a deleting button is never where the keyboard starts
+            for b in &d.buttons {
+                if b.role == Role::Destructive { assert!(["remove", "delete", "discard", "empty"].iter().any(|w| b.label.to_lowercase().contains(w)), "{name}: red {}", b.label); }
+            }
+            if d.buttons.is_empty() { continue; }
+            let focus = d.default_focus();
+            assert_eq!(d.buttons[focus].label, start, "{name}");
+            assert_ne!(d.buttons[focus].role, Role::Destructive, "{name}");
+            // a risky action (anything but the accent or the cancel) never starts focused
+            if d.buttons.iter().any(|b| matches!(b.role, Role::SafeDefault | Role::Destructive)) {
+                assert!(matches!(d.buttons[focus].role, Role::SafeDefault | Role::Cancel), "{name}");
+            }
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, true), None, "{name}: a held Enter answers nothing");
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, false), Some(DKey::Answer(focus)), "{name}");
+            let esc = d.on_key(focus, &KeyName::Escape, false, false);
+            assert_eq!(esc, escape.map(|l| DKey::Answer(d.buttons.iter().position(|b| b.label == l).unwrap())), "{name}");
+            // drawn: the buttons right-aligned in one row, one height, in the order they stand
+            let r = d.draw(&mut p, &mdshared_ui::theme::LIGHT, win, 14.0, Default::default(), 1.0, 0);
+            assert_eq!(r.len(), d.buttons.len(), "{name}");
+            assert!(r.windows(2).all(|w| w[0].right() < w[1].x && w[0].y == w[1].y), "{name}");
+            assert!(r.iter().all(|r| r.h == crate::ui::tokens::BTN_H), "{name}");
+        }
+    }
 
     #[test]
     fn deleting_a_tag_explains_that_keywords_remain() {

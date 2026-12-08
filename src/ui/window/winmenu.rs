@@ -261,6 +261,48 @@ impl WinMenu {
         }
     }
 
+    /// [`Self::draw`] at presence `t` (0 gone, 1 there), with the kit's motion: the menu drops
+    /// into place and fades from the pixels under it this frame, its rows' hover fades, a
+    /// submenu slides in from its side (`kit::menu`). At 1 and at rest it is `draw`'s pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_motion(&mut self, p: &mut Painter, pal: &Palette, area: Rect, look: Look, high_contrast: bool, t: f32, k: u64) {
+        self.place(p, area, look, high_contrast);
+        match self {
+            WinMenu::Flat(m) => crate::ui::kit::menu::draw_open(p, pal, area, m, t, k),
+            WinMenu::Tree(c, _) => {
+                let b = c.presence_bounds();
+                crate::ui::kit::with_anim(b, |a| c.draw_animated(p, pal, area, t, a, mdshared_ui::anim::Id::new(k)));
+            }
+        }
+    }
+
+    /// Everything the menu touches as it comes and goes, as last placed.
+    pub fn presence_bounds(&self) -> Rect {
+        match self {
+            WinMenu::Flat(m) => m.presence_bounds(),
+            WinMenu::Tree(c, _) => c.presence_bounds(),
+        }
+    }
+
+    /// Which menu this is: the same number for as long as this menu is open (filtering its
+    /// rows, moving the pointer, a submenu opening, the place it is pushed to near an edge), a
+    /// new one for a menu that replaced it (a right click on another row). The address of what
+    /// the menu holds on the heap: a replacement is built before the old one is dropped.
+    pub fn identity(&self) -> usize {
+        match self {
+            WinMenu::Flat(m) => m.items.as_ptr() as usize,
+            WinMenu::Tree(c, _) => std::ptr::addr_of!(**c) as usize,
+        }
+    }
+
+    /// A copy of every open level as last placed: what plays the menu's exit once it closed.
+    pub fn levels(&self) -> Vec<Menu<Pick>> {
+        match self {
+            WinMenu::Flat(m) => vec![m.clone()],
+            WinMenu::Tree(c, _) => (0..c.depth()).filter_map(|k| c.menu(k)).cloned().collect(),
+        }
+    }
+
     /// Every open level in `look`, placed inside `area` as [`Self::draw`] places it, without
     /// drawing: [`Self::bounds`] is then where the menu is drawn. The window's motion reads the
     /// bounds before the frame draws (the fade-in of a menu that just opened is of its own
@@ -342,6 +384,29 @@ mod tests {
     use mdshared_ui::submenu::FolderRow;
 
     fn tag(t: &str) -> Pick { Pick::Do(Cmd::Mail(format!("tag:{t}"))) }
+
+    #[test]
+    fn a_menu_keeps_its_identity_while_it_moves_or_shrinks_and_a_replacement_gets_a_new_one() {
+        let nodes = || vec![MarkedNode::new(Item::new(tag("a"), "Alpha")), MarkedNode::new(Item::new(tag("b"), "Beta")), MarkedNode::new(Item::new(tag("c"), "Gamma"))];
+        let mut bmp = mdshared_text::Bitmap::new(800, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        // opened at a row near the window's foot: pushed up (its top moves, it is not "above")
+        let mut menu = WinMenu::tree(nodes(), (100.0, 580.0), 200.0, false);
+        menu.place(&mut p, Rect::new(0.0, 0.0, 800.0, 600.0), Look::ROUNDED, false);
+        let (id, top) = (menu.identity(), menu.root().rect().y);
+        // the window shorter, the keys moving the highlight: the same menu, wherever it stands
+        menu.place(&mut p, Rect::new(0.0, 0.0, 800.0, 590.0), Look::ROUNDED, false);
+        menu.key(&KeyName::Down);
+        assert_ne!(menu.root().rect().y, top, "the placed top moved");
+        assert_eq!(menu.identity(), id);
+        // a menu that replaces it (another row's) is another one
+        let other = WinMenu::tree(nodes(), (100.0, 580.0), 200.0, false);
+        assert_ne!(other.identity(), id);
+        let flat: WinMenu = Menu::new(vec![Item::new(tag("a"), "Alpha")], 10.0, 10.0, false).into();
+        let flat2: WinMenu = Menu::new(vec![Item::new(tag("a"), "Alpha")], 10.0, 10.0, false).into();
+        assert_ne!(flat.identity(), flat2.identity());
+    }
 
     #[test]
     fn a_loading_account_gets_its_folders_inside_the_same_cascade() {
