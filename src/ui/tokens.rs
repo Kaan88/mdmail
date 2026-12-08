@@ -111,7 +111,7 @@ mod tests {
         "calendar_page.rs", "calendar_editor.rs", "cal_dialogs.rs", "calendar_dropdown.rs",
         "admin_page.rs",
         "files_page.rs",
-        "contacts_page.rs", "contacts_page/editor.rs",
+        "contacts_page.rs", "contacts_page/editor.rs", "settings_page/ai_split.rs",
         "code_dialog.rs", "confirm.rs", "composer_dialog.rs",
         "kit/mod.rs", "kit/menu.rs", "kit/scroll.rs", "kit/specimen.rs",
     ];

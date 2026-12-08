@@ -16,6 +16,7 @@ pub const SAVE: &str = "ai.save";
 pub const TAB: &str = "ai.tab";
 pub const ADD: &str = "ai.add";
 pub const SELECT: &str = "ai.select.";
+pub const MAKE_DEFAULT: &str = "ai.default.";
 pub(super) const LIST_HEADING: &str = "ai.connections";
 pub(super) const KEY_REENTRY: &str = "Re-enter this key. The saved key has no verified address.";
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -181,7 +182,7 @@ pub fn button(form: &mut Settings, key: &str) -> Option<Option<String>> {
     if let Some(id) = key.strip_prefix(SELECT) {
         return Some(form.conn(id).map(|c| c.id.clone()));
     }
-    if let Some(id) = key.strip_prefix("ai.default.") {
+    if let Some(id) = key.strip_prefix(MAKE_DEFAULT) {
         if form.conn(id).is_some() { form.default_connection = id.into(); }
         return Some(Some(id.into()));
     }
@@ -282,7 +283,7 @@ fn connection_rows(s: &Settings, c: &Connection, is_default: bool) -> Vec<Settin
             rows.push(row("button", &format!("ai.test.{}", c.id), "Claude Code connection", "", "Test"));
         }
     }
-    rows.push(row("button", &format!("ai.default.{}", c.id), "Default connection",
+    rows.push(row("button", &format!("{MAKE_DEFAULT}{}", c.id), "Default connection",
         if is_default { "The assistant uses this one unless you pick another in its Service menu." } else { "" },
         if is_default { "Default ★" } else { "Make default" }));
     if c.kind != Kind::OpenAi {

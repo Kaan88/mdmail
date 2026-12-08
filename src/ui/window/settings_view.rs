@@ -1311,6 +1311,7 @@ impl Shell {
         let keyed = self.focus.focused() == Some(Fid::Settings);
         self.settings_note_input(&f, event);
         let page = self.settings_page.as_mut().unwrap();
+        if page.ai_list_scroll_event(cx, event) { return true; }
         if keyed {
             if let Event::Key(k) = event {
                 if k.name.as_ref().is_some_and(|name| page.search_owns_key_repeat(name, k.repeat)) { return true; }
@@ -1470,6 +1471,7 @@ impl Shell {
     /// The settings view's text timers: a text row's edge scroll, the search field's. True: taken.
     pub(super) fn settings_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         let Some(page) = self.settings_page.as_mut() else { return false };
+        if page.ai_list_scroll_timer(cx, name) { return true; }
         if name == ASSISTANT_SAVED_TIMER {
             page.ai_feedback.remove(ai_setup::SAVE);
             cx.request_redraw_all();
@@ -1594,9 +1596,8 @@ impl Shell {
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
                 }
-                let fi = page.rows.iter().take(i).filter(|r| crate::ui::settings_page::form_row(0, r).is_some()).count();
-                let r = if test_key.is_some() { page.form.slot_rect(fi, mdshared_ui::settings::Slot::Button) } else { page.form.control_rect(fi) };
-                if r.w <= 0.0 || r.h <= 0.0 { return "error control is not drawn".into(); }
+                let slot = test_key.map(|_| mdshared_ui::settings::Slot::Button);
+                let Some(r) = page.control_rect_of(i, slot) else { return "error control is not drawn".into(); };
                 let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
                 let b = page.release(r.cx(), r.cy());
                 self.settings_act(cx, a);

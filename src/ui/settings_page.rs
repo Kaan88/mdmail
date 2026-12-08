@@ -505,6 +505,7 @@ pub struct Page {
     /// The AI page's tab and selected connection.
     pub(super) ai_view: ai::View,
     ai_split: ai_split::Split,
+    ai_reveal_focus: Option<u32>,
     ai_save: Rect,
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
@@ -521,7 +522,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -584,6 +585,7 @@ impl Page {
         let was = self.tab;
         self.query = q;
         self.ai_split.wide = false;
+        self.ai_reveal_focus = None;
         let s = Settings::load();
         // the AI page's rows read the assistant's file only, never the keystore, to match
         let cfg = crate::ai::Config::load_local();
@@ -786,6 +788,7 @@ impl Page {
     pub fn reset_form(&mut self) {
         self.form = Form::new("", vec![]);
         self.form_tab = None;
+        self.ai_reveal_focus = None;
         self.sync_passphrase = Default::default();
     }
 
@@ -807,7 +810,16 @@ impl Page {
         let controls = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
             .filter_map(|(i, r)| form_row(i as u32, r)).collect();
         if !same_page || self.form.rows().is_empty() {
-            self.form = Form::new("", controls).inline(COLUMN_W).style(form_style(None));
+            let form = if self.ai_split.wide {
+                // Form::new preselects its first control. The split list owns focus until
+                // the user enters the details, including after selecting another connection.
+                let mut form = Form::new("", vec![]);
+                form.set_rows(controls);
+                form
+            } else {
+                Form::new("", controls)
+            };
+            self.form = form.inline(COLUMN_W).style(form_style(None));
             self.form.set_high_contrast(self.hc);
             self.form.set_undo(true);
         } else {
@@ -1082,6 +1094,7 @@ impl Page {
         if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); }
         self.tab = i;
         self.ai_split.wide = false;
+        self.ai_reveal_focus = None;
         self.back_list = false;
         self.list_wiped = false;
         self.form = Form::new("", vec![]);
@@ -1162,11 +1175,14 @@ impl Page {
 
     fn select_ai_connection(&mut self, key: &str, focus_details: bool) -> bool {
         let Some(form) = self.ai_form.as_mut() else { return false };
+        let previous = self.ai_view.selected(form).map(|c| c.id.clone());
         let Some(selected) = ai::button(form, key) else { return false };
         if key != ai::ADD && !key.starts_with(ai::SELECT) { self.cancel_ai_check(); }
         self.ai_view.selected = selected;
         self.ai_view.tab = ai::Tab::Connections;
         self.hide_ai_keys();
+        let current = self.ai_form.as_ref().and_then(|form| self.ai_view.selected(form)).map(|c| &c.id);
+        if self.ai_split.wide && current != previous.as_ref() { self.reset_form(); }
         self.load();
         // the keyboard goes to the connection's first row after Add or Edit
         if self.ai_split.wide { self.ai_split.reveal_selected(); }
@@ -1179,8 +1195,9 @@ impl Page {
             if let Some(i) = self.ai_view.selected.as_deref().and_then(|id| self.rows.iter().position(|r| r.key == ai::conn_key(id, "name"))) {
                 self.form.focus_row(i as u32);
             }
-        } else if self.ai_split.wide {
-            self.form.jump_to_category(0);
+        } else if self.kb && key.starts_with(ai::MAKE_DEFAULT) {
+            // The default description adds height above the button. Reveal it after layout.
+            self.ai_reveal_focus = self.form.focus_id().filter(|&id| self.rows.get(id as usize).is_some_and(|r| r.key == key));
         }
         true
     }
@@ -1606,8 +1623,8 @@ impl Page {
                 if let Some(key) = self.rows.get(next).filter(|r| r.key.starts_with(ai::SELECT)).map(|r| r.key.clone()) {
                     self.select_ai_connection(&key, false);
                     self.form.focus_row(next as u32);
+                    return Act::Redraw;
                 }
-                return Act::Redraw;
             }
         }
         let enter = *key == KeyName::Enter && self.pending.is_some();
@@ -1755,6 +1772,12 @@ impl Page {
 
     fn row_rect_of(&self, i: usize) -> Option<Rect> { self.form_index(i).map(|f| self.form.rect_of_row(f)) }
 
+    pub(super) fn control_rect_of(&self, i: usize, slot: Option<Slot>) -> Option<Rect> {
+        let fi = self.form_index(i)?;
+        let rect = slot.map_or_else(|| self.form.control_rect(fi), |slot| self.form.slot_rect(fi, slot));
+        (rect.w > 0.0 && rect.h > 0.0 && self.form.body_rect().contains(rect.cx(), rect.cy())).then_some(rect)
+    }
+
     /// The rectangle of the text row (one with a caret) the keyboard is on.
     fn focused_text_row(&self) -> Option<Rect> {
         if !self.ai_form_has_focus() { return None; }
@@ -1793,6 +1816,7 @@ impl Page {
 
     /// `dy` positive towards the end.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if self.dropdown_open() { return self.form.wheel(x, y, dy); }
         if self.nav_area.contains(x, y) {
             let max = (self.nav_content - self.nav_area.h).max(0.0);
             let to = (self.nav_scroll + dy).clamp(0.0, max).round();
@@ -1801,6 +1825,7 @@ impl Page {
             return moved;
         }
         if let Some(moved) = self.ai_split.wheel(x, y, dy) { return moved; }
+        if self.ai_split.wide && !self.form.body_rect().contains(x, y) { return false; }
         self.form.wheel(x, y, dy)
     }
 
@@ -2066,7 +2091,7 @@ impl Page {
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
         let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
-        self.layout_ai_split(body.w);
+        self.layout_ai_split(body.w, m.text_scale);
         if self.tab_id() == crate::settings::page::AI {
             body.h = (body.h - 52.0).max(0.0);
             p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
@@ -2082,7 +2107,7 @@ impl Page {
             }
         }
         if self.ai_split.wide {
-            body.w = body.w.min(COLUMN_W);
+            if self.ai_view.tab != ai::Tab::Connections { body.w = body.w.min(COLUMN_W); }
             body = self.draw_ai_split(p, pal, body, m, self.kb && caret_on && !self.find_focus);
         }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
@@ -2093,6 +2118,10 @@ impl Page {
         let mut style = form_style(Some(pal));
         if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
+        if let Some(id) = self.ai_reveal_focus.take().filter(|&id| self.form.focus_id() == Some(id)) {
+            self.form.layout(p, body);
+            self.form.focus_row(id);
+        }
         // the focused text row's caret (the find box has its own), redrawn alone
         let want = caret_on && !self.find_focus && self.focused_text_row().is_some();
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
