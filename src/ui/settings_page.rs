@@ -838,11 +838,19 @@ impl Page {
         Some(Act::Button(form.save.into()))
     }
 
-    /// Saving is over: back to the page and the search shown before.
+    /// Saving is over: back to the page and the search shown before, unless a server section
+    /// pressed in this run is still unsaved (its check refused it): its page stays, with the
+    /// reason on its form.
     pub fn end_save(&mut self) {
         self.stash_lines();
         let Some(run) = self.save_run.take() else { return };
         self.drafts.extend(run.queue);
+        let stuck = self.srv.as_ref().and_then(|c| crate::server_settings::unsaved_forms(c).into_iter().find(|f| run.forms.contains(&f.save)));
+        if let Some(form) = stuck {
+            self.open_id(form.page);
+            self.load();
+            return;
+        }
         if !run.query.is_empty() { self.search(&run.query); }
         self.open_id(&run.back);
         if self.tab_id() == run.back { self.server_ready = run.ready; }
@@ -3094,10 +3102,17 @@ mod tests {
         assert_eq!(p.tab_id(), crate::settings::page::ADDRESSES);
         assert!(!p.waits_for_key("server.ident.save"), "the form's own data is in the cache");
         assert_eq!(p.save_next_draft(), None, "a Save the window could not send is not pressed again");
+        // neither Save was sent (the window does that): the first section still unsaved stays shown
+        p.end_save();
+        assert_eq!(p.tab_id(), crate::settings::page::RULES, "a section still unsaved keeps its page");
+        // both sent (the window presses each Save): a Save from another page ends back there
+        assert!(crate::server_settings::button("server.vacation.saveMessage", &srv).is_some());
+        assert!(crate::server_settings::button("server.ident.save", &srv).is_some());
+        assert!(p.open_id(crate::settings::page::GENERAL));
+        p.begin_save();
+        assert_eq!(p.save_next_draft(), None);
         p.end_save();
         assert_eq!(p.tab_id(), crate::settings::page::GENERAL, "back on the page shown");
-        // Discard drops both
-        p.discard_unsaved();
         assert!(!p.has_unsaved());
     }
 

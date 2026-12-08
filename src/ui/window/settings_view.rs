@@ -2126,6 +2126,39 @@ mod tests {
     }
 
     #[test]
+    fn the_dialog_s_save_of_a_refused_address_fails_with_its_reason_on_its_page() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        let mut shell = shell_on_the_reply();
+        let srv = shell.srv.clone();
+        crate::server_settings::button("server.ident.edit:i2", &srv);
+        crate::server_settings::edit("server.ident.f.bcc", &json!("nope"), &srv);
+        assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false));
+        let page = shell.settings_page.as_mut().unwrap();
+        page.begin_save();
+        let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the section's Save") };
+        let job = crate::server_settings::button(&key, &srv).expect("the refusal");
+        shell.settings_write_started();
+        let page = shell.settings_page.as_mut().unwrap();
+        assert_eq!(page.save_next_draft(), None);
+        page.end_save();
+        assert_eq!(page.tab_id(), settings::page::ADDRESSES, "the Save stops on the form's page");
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
+        let (tx, done) = std::sync::mpsc::channel();
+        let (rtx, result) = std::sync::mpsc::channel();
+        queue_settings_write(job, identity_server(json!({})), srv.clone(), vec![],
+            WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), move |r| { let _ = rtx.send(r); });
+        let reason = srv.lock().unwrap().id_form.as_ref().unwrap().error.clone();
+        assert!(!reason.is_empty());
+        assert_eq!(result.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Err(reason), "the form's own reason, not Saved.");
+        let ok = done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(!ok, "counted as a failed write");
+        let (_, went) = shell.settings_write_ended(ok).expect("the leave was waiting");
+        assert!(!went, "the leave does not go on");
+    }
+
+    #[test]
     fn the_write_queue_survives_a_panicking_job_and_keeps_its_order() {
         let (tx, rx) = std::sync::mpsc::channel();
         super::server_queue(Box::new(|| panic!("a job fails")));

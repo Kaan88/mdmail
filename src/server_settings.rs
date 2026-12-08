@@ -1162,7 +1162,11 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
             let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
             let plain = plain_only();
             let Some(x) = k.id_form.as_mut() else { return Some(None) };
-            if let Some(e) = ids::validate(&x.f, x.old.as_ref().filter(|_| !x.id.is_empty()), plain) { x.error = e; return Some(noop()); }
+            // a refused form is a failed save (the dialog's Save counts it), with its reason
+            if let Some(e) = ids::validate(&x.f, x.old.as_ref().filter(|_| !x.id.is_empty()), plain) {
+                x.error = e.clone();
+                return Some(Some(Box::new(move |_, _| Err(e))));
+            }
             x.error.clear();
             k.id_busy = true;
             (k.owner.clone(), k.id_form.clone().unwrap(), plain, k.id_gen)
@@ -2092,9 +2096,10 @@ mod tests {
         assert!(c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().is_some_and(|x| x.id.is_empty()));
         edit("server.ident.f.email", &json!("not an address"), &c);
         edit("server.ident.f.bcc", &json!("copy@example.test, nope"), &c);
-        // a refused form writes nothing: the job does nothing and the error is on the page
-        assert!(button("server.ident.save", &c).is_some());
+        // a refused form writes nothing: the job fails with the reason, which is on the page too
+        let job = button("server.ident.save", &c).expect("the refusal");
         let err = c.lock().unwrap_or_else(|e| e.into_inner()).id_form.as_ref().unwrap().error.clone();
+        assert_eq!(job(&fake("A", &Log::default(), |_, _| json!({})), &c), Err(err.clone()), "a failure, not a save");
         assert!(err.contains("valid email address") && err.contains("nope"), "{err}");
         assert!(rows("addresses", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap().iter().any(|x| x.label.as_str() == "Not saved"));
         // typing clears the error; one click on another identity does not throw the input away
