@@ -502,7 +502,7 @@ impl Shell {
         }
     }
     pub fn new(demo: bool) -> Shell {
-        let mut m = Metrics { radius: Metrics::DEFAULT.radius * settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32 / 8.0, ..Metrics::DEFAULT };
+        let mut m = Metrics::DEFAULT;
         let prefs = settings::Settings::load();
         m.apply_readability(&prefs);
         let mut mlist = MessageList::new(mail::row_height(&prefs), m.list_head);
@@ -2362,11 +2362,10 @@ impl Shell {
         Colours::resolve(theme, system_dark, &settings::str_pref("accent", "theme"), &settings::str_pref("accentCustom", ""))
     }
 
-    /// A menu's look: the corner radius and the shadow Settings > Appearance chose (the defaults
-    /// are the toolkit's own rounded look).
+    /// A menu's look: the shadow Settings > Appearance chose (the defaults are the toolkit's own
+    /// rounded look).
     fn menu_look() -> mdshared_ui::menu::Look {
         let mut a = mdshared_ui::appearance::Appearance::DEFAULT;
-        a.radius = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
         a.shadow = Self::shadow_strength(&settings::str_pref("menuShadow", "normal"));
         a.menu_look()
     }
@@ -2377,13 +2376,6 @@ impl Shell {
     /// them before v30-pin (`elevation` tests), so the mapping stays.
     fn shadow_strength(name: &str) -> f32 {
         match name { "none" => 0.0, "soft" => 0.5, "strong" => 2.0, _ => 1.0 }
-    }
-
-    /// The look settings that are not colours: the corner radius of rows, buttons and menus (8 px
-    /// is the mockups'), and how strong the popup shadow is.
-    fn apply_shape(&mut self) {
-        let r = settings::int_pref("cornerRadius", 8).clamp(0, 16) as f32;
-        self.m.radius = Metrics::DEFAULT.radius * r / 8.0;
     }
 
     /// The page colour of the mail body in light mode: the theme's own (Warm, Cool), Light's when
@@ -2402,7 +2394,6 @@ impl Shell {
     fn set_theme_colours(&mut self, cx: &mut Cx<'_, Msg>) {
         let dark = dark_from(&self.theme, self.system_dark);
         let colours = Self::colours_for(&self.theme, self.system_dark);
-        self.apply_shape();
         cx.request_redraw_all();
         // the same colours asked for again while they wait for the page: the hold goes on
         if self.rx.theme_hold.as_ref().is_some_and(|(c, d)| c.pal == colours.pal && *d == dark) { return; }

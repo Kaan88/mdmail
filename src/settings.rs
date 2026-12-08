@@ -483,7 +483,6 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "theme" => vec![(json!("system"), "System"), (json!("light"), "Light"), (json!("dark"), "Dark"), (json!("warm"), "Warm"), (json!("cool"), "Cool")],
         // the accent: the brand's own, Windows', a swatch of the mockups, or a colour typed
         ACCENT_KEY => ACCENTS.iter().map(|(v, l)| (json!(v), *l)).collect(),
-        "cornerRadius" => RADII.iter().map(|(v, l)| (json!(v), *l)).collect(),
         "menuShadow" => vec![(json!("none"), "None"), (json!("soft"), "Soft"), (json!("normal"), "Normal"), (json!("strong"), "Strong")],
         // Bulwark FONT_SIZES
         "fontSize" => vec![(json!("small"), "Small (87%)"), (json!("medium"), "Normal (100%)"), (json!("large"), "Large (112%)"), (json!("x-large"), "Larger (125%)"),
@@ -516,7 +515,6 @@ pub const ACCENTS: [(&str, &str); 10] = [
     ("theme", "Default (brand)"), ("system", "System accent"), ("#0f6cbd", "Blue"), ("#0f7b5f", "Green"), ("#7a3fbf", "Purple"),
     ("#c42b1c", "Red"), ("#c8590a", "Orange"), ("#a0287a", "Magenta"), ("#4a5560", "Slate"), ("custom", "Custom colour"),
 ];
-const RADII: [(i64, &str); 8] = [(0, "Square"), (2, "Slight"), (4, "Small"), (6, "Soft"), (8, "Default"), (10, "Round"), (12, "Rounder"), (16, "Roundest")];
 
 /// Rows of the extracted schema that are left out on purpose, each with the reason. The settings
 /// that meant nothing in this desktop app are gone from the schema itself, with their defaults,
@@ -534,7 +532,7 @@ pub const NOT_APPLICABLE: [(&str, &str); 1] = [
 pub(crate) fn removed_key(key: &str) -> bool { REMOVED_KEYS.contains(&key) }
 
 /// The keys [`removed_key`] knows.
-pub(crate) const REMOVED_KEYS: [&str; 43] = [
+pub(crate) const REMOVED_KEYS: [&str; 44] = [
     // accessibility keys of Bulwark that were imported, defaulted and synced but never read
     "reduceTransparency", "showColorNames", "appFont", "readingMask", "pauseAnimatedImages",
     "focusRing", "focusAlwaysVisible", "largeTargets", "largeCursor", "openOnHover",
@@ -551,6 +549,8 @@ pub(crate) const REMOVED_KEYS: [&str; 43] = [
     "renderMode", "remoteImages", "showHiddenFiles", "autoTrustSenders", "vacationCalendarBlocks",
     // Windows' Mica and Acrylic window backdrop: gone, the window draws opaque everywhere
     "backdrop",
+    // the Corner radius choice: it reached only part of the mail window, so it is gone
+    "cornerRadius",
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
@@ -742,7 +742,7 @@ const APPEARANCE: [Group; 6] = [
     ("Text & layout", "", &["fontSize", "mailTextScale", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
     ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
-    ("Shape", "Set corner shape and menu shadow.", &["cornerRadius", "menuShadow"]),
+    ("Shape", "Set menu shadow.", &["menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 3] = [
@@ -1527,7 +1527,7 @@ impl Settings {
                 let sel_pref = |key: &str, label: &str, desc: &str| -> SettingRow {
                     let opts = option_override(key).unwrap_or_default();
                     let cur = self.prefs.get(key).cloned();
-                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, "cornerRadius" => 4, "menuShadow" => 2, _ => 0 });
+                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, "menuShadow" => 2, _ => 0 });
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {
@@ -1535,7 +1535,6 @@ impl Settings {
                     out.push(sel_pref("fontSize", "Text size", "Size of text in the app. Messages use this size unless you set their scale separately."));
                     out.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. System accent follows your device colour."));
                     out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
-                    out.push(sel_pref("cornerRadius", "Corner radius", "Rows, buttons, cards and menus. Square gives sharp corners."));
                     out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
                 }
                 if tab == "composing" {

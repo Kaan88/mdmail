@@ -677,7 +677,7 @@ impl Shell {
         let mut wide = true;
         match key {
             // the colours and the shape follow at once, in every view (they all draw with `col` and `m`)
-            "theme" | "accent" | "accentCustom" | "cornerRadius" | "menuShadow" => {
+            "theme" | "accent" | "accentCustom" | "menuShadow" => {
                 self.theme = settings::str_pref("theme", "dark");
                 self.system_dark = crate::platform::system_dark();
                 self.set_theme(cx);
