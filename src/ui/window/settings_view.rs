@@ -270,6 +270,8 @@ impl Shell {
     pub(super) fn settings_may_leave(&mut self, then: SettingsLeave, anywhere: bool) -> bool {
         self.settings_drop_foreign_drafts();
         if !anywhere && self.view != RailItem::Settings { return true; }
+        // a field typed into and not left yet (an AI connection's name) is part of the form
+        self.settings_commit_typing();
         if !self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) { return true; }
         if self.fm.ask.is_some() {
             // another question is open: say so rather than refuse without a word
@@ -285,14 +287,34 @@ impl Shell {
     /// The user's quit (the window's close, the tray's Quit): with unsaved Settings edits the
     /// window is shown and asks first. Quits from outside (Hub's installer, an update) never ask.
     pub(super) fn quit_asking(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.settings_drop_foreign_drafts();
-        if self.settings_page.as_ref().is_some_and(|p| p.has_unsaved()) {
+        if self.settings_quit_asks() {
             self.show_main(cx);
             self.settings_may_leave(SettingsLeave::Quit, true);
             cx.request_redraw_all();
             return;
         }
         self.quit(cx);
+    }
+
+    /// Whether the user's quit asks first: Settings holds unsaved edits, the field still being
+    /// typed in included.
+    pub(super) fn settings_quit_asks(&mut self) -> bool {
+        self.settings_drop_foreign_drafts();
+        self.settings_commit_typing();
+        self.settings_page.as_ref().is_some_and(|p| p.has_unsaved())
+    }
+
+    /// The text field being typed in is committed as leaving it would (an AI field goes into
+    /// the AI form, a server row into its cache or to the server), so the unsaved check sees it.
+    /// Only on the page of the account shown.
+    pub(super) fn settings_commit_typing(&mut self) {
+        let login = self.rec_account();
+        let login = (!login.is_empty()).then_some(login);
+        let Some(p) = self.settings_page.as_mut().filter(|p| p.login == login) else { return };
+        let mut acts = p.take_deferred();
+        acts.push(p.flush());
+        acts.extend(p.take_deferred());
+        if let Some(notice) = self.settings_plain_acts(acts) { self.status = notice; }
     }
 
     /// Drafts typed for an account that is no longer the one shown go, never applied to it.
@@ -338,6 +360,7 @@ impl Shell {
     pub(super) fn settings_save_unsaved(&mut self, cx: &mut Cx<'_, Msg>) -> Option<bool> {
         self.settings_drop_foreign_drafts();
         if self.settings_page.is_none() { return Some(true); }
+        self.settings_commit_typing();
         self.fm.settings_write_failed = false;
         if let Some(p) = self.settings_page.as_mut() { p.begin_save(); }
         // each draft's act is handled at once: a script's save reads its own editor
@@ -433,6 +456,17 @@ impl Shell {
         acts.extend(p.take_deferred());
         if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         p.forget_typed_secrets();
+        let notice = self.settings_plain_acts(acts);
+        self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
+        // the admin key may have been entered or removed (Settings > Security): the rail's
+        // Admin follows it
+        self.admin_recheck();
+        notice
+    }
+
+    /// The acts a flush of typed text gives, handled where no window context is at hand: server
+    /// rows are written, a note is returned for the status line.
+    fn settings_plain_acts(&mut self, acts: Vec<Act>) -> Option<Status> {
         let mut notice = None;
         for a in acts {
             match a {
@@ -446,10 +480,6 @@ impl Shell {
                 _ => {}
             }
         }
-        self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
-        // the admin key may have been entered or removed (Settings > Security): the rail's
-        // Admin follows it
-        self.admin_recheck();
         notice
     }
 
@@ -1843,6 +1873,42 @@ mod tests {
         shell.drop_settings_drafts();
         assert!(shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false));
         assert_eq!(shell.srv.lock().unwrap().vacation.as_ref().unwrap()["textBody"], "Back soon");
+    }
+
+    #[test]
+    fn one_ai_field_still_being_typed_in_asks_before_leaving_or_quitting() {
+        use super::*;
+        let _scope = settings::CacheScope::new();
+        let typed = || {
+            let mut shell = Shell::new(true);
+            shell.session = Session::Demo { account: 0 };
+            let mut page = sp::Page::new(true, settings::Account::default());
+            page.login = Some(shell.rec_account());
+            page.ai_form = Some(crate::assistant::config::Settings::from(crate::assistant::config::Slots {
+                openai_model: "draft-model".into(), ..Default::default()
+            }));
+            page.ai_saved = page.ai_form.clone();
+            assert!(page.open_id(settings::page::AI));
+            let id = page.row_by_key("ai", "ai.c.openai.name").expect("the connection's name") as u32;
+            let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
+                Rect::new(0.0, 0.0, 1280.0, 800.0), true);
+            assert!(page.form.focus_row(id));
+            page.key(&KeyName::Char('W'), Mods::default(), Some("Work"));
+            // the keyboard is still in the field: nothing is in the AI form yet
+            assert!(!page.ai_dirty());
+            shell.settings_page = Some(page);
+            shell.view = RailItem::Settings;
+            shell
+        };
+        let mut shell = typed();
+        assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "the typed name asks");
+        assert!(matches!(shell.fm.ask, Some(super::super::folder_menu::Ask::SaveEditor(_))));
+        assert!(shell.settings_page.as_ref().unwrap().ai_dirty(), "the name is in the form, still unsaved");
+        let mut quitting = typed();
+        assert!(quitting.settings_quit_asks(), "the user's quit asks too");
+        assert!(quitting.settings_page.as_ref().unwrap().ai_dirty());
     }
 
     #[test]

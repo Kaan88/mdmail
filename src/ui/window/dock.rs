@@ -493,6 +493,7 @@ impl Shell {
 
     fn editor_change_prompt(&mut self, change: AccountChange) -> Result<Option<Ask>, &'static str> {
         self.settings_drop_foreign_drafts();
+        self.settings_commit_typing();
         let contact = self.contacts.page.as_mut().filter(|page| page.editing());
         let calendar = self.cal.page.as_ref();
         let scope = calendar.is_some_and(|page| page.has_scope_question());
