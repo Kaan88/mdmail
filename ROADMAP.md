@@ -66,6 +66,12 @@ Todo:
 - **M2 (macOS, maybe Linux).** Broken pictures in a message take up a lot of room: WebKit draws a bordered box with its `?` glyph at the picture's full given size, and a picture's alt text (even raw `<p>…</p>`) shows in it in dark text. Seen in a DxO newsletter. `BLOCKED_IMG_CSS` / `blocked_images` (`mailview.rs:456`) cover only blocked remote pictures; pictures that fail to load (or aren't remote, such as a `cid:` part that's missing) still get the engine's glyph and border. Draw them as the quiet placeholder too, or collapse them.
 - **L1 (Linux).** The mail web view shows a dark rectangle and no content, and right-click doesn't work in it (`src/ui/webview/linux.rs`).
 
+**Appearance settings (owner, 2026-12-08)**
+
+Todo:
+- **A1.** Remove Mica and Acrylic entirely: they are still broken on Windows, and the toolkit's Mica shows on Linux too. Drop the "Window backdrop" setting (`settings.rs:488`, `:1544`, the Shape group at `:745`), `backdrop_for` and its tests (`window.rs:5989-6005`), the wiring test (`settings_wiring_tests.rs:375`), the Mica-specific paths in `window.rs` (`:2463-2470`, `:5740`), `settings_page.rs` (`frosted_hover`, `:2545`) and `platform/win.rs`, and draw the chrome opaque on every platform.
+- **A2.** The Corner radius setting (`cornerRadius`, `settings.rs:486`, `:1541`) changes nothing. Make it reach rows, buttons, cards and menus, or remove it.
+
 **Later: Bulwark 1.21.3 → 1.22.2 items (owner: later, 2026-12-08)**
 
 - **Bug, repeating tasks:** ticking a repeating task completes the whole series (`calendar_view.rs:1030`, `:1449`) and the grid shows only the base due date (`calendar.rs:536-549`). Bulwark 1.22.0-1.22.2 marks the occurrence in `recurrenceOverrides` and lists each series at its next open occurrence (M).
