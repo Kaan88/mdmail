@@ -157,12 +157,13 @@ pub fn update_encryption_calls(account: &str, kind: &str, public_key: Option<&st
 
 /// Stalwart answers `forbidden` both for a token without the security or settings scope and for a
 /// role without the permission. Only the first is cured by signing in again, so the hint is added
-/// for a browser sign-in whose granted scope lacks one of the two (a session saved before the scopes
-/// were requested has none recorded).
+/// (to the `forbidden` message only, not to `accountReadOnly` or others) for a browser sign-in whose
+/// granted scope lacks one of the two, when the sign-in had asked for them because the server offered
+/// them, or when no scope was recorded (a session saved before the scopes were requested).
 fn explain(err: String, tokens: Option<&crate::oauth::Tokens>) -> String {
-    const PLAIN: &str = "You do not have permission to do that.";
-    let lacks = tokens.is_some_and(|t| ["urn:stalwart:oauth:scope:security", "urn:stalwart:oauth:scope:settings"].iter().any(|n| !t.scope.split_whitespace().any(|g| g == *n)));
-    if lacks && err.starts_with(PLAIN) { format!("{err} If you signed in with your browser, sign in again to allow this.") } else { err }
+    let lacks = |t: &crate::oauth::Tokens| ["urn:stalwart:oauth:scope:security", "urn:stalwart:oauth:scope:settings"].iter().any(|n| !t.scope.split_whitespace().any(|g| g == *n));
+    let curable = tokens.is_some_and(|t| lacks(t) && (t.scope.is_empty() || t.scopes_offered));
+    if curable && err == crate::jmap::NO_PERMISSION { format!("{err} If you signed in with your browser, sign in again to allow this.") } else { err }
 }
 
 /// The arguments of the first `method` response; else the server's method error; else a note.
@@ -976,15 +977,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sign_in_again_is_said_only_for_a_browser_sign_in_missing_a_scope() {
+    fn sign_in_again_is_said_only_for_a_forbidden_browser_sign_in_missing_an_offered_scope() {
         let plain = crate::jmap::method_error(&json!({"type": "forbidden"}));
-        let tok = |scope: &str| crate::oauth::Tokens { access: String::new(), refresh: None, expires: None, token_endpoint: String::new(), client_id: String::new(), scope: scope.into(), user: String::new() };
+        let tok = |scope: &str, offered: bool| crate::oauth::Tokens { access: String::new(), refresh: None, expires: None, token_endpoint: String::new(), client_id: String::new(), scope: scope.into(), scopes_offered: offered, user: String::new() };
         let all = "openid urn:stalwart:oauth:scope:security urn:stalwart:oauth:scope:settings";
-        assert!(explain(plain.clone(), Some(&tok("openid"))).contains("sign in again"));
-        assert!(explain(plain.clone(), Some(&tok(""))).contains("sign in again"));
-        assert_eq!(explain(plain.clone(), Some(&tok(all))), plain);
+        assert!(explain(plain.clone(), Some(&tok("openid", true))).contains("sign in again"));
+        assert!(explain(plain.clone(), Some(&tok("", false))).contains("sign in again"), "a session from before the scopes were recorded");
+        assert_eq!(explain(plain.clone(), Some(&tok("openid", false))), plain, "the server never offered them");
+        assert_eq!(explain(plain.clone(), Some(&tok(all, true))), plain);
         assert_eq!(explain(plain.clone(), None), plain);
-        assert_eq!(explain("Server error: x".into(), Some(&tok(""))), "Server error: x");
+        let ro = crate::jmap::method_error(&json!({"type": "accountReadOnly"}));
+        assert_ne!(ro, plain);
+        assert_eq!(explain(ro.clone(), Some(&tok("", false))), ro);
     }
 
     fn session(cap: Option<&str>) -> Value {

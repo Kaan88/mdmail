@@ -36,6 +36,8 @@ pub struct Tokens {
     pub client_id: String,
     /// The scope the server granted (what was asked for when its answer names none); empty for a session saved before this was kept.
     pub scope: String,
+    /// The sign-in asked for the Stalwart security and settings scopes because the server's `scopes_supported` offered them.
+    pub scopes_offered: bool,
     /// Remembered account this session belongs to (empty before it is stored).
     pub user: String,
 }
@@ -275,6 +277,7 @@ fn parse_tokens(r: reqwest::blocking::Response, endpoint: &str, client: &str, re
         token_endpoint: endpoint.to_string(),
         client_id: client.to_string(),
         scope: v["scope"].as_str().map(String::from).unwrap_or_else(|| requested.to_string()),
+        scopes_offered: has_stalwart_scope(requested),
         user: String::new(),
     })
 }
@@ -380,6 +383,7 @@ fn refresh_with(srv: &dyn TokenServer, t: &Tokens, rt: &str) -> Result<Tokens, S
         token_endpoint: t.token_endpoint.clone(),
         client_id: t.client_id.clone(),
         scope: t.scope.clone(),
+        scopes_offered: t.scopes_offered,
         user: t.user.clone(),
     })
 }
@@ -671,7 +675,7 @@ fn forget_with_tokens(store: &crate::login_store::Store<'_>, id: &LoginId) -> (L
             let refresh = entry["refresh"].as_str().filter(|value| !value.is_empty())?.to_owned();
             let rotation = ROTATIONS.lock().unwrap().get(&id.key).filter(|r| r.previous == refresh).map(|r| r.current.clone());
             Some(Tokens { access: String::new(), refresh: Some(rotation.unwrap_or(refresh)), expires: None,
-                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), scope: entry["scope"].as_str().unwrap_or("").into(), user: id.key.clone() })
+                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), scope: entry["scope"].as_str().unwrap_or("").into(), scopes_offered: entry["scopesOffered"].as_bool().unwrap_or(false), user: id.key.clone() })
         })
     } else { None };
     let removal = forget_with(store, id);
@@ -952,7 +956,7 @@ mod tests {
         let saved = json!({"kind":"oauth","server":"https://mail.example.test","user":"fixture","accountIds":["one"],"refresh":"current","endpoint":EP,"client":"c"});
         let login = store.save(&LoginId::from_entry(&saved), &saved).unwrap();
         let t = Tokens { access: String::new(), refresh: Some("current".into()), expires: None,
-            token_endpoint: EP.into(), client_id: "c".into(), scope: String::new(), user: login.key.clone() };
+            token_endpoint: EP.into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, user: login.key.clone() };
         let server = FakeServer::new(true, &[]);
         // A failed save retains the newest refresh token in memory.
         b.fail_writes.set(true);
@@ -998,7 +1002,7 @@ mod tests {
             let row = store.read().unwrap().unwrap().rows.remove(0);
             let entry = store.entry(&row).unwrap();
             let tokens = Tokens { access: String::new(), refresh: entry["refresh"].as_str().map(str::to_owned), expires: None,
-                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), scope: String::new(), user: row.key };
+                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, user: row.key };
             let _ = crate::jmap::Client::connect_oauth_with(&row.server, tokens, |tokens| {
                 refresh_saved(&store, &HttpServer, tokens).map(|(tokens, _)| tokens)
             });
