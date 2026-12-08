@@ -22,6 +22,15 @@ struct UploadQuestion {
     wait_enter_release: bool,
 }
 
+/// The upload conflict as a dialog of the builder. Keep both is the safe answer (the accent, the
+/// keyboard starts there); Replace overwrites what is there, so it is a plain button; Skip stands
+/// left of them. Escape is not one of its buttons: it gives the whole upload up.
+pub(super) fn conflict_dialog(name: &str, w: f32) -> crate::ui::dialog::Dialog {
+    use crate::ui::dialog::{Dialog, Role};
+    Dialog::new(format!("{name} already exists."), "").no_escape().width(w).content(376.0 - 56.0 - 20.0 - mdshared_ui::overlay::DIALOG_FOOTER)
+        .button(Role::Cancel, "Skip").button(Role::SafeDefault, "Keep both").button(Role::Secondary, "Replace")
+}
+
 struct LocalFileSample {
     size: u64,
     modified: Option<chrono::DateTime<chrono::Local>>,
@@ -1157,13 +1166,11 @@ impl Shell {
     }
 
     fn draw_upload_question(&mut self, p: &mut Painter, f: &Frame) {
-        use mdshared_ui::controls::button::{self, Kind, Look};
         let Some(question) = self.files.upload.as_mut() else { return; };
         let Some((conflict, remaining)) = question.asking.current() else { return; };
         let pal = &self.col.pal;
         let area = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
         let w = (area.w - 24.0).clamp(1.0, 480.0);
-        let rect = Rect::new(area.cx() - w / 2.0, area.cy() - 188.0, w, 376.0);
         let queue = transfer::incoming(&question.job);
         let panel_w = 340.0_f32.min(area.w - 24.0);
         let panel_h = 44.0 + queue.len().min(4) as f32 * 40.0;
@@ -1182,13 +1189,20 @@ impl Shell {
             p.text_right(Face::Ui, 11.0, panel.right() - 14.0, y, status, pal.muted);
             p.rbox(Rect::new(panel.x + 38.0, y + 12.0, panel.w - 52.0, 4.0), 2.0, pal.line);
         }
-        p.fill_a(area, [0, 0, 0], if pal.dark { 0.45 } else { 0.28 });
-        crate::ui::elevation::high(p, rect, 10.0, pal.dark);
-        p.frame(rect, 10.0, pal.popup, pal.popup_line);
+        // Keep both is the safe answer (the accent, the keyboard starts there); Replace overwrites
+        // what is there, so it is a plain button; Skip stands left of them
         let name = &conflict.name;
+        let dlg = conflict_dialog(name, w);
+        let look = crate::ui::dialog::Look { disabled: 0,
+            // the buttons as the last frame placed them
+            hover: question.hits.iter().find(|(_, r)| r.contains(self.pointer.0, self.pointer.1)).and_then(|(c, _)| match c { ConflictButton::Skip => Some(0), ConflictButton::Keep => Some(1), ConflictButton::Replace => Some(2), ConflictButton::All => None }),
+            pressed: question.pressed.and_then(|c| match c { ConflictButton::Skip => Some(0), ConflictButton::Keep => Some(1), ConflictButton::Replace => Some(2), ConflictButton::All => None }),
+            focus: question.focus.checked_sub(1),
+        };
+        let (fr, _) = dlg.frame(p, pal, area, crate::ui::metrics::Metrics::DEFAULT.text, look, 1.0, crate::ui::kit::key("files-upload-conflict"));
+        let rect = fr.card;
         let is_folder = conflict.kind == transfer::Kind::Folder;
         let x = rect.x + 25.0;
-        p.text(Face::Semibold, 18.0, x, rect.y + 36.0, &format!("{name} already exists."), pal.text, w - 44.0);
         let existing = question.original.iter().find(|n| n["name"] == *name && files::is_dir(n) == is_folder);
         let (icon, tint) = if is_folder { (icons::FOLDER, pal.folder) } else { (files_page::file_icon(name), files_page::file_tint(name)) };
         let folder = if question.cwd.is_empty() { "My files".into() } else {
@@ -1231,18 +1245,9 @@ impl Shell {
             p.text(Face::Ui, 13.0, x + 24.0, all.cy(), &format!("Do this for all {remaining} conflicts"), pal.text, all.w - 24.0);
             question.hits.push((ConflictButton::All, all));
         }
-        let y = rect.bottom() - 52.0;
-        p.fill(Rect::new(rect.x + 1.0, y - 20.0, w - 2.0, 1.0), pal.line);
-        for (index, choice, label, x, width, kind) in [
-            (1, ConflictButton::Skip, "Skip", x, 64.0, Kind::Secondary),
-            (2, ConflictButton::Keep, "Keep both", rect.right() - 222.0, 100.0, Kind::Secondary),
-            (3, ConflictButton::Replace, "Replace", rect.right() - 113.0, 88.0, Kind::Primary),
-        ] {
-            let b = Rect::new(x, y, width, 32.0);
-            let look = Look { hovered: b.contains(self.pointer.0, self.pointer.1), pressed: question.pressed == Some(choice), ..Default::default() };
-            button::draw(p, pal, b, label, kind, look);
-            if question.focus == index { p.outline(b.inset(-2.0), 6.0, pal.accent); }
-            question.hits.push((choice, b));
+        dlg.finish(p, pal, &fr);
+        for (choice, r) in [ConflictButton::Skip, ConflictButton::Keep, ConflictButton::Replace].into_iter().zip(fr.buttons.iter().copied()) {
+            question.hits.push((choice, r));
         }
     }
 

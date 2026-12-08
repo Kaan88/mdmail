@@ -79,12 +79,12 @@ fn save_index(c: SaveChoice) -> usize { match c { SaveChoice::Cancel => 0, SaveC
 /// The look of a confirmation's buttons: hover and press (`true`: the action), focus.
 pub fn look(hover: Option<bool>, pressed: Option<bool>, focused: Choice) -> Look {
     let at = |b: bool| if b { 1 } else { 0 };
-    Look { hover: hover.map(at), pressed: pressed.map(at), focus: Some(index(focused)) }
+    Look { disabled: 0, hover: hover.map(at), pressed: pressed.map(at), focus: Some(index(focused)) }
 }
 
 /// The look of the unsaved-changes question's buttons.
 pub fn save_look(hover: Option<SaveChoice>, pressed: Option<SaveChoice>, focused: SaveChoice) -> Look {
-    Look { hover: hover.map(save_index), pressed: pressed.map(save_index), focus: Some(save_index(focused)) }
+    Look { disabled: 0, hover: hover.map(save_index), pressed: pressed.map(save_index), focus: Some(save_index(focused)) }
 }
 
 /// Draws a confirmation at once (no presence); returns the Cancel and action hit rectangles.

@@ -5,10 +5,10 @@ use mdshared_ui::{
     gfx::{Face, Painter, Rect},
     host::{Button, Cx, Event, KeyPress},
     keys::KeyName,
-    overlay, textfield::{FieldInput, FieldOutcome}, theme::Palette,
+    textfield::{FieldInput, FieldOutcome}, theme::Palette,
 };
 
-use super::{caret, composer::{Look, Part}, elevation, fieldstyle, icons, textin};
+use super::{caret, composer::{Look, Part}, fieldstyle, icons, textin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
@@ -205,6 +205,16 @@ fn glyph(command: Format) -> &'static str {
     }
 }
 
+/// The link question as a dialog of the builder: Cancel, Remove link (red: it takes the link
+/// away) when there is one, Apply (the accent).
+pub(super) fn link_dialog(can_remove: bool) -> super::dialog::Dialog {
+    use super::dialog::{Dialog, Role};
+    let mut dlg = Dialog::new(if can_remove { "Edit link" } else { "Insert link" }, "").width(440.0).content(112.0)
+        .button(Role::Cancel, "Cancel").button(Role::Primary, "Apply");
+    if can_remove { dlg = dlg.button(Role::Destructive, "Remove link"); }
+    dlg
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkPart { Text, Address, Remove, Cancel, Apply }
 
@@ -220,6 +230,8 @@ pub struct LinkDialog {
     hover: Option<LinkPart>,
     buttons: Vec<(LinkPart, Rect)>,
     error: bool,
+    /// When it came up (an ordinary question takes no Enter for a moment).
+    opened: std::time::Instant,
 }
 
 impl LinkDialog {
@@ -232,7 +244,7 @@ impl LinkDialog {
         let mut address = input(url, "mdmail.field.compose-link-address");
         address.0.field_mut().select_all();
         Self { text: input(label, "mdmail.field.compose-link-text"), address, edit_text, can_remove,
-            focus: LinkPart::Address, pressed: None, hover: None, buttons: vec![], error: false }
+            focus: LinkPart::Address, pressed: None, hover: None, buttons: vec![], error: false, opened: std::time::Instant::now() }
     }
 
     pub fn ime_rect(&self) -> Option<Rect> {
@@ -290,12 +302,15 @@ impl LinkDialog {
             }
             Event::Key(k) if !k.repeat => match k.name.as_ref() {
                 Some(KeyName::Escape) => return LinkAction::Close,
+                Some(KeyName::Enter | KeyName::Space) if self.opened.elapsed() < super::dialog::SETTLE => {}
                 Some(KeyName::Enter) => return self.act(match self.focus { LinkPart::Text | LinkPart::Address => LinkPart::Apply, p => p }),
                 Some(KeyName::Space) if !matches!(self.focus, LinkPart::Text | LinkPart::Address) => return self.act(self.focus),
                 Some(KeyName::Tab) => {
-                    let mut stops = vec![LinkPart::Address, LinkPart::Apply, LinkPart::Cancel];
+                    // the fields, then the buttons as they stand: Cancel, Remove link, Apply
+                    let mut stops = vec![LinkPart::Address, LinkPart::Cancel];
                     if self.edit_text { stops.insert(0, LinkPart::Text); }
                     if self.can_remove { stops.push(LinkPart::Remove); }
+                    stops.push(LinkPart::Apply);
                     let index = stops.iter().position(|p| *p == self.focus).unwrap_or(0);
                     self.focus = stops[(index + if k.mods.shift { stops.len() - 1 } else { 1 }) % stops.len()];
                 }
@@ -307,15 +322,17 @@ impl LinkDialog {
     }
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, window: Rect, hc: bool) {
-        let card = overlay::dialog_card(440.0, 245.0, window.w, window.h);
-        overlay::draw_backdrop(p, pal, window.w, window.h);
-        let foot = elevation::dialog_card(p, pal, card);
-        let x = card.x + 24.0;
-        let w = card.w - 48.0;
-        p.text(Face::Semibold, 17.0, x, card.y + 28.0, if self.can_remove { "Edit link" } else { "Insert link" }, pal.text, w);
+        let dlg = link_dialog(self.can_remove);
+        let parts: Vec<LinkPart> = std::iter::once(LinkPart::Cancel).chain(self.can_remove.then_some(LinkPart::Remove)).chain([LinkPart::Apply]).collect();
+        let at = |c: Option<LinkPart>| c.and_then(|c| parts.iter().position(|p| *p == c));
+        let look = super::dialog::Look { disabled: 0, hover: at(self.hover), pressed: at(self.pressed), focus: at(Some(self.focus)) };
+        let (frame, _) = dlg.frame(p, pal, window, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("link-dialog"));
+        let foot = frame.foot;
+        let x = frame.content.x;
+        let w = frame.content.w;
         for (i, (part, label, (field, _, r))) in [(LinkPart::Text, "Text", &mut self.text),
             (LinkPart::Address, "Address", &mut self.address)].into_iter().enumerate() {
-            let y = card.y + 50.0 + 56.0 * i as f32;
+            let y = frame.content.y - 6.0 + 56.0 * i as f32;
             p.text(Face::Ui, 12.0, x, y + 7.0, label, pal.muted, w);
             *r = Rect::new(x, y + 17.0, w, 29.0);
             let focused = self.focus == part;
@@ -325,18 +342,8 @@ impl LinkDialog {
         if self.error {
             p.text(Face::Ui, 12.0, x, foot.y - 12.0, "Enter a web address or email address.", pal.danger, w);
         }
-        self.buttons.clear();
-        for (part, label, r) in [
-            (LinkPart::Remove, "Remove link", Rect::new(x, foot.cy() - 15.0, 100.0, 30.0)),
-            (LinkPart::Cancel, "Cancel", Rect::new(card.right() - 191.0, foot.cy() - 15.0, 74.0, 30.0)),
-            (LinkPart::Apply, "Apply", Rect::new(card.right() - 106.0, foot.cy() - 15.0, 82.0, 30.0)),
-        ] {
-            if part == LinkPart::Remove && !self.can_remove { continue; }
-            button::draw(p, pal, r, label, if part == LinkPart::Apply { button::Kind::Primary } else { button::Kind::Secondary },
-                button::Look { hovered: self.hover == Some(part), pressed: self.pressed == Some(part), focused: self.focus == part,
-                    high_contrast: hc, ..Default::default() });
-            self.buttons.push((part, r));
-        }
+        self.buttons = parts.iter().copied().zip(frame.buttons.iter().copied()).collect();
+        dlg.finish(p, pal, &frame);
         self.text.1.draw_menu(p, pal, window);
         self.address.1.draw_menu(p, pal, window);
     }

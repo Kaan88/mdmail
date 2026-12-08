@@ -1574,6 +1574,71 @@ mod careful_tests {
         assert_eq!(d.on_key(0, &KeyName::Tab, true, false), Some(DKey::Move(2)));
     }
 
+    /// V3's table for the dialogs with a body of their own (the second slice): each is built by
+    /// its module's dialog function, so the roles, the order, where the keyboard starts and what
+    /// Escape answers are the ones drawn. Red appears only on removing; a risky action is never
+    /// the default; no single Enter answers a destructive button from the start.
+    #[test]
+    fn every_migrated_dialog_has_its_roles_order_and_keys() {
+        use crate::ui::dialog::{Dialog, Key as DKey, Role};
+        use crate::ui::{admin_page, cal_dialogs, calendar_editor, calendar_page, code_dialog, composer, composer_dialog, composer_format};
+        use super::super::{files_view, reading, tag_new};
+        // (dialog, its buttons left to right, the one the keyboard starts on, the one Escape answers)
+        let table: Vec<(&str, Dialog, Vec<(Role, &str)>, &str, Option<&str>)> = vec![
+            ("calendar scope", calendar_page::scope_dialog("Delete a repeating event", 3), vec![(Role::Cancel, "Cancel")], "Cancel", Some("Cancel")),
+            ("send warning", composer::warn_dialog("Send this message anyway?", 60.0),
+                vec![(Role::SafeDefault, "Back to editing"), (Role::Secondary, "Send anyway")], "Back to editing", Some("Back to editing")),
+            ("copy code", code_dialog::copy_dialog(700.0, 500.0), vec![(Role::SafeDefault, "Cancel"), (Role::Secondary, "Copy")], "Cancel", Some("Cancel")),
+            ("schedule send", composer_dialog::schedule_dialog("Schedule send", 1000.0), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Schedule send")], "Schedule send", Some("Cancel")),
+            ("insert link", composer_format::link_dialog(false), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Apply")], "Apply", Some("Cancel")),
+            ("edit link", composer_format::link_dialog(true),
+                vec![(Role::Cancel, "Cancel"), (Role::Destructive, "Remove link"), (Role::Primary, "Apply")], "Cancel", Some("Cancel")),
+            ("admin run", admin_page::run_dialog(false, 20.0), vec![(Role::SafeDefault, "Cancel"), (Role::Secondary, "Run")], "Cancel", Some("Cancel")),
+            ("admin running", admin_page::run_dialog(true, 20.0), vec![], "", None),
+            ("admin form", admin_page::form_dialog("Spam Filter: Classify a message", 300.0), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Run")], "Run", Some("Cancel")),
+            ("admin result", admin_page::result_dialog("Reload", 20.0), vec![(Role::Primary, "Done")], "Done", None),
+            ("calendar import", cal_dialogs::built("Import calendar", 560.0, 300.0, "Cancel", false, "Import 3 events"),
+                vec![(Role::Cancel, "Cancel"), (Role::Primary, "Import 3 events")], "Import 3 events", Some("Cancel")),
+            ("calendar import, results pending", cal_dialogs::built("Import calendar", 560.0, 300.0, "Dismiss remaining", true, "Import"),
+                vec![(Role::Cancel, "Dismiss remaining"), (Role::Secondary, "Check results"), (Role::Primary, "Import")], "Import", Some("Dismiss remaining")),
+            ("custom repeat", calendar_editor::custom_repeat_dialog(3), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Done")], "Done", Some("Cancel")),
+            ("event editor", calendar_editor::event_dialog(300.0, "Save"), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Save")], "Save", Some("Cancel")),
+            ("upload conflict", files_view::conflict_dialog("a.txt", 480.0),
+                vec![(Role::Cancel, "Skip"), (Role::SafeDefault, "Keep both"), (Role::Secondary, "Replace")], "Keep both", None), // Escape gives the whole upload up: the window answers it, not a button
+            ("new tag", tag_new::new_tag_dialog(340.0, 0.0), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Create")], "Create", Some("Cancel")),
+            ("risky attachment", reading::risky_dialog(460.0), vec![(Role::SafeDefault, "Cancel"), (Role::Secondary, "Open anyway")], "Cancel", Some("Cancel")),
+        ];
+        let mut bmp = mdshared_text::Bitmap::new(1200, 800);
+        let mut gfx = Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        for (name, d, buttons, start, escape) in table {
+            let got: Vec<(Role, &str)> = d.buttons.iter().map(|b| (b.role, b.label.as_str())).collect();
+            assert_eq!(got, buttons, "{name}");
+            // red only for removing, and a deleting button is never where the keyboard starts
+            for b in &d.buttons {
+                if b.role == Role::Destructive { assert!(["remove", "delete", "discard", "empty"].iter().any(|w| b.label.to_lowercase().contains(w)), "{name}: red {}", b.label); }
+            }
+            if d.buttons.is_empty() { continue; }
+            let focus = d.default_focus();
+            assert_eq!(d.buttons[focus].label, start, "{name}");
+            assert_ne!(d.buttons[focus].role, Role::Destructive, "{name}");
+            // a risky action (anything but the accent or the cancel) never starts focused
+            if d.buttons.iter().any(|b| matches!(b.role, Role::SafeDefault | Role::Destructive)) {
+                assert!(matches!(d.buttons[focus].role, Role::SafeDefault | Role::Cancel), "{name}");
+            }
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, true), None, "{name}: a held Enter answers nothing");
+            assert_eq!(d.on_key(focus, &KeyName::Enter, false, false), Some(DKey::Answer(focus)), "{name}");
+            let esc = d.on_key(focus, &KeyName::Escape, false, false);
+            assert_eq!(esc, escape.map(|l| DKey::Answer(d.buttons.iter().position(|b| b.label == l).unwrap())), "{name}");
+            // drawn: the buttons right-aligned in one row, one height, in the order they stand
+            let r = d.draw(&mut p, &mdshared_ui::theme::LIGHT, win, 14.0, Default::default(), 1.0, 0);
+            assert_eq!(r.len(), d.buttons.len(), "{name}");
+            assert!(r.windows(2).all(|w| w[0].right() < w[1].x && w[0].y == w[1].y), "{name}");
+            assert!(r.iter().all(|r| r.h == crate::ui::tokens::BTN_H), "{name}");
+        }
+    }
+
     #[test]
     fn deleting_a_tag_explains_that_keywords_remain() {
         let sh = Shell::new(true);

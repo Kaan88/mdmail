@@ -185,6 +185,8 @@ pub struct Rx {
     pub risky: Option<RiskyAsk>,
     /// The risky question's button a press is on, until the release.
     pub risky_press: crate::ui::press::Press<RiskyHit>,
+    /// Cancel and Open anyway as the last frame drew them (the builder places them).
+    pub risky_rects: std::cell::Cell<Option<(Rect, Rect)>>,
     /// The composer placeholder's Close (or the dimmed window), armed by a press.
     pub draft_press: crate::ui::press::Press<()>,
     /// The demo's body for the messages opened next (`reader-pref body-from FILE`, automation):
@@ -1847,27 +1849,32 @@ impl Shell {
         let panel = Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - 100.0).round(), w, 190.0);
         let open = Rect::new(panel.right() - 16.0 - 128.0, panel.bottom() - 48.0, 128.0, 32.0);
         let cancel = Rect::new(open.x - 8.0 - 96.0, open.y, 96.0, 32.0);
+        let (cancel, open) = self.rx.risky_rects.get().unwrap_or((cancel, open));
         (panel, cancel, open)
     }
 
     fn draw_risky(&self, cx: &Cx<'_, Msg>, p: &mut Painter) {
+        use crate::ui::dialog::Look;
         let Some(q) = &self.rx.risky else { return };
-        let (panel, cancel, open) = self.risky_geo(cx);
+        let (panel, _, _) = self.risky_geo(cx);
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
-        crate::ui::elevation::high(p, panel, 10.0, pal.dark);
-        p.frame(panel, 10.0, pal.popup, pal.line);
-        let wide = panel.w - 40.0;
-        p.text(Face::Semibold, m.text_title, panel.x + 20.0, panel.y + 28.0, "Open this attachment?", pal.text, wide);
-        p.text(Face::Semibold, m.text, panel.x + 20.0, panel.y + 62.0, &q.name, pal.text, wide);
-        p.text(Face::Ui, m.text, panel.x + 20.0, panel.y + 88.0, "This kind of file can run a program on this computer.", pal.text, wide);
-        p.text(Face::Ui, m.text_small, panel.x + 20.0, panel.y + 110.0, "Open it only when you know the sender and expected the file.", pal.muted, wide);
-        for (r, label, kind, on, on_open_btn) in [(cancel, "Cancel", button::Kind::Primary, !q.on_open, false), (open, "Open anyway", button::Kind::Secondary, q.on_open, true)] {
-            button::draw(p, &pal, r, label, kind, button::Look { hovered: r.contains(self.pointer.0, self.pointer.1), pressed: self.rx.risky_press.is(&if on_open_btn { RiskyHit::Open } else { RiskyHit::Cancel }) && r.contains(self.pointer.0, self.pointer.1), ..Default::default() });
-            if on { focus::draw_ring(p, &pal, r, m.radius); }
-        }
+        let dlg = risky_dialog(panel.w);
+        let hot = |r: Rect| r.contains(self.pointer.0, self.pointer.1);
+        let (cancel, open) = self.rx.risky_rects.get().unwrap_or_default();
+        let look = Look { disabled: 0,
+            hover: if hot(cancel) { Some(0) } else if hot(open) { Some(1) } else { None },
+            pressed: if self.rx.risky_press.is(&RiskyHit::Cancel) && hot(cancel) { Some(0) } else if self.rx.risky_press.is(&RiskyHit::Open) && hot(open) { Some(1) } else { None },
+            focus: Some(usize::from(q.on_open)),
+        };
+        let (fr, _) = dlg.frame(p, &pal, Rect::new(0.0, 0.0, w, h), m.text, look, 1.0, crate::ui::kit::key("risky-attachment"));
+        self.rx.risky_rects.set(Some((fr.buttons[0], fr.buttons[1])));
+        dlg.finish(p, &pal, &fr);
+        let c = fr.content;
+        p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &q.name, pal.text, c.w);
+        p.text(Face::Ui, m.text, c.x, c.y + 32.0, "This kind of file can run a program on this computer.", pal.text, c.w);
+        p.text(Face::Ui, m.text_small, c.x, c.y + 54.0, "Open it only when you know the sender and expected the file.", pal.muted, c.w);
     }
 
     /// Takes the question down (answered, expired, or another message).
@@ -2558,6 +2565,13 @@ fn update_reader_seen_row(items: &mut [Item<Pick>], seen: bool) {
         item.id = Pick::Do(Cmd::ReaderSeen(seen));
         item.label = reader_seen_action(seen).0.into();
     }
+}
+
+/// "Open this attachment?" as a dialog of the builder: a program may run, so Cancel is the accent
+/// and the default and Open anyway is a plain button.
+pub(super) fn risky_dialog(w: f32) -> crate::ui::dialog::Dialog {
+    use crate::ui::dialog::{Dialog, Role};
+    Dialog::new("Open this attachment?", "").width(w).content(70.0).button(Role::SafeDefault, "Cancel").button(Role::Secondary, "Open anyway")
 }
 
 #[cfg(test)]

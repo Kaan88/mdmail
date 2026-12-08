@@ -178,6 +178,39 @@ impl Dialog {
     }
 }
 
+/// How long the form takes no Enter after it opens.
+const FORM_SETTLE: Duration = super::dialog::SETTLE;
+
+/// The dialog of the builder for a stage that is only buttons: "Run this action?" (careful: it
+/// changes the running server, so Cancel is the default), Done after a run; none while it runs
+/// or for the form (which draws its own fields inside the builder's frame).
+fn builder(d: &Dialog) -> Option<super::dialog::Dialog> {
+    let label = admin::ACTIONS.iter().find(|(k, _, _)| *k == d.id()).map_or("", |a| a.1);
+    match d {
+        Dialog::Confirm { .. } => Some(run_dialog(false, 0.0)),
+        Dialog::Result { .. } => Some(result_dialog(label, 0.0)),
+        Dialog::Form { .. } | Dialog::Running { .. } => None,
+    }
+}
+
+/// "Run this action?" (careful: it changes the running server, so Cancel is the default) or
+/// "Running…" (no buttons), `desc_h` high under its title.
+pub(super) fn run_dialog(running: bool, desc_h: f32) -> super::dialog::Dialog {
+    use super::{confirm, dialog};
+    if running { dialog::Dialog::new("Running\u{2026}", "") } else { confirm::dialog("Run this action?", "", "Run", confirm::Tone::Careful) }
+        .width(DIALOG_W).content(26.0 + desc_h)
+}
+
+/// The action's form: the checks only read (nothing on the server changes), an ordinary question.
+pub(super) fn form_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
+    super::confirm::dialog(label, "", "Run", super::confirm::Tone::Plain).width(FORM_W).content(content_h)
+}
+
+/// What an action answered: Done alone.
+pub(super) fn result_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
+    super::dialog::Dialog::new(label, "").width(FORM_W).content(content_h).button(super::dialog::Role::Primary, "Done")
+}
+
 /// What a press or a key asks of the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -241,6 +274,10 @@ pub struct Page {
     geo: Vec<Geo>,
     pub dialog: Option<Dialog>,
     dlg_hits: Vec<(Hit, Rect)>,
+    /// The builder dialog's focused button (by index) and when the dialog opened (a form takes no
+    /// Enter for a moment: it is a plain question).
+    dlg_focus: usize,
+    dlg_opened: Option<Instant>,
     /// The tip drawn in the last frame, and the hover it was for (`tip_fade`).
     tip_rect: Option<Rect>,
     tip_key: Option<Hit>,
@@ -254,7 +291,7 @@ impl Page {
             nav: Nav::Dash(0), sub: String::new(), range: 1, dash: vec![], table: AdminPage::default(), error: None, info: String::new(),
             loading: false, skel: None, host: String::new(), queue_n: None, dash_open: true, mgmt_open: true, side_on: false, nav_at: 0,
             scroll: 0.0, content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
-            hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], tip_rect: None, tip_key: None, tbl: Table::new(vec![]), tbl_for: String::new(),
+            hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], dlg_focus: 0, dlg_opened: None, tip_rect: None, tip_key: None, tbl: Table::new(vec![]), tbl_for: String::new(),
         }
     }
 
@@ -443,6 +480,8 @@ impl Page {
             Dialog::Form { id, fields, inputs, tls: false, message, focus: 0 }
         });
         self.hover = None;
+        self.dlg_focus = self.dialog.as_ref().and_then(builder).map_or(0, |d| d.default_focus());
+        self.dlg_opened = Some(Instant::now());
         Act::Redraw
     }
 
@@ -469,7 +508,7 @@ impl Page {
 
     /// What an action answered.
     pub fn action_done(&mut self, id: &str, res: Result<Vec<(String, String)>, String>) {
-        if self.dialog.as_ref().is_some_and(|d| d.id() == id) { self.dialog = Some(Dialog::Result { id: id.into(), res }); }
+        if self.dialog.as_ref().is_some_and(|d| d.id() == id) { self.dialog = Some(Dialog::Result { id: id.into(), res }); self.dlg_focus = 0; }
     }
 
     /// The form's message area (the window gives it its events first).
@@ -497,8 +536,20 @@ impl Page {
 
     /// A key for the dialog (modal: every key is its).
     pub fn dialog_key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> Act {
+        // a question with buttons only (run this?, Done): the builder's keys and focus
+        if let Some(d) = self.dialog.as_ref().and_then(builder) {
+            if *name == KeyName::Escape { return self.dialog_cancel(); }
+            return match d.on_key(self.dlg_focus.min(d.buttons.len().saturating_sub(1)), name, mods.shift, false) {
+                Some(super::dialog::Key::Move(i)) => { self.dlg_focus = i; Act::Redraw }
+                Some(super::dialog::Key::Answer(i)) if matches!(self.dialog, Some(Dialog::Result { .. })) || i == 1 => self.dialog_ok(),
+                Some(super::dialog::Key::Answer(_)) => self.dialog_cancel(),
+                None => Act::None,
+            };
+        }
         match name {
             KeyName::Escape => return self.dialog_cancel(),
+            // the form is an ordinary question: it takes no Enter for a moment after it comes up
+            KeyName::Enter if self.dlg_opened.is_some_and(|t| t.elapsed() < FORM_SETTLE) => return Act::None,
             KeyName::Enter if !matches!(self.dialog, Some(Dialog::Form { ref fields, focus, .. }) if focus == fields.len()) => return self.dialog_ok(),
             _ => {}
         }
@@ -1135,39 +1186,43 @@ impl Page {
 
     /// The action dialog over the whole window (`w` x `h`), with its backdrop.
     pub fn draw_dialog(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, w: f32, h: f32, focused: bool) {
+        use super::{confirm, dialog};
         self.dlg_hits.clear();
         let Some(d) = self.dialog.as_mut() else { return };
-        p.fill_a(Rect::new(0.0, 0.0, w, h), tk::SCRIM, tk::scrim_alpha(pal.dark));
+        let win = Rect::new(0.0, 0.0, w, h);
         let id = d.id().to_string();
         let (_, label, desc) = admin::ACTIONS.iter().find(|(k, _, _)| *k == id).copied().unwrap_or(("", "", ""));
-        let pad = overlay::DIALOG_PAD;
         let mut hits = vec![];
         let hover = self.hover;
+        let key = super::kit::key("admin-dialog");
+        // buttons by index: Cancel 0 and the action 1 (a form, "Run this action?"), Done alone
+        let at = |a: Hit, b: Hit| if hover == Some(a) { Some(0) } else if hover == Some(b) { Some(1) } else { None };
         match d {
             Dialog::Confirm { .. } | Dialog::Running { .. } => {
                 let running = matches!(d, Dialog::Running { .. });
-                // the kit's dialog body: 24 padding, the title, 14, the action, the description, 24
-                let card = overlay::dialog_card(DIALOG_W, 24.0 + 26.0 + 14.0 + 20.0 + 6.0 + 30.0 + 10.0 + overlay::DIALOG_FOOTER, w, h);
-                let foot = crate::ui::elevation::dialog_card(p, pal, card);
-                let tw = card.w - 2.0 * pad;
-                let title = if running { "Running\u{2026}" } else { "Run this action?" };
-                p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, card.x + pad, card.y + 24.0 + 12.0, title, pal.text, tw);
-                p.text(Face::Semibold, m.text, card.x + pad, card.y + 24.0 + 26.0 + 14.0 + 10.0, label, pal.text, tw);
-                p.paragraph(Face::Ui, m.text, card.x + pad, card.y + 24.0 + 26.0 + 14.0 + 20.0 + 6.0, tw, desc, pal.muted);
-                if !running { hits = foot_buttons(p, pal, foot, "Run", true, hover); }
+                let tw = DIALOG_W - 2.0 * overlay::DIALOG_PAD;
+                let desc_h = p.paragraph_height(Face::Ui, m.text, tw, desc).max(20.0);
+                let dlg = run_dialog(running, desc_h);
+                let look = dialog::Look { disabled: 0, hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: (!running).then_some(self.dlg_focus) };
+                let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
+                let c = fr.content;
+                p.text(Face::Semibold, m.text, c.x, c.y + 10.0, label, pal.text, c.w);
+                p.paragraph(Face::Ui, m.text, c.x, c.y + 26.0, c.w, desc, pal.muted);
+                dlg.finish(p, pal, &fr);
+                if !running { hits = vec![(Hit::DlgCancel, fr.buttons[0]), (Hit::DlgOk, fr.buttons[1])]; }
             }
             Dialog::Form { fields, tls, message, focus, .. } => {
                 let has_tls = admin::form_fields(&id).iter().any(|(_, _, k)| *k == "bool");
                 let rows = fields.len().div_ceil(2) as f32;
                 // the mockup's form: a label (16, then 8) over each 28 px field, 10 between rows, 14 between parts
-                let body_h = 24.0 + 22.0 + 14.0 + 20.0 + 14.0 + rows * FIELD_PITCH + 4.0 + if has_tls { 44.0 } else { 0.0 } + 24.0 + 84.0 + 24.0;
-                let card = overlay::dialog_card(FORM_W, body_h + overlay::DIALOG_FOOTER, w, h);
-                let foot = crate::ui::elevation::dialog_card(p, pal, card);
-                let tw = card.w - 2.0 * pad;
-                let x0 = card.x + pad;
-                let mut y = card.y + 24.0;
-                p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x0, y + 11.0, label, pal.text, tw);
-                y += 22.0 + 14.0;
+                let content_h = 20.0 + 14.0 + rows * FIELD_PITCH + 4.0 + if has_tls { 44.0 } else { 0.0 } + 24.0 + 84.0;
+                // the checks only read (nothing on the server changes): an ordinary question
+                let dlg = form_dialog(label, content_h);
+                let look = dialog::Look { disabled: 0, hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: None };
+                let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
+                let tw = fr.content.w;
+                let x0 = fr.content.x;
+                let mut y = fr.content.y;
                 p.text(Face::Ui, m.text, x0, y + 9.0, desc, pal.muted, tw);
                 y += 20.0 + 14.0;
                 let fw = ((tw - 12.0) / 2.0).floor();
@@ -1200,19 +1255,19 @@ impl Page {
                 message.draw_highlighted(p, Area::new(area, Face::Ui, tk::TEXT, p.scale), &AreaColors::from_palette(pal), crate::ui::selection::highlight(pal, false), mon, true);
                 message.draw_bars(p, pal, Area::new(area, Face::Ui, tk::TEXT, p.scale), false);
                 hits.push((Hit::Message, mr));
-                hits.extend(foot_buttons(p, pal, foot, "Run", true, hover));
+                dlg.finish(p, pal, &fr);
+                hits.extend([(Hit::DlgCancel, fr.buttons[0]), (Hit::DlgOk, fr.buttons[1])]);
             }
             Dialog::Result { res, .. } => {
                 let lines: Vec<(String, String)> = match res { Ok(l) => l.clone(), Err(_) => vec![] };
                 let shown = lines.len().min(14);
                 let box_h = if shown == 0 { 0.0 } else { 20.0 + shown as f32 * 20.0 };
-                let card = overlay::dialog_card(FORM_W, 24.0 + 24.0 + 14.0 + 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 } + 24.0 + overlay::DIALOG_FOOTER, w, h);
-                let foot = crate::ui::elevation::dialog_card(p, pal, card);
-                let tw = card.w - 2.0 * pad;
-                let x0 = card.x + pad;
-                let mut y = card.y + 24.0;
-                p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, x0, y + 12.0, label, pal.text, tw);
-                y += 24.0 + 14.0;
+                let dlg = result_dialog(label, 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 });
+                let look = dialog::Look { disabled: 0, hover: (hover == Some(Hit::DlgOk)).then_some(0), pressed: None, focus: Some(self.dlg_focus) };
+                let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
+                let tw = fr.content.w;
+                let x0 = fr.content.x;
+                let mut y = fr.content.y;
                 match res {
                     Ok(l) => {
                         let sc = severity_colors(Severity::Success, pal);
@@ -1236,7 +1291,8 @@ impl Page {
                         p.text(Face::Ui, m.text, b.x + 12.0 + 150.0 + 12.0, ly, v, pal.text, b.w - 186.0);
                     }
                 }
-                hits = foot_buttons(p, pal, foot, "Done", false, hover);
+                dlg.finish(p, pal, &fr);
+                hits = vec![(Hit::DlgOk, fr.buttons[0])];
             }
         }
         self.dlg_hits = hits;
@@ -1245,23 +1301,6 @@ impl Page {
 
 impl Default for Page {
     fn default() -> Page { Page::new() }
-}
-
-/// Cancel and the action at the bottom right (the review's one rule for dialogs); `one`: the
-/// action alone (Done).
-fn foot_buttons(p: &mut Painter, pal: &Palette, foot: Rect, yes: &str, cancel: bool, hover: Option<Hit>) -> Vec<(Hit, Rect)> {
-    let by = foot.y + (overlay::DIALOG_FOOTER - tk::BTN_H) / 2.0;
-    let yw = overlay::dialog_button_w(p, yes);
-    let ok = Rect::new(foot.right() - overlay::DIALOG_PAD - yw, by, yw, tk::BTN_H);
-    overlay::draw_dialog_button(p, pal, ok, yes, true, hover == Some(Hit::DlgOk), false);
-    let mut v = vec![(Hit::DlgOk, ok)];
-    if cancel {
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let c = Rect::new(ok.x - 8.0 - cw, by, cw, 32.0);
-        overlay::draw_dialog_button(p, pal, c, "Cancel", false, hover == Some(Hit::DlgCancel), false);
-        v.push((Hit::DlgCancel, c));
-    }
-    v
 }
 
 /// A card's title row: its icon, the title (12 muted).
@@ -1529,7 +1568,12 @@ mod tests {
         // Escape cancels, nothing runs
         assert_eq!(p.dialog_key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.dialog.is_none());
+        // Run changes the running server: the keyboard starts on Cancel, so one Enter runs nothing
         p.open_action(i);
+        assert_eq!(p.dialog_key(&KeyName::Enter, Mods::default(), None), Act::Redraw);
+        assert!(p.dialog.is_none());
+        p.open_action(i);
+        assert_eq!(p.dialog_key(&KeyName::Tab, Mods::default(), None), Act::Redraw);
         assert_eq!(p.dialog_key(&KeyName::Enter, Mods::default(), None), Act::Run("ReloadTlsCertificates".into(), HashMap::new()));
         assert_eq!(p.dialog.as_ref().map(|d| d.stage()), Some("running"));
         // a running action cannot be cancelled away
@@ -1542,6 +1586,9 @@ mod tests {
         p.open_action(j);
         assert_eq!(p.dialog.as_ref().map(|d| d.stage()), Some("form"));
         p.dialog_key(&KeyName::Char('1'), Mods::default(), Some("1"));
+        // a plain question: no Enter until it has settled
+        assert_eq!(p.dialog_key(&KeyName::Enter, Mods::default(), None), Act::None);
+        p.dlg_opened = Instant::now().checked_sub(FORM_SETTLE);
         match p.dialog_key(&KeyName::Enter, Mods::default(), None) {
             Act::Run(id, v) => { assert_eq!(id, "ClassifySpam"); assert_eq!(v["remoteIp"], "1"); assert_eq!(v["isTls"], "false"); }
             a => panic!("{a:?}"),

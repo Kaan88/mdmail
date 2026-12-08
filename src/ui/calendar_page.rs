@@ -1854,7 +1854,8 @@ impl Page {
                 };
             }
             return match name {
-                KeyName::Escape => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
+                // Cancel is the dialog's only button: Escape, Enter and Space answer it
+                KeyName::Escape | KeyName::Enter | KeyName::Space => { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } Act::Redraw }
                 KeyName::Char('1') => self.answer_scope(0),
                 KeyName::Char('2') => self.answer_scope(1),
                 KeyName::Char('3') => self.answer_scope(2),
@@ -2180,17 +2181,15 @@ impl Page {
             self.hits.push((Hit::ConfirmNo, cancel));
             return;
         }
-        p.fill_a(w, tk::SCRIM, tk::scrim_alpha(pal.dark));
-        let body_h = 100.0 + opts.len() as f32 * 36.0;
-        let c0 = overlay::dialog_card(420.0, body_h + overlay::DIALOG_FOOTER, w.w, w.h);
-        let card = Rect::new(c0.x + w.x, c0.y + w.y, c0.w, c0.h);
-        let foot = crate::ui::elevation::dialog_card(p, pal, card);
-        p.text(Face::Semibold, tk::TEXT_DIALOG_TITLE, card.x + overlay::DIALOG_PAD, card.y + 34.0, title, pal.text, card.w - 2.0 * overlay::DIALOG_PAD);
-        p.text(Face::Ui, m.text, card.x + overlay::DIALOG_PAD, card.y + 66.0, text, pal.muted, card.w - 2.0 * overlay::DIALOG_PAD);
-        let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
-        let mut y = card.y + 90.0;
+        // which occurrences: a line, one row per answer, and Cancel (the only button, so the default)
+        let dlg = scope_dialog(title, opts.len());
+        let look = super::dialog::Look { disabled: 0, hover: (self.hover == Some(Hit::ScopeCancel)).then_some(0), pressed: None, focus: Some(dlg.default_focus()) };
+        let (frame, _) = dlg.frame(p, pal, w, m.text, look, 1.0, super::kit::key("cal-scope"));
+        let c = frame.content;
+        p.text(Face::Ui, m.text, c.x, c.y + 10.0, text, pal.muted, c.w);
+        let mut y = c.y + 28.0;
         for (label, n) in &opts {
-            let r = Rect::new(card.x + overlay::DIALOG_PAD, y, card.w - 2.0 * overlay::DIALOG_PAD, 32.0);
+            let r = Rect::new(c.x, y, c.w, 32.0);
             let disabled = *n == 1 && self.following_refusal.is_some();
             let hot = !disabled && self.hover == Some(Hit::ScopeOpt(*n));
             p.frame(r, tk::RADIUS, if hot { pal.hover } else { mix(pal.popup, pal.text, 0.04) }, pal.popup_line);
@@ -2199,10 +2198,8 @@ impl Page {
             self.hits.push((Hit::ScopeOpt(*n), r));
             y += 36.0;
         }
-        let cw = overlay::dialog_button_w(p, "Cancel");
-        let cancel = Rect::new(foot.right() - overlay::DIALOG_PAD - cw, by, cw, tk::BTN_H);
-        overlay::draw_dialog_button(p, pal, cancel, "Cancel", false, self.hover == Some(Hit::ScopeCancel), false);
-        self.hits.push((Hit::ScopeCancel, cancel));
+        dlg.finish(p, pal, &frame);
+        self.hits.push((Hit::ScopeCancel, frame.buttons[0]));
     }
 
     // ---------------- sidebar ----------------
@@ -3246,6 +3243,12 @@ impl Fields for Page {
             || self.editor.as_ref().is_some_and(|e| e.text_menu_open())
             || self.task_panel.as_ref().is_some_and(|t| t.text_menu_open())
     }
+}
+
+/// The "which events" question as a dialog of the builder: a line and `n` answer rows of its
+/// own, and Cancel alone (Escape and Enter answer it).
+pub(super) fn scope_dialog(title: &str, n: usize) -> super::dialog::Dialog {
+    super::dialog::Dialog::new(title, "").content(28.0 + n as f32 * 36.0).button(super::dialog::Role::Cancel, "Cancel")
 }
 
 #[cfg(test)]
