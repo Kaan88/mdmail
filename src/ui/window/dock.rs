@@ -476,9 +476,26 @@ impl Shell {
         match self.dock.editor_change.as_ref().map(|pending| pending.editor) {
             Some(EditorKind::Contact) => self.contacts.page.as_ref().is_some_and(|page| page.busy.is_some()),
             Some(EditorKind::Calendar) => self.cal.page.as_ref().and_then(|page| page.editor.as_ref()).is_some_and(|editor| editor.busy),
-            Some(EditorKind::Settings) => self.fm.settings_writes > 0,
+            Some(EditorKind::Settings) => self.settings_account_wait(),
             None => false,
         }
+    }
+
+    /// An account change waits for Settings' writes after its Save: input waits too (the switch
+    /// is made with this account's session). The question itself, or a leave waiting on a Save,
+    /// takes input as usual.
+    fn settings_account_wait(&self) -> bool {
+        self.fm.settings_after == Some(super::folder_menu::AfterSave::Account) && self.fm.settings_writes > 0
+    }
+
+    /// Esc while an account change waits for Settings' writes: the change is called off (the
+    /// writes go on). False when nothing waits.
+    pub(super) fn cancel_settings_wait(&mut self) -> bool {
+        if !self.settings_account_wait() { return false; }
+        self.fm.settings_after = None;
+        self.dock.editor_change = None;
+        self.status = "Account change cancelled. Your settings are still being saved.".as_info();
+        true
     }
 
     pub(super) fn guard_editor_change(&mut self, cx: &mut Cx<'_, Msg>, change: AccountChange) -> bool {
@@ -1115,6 +1132,27 @@ mod tests {
         shell.settings_page = Some(page);
         shell.view = RailItem::Settings;
         shell
+    }
+
+    #[test]
+    fn only_an_account_change_waiting_on_settings_writes_holds_input_and_esc_calls_it_off() {
+        use super::super::folder_menu::AfterSave;
+        let mut shell = shell_with_settings_draft();
+        shell.settings_write_started();
+        // the question is open while an earlier write runs: it must take input
+        shell.dock.editor_change = Some(EditorChange { source: shell.rec_account(), editor: EditorKind::Settings, change: AccountChange::SignOut });
+        assert!(!shell.editor_write_pending(), "the question is answerable");
+        shell.fm.settings_after = Some(AfterSave::Leave(super::super::folder_menu::SettingsLeave::Close));
+        assert!(!shell.editor_write_pending(), "a leave waiting does not hold input");
+        assert!(!shell.cancel_settings_wait());
+        // Save chose to wait for the writes before the account change: input waits
+        shell.fm.settings_after = Some(AfterSave::Account);
+        assert!(shell.editor_write_pending());
+        // Esc calls the change off; the writes go on
+        assert!(shell.cancel_settings_wait());
+        assert!(!shell.editor_write_pending() && shell.dock.editor_change.is_none() && shell.fm.settings_after.is_none());
+        assert_eq!(shell.fm.settings_writes, 1);
+        assert_eq!(shell.settings_write_ended(true), None, "nothing goes on when it ends");
     }
 
     #[test]

@@ -4956,7 +4956,9 @@ impl App for Shell {
             _ => {}
         }
         if self.editor_write_pending() {
-            if matches!(event, Event::Resize { .. } | Event::Scale(_)) { cx.request_redraw_all(); }
+            // Escape calls off an account change waiting on Settings' writes
+            let esc = matches!(event, Event::Key(ref key) if !key.repeat && matches!(key.name, Some(KeyName::Escape)));
+            if matches!(event, Event::Resize { .. } | Event::Scale(_)) || (esc && self.cancel_settings_wait()) { cx.request_redraw_all(); }
             return;
         }
         if self.account_transition_active() {
