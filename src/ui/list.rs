@@ -12,6 +12,7 @@
 //! The drawing follows the approved mockups (mail-3pane, Regular density): the unread dot, the
 //! avatar tile, the sender and time, the subject (both bold while unread) with the conversation's
 //! size, the preview, and the attachment, star and tag marks.
+use crate::ui::tokens as tk;
 use super::metrics::{Colours, Metrics};
 use super::icons;
 use crate::mail::Mail;
@@ -664,7 +665,7 @@ fn col(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: &str) {
     p.rbox(r, (r.w * 0.23).round(), cols.tile(name));
     let size = (r.w * 0.47).round().max(10.0);
-    p.text_center(Face::Semibold, size, r, letters, [255, 255, 255]);
+    p.text_center(Face::Semibold, size, r, letters, tk::INK_WHITE);
 }
 
 /// Draws the rows the view shows in `area`, the sticky heading over them and the scrollbar.
@@ -699,10 +700,10 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 for (action, rect) in parts {
                     let blocked = hot && look.blocked_buttons.contains(&action);
                     if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
-                        p.rbox(rect, 4.0, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
+                        p.rbox(rect, tk::RADIUS_SM, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
                     }
                     if action == RowAction::More && look.button_focus == Some(i) { mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0); }
-                    let ink = if blocked { pal.faint } else if action == RowAction::Star && row.flagged { [0xc2, 0x8a, 0x00] } else { pal.muted };
+                    let ink = if blocked { pal.faint } else if action == RowAction::Star && row.flagged { tk::STAR } else { pal.muted };
                     p.icon(action.icon(), 14.0, rect.cx(), rect.cy(), ink);
                 }
             }
@@ -774,7 +775,7 @@ fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, lett
     p.rbox(r, (r.w * 0.23).round(), fill);
     if t < 0.5 {
         let size = (av.w * 0.47).round().max(10.0);
-        p.text_center(Face::Semibold, size, r, letters, mix([255, 255, 255], fill, t * 2.0));
+        p.text_center(Face::Semibold, size, r, letters, mix(tk::INK_WHITE, fill, t * 2.0));
     } else {
         p.icon(icons::CHECK, (av.w * 0.5).round(), r.cx(), r.cy(), mix(fill, pal.on_accent, (t - 0.5) * 2.0));
     }
@@ -802,14 +803,14 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     if st.ctx { p.frame(b, m.radius, fill, super::ctxtarget::mark_color(&pal)); } else if fill != pal.page { p.rbox(b, m.radius, fill); }
     if on {
         let inset = if dense { (b.h / 2.0 - 6.0).max(4.0) } else { 10.0 };
-        p.rbox(Rect::new(b.x, b.y + inset, 3.0, b.h - 2.0 * inset), 1.5, pal.accent);
+        p.rbox(Rect::new(b.x, b.y + inset, 3.0, b.h - 2.0 * inset), tk::RADIUS_BAR, pal.accent);
     }
     if st.cursor { mdshared_ui::focus::draw_ring(p, &pal, b, m.radius); }
     // the unread dot, left 4 at the middle of the row (the open row keeps it too); a checked
     // one-line row (no avatar to turn) shows a small check there instead
     if dense && st.check > 0.0 {
         p.icon(icons::CHECK, 10.0, b.x + 7.0, b.cy(), mix(base, pal.accent, st.check));
-    } else if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), 3.0, pal.accent); }
+    } else if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), tk::RADIUS_XS, pal.accent); }
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
     let sender_c = if row.draft { pal.danger } else { pal.text };
@@ -858,7 +859,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let n = row.threads.to_string();
         let w = (p.measure(Face::Ui, m.text_label, &n) + 10.0).max(18.0);
         let pill = Rect::new(right - w, y2 - 8.0, w, 16.0);
-        p.frame(pill, 8.0, pal.page, pal.line);
+        p.frame(pill, tk::RADIUS_POPUP, pal.page, pal.line);
         p.text_center(Face::Ui, m.text_label, pill, &n, pal.muted);
         sx = pill.x - 6.0;
     }
@@ -867,7 +868,7 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // line 3: preview and the tags as chips (kit .chip: 20 px, radius 10, a 7 px dot and the name)
     let mut px = right;
     if let Some(chip) = code {
-        p.rbox(chip, 9.0, pal.on);
+        p.rbox(chip, tk::RADIUS_TILE, pal.on);
         p.text(Face::Semibold, m.text_small, chip.x + 8.0, chip.cy(), &row.code, pal.text, chip.w - 28.0);
         p.icon(RowAction::CopyCode.icon(), 12.0, chip.right() - 11.0, chip.cy(), pal.muted);
         px = chip.x - 6.0;
@@ -877,8 +878,8 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let w = 8.0 + 7.0 + 5.0 + tw + 8.0;
         if px - w < x + 60.0 { break; }
         let chip = Rect::new(px - w, y3 - 10.0, w, 20.0);
-        p.frame(chip, 10.0, pal.hover, pal.line);
-        p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), 3.5, col(*c));
+        p.frame(chip, tk::RADIUS_CHIP, pal.hover, pal.line);
+        p.rbox(Rect::new(chip.x + 8.0, chip.cy() - 3.5, 7.0, 7.0), tk::RADIUS_DOT, col(*c));
         p.text(Face::Ui, m.text_caption, chip.x + 20.0, chip.cy(), name, pal.muted, tw);
         px = chip.x - 6.0;
     }
@@ -927,7 +928,7 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
         mx -= step;
     }
     if row.flagged {
-        p.icon(icons::STAR, 13.0, mx - 6.0, y, [0xc2, 0x8a, 0x00]);
+        p.icon(icons::STAR, 13.0, mx - 6.0, y, tk::STAR);
         mx -= step;
     }
     if row.attach {

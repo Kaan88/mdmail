@@ -32,6 +32,7 @@ mod all_mail_settings;
 mod system;
 mod tips;
 mod status;
+use crate::ui::tokens as tk;
 use status::{says, AsStatus, Status, StatusAction, UndoOp};
 mod toasts;
 mod undoing;
@@ -981,8 +982,8 @@ impl Shell {
         p.fill(damage, pal.page);
         let card = mdshared_ui::overlay::dialog_card(420.0, 96.0, cx.size().0, cx.size().1);
         super::elevation::mid(p, card, 8.0, pal.dark);
-        p.frame(card, 8.0, pal.popup, pal.popup_line);
-        p.text_center(Face::Semibold, 17.0, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), self.status.text(), pal.text);
+        p.frame(card, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
+        p.text_center(Face::Semibold, tk::TEXT_DIALOG_TITLE, Rect::new(card.x + 16.0, card.y + 20.0, card.w - 32.0, 36.0), self.status.text(), pal.text);
         let (w, h) = cx.size();
         self.draw_file_drop_refusal(p, w, h);
         self.capture_shots(cx, p, damage, w, h);
@@ -4217,7 +4218,7 @@ impl Shell {
             // the "/" that puts the keyboard here, while the field is empty and not in use
             if self.search.text().is_empty() && !look.focused {
                 let k = Rect::new(r.right() - 30.0, r.y + 6.0, 20.0, r.h - 12.0);
-                p.frame(k, 4.0, pal.bar, pal.line);
+                p.frame(k, tk::RADIUS_SM, pal.bar, pal.line);
                 p.text_center(Face::Ui, m.text_small, k, "/", pal.muted);
             }
         }
@@ -4257,16 +4258,16 @@ impl Shell {
     fn small_badge(&self, p: &mut Painter, btn: Rect, n: i64, strong: bool, strip: bool) {
         if n <= 0 { return; }
         let text = if n > 999 { "999+".to_string() } else { n.to_string() };
-        let w = (p.measure(Face::Semibold, 11.0, &text) + 10.0).max(self.m.badge_h);
+        let w = (p.measure(Face::Semibold, tk::TEXT_LABEL, &text) + 10.0).max(self.m.badge_h);
         let (dy, right) = if strip { (1.0, btn.right() + 2.0) } else { (2.0, btn.right() - 1.0) };
         let r = Rect::new(right - w, btn.y + dy, w, self.m.badge_h);
         let pal = self.col.pal;
         if strong {
             p.rbox(r, r.h / 2.0, pal.accent);
-            p.text_center(Face::Semibold, 11.0, r, &text, pal.on_accent);
+            p.text_center(Face::Semibold, tk::TEXT_LABEL, r, &text, pal.on_accent);
         } else {
             p.rbox(r, r.h / 2.0, pal.hover);
-            p.text_center(Face::Semibold, 11.0, r, &text, pal.muted);
+            p.text_center(Face::Semibold, tk::TEXT_LABEL, r, &text, pal.muted);
         }
     }
 
@@ -4305,7 +4306,7 @@ impl Shell {
             if on { self.button_fill(p, r, t, true); } else { kit::nav_fill(p, &pal, target_key(t), r, self.m.radius, self.hover == Some(t)); }
             if on {
                 // the kit's .rail-btn.on::before: inside the button's left edge, 12 from its ends
-                p.rbox(Rect::new(r.x, r.y + 12.0, m.mark_bar_w, r.h - 24.0), 1.5, pal.accent);
+                p.rbox(Rect::new(r.x, r.y + 12.0, m.mark_bar_w, r.h - 24.0), tk::RADIUS_BAR, pal.accent);
             }
             // muted, the selected one in the text colour (the kit's .rail-btn, .rail-btn.on)
             p.icon(it.icon(), m.rail_icon, r.cx(), r.cy(), if on { pal.text } else { pal.muted });
@@ -4313,8 +4314,8 @@ impl Shell {
             // the kit's .rail-btn .dot: 7 px in the accent, ringed with the title colour, 9 in from the corner
             if it == RailItem::Notifications && self.bell_unread() > 0 {
                 let c = (r.right() - 9.0 - 3.5, r.y + 9.0 + 3.5);
-                p.rbox(Rect::new(c.0 - 5.5, c.1 - 5.5, 11.0, 11.0), 5.5, pal.title);
-                p.rbox(Rect::new(c.0 - 3.5, c.1 - 3.5, 7.0, 7.0), 3.5, pal.accent);
+                p.rbox(Rect::new(c.0 - 5.5, c.1 - 5.5, 11.0, 11.0), tk::RADIUS_DOT_LG, pal.title);
+                p.rbox(Rect::new(c.0 - 3.5, c.1 - 3.5, 7.0, 7.0), tk::RADIUS_DOT, pal.accent);
             }
         }
     }
@@ -4420,7 +4421,7 @@ impl Shell {
                 }
                 Key::Tag(t) => {
                     let c = self.tree.tag(t).map(|t| rgb_of(t.color)).unwrap_or(pal.muted);
-                    p.rbox(Rect::new(icon_cx - 4.0, b.cy() - 4.0, 8.0, 8.0), 4.0, c);
+                    p.rbox(Rect::new(icon_cx - 4.0, b.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c);
                     p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
                 }
                 Key::Folder(fid) => {
@@ -4454,11 +4455,11 @@ impl Shell {
             let (text, frac) = crate::glance::quota_meter(self.storage);
             let bar = layout::meter_bar(meter);
             let ty = bar.y - 6.0 - 9.0;
-            p.text(Face::Ui, 12.0, meter.x, ty, "Storage", pal.muted, 60.0);
-            p.text_right(Face::Ui, 12.0, meter.right(), ty, &text, pal.muted);
+            p.text(Face::Ui, tk::TEXT_SMALL, meter.x, ty, "Storage", pal.muted, 60.0);
+            p.text_right(Face::Ui, tk::TEXT_SMALL, meter.right(), ty, &text, pal.muted);
             if frac >= 0.0 {
-                p.rbox(bar, 2.0, mix(pal.line, pal.text, 0.18));
-                if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), 2.0, pal.accent); }
+                p.rbox(bar, tk::RADIUS_TRACK, mix(pal.line, pal.text, 0.18));
+                if frac > 0.0 { p.rbox(Rect::new(bar.x, bar.y, (bar.w * frac).max(4.0), bar.h), tk::RADIUS_TRACK, pal.accent); }
             }
         }
     }
@@ -4497,12 +4498,12 @@ impl Shell {
             let lit = mdshared_ui::dnd::lit(cx.anim(), format!("drop-strip:{k:?}").as_str(), self.drop_lit(k));
             if lit > 0.0 { mdshared_ui::dnd::draw_lit(p, &pal, r, lit); }
             if selected {
-                p.rbox(Rect::new(r.x, r.y + 7.0, m.mark_bar_w, r.h - 14.0), 1.5, pal.accent);
+                p.rbox(Rect::new(r.x, r.y + 7.0, m.mark_bar_w, r.h - 14.0), tk::RADIUS_BAR, pal.accent);
             }
             match k {
                 Key::Tag(t) => {
                     let c = self.tree.tag(t).map(|t| rgb_of(t.color)).unwrap_or(pal.muted);
-                    p.rbox(Rect::new(r.cx() - 4.0, r.cy() - 4.0, 8.0, 8.0), 4.0, c);
+                    p.rbox(Rect::new(r.cx() - 4.0, r.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c);
                 }
                 Key::Folder(id) => {
                     let folder = self.tree.folder(id).cloned().unwrap_or_default();

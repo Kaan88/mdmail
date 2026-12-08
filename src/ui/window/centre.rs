@@ -8,6 +8,7 @@
 //! the server's warnings and errors put entries there (`app::record_new_mail`,
 //! `deliver_reminders`, `notices::record_kind`). The bell's dot is "any entry unread".
 
+use crate::ui::tokens as tk;
 use super::*;
 use crate::ui::press::Pressed;
 use crate::notify;
@@ -388,33 +389,33 @@ impl Shell {
             kit::fill(p, kit::key(("centre", hit)), rect, radius, pal.hover, pal.press, kit::Ix::of(hov(c, hit), c.press.is(hit)));
         };
         crate::ui::elevation::mid(p, card, 10.0, pal.dark);
-        p.frame(card, 10.0, pal.popup, pal.popup_line);
+        p.frame(card, tk::RADIUS_CHIP, pal.popup, pal.popup_line);
         // the head: title, the unread count, Mark all read, More
         let px = p.px();
         p.fill(Rect::new(card.x + 1.0, card.y + HEAD_H, card.w - 2.0, px), pal.popup_line);
-        p.text(Face::Semibold, 14.0, card.x + 16.0, card.y + HEAD_H / 2.0, "Notifications", pal.text, 150.0);
+        p.text(Face::Semibold, tk::TEXT_HEAD, card.x + 16.0, card.y + HEAD_H / 2.0, "Notifications", pal.text, 150.0);
         let more = Rect::new(card.right() - 10.0 - 28.0, card.y + (HEAD_H - 28.0) / 2.0, 28.0, 28.0);
         fill(p, c, &CHit::More, more, m.radius);
         p.icon(icons::MORE, m.icon, more.cx(), more.cy(), pal.muted);
         c.hits.push((CHit::More, more));
-        let mw = p.measure(Face::Ui, 13.0, "Mark all read") + 20.0;
+        let mw = p.measure(Face::Ui, tk::TEXT, "Mark all read") + 20.0;
         let mark = Rect::new(more.x - 4.0 - mw, more.y, mw, 28.0);
         if unread > 0 {
             fill(p, c, &CHit::MarkAll, mark, m.radius);
-            p.text_center(Face::Ui, 13.0, mark, "Mark all read", pal.text);
+            p.text_center(Face::Ui, tk::TEXT, mark, "Mark all read", pal.text);
             c.hits.push((CHit::MarkAll, mark));
         }
         let note = if unread > 0 { format!("{unread} unread") } else { String::new() };
         if !note.is_empty() { p.text_right(Face::Ui, m.text_small, mark.x - 8.0, card.y + HEAD_H / 2.0, &note, pal.muted); }
         // the filter: the mock's neutral segments
-        let widths: Vec<f32> = LABELS.iter().map(|l| p.measure(Face::Semibold, 13.0, l) + 28.0).collect();
-        let seg = Rect::new(card.x + 10.0, card.y + HEAD_H + 8.0, widths.iter().sum(), 28.0);
-        p.frame(seg, 6.0, pal.popup, pal.popup_line);
+        let widths: Vec<f32> = LABELS.iter().map(|l| p.measure(Face::Semibold, tk::TEXT, l) + 28.0).collect();
+        let seg = Rect::new(card.x + 10.0, card.y + HEAD_H + 8.0, widths.iter().sum(), tk::BTN_H_SMALL);
+        p.frame(seg, tk::RADIUS_CARD, pal.popup, pal.popup_line);
         let mut x = seg.x;
         for (i, l) in LABELS.iter().enumerate() {
             let r = Rect::new(x, seg.y, widths[i], seg.h);
-            if i == c.filter { p.rbox(r.inset(1.0), 5.0, pal.on); } else { fill(p, c, &CHit::Filter(i), r.inset(1.0), crate::ui::tokens::RADIUS_CARD); }
-            p.text_center(if i == c.filter { Face::Semibold } else { Face::Ui }, 13.0, r, l, pal.text);
+            if i == c.filter { p.rbox(r.inset(1.0), tk::RADIUS, pal.on); } else { fill(p, c, &CHit::Filter(i), r.inset(1.0), tk::RADIUS); }
+            p.text_center(if i == c.filter { Face::Semibold } else { Face::Ui }, tk::TEXT, r, l, pal.text);
             c.hits.push((CHit::Filter(i), r));
             x += widths[i];
         }
@@ -422,19 +423,19 @@ impl Shell {
         let foot = Rect::new(card.x + 1.0, card.bottom() - FOOT_H, card.w - 2.0, FOOT_H - 1.0);
         p.fill(Rect::new(foot.x, foot.y, foot.w, px), pal.popup_line);
         use mdshared_ui::toggle::{TOGGLE_H, TOGGLE_W};
-        let dw = p.measure(Face::Ui, 13.0, "Do not disturb") + 28.0 + TOGGLE_W;
-        let dr = Rect::new(foot.x + 9.0, foot.y + 8.0, dw, 28.0);
+        let dw = p.measure(Face::Ui, tk::TEXT, "Do not disturb") + 28.0 + TOGGLE_W;
+        let dr = Rect::new(foot.x + 9.0, foot.y + 8.0, dw, tk::BTN_H_SMALL);
         fill(p, c, &CHit::Dnd, dr, m.radius);
-        p.text(Face::Ui, 13.0, dr.x + 10.0, dr.cy(), "Do not disturb", pal.text, dw);
+        p.text(Face::Ui, tk::TEXT, dr.x + 10.0, dr.cy(), "Do not disturb", pal.text, dw);
         let sw = Rect::new(dr.right() - 10.0 - TOGGLE_W, dr.cy() - TOGGLE_H / 2.0, TOGGLE_W, TOGGLE_H);
         kit::toggle(p, &pal, kit::key("centre-dnd"), sw, dnd, kit::Ix::of(hov(c, &CHit::Dnd), c.press.is(&CHit::Dnd)));
         c.hits.push((CHit::Dnd, dr));
         let sl = "Notification settings";
-        let sw_ = p.measure(Face::Ui, 13.0, sl) + 20.0 + 22.0;
+        let sw_ = p.measure(Face::Ui, tk::TEXT, sl) + 20.0 + 22.0;
         let sr = Rect::new(foot.right() - 9.0 - sw_, foot.y + 8.0, sw_, 28.0);
         fill(p, c, &CHit::Settings, sr, m.radius);
         p.icon(icons::GEAR, 14.0, sr.x + 18.0, sr.cy(), pal.muted);
-        p.text(Face::Ui, 13.0, sr.x + 32.0, sr.cy(), sl, pal.text, sr.w - 36.0);
+        p.text(Face::Ui, tk::TEXT, sr.x + 32.0, sr.cy(), sl, pal.text, sr.w - 36.0);
         c.hits.push((CHit::Settings, sr));
         // the list
         let list = Rect::new(card.x + 6.0, seg.bottom() + 6.0, card.w - 12.0, (foot.y - seg.bottom() - 12.0).max(0.0));
@@ -476,7 +477,7 @@ impl Shell {
                     let row_hovered = hov(c, &hit) || hov(c, &dismiss);
                     let show_dismiss = row_hovered || c.kfocus.as_ref() == Some(&dismiss);
                     kit::fill(p, kit::key(("centre-item", &e.id)), ir, m.radius, pal.hover, pal.press, kit::Ix::of(row_hovered, c.press.is(&hit)));
-                    if !e.read { p.rbox(Rect::new(ir.x + 3.0, ir.y + 15.0, 6.0, 6.0), 3.0, pal.accent); }
+                    if !e.read { p.rbox(Rect::new(ir.x + 3.0, ir.y + 15.0, 6.0, 6.0), tk::RADIUS_XS, pal.accent); }
                     // the tile: an avatar for mail, an icon for the rest
                     let t = Rect::new(ir.x + 12.0, ir.y + 10.0, 32.0, 32.0);
                     match e.kind {
@@ -487,16 +488,16 @@ impl Shell {
                                 Level::Warning => (pal.warn, pal.warn_bg, mix(pal.warn_bg, pal.warn, 0.4)),
                                 Level::Info => (if e.kind == Kind::Calendar { pal.accent } else { pal.muted }, pal.pane, pal.line),
                             };
-                            p.frame(t, 8.0, fill, line);
+                            p.frame(t, tk::RADIUS_POPUP, fill, line);
                             p.icon(if e.kind == Kind::Calendar { icons::CALENDAR } else if e.level == Level::Info { icons::INFO } else { icons::SPAM }, 16.0, t.cx(), t.cy(), ink);
                         }
                     }
                     let tx = ir.x + text_x;
                     let when = time_label(now, e.time);
-                    let ww = p.measure(Face::Ui, 11.5, &when);
+                    let ww = p.measure(Face::Ui, tk::TEXT_CAPTION, &when);
                     let close = Rect::new(ir.right() - 30.0, ir.y + 5.0, 26.0, 26.0);
                     let right = if show_dismiss { close.x - 4.0 } else { ir.right() - 12.0 };
-                    p.text_right(Face::Ui, 11.5, right, ir.y + 19.0, &when, pal.muted);
+                    p.text_right(Face::Ui, tk::TEXT_CAPTION, right, ir.y + 19.0, &when, pal.muted);
                     p.text(Face::Semibold, m.text, tx, ir.y + 19.0, &e.title, pal.text,
                         (right - tx - ww - 8.0).max(0.0));
                     if show_dismiss {

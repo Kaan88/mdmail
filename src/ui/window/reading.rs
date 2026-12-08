@@ -6,6 +6,7 @@
 //!
 //! In the demo nothing leaves the process: a link, an unsubscribe, a receipt or "open attachment" say what they would do (and the probes record it), so a test run
 //! starts no browser and no other program.
+use crate::ui::tokens as tk;
 use super::*;
 use super::winmenu::{PickerOwner, WinMenu};
 use mdshared_ui::submenu::{FolderPicker, FolderRow, MarkedNode};
@@ -1811,9 +1812,9 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        p.fill_a(Rect::new(0.0, 0.0, w, h), [0, 0, 0], 0.35);
+        p.fill_a(Rect::new(0.0, 0.0, w, h), tk::SCRIM, 0.35);
         crate::ui::elevation::high(p, panel, 10.0, pal.dark);
-        p.frame(panel, 10.0, pal.popup, pal.line);
+        p.frame(panel, tk::RADIUS_CHIP, pal.popup, pal.line);
         p.text(Face::Semibold, m.text_title, panel.x + 20.0, panel.y + 28.0, &d.kind, pal.text, panel.w - 40.0);
         p.text(Face::Ui, m.text_small, panel.x + 20.0, panel.y + 52.0, "The composer comes in U6. It will open with:", pal.muted, panel.w - 40.0);
         let mut y = panel.y + 86.0;
@@ -1847,8 +1848,8 @@ impl Shell {
         let f = self.frame(cx);
         let w = 460.0f32.min(f.content.w - 24.0);
         let panel = Rect::new((f.content.cx() - w / 2.0).round(), (f.content.cy() - 100.0).round(), w, 190.0);
-        let open = Rect::new(panel.right() - 16.0 - 128.0, panel.bottom() - 48.0, 128.0, 32.0);
-        let cancel = Rect::new(open.x - 8.0 - 96.0, open.y, 96.0, 32.0);
+        let open = Rect::new(panel.right() - 16.0 - 128.0, panel.bottom() - 48.0, 128.0, tk::BTN_H);
+        let cancel = Rect::new(open.x - 8.0 - 96.0, open.y, 96.0, tk::BTN_H);
         let (cancel, open) = self.rx.risky_rects.get().unwrap_or((cancel, open));
         (panel, cancel, open)
     }

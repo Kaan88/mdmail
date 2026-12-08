@@ -13,6 +13,7 @@
 //! reopened drafts use atomic image markers and a preview strip, with their MIME parts kept
 //! for the next save or send.
 
+use crate::ui::tokens as tk;
 use super::icons;
 use super::metrics::{Colours, Metrics};
 use crate::compose::{self, Fields};
@@ -2365,19 +2366,19 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     }
     // the check: "Don't warn me ... again"
     let label = w.kind.check_label();
-    let cr = Rect::new(x - 4.0, y, p.measure(Face::Ui, 13.0, label) + 34.0, check_h);
+    let chk = Rect::new(x - 4.0, y, p.measure(Face::Ui, tk::TEXT, label) + 34.0, check_h);
     if !label.is_empty() {
-        if w.hover == Some(Part::WarnDont) { p.rbox(cr, 5.0, pal.hover); }
-        let bx = Rect::new(x, cr.cy() - 8.0, 16.0, 16.0);
+        if w.hover == Some(Part::WarnDont) { p.rbox(chk, tk::RADIUS, pal.hover); }
+        let bx = Rect::new(x, chk.cy() - 8.0, 16.0, 16.0);
         if w.dont {
-            p.rbox(bx, 4.0, pal.accent);
+            p.rbox(bx, tk::RADIUS_SM, pal.accent);
             p.icon(icons::CHECK, 12.0, bx.cx(), bx.cy(), pal.on_accent);
         } else {
-            p.frame(bx, 4.0, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
+            p.frame(bx, tk::RADIUS_SM, pal.popup, super::fieldstyle::rest_edge(pal, high_contrast));
         }
-        p.text(Face::Ui, 13.0, bx.right() + 10.0, cr.cy(), label, pal.text, inner_w - 30.0);
-        c.parts.push((Part::WarnDont, cr));
-        if (w.kbd || high_contrast) && w.focus == Part::WarnDont { mdshared_ui::focus::draw_ring(p, pal, cr, 5.0); }
+        p.text(Face::Ui, tk::TEXT, bx.right() + 10.0, chk.cy(), label, pal.text, inner_w - 30.0);
+        c.parts.push((Part::WarnDont, chk));
+        if (w.kbd || high_contrast) && w.focus == Part::WarnDont { mdshared_ui::focus::draw_ring(p, pal, chk, 5.0); }
     }
     dlg.finish(p, pal, &frame);
     c.parts.push((Part::WarnBack, frame.buttons[0]));
@@ -2411,7 +2412,7 @@ const ROW_PAD: f32 = 12.0;
 /// A line of chips in a form row (four above and below it make the row's 40).
 const LINE_H: f32 = 32.0;
 /// An icon button of the head and the footer.
-const ICON_BTN: f32 = 32.0;
+const ICON_BTN: f32 = tk::BTN_H;
 /// The body's room (kit `.editor`: 16 above, 20 at the sides).
 const BODY_PAD_Y: f32 = 16.0;
 const BODY_PAD_X: f32 = 20.0;
@@ -2432,7 +2433,7 @@ const CARET_W: f32 = 32.0;
 /// `--warning-line`: the warning ink at 45% over the fill).
 fn warning(pal: &Palette, hc: bool) -> (Rgb, Rgb) {
     if hc { return (pal.warn_bg, pal.warn); }
-    let fill = if pal.dark { [0x33, 0x2a, 0x1c] } else { [0xff, 0xf7, 0xe6] };
+    let fill = tk::warn_fill(pal.dark);
     (fill, mix(fill, pal.warn, 0.45))
 }
 
@@ -2509,7 +2510,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut Co
     let card = Rect::new(area.x + 16.0, bar.bottom() + 12.0, (area.w - 32.0).max(0.0), (area.h - INLINE_HEAD_H - 24.0).max(0.0));
     // elevation::card: the old .4 strength, as the mock's --shadow-popup
     crate::ui::elevation::card(p, card, 8.0, pal.dark);
-    p.frame(card, 8.0, pal.page, pal.line);
+    p.frame(card, tk::RADIUS_POPUP, pal.page, pal.line);
     let clip = p.clip(card.inset(1.0));
     let r = draw_form(p, cols, m, card.inset(1.0), c, look);
     p.restore(clip);
@@ -2760,7 +2761,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             c.parts.push((Part::Chip(fld, i as u16), r));
             if open {
                 let xr = Rect::new(r.right() - 25.0, r.cy() - 9.0, 18.0, 18.0);
-                if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, 9.0, pal.press); }
+                if hot(Part::ChipX(fld, i as u16)) { p.rbox(xr, tk::RADIUS_TILE, pal.press); }
                 p.icon(icons::CROSS, 9.0, xr.cx(), xr.cy(), pal.muted);
                 c.parts.push((Part::ChipX(fld, i as u16), xr));
             }
@@ -2790,7 +2791,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let lw = p.text(Face::Ui, m.text_small, fr.right() + 10.0, fr.cy(), &label, if label == "No results" { pal.danger } else { pal.muted }, 90.0);
         let mut bx = fr.right() + 10.0 + lw.max(60.0) + 8.0;
         for (part, icon) in [(Part::FindPrev, icons::UP), (Part::FindNext, icons::DOWN), (Part::FindClose, icons::CROSS)] {
-            let br = Rect::new(bx, fr.y + 2.0, 28.0, 28.0);
+            let br = Rect::new(bx, fr.y + 2.0, tk::BTN_H_SMALL, tk::BTN_H_SMALL);
             if hot(part) { p.rbox(br, m.radius, pal.hover); }
             p.icon(icon, 12.0, br.cx(), br.cy(), pal.text);
             c.parts.push((part, br));
@@ -2826,7 +2827,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         // a thin thumb at the right edge says the rows scroll
         let th = (view.h * view.h / (view.h + c.head_max)).max(16.0);
         let ty = view.y + (view.h - th) * (c.head_scroll / c.head_max);
-        p.rbox(Rect::new(view.right() - 4.0, ty, 2.0, th), 1.0, pal.faint);
+        p.rbox(Rect::new(view.right() - 4.0, ty, 2.0, th), tk::RADIUS_HAIR, pal.faint);
     }
     let y = y.min(rows_limit).max(rows_top);
     // ---- the body: on the page, no frame and no ring; it never reaches into the tray
@@ -2925,7 +2926,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let ink = if c.busy.is_some() { pal.faint } else if lit { pal.text } else { pal.muted };
         for i in 0..3 {
             let dx = v.cx() - 7.5 + i as f32 * 6.0;
-            p.rbox(Rect::new(dx, v.cy() - 1.5, 3.0, 3.0), 1.5, ink);
+            p.rbox(Rect::new(dx, v.cy() - 1.5, 3.0, 3.0), tk::RADIUS_BAR, ink);
         }
         c.parts.push((Part::Quote, r));
     }
@@ -2933,7 +2934,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         let selected = c.image_page.min(image_count - 1);
         if let Some(image) = c.visible_images().nth(selected) {
             let preview = Rect::new(x + BODY_PAD_X, body_bottom + 6.0, 96.0, image_h - 12.0);
-            p.rbox(preview, 6.0, pal.hover);
+            p.rbox(preview, tk::RADIUS_CARD, pal.hover);
             if let Some(bitmap) = &image.thumbnail {
                 let ratio = (preview.w / bitmap.width() as f32).min(preview.h / bitmap.height() as f32);
                 let (w, h) = (bitmap.width() as f32 * ratio, bitmap.height() as f32 * ratio);
@@ -2961,18 +2962,18 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         for &(i, ax, line, cw, nw) in &cards {
             let (name, size, badge) = &atts[i];
             let r = Rect::new(ax, tray_top + 1.0 + 8.0 + line * 38.0, cw, 32.0);
-            p.frame(r, 6.0, card, pal.line);
+            p.frame(r, tk::RADIUS_CARD, card, pal.line);
             let (tile, glyph) = file_tile(badge);
             let tr = Rect::new(r.x + 5.0, r.y + 4.0, 24.0, 24.0);
-            let (tile, gink) = if look.high_contrast { (pal.accent, pal.on_accent) } else { (tile, [255, 255, 255]) };
-            p.rbox(tr, 4.0, tile);
+            let (tile, gink) = if look.high_contrast { (pal.accent, pal.on_accent) } else { (tile, tk::INK_WHITE) };
+            p.rbox(tr, tk::RADIUS_SM, tile);
             p.icon(glyph, 14.0, tr.cx(), tr.cy(), gink);
             let nw = nw.min((r.w - 85.0).max(0.0));
             let shown = mid_ellipsis(p, m.text, name, nw);
             p.text(Face::Ui, m.text, tr.right() + 8.0, r.cy(), &shown, pal.text, nw + 1.0);
             p.text(Face::Ui, m.text_small, tr.right() + 8.0 + nw + 8.0, r.cy(), size, pal.muted, (r.right() - 39.0 - (tr.right() + 16.0 + nw)).max(0.0));
             let xr = Rect::new(r.right() - 30.0, r.y + 6.0, 20.0, 20.0);
-            if hot(Part::AttRemove(i as u16)) { p.rbox(xr, 4.0, pal.hover); }
+            if hot(Part::AttRemove(i as u16)) { p.rbox(xr, tk::RADIUS_SM, pal.hover); }
             p.icon(icons::CROSS, 10.0, xr.cx(), xr.cy(), pal.muted);
             c.parts.push((Part::AttRemove(i as u16), xr));
         }

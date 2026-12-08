@@ -3,6 +3,7 @@
 //! the query syntax `gsearch` already parses (`from:`, `has:attachment`, `is:unread`, `after:`...):
 //! the panel only writes those terms into the search text, so no new search semantics.
 
+use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::*;
 
@@ -416,7 +417,7 @@ impl Shell {
         let mut x = ix + 12.0;
         y += 6.0;
         for (i, c) in CHIPS.iter().enumerate() {
-            let cw = (p.measure(Face::Ui, 11.5, c) + 16.0 + 2.0).round();
+            let cw = (p.measure(Face::Ui, tk::TEXT_CAPTION, c) + 16.0 + 2.0).round();
             if x + cw > ix + iw - 12.0 && x > ix + 12.0 { x = ix + 12.0; y += 24.0; }
             let r = Rect::new(x, y, cw, 20.0);
             chips.push(ChipAt { r, text: c });
@@ -451,10 +452,10 @@ impl Shell {
         let rect = Rect::new(left, top, width, y - top);
         // the card
         crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
-        p.frame(rect, 8.0, pal.popup, pal.popup_line);
+        p.frame(rect, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         for c in &chips {
-            p.frame(c.r, 10.0, pal.page, pal.popup_line);
-            p.text_center(Face::Ui, 11.5, c.r, c.text, pal.muted);
+            p.frame(c.r, tk::RADIUS_CHIP, pal.page, pal.popup_line);
+            p.text_center(Face::Ui, tk::TEXT_CAPTION, c.r, c.text, pal.muted);
         }
         let keyed = if self.sx.active >= 0 { nav.get(self.sx.active as usize).copied() } else { None };
         let pointed = self.sx.hover.filter(|h| rect.contains(self.pointer.0, self.pointer.1) && nav.contains(h));
@@ -465,7 +466,7 @@ impl Shell {
                 Layout::Row(row) => {
                     let r = row.r;
                     if keyed == Some(row.item) || pointed == Some(row.item) {
-                        p.rbox(r, 5.0, if pointed == Some(row.item) && self.sx.press.is(&row.item) { pal.press } else { pal.hover });
+                        p.rbox(r, tk::RADIUS, if pointed == Some(row.item) && self.sx.press.is(&row.item) { pal.press } else { pal.hover });
                     }
                     let lead = Rect::new(r.x, r.y, LEAD, r.h);
                     let (mut tx, cy) = (r.x + LEAD, r.cy());
@@ -733,12 +734,12 @@ impl Shell {
         let ph: f32 = PANEL_H;
         let rect = Rect::new(x, y, pw, ph.min(h - y - 8.0));
         crate::ui::elevation::mid(p, rect, 8.0, pal.dark);
-        p.frame(rect, 8.0, pal.popup, pal.popup_line);
+        p.frame(rect, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         let Some(panel) = self.sx.panel.as_mut() else { return };
         let (px, py) = (self.pointer.0, self.pointer.1);
         let hover = panel.hover;
         // title and Clear
-        p.text(Face::Semibold, 14.0, ix, cy + 10.0, "Filters", pal.text, 200.0);
+        p.text(Face::Semibold, tk::TEXT_HEAD, ix, cy + 10.0, "Filters", pal.text, 200.0);
         let cw = p.measure(Face::Ui, m.text_small, "Clear");
         let clear = Rect::new(ix + iw - cw, cy, cw, 20.0);
         p.text(Face::Ui, m.text_small, clear.x, clear.cy(), "Clear", pal.accent, cw + 1.0);
@@ -760,19 +761,19 @@ impl Shell {
         p.text(Face::Ui, m.text_small, ix, cy + 8.0, "Date", pal.muted, col);
         let d = Rect::new(ix, cy + 20.0, col, 28.0);
         geo.push((PHit::Date, d));
-        p.frame(d, 6.0, if hover == Some(PHit::Date) { if panel.press.is(&PHit::Date) { pal.press } else { pal.hover } } else { pal.field }, super::super::fieldstyle::rest_edge(&pal, false));
+        p.frame(d, tk::RADIUS_CARD, if hover == Some(PHit::Date) { if panel.press.is(&PHit::Date) { pal.press } else { pal.hover } } else { pal.field }, super::super::fieldstyle::rest_edge(&pal, false));
         p.text(Face::Ui, m.text, d.x + 10.0, d.cy(), &panel.date_label(), pal.text, d.w - 36.0);
         p.icon(icons::DOWN, 12.0, d.right() - 16.0, d.cy(), pal.muted);
         let rx = ix + col + 12.0;
         p.text(Face::Ui, m.text_small, rx, cy + 8.0, "Read", pal.muted, col);
         let sr = Rect::new(rx, cy + 20.0, col, 28.0);
-        p.frame(sr, 6.0, pal.popup, pal.popup_line);
+        p.frame(sr, tk::RADIUS_CARD, pal.popup, pal.popup_line);
         let sw = (sr.w - 2.0) / 3.0;
         for (i, label) in ["Any", "Unread", "Read"].iter().enumerate() {
             let r = Rect::new(sr.x + 1.0 + i as f32 * sw, sr.y + 1.0, sw, sr.h - 2.0);
             geo.push((PHit::Read(i as u8), r));
             let on = panel.read == i as u8;
-            if on { p.rbox(r, 5.0, pal.accent); } else if hover == Some(PHit::Read(i as u8)) { p.rbox(r, 5.0, if panel.press.is(&PHit::Read(i as u8)) { pal.press } else { pal.hover }); }
+            if on { p.rbox(r, tk::RADIUS, pal.accent); } else if hover == Some(PHit::Read(i as u8)) { p.rbox(r, tk::RADIUS, if panel.press.is(&PHit::Read(i as u8)) { pal.press } else { pal.hover }); }
             p.text_center(if on { Face::Semibold } else { Face::Ui }, m.text, r, label, if on { pal.on_accent } else { pal.text });
         }
         cy += 48.0 + 12.0;
@@ -789,7 +790,7 @@ impl Shell {
         let sw = button::width(p, "Search", button::Kind::Primary);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
         let search = Rect::new(ix + iw - sw, cy, sw, 28.0);
-        let cancel = Rect::new(search.x - 8.0 - cw, cy, cw, 28.0);
+        let cancel = Rect::new(search.x - 8.0 - cw, cy, cw, tk::BTN_H_SMALL);
         geo.push((PHit::Search, search));
         geo.push((PHit::Cancel, cancel));
         button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look { hovered: cancel.contains(px, py), pressed: cancel.contains(px, py) && panel.press.is(&PHit::Cancel), ..Default::default() });
@@ -892,7 +893,7 @@ impl Shell {
         let chips = self.result_chips();
         if chips.is_empty() { return; }
         let (pal, m) = (self.col.pal, self.m);
-        let (fill, ink) = if pal.dark { ([0x1b, 0x2a, 0x33], pal.accent) } else { ([0xee, 0xf5, 0xfc], pal.accent) };
+        let (fill, ink) = (tk::info_fill(pal.dark), pal.accent);
         let line = mix(ink, fill, 0.45);
         let clip = p.clip(row);
         let clear = "Clear filters";
@@ -904,13 +905,13 @@ impl Shell {
                 ("", l) | ("Yes", l) => l.to_string(),
                 (v, l) => format!("{l}: {v}"),
             };
-            let tw = p.measure(Face::Ui, 11.5, &text);
+            let tw = p.measure(Face::Ui, tk::TEXT_CAPTION, &text);
             let w = (tw + 8.0 + 4.0 + 10.0 + 8.0 + 2.0).round();
             if x + w + 4.0 > clear_x { break; }
             let r = Rect::new(x, row.y, w, 20.0);
             let part = list_head::HeadPart::Chip(i as u8);
-            p.frame(r, 10.0, fill, line);
-            p.text(Face::Ui, 11.5, r.x + 9.0, r.cy(), &text, ink, tw + 1.0);
+            p.frame(r, tk::RADIUS_CHIP, fill, line);
+            p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 9.0, r.cy(), &text, ink, tw + 1.0);
             let lit = self.hover == Some(Target::ListHead(part));
             p.icon(icons::CROSS, 10.0, r.right() - 13.0, r.cy(), if lit { pal.text } else { ink });
             self.head_geo.push((part, r));

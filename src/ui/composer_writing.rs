@@ -1,3 +1,4 @@
+use crate::ui::tokens as tk;
 use crate::assistant::{config, prompts::{self, ComposeDetails, ComposeDoc, Job}, sse::Cancel};
 use mdshared_ui::{
     combo::{self, ComboBox, InputOutcome},
@@ -109,7 +110,7 @@ impl Drop for Popup {
     }
 }
 
-fn area(rect: Rect, scale: f32) -> Area { Area::new(rect.inset(7.0), Face::Ui, 13.0, scale) }
+fn area(rect: Rect, scale: f32) -> Area { Area::new(rect.inset(7.0), Face::Ui, tk::TEXT, scale) }
 
 impl Popup {
     pub fn new(target: Target, settings: config::Settings, demo: bool) -> Self {
@@ -406,10 +407,10 @@ impl Popup {
         self.language_rect = Rect::default();
         let (x, y, w, h) = (card.x + 13.0, card.y, card.w - 26.0, card.h);
         crate::ui::elevation::mid(p, card, 8.0, pal.dark);
-        p.frame(card, 8.0, pal.popup, pal.popup_line);
+        p.frame(card, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         let r = |dx, dy, w| Rect::new(x + dx, y + dy, w, 28.0);
-        let heading = |p: &mut Painter, text, yy| p.text(Face::Semibold, 13.0, x, y + yy, text, pal.text, w);
-        p.text(Face::Semibold, 15.0, x, y + 24.0, "AI writing help", pal.text, w);
+        let heading = |p: &mut Painter, text, yy| p.text(Face::Semibold, tk::TEXT, x, y + yy, text, pal.text, w);
+        p.text(Face::Semibold, tk::TEXT_SECTION, x, y + 24.0, "AI writing help", pal.text, w);
         if self.services.len() >= 2 {
             let label = self.service.and_then(|i| self.services.get(i)).map_or("AI service", |p| p.label);
             self.button(p, pal, r(w - 184.0, 10.0, 149.0), Control::Choose(Choice::Service), label, Secondary, !self.running());
@@ -418,7 +419,7 @@ impl Popup {
         p.icon(super::icons::CROSS, 14.0, x + w - 13.5, y + 24.0, pal.muted);
         let target = self.target.blocked.filter(|_| self.job.is_none())
             .map_or_else(|| prompts::target_line(&self.target.doc), String::from);
-        p.paragraph(Face::Ui, 12.0, x, y + 47.0, w, &target, pal.muted);
+        p.paragraph(Face::Ui, tk::TEXT_SMALL, x, y + 47.0, w, &target, pal.muted);
         if self.service.is_none() {
             heading(p, "Set up an AI service first.", 93.0);
             self.button(p, pal, r(0.0, 109.0, 110.0), Control::Settings, "Open settings", Primary, true);
@@ -428,16 +429,16 @@ impl Popup {
         if let Some(job) = &self.job {
             heading(p, &prompts::result_title(job), 92.0);
             if self.running() && (self.blink_from.elapsed().as_millis() / 500) % 2 == 0 {
-                p.text(Face::Ui, 13.0, x + w - 22.0, y + 92.0, "…", pal.accent, 22.0);
+                p.text(Face::Ui, tk::TEXT, x + w - 22.0, y + 92.0, "…", pal.accent, 22.0);
             }
             self.output_rect = Rect::new(x, y + 107.0, w, 144.0);
-            p.frame(self.output_rect, 5.0, pal.field, pal.line);
+            p.frame(self.output_rect, tk::RADIUS, pal.field, pal.line);
             let a = area(self.output_rect, p.scale);
             self.output.draw_highlighted(p, a, &colors, super::selection::highlight(pal, false), self.focus == Control::Result, false);
             self.output.draw_bars(p, pal, a, true);
             self.parts.push((Control::Result, self.output_rect, true));
             if !self.error.is_empty() {
-                p.paragraph(Face::Ui, 12.0, x, y + 257.0, w, &self.error, pal.danger);
+                p.paragraph(Face::Ui, tk::TEXT_SMALL, x, y + 257.0, w, &self.error, pal.danger);
             }
             self.button(p, pal, r(0.0, h - 39.0, 126.0), Control::Replace, prompts::apply_label(&self.target.doc), Primary, self.can_replace());
             self.button(p, pal, r(131.0, h - 39.0, 56.0), Control::Copy, if self.copied { "Copied" } else { "Copy" }, Secondary, self.can_copy());
@@ -449,7 +450,7 @@ impl Popup {
         }
         heading(p, "Write", 93.0);
         self.ask_rect = Rect::new(x, y + 106.0, w, 55.0);
-        p.frame(self.ask_rect, 5.0, pal.field, if self.focus == Control::Ask { pal.accent } else { pal.line });
+        p.frame(self.ask_rect, tk::RADIUS, pal.field, if self.focus == Control::Ask { pal.accent } else { pal.line });
         let a = area(self.ask_rect, p.scale);
         let focused = self.focus == Control::Ask;
         self.ask.draw_highlighted(p, a, &colors, super::selection::highlight(pal, false), focused, super::caret::on(focused, self.ask_rect));
@@ -461,7 +462,7 @@ impl Popup {
             self.button(p, pal, r(left, 229.0, width), Control::Rewrite(id), label, Secondary, true);
             left += width + 5.0;
         }
-        p.text(Face::Ui, 13.0, x, y + 276.0, "Tone", pal.muted, 36.0);
+        p.text(Face::Ui, tk::TEXT, x, y + 276.0, "Tone", pal.muted, 36.0);
         self.button(p, pal, r(39.0, 262.0, 140.0), Control::Choose(Choice::Tone), TONES[self.tone].0, Secondary, true);
         self.button(p, pal, r(w - 100.0, 262.0, 100.0), Control::ChangeTone, "Change tone", Secondary, true);
         self.custom.rect = r(0.0, 296.0, w - 84.0);

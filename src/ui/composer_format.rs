@@ -1,4 +1,5 @@
 //! Formatting controls for the opt-in RTE body.
+use crate::ui::tokens as tk;
 use crate::rte::{editor::Editor, html::link_url, model::{Kind, Mark, Marks}};
 use mdshared_ui::{
     controls::{button, field::{self, FramedField}},
@@ -170,12 +171,12 @@ pub fn draw_bar(p: &mut Painter, pal: &Palette, area: Rect, look: &Look, editor:
         let enabled = command.enabled(editor);
         let hover = look.hover == Some(part);
         let ink = if enabled { pal.text } else { pal.faint };
-        if active { p.rbox(r, 5.0, pal.on); }
+        if active { p.rbox(r, tk::RADIUS, pal.on); }
         let state = button::Look { focused: look.ring && look.focus == Some(part), hovered: hover,
             pressed: look.pressed == Some(part), disabled: !enabled, high_contrast: look.high_contrast, ..Default::default() };
         button::draw(p, pal, r, "", button::Kind::Subtle, state);
         if command == Format::Style {
-            p.text(Face::Ui, 13.0, r.x + 9.0, r.cy(), style_label(editor), ink, w - 30.0);
+            p.text(Face::Ui, tk::TEXT, r.x + 9.0, r.cy(), style_label(editor), ink, w - 30.0);
             p.icon(icons::DOWN, 12.0, r.right() - 13.0, r.cy(), ink);
         } else {
             p.icon(glyph(command), 16.0, r.cx(), r.cy(), ink);
@@ -333,14 +334,14 @@ impl LinkDialog {
         for (i, (part, label, (field, _, r))) in [(LinkPart::Text, "Text", &mut self.text),
             (LinkPart::Address, "Address", &mut self.address)].into_iter().enumerate() {
             let y = frame.content.y - 6.0 + 56.0 * i as f32;
-            p.text(Face::Ui, 12.0, x, y + 7.0, label, pal.muted, w);
+            p.text(Face::Ui, tk::TEXT_SMALL, x, y + 7.0, label, pal.muted, w);
             *r = Rect::new(x, y + 17.0, w, 29.0);
             let focused = self.focus == part;
             fieldstyle::draw(p, pal, *r, field, field::Look { focused, high_contrast: hc, disabled: part == LinkPart::Text && !self.edit_text, ..Default::default() },
                 focused, caret::on(focused, *r));
         }
         if self.error {
-            p.text(Face::Ui, 12.0, x, foot.y - 12.0, "Enter a web address or email address.", pal.danger, w);
+            p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y - 12.0, "Enter a web address or email address.", pal.danger, w);
         }
         self.buttons = parts.iter().copied().zip(frame.buttons.iter().copied()).collect();
         dlg.finish(p, pal, &frame);

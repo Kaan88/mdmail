@@ -7,6 +7,7 @@
 //! Bulwark: components/command-palette/command-palette.tsx, components/keyboard-shortcuts-modal.tsx;
 //! mockups mail-command-palette.html and mail-shortcuts.html.
 
+use crate::ui::tokens as tk;
 use super::*;
 use crate::contacts;
 use crate::gsearch::{self, Hit as SearchHit, Scope};
@@ -778,7 +779,7 @@ impl Shell {
         let body_w = card_w - 2.0 * pad;
         let ncols = sheet_columns(body_w);
         let cw = ((body_w - (ncols - 1) as f32 * SHEET_GAP) / ncols as f32).floor();
-        let or_w = p.measure(Face::Ui, 12.0, "or") + 12.0;
+        let or_w = p.measure(Face::Ui, tk::TEXT_SMALL, "or") + 12.0;
         let plans: Vec<Vec<RowPlan>> = secs.iter().map(|(_, rows)| rows.iter().map(|(label, alts)| {
             let label_w = p.measure(Face::Ui, m.text, label);
             let alt_w: Vec<f32> = alts.iter().map(|a| alt_width(p, a)).collect();
@@ -799,7 +800,7 @@ impl Shell {
         // the tabs go under the title when they would run into the filter field (card-relative:
         // the field is 220 px left of the 28 px close button, 12 px apart)
         let tw = p.measure(Face::Semibold, m.text_title, "Keyboard shortcuts");
-        let tab_ws: Vec<f32> = keys::TABS.iter().map(|n| p.measure(Face::Ui, 13.0, n) + 20.0).collect();
+        let tab_ws: Vec<f32> = keys::TABS.iter().map(|n| p.measure(Face::Ui, tk::TEXT, n) + 20.0).collect();
         let below = tabs_below(pad + tw + 20.0, &tab_ws, card_w - pad - 28.0 - 12.0 - 220.0 - 8.0);
         let want_h = 24.0 + 32.0 + 16.0 + if below { SHEET_TABS_ROW } else { 0.0 } + content.max(80.0) + 24.0 + overlay::DIALOG_FOOTER;
         let card = overlay::dialog_card(card_w, want_h, w, h);
@@ -828,7 +829,7 @@ impl Shell {
             let lw = tab_ws[i];
             let r = Rect::new(x, ty, lw, 28.0);
             if i == s.tab { p.rbox(r, m.radius, pal.on); } else if s.hover == Some(SheetHit::Tab(i)) { p.rbox(r, m.radius, if s.press.is(&SheetHit::Tab(i)) { pal.press } else { pal.hover }); }
-            p.text_center(if i == s.tab { Face::Semibold } else { Face::Ui }, 13.0, r, name, if i == s.tab { pal.text } else { pal.muted });
+            p.text_center(if i == s.tab { Face::Semibold } else { Face::Ui }, tk::TEXT, r, name, if i == s.tab { pal.text } else { pal.muted });
             s.hits.push((SheetHit::Tab(i), r));
             x += lw + 2.0;
         }
@@ -917,7 +918,7 @@ fn cap_parts(alt: &str) -> Vec<String> {
     alt.split(" + ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
-fn cap_w(p: &mut Painter, text: &str) -> f32 { (p.measure(Face::Ui, 12.0, text) + 14.0).max(24.0).round() }
+fn cap_w(p: &mut Painter, text: &str) -> f32 { (p.measure(Face::Ui, tk::TEXT_SMALL, text) + 14.0).max(24.0).round() }
 
 /// The width one alternative's caps take ("Ctrl + R": two caps and their gaps).
 fn alt_width(p: &mut Painter, alt: &str) -> f32 {
@@ -1007,16 +1008,16 @@ fn draw_caps(p: &mut Painter, pal: &mdshared_ui::theme::Palette, row: Rect, alts
             x -= kw;
             let cap = Rect::new(x, row.cy() - 10.0, kw, 20.0);
             let fill = mix(pal.popup, pal.text, 0.07);
-            p.frame(cap, 4.0, fill, mix(pal.popup_line, pal.text, 0.08));
+            p.frame(cap, tk::RADIUS_SM, fill, mix(pal.popup_line, pal.text, 0.08));
             let px = p.px();
             p.fill(Rect::new(cap.x + 3.0, cap.bottom() - 1.0 - px, cap.w - 6.0, px), mix(pal.popup_line, pal.text, 0.12));
-            p.text_center(Face::Ui, 12.0, cap, part, if dim { pal.faint } else { pal.text });
+            p.text_center(Face::Ui, tk::TEXT_SMALL, cap, part, if dim { pal.faint } else { pal.text });
             x -= 4.0;
         }
         if ai > 0 || lead_or {
-            let ow = p.measure(Face::Ui, 12.0, "or");
+            let ow = p.measure(Face::Ui, tk::TEXT_SMALL, "or");
             x -= ow + 4.0;
-            p.text(Face::Ui, 12.0, x, row.cy(), "or", pal.faint, ow + 2.0);
+            p.text(Face::Ui, tk::TEXT_SMALL, x, row.cy(), "or", pal.faint, ow + 2.0);
             x -= 8.0;
         }
     }
