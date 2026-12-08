@@ -14,6 +14,14 @@ pub const FIELD_H: f32 = 32.0;
 pub const CHIP_H: f32 = 18.0;
 pub const CHIP_H_LARGE: f32 = 24.0;
 
+pub const AI_CONNECTION_LIST_W: f32 = 256.0;
+/// Room for the Form's API key field, its suffix buttons and their label.
+pub const AI_CONNECTION_DETAILS_MIN_W: f32 = 450.0;
+pub const AI_CONNECTION_ROW_H: f32 = 48.0;
+pub const AI_PANE_GAP: f32 = 16.0;
+pub const AI_ROW_INSET: f32 = 10.0;
+pub const AI_ROW_GAP: f32 = 4.0;
+
 /// Corner radii: a small chip or bar, a control or row (`Metrics::radius`), a card, a popup, a dialog.
 pub const RADIUS_XS: f32 = 3.0;
 pub const RADIUS_SM: f32 = 4.0;

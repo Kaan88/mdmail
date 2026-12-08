@@ -24,6 +24,8 @@ use mdshared_ui::theme::Palette;
 use mdshared_ui::menu::{Item, MarkedItem};
 use serde_json::{json, Value};
 
+mod ai_split;
+
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
 pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
 
@@ -345,7 +347,8 @@ pub fn filter_rows(rows: Vec<SettingRow>, q: &str, page: &str) -> Vec<SettingRow
     // a button's or a value's own text too ("Export", "Sign out")
     let hit = |r: &SettingRow| [&r.label, &r.desc].into_iter().chain(r.options.iter())
         .chain(matches!(r.kind.as_str(), "button" | "value").then_some(&r.text)).any(|t| t.to_lowercase().contains(q))
-        || (ai::key_test(&r.key).is_some() && "test connection".contains(q));
+        || (ai::key_test(&r.key).is_some() && "test connection".contains(q))
+        || (matches!(ai::conn_field(&r.key), Some((_, "base"))) && "base url".contains(q));
     let mut out: Vec<SettingRow> = vec![];
     let mut section: Option<SettingRow> = None;
     let mut addresses_match = false;
@@ -418,7 +421,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), Back, AiSave, LinesSave, LinesCancel }
+enum SetHit { Nav(usize), Back, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel }
 
 /// The settings view's state.
 pub struct Page {
@@ -501,6 +504,7 @@ pub struct Page {
     pub(super) ai_feedback: std::collections::HashMap<String, (String, Option<bool>)>,
     /// The AI page's tab and selected connection.
     pub(super) ai_view: ai::View,
+    ai_split: ai_split::Split,
     ai_save: Rect,
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
@@ -517,7 +521,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -579,6 +583,7 @@ impl Page {
         self.hide_ai_keys();
         let was = self.tab;
         self.query = q;
+        self.ai_split.wide = false;
         let s = Settings::load();
         // the AI page's rows read the assistant's file only, never the keystore, to match
         let cfg = crate::ai::Config::load_local();
@@ -799,7 +804,8 @@ impl Page {
             old.key != new.key || old.kind != new.kind
                 || (old.key.is_empty() && old.label != new.label)
         });
-        let controls = rows.iter().enumerate().filter_map(|(i, r)| form_row(i as u32, r)).collect();
+        let controls = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
+            .filter_map(|(i, r)| form_row(i as u32, r)).collect();
         if !same_page || self.form.rows().is_empty() {
             self.form = Form::new("", controls).inline(COLUMN_W).style(form_style(None));
             self.form.set_high_contrast(self.hc);
@@ -1075,6 +1081,7 @@ impl Page {
         self.stash_lines();
         if i != self.tab { self.server_ready = false; self.sync_passphrase = Default::default(); }
         self.tab = i;
+        self.ai_split.wide = false;
         self.back_list = false;
         self.list_wiped = false;
         self.form = Form::new("", vec![]);
@@ -1122,7 +1129,8 @@ impl Page {
     /// Text typed on the page that is not saved yet, or a text row or script being edited: a
     /// background read must not rebuild the rows under it.
     pub fn busy_typing(&self) -> bool {
-        self.pending.is_some() || self.lines.is_some() || !self.deferred.is_empty() || self.form.focused_text_id().is_some() || self.find_focus
+        self.pending.is_some() || self.lines.is_some() || !self.deferred.is_empty()
+            || (self.ai_form_has_focus() && self.form.focused_text_id().is_some()) || self.find_focus
     }
 
     /// What the page did that the window has not handled yet.
@@ -1149,18 +1157,30 @@ impl Page {
 
     /// A Connections button (select, add, make default, remove) on the form; false for another key.
     pub(super) fn ai_connection_button(&mut self, key: &str) -> bool {
+        self.select_ai_connection(key, true)
+    }
+
+    fn select_ai_connection(&mut self, key: &str, focus_details: bool) -> bool {
         let Some(form) = self.ai_form.as_mut() else { return false };
         let Some(selected) = ai::button(form, key) else { return false };
-        if key != ai::ADD && !key.starts_with("ai.select.") { self.cancel_ai_check(); }
+        if key != ai::ADD && !key.starts_with(ai::SELECT) { self.cancel_ai_check(); }
         self.ai_view.selected = selected;
         self.ai_view.tab = ai::Tab::Connections;
         self.hide_ai_keys();
         self.load();
         // the keyboard goes to the connection's first row after Add or Edit
-        if key == ai::ADD || key.starts_with("ai.select.") {
+        if self.ai_split.wide { self.ai_split.reveal_selected(); }
+        if focus_details && (key == ai::ADD || key.starts_with(ai::SELECT)) {
+            if self.ai_split.wide && self.kb && !self.ai_form_has_focus() {
+                self.focus_first_ai_detail();
+                return true;
+            }
+            self.ai_split.focus = ai_split::Focus::Form;
             if let Some(i) = self.ai_view.selected.as_deref().and_then(|id| self.rows.iter().position(|r| r.key == ai::conn_key(id, "name"))) {
                 self.form.focus_row(i as u32);
             }
+        } else if self.ai_split.wide {
+            self.form.jump_to_category(0);
         }
         true
     }
@@ -1248,10 +1268,6 @@ impl Page {
                 }
             }
         }
-        if needs_store(&r.key) && !self.store {
-            self.load();
-            return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
-        }
         if r.key == ai::TAB && self.tab_id() == crate::settings::page::AI {
             if let FormValue::Choice(i) = v {
                 if let Some((tab, _)) = ai::TABS.get(i) { self.ai_view.tab = *tab; }
@@ -1259,6 +1275,10 @@ impl Page {
                 self.load();
             }
             return Act::Redraw;
+        }
+        if needs_store(&r.key) && !self.store {
+            self.load();
+            return Act::Say("Not in the demo: this setting is kept with the AI key.".into());
         }
         if r.key.starts_with("ai.") && self.tab_id() == crate::settings::page::AI {
             let conn = ai::conn_field(&r.key).map(|(id, _)| id.to_string());
@@ -1469,6 +1489,9 @@ impl Page {
         if let Some(l) = self.lines.as_ref() {
             return if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
         }
+        if !self.dropdown_open() {
+            if let Some(hit) = self.ai_split.at(x, y) { return Some(SetHit::AiSplit(hit)); }
+        }
         (self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y)).then_some(SetHit::AiSave)
     }
 
@@ -1478,6 +1501,7 @@ impl Page {
             SetHit::Nav(i) => { if i != self.tab || self.back_list { self.open(i); } self.back_list = false; Act::Redraw }
             SetHit::Back => { self.show_list(); Act::Redraw }
             SetHit::AiSave => { self.flush_deferred(); Act::Button(ai::SAVE.into()) }
+            SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.close_lines(false),
         }
@@ -1543,7 +1567,7 @@ impl Page {
             self.flush_deferred();
             return Act::Button(ai::SAVE.into());
         }
-        if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() {
+        if self.tab_id() == crate::settings::page::AI && self.ai_form_has_focus() && !self.dropdown_open() {
             if !repeat && self.form.focus_on_close() && matches!(key, KeyName::Enter | KeyName::Space) {
                 self.flush_deferred();
                 return Act::Button(ai::SAVE.into());
@@ -1573,12 +1597,26 @@ impl Page {
             return Act::Redraw;
         }
         self.kb = true;
+        if let Some(action) = self.ai_split_key(key, mods, repeat) { return action; }
+        if !self.ai_split.wide && self.query.is_empty() && self.tab_id() == crate::settings::page::AI
+            && !self.dropdown_open() && !mods.ctrl && !mods.alt && !mods.control && !mods.shift && matches!(key, KeyName::Up | KeyName::Down) {
+            if let Some(i) = self.form.focus_id().map(|id| id as usize)
+                .filter(|&i| self.rows.get(i).is_some_and(|r| r.key.starts_with(ai::SELECT))) {
+                let next = if *key == KeyName::Up { i.saturating_sub(1) } else { i + 1 };
+                if let Some(key) = self.rows.get(next).filter(|r| r.key.starts_with(ai::SELECT)).map(|r| r.key.clone()) {
+                    self.select_ai_connection(&key, false);
+                    self.form.focus_row(next as u32);
+                }
+                return Act::Redraw;
+            }
+        }
         let enter = *key == KeyName::Enter && self.pending.is_some();
         // Keep the old shortcut alongside the toolkit combo's Down and Alt+Down.
         let mods = if *key == KeyName::Down && mods.ctrl && !mods.alt && !mods.shift && self.form.focus_id() == Some(AI_MODEL) {
             Mods { ctrl: false, ..mods }
         } else { mods };
         let mut o = self.form.key_with_repeat(key, mods, typed, repeat);
+        if self.ai_split_tab_boundary(&o, key, mods) { o = Outcome::Redraw; }
         // the form's Close button is not shown: Tab goes past it
         if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != crate::settings::page::AI { o = self.form.key_with_repeat(key, mods, typed, repeat); }
         // the page is not a dialog: Escape does not leave it
@@ -1600,20 +1638,19 @@ impl Page {
         if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
         if self.in_list() { return Act::None; }
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
-        if self.tab_id() == crate::settings::page::AI && !self.dropdown_open() && self.ai_save.contains(x, y) {
-            self.press.arm(Some(SetHit::AiSave));
-            return Act::Redraw;
-        }
-        self.press.cancel();
+        let hit = self.button_at(x, y);
+        if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_))) { self.press.arm(hit); }
+        else { self.press.cancel(); }
         // a press beside the card closes an open dropdown, never the view: the card is the page
         self.kb = false;
+        if matches!(hit, Some(SetHit::AiSave)) || self.form.body_rect().contains(x, y) { self.ai_split.focus = ai_split::Focus::Form; }
         let o = match ptr {
             Some((now, gfx, scale)) => self.form.pointer_press((x, y), mods, clicks, now, gfx, scale),
             None => self.form.press(x, y, mods, clicks),
         };
         // A press may move focus. Commit the old row after the release, since a
         // commit can rebuild the form and clear the target that is still held.
-        if o == Outcome::Closed { Act::Redraw } else { self.outcome(o) }
+        if self.press.armed().is_some() || o == Outcome::Closed { Act::Redraw } else { self.outcome(o) }
     }
 
     pub fn release(&mut self, x: f32, y: f32) -> Act { self.release_with(x, y, None) }
@@ -1665,8 +1702,9 @@ impl Page {
     /// The edit menu of the text row at `x`, `y` (or the one with the keyboard for `None`): Cut,
     /// Copy, Paste and Select all, the row taking the keyboard. None off a text row.
     pub fn edit_menu(&mut self, at: Option<(f32, f32)>) -> Option<Vec<mdshared_ui::menu::Item<mdshared_ui::textarea::MenuAction>>> {
-        if self.lines.is_some() { return None; }
+        if self.lines.is_some() || (at.is_none() && !self.ai_form_has_focus()) { return None; }
         let items = self.form.edit_menu(at)?;
+        self.ai_split.focus = ai_split::Focus::Form;
         self.kb = at.is_none();
         Some(items)
     }
@@ -1687,13 +1725,11 @@ impl Page {
         let h = self.nav_at(x, y);
         let changed = h != self.hover;
         self.hover = h;
-        changed
+        self.ai_split.pointer_move(x, y) || changed
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
-        let h = self.nav_at(x, y);
-        let changed = h != self.hover;
-        self.hover = h;
+        let changed = self.hover_move(x, y);
         if let Some(l) = self.lines.as_mut() {
             let on = if l.save.contains(x, y) { Some(true) } else if l.cancel.contains(x, y) { Some(false) } else { None };
             let moved = on != l.hover;
@@ -1708,8 +1744,9 @@ impl Page {
     /// The form's index of row `i` of the page (rows without a form row are not counted).
     fn form_index(&self, i: usize) -> Option<usize> {
         let r = self.rows.get(i)?;
+        if self.ai_split.wide && !Self::in_ai_details_form(r) { return None; }
         form_row(0, r)?;
-        Some(self.rows.iter().take(i).filter(|r| form_row(0, r).is_some()).count())
+        Some(self.rows.iter().take(i).filter(|r| (!self.ai_split.wide || Self::in_ai_details_form(r)) && form_row(0, r).is_some()).count())
     }
 
     pub(super) fn row_rect_for_key(&self, key: &str) -> Option<Rect> {
@@ -1720,13 +1757,14 @@ impl Page {
 
     /// The rectangle of the text row (one with a caret) the keyboard is on.
     fn focused_text_row(&self) -> Option<Rect> {
+        if !self.ai_form_has_focus() { return None; }
         let i = self.form_row_index(self.form.focused_text_id()?)?;
         self.rows.get(i).filter(|r| matches!(r.kind.as_str(), "text" | "password"))?;
         self.row_rect_of(i)
     }
 
     pub(super) fn combo_activation_key(&self, key: &KeyName, mods: Mods) -> bool {
-        !self.find_focus && self.form.focus_id() == Some(AI_MODEL) && !mods.ctrl && !mods.control
+        !self.find_focus && self.ai_form_has_focus() && self.form.focus_id() == Some(AI_MODEL) && !mods.ctrl && !mods.control
             && if mods.alt { matches!(key, KeyName::Down | KeyName::Up) } else { *key == KeyName::F(4) }
     }
 
@@ -1762,6 +1800,7 @@ impl Page {
             self.nav_scroll = to;
             return moved;
         }
+        if let Some(moved) = self.ai_split.wheel(x, y, dy) { return moved; }
         self.form.wheel(x, y, dy)
     }
 
@@ -1870,6 +1909,7 @@ impl Page {
         self.drew_single = Some(self.single);
         if self.single {
             if self.back_list {
+                self.ai_split.clear_rects();
                 self.draw_list(p, pal, area, m.text, m.radius, caret_on, anim);
                 // no page shows: its rows must not answer a pointer or a key. What was typed is
                 // applied and an open editor put aside first (the window narrowed under it).
@@ -2004,6 +2044,8 @@ impl Page {
     /// under the title.
     pub fn draw_page(&mut self, p: &mut Painter, pal: &Palette, page: Rect, m: &Metrics, caret_on: bool, anim: &mut Animator) {
         p.fill(page, pal.page);
+        self.ai_split.clear_rects();
+        self.ai_save = Rect::default();
         if self.shown.is_empty() {
             super::states::empty(p, pal, m, page, super::icons::SEARCH, None,
                 "No settings match", "Try another word or clear the search.", super::states::Extra::None);
@@ -2024,19 +2066,24 @@ impl Page {
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
         let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
+        self.layout_ai_split(body.w);
         if self.tab_id() == crate::settings::page::AI {
             body.h = (body.h - 52.0).max(0.0);
             p.fill(Rect::new(page.x, body.bottom(), page.w, 1.0), pal.line);
             let rect = Rect::new(body.x, body.bottom() + 10.0, 72.0, button::HEIGHT);
             self.ai_save = rect;
             button::draw(p, pal, rect, "Save", button::Kind::Primary, button::Look { pressed: self.press.is(&SetHit::AiSave), ..Default::default() });
-            if self.kb && !self.find_focus && self.form.focus_on_close() {
+            if self.kb && !self.find_focus && self.ai_form_has_focus() && self.form.focus_on_close() {
                 mdshared_ui::focus::draw_ring(p, pal, rect, 5.0);
             }
             if let Some((message, ok)) = self.ai_feedback.get(ai::SAVE) {
                 let ink = assistant_save_ink(pal, *ok);
                 p.text(Face::Ui, m.text, rect.right() + 12.0, rect.cy(), message, ink, (page.right() - rect.right() - 24.0).max(0.0));
             }
+        }
+        if self.ai_split.wide {
+            body.w = body.w.min(COLUMN_W);
+            body = self.draw_ai_split(p, pal, body, m, self.kb && caret_on && !self.find_focus);
         }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
         // move by the toolkit's own motion (`Form::draw_animated`)

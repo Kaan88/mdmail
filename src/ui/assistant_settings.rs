@@ -1,5 +1,5 @@
 //! The AI settings page's rows: three tabs (Connections, Assistant, Memory & history). The
-//! Connections tab lists every connection (the starred one is the default) and, under it, the
+//! Connections tab lists every connection (the starred one is the default) and shows the
 //! selected connection's details: type, preset, address, key, model, Test, Make default, its
 //! models in the panel's menu, and Remove. A search shows every tab's and connection's rows, so a
 //! match anywhere is found; editing a connection's row selects it.
@@ -15,6 +15,8 @@ pub const SAVE: &str = "ai.save";
 /// The tab chooser's row.
 pub const TAB: &str = "ai.tab";
 pub const ADD: &str = "ai.add";
+pub const SELECT: &str = "ai.select.";
+pub(super) const LIST_HEADING: &str = "ai.connections";
 pub(super) const KEY_REENTRY: &str = "Re-enter this key. The saved key has no verified address.";
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTIONS: [Actions; 3] = [Actions::Off, Actions::Ask, Actions::Auto];
@@ -176,7 +178,7 @@ pub fn button(form: &mut Settings, key: &str) -> Option<Option<String>> {
     if key == ADD {
         return Some(form.add_connection(Kind::OpenAi, config::CUSTOM));
     }
-    if let Some(id) = key.strip_prefix("ai.select.") {
+    if let Some(id) = key.strip_prefix(SELECT) {
         return Some(form.conn(id).map(|c| c.id.clone()));
     }
     if let Some(id) = key.strip_prefix("ai.default.") {
@@ -203,15 +205,20 @@ fn toggle(key: &str, label: &str, desc: &str, on: bool) -> SettingRow {
 }
 
 /// The line under a connection in the list: its kind, address and model.
-fn summary(c: &Connection) -> String {
+fn summary(c: &Connection, show_address: bool) -> String {
     let host = |url: &str| { let url = url.trim(); url.split_once("://").map_or(url, |(_, rest)| rest).trim_end_matches('/').to_string() };
     let model = c.chosen_model();
     match c.kind {
         Kind::Claude if !c.enabled => "Off · uses Claude Code’s login, no key".into(),
         Kind::Claude => format!("Uses Claude Code’s login · {}", config::claude_model_name(&model)),
-        _ => [c.kind.label().to_string(), host(&c.base_url), model].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · "),
+        _ => {
+            let address = if show_address { host(&c.base_url) } else { String::new() };
+            [c.kind.label().to_string(), address, model].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ")
+        }
     }
 }
+
+pub(super) fn connection_caption(c: &Connection) -> String { summary(c, false) }
 
 pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
     let mut rows = Vec::new();
@@ -220,13 +227,13 @@ pub fn rows(s: &Settings, view: &View) -> Vec<SettingRow> {
         rows.push(choice(TAB, "Show", "", &TABS.map(|(_, l)| l), index));
     }
     if view.all || view.tab == Tab::Connections {
-        rows.push(row("section", "", "Connections", "Services the assistant can use. The starred one is the default.", ""));
+        rows.push(row("section", LIST_HEADING, "Connections", "Services the assistant can use. The starred one is the default.", ""));
         let selected = view.selected(s).map(|c| c.id.clone());
         let default = s.default_conn().map(|c| c.id.clone());
         for c in &s.connections {
             let star = if default.as_deref() == Some(c.id.as_str()) { " ★" } else { "" };
             let open = !view.all && selected.as_deref() == Some(c.id.as_str());
-            rows.push(row("button", &format!("ai.select.{}", c.id), &format!("{}{star}", c.label()), &summary(c), if open { "Editing" } else { "Edit" }));
+            rows.push(row("button", &format!("{SELECT}{}", c.id), &format!("{}{star}", c.label()), &summary(c, true), if open { "Editing" } else { "Edit" }));
         }
         rows.push(row("button", ADD, "Add connection", "An OpenAI-compatible service from a preset or your own address; change its type for Anthropic or Claude on this computer.", "Add"));
         for c in &s.connections {
@@ -335,7 +342,7 @@ mod tests {
         s.add_named("openai", Kind::OpenAi, "openrouter");
         let second = s.add_named("c2", Kind::OpenAi, "ollama").unwrap();
         s.add_named("claude", Kind::Claude, "");
-        let keys = |view: &View| rows(&s, view).into_iter().map(|r| r.key).filter(|k| !k.is_empty()).collect::<Vec<_>>();
+        let keys = |view: &View| rows(&s, view).into_iter().filter(|r| r.kind != "section").map(|r| r.key).filter(|k| !k.is_empty()).collect::<Vec<_>>();
         let connections = keys(&View::default());
         assert_eq!(connections[..5], [TAB, "ai.select.openai", "ai.select.c2", "ai.select.claude", ADD].map(String::from));
         assert!(connections.contains(&"ai.c.openai.base".into()), "the default connection is open");

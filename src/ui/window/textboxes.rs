@@ -108,6 +108,7 @@ impl Shell {
                 if let Some(a) = page.lines_area(text, scale) {
                     if let Some(l) = page.lines.as_mut().filter(|l| !l.secret()) { return textin::area_ime(cx, &mut l.area, a); }
                 }
+                if !page.ai_form_has_focus() { return None; }
                 let id = page.form.focused_text_id()?;
                 let rows = page.form.rows();
                 let i = rows.iter().position(|r| r.id() == Some(id))?;
