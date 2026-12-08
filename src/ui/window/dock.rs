@@ -16,6 +16,9 @@ pub(super) enum AccountChange {
     Add,
     Repair(Account),
     SignOut,
+    /// Removing the shown account (Settings > Accounts): asked before the removal starts, so a
+    /// Cancel of the removal never loses Settings' edits.
+    Remove(crate::oauth::LoginId),
     /// Esc or Cancel on a changed editor: nothing more to do once it is saved or discarded.
     CloseEditor,
 }
@@ -607,6 +610,7 @@ impl Shell {
             AccountChange::Add => self.add_account(cx),
             AccountChange::Repair(account) => self.repair_account_row(cx, &account),
             AccountChange::SignOut => self.sign_out(cx),
+            AccountChange::Remove(login) => self.request_remove_login(cx, &login),
             AccountChange::CloseEditor => {}
         }
     }
@@ -1158,15 +1162,35 @@ mod tests {
         let login = |key: &str| crate::oauth::LoginId::from_entry(&json!({"loginId": key, "user": key, "server": "s"}));
         assert_eq!(login("other@example.test").key, "other@example.test");
         assert!(shell.removal_keeps_settings(&login("other@example.test")));
-        assert!(!shell.removal_keeps_settings(&login(&shell.rec_account())), "removing the shown login drops them");
-        // the removal passes it on, so neither the drafts nor Settings are left
+        assert!(!shell.removal_keeps_settings(&login(&shell.rec_account())), "removing the shown login asks about them");
+        // the removal's own transition keeps Settings and its drafts: only `sign_out` drops them
         let view = include_str!("settings_view.rs");
         let remove = view.split("fn remove_login_confirmed").nth(1).unwrap().split("std::thread::spawn").next().unwrap();
-        assert!(remove.contains("removal_keeps_settings(login)") && remove.contains("begin_account_transition_keeping("), "{remove}");
+        assert!(remove.contains("begin_account_transition_keeping(") && remove.contains(", true)"), "{remove}");
         let window = include_str!("../window.rs");
         let begin = window.split("fn begin_account_transition_keeping").nth(1).unwrap().split("self.menu = None").next().unwrap();
         assert!(begin.contains("if !keep_settings {"), "{begin}");
         assert!(shell.settings_page.as_ref().unwrap().has_unsaved());
+    }
+
+    #[test]
+    fn removing_the_shown_account_asks_about_settings_edits_before_anything_is_dropped() {
+        let mut shell = shell_with_settings_draft();
+        let shown = crate::oauth::LoginId::from_entry(&json!({"loginId": shell.rec_account(), "user": "a", "server": "s"}));
+        assert!(!shell.removal_keeps_settings(&shown));
+        // the question comes first, with the removal to resume after Save or Discard
+        let ask = shell.editor_change_prompt(AccountChange::Remove(shown.clone()));
+        assert!(matches!(ask, Ok(Some(Ask::SaveEditor(EditorKind::Settings)))));
+        assert!(matches!(&shell.dock.editor_change.as_ref().unwrap().change, AccountChange::Remove(l) if l.key == shown.key));
+        assert!(shell.settings_page.as_ref().unwrap().has_unsaved(), "nothing is dropped by asking");
+        // the removal asks before its own checks start, and its transition keeps the edits, so a
+        // Cancel of the removal (pending synced settings) leaves them as they were
+        let view = include_str!("settings_view.rs");
+        let request = view.split("fn request_remove_login").nth(1).unwrap().split("match crate::recovery::unsent_count").next().unwrap();
+        let guard = request.find("AccountChange::Remove(login.clone())").expect("the removal asks first");
+        assert!(guard < request.find("prepare_account_change").unwrap(), "{request}");
+        let confirmed = view.split("fn remove_login_confirmed").nth(1).unwrap().split("std::thread::spawn").next().unwrap();
+        assert!(!confirmed.contains("drop_settings_drafts") && !confirmed.contains("removal_keeps_settings"), "{confirmed}");
     }
 
     fn switching_shell() -> Shell {

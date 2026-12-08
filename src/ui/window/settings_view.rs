@@ -1188,6 +1188,9 @@ impl Shell {
     }
 
     pub(super) fn request_remove_login(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
+        // the shown account's unsaved edits are asked about first (Save, Discard or Cancel),
+        // never dropped by a removal that is then cancelled
+        if !self.removal_keeps_settings(login) && !self.guard_editor_change(cx, dock::AccountChange::Remove(login.clone())) { return; }
         if !self.prepare_account_change(cx) { return; }
         match crate::recovery::unsent_count(&login.key) {
             Ok(0) => self.remove_login_confirmed(cx, login),
@@ -1200,9 +1203,10 @@ impl Shell {
     }
 
     pub(super) fn remove_login_confirmed(&mut self, cx: &mut Cx<'_, Msg>, login: &crate::oauth::LoginId) {
-        // removing an account that is not the one shown leaves Settings and its drafts alone
-        let keep = self.removal_keeps_settings(login);
-        let Some(gen) = self.begin_account_transition_keeping(cx, "Checking for pending settings changes…".into(), keep) else { return; };
+        // the account stays until the removal finishes (the question about pending synced
+        // settings can still cancel it): Settings and its edits are left alone here. Removing
+        // the shown account ends in `sign_out`, which drops them after its own question.
+        let Some(gen) = self.begin_account_transition_keeping(cx, "Checking for pending settings changes…".into(), true) else { return; };
         let login = login.clone();
         std::thread::spawn(move || {
             let count = crate::settings_sync::flush_before_removal(&login.key, Duration::from_secs(5));
