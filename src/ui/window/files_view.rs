@@ -1024,7 +1024,7 @@ impl Shell {
                 if a == Act::None && !area.contains(x, y) { return false; }
                 a
             }
-            Event::PressLost { .. } => { page.cancel_drag(); cx.request_redraw_all(); return false; }
+            Event::PressLost { .. } | Event::Focus(false) => { page.cancel_drag(); cx.request_redraw_all(); return false; }
             Event::Wheel { dy, .. } if area.contains(self.pointer.0, self.pointer.1) => {
                 if page.wheel(-dy) { cx.request_redraw_all(); }
                 return true;
@@ -1052,6 +1052,12 @@ impl Shell {
     }
 
     /// Files' overlays get input before global shortcuts and the title search.
+    pub(super) fn files_bar_blocked(&self) -> bool { self.files_has_preview() || self.files.upload.is_some() }
+
+    pub(super) fn files_notice_at(&self, x: f32, y: f32) -> bool {
+        [self.files.undo_rect, self.files.status_close_rect].into_iter().flatten().any(|r| r.contains(x, y))
+    }
+
     pub(super) fn files_overlay_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if self.view != RailItem::Files || self.signed_out() { return false; }
         if matches!(event, Event::PointerMove { .. } | Event::PointerLeave) { self.files.retired_undo = None; }

@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 
 mod ai_split;
 mod catalog;
+pub mod commit;
 
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.
 pub type TextPtr<'a> = Option<(std::time::Instant, &'a mut mdshared_ui::gfx::Gfx, f32)>;
@@ -522,6 +523,9 @@ pub struct Page {
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
     sync_passphrase: zeroize::Zeroizing<String>,
+    /// Text a field refused (the field model): kept in the field with its error until committed
+    /// again or the page changes.
+    refused: Vec<commit::Refused>,
 }
 
 impl Page {
@@ -534,7 +538,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, server_loading: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default() };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -609,7 +613,7 @@ impl Page {
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
         }
-        if self.tab != was { self.server_ready = false; self.server_loading = false; }
+        if self.tab != was { self.server_ready = false; self.server_loading = false; self.drop_refused(); }
         self.form = Form::new("", vec![]);
         self.load();
         // the list changed (or the page did): its page is scrolled into view at the next draw,
@@ -749,6 +753,7 @@ impl Page {
 
     /// Discards every unsaved edit (the asked Discard, or an account change).
     pub fn discard_unsaved(&mut self) {
+        self.refused.clear();
         self.forget_ai_form();
         if self.lines.as_ref().is_some_and(|l| l.saving.is_none()) { self.lines = None; }
         self.drafts.retain(|d| d.saving.is_some());
@@ -850,7 +855,11 @@ impl Page {
         pass
     }
 
-    fn set_form_rows(&mut self, rows: Vec<SettingRow>) {
+    fn set_form_rows(&mut self, mut rows: Vec<SettingRow>) {
+        let tab = self.tab_id().to_string();
+        for r in rows.iter_mut() {
+            if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
+        }
         let same_page = self.form_tab == Some(self.tab);
         // The toolkit remembers text history by row id. Our ids are positions in this page,
         // so a server refresh can also move a different setting into an existing id.
@@ -1031,8 +1040,11 @@ impl Page {
                         self.load();
                         Act::Applied(r.key.clone())
                     }
-                    // a duplicate name or a blank one: the page says so and keeps the old text
-                    Err(e) => { self.load(); Act::Say(e) }
+                    // a duplicate name or a blank one: said under the field, which keeps the text
+                    Err(e) => match &v {
+                        FormValue::Text(t) => self.refuse(&r.key, t, e),
+                        _ => { self.load(); Act::Say(e) }
+                    },
                 }
             }
         }
@@ -1172,7 +1184,7 @@ impl Page {
         if i >= self.tabs.len() || !self.shown.contains(&i) { return false; }
         self.flush_deferred();
         self.stash_lines();
-        if i != self.tab { self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); }
+        if i != self.tab { self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
         self.tab = i;
         self.reveal_match = !self.query.is_empty();
         self.match_flash = None;
@@ -1306,6 +1318,9 @@ impl Page {
 
     fn row_status(&self, row: &SettingRow) -> Option<(String, mdshared_ui::menu::ChipTone)> {
         use mdshared_ui::menu::ChipTone;
+        if let Some(x) = self.refused.iter().find(|x| x.tab == self.tab_id() && x.key == row.key) {
+            return Some((x.message.clone(), ChipTone::Error));
+        }
         let (message, ok) = self.ai_feedback.get(&ai::key_test(&row.key).unwrap_or_else(|| row.key.clone()))?;
         let tone = match ok { Some(true) => ChipTone::Success, Some(false) => ChipTone::Error, None => ChipTone::Neutral };
         let text = if row.desc.starts_with(ai::KEY_REENTRY) { format!("{} {message}", ai::KEY_REENTRY) } else { message.clone() };
@@ -1339,6 +1354,11 @@ impl Page {
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
         let Some(r) = self.form_row_index(id).map(|i| self.rows[i].clone()) else { return Act::None };
         if r.key.is_empty() || self.disabled.contains(&r.key) { return Act::None; }
+        // the field model: a wrong value stays in its field with the error under it
+        if let (Some(commit::Commit::Field), FormValue::Text(t)) = (commit::of(&r), &v) {
+            if let Some(message) = commit::field_error(&r.key, t) { return self.refuse(&r.key, t, message); }
+            self.refused.retain(|x| x.key != r.key);
+        }
         if r.key.starts_with("deviceSync.") && !self.store { return Act::None; }
         if r.key == "deviceSync.passphrase" {
             if let FormValue::Text(value) = v { self.sync_passphrase = zeroize::Zeroizing::new(value); }
@@ -1374,14 +1394,6 @@ impl Page {
             return Act::Say(SERVER_WAIT.into());
         }
         if key.starts_with("server.") { return Act::Server(key, json_of(&v)); }
-        if r.key == "subAddressDelimiter" {
-            if let FormValue::Text(t) = &v {
-                if !t.trim().is_empty() && !crate::identities::valid_delimiter(t.trim()) {
-                    self.load();
-                    return Act::Say("Enter one delimiter character, such as + or -.".into());
-                }
-            }
-        }
         if r.key == ai::TAB && self.tab_id() == crate::settings::page::AI {
             if let FormValue::Choice(i) = v {
                 if let Some((tab, _)) = ai::TABS.get(i) { self.ai_view.tab = *tab; }
@@ -1450,6 +1462,36 @@ impl Page {
         Act::Applied(r.key)
     }
 
+    /// The field `key` refused `text`: the page is laid out again with the text in the field and
+    /// `message` under it. Nothing is written.
+    fn refuse(&mut self, key: &str, text: &str, message: String) -> Act {
+        let tab = self.tab_id().to_string();
+        self.refused.retain(|x| !(x.tab == tab && x.key == key));
+        self.refused.push(commit::Refused { tab, key: key.to_string(), text: text.to_string(), message });
+        self.load();
+        Act::Redraw
+    }
+
+    /// The page is left with text its fields refused: the text goes, and the window is told
+    /// (`take_deferred`) that it was not saved.
+    pub fn drop_refused(&mut self) {
+        for x in std::mem::take(&mut self.refused) {
+            let label = self.rows.iter().find(|r| r.key == x.key).map(|r| r.label.clone())
+                .filter(|l| !l.is_empty()).unwrap_or_else(|| "A setting".into());
+            self.deferred.push(Act::Say(format!("{label} was not saved: {}", x.message)));
+        }
+    }
+
+    /// What a field shows as its value: the refused text is not the saved one.
+    pub fn refused_text(&self, key: &str) -> Option<&str> {
+        self.refused.iter().find(|x| x.tab == self.tab_id() && x.key == key).map(|x| x.text.as_str())
+    }
+
+    /// The error under field `key`, when it refused what was typed (tests and the automation).
+    pub fn field_error(&self, key: &str) -> Option<&str> {
+        self.refused.iter().find(|x| x.tab == self.tab_id() && x.key == key).map(|x| x.message.as_str())
+    }
+
     /// What the form said, as the window's act.
     fn outcome(&mut self, o: Outcome) -> Act {
         match o {
@@ -1505,7 +1547,7 @@ impl Page {
                     _ => Act::None,
                 }
             }
-            Outcome::Closed => { self.flush_deferred(); Act::Close }
+            Outcome::Closed => { self.flush_deferred(); self.drop_refused(); Act::Close }
         }
     }
 
@@ -1707,9 +1749,20 @@ impl Page {
             self.open(self.shown[j]);
             return Act::Redraw;
         }
+        // Escape in a field showing refused text puts back the saved value
+        if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.pending.is_none() {
+            let tab = self.tab_id().to_string();
+            let refused = self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i)).map(|r| r.key.clone())
+                .filter(|k| self.refused.iter().any(|x| x.tab == tab && &x.key == k));
+            if let Some(k) = refused {
+                self.refused.retain(|x| !(x.tab == tab && x.key == k));
+                self.load();
+                return Act::Redraw;
+            }
+        }
         // Escape in a text box puts back what was there before the typing
         if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.pending.is_some() && self.form.focus_id() == self.pending.as_ref().map(|p| p.id) {
-            self.pending = None;
+            if let Some(p) = self.pending.take() { self.refused.retain(|x| !(x.tab == p.tab && x.key == p.key)); }
             self.load();
             return Act::Redraw;
         }
@@ -1998,7 +2051,7 @@ impl Page {
         }
         let chat = l.key.starts_with("chat.view.");
         let save = if chat { "Delete transcript" } else if l.saving.is_some() { "Saving…" } else if l.key == "server.sieve.text" { "Save and activate" }
-            else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") { "Apply to draft" } else { "Save" };
+            else if l.key.starts_with("server.vacation.") || l.key.starts_with("ai.") || l.key.starts_with("server.ident.f.") { "Done" } else { "Save" };
         let sw = button::width(p, save, button::Kind::Primary);
         l.save = Rect::new(x + w - sw, by, sw, button::HEIGHT);
         let cancel = if chat { "Done" } else { "Cancel" };
@@ -2011,6 +2064,8 @@ impl Page {
         button::draw(p, pal, l.save, save, button::Kind::Primary, look(true));
         let hint = if chat { String::new() } else if l.key == "ai.instructions" {
             format!("{} characters · Ctrl+Enter applies", l.area.text().chars().count())
+        } else if l.key.starts_with("server.vacation.") || l.key.starts_with("server.ident.f.") {
+            "Saved with the section's Save. Ctrl+Enter keeps it, Escape cancels".into()
         } else { "Ctrl+Enter applies, Escape cancels".into() };
         p.text(Face::Ui, text - 2.0, x, l.cancel.cy(), &hint, pal.muted, (l.cancel.x - x - 14.0).max(0.0));
     }
@@ -2018,6 +2073,7 @@ impl Page {
     /// One pane wide: back to the list of pages (what a typed row had is applied first).
     fn show_list(&mut self) {
         self.flush_deferred();
+        self.drop_refused();
         self.stash_lines();
         let _ = self.form.key_with_repeat(&KeyName::Escape, Mods::default(), None, false);
         self.back_list = true;
@@ -2392,7 +2448,10 @@ mod tests {
         assert!(page.pending.is_some());
         assert_eq!(page.release(button.cx(), button.cy()), Act::Button("server.ident.edit:i2".into()));
         assert!(page.pending.is_none());
-        assert!(matches!(page.take_deferred().as_slice(), [Act::Say(message)] if message.contains("delimiter")));
+        // the refused delimiter is said under its field, which keeps the text (no toast)
+        assert!(page.take_deferred().is_empty());
+        assert!(page.field_error("subAddressDelimiter").is_some_and(|m| m.contains("delimiter")));
+        assert_eq!(page.rows[id as usize].text, "bad");
     }
 
     #[test]
@@ -3250,6 +3309,123 @@ mod tests {
         assert!(p.rows.iter().any(|r| r.key == "nestedTags"), "{:?}", p.rows.iter().map(|r| (r.kind.clone(), r.key.clone(), r.label.clone())).collect::<Vec<_>>());
     }
 
+    /// The page showing `key`, and the row's index.
+    fn page_with(key: &str) -> (Page, usize) {
+        let mut p = Page::new(false, settings::Account::default());
+        for id in p.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>() {
+            p.open_id(&id);
+            if let Some(i) = p.rows.iter().position(|r| r.key == key) { return (p, i); }
+        }
+        panic!("no page shows {key}");
+    }
+
+    #[test]
+    fn a_wrong_retention_stays_in_its_field_with_an_error_and_writes_nothing() {
+        let _scope = crate::settings::CacheScope::new();
+        let (mut p, i) = page_with("retentionTrashDays");
+        assert_eq!(p.apply(i as u32, FormValue::Text("30".into())), Act::Applied("retentionTrashDays".into()));
+        for bad in ["abc", "99999", "-5"] {
+            let i = p.rows.iter().position(|r| r.key == "retentionTrashDays").unwrap();
+            assert_eq!(p.apply(i as u32, FormValue::Text(bad.into())), Act::Redraw, "{bad}");
+            assert!(p.field_error("retentionTrashDays").is_some());
+            assert_eq!(p.rows[i].text, bad, "the typed text stays");
+            assert_eq!(Settings::load().int("retentionTrashDays", 0), 30, "nothing written, nothing clamped");
+        }
+        // the text survives a rebuild of the page (another row changed)
+        p.load();
+        let i = p.rows.iter().position(|r| r.key == "retentionTrashDays").unwrap();
+        assert_eq!(p.rows[i].text, "-5");
+        assert!(p.field_error("retentionTrashDays").is_some());
+        // a good value commits and clears the error
+        assert_eq!(p.apply(i as u32, FormValue::Text("45".into())), Act::Applied("retentionTrashDays".into()));
+        assert_eq!(p.field_error("retentionTrashDays"), None);
+        assert_eq!(Settings::load().int("retentionTrashDays", 0), 45);
+        // a page change drops a refused text
+        let i = p.rows.iter().position(|r| r.key == "retentionTrashDays").unwrap();
+        p.apply(i as u32, FormValue::Text("x".into()));
+        let here = p.tab_id().to_string();
+        let other = p.tabs.iter().map(|t| t.id.clone()).find(|t| *t != here).unwrap();
+        p.open_id(&other);
+        p.open_id(&here);
+        assert_eq!(p.field_error("retentionTrashDays"), None);
+    }
+
+    #[test]
+    fn leaving_a_page_with_refused_text_says_it_was_not_saved() {
+        let _scope = crate::settings::CacheScope::new();
+        let (mut p, i) = page_with("subAddressDelimiter");
+        let here = p.tab_id().to_string();
+        let other = p.tabs.iter().map(|t| t.id.clone()).find(|t| *t != here).unwrap();
+        // typed and left by a page change: flushed, refused, and said
+        p.pending = Some(Typed { id: i as u32, key: "subAddressDelimiter".into(), tab: here.clone(), text: "ab".into() });
+        p.open_id(&other);
+        assert!(matches!(p.take_deferred().as_slice(), [Act::Say(m)] if m.contains("not saved") && m.contains("delimiter")));
+        assert_eq!(Settings::load().str("subAddressDelimiter", ""), "");
+        // refused in place, then left one pane wide by Back
+        p.open_id(&here);
+        let i = p.rows.iter().position(|r| r.key == "subAddressDelimiter").unwrap();
+        p.apply(i as u32, FormValue::Text("ab".into()));
+        assert!(p.take_deferred().is_empty(), "inline only while on the page");
+        p.show_list();
+        assert!(matches!(p.take_deferred().as_slice(), [Act::Say(_)]));
+        assert_eq!(p.field_error("subAddressDelimiter"), None);
+        // left by a search that opens another page
+        p.open_id(&here);
+        let i = p.rows.iter().position(|r| r.key == "subAddressDelimiter").unwrap();
+        p.apply(i as u32, FormValue::Text("ab".into()));
+        let label = p.tabs.iter().find(|t| t.id == other).unwrap().label.clone();
+        p.search(&label);
+        if p.tab_id() != here { assert!(matches!(p.take_deferred().as_slice(), [Act::Say(_)])); }
+        assert!(p.refused.iter().all(|x| x.tab == p.tab_id()));
+    }
+
+    #[test]
+    fn escape_in_a_refused_field_puts_the_saved_value_back() {
+        let _scope = crate::settings::CacheScope::new();
+        let (mut p, i) = page_with("retentionJunkDays");
+        assert!(matches!(p.apply(i as u32, FormValue::Text("7".into())), Act::Applied(_)));
+        p.apply(i as u32, FormValue::Text("5000".into()));
+        assert_eq!(p.rows[i].text, "5000");
+        assert!(p.form.focus_row(i as u32));
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert_eq!(p.field_error("retentionJunkDays"), None);
+        assert_eq!(p.rows[i].text, "7");
+        assert!(p.take_deferred().is_empty());
+    }
+
+    #[test]
+    fn a_wrong_delimiter_is_said_under_its_field_not_in_a_toast() {
+        let _scope = crate::settings::CacheScope::new();
+        let (mut p, i) = page_with("subAddressDelimiter");
+        assert_eq!(p.apply(i as u32, FormValue::Text("ab".into())), Act::Redraw);
+        assert_eq!(p.field_error("subAddressDelimiter"), Some("Enter one delimiter character, such as + or -."));
+        assert_eq!(p.rows[i].text, "ab");
+        assert!(p.form.rows().iter().any(|r| r.id() == Some(i as u32)));
+        p.discard_unsaved();
+        assert_eq!(p.field_error("subAddressDelimiter"), None);
+        assert!(matches!(p.apply(i as u32, FormValue::Text("-".into())), Act::Applied(_)));
+    }
+
+    #[test]
+    fn every_control_row_on_every_page_declares_a_commit_model() {
+        let _scope = crate::settings::CacheScope::new();
+        let mut p = Page::new(false, settings::Account::default());
+        for id in p.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>() {
+            p.open_id(&id);
+            for (i, r) in p.rows.iter().enumerate() {
+                let control = form_row(i as u32, r).and_then(|row| row.id()).is_some() && !matches!(r.kind.as_str(), "value" | "meter");
+                assert_eq!(commit::of(r).is_some(), control, "{id}: {} ({})", r.key, r.kind);
+                // a toggle or a choice outside a saved section applies at once; text is a field or a form
+                match r.kind.as_str() {
+                    "toggle" | "select" if !r.key.starts_with("ai.") && !r.key.starts_with("server.vacation.") && !r.key.starts_with("tag.new") && !r.key.starts_with("server.ident.f.") && !r.key.starts_with("server.rule.") =>
+                        assert_eq!(commit::of(r), Some(commit::Commit::Immediate), "{id}: {}", r.key),
+                    "text" | "password" => assert_ne!(commit::of(r), Some(commit::Commit::Immediate), "{id}: {}", r.key),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_folders_page_makes_renames_and_deletes_tags() {
         let _scope = crate::settings::CacheScope::new();
@@ -3286,9 +3462,13 @@ mod tests {
         assert_eq!(crate::tags::defs_for(login).len(), 10);
         // rename and colour through the section's rows (the page saves them at once)
         let i = at(&p, "tag.rename:work/clients").unwrap();
-        assert!(matches!(p.apply(i as u32, FormValue::Text("Budget".into())), Act::Say(_)), "a sibling has that name");
+        // a sibling has that name: said under the field (the field model), which keeps the text
+        assert_eq!(p.apply(i as u32, FormValue::Text("Budget".into())), Act::Redraw);
+        assert!(p.field_error("tag.rename:work/clients").is_some());
+        assert_eq!(p.rows[at(&p, "tag.rename:work/clients").unwrap()].text, "Budget");
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Clients"));
         assert!(matches!(p.apply(i as u32, FormValue::Text("Customers".into())), Act::Applied(_)));
+        assert_eq!(p.field_error("tag.rename:work/clients"), None);
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Customers"));
         assert!(matches!(p.tag_menu_pick(login, "work", 4), Act::Applied(_)));
         assert!(matches!(p.tag_menu_pick("other-login", "work", usize::MAX), Act::None));

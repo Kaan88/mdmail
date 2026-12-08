@@ -520,6 +520,7 @@ pub struct Reader {
     quote_at: Option<usize>,
     pub quote_open: bool,
     pub scroll: ScrollArea,
+    pub(super) bar: super::kit::scroll::Scroll,
     geo: Geo,
     /// The body text was set and has not been laid out yet.
     fresh: bool,
@@ -618,6 +619,7 @@ impl Reader {
             quote_at: None,
             quote_open: false,
             scroll: ScrollArea::new(),
+            bar: super::kit::scroll::Scroll::new("reader-bar"),
             geo: Geo::default(),
             fresh: false,
             layout_ms: None,
@@ -1011,6 +1013,20 @@ impl Reader {
         self.reveal_new = None;
         self.scroll_goal = None;
         self.scroll.set_offset((0.0, f64::from(off)));
+    }
+
+    pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
+        let area = if self.is_empty() { Rect::default() } else { self.geo.view };
+        super::kit::scroll::Extent { area, content: self.scroll.content().1, view: self.scroll.view().1, offset: self.scroll.offset().1 }
+    }
+
+    pub(super) fn scroll_to(&mut self, offset: f64) {
+        self.open_scroll = false;
+        self.anchor = None;
+        self.reveal_new = None;
+        self.scroll_goal = None;
+        self.scroll_from = None;
+        self.scroll.set_offset((self.scroll.offset().0, offset));
     }
 
     /// The wheel scrolls the pane; a held card lets go.
@@ -1949,7 +1965,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         if let Some((iw, ih, px)) = rd.cards.get(&cs.id).and_then(|b| b.still.as_ref()) { draw_still(p, px, *iw, *ih, cs.slot); }
     }
     p.restore(clip);
-    mdshared_ui::scrollarea::draw_bars(p, &pal, view, &rd.scroll, look.pointer_in);
+    rd.bar.draw(p, &pal, rd.scroll_extent(), look.pointer_in);
 }
 
 /// A page's still in its slot, never stretched: at its own size (device px), top-left, clipped
@@ -2407,6 +2423,25 @@ mod tests {
         assert_eq!((r.w, r.h), (400.0, 300.0));
         let r = still_rect(slot, 1600, 1000, 1.0);
         assert!((r.w / r.h - 1.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reader_bar_updates_the_thread_offset_and_drops_the_card_anchor() {
+        use super::*;
+        let mut reader = Reader::new();
+        reader.shown = Shown::Ready;
+        reader.geo.view = Rect::new(200.0, 20.0, 360.0, 400.0);
+        reader.scroll.set_view((360.0, 400.0));
+        reader.scroll.set_content((360.0, 2400.0));
+        reader.anchor = Some((1, 0.0));
+        reader.reveal_new = Some("new-message".into());
+        reader.scroll_goal = Some(500.0);
+        let extent = reader.scroll_extent();
+        let bottom = super::super::kit::scroll::exercise_vertical_bar(&mut reader.bar, extent);
+        reader.scroll_to(bottom);
+        assert_eq!(reader.scroll.offset().1, 2000.0);
+        assert!(reader.anchor.is_none() && reader.scroll_goal.is_none());
+        assert!(reader.reveal_new.is_none());
     }
 
     #[test]
