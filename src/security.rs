@@ -155,16 +155,20 @@ pub fn update_encryption_calls(account: &str, kind: &str, public_key: Option<&st
 
 // ---------------------------------------------------------------- response parsing
 
-/// Stalwart refuses these calls to a browser sign-in made before the security and settings scopes were requested.
-const NEEDS_SIGN_IN_AGAIN: &str = "You do not have permission to do that. If you signed in with your browser, sign in again to allow this.";
+/// Stalwart answers `forbidden` both for a token without the security or settings scope and for a
+/// role without the permission. Only the first is cured by signing in again, so the hint is added
+/// for a browser sign-in whose granted scope lacks one of the two (a session saved before the scopes
+/// were requested has none recorded).
+fn explain(err: String, tokens: Option<&crate::oauth::Tokens>) -> String {
+    const PLAIN: &str = "You do not have permission to do that.";
+    let lacks = tokens.is_some_and(|t| ["urn:stalwart:oauth:scope:security", "urn:stalwart:oauth:scope:settings"].iter().any(|n| !t.scope.split_whitespace().any(|g| g == *n)));
+    if lacks && err.starts_with(PLAIN) { format!("{err} If you signed in with your browser, sign in again to allow this.") } else { err }
+}
 
 /// The arguments of the first `method` response; else the server's method error; else a note.
 pub fn result_of<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
     if let Some(r) = responses.iter().find(|r| r[0] == method) { return Ok(&r[1]); }
-    if let Some(e) = responses.iter().find(|r| r[0] == "error") {
-        if e[1]["type"] == "forbidden" { return Err(NEEDS_SIGN_IN_AGAIN.into()); }
-        return Err(crate::jmap::method_error(&e[1]));
-    }
+    if let Some(e) = responses.iter().find(|r| r[0] == "error") { return Err(crate::jmap::method_error(&e[1])); }
     Err(format!("The server's answer had no {method} part."))
 }
 
@@ -645,7 +649,7 @@ fn run(st: &mut State, work: impl FnOnce(&Client) -> Result<Update, String> + Se
         if !owns(&k.lock().unwrap_or_else(|e| e.into_inner()).sec, epoch, &owner, &c.state_key()) {
             return Err("The account changed. Open the page again.".into());
         }
-        let r = work(c);
+        let r = work(c).map_err(|e| explain(e, c.tokens().as_ref()));
         let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
         if g.sec.epoch != epoch { return r.map(|_| ()); }
         match r { Ok(update) => { update(&mut g.sec); Ok(()) } Err(e) => Err(e) }
@@ -913,6 +917,10 @@ pub fn append_status(current: &str, msg: &str) -> String {
 /// Read what the page shows. Runs on a background thread; the error, if any, is the page's.
 /// Its result is dropped when the page was reset (another account, Settings closed) while it ran.
 pub fn load(c: &Client, cache: &Shared) -> Result<(), String> {
+    load_page(c, cache).map_err(|e| explain(e, c.tokens().as_ref()))
+}
+
+fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     let cap = management_capability(&c.session, &c.account);
     let password_session = c.tokens().is_none();
     let key = c.state_key();
@@ -968,9 +976,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_forbidden_security_call_says_to_sign_in_again() {
-        let r = vec![json!(["error", {"type": "forbidden"}, "c"])];
-        assert!(result_of(&r, "x:AppPassword/get").unwrap_err().contains("sign in again"));
+    fn sign_in_again_is_said_only_for_a_browser_sign_in_missing_a_scope() {
+        let plain = crate::jmap::method_error(&json!({"type": "forbidden"}));
+        let tok = |scope: &str| crate::oauth::Tokens { access: String::new(), refresh: None, expires: None, token_endpoint: String::new(), client_id: String::new(), scope: scope.into(), user: String::new() };
+        let all = "openid urn:stalwart:oauth:scope:security urn:stalwart:oauth:scope:settings";
+        assert!(explain(plain.clone(), Some(&tok("openid"))).contains("sign in again"));
+        assert!(explain(plain.clone(), Some(&tok(""))).contains("sign in again"));
+        assert_eq!(explain(plain.clone(), Some(&tok(all))), plain);
+        assert_eq!(explain(plain.clone(), None), plain);
+        assert_eq!(explain("Server error: x".into(), Some(&tok(""))), "Server error: x");
     }
 
     fn session(cap: Option<&str>) -> Value {
