@@ -3371,3 +3371,7 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   whole-value compare), and `key_slot_set` must treat a tombstoned id as removed. Mixed versions:
   an older build ignores the new block (unknown blocks are kept in the document) and goes on
   syncing the array as today, so nothing is lost or corrupted, but its edits conflict as before.
+  Two caveats for whoever builds it: (a) a new build must write `assistant/connections` from the
+  merged items, so the array never lags them; (b) turn an older build's whole-array write into
+  per-item records by a three-way diff against the array record it replaced, not against the
+  current items (otherwise an item edited here since is reverted).
