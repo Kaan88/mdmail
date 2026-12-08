@@ -412,6 +412,9 @@ impl Shell {
         let Some(p) = self.settings_page.as_mut() else { return };
         let mut acts = p.take_deferred();
         acts.push(p.flush());
+        // text a field refused is not saved: said, not dropped silently
+        p.drop_refused();
+        acts.extend(p.take_deferred());
         if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         p.forget_typed_secrets();
         for a in acts {
@@ -1562,6 +1565,8 @@ impl Shell {
                     "password" if r.key.starts_with("ai.") => String::new(),
                     "toggle" | "model" => r.on.to_string(),
                     "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
+                    // typed and refused, not the saved value
+                    _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
                     _ => r.text.clone(),
                 }, r.label)).collect::<Vec<_>>().join(" | "),
             "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
@@ -1580,6 +1585,10 @@ impl Shell {
                     _ => return "error not a settable row".into(),
                 };
                 let a = page.apply(idx.unwrap_or(0) as u32, value);
+                if let Some(error) = page.field_error(&r.key).map(str::to_string) {
+                    self.settings_act(cx, a);
+                    return format!("error {error}");
+                }
                 self.settings_act(cx, a);
                 format!("ok {}", self.status)
             }
