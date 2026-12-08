@@ -583,6 +583,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         config::ensure_sync_v2()?;
     }
     let snapshot = local::Snapshot::read(client)?;
+    snapshot.carry_connection_baseline(&mut checkpoint.applied);
     let pending_inbox = handoff
         .as_ref()
         .map_or_else(Vec::new, |handoff| handoff.pending_local(client));
@@ -651,11 +652,13 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
             }
             merged.items = imported.clone().unwrap_or_default();
         }
+        snapshot.reconcile_connections(&mut merged.items);
         for (name, items) in &edits {
             merge_items(merged.items.entry(name.clone()).or_default(), items);
         }
         snapshot.merge_pending_inbox(&pending_inbox, &mut merged.items, &stamp);
         snapshot.compact(&mut merged.items);
+        snapshot.publish_connections(&mut merged.items);
 
         let planned = if keys_allowed {
             plan_keys(
