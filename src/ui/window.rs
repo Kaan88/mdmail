@@ -1700,6 +1700,7 @@ impl Shell {
         self.ai_note_list_policy();
         self.mlist.replace(mail::list_rows());
         self.want_search_snippets();
+        self.sched_list_read();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
         cx.request_redraw_all();
     }
@@ -1710,6 +1711,7 @@ impl Shell {
         if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
         self.mlist.rebuild(mail::list_rows());
         self.want_search_snippets();
+        self.sched_list_read();
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
             if mail::email(&id).is_none() && !self.reading { self.close_reader(cx); }

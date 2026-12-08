@@ -327,7 +327,7 @@ impl Shell {
                 }
                 self.run_undo_op(cx, op);
             }
-            StatusAction::RetryDraftRestore(submission) => self.sched_retry_restore(cx, submission),
+            StatusAction::RetryDraftRestore(submission) | StatusAction::MoveToDrafts(submission) => self.sched_retry_restore(cx, submission),
             StatusAction::Restart => {
                 #[cfg(windows)]
                 if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }

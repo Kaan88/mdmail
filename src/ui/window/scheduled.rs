@@ -19,12 +19,42 @@ pub struct SchedUi {
     /// (row, submission) of a reschedule the server did not answer: its banner waits for the
     /// list to be read again, as a new time may be set already.
     unsure: Option<(String, String)>,
+    /// The client of that reschedule, for the check once the list was read again.
+    unsure_client: Option<Arc<jmap::Client>>,
     /// A cancelled send whose message did not go back to Drafts: the client and submission
     /// its Retry moves it with.
     restore: Option<(Arc<jmap::Client>, String)>,
 }
 
 const NOT_CONNECTED: &str = "That account is not connected right now.";
+
+/// After an unanswered reschedule of `row` (its old submission `old`), what a read of the
+/// Scheduled list tells.
+#[derive(Debug, PartialEq)]
+enum UnsureRead {
+    /// Not the Scheduled list, or it still shows the old submission (a cached page): wait.
+    Wait,
+    /// The row has another submission: the new time was set.
+    Done,
+    /// The row is gone: ask the server whether it has a send for the message.
+    Check,
+}
+
+fn unsure_read(scheduled_open: bool, listed: Option<Option<String>>, old: &str) -> UnsureRead {
+    match listed {
+        _ if !scheduled_open => UnsureRead::Wait,
+        Some(Some(now)) if now != old => UnsureRead::Done,
+        Some(_) => UnsureRead::Wait,
+        None => UnsureRead::Check,
+    }
+}
+
+/// The line when the message of an unanswered reschedule has no send on the server: it is in
+/// Sent, not scheduled, and can go back to Drafts.
+fn unscheduled_status(submission: String) -> Status {
+    Status::error("The new time was not set, and the message is no longer scheduled. It is in Sent for now.")
+        .with_action(StatusAction::MoveToDrafts(submission))
+}
 
 /// What a Retry of the move back to Drafts says, and whether Retry stays: only an answer that
 /// settles it (done, gone, sent, not cancelled) ends it; a timeout or any other failure keeps it.
@@ -203,6 +233,44 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// A list was read: after an unanswered reschedule, the Scheduled list says whether the new
+    /// time was set; when the row is gone, the server is asked whether it still has a send for
+    /// the message, and when it has none, Move to Drafts is offered.
+    pub(super) fn sched_list_read(&mut self) {
+        let Some((row, old)) = self.sched.unsure.clone() else { return };
+        let listed = mail::email(&row).map(|m| m["submissionId"].as_str().map(String::from));
+        match unsure_read(self.open.as_deref() == Some("__scheduled"), listed, &old) {
+            UnsureRead::Wait => {}
+            UnsureRead::Done => { self.sched.unsure = None; self.sched.unsure_client = None; }
+            UnsureRead::Check => {
+                self.sched.unsure = None;
+                let Some(client) = self.sched.unsure_client.take() else { return };
+                if !self.is_live(&client) { return; }
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let res = c.rescheduled_submission(&row, &old);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&client) { return; }
+                        match res {
+                            Ok(Some(_)) => sh.status = Status::success("Checked: the server has a send for the message, so nothing else was changed."),
+                            Ok(None) => {
+                                sh.sched.restore = Some((client, old.clone()));
+                                sh.status = unscheduled_status(old);
+                            }
+                            Err(e) => {
+                                // the next read of the list checks again
+                                sh.sched.unsure = Some((row, old));
+                                sh.sched.unsure_client = Some(client);
+                                sh.status = format!("Could not check the rescheduled message: {e} Refresh to check again.").as_error();
+                            }
+                        }
+                        cx.request_redraw_all();
+                    });
+                });
+            }
+        }
+    }
+
     /// The row left the Scheduled view (cancelled): the reader closes and the lists are read again.
     fn sched_gone(&mut self, cx: &mut Cx<'_, Msg>, row: &str) {
         if self.reader.guard.current() == Some(row) { self.close_reader(cx); }
@@ -234,6 +302,7 @@ impl Shell {
                 if unknown {
                     // nothing more was changed: the row stays, its buttons off until the list says
                     sh.sched.unsure = Some((row, submission));
+                    sh.sched.unsure_client = Some(client.clone());
                 }
                 // the row has a new submission (or is back in Drafts): the list is the server's again
                 else if sh.reader.guard.current() == Some(row.as_str()) { sh.close_reader(cx); }
@@ -308,6 +377,19 @@ mod tests {
         }
         let (keep, status) = restore_retry_answer("sub-9", Ok(()));
         assert!(!keep && status.action().is_none());
+    }
+
+    #[test]
+    fn after_an_unanswered_reschedule_a_gone_row_is_checked_and_can_go_to_drafts() {
+        let old = "sub-1";
+        assert_eq!(unsure_read(true, None, old), UnsureRead::Check, "the row left Scheduled: ask the server");
+        assert_eq!(unsure_read(true, Some(Some("sub-2".into())), old), UnsureRead::Done);
+        assert_eq!(unsure_read(true, Some(Some(old.into())), old), UnsureRead::Wait, "a cached page still shows the old one");
+        assert_eq!(unsure_read(false, None, old), UnsureRead::Wait, "another folder's list says nothing");
+        let status = unscheduled_status(old.into());
+        assert!(status.text().contains("It is in Sent for now."));
+        assert_eq!(status.action(), Some(&StatusAction::MoveToDrafts(old.into())));
+        assert_eq!(status.action().unwrap().label(), "Move to Drafts");
     }
 
     #[test]

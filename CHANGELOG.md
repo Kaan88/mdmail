@@ -17,7 +17,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 - Settings: quitting or leaving while still typing in a field (for example an AI connection's name) asks about the unsaved change instead of losing it.
 - Settings: removing the account you are signed in to asks about unsaved Settings changes before the removal starts, so cancelling the removal keeps them.
 - Settings: a search that moves away from a field you typed in saves that field (or says it was not saved) at once, not at the next click.
-- Scheduled: when the server does not answer a Reschedule, mdmail asks it whether the new time was set before doing anything else, instead of putting the message back at its old time or in Drafts, which could send it twice. If even that check fails, nothing more is changed and the message stays in the list until you refresh.
+- Scheduled: when the server does not answer a Reschedule, mdmail asks it whether the new time was set before doing anything else, instead of putting the message back at its old time or in Drafts, which could send it twice. If even that check fails, nothing more is changed; when the list is read again and the message is no longer scheduled, mdmail checks once more and, if the server has no send for it, offers Move to Drafts (it is in Sent until then).
 - Scheduled: when Cancel send works but the message cannot be moved back to Drafts, mdmail now says the send is cancelled and the message is in Sent for now, with a Retry that moves it, instead of "Could not cancel the send".
 - Mail: a popup or dialog that opens while you drag the message list's or folder list's scrollbar (for example Ctrl+K) now ends the drag, and a held scrollbar track stops paging behind it.
 
