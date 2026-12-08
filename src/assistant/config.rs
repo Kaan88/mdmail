@@ -917,8 +917,10 @@ impl Settings {
         let before_ids: Vec<String> = file.get("assistant").filter(|a| a.is_object())
             .map(|a| Settings::from_value(a, &|_| None).connections.into_iter().filter_map(|c| c.slot()).collect())
             .unwrap_or_default();
-        // the one-time migration: the file has no `connections` array yet
-        let migrating = file.get("assistant").and_then(|a| a.get("connections")).is_none();
+        // the one-time migration: a version 2 object (no `connections` array yet). No object at
+        // all is not one: a device that only receives synced keys has legacy slots to keep.
+        let migrating = file.get("assistant")
+            .is_some_and(|a| a.is_object() && a.get("connections").and_then(Value::as_array).is_none());
         let mut object = file.get("assistant").and_then(Value::as_object).cloned().unwrap_or_default();
         for k in V2_FIELDS { object.remove(k); }
         if let Value::Object(fields) = self.to_value() { object.extend(fields); }
@@ -1081,7 +1083,7 @@ pub(crate) fn ensure_sync_v2() -> Result<(), String> {
     let file = read_file()?;
     let assistant = file.get("assistant").filter(|a| a.is_object());
     let earlier = assistant.is_none() && crate::secrets::exists(OLD_SECRET);
-    let version_2 = assistant.is_some_and(|a| a.get("connections").is_none());
+    let version_2 = assistant.is_some_and(|a| a.get("connections").and_then(Value::as_array).is_none());
     if earlier || version_2 {
         let mut settings = Settings::load_from(&file, &crate::secrets::get);
         settings.save_v2(file)?;
@@ -1805,14 +1807,22 @@ mod tests {
         s.save().unwrap();
         assert!(crate::secrets::get(ANTHROPIC_SECRET).is_some(), "the synced key survives a save");
         assert!(crate::secrets::get(&secret_name("c2")).is_some());
-        // the migration itself still removes a legacy slot nothing uses
+        // a device with no assistant object at all (key sync only) keeps them too
         clean_store();
-        write_file(&json!({"assistant": {"version": 2, "openaiBaseUrl": "https://one.example.test/v1"}})).unwrap();
-        assert!(write_entry(OPENAI_SECRET, "sk-one", "https://one.example.test"));
+        assert!(write_entry(ANTHROPIC_SECRET, "sk-synced-ant", "https://api.anthropic.com"));
         let mut s = Settings::load();
-        s.remove_connection("openai");
+        s.add_named("c3", Kind::OpenAi, CUSTOM).unwrap();
         s.save().unwrap();
-        assert_eq!(crate::secrets::get(OPENAI_SECRET), None);
+        assert!(crate::secrets::get(ANTHROPIC_SECRET).is_some(), "no object yet is not a migration");
+        // the migration itself still removes a legacy slot nothing uses: a version 2 object
+        // with only an Anthropic key (default address and model)
+        clean_store();
+        write_file(&json!({"assistant": {"version": 2}})).unwrap();
+        assert!(write_entry(ANTHROPIC_SECRET, "sk-ant", "https://api.anthropic.com"));
+        let mut s = Settings::load();
+        s.remove_connection("anthropic");
+        s.save().unwrap();
+        assert_eq!(crate::secrets::get(ANTHROPIC_SECRET), None);
         clean_store();
     }
 
