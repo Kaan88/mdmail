@@ -386,6 +386,15 @@ impl Shell {
     /// Whether the Save went through. `show`: a failure brings Settings back (not after a wait,
     /// when the user may have moved on).
     fn settings_saved_state(&mut self, cx: &mut Cx<'_, Msg>, show: bool) -> Option<bool> {
+        let verdict = self.settings_verdict();
+        if verdict == Some(false) && show && self.view != RailItem::Settings { self.set_view(cx, RailItem::Settings); }
+        verdict
+    }
+
+    /// [`settings_saved_state`](Self::settings_saved_state) without the window: Some(true)
+    /// saved, Some(false) something stays unsaved or failed (the status says so), None writes
+    /// are still running.
+    pub(super) fn settings_verdict(&mut self) -> Option<bool> {
         let kept = self.settings_page.as_ref().is_some_and(|p| p.has_unsaved());
         if self.fm.settings_write_failed || kept {
             // the server's own refusal ("Not saved: …") says more than a summary: it stays
@@ -394,7 +403,6 @@ impl Shell {
                 self.status = if kept { "Some settings could not be saved. Your text is still there." }
                     else { "Some settings could not be saved on the server. Check them in Settings." }.as_warning();
             }
-            if show && self.view != RailItem::Settings { self.set_view(cx, RailItem::Settings); }
             return Some(false);
         }
         if self.fm.settings_writes > 0 { return None; }
@@ -407,11 +415,7 @@ impl Shell {
     /// A Settings write ended: when the last one ends, a leave or account change waiting on a
     /// Save goes on (or stays, when something failed).
     pub(super) fn settings_write_done(&mut self, cx: &mut Cx<'_, Msg>, ok: bool) {
-        self.fm.settings_writes = self.fm.settings_writes.saturating_sub(1);
-        if !ok { self.fm.settings_write_failed = true; }
-        if self.fm.settings_writes > 0 { return; }
-        let Some(after) = self.fm.settings_after.take() else { return };
-        let saved = self.settings_saved_state(cx, false) == Some(true);
+        let Some((after, saved)) = self.settings_write_ended(ok) else { return };
         match after {
             super::folder_menu::AfterSave::Leave(then) => {
                 if saved { self.settings_continue(cx, then); }
@@ -420,6 +424,16 @@ impl Shell {
             super::folder_menu::AfterSave::Account => self.editor_save_done(cx, super::folder_menu::EditorKind::Settings, saved),
         }
         cx.request_redraw_all();
+    }
+
+    /// The bookkeeping of [`settings_write_done`](Self::settings_write_done): when the last write
+    /// ended and a leave or account change waits on it, what waited and whether all was saved.
+    pub(super) fn settings_write_ended(&mut self, ok: bool) -> Option<(super::folder_menu::AfterSave, bool)> {
+        self.fm.settings_writes = self.fm.settings_writes.saturating_sub(1);
+        if !ok { self.fm.settings_write_failed = true; }
+        if self.fm.settings_writes > 0 { return None; }
+        let after = self.fm.settings_after.take()?;
+        Some((after, self.settings_verdict() == Some(true)))
     }
 
     fn settings_continue(&mut self, cx: &mut Cx<'_, Msg>, then: SettingsLeave) {
@@ -589,19 +603,8 @@ impl Shell {
         // script, so a later one must not reach the server first
         let parts = sp::server_parts(&tab);
         self.settings_write_started();
-        // the write is counted done when this goes, even if the job panics
-        struct WriteEnds { ok: bool }
-        impl WriteEnds { fn answered(&mut self, ok: bool) { self.ok = ok; } }
-        impl Drop for WriteEnds {
-            fn drop(&mut self) { let ok = self.ok; post::hop(move |sh, cx| sh.settings_write_done(cx, ok)); }
-        }
-        let mut ends = WriteEnds { ok: false };
-        server_queue(Box::new(move || {
-            let r = job(&c, &srv);
-            // what the server has now
-            load_parts(&parts, &c, &srv);
-            // a method on the whole guard: the closure owns it, so it ends with the job
-            ends.answered(r.is_ok());
+        let ends = WriteEnds::reporting(|ok| { post::hop(move |sh, cx| sh.settings_write_done(cx, ok)); });
+        queue_settings_write(job, c.clone(), srv, parts, ends, move |r| {
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { sh.fm.settings_write_failed = true; }
                 if !sh.is_live(&c) {
@@ -630,7 +633,7 @@ impl Shell {
                 }
                 cx.request_redraw_all();
             });
-        }));
+        });
     }
 
     fn settings_act(&mut self, cx: &mut Cx<'_, Msg>, a: Act) {
@@ -1784,6 +1787,35 @@ impl Shell {
     }
 }
 
+/// Reports a Settings write as done when it goes: with the job's own outcome once the job ran
+/// ([`answered`](Self::answered)), as failed when it never finished (a panicking job). The job's
+/// closure owns it, so the report comes after the job and never before.
+pub(super) struct WriteEnds { ok: bool, report: Option<Box<dyn FnOnce(bool) + Send>> }
+
+impl WriteEnds {
+    pub(super) fn reporting(report: impl FnOnce(bool) + Send + 'static) -> WriteEnds { WriteEnds { ok: false, report: Some(Box::new(report)) } }
+    fn answered(&mut self, ok: bool) { self.ok = ok; }
+}
+
+impl Drop for WriteEnds {
+    fn drop(&mut self) { if let Some(report) = self.report.take() { report(self.ok); } }
+}
+
+/// A Settings server write on the write queue: the job, then the page's server `parts` read
+/// again (what the server has now); `then` gets the job's result, and `ends` reports it done.
+pub(super) fn queue_settings_write(
+    job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>,
+    c: Arc<jmap::Client>, srv: crate::server_settings::Shared, parts: Vec<&'static str>, mut ends: WriteEnds,
+    then: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    server_queue(Box::new(move || {
+        let r = job(&c, &srv);
+        load_parts(&parts, &c, &srv);
+        ends.answered(r.is_ok());
+        then(r);
+    }));
+}
+
 /// Runs server writes one at a time, in the order they were made, on one worker.
 /// Reads the server parts of a page one after the other (`server_settings::load` each); the
 /// page's error line is the first part's failure. Answers whether every part was read.
@@ -2024,6 +2056,75 @@ mod tests {
         assert!(!page.dropdown_open());
         assert!(escape_clears_status(&KeyName::Escape, "Saved.", page.dropdown_open()));
     }
+    /// A client of a fake server: Identity/set answers `set`, everything else `{}`.
+    fn identity_server(set: serde_json::Value) -> std::sync::Arc<crate::jmap::Client> {
+        std::sync::Arc::new(crate::jmap::Client::fake("https://mail.example.test", "A",
+            &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"], move |calls| {
+                Ok(calls.as_array().unwrap().iter().map(|c| {
+                    let m = c[0].as_str().unwrap_or("");
+                    serde_json::json!([m, if m == "Identity/set" { set.clone() } else { serde_json::json!({}) }, c[2]])
+                }).collect())
+            }))
+    }
+
+    #[test]
+    fn a_settings_write_is_reported_done_only_after_its_job_with_its_own_result() {
+        use std::time::Duration;
+        for result in [Ok(()), Err("refused".to_string())] {
+            let (gate_tx, gate) = std::sync::mpsc::channel::<()>();
+            let (tx, done) = std::sync::mpsc::channel();
+            let want = result.is_ok();
+            let job: Box<dyn FnOnce(&crate::jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send> =
+                Box::new(move |_, _| { let _ = gate.recv_timeout(Duration::from_secs(5)); result });
+            super::queue_settings_write(job, identity_server(serde_json::json!({})), Default::default(), vec![],
+                super::WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), |_| {});
+            // the job is still running: nothing is reported yet (the guard once went with the queueing)
+            assert!(done.recv_timeout(Duration::from_millis(200)).is_err(), "reported before the job ran");
+            gate_tx.send(()).unwrap();
+            assert_eq!(done.recv_timeout(Duration::from_secs(5)), Ok(want), "the job's own outcome");
+        }
+    }
+
+    #[test]
+    fn the_dialog_s_save_of_an_address_waits_for_the_server_then_goes_on_or_stays() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        for (answer, saved) in [(json!({"updated": {"i2": null}}), true),
+            (json!({"notUpdated": {"i2": {"type": "invalidProperties", "description": "Name too long"}}}), false)] {
+            let client = identity_server(answer);
+            let mut shell = shell_on_the_reply();
+            let srv = shell.srv.clone();
+            srv.lock().unwrap().owner = client.state_key();
+            crate::server_settings::button("server.ident.edit:i2", &srv);
+            crate::server_settings::edit("server.ident.f.name", &json!("Robin (desk)"), &srv);
+            assert!(!shell.settings_may_leave(SettingsLeave::Rail(RailItem::Mail), false), "the typed address asks");
+            // Save: the run reaches the address section and presses its own Save
+            let page = shell.settings_page.as_mut().unwrap();
+            page.begin_save();
+            let Some(Act::Button(key)) = page.save_next_draft() else { panic!("the section's Save") };
+            assert_eq!(key, "server.ident.save");
+            let job = crate::server_settings::button(&key, &srv).expect("the address write");
+            shell.settings_write_started();
+            let page = shell.settings_page.as_mut().unwrap();
+            assert_eq!(page.save_next_draft(), None);
+            page.end_save();
+            assert_eq!(shell.settings_verdict(), None, "it waits for the write");
+            shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
+            // the write, on the queue, against the fake server
+            let (tx, done) = std::sync::mpsc::channel();
+            queue_settings_write(job, client, srv.clone(), vec![], WriteEnds::reporting(move |ok| { let _ = tx.send(ok); }), |_| {});
+            let ok = done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert_eq!(ok, saved);
+            let (after, went) = shell.settings_write_ended(ok).expect("the leave was waiting");
+            assert_eq!(after, AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
+            assert_eq!(went, saved, "goes on only when the server took it");
+            let k = srv.lock().unwrap();
+            if saved { assert!(k.id_form.is_none(), "a saved form closes"); }
+            else { assert!(k.id_form.as_ref().is_some_and(|f| f.error.contains("Name too long")), "the form stays with the server's reason"); }
+        }
+    }
+
     #[test]
     fn the_write_queue_survives_a_panicking_job_and_keeps_its_order() {
         let (tx, rx) = std::sync::mpsc::channel();
