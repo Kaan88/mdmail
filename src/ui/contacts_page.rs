@@ -8,6 +8,7 @@
 
 pub mod editor;
 
+use super::kit;
 use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::icons;
@@ -26,7 +27,6 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::controls::icon_button::IconButton;
 use mdshared_ui::glyph;
 use mdshared_ui::propgrid::{self, PropGrid, Tone};
-use mdshared_ui::pane;
 use mdshared_ui::picture::Picture;
 use mdshared_ui::textfield::{FieldInput, FieldOutcome};
 use mdshared_ui::theme::Palette;
@@ -55,7 +55,7 @@ pub fn initials_of(name: &str) -> String {
 }
 
 /// What the pointer can hit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
     /// One pane wide: back from a contact to the list.
     DetailBack,
@@ -226,6 +226,9 @@ pub struct Page {
     pressed: Option<Hit>,
     hits: Vec<(Hit, Rect)>,
     side_scroll: f32,
+    bars: [super::kit::scroll::Scroll; 3],
+    side_height: f32,
+    list_height: f32,
     list_scroll: f32,
     list_row_h: f32,
     detail_scroll: f32,
@@ -249,7 +252,15 @@ pub struct Page {
     gadd_rect: Rect,
 }
 
+fn control_key(hit: Hit) -> u64 {
+    kit::key(("contacts", hit))
+}
+
 impl Page {
+    fn ix(&self, hit: Hit) -> kit::Ix {
+        kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit))
+    }
+
     /// The three scroll offsets summed: a change of it is new pixels, not a motion.
     pub fn scroll_key(&self) -> f32 { self.side_scroll + self.list_scroll + self.detail_scroll }
 
@@ -260,6 +271,8 @@ impl Page {
             name_edit: None, group_add: FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a contact to the group"), group_add_input: crate::ui::textin::input("mdmail.field.contacts-group-add"), suggest_at: 0,
             note: None, note_retry: false, loading: false, skel: None, busy: None, detail: None, gdata: None, photos: Default::default(), want_photo: None, favs: Default::default(), dupes: vec![], folded: Default::default(),
             saved_reads: Default::default(), hover: None, pressed: None, hits: vec![], side_scroll: 0.0, list_scroll: 0.0, list_row_h: ROW_H, detail_scroll: 0.0,
+            bars: ["contacts-side-bar", "contacts-list-bar", "contacts-detail-bar"].map(super::kit::scroll::Scroll::new),
+            side_height: 0.0, list_height: 0.0,
             side_area: Rect::default(), single: false, detail_open: false, list_area: Rect::default(), detail_area: Rect::default(), detail_h: 0.0, side_at: 0, menu_cmds: vec![], list_sort_hidden: false, detail_hidden: vec![],
             search_rect: Rect::default(), name_rect: Rect::default(), gadd_rect: Rect::default(),
         }
@@ -743,9 +756,10 @@ impl Page {
 
     pub fn press(&mut self, x: f32, y: f32) -> Act {
         let h = self.hit(x, y);
+        self.hover = h;
         self.pressed = h;
         match h {
-            Some(Hit::Retry) => Act::Refetch,
+            Some(Hit::Retry) => Act::Redraw,
             Some(Hit::Search) => { self.kb = Kb::Search; Act::Redraw }
             Some(Hit::NameField) => { self.kb = Kb::Name; Act::Redraw }
             Some(Hit::GroupAdd) => { self.kb = Kb::GroupAdd; Act::Redraw }
@@ -780,6 +794,7 @@ impl Page {
             Hit::Edit => { self.start_edit(); Act::Redraw }
             Hit::More => self.more_menu(rect),
             Hit::Star => self.detail.as_ref().map(|d| Act::Favourite { id: d.id.clone(), on: !d.fav }).unwrap_or(Act::None),
+            Hit::Retry => Act::Refetch,
             Hit::RetryRead => self.retry_saved_read(),
             Hit::CopyLine(i) => self.detail.as_ref().and_then(|d| d.lines.get(i)).map(|l| Act::Copy(l.value.clone())).unwrap_or(Act::None),
             Hit::WriteLine(i) => match self.detail.as_ref().and_then(|d| d.lines.get(i)) {
@@ -821,6 +836,8 @@ impl Page {
         }
     }
 
+    pub(super) fn cancel_press(&mut self) -> bool { self.pressed.take().is_some() }
+
     /// Shift+F10 or the Menu key on the list: the selected contact's menu beside its row, the row
     /// outlined as a right click on it would (`ctxtarget`).
     pub fn context_key(&mut self) -> Act {
@@ -853,6 +870,49 @@ impl Page {
             },
             _ => Act::None,
         }
+    }
+
+    fn scroll_extents(&self) -> [super::kit::scroll::Extent; 3] {
+        use super::kit::scroll::Extent;
+        [
+            Extent::vertical(self.side_area, self.side_height, self.side_scroll),
+            Extent::vertical(self.list_area, self.list_height, self.list_scroll),
+            Extent::vertical(self.detail_area, self.detail_h, self.detail_scroll),
+        ]
+    }
+
+    pub(super) fn scrollbar<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, input: super::kit::scroll::Input<'_>, blocked: bool, obstructed: bool) -> bool {
+        let text_menu = self.text_menu_open();
+        if let Mode::Edit(ed) = &mut self.mode {
+            if blocked || text_menu {
+                ed.bar.block(cx);
+            } else if !obstructed || ed.bar.holding() {
+                let extent = ed.scroll_extent();
+                let out = input.handle(cx, &mut ed.bar, extent, extent.area);
+                if let Some(to) = out.offset { ed.scroll = to as f32; }
+                if out.taken {
+                    if self.hover.take().is_some() { cx.request_redraw(self.detail_area); }
+                    return true;
+                }
+            }
+        }
+        let blocked = blocked || self.popup_open() || text_menu;
+        let extents = self.scroll_extents();
+        let scrolls = [&mut self.side_scroll, &mut self.list_scroll, &mut self.detail_scroll];
+        let held = self.bars.iter().position(|bar| bar.holding());
+        for (i, ((bar, extent), offset)) in self.bars.iter_mut().zip(extents).zip(scrolls).enumerate() {
+            if blocked {
+                bar.block(cx);
+            } else if (!obstructed && held.is_none()) || held == Some(i) {
+                let out = input.handle(cx, bar, extent, extent.area);
+                if let Some(to) = out.offset { *offset = to as f32; }
+                if out.taken {
+                    if self.hover.take().is_some() { cx.request_redraw_all(); }
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
@@ -1096,6 +1156,8 @@ impl Page {
     pub fn draw(&mut self, p: &mut Painter, cols: &Colours, side: Rect, r: Rect, m: &Metrics, focused_main: bool, focused_side: bool) {
         let pal = cols.pal;
         self.hits.clear();
+        self.list_height = 0.0;
+        self.detail_h = 0.0;
         self.detail_hidden.clear();
         self.draw_side(p, &pal, side, m, focused_side);
         p.fill(r, pal.page);
@@ -1126,16 +1188,19 @@ impl Page {
             self.search_rect = Rect::default();
         }
         if let Some(b) = back {
-            button::draw_with_icon(p, &pal, b, Some(icons::CHEV_LEFT), "Contacts", button::Kind::Subtle, self.look(Hit::DetailBack));
+            kit::button(p, &pal, control_key(Hit::DetailBack), b, Some(icons::CHEV_LEFT), "Contacts", button::Kind::Subtle.into(), self.ix(Hit::DetailBack));
             self.hits.push((Hit::DetailBack, b));
             p.fill(Rect::new(r.x, r.y + b.h + 15.0, r.w, 1.0), pal.line);
         }
         self.detail_area = detail;
         if detail.w <= 0.0 {
         } else if let Mode::Edit(ed) = &mut self.mode {
-            ed.draw(p, cols, detail, m, self.hover, &mut self.hits, focused_main);
+            ed.draw(p, cols, detail, m, self.hover, self.pressed, &mut self.hits, focused_main);
         } else {
             self.draw_detail(p, cols, detail, m, focused_main);
+        }
+        for (bar, extent) in self.bars.iter().zip(self.scroll_extents()) {
+            bar.draw(p, &pal, extent, false);
         }
         // the inputs' menus, over everything
         let win = r;
@@ -1144,7 +1209,6 @@ impl Page {
         self.group_add_input.draw_menu(p, &pal, win);
     }
 
-    fn look(&self, h: Hit) -> button::Look { button::Look { hovered: self.hover == Some(h), pressed: self.pressed == Some(h), ..Default::default() } }
 
     fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics, focused: bool) {
         // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
@@ -1153,11 +1217,12 @@ impl Page {
         // New contact (the accent button where Compose stands)
         let w = (10.0 + 16.0 + 6.0 + p.measure(Face::Semibold, button::TEXT, "New contact") + 24.0 + 10.0).round();
         let nb = Rect::new(s.compose.x, s.compose.y, w.min(s.compose.w.max(w)), s.compose.h);
-        button::draw_with_icon(p, pal, nb, Some(icons::PLUS), "New contact", button::Kind::Primary, self.look(Hit::NewContact));
+        kit::button(p, pal, control_key(Hit::NewContact), nb, Some(icons::PLUS), "New contact", button::Kind::Primary.into(), self.ix(Hit::NewContact));
         self.hits.push((Hit::NewContact, nb));
         let area = Rect::new(s.tree.x, s.tree.y, s.tree.w, (side.bottom() - s.tree.y - 8.0).max(0.0));
         self.side_area = area;
         let total: f32 = self.side.iter().map(|e| match e { Side::Head { .. } => 32.0 + 4.0, Side::Sep => 21.0, _ => m.row_pitch }).sum();
+        self.side_height = total;
         self.side_scroll = self.side_scroll.min((total - area.h).max(0.0));
         let clip = p.clip(area);
         let mut y = area.y - self.side_scroll;
@@ -1168,13 +1233,13 @@ impl Page {
                     let b = Rect::new(area.x, y, area.w, 32.0);
                     y += 32.0;
                     if b.bottom() < area.y || b.y > area.bottom() { continue; }
-                    if self.hover == Some(Hit::SideHead(i)) { p.rbox(b, tk::RADIUS_CARD, pal.hover); }
+                    kit::fill(p, control_key(Hit::SideHead(i)), b, tk::RADIUS_CARD, pal.hover, pal.press, self.ix(Hit::SideHead(i)));
                     p.icon(if folded { icons::CHEV_RIGHT } else { icons::DOWN }, 12.0, b.x + 16.0, b.cy(), pal.muted);
                     p.text(Face::Semibold, m.text_secondary, b.x + 30.0, b.cy(), &title, pal.muted, b.w - 70.0);
                     self.hits.push((Hit::SideHead(i), b));
                     if plus {
                         let pb = Rect::new(b.right() - 30.0, b.cy() - 12.0, 24.0, 24.0);
-                        if self.hover == Some(Hit::SidePlus(i)) { p.rbox(pb, tk::RADIUS, pal.hover); }
+                        kit::fill(p, control_key(Hit::SidePlus(i)), pb, tk::RADIUS, pal.hover, pal.press, self.ix(Hit::SidePlus(i)));
                         p.icon(icons::PLUS, 12.0, pb.cx(), pb.cy(), pal.muted);
                         self.hits.push((Hit::SidePlus(i), pb));
                     }
@@ -1189,9 +1254,8 @@ impl Page {
                     y += m.row_pitch;
                     if b.bottom() < area.y || b.y > area.bottom() { continue; }
                     let selected = self.side_selected(i);
-                    let hot = self.hover == Some(Hit::SideRow(i));
                     self.hits.push((Hit::SideRow(i), b));
-                    pane::draw_row_fill(p, pal, b, hot, hot && self.pressed == Some(Hit::SideRow(i)), selected);
+                    kit::row_fill(p, pal, control_key(Hit::SideRow(i)), b, selected, self.ix(Hit::SideRow(i)));
                     if focused && self.side_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
                     p.icon(icon, m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
                     let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 8.0 };
@@ -1218,7 +1282,7 @@ impl Page {
         self.hits.push((Hit::Search, sr));
         for (rect, icon, h) in [(sort, icons::SORT, Hit::SortBtn), (more, icons::MORE, Hit::MoreBtn)] {
             if h == Hit::SortBtn && self.list_sort_hidden { continue; }
-            button::draw_with_icon(p, &pal, rect, Some(icon), "", button::Kind::Subtle, self.look(h));
+            kit::button(p, &pal, control_key(h), rect, Some(icon), "", button::Kind::Subtle.into(), self.ix(h));
             self.hits.push((h, rect));
         }
         let area = Rect::new(r.x, head.bottom(), r.w, (r.h - PANE_HEAD).max(0.0));
@@ -1228,7 +1292,7 @@ impl Page {
             return;
         }
         if let Some(n) = self.note.clone().filter(|_| self.note_retry) {
-            let r = crate::ui::states::load_error(p, &pal, m.text, Rect::new(area.x, area.y + 12.0, area.w, 160.0), &n, self.hover == Some(Hit::Retry));
+            let r = crate::ui::states::load_error(p, &pal, m.text, Rect::new(area.x, area.y + 12.0, area.w, 160.0), &n, control_key(Hit::Retry), self.ix(Hit::Retry));
             self.hits.push((Hit::Retry, r));
             return;
         }
@@ -1237,6 +1301,7 @@ impl Page {
             return;
         }
         let total: f32 = self.ents.iter().map(|e| match e { Ent::Letter(_) => HEAD_H, Ent::Row(_) => self.list_row_h + ROW_GAP }).sum();
+        self.list_height = total;
         self.list_scroll = self.list_scroll.clamp(0.0, (total - area.h).max(0.0));
         let clip = p.clip(area);
         let mut y = area.y - self.list_scroll;
@@ -1253,7 +1318,7 @@ impl Page {
                     let row = &self.rows[i];
                     let selected = self.sel.as_deref() == Some(row.id.as_str()) && self.group.is_none();
                     let hot = self.hover == Some(Hit::ListRow(i));
-                    pane::draw_row_fill(p, &pal, b, hot || self.ctx.as_deref() == Some(row.id.as_str()), hot && self.pressed == Some(Hit::ListRow(i)), selected);
+                    kit::row_fill(p, &pal, kit::key(("contacts-row", &row.id)), b, selected, kit::Ix::of(hot || self.ctx.as_deref() == Some(row.id.as_str()), hot && self.pressed == Some(Hit::ListRow(i))));
                     if selected && focused && self.kb == Kb::List { p.outline(b.inset(1.0), 5.0, pal.accent); }
                     // the row a right-click menu is open for
                     else if self.ctx.as_deref() == Some(row.id.as_str()) { super::ctxtarget::mark(p, &pal, b, 5.0); }
@@ -1297,7 +1362,7 @@ impl Page {
                 if h == Hit::ImportSkip && plan.dupes.is_empty() { continue; }
                 let bw = button::width(p, label, kind);
                 let br = Rect::new(bx, y, bw, tk::BTN_H_SMALL);
-                button::draw(p, &pal, br, label, kind, self.look(h));
+                kit::button(p, &pal, control_key(h), br, None, label, kind.into(), self.ix(h));
                 self.hits.push((h, br));
                 bx = br.right() + 8.0;
             }
@@ -1316,8 +1381,8 @@ impl Page {
             self.hits.push((Hit::NameField, fr));
             let okr = Rect::new(fr.right() + 8.0, fr.y, ok_w, tk::BTN_H);
             let cr = Rect::new(okr.right() + 8.0, okr.y, cn_w, tk::BTN_H);
-            button::draw(p, &pal, okr, "OK", button::Kind::Primary, self.look(Hit::NameOk));
-            button::draw(p, &pal, cr, "Cancel", button::Kind::Secondary, self.look(Hit::NameCancel));
+            kit::button(p, &pal, control_key(Hit::NameOk), okr, None, "OK", button::Kind::Primary.into(), self.ix(Hit::NameOk));
+            kit::button(p, &pal, control_key(Hit::NameCancel), cr, None, "Cancel", button::Kind::Secondary.into(), self.ix(Hit::NameCancel));
             self.hits.push((Hit::NameOk, okr));
             self.hits.push((Hit::NameCancel, cr));
             y += 48.0;
@@ -1334,7 +1399,7 @@ impl Page {
                 y += p.paragraph_height(Face::Ui, text, w, &message) + 12.0;
                 let kind = button::Kind::Secondary;
                 let retry = Rect::new(x, y, button::width(p, "Retry", kind), tk::BTN_H_SMALL);
-                button::draw(p, &pal, retry, "Retry", kind, self.look(Hit::RetryRead));
+                kit::button(p, &pal, control_key(Hit::RetryRead), retry, None, "Retry", kind.into(), self.ix(Hit::RetryRead));
                 self.hits.push((Hit::RetryRead, retry));
                 y += retry.h;
             } else {
@@ -1349,7 +1414,7 @@ impl Page {
             if let Some(phase) = self.skel { skeleton::contact_detail(p, cols, x, y, w, phase); }
         } else {
             if self.rows.is_empty() && self.search.text().is_empty() && self.group.is_none() && contacts::current_filter().is_empty() {
-                let button = crate::ui::states::Extra::Button { icon: icons::PLUS, label: "New contact" };
+                let button = crate::ui::states::Extra::Button { icon: icons::PLUS, label: "New contact", key: kit::key("contacts-empty-new"), ix: self.ix(Hit::NewContact) };
                 if let Some(b) = crate::ui::states::empty(p, &pal, m, r, icons::CONTACTS, None, "No contacts yet", "Add the people you write to.", button) {
                     self.hits.push((Hit::NewContact, b));
                 }
@@ -1389,13 +1454,13 @@ impl Page {
         for ((hit, icon, label, kind), width) in actions[..shown].iter().copied().zip(widths) {
             let tb = Rect::new(x, r.y, width - if hit == Hit::Star { 4.0 } else { 8.0 }, r.h);
             if hit == Hit::Star && favourite { p.rbox(tb, tk::RADIUS_CARD, pal.on); }
-            button::draw_with_icon(p, pal, tb, Some(icon), label, kind, self.look(hit));
+            kit::button(p, pal, control_key(hit), tb, Some(icon), label, kind.into(), self.ix(hit));
             if hit == Hit::Star && favourite { p.icon(icon, 14.0, tb.cx(), tb.cy(), pal.accent); }
             self.hits.push((hit, tb));
             x += width;
         }
         let tb = Rect::new(x, r.y, 28.0, r.h);
-        button::draw_with_icon(p, pal, tb, Some(icons::MORE), "", button::Kind::Subtle, self.look(more));
+        kit::button(p, pal, control_key(more), tb, Some(icons::MORE), "", button::Kind::Subtle.into(), self.ix(more));
         self.hits.push((more, tb));
     }
 
@@ -1585,7 +1650,7 @@ impl Page {
             p.text(Face::Ui, text, av.right() + 10.0, rr.cy() - 8.0, &mem.1, pal.text, rr.w - 120.0);
             p.text(Face::Ui, small, av.right() + 10.0, rr.cy() + 9.0, &mem.2, pal.muted, rr.w - 120.0);
             let xb = Rect::new(rr.right() - 8.0 - 28.0, rr.cy() - 14.0, 28.0, 28.0);
-            button::draw_with_icon(p, &pal, xb, Some(icons::CROSS), "", button::Kind::Subtle, self.look(Hit::GroupRemove(i)));
+            kit::button(p, &pal, control_key(Hit::GroupRemove(i)), xb, Some(icons::CROSS), "", button::Kind::Subtle.into(), self.ix(Hit::GroupRemove(i)));
             self.hits.push((Hit::GroupRemove(i), xb));
         }
         let end = card.bottom() + 12.0;
@@ -1598,7 +1663,8 @@ impl Page {
             p.frame(sr, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
             for (i, (_, name, email, member)) in sug.iter().enumerate() {
                 let rr = Rect::new(sr.x + 4.0, sr.y + 4.0 + i as f32 * 34.0, sr.w - 8.0, 34.0);
-                if i == self.suggest_at.min(sug.len() - 1) || self.hover == Some(Hit::Suggest(i)) { p.rbox(rr, tk::RADIUS, pal.hover); }
+                if i == self.suggest_at.min(sug.len() - 1) { p.rbox(rr, tk::RADIUS, pal.hover); }
+                else { kit::fill(p, control_key(Hit::Suggest(i)), rr, tk::RADIUS, pal.hover, pal.press, self.ix(Hit::Suggest(i))); }
                 let ink = if *member { pal.faint } else { pal.text };
                 mlist::draw_tile(p, cols, Rect::new(rr.x + 8.0, rr.cy() - 10.0, 20.0, 20.0), name, &initials_of(name));
                 p.text(Face::Ui, text, rr.x + 36.0, rr.cy(), name, ink, rr.w - 200.0);
@@ -1622,7 +1688,7 @@ impl Page {
         let all = "Merge all";
         let aw = button::width_with_icon(p, all, button::Kind::Primary);
         let ar = Rect::new(x, y, aw, 28.0);
-        button::draw_with_icon(p, &pal, ar, Some(MERGE), all, button::Kind::Primary, self.look(Hit::DupMergeAll));
+        kit::button(p, &pal, control_key(Hit::DupMergeAll), ar, Some(MERGE), all, button::Kind::Primary.into(), self.ix(Hit::DupMergeAll));
         self.hits.push((Hit::DupMergeAll, ar));
         y += 28.0 + 14.0;
         let rows = contacts_x::dupe_rows(&self.dupes);
@@ -1636,7 +1702,7 @@ impl Page {
                 p.text(Face::Semibold, small, x, y + 11.0, &format!("Group {}", gi + 1), pal.muted, 200.0);
                 let mw = button::width(p, "Merge", button::Kind::Secondary);
                 let mr = Rect::new(x + w - mw, y, mw, 26.0);
-                button::draw(p, &pal, mr, "Merge", button::Kind::Secondary, self.look(Hit::DupMerge(gi as usize)));
+                kit::button(p, &pal, control_key(Hit::DupMerge(gi as usize)), mr, None, "Merge", button::Kind::Secondary.into(), self.ix(Hit::DupMerge(gi as usize)));
                 self.hits.push((Hit::DupMerge(gi as usize), mr));
                 y += 30.0;
             }
@@ -1830,6 +1896,20 @@ mod saved_read_tests {
     }
 
 
+
+    #[test]
+    fn the_contacts_list_scrollbar_tracks_the_drawn_rows() {
+        let mut page = page();
+        let rows = (0..80).map(|i| json!({
+            "id": format!("contact-{i}"), "name": {"full": format!("Contact {i}")}
+        })).collect();
+        contacts::install(vec![], rows);
+        page.refresh();
+        draw(&mut page);
+        let extent = page.scroll_extents()[1];
+        let bottom = kit::scroll::exercise_vertical_bar(&mut page.bars[1], extent);
+        assert!(bottom > f64::from(page.list_area.h));
+    }
 
     /// One pane wide the list fills the view; a click on a contact shows the contact under a Back
     /// button, and Back returns to the list.

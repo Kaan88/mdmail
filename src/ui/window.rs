@@ -23,6 +23,7 @@ mod motion_settings;
 mod preload;
 mod overlays;
 mod reading;
+mod page_scroll;
 mod scheduled;
 mod body_ctx;
 mod searching;
@@ -4665,9 +4666,9 @@ impl Shell {
                 let scoped = parsed.include_trash_and_junk || parsed.mailbox_role.is_some();
                 let (icon, label) = if scoped { (icons::CROSS, "Clear filters") } else { (icons::SEARCH, "Include Spam and Trash") };
                 let hint = if scoped || !self.result_chips().is_empty() { "Try different words or clear your filters." } else { "Try different words or include Spam and Trash." };
-                (icons::SEARCH, "No results", hint.into(), states::Extra::Button { icon, label })
+                (icons::SEARCH, "No results", hint.into(), states::Extra::Button { icon, label, key: kit::key("search-empty"), ix: kit::Ix::REST })
             } else if folder == "Inbox" {
-                let extra = if self.tree.archive_id().is_some() { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive" } } else { states::Extra::None };
+                let extra = if self.tree.archive_id().is_some() { states::Extra::Button { icon: icons::ARCHIVE, label: "Go to Archive", key: kit::key("mail-empty-archive"), ix: kit::Ix::REST } } else { states::Extra::None };
                 (states::CHECK_CIRCLE, "All done", "Nothing left in the Inbox. New mail shows up here.".into(), extra)
             } else {
                 (icons::FOLDER, "Nothing here", format!("{} has no messages.", if folder.is_empty() { "This folder" } else { &folder }), states::Extra::None)
@@ -5053,6 +5054,7 @@ impl App for Shell {
         // the scrollbars of the list and the tree take the pointer before what is under them
         // (not under a dialog or question: the dimmed page takes nothing)
         if !self.modal_open() && !self.cal_modal() && self.scrollbars_event(cx, &event) { self.after(cx); return; }
+        if self.page_scroll(cx, kit::scroll::Input::Event(&event)) { self.after(cx); return; }
         let popup_owns_pointer = popup::event_point(&event, self.pointer)
             .is_some_and(|(x, y)| self.popups().over(x, y));
         if matches!(event, Event::Press { .. } | Event::PressLost { .. } | Event::Focus(false)) ||
@@ -5437,6 +5439,9 @@ impl App for Shell {
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         if self.scrollbars_timer(cx, name) { return; }
+        if name == "centre-bar" { self.centre_bar_timer(cx, name); return; }
+        if name == "files-preview-bar" { self.files_preview_bar_timer(cx, name); return; }
+        if self.page_scroll(cx, kit::scroll::Input::Timer(name)) { self.after(cx); return; }
         if name == super::reader_pane::EDGE_TIMER {
             if self.reader.edge_tick() {
                 cx.request_redraw_all();

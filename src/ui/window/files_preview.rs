@@ -3,11 +3,10 @@
 use super::*;
 use crate::files_view::{self as model, Kind, Shown};
 use crate::ui::webview::{self, FileFailure, LinkAct, MailWeb, Place, WebEvent};
-use mdshared_ui::controls::button;
 use mdshared_ui::gfx::Wrap;
 use mdshared_ui::theme::Palette;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Control { Close, Previous, Next, Download, Details, Fit, ZoomIn, ZoomOut, Rotate, Image(usize) }
 
 #[derive(Default)]
@@ -42,6 +41,8 @@ pub(super) struct FilePreview {
     shot: Option<(u64, std::path::PathBuf, std::sync::mpsc::Sender<String>)>,
     scroll: f32,
     scroll_limit: f32,
+    text_bar: kit::scroll::Scroll,
+    text_extent: Option<kit::scroll::Extent>,
     zoom: f32,
     details: bool,
     hits: Vec<(Control, Rect)>,
@@ -70,6 +71,7 @@ impl FilePreview {
 
     fn draw(&mut self, p: &mut Painter, f: &Frame, pointer: (f32, f32), page: &mut Page, notice_height: f32, pal: &Palette) {
         self.hits.clear();
+        self.text_extent = None;
         let window = Rect::new(0.0, 0.0, f.content.right(), f.content.bottom());
         // the window's title row stays its own (dimmed, not written over): the preview's header
         // starts under it
@@ -119,7 +121,7 @@ impl FilePreview {
             Some(Shown::Text(text, cut)) => {
                 let note = if *cut { model::CUT_NOTE } else if text.is_empty() { "This file is empty." } else { "" };
                 let start = std::time::Instant::now();
-                self.scroll_limit = Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout);
+                self.text_extent = Some(Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout));
                 self.text_draw_us = start.elapsed().as_micros();
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
@@ -134,12 +136,16 @@ impl FilePreview {
                 let text = self.fallback_text.get_or_insert_with(|| model::doc_text(html, head.as_ref()));
                 let error = if cfg!(target_os = "linux") { "WebKitGTK could not display this document." } else { "WebView2 could not display this document." };
                 let note = if *cut { model::CUT_NOTE } else { error };
-                self.scroll_limit = Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout);
+                self.text_extent = Some(Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout));
             }
             Some(Shown::Pdf(_)) => p.text_center(Face::Ui, 14.0, body, if cfg!(target_os = "linux") {
                 "WebKitGTK could not display this PDF. Download it to open it."
             } else { "WebView2 could not display this PDF. Download it to open it." }, pal.text),
             None => p.text_center(Face::Ui, 14.0, body, "Loading preview…", pal.muted),
+        }
+        if let Some(extent) = self.text_extent {
+            self.scroll_limit = (extent.content - extent.view).max(0.0) as f32;
+            self.text_bar.draw(p, pal, extent, false);
         }
         let y = body.cy() - 20.0;
         for (control, next, x, icon) in [
@@ -148,7 +154,9 @@ impl FilePreview {
         ] {
             let rect = Rect::new(x, y, 40.0, 40.0);
             let enabled = self.neighbour(next).is_some();
-            p.frame(rect, 20.0, if enabled && rect.contains(pointer.0, pointer.1) { pal.hover } else { pal.popup }, pal.popup_line);
+            let ix = kit::Ix::of(rect.contains(pointer.0, pointer.1), self.pressed == Some(control)).disabled(!enabled);
+            let bg = kit::tint(kit::key(("file-preview", control)), rect, pal.popup, pal.hover, pal.press, ix);
+            p.frame(rect, rect.h / 2.0, bg, pal.popup_line);
             p.icon(icon, 16.0, rect.cx(), rect.cy(), if enabled { pal.text } else { pal.faint });
             if enabled { self.hits.push((control, rect)); }
         }
@@ -182,7 +190,7 @@ impl FilePreview {
         }
     }
 
-    fn draw_text(p: &mut Painter, pal: &Palette, area: Rect, text: &str, note: &str, scroll: &mut f32, layout: &mut TextLayout) -> f32 {
+    fn draw_text(p: &mut Painter, pal: &Palette, area: Rect, text: &str, note: &str, scroll: &mut f32, layout: &mut TextLayout) -> kit::scroll::Extent {
         let col = area.inset(16.0);
         let view_h = (col.h - if note.is_empty() { 0.0 } else { 26.0 }).max(0.0);
         if layout.width != col.w {
@@ -219,12 +227,12 @@ impl FilePreview {
         }
         p.restore(clip);
         if !note.is_empty() { p.text(Face::Ui, 12.0, col.x, col.bottom() - 8.0, note, pal.muted, col.w); }
-        limit
+        kit::scroll::Extent::vertical(Rect::new(col.x, col.y, col.w, view_h), layout.height, *scroll)
     }
 
     fn button(&mut self, p: &mut Painter, pal: &Palette, id: Control, r: Rect, label: &str, icon: &str, pointer: (f32, f32)) {
-        let look = button::Look { hovered: r.contains(pointer.0, pointer.1), pressed: self.pressed == Some(id), ..Default::default() };
-        button::draw_with_icon(p, pal, r, (!icon.is_empty()).then_some(icon), if icon.is_empty() { label } else { "" }, button::Kind::Subtle, look);
+        let ix = kit::Ix::of(r.contains(pointer.0, pointer.1), self.pressed == Some(id));
+        kit::button(p, pal, kit::key(("file-preview", id)), r, (!icon.is_empty()).then_some(icon), if icon.is_empty() { label } else { "" }, kit::Role::Subtle, ix);
         self.hits.push((id, r));
     }
 }
@@ -259,7 +267,7 @@ impl Shell {
             login, key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
             web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
             fallback_text: None, text_draw_us: 0, shot: None,
-            scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false, hits: vec![], pressed: None,
+            scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false, hits: vec![], pressed: None,
         });
         let kind = match kind {
             Ok(kind) => kind,
@@ -686,7 +694,7 @@ impl Shell {
             order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
             use_web: false, start_web: false, navigation_posted: false, shell_presented: false, web_error: None,
             still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(), fallback_text: None,
-            text_draw_us: 0, shot: None, scroll: 0.0, scroll_limit: 0.0, zoom: 1.0, details: false,
+            text_draw_us: 0, shot: None, scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false,
             hits: vec![], pressed: None,
         });
         std::thread::spawn(move || {
@@ -721,6 +729,12 @@ impl Shell {
             return true;
         }
         let Some(preview) = self.files.preview.as_mut() else { return false };
+        if let Some(mut extent) = preview.text_extent {
+            extent.offset = f64::from(preview.scroll);
+            let out = preview.text_bar.event(cx, extent, event, preview.slot);
+            if let Some(offset) = out.offset { preview.scroll = offset as f32; }
+            if out.taken { return true; }
+        }
         let action = match event {
             Event::Press { x, y, button: Button::Left, .. } => { preview.pressed = preview.at(*x, *y); None }
             Event::Release { x, y, button: Button::Left } => preview.pressed.take().filter(|at| Some(*at) == preview.at(*x, *y)),
@@ -745,6 +759,16 @@ impl Shell {
         if let Some(action) = action { self.files_preview_control(cx, action); }
         cx.request_redraw_all();
         true
+    }
+
+    pub(in crate::ui::window) fn files_preview_bar_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let blocked = self.popups().any() || self.modal_open() || self.view != RailItem::Files;
+        let Some(preview) = self.files.preview.as_mut() else { return };
+        if blocked { preview.text_bar.block(cx); return; }
+        let Some(mut extent) = preview.text_extent else { return };
+        extent.offset = f64::from(preview.scroll);
+        let out = preview.text_bar.timer(cx, extent, name, preview.slot);
+        if let Some(offset) = out.offset { preview.scroll = offset as f32; }
     }
 
     fn files_preview_control(&mut self, cx: &mut Cx<'_, Msg>, action: Control) {

@@ -8,6 +8,7 @@
 //! An occurrence is an [`Occ`]. The page keeps recurrence fields for the scope dialog, and the
 //! glue looks up the full event when the page asks for [`Act::Edit`].
 
+use super::kit;
 use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
 use super::calendar_editor::{self as ced, EdAct, Editor};
@@ -26,7 +27,6 @@ use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::{Item, Lead, MarkedItem, Menu};
 use mdshared_ui::overlay;
 use std::collections::HashMap;
-use mdshared_ui::pane;
 use mdshared_ui::segments;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::textfield::FieldInput;
@@ -207,7 +207,7 @@ pub enum CtxAct {
     SubRemove(String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Hit {
     New, Today, Prev, Next, Seg(usize), More, MiniPrev, MiniNext, MiniDay(NaiveDate),
     Cal(usize), Sec(u8), TaskList(usize),
@@ -371,6 +371,9 @@ pub struct Page {
     /// The sidebar's mini month: its first day (follows the anchor).
     pub mini: NaiveDate,
     scroll: f32,
+    pub(super) bar: crate::ui::kit::scroll::Scroll,
+    scroll_area: Rect,
+    scroll_height: f32,
     scroll_set: bool,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -576,14 +579,22 @@ fn span_mins(o: &Occ) -> (i64, i64) {
     (s, (s + (o.end - o.start).num_minutes()).max(s + 1))
 }
 
+fn control_key(hit: &Hit) -> u64 {
+    kit::key(("calendar", hit))
+}
+
 impl Page {
+    fn ix(&self, hit: &Hit) -> kit::Ix {
+        kit::Ix::of(self.hover.as_ref() == Some(hit), self.pressed.as_ref() == Some(hit))
+    }
+
     pub fn new(today: NaiveDate, now: NaiveDateTime) -> Page {
         let mut task_field = FramedField::new().with_undo().with_icon(icons::PLUS).with_placeholder("Add a task, e.g. \u{201c}Call the venue tomorrow 10:00\u{201d}");
         task_field.set_escape_clears(true);
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, note_retry: false, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
-            mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
+            mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
@@ -771,12 +782,41 @@ impl Page {
         pending
     }
 
+    pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
+        super::kit::scroll::Extent::vertical(self.scroll_area, self.scroll_height, self.scroll)
+    }
+
+    pub(super) fn scroll_to(&mut self, offset: f64) -> Act {
+        let before = self.scroll;
+        self.scroll = offset as f32;
+        self.scroll_set = true;
+        self.hover = None;
+        self.unpeek();
+        let extent = self.scroll_extent();
+        if self.scroll > before && extent.offset >= extent.content - extent.view - 0.5 && self.extend_agenda() {
+            return Act::Range;
+        }
+        Act::Redraw
+    }
+
+    pub(super) fn clear_hover(&mut self) -> bool {
+        let hovered = self.hover.take().is_some();
+        self.unpeek() || hovered
+    }
+
+    fn extend_agenda(&mut self) -> bool {
+        if !self.free_scroll || self.view != View::Agenda || self.agenda_days >= 366 { return false; }
+        self.agenda_days += crate::calendar::AGENDA_DAYS;
+        true
+    }
+
     /// How far the grid or list is scrolled (a scroll cancels a running blend).
     pub fn scroll_key(&self) -> f32 { self.scroll }
 
     /// The grid opens at the top of limited hours, else an hour above Day starts at (07:00 for
     /// the default 08:00, as the mockups); the lists at their top.
     fn scroll_reset(&mut self) {
+        self.bar.cancel();
         self.scroll = match self.view {
             View::Day | View::Week if self.limited() && !self.all_hours => 0.0,
             View::Day | View::Week => (self.day_start - 1).max(0) as f32 * HOUR,
@@ -1376,11 +1416,12 @@ impl Page {
         }
         self.unpeek();
         let h = self.hit(x, y);
+        self.hover = h.clone();
         self.pressed = h.clone();
         self.task_focus = matches!(h, Some(Hit::TaskAdd));
         self.rsvp_focus = matches!(h, Some(Hit::RsvpNote));
         match h {
-            Some(Hit::Retry) => Act::Refresh,
+            Some(Hit::Retry) => Act::Redraw,
             Some(Hit::Resize(id, top)) => {
                 self.sel = Some(id.clone());
                 if clicks >= 2 { self.pressed = None; return Act::Edit(id); }
@@ -1468,6 +1509,7 @@ impl Page {
         let Some(p) = self.pressed.take() else { return Act::None };
         if self.hit(x, y).as_ref() != Some(&p) { return Act::Redraw; }
         match p {
+            Hit::Retry => Act::Refresh,
             Hit::New if self.view == View::Tasks => Act::NewTaskButton,
             Hit::New => {
                 let t = if self.anchor == self.today { (self.now + Duration::hours(1)).date().and_hms_opt((self.now.hour() + 1).min(23), 0, 0).unwrap_or(self.now) } else { self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap() };
@@ -1648,12 +1690,11 @@ impl Page {
         let max = match self.view {
             View::Day | View::Week => { let (h0, h1) = self.grid_hours(); (h1 - h0) as f32 * self.hour_h - self.grid_body.h.max(0.0) }
             View::Agenda => self.agenda_max(),
-            View::Tasks => (self.tasks.len() as f32 * 46.0 + 200.0 - self.content.h).max(0.0),
+            View::Tasks => (self.scroll_height - self.scroll_area.h).max(0.0),
             View::Month => 0.0,
         };
         // the agenda's end: free scrolling reads the next 30 days
-        if self.free_scroll && self.view == View::Agenda && dy > 0.0 && self.scroll >= max.max(0.0) - 0.5 && self.agenda_days < 366 {
-            self.agenda_days += crate::calendar::AGENDA_DAYS;
+        if dy > 0.0 && self.scroll >= max.max(0.0) - 0.5 && self.extend_agenda() {
             return Act::Range;
         }
         let s = (self.scroll + dy).clamp(0.0, max.max(0.0));
@@ -1947,6 +1988,8 @@ impl Page {
         self.agenda_row_scale = m.data_row_scale;
         self.hits.clear();
         self.cols.clear();
+        self.scroll_area = Rect::default();
+        self.scroll_height = 0.0;
         self.win = win;
         self.draw_side(p, pal, side, m);
         p.fill(r, pal.page);
@@ -1964,7 +2007,7 @@ impl Page {
                 if matches!(hit, Hit::PreviewSplit(_)) && !split.can_finish { continue; }
                 let width = overlay::dialog_button_w(p, label);
                 let button = Rect::new(right - width, notice.bottom() - 7.0 - tk::BTN_H_SMALL, width, tk::BTN_H_SMALL);
-                overlay::draw_dialog_button(p, pal, button, label, false, self.hover.as_ref() == Some(&hit), self.pressed.as_ref() == Some(&hit));
+                kit::animate(p, control_key(&hit), button, self.ix(&hit), |p, h, pr| overlay::draw_dialog_button(p, pal, button, label, false, h, pr));
                 self.hits.push((hit, button));
                 right = button.x - 8.0;
             }
@@ -1981,7 +2024,7 @@ impl Page {
             p.restore(clip);
         } else if let Some(n) = self.note.clone() {
             if self.note_retry {
-                let r = crate::ui::states::load_error(p, pal, m.text, body, &n, self.hover == Some(Hit::Retry));
+                let r = crate::ui::states::load_error(p, pal, m.text, body, &n, control_key(&Hit::Retry), self.ix(&Hit::Retry));
                 self.hits.push((Hit::Retry, r));
             } else {
                 p.text_center(Face::Ui, m.text, Rect::new(body.x, body.y, body.w, body.h.min(160.0)), &n, pal.muted);
@@ -2005,6 +2048,7 @@ impl Page {
             }
             p.restore(clip);
         }
+        self.bar.draw(p, pal, self.scroll_extent(), false);
         if let Some(b) = &self.busy {
             let w = (p.measure(Face::Ui, m.text_small, b) + 28.0).min(r.w - 24.0);
             let br = Rect::new((r.cx() - w / 2.0).round(), r.bottom() - 46.0, w, tk::BTN_H_SMALL);
@@ -2063,10 +2107,8 @@ impl Page {
     }
 
     fn icon_btn(&mut self, p: &mut Painter, pal: &Palette, r: Rect, icon: &str, hit: Hit, on: bool) {
-        let hot = self.hover.as_ref() == Some(&hit);
-        let look = button::Look { hovered: hot, pressed: self.pressed.as_ref() == Some(&hit), ..Default::default() };
-        if on { p.rbox(r, tk::RADIUS, if hot { mix(pal.on, pal.text, 0.06) } else { pal.on }); }
-        button::draw_with_icon(p, pal, r, Some(icon), "", button::Kind::Subtle, if on { button::Look::default() } else { look });
+        if on { p.rbox(r, tk::RADIUS, pal.on); }
+        kit::button(p, pal, control_key(&hit), r, Some(icon), "", kit::Role::Subtle, self.ix(&hit));
         self.hits.push((hit, r));
     }
 
@@ -2087,7 +2129,7 @@ impl Page {
         if show_views {
             let seg = Rect::new(end - sw, cy - 14.0, sw, tk::BTN_H_SMALL);
             let hover = match self.hover { Some(Hit::Seg(i)) => Some(i), _ => None };
-            let rects = segments::draw_selector(p, pal, seg, labels, Some(self.view as usize), hover);
+            let rects = kit::segments(p, pal, kit::key("calendar-views"), seg, labels, Some(self.view as usize), hover);
             for (i, rr) in rects.into_iter().enumerate() { self.hits.push((Hit::Seg(i), rr)); }
             end = seg.x;
         }
@@ -2103,7 +2145,7 @@ impl Page {
             let shown = super::layout::toolbar_prefix(end - x - 96.0, &[36.0, 36.0, today_w + 8.0], 0.0, false);
             if shown == 3 {
                 let today = Rect::new(x, cy - 14.0, today_w, tk::BTN_H_SMALL);
-                button::draw(p, pal, today, "Today", button::Kind::Secondary, button::Look { hovered: self.hover == Some(Hit::Today), pressed: self.pressed == Some(Hit::Today), ..Default::default() });
+                kit::button(p, pal, control_key(&Hit::Today), today, None, "Today", kit::Role::Secondary, self.ix(&Hit::Today));
                 self.hits.push((Hit::Today, today));
                 x = today.right() + 8.0;
             }
@@ -2145,7 +2187,7 @@ impl Page {
         p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         for (i, (label, _)) in menu.items.iter().enumerate() {
             let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 32.0, r.w - 8.0, 32.0);
-            if menu.at == i || self.hover == Some(Hit::Menu(i)) { p.rbox(row, tk::RADIUS, pal.hover); }
+            kit::fill(p, control_key(&Hit::Menu(i)), row, tk::RADIUS, pal.hover, pal.press, kit::Ix { hovered: menu.at == i || self.hover == Some(Hit::Menu(i)), ..self.ix(&Hit::Menu(i)) });
             p.text(Face::Ui, tk::TEXT_MENU, row.x + 12.0, row.cy(), label, pal.text, row.w - 24.0);
             self.hits.push((Hit::Menu(i), row));
         }
@@ -2211,7 +2253,7 @@ impl Page {
         let label = if self.view == View::Tasks { "New task" } else { "New event" };
         let bw = button::width_with_icon(p, label, button::Kind::Primary) + 10.0;
         let nb = Rect::new(s.compose.x, s.compose.y, bw.max(s.compose.w.min(bw)), s.compose.h);
-        button::draw_with_icon(p, pal, nb, Some(icons::PLUS), label, button::Kind::Primary, button::Look { hovered: self.hover == Some(Hit::New), pressed: self.pressed == Some(Hit::New), ..Default::default() });
+        kit::button(p, pal, control_key(&Hit::New), nb, Some(icons::PLUS), label, kit::Role::Primary, self.ix(&Hit::New));
         self.hits.push((Hit::New, nb));
         let area = s.tree;
         let clip = p.clip(Rect::new(side.x, nb.bottom(), side.w, side.bottom() - nb.bottom()));
@@ -2253,8 +2295,7 @@ impl Page {
             let today = d == self.today;
             // the days on screen (the Week view's hidden days are not)
             let in_range = self.view != View::Month && self.view != View::Tasks && d >= rf && d < rt && (self.view != View::Week || week_shows.contains(&d)) || (self.view == View::Month && d == self.anchor);
-            let hot = self.hover == Some(Hit::MiniDay(d));
-            if today { p.rbox(cell, tk::RADIUS_PILL, pal.accent); } else if in_range { p.rbox(cell, tk::RADIUS_PILL, pal.on); } else if hot { p.rbox(cell, tk::RADIUS_PILL, pal.hover); }
+            if today { p.rbox(cell, tk::RADIUS_PILL, pal.accent); } else if in_range { p.rbox(cell, tk::RADIUS_PILL, pal.on); } else { kit::fill(p, control_key(&Hit::MiniDay(d)), cell, tk::RADIUS_PILL, pal.hover, pal.press, self.ix(&Hit::MiniDay(d))); }
             let ink = if today { pal.on_accent } else if out { pal.faint } else { pal.text };
             p.text_center(if today { Face::Semibold } else { Face::Ui }, m.text_small, cell, &d.day().to_string(), ink);
             self.hits.push((Hit::MiniDay(d), cell));
@@ -2267,7 +2308,7 @@ impl Page {
             // the lists the tasks live in, with what is open in each
             let hr = Rect::new(area.x, y, area.w, 32.0);
             let open = self.sections_open[3];
-            if self.hover == Some(Hit::Sec(3)) { p.rbox(hr, tk::RADIUS_CARD, pal.hover); }
+            kit::fill(p, control_key(&Hit::Sec(3)), hr, tk::RADIUS_CARD, pal.hover, pal.press, self.ix(&Hit::Sec(3)));
             p.icon(if open { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, hr.x + 16.0, hr.cy(), pal.muted);
             p.text(Face::Ui, m.text, hr.x + 32.0, hr.cy(), "Task lists", pal.text, hr.w - 48.0);
             self.hits.push((Hit::Sec(3), hr));
@@ -2279,8 +2320,7 @@ impl Page {
                     if row.bottom() > side.bottom() { break; }
                     let (id, name, _color, n) = self.task_lists[i].clone();
                     let on = self.task_list.as_deref() == Some(id.as_str());
-                    let hot = self.hover == Some(Hit::TaskList(i));
-                    pane::draw_row_fill(p, pal, row, hot, hot && self.pressed == Some(Hit::TaskList(i)), on);
+                    kit::row_fill(p, pal, control_key(&Hit::TaskList(i)), row, on, self.ix(&Hit::TaskList(i)));
                     p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 20.0, row.cy(), if on { pal.accent } else { pal.muted });
                     let cw = if n > 0 { p.measure(Face::Ui, m.text_small, &n.to_string()) + 8.0 } else { 0.0 };
                     p.text(Face::Ui, m.text, row.x + 36.0, row.cy() - 1.0, &name, pal.text, row.w - 36.0 - cw - 16.0);
@@ -2297,7 +2337,7 @@ impl Page {
             if members.is_empty() { continue; }
             let hr = Rect::new(area.x, y, area.w, 32.0);
             let open = self.sections_open[gi];
-            if self.hover == Some(Hit::Sec(gi as u8)) { p.rbox(hr, tk::RADIUS_CARD, pal.hover); }
+            kit::fill(p, control_key(&Hit::Sec(gi as u8)), hr, tk::RADIUS_CARD, pal.hover, pal.press, self.ix(&Hit::Sec(gi as u8)));
             p.icon(if open { icons::DOWN } else { icons::CHEV_RIGHT }, 12.0, hr.x + 16.0, hr.cy(), pal.muted);
             p.text(Face::Ui, m.text, hr.x + 32.0, hr.cy(), title, pal.text, hr.w - 48.0);
             self.hits.push((Hit::Sec(gi as u8), hr));
@@ -2308,8 +2348,7 @@ impl Page {
                 y += m.row_pitch;
                 if row.bottom() > side.bottom() { break; }
                 let c = self.cals[i].clone();
-                let hot = self.hover == Some(Hit::Cal(i));
-                pane::draw_row_fill(p, pal, row, hot, hot && self.pressed == Some(Hit::Cal(i)), false);
+                kit::row_fill(p, pal, control_key(&Hit::Cal(i)), row, false, self.ix(&Hit::Cal(i)));
                 let tick = Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0);
                 if c.shown { p.rbox(tick, tk::RADIUS_SM, c.color); p.icon(icons::CHECK, 12.0, tick.cx(), tick.cy(), on_color(c.color)); } else { p.frame(tick, tk::RADIUS_SM, pal.field, c.color); }
                 p.text(Face::Ui, m.text, tick.right() + 8.0, row.cy() - 1.0, &c.name, pal.text, row.right() - tick.right() - 16.0);
@@ -2365,7 +2404,7 @@ impl Page {
             let w = if label.is_empty() { 22.0 } else { p.measure(Face::Semibold, tk::TEXT_TINY, &label) + 24.0 };
             let r = Rect::new(ad.x + GUTTER - 6.0 - w, ad.bottom() - 26.0, w, 20.0);
             let hot = self.hover == Some(Hit::AllDayToggle);
-            if hot { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+            kit::fill(p, control_key(&Hit::AllDayToggle), r, tk::RADIUS_SM, pal.hover, pal.press, self.ix(&Hit::AllDayToggle));
             let ink = if hot { pal.text } else { pal.muted };
             if !label.is_empty() { p.text(Face::Semibold, tk::TEXT_TINY, r.x + 5.0, r.cy(), &label, ink, r.w); }
             p.icon(if self.allday_open { icons::UP } else { icons::DOWN }, 11.0, r.right() - 10.0, r.cy(), ink);
@@ -2387,7 +2426,7 @@ impl Page {
             let more = lay.more.get(i).copied().unwrap_or(0);
             if more > 0 {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
-                if self.hover == Some(Hit::AllDayMore(*d)) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+                kit::fill(p, control_key(&Hit::AllDayMore(*d)), r, tk::RADIUS_SM, pal.hover, pal.press, self.ix(&Hit::AllDayMore(*d)));
                 p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 6.0, r.cy(), &crate::allday::more_label(more), pal.muted, r.w - 8.0);
                 self.hits.push((Hit::AllDayMore(*d), r));
             }
@@ -2401,12 +2440,14 @@ impl Page {
         let (pad_t, pad_b) = (strip(true), strip(false));
         let grid = Rect::new(outer.x, outer.y + pad_t, outer.w, (outer.h - pad_t - pad_b).max(0.0));
         self.grid_body = grid;
+        self.scroll_area = grid;
         self.grid_top = outer.y;
         let (h0, h1) = self.grid_hours();
         let hh = fill_hour(HOUR, grid.h, h1 - h0);
         self.hour_h = hh;
         let (m0, m1) = (h0 as i64 * 60, h1 as i64 * 60);
-        let max = ((h1 - h0) as f32 * hh - grid.h).max(0.0);
+        self.scroll_height = (h1 - h0) as f32 * hh;
+        let max = (self.scroll_height - grid.h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
         let scroll = self.scroll;
         let y_at = |mins: i64| grid.y + (mins - m0) as f32 / 60.0 * hh - scroll;
@@ -2480,7 +2521,9 @@ impl Page {
                 let y = if before { outer.y + (MARK_H - 18.0) / 2.0 } else { grid.bottom() + (MARK_H - 18.0) / 2.0 };
                 let r = Rect::new((col.cx() - w / 2.0).round(), y, w, 18.0);
                 let hot = self.hover == Some(Hit::Hidden(*d, before));
-                p.rbox(r, tk::RADIUS_TILE, if hot { pal.hover } else { mix(pal.page, pal.text, 0.08) });
+                let hit = Hit::Hidden(*d, before);
+                let bg = kit::tint(control_key(&hit), r, mix(pal.page, pal.text, 0.08), pal.hover, pal.press, self.ix(&hit));
+                p.rbox(r, tk::RADIUS_TILE, bg);
                 p.icon(if before { icons::UP } else { icons::DOWN }, 12.0, r.x + 12.0, r.cy(), if hot { pal.text } else { pal.muted });
                 p.text(Face::Semibold, tk::TEXT_TINY, r.x + 20.0, r.cy(), &label, if hot { pal.text } else { pal.muted }, r.right() - r.x - 22.0);
                 self.hits.push((Hit::Hidden(*d, before), r));
@@ -2540,6 +2583,9 @@ impl Page {
         let ctx = self.ctx_target(&o.id);
         let dragging = self.drag.as_ref().is_some_and(|d| d.moved && d.id == o.id);
         let (bg, ink) = self.event_ink(pal, c);
+        let event = Hit::Event(o.id.clone());
+        let hot = matches!(&self.hover, Some(Hit::Event(id) | Hit::Resize(id, _)) if id == &o.id);
+        let bg = kit::tint(kit::key(("calendar-block", &o.id, r.x.to_bits())), r, bg, mix(bg, pal.text, 0.06), mix(bg, pal.text, 0.12), kit::Ix::of(hot, self.pressed.as_ref() == Some(&event)));
         if sel { crate::ui::elevation::mid(p, r, 4.0, pal.dark); }
         p.rbox(r, tk::RADIUS_SM, if dragging { mix(pal.page, c, 0.06) } else { bg });
         if self.tinted {
@@ -2590,7 +2636,7 @@ impl Page {
         if style != 0 {
             // no fill: the hover's, the selection's ring
             if sel { p.frame(r, tk::RADIUS_SM, pal.page, c); }
-            else if self.hover == Some(Hit::Event(o.id.clone())) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+            else { kit::fill(p, kit::key(("calendar-chip", &o.id, r.x.to_bits(), r.y.to_bits())), r, tk::RADIUS_SM, pal.hover, pal.press, self.ix(&Hit::Event(o.id.clone()))); }
             let mut x = r.x + 6.0;
             if style == 2 { p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c); x += 13.0; }
             // the time where there is room for it (Bulwark @min-[5.5rem])
@@ -2762,7 +2808,7 @@ impl Page {
             if day.len() > k {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, 16.0);
                 let more = format!("{} more", day.len() - k);
-                if self.hover == Some(Hit::More1(d)) { p.rbox(r, tk::RADIUS_SM, pal.hover); }
+                kit::fill(p, control_key(&Hit::More1(d)), r, tk::RADIUS_SM, pal.hover, pal.press, self.ix(&Hit::More1(d)));
                 p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 6.0, r.cy(), &more, pal.muted, r.w - 8.0);
                 self.hits.push((Hit::More1(d), r));
             }
@@ -2785,7 +2831,9 @@ impl Page {
     fn draw_agenda(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
         let w = body.w.min(860.0);
         let area = Rect::new(body.x, body.y, w, body.h);
-        self.scroll = self.scroll.clamp(0.0, self.agenda_max());
+        self.scroll_area = area;
+        self.scroll_height = self.agenda_height() + 8.0;
+        self.scroll = self.scroll.clamp(0.0, (self.scroll_height - area.h).max(0.0));
         if self.agenda.is_empty() {
             let t = format!("Nothing planned in the next {} days.", self.agenda_days);
             p.text_center(Face::Ui, m.text, Rect::new(area.x, area.y, area.w, 120.0), &t, pal.muted);
@@ -2808,8 +2856,9 @@ impl Page {
             y += 54.0 * scale;
             if row.bottom() < area.y || row.y > area.bottom() { continue; }
             let sel = self.sel.as_deref() == Some(r.id.as_str());
-            let hot = self.hover == Some(Hit::Row(r.id.clone()));
-            if sel { p.rbox(row, tk::RADIUS, pal.on); } else if hot { p.rbox(row, tk::RADIUS, pal.hover); }
+            let hit = Hit::Row(r.id.clone());
+            if sel { p.rbox(row, tk::RADIUS, pal.on); }
+            else { kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit)); }
             if self.ctx_target(&r.id) { super::ctxtarget::mark(p, pal, row, tk::RADIUS); }
             p.text(Face::Ui, m.text_small, row.x + 12.0, row.y + 16.0 * scale, &r.time, pal.muted, 92.0);
             let c = self.occ(&r.id).and_then(|o| self.ev_colors.get(&o.base)).copied().unwrap_or([r.color.red(), r.color.green(), r.color.blue()]);
@@ -2840,6 +2889,10 @@ impl Page {
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
         let tone_of = |t: &TaskItem| if t.done { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
         let titles = ["Overdue", "Today", "Later", "Done"];
+        let groups = (0..titles.len()).filter(|&i| self.tasks.iter().any(|t| tone_of(t) == i)).count();
+        self.scroll_area = list;
+        self.scroll_height = groups as f32 * 32.0 + self.tasks.len() as f32 * 46.0;
+        self.scroll = self.scroll.clamp(0.0, (self.scroll_height - list.h).max(0.0));
         let mut y = list.y - self.scroll;
         let clip = p.clip(list);
         let mut any = false;
@@ -2854,8 +2907,8 @@ impl Page {
                 let row = Rect::new(list.x + 8.0, y, list.w - 16.0, 44.0);
                 y += 46.0;
                 if row.bottom() < list.y || row.y > list.bottom() { continue; }
-                let hot = self.hover == Some(Hit::TaskRow(t.id.clone()));
-                if hot { p.rbox(row, tk::RADIUS, pal.hover); }
+                let hit = Hit::TaskRow(t.id.clone());
+                kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
                 let rad = Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0);
                 let edge = if t.done { pal.accent } else { mix(pal.line, pal.text, 0.35) };
                 if t.done { p.rbox(rad, tk::RADIUS_POPUP, pal.accent); p.icon(icons::CHECK, 11.0, rad.cx(), rad.cy(), pal.on_accent); } else { p.frame(rad, tk::RADIUS_POPUP, pal.field, edge); }
@@ -2965,8 +3018,7 @@ impl Page {
         for (i, (label, status)) in ANSWERS.iter().enumerate() {
             let b = Rect::new(r.x + 16.0 + i as f32 * (bw + gap), y, bw, 30.0);
             let on = *status == st;
-            let look = button::Look { hovered: self.hover == Some(Hit::Rsvp(i)), pressed: self.pressed == Some(Hit::Rsvp(i)), ..Default::default() };
-            button::draw(p, pal, b, label, if on { button::Kind::Primary } else { button::Kind::Secondary }, look);
+            kit::button(p, pal, control_key(&Hit::Rsvp(i)), b, None, label, if on { kit::Role::Primary } else { kit::Role::Secondary }, self.ix(&Hit::Rsvp(i)));
             self.hits.push((Hit::Rsvp(i), b));
         }
         y += 30.0 + 10.0;
@@ -4224,6 +4276,32 @@ mod tests {
         drawn(&mut p);
         assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::Hidden(..))));
         assert_eq!(p.rect_of_event("first").unwrap().y.round(), p.grid_body.y.round() + 0.0);
+    }
+
+    #[test]
+    fn the_agenda_thumb_loads_more_dates_when_dragged_to_the_end() {
+        let mut page = page();
+        page.apply_prefs(&prefs(), false);
+        page.set_view(View::Agenda);
+        page.agenda = agenda_rows(20);
+        drawn(&mut page);
+        let extent = page.scroll_extent();
+        let bottom = kit::scroll::exercise_vertical_bar(&mut page.bar, extent);
+        let days = page.agenda_days;
+        assert!(matches!(page.scroll_to(bottom), Act::Range));
+        assert_eq!(page.agenda_days, days + crate::calendar::AGENDA_DAYS);
+        assert!(matches!(page.scroll_to(bottom), Act::Redraw));
+    }
+
+    #[test]
+    fn the_week_grid_has_a_draggable_bar() {
+        let mut page = page();
+        page.set_view(View::Week);
+        drawn(&mut page);
+        let extent = page.scroll_extent();
+        let bottom = kit::scroll::exercise_vertical_bar(&mut page.bar, extent);
+        assert!(matches!(page.scroll_to(bottom), Act::Redraw));
+        assert_eq!(f64::from(page.scroll), bottom);
     }
 
     fn agenda_rows(days: usize) -> Vec<AgendaRow> {

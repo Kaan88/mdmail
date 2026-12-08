@@ -265,6 +265,10 @@ impl Shell {
                 page.context(x, y)
             }
             Event::Press { x, y, .. } if area.contains(x, y) => return true,
+            Event::PressLost { .. } | Event::Focus(false) => {
+                if page.cancel_press() { cx.request_redraw_all(); }
+                return false;
+            }
             Event::Release { x, y, button: Button::Left } => {
                 let a = page.release(x, y);
                 if a == Act::None && !area.contains(x, y) { return false; }

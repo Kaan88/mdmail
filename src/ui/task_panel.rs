@@ -50,7 +50,7 @@ pub enum TAct {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PFoc { None, Title, Due, DueTime, Step, Notes, RetryNotes }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Step(usize), StepRemove(usize), AddStep, StepField, Notes, RetryNotes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +91,7 @@ pub struct TaskPanel {
     body: Rect,
     due_r: Rect,
     scroll: f32,
+    pub(super) bar: super::kit::scroll::Scroll,
     content_h: f32,
     today: NaiveDate,
     first_weekday: u8,
@@ -122,7 +123,7 @@ impl TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
             repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
-            scroll: 0.0, content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
+            scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
     }
 
@@ -131,6 +132,10 @@ impl TaskPanel {
     /// The state last written.
     pub fn written(&self) -> &TaskForm { &self.base }
     pub fn set_locked(&mut self, on: bool) { self.locked = on; }
+    pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
+        super::kit::scroll::Extent::vertical(self.body, self.content_h, self.scroll)
+    }
+
     pub fn scroll_pos(&self) -> f32 { self.scroll }
     pub fn set_scroll(&mut self, s: f32) { self.scroll = s; }
     /// The panel has the keyboard or a popup open: keys are its.
@@ -475,7 +480,8 @@ impl TaskPanel {
     }
 
     fn icon_btn(&mut self, p: &mut Painter, pal: &Palette, r: Rect, icon: &str, hit: PHit) {
-        if self.hover.as_ref() == Some(&hit) { p.rbox(r, 6.0, pal.hover); }
+        let ix = super::kit::Ix::of(self.hover.as_ref() == Some(&hit), self.pressed.as_ref() == Some(&hit));
+        super::kit::fill(p, super::kit::key(("task-panel", &hit)), r, super::tokens::RADIUS_CARD, pal.hover, pal.press, ix);
         p.icon(icon, 14.0, r.cx(), r.cy(), pal.muted);
         self.hits.push((hit, r));
     }
@@ -558,7 +564,8 @@ impl TaskPanel {
             let (t, d) = self.steps[i].clone();
             let row = Rect::new(x0 - 4.0, y, iw + 8.0, 30.0);
             let hot = matches!(self.hover, Some(PHit::Step(j) | PHit::StepRemove(j)) if j == i);
-            if hot { p.rbox(row, 5.0, pal.hover); }
+            super::kit::fill(p, super::kit::key(("task-step", i)), row, super::tokens::RADIUS_CARD, pal.hover, pal.press,
+                super::kit::Ix::of(hot, matches!(self.pressed, Some(PHit::Step(j) | PHit::StepRemove(j)) if j == i)));
             let tick = Rect::new(row.x + 8.0, row.cy() - 8.0, 16.0, 16.0);
             if d { p.rbox(tick, 4.0, pal.accent); p.icon(icons::CHECK, 12.0, tick.cx(), tick.cy(), pal.on_accent); } else { p.frame(tick, 4.0, pal.field, mix(pal.line, pal.text, 0.4)); }
             let xr = Rect::new(row.right() - 28.0, row.y + 1.0, 28.0, 28.0);
@@ -606,6 +613,7 @@ impl TaskPanel {
         self.content_h = y + self.scroll - top;
         self.scroll = self.scroll.clamp(0.0, (self.content_h - self.body.h).max(0.0));
         p.restore(clip);
+        self.bar.draw(p, pal, self.scroll_extent(), false);
         // popups last, over everything
         if self.due.is_open() {
             let td = date_of(today);
