@@ -3348,3 +3348,26 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   Windows selection pair for one draw and skips the native color query in normal contrast.
 - Fetched and merged origin/main at 86ad5e13, which was already included. The full 2,364-test
   suite, warning-free release, parity check, and 26 probes across 12 private-desktop screens passed.
+
+## ai-key-sync — AI keys and device sync review fixes (R3, R9, R10; R11 designed only)
+
+- R3: `save_v2` deleted the legacy `ai-openai-key` / `ai-anthropic-key` slots on every save. It now
+  does so only in the one-time migration (the file has no `connections` array yet). A key that
+  arrived by key sync while Assistant sync is paused here is no longer deleted by an AI save, so
+  key sync no longer spreads the deletion.
+- R9: the device-sync `Status` has `keys_ready` (the last sync opened or created the key envelope,
+  with no key error). An `ai.c.<id>.key` row is "Synced" only when key sync is on, not paused for
+  keys, and `keys_ready`; otherwise "This device". Other AI rows follow the Assistant section.
+- R10: `ai_dirty` still ignores the key binding's origin and slot, but now keeps whether the key
+  was typed (`Entered`), so typing the same key again to re-bind it to its address is an edit.
+- R11 (not built; the sync format would change). `connections` is one `Shape::Value` record, so
+  per-connection merging needs the per-item `Set` machinery. Design: add a block
+  `assistant/connectionItems`, a `Set` keyed by connection id (the item id is already
+  `digest(id)`), with `Record` tombstones for removed connections; keep writing the whole
+  `assistant/connections` array unchanged for older builds. A new build reads the item block; when
+  the old block's record is newer than every item record it treats that as a whole-array edit by an
+  older build and diffs it into per-item records. First contact seeds the items from the array.
+  `apply`/`apply_sync_settings` need a list-valued assistant field applied by id (not a before/after
+  whole-value compare), and `key_slot_set` must treat a tombstoned id as removed. Mixed versions:
+  an older build ignores the new block (unknown blocks are kept in the document) and goes on
+  syncing the array as today, so nothing is lost or corrupted, but its edits conflict as before.
