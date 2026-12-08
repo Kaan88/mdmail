@@ -1700,6 +1700,7 @@ impl Shell {
         self.ai_note_list_policy();
         self.mlist.replace(mail::list_rows());
         self.want_search_snippets();
+        self.sched_list_read();
         if let Some(id) = self.desk.open_when_listed.take() { self.show_message(cx, &id); }
         cx.request_redraw_all();
     }
@@ -1710,6 +1711,7 @@ impl Shell {
         if self.tab != Tab::All { if let Some(id) = self.reader.guard.current() { mail::keep_listed(id); } }
         self.mlist.rebuild(mail::list_rows());
         self.want_search_snippets();
+        self.sched_list_read();
         // the open message left the list (moved, deleted elsewhere): the reader closes
         if let Some(id) = self.reader.guard.current().map(String::from) {
             if mail::email(&id).is_none() && !self.reading { self.close_reader(cx); }
@@ -2626,11 +2628,32 @@ impl Shell {
         kit::scroll::Extent { area: Rect::new(area.right() + 1.0, area.y, 6.0, area.h), content: f64::from(content), view: f64::from(area.h), offset: f64::from(self.tree_scroll) }
     }
 
+    /// A popup, a modal or the sign-in owns the pointer: the list's and the tree's bars let go of
+    /// a held thumb or track (Ctrl+K in the middle of a drag). None when they are free; else
+    /// whether one was held.
+    fn scrollbars_blocked(&mut self) -> Option<bool> {
+        if !(self.signed_out() || self.popups().any() || self.modal_open() || self.cal_modal()) { return None; }
+        let held = self.mlist.bar.holding() || self.tree_bar.holding();
+        self.mlist.bar.cancel();
+        self.tree_bar.cancel();
+        Some(held)
+    }
+
+    /// [`Self::scrollbars_blocked`], and the track repeat stops (as `page_scroll` blocks its
+    /// bars). True when the bars are blocked.
+    fn block_scrollbars(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        let Some(held) = self.scrollbars_blocked() else { return false };
+        self.mlist.bar.block(cx);
+        self.tree_bar.block(cx);
+        if held { cx.request_redraw_all(); }
+        true
+    }
+
     /// The list's and the tree's scrollbars take the pointer first (V6): a press on a thumb holds
     /// it and a move drags it, a press on a track pages and repeats while held. True when the
     /// event was a bar's.
     fn scrollbars_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if self.signed_out() || self.popups().any() || self.modal_open() || self.cal_modal() { return false; }
+        if self.block_scrollbars(cx) { return false; }
         // Escape lets go of a held thumb or track
         if matches!(event, Event::Key(k) if k.name == Some(KeyName::Escape)) && (self.mlist.bar.holding() || self.tree_bar.holding()) {
             self.mlist.bar.cancel();
@@ -2670,6 +2693,8 @@ impl Shell {
 
     /// The scrollbars' track repeat (a press held on a track).
     fn scrollbars_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        // a modal or popup came up while a track was held: the repeat ends
+        if (name == mlist::BAR_TIMER || name == TREE_BAR_TIMER) && self.block_scrollbars(cx) { return true; }
         if name == mlist::BAR_TIMER {
             if let Some(body) = self.list_bar_at {
                 let out = self.mlist.bar.timer(cx, self.mlist.extent(body), name, self.list_surface(body));
@@ -2731,6 +2756,8 @@ impl Shell {
         self.ai_cancel_press();
         self.cancel_folder_drag();
         self.reader.release();
+        self.mlist.bar.block(cx);
+        self.tree_bar.block(cx);
         if self.side.release() | self.list.release() { self.timers.arm(Timer::SaveLayout, cx.now()); }
         cx.request_redraw_all();
     }
@@ -5980,6 +6007,24 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_dialog_that_opens_mid_drag_lets_go_of_the_list_and_tree_bars() {
+        use super::*;
+        use super::folder_menu::Ask;
+        let mut sh = Shell::new(true);
+        let ext = kit::scroll::Extent { area: Rect::new(300.0, 0.0, 6.0, 400.0), content: 4000.0, view: 400.0, offset: 0.0 };
+        let (_, thumb) = ext.bar().unwrap();
+        let now = std::time::Instant::now();
+        assert!(sh.mlist.bar.press(ext, thumb.cx(), thumb.cy(), now).taken);
+        assert!(sh.tree_bar.press(ext, thumb.cx(), thumb.cy(), now).taken);
+        assert_eq!(sh.scrollbars_blocked(), None, "nothing over them: the drag goes on");
+        assert!(sh.mlist.bar.holding() && sh.tree_bar.holding());
+        sh.ask_open(Ask::CancelSend { row: "r".into(), submission: "s".into() });
+        assert_eq!(sh.scrollbars_blocked(), Some(true));
+        assert!(!sh.mlist.bar.holding() && !sh.tree_bar.holding(), "the dialog has the pointer now");
+        assert!(sh.mlist.bar.pointer_move(ext, thumb.cx(), thumb.cy() + 100.0).offset.is_none(), "a move no longer scrolls");
+    }
+
     #[test]
     fn a_rejected_session_restores_both_dirty_forms_only_to_the_same_login() {
         use super::*;
