@@ -47,6 +47,28 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+**External review fixes (ChatGPT review of 0.6.2 → 0.8.0, PR #18; verified against the code 2026-12-08)**
+
+Fix first:
+- **R1 (High).** The unsaved-Settings dialog's Save never runs the server save for out-of-office text/subject or the address (identity) form, only updates the cache (`server_settings.rs:1842`, `1074-1099`); `has_unsaved` ignores that cache. The editor's Done has the same gap. Add `server_settings::unsaved`, check it in `has_unsaved`, run `server.vacation.saveMessage` / `server.ident.save` from `settings_save_unsaved` (`settings_view.rs:338`).
+- **R2 (Medium).** Reschedule treats a lost `create` response as failure and recreates or restores to Drafts (`jmap.rs:2906-2925`): possible double send. Query `EmailSubmission` for the email (pending) before any fallback; if that fails too, report "state unknown" and do nothing.
+- **R3 (Medium).** `save_v2` always deletes the legacy `ai-openai-key`/`ai-anthropic-key` slots (`config.rs:931-933`); on a device with Assistant sync paused but key sync on, any AI save deletes a synced key and key sync spreads the deletion. Add the legacy slots only during the actual migration (no `connections` array yet).
+- **R4 (Low).** Quit with one uncommitted AI text field skips the guard: flush `pending` before `has_unsaved()` in `quit_asking` and `settings_may_leave` (`settings_view.rs:289`, `composing.rs:2313`).
+- **R5 (Low).** Removing the shown account drops its Settings edits before the removal is confirmed (`window.rs:907-910`); cancel keeps the account but loses the edits. Guard first, or drop in `finish_remove_login`.
+- **R6 (Low).** A search that leaves a Settings page queues the "was not saved" note and server-row writes but doesn't run them (`settings_view.rs:1409-1415`, also the Enter/Tab branch at 1423): run `take_deferred()` there.
+- **R7 (Low).** Mail-list and folder-tree scrollbar capture survives a popup or modal (Ctrl+K mid-drag), and their repeat timers ignore modals (`window.rs:2646`, `2685-2699`, `2740-2748`): call `block(cx)` as `page_scroll.rs` does.
+
+Later, realistic:
+- **R8.** Cancel send succeeds but the move back to Drafts fails: misleading "Could not cancel" with no Retry, and the row leaves Scheduled (`scheduled.rs:97-101`, `jmap.rs:2959`). Reword and add Retry.
+- **R9.** API-key rows say "Synced" before a sync passphrase exists (`catalog.rs:243-249`, `worker.rs:478`, note at `783`).
+- **R10.** Re-entering the same key to re-verify its origin isn't seen as a change by `ai_dirty` (`settings_page.rs:749-752`).
+- **R11.** AI `connections` sync as one value (`local.rs:673-681`); edits on two devices before a sync lose one side. Sync or merge by connection id.
+
+Later, unlikely:
+- **R12.** Move Undo (Files, folder order, calendar) writes the old state without checking the current one (`files_view.rs:433`, `folder_menu.rs:1170`, `calendar_view.rs:899`).
+- **R13.** `kit::end_frame` keeps hovered interaction entries of closed Files/Contacts views (`kit/mod.rs:150`); only Calendar forgets them.
+- **R14.** The sign-in card's overflow thumb is painted only, not draggable (`signin.rs:632`).
+
 The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, groups, templates, phishing reports, the External chip, mentions, organisation labels and the rest, each as a revertable group; the parity file keeps their rows as `deferred` or `wont-do`. The owner cut the Contacts Schedule action and the server directory browser on 2026-12-03 (N-001, N-002). Messages marked `$phishing` keep their warning and blocked links (G-049).
 
 **The polish gate.** When the lanes the owner wants before polish are merged, the owner checks the final results. On approval, a Fable high review covers polish and design consistency, followed by fix lanes. Open items from the 2026-12-01 design review include small windows (1.7), star state (2.4), the reader's shape between a message and a conversation (2.5), and editor details (2.10).
