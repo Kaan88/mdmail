@@ -433,6 +433,13 @@ impl Shell {
         if !ok { self.fm.settings_write_failed = true; }
         if self.fm.settings_writes > 0 { return None; }
         let after = self.fm.settings_after.take()?;
+        // a leave goes on only from Settings: elsewhere, the user has moved on
+        if let super::folder_menu::AfterSave::Leave(then) = after {
+            if self.view != RailItem::Settings {
+                if then == SettingsLeave::Quit { self.settings_quit_stays(); }
+                return None;
+            }
+        }
         Some((after, self.settings_verdict() == Some(true)))
     }
 
@@ -462,6 +469,11 @@ impl Shell {
     /// Flush the fields before changing views. The destination shows the notice after clearing
     /// its old status and doing its initial setup.
     pub(super) fn leave_settings_notice(&mut self) -> Option<Status> {
+        // a leave waiting on Save's writes is the user's no more: they went elsewhere themselves
+        if let Some(super::folder_menu::AfterSave::Leave(then)) = self.fm.settings_after {
+            self.fm.settings_after = None;
+            if then == SettingsLeave::Quit { self.settings_quit_stays(); }
+        }
         let p = self.settings_page.as_mut()?;
         let mut acts = p.take_deferred();
         acts.push(p.flush());
@@ -2156,6 +2168,35 @@ mod tests {
         assert!(!ok, "counted as a failed write");
         let (_, went) = shell.settings_write_ended(ok).expect("the leave was waiting");
         assert!(!went, "the leave does not go on");
+    }
+
+    #[test]
+    fn a_leave_waiting_on_save_is_dropped_once_the_user_leaves_settings() {
+        use super::*;
+        use super::super::folder_menu::AfterSave;
+        let _scope = settings::CacheScope::new();
+        // left before the write ended: the leave is cleared
+        let mut shell = shell_on_the_reply();
+        shell.settings_write_started();
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+        shell.leave_settings();
+        shell.view = RailItem::Mail;
+        assert_eq!(shell.fm.settings_after, None, "leaving clears it");
+        assert_eq!(shell.settings_write_ended(true), None, "nothing goes on");
+        // elsewhere by another way (no leave hook): the write's end does not act on it
+        let mut shell = shell_on_the_reply();
+        shell.settings_write_started();
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+        shell.view = RailItem::Mail;
+        assert_eq!(shell.settings_write_ended(true), None, "not from another view");
+        // still in Settings: it goes on; an account change waiting is not the leave's to drop
+        let mut shell = shell_on_the_reply();
+        shell.settings_write_started();
+        shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Quit));
+        assert_eq!(shell.settings_write_ended(true), Some((AfterSave::Leave(SettingsLeave::Quit), true)));
+        shell.fm.settings_after = Some(AfterSave::Account);
+        shell.leave_settings();
+        assert_eq!(shell.fm.settings_after, Some(AfterSave::Account));
     }
 
     #[test]
