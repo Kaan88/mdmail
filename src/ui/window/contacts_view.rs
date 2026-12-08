@@ -243,7 +243,7 @@ impl Shell {
         let Some(page) = self.contacts.page.as_mut() else { return false };
         // a press in the pane gives it the keyboard before its text boxes see it
         if let Event::Press { x, y, button: Button::Left, .. } = *event {
-            if area.contains(x, y) {
+            if area.contains(x, y) && page.accepts_pane_press(x, y) {
                 self.status.clear();
                 let to_side = !folded && f.side.contains(x, y);
                 self.focus.focus(if to_side { Fid::ContactsSide } else { Fid::Contacts });

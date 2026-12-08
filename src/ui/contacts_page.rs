@@ -694,7 +694,14 @@ impl Page {
 
     // ---------------- pointer ----------------
 
+    pub(super) fn accepts_pane_press(&self, x: f32, y: f32) -> bool {
+        // The other panes can scroll while a form is open, but their controls cannot
+        // replace the form or change the contact it belongs to.
+        matches!(self.mode, Mode::View) || self.detail_area.contains(x, y)
+    }
+
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if !self.accepts_pane_press(x, y) { return None; }
         self.hits.iter().rev().find(|(h, r)| r.contains(x, y)
             && (*h != Hit::RetryRead || self.detail_area.contains(x, y))).map(|(h, _)| *h)
     }
@@ -841,7 +848,7 @@ impl Page {
     /// Shift+F10 or the Menu key on the list: the selected contact's menu beside its row, the row
     /// outlined as a right click on it would (`ctxtarget`).
     pub fn context_key(&mut self) -> Act {
-        if self.editing() || self.group.is_some() { return Act::None; }
+        if !matches!(self.mode, Mode::View) || self.group.is_some() { return Act::None; }
         let Some(i) = self.sel_row() else { return Act::None };
         let Some(id) = self.rows.get(i).map(|r| r.id.clone()) else { return Act::None };
         let row = self.rect_of(Hit::ListRow(i)).unwrap_or(self.list_area);
@@ -882,37 +889,44 @@ impl Page {
     }
 
     pub(super) fn scrollbar<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, input: super::kit::scroll::Input<'_>, blocked: bool, obstructed: bool) -> bool {
-        let text_menu = self.text_menu_open();
-        if let Mode::Edit(ed) = &mut self.mode {
-            if blocked || text_menu {
-                ed.bar.block(cx);
-            } else if !obstructed || ed.bar.holding() {
-                let extent = ed.scroll_extent();
-                let out = input.handle(cx, &mut ed.bar, extent, extent.area);
-                if let Some(to) = out.offset { ed.scroll = to as f32; }
-                if out.taken {
-                    if self.hover.take().is_some() { cx.request_redraw(self.detail_area); }
-                    return true;
-                }
-            }
-        }
-        let blocked = blocked || self.popup_open() || text_menu;
-        let extents = self.scroll_extents();
-        let scrolls = [&mut self.side_scroll, &mut self.list_scroll, &mut self.detail_scroll];
-        let held = self.bars.iter().position(|bar| bar.holding());
-        for (i, ((bar, extent), offset)) in self.bars.iter_mut().zip(extents).zip(scrolls).enumerate() {
+        let taken = self.route_scrollbars(input, blocked, obstructed, |bar, extent, blocked| {
             if blocked {
                 bar.block(cx);
-            } else if (!obstructed && held.is_none()) || held == Some(i) {
-                let out = input.handle(cx, bar, extent, extent.area);
+                return Default::default();
+            }
+            input.handle(cx, bar, extent, extent.area)
+        });
+        if taken && self.hover.take().is_some() { cx.request_redraw_all(); }
+        taken
+    }
+
+    fn route_scrollbars(
+        &mut self, input: kit::scroll::Input<'_>, blocked: bool, obstructed: bool,
+        mut route: impl FnMut(&mut kit::scroll::Scroll, kit::scroll::Extent, bool) -> kit::scroll::Outcome,
+    ) -> bool {
+        let blocked = blocked || self.text_menu_open() || self.name_edit.is_some();
+        let extents = self.scroll_extents();
+        let scrolls = [&mut self.side_scroll, &mut self.list_scroll, &mut self.detail_scroll];
+        let editor = match &mut self.mode {
+            Mode::Edit(ed) => {
+                let extent = ed.scroll_extent();
+                Some(((&mut ed.bar, extent), &mut ed.scroll))
+            }
+            _ => None,
+        };
+        let held = self.bars.iter().any(|bar| bar.holding())
+            || editor.as_ref().is_some_and(|((bar, _), _)| bar.holding());
+        // A bar that saw a press elsewhere must see the matching release to hover again.
+        let releasing = matches!(input, kit::scroll::Input::Event(Event::Release { .. }));
+        let mut taken = false;
+        for ((bar, extent), offset) in self.bars.iter_mut().zip(extents).zip(scrolls).chain(editor) {
+            if blocked || releasing || bar.holding() || (!held && !obstructed) {
+                let out = route(bar, extent, blocked);
                 if let Some(to) = out.offset { *offset = to as f32; }
-                if out.taken {
-                    if self.hover.take().is_some() { cx.request_redraw_all(); }
-                    return true;
-                }
+                taken |= out.taken;
             }
         }
-        false
+        taken
     }
 
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
@@ -1040,6 +1054,7 @@ impl Page {
 
     /// The sidebar's keys (it has its own stop): Up and Down walk the rows and open them.
     pub fn side_key(&mut self, name: &KeyName, mods: Mods) -> Act {
+        if !matches!(self.mode, Mode::View) { return Act::Unused; }
         if mods.ctrl || mods.alt { return Act::Unused; }
         let n = self.side.len();
         let step = |from: usize, d: i64, s: &Page| -> Option<usize> {
@@ -1909,6 +1924,56 @@ mod saved_read_tests {
         let extent = page.scroll_extents()[1];
         let bottom = kit::scroll::exercise_vertical_bar(&mut page.bars[1], extent);
         assert!(bottom > f64::from(page.list_area.h));
+    }
+
+    #[test]
+    fn scrolling_beside_contact_forms_preserves_the_form_and_releases_every_bar() {
+        use kit::scroll::Input;
+        use mdshared_ui::host::Button;
+        let mut page = page();
+        page.start_edit();
+        let Mode::Edit(ed) = &mut page.mode else { panic!("the selected contact has an editor") };
+        ed.prefill("An unsaved name", "draft@example.test");
+
+        for importing in [false, true] {
+            if importing { page.open_import(ImportPlan::default()); }
+            draw(&mut page);
+            let row = page.rect_of(Hit::ListRow(1)).expect("other contact beside the form");
+            assert_eq!(page.press(row.cx(), row.cy()), Act::None);
+            assert_eq!(page.release(row.cx(), row.cy()), Act::None);
+            assert_eq!(page.sel.as_deref(), Some("a"));
+
+            // Force overflow in both panes without changing their drawn rectangles.
+            page.side_height = page.side_area.h * 3.0;
+            page.list_height = page.list_area.h * 3.0;
+            page.side_scroll = 0.0;
+            page.list_scroll = 0.0;
+            let extents = page.scroll_extents();
+            let (list_track, thumb) = extents[1].bar().unwrap();
+            let (side_track, _) = extents[0].bar().unwrap();
+            let now = std::time::Instant::now();
+            let route = |page: &mut Page, event: Event| {
+                page.route_scrollbars(Input::Event(&event), false, false, |bar, extent, blocked| {
+                    assert!(!blocked);
+                    bar.route(extent, &event, now)
+                })
+            };
+            let x = thumb.cx();
+            assert!(route(&mut page, Event::Press { x, y: thumb.cy(), button: Button::Left, clicks: 1 }));
+            assert!(route(&mut page, Event::PointerMove { x, y: list_track.bottom() }));
+            assert!(page.list_scroll > 0.0);
+            assert!(route(&mut page, Event::Release { x, y: list_track.bottom(), button: Button::Left }));
+            assert!(route(&mut page, Event::PointerMove { x: side_track.cx(), y: side_track.cy() }),
+                "the sidebar bar must hover after the list bar releases");
+
+            let y = side_track.bottom() - 1.0;
+            let x = side_track.cx();
+            assert!(route(&mut page, Event::Press { x, y, button: Button::Left, clicks: 1 }));
+            assert!(page.side_scroll > 0.0);
+            assert!(route(&mut page, Event::Release { x, y, button: Button::Left }));
+            if importing { assert!(matches!(page.mode, Mode::Import(_))); }
+            else { assert!(page.has_unsaved_changes()); }
+        }
     }
 
     /// One pane wide the list fills the view; a click on a contact shows the contact under a Back

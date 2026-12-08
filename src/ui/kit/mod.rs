@@ -234,6 +234,17 @@ pub fn hover_press(k: u64, area: Rect, ix: Ix) -> (f32, f32) {
     (th, tp)
 }
 
+/// Forget an interaction whose control no longer exists in its surface.
+pub fn forget_interaction(key: u64) {
+    let _ = KIT.try_with(|kit| {
+        let mut kit = kit.borrow_mut();
+        for id in [key ^ 0x68, key ^ 0x70] {
+            kit.on.remove(&id);
+            kit.anim.forget(Id::new(id));
+        }
+    });
+}
+
 /// Draws a control whose drawing takes plain flags (`draw(p, hovered, pressed)`), its hover and
 /// press faded: at rest one call, pixel for pixel; on the way the state it leaves and the one it
 /// goes to are both drawn inside `area` (everything the control touches, its focus ring included)

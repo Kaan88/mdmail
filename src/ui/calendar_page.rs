@@ -26,7 +26,7 @@ use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::{Item, Lead, MarkedItem, Menu};
 use mdshared_ui::overlay;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use mdshared_ui::segments;
 use mdshared_ui::theme::Palette;
 use mdshared_ui::textfield::FieldInput;
@@ -130,6 +130,8 @@ pub enum Act {
     Say(String),
     /// The anchor or the view changed: expand the occurrences again.
     Range,
+    /// Extend the current agenda while its loaded rows stay visible.
+    ExtendAgenda,
     /// Read the server again.
     Refresh,
     /// A calendar was shown or hidden (the page already flipped it): keep it, expand again.
@@ -332,6 +334,15 @@ impl TaskNotes {
     }
 }
 
+#[derive(Default)]
+struct EventMotion(HashSet<u64>);
+
+impl Drop for EventMotion {
+    fn drop(&mut self) {
+        for &key in &self.0 { kit::forget_interaction(key); }
+    }
+}
+
 pub struct Page {
     pub view: View,
     pub anchor: NaiveDate,
@@ -374,6 +385,7 @@ pub struct Page {
     pub(super) bar: crate::ui::kit::scroll::Scroll,
     scroll_area: Rect,
     scroll_height: f32,
+    event_motion: EventMotion,
     scroll_set: bool,
     hover: Option<Hit>,
     pressed: Option<Hit>,
@@ -460,6 +472,7 @@ pub struct Page {
     wheel_acc: f32,
     /// How many days the agenda holds (free scrolling adds to it).
     agenda_days: i64,
+    pub(super) agenda_extending: bool,
     agenda_row_scale: f32,
     /// Event hover preview: the delay in ms, 0 at once, -1 off.
     pub hover_delay: i32,
@@ -594,13 +607,13 @@ impl Page {
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, note_retry: false, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
-            mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
+            mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
-            tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_row_scale: 1.0,
+            tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_extending: false, agenda_row_scale: 1.0,
             hover_delay: 500, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
         }
     }
@@ -711,6 +724,7 @@ impl Page {
     // ---------------- ranges and navigation ----------------
 
     pub(super) fn begin_expansion(&mut self) {
+        self.agenda_extending = false;
         self.loading = true;
         self.occs.clear();
         self.month_days = None;
@@ -794,7 +808,7 @@ impl Page {
         self.unpeek();
         let extent = self.scroll_extent();
         if self.scroll > before && extent.offset >= extent.content - extent.view - 0.5 && self.extend_agenda() {
-            return Act::Range;
+            return Act::ExtendAgenda;
         }
         Act::Redraw
     }
@@ -805,8 +819,9 @@ impl Page {
     }
 
     fn extend_agenda(&mut self) -> bool {
-        if !self.free_scroll || self.view != View::Agenda || self.agenda_days >= 366 { return false; }
+        if self.loading || self.agenda_extending || !self.free_scroll || self.view != View::Agenda || self.agenda_days >= 366 { return false; }
         self.agenda_days += crate::calendar::AGENDA_DAYS;
+        self.agenda_extending = true;
         true
     }
 
@@ -817,6 +832,7 @@ impl Page {
     /// the default 08:00, as the mockups); the lists at their top.
     fn scroll_reset(&mut self) {
         self.bar.cancel();
+        self.agenda_extending = false;
         self.scroll = match self.view {
             View::Day | View::Week if self.limited() && !self.all_hours => 0.0,
             View::Day | View::Week => (self.day_start - 1).max(0) as f32 * HOUR,
@@ -1695,7 +1711,7 @@ impl Page {
         };
         // the agenda's end: free scrolling reads the next 30 days
         if dy > 0.0 && self.scroll >= max.max(0.0) - 0.5 && self.extend_agenda() {
-            return Act::Range;
+            return Act::ExtendAgenda;
         }
         let s = (self.scroll + dy).clamp(0.0, max.max(0.0));
         let changed = s != self.scroll;
@@ -1985,6 +2001,7 @@ impl Page {
     /// window, for the dialogs.
     pub fn draw(&mut self, p: &mut Painter, cols: &super::metrics::Colours, side: Rect, r: Rect, win: Rect, m: &Metrics, focused: bool) {
         let pal = &cols.pal;
+        let mut old_events = std::mem::take(&mut self.event_motion);
         self.agenda_row_scale = m.data_row_scale;
         self.hits.clear();
         self.cols.clear();
@@ -2062,6 +2079,8 @@ impl Page {
         if let Some(ed) = self.editor.as_mut() { ed.draw(p, pal, win, m, focused, self.today); }
         if let Some(g) = self.dlg.as_mut() { g.draw(p, pal, win, m, focused && self.ask.is_none()); }
         self.draw_ask(p, pal, m);
+        // Only interactions that disappeared in this redraw are retired.
+        old_events.0.retain(|key| !self.event_motion.0.contains(key));
     }
 
     /// The hover preview of an event (Event hover preview): a card beside it with its title,
@@ -2367,7 +2386,8 @@ impl Page {
         let n = days.len().max(1);
         let det_w = if self.view == View::Day && self.details.is_some() && body.w > 820.0 { DETAILS_W } else { 0.0 };
         let main = Rect::new(body.x, body.y, body.w - det_w, body.h);
-        let colw = ((main.w - GUTTER) / n as f32).floor().max(40.0);
+        let columns_w = (main.w - GUTTER - kit::scroll::GUTTER).max(0.0);
+        let colw = (columns_w / n as f32).floor();
         let x0 = main.x + GUTTER;
         let vis: Vec<Occ> = self.visible().into_iter().cloned().collect();
         // day heads
@@ -2420,7 +2440,7 @@ impl Page {
             let shown = lay.shown.get(i).copied().unwrap_or(usize::MAX);
             for o in vis.iter().filter(|o| in_strip(o, *d)).take(shown) {
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
-                self.draw_chip(p, pal, r, o, m, false);
+                self.draw_chip(p, pal, r, o, m, *d, false);
                 y += CHIP_H + 2.0;
             }
             let more = lay.more.get(i).copied().unwrap_or(0);
@@ -2452,17 +2472,17 @@ impl Page {
         let scroll = self.scroll;
         let y_at = |mins: i64| grid.y + (mins - m0) as f32 / 60.0 * hh - scroll;
         let clip = p.clip(outer);
-        if pad_t > 0.0 { p.fill(Rect::new(x0, grid.y, main.w - GUTTER, 1.0), pal.line); }
+        if pad_t > 0.0 { p.fill(Rect::new(x0, grid.y, columns_w, 1.0), pal.line); }
         for h in h0..h1 {
             let y = y_at(h as i64 * 60);
             if y < grid.y - 0.5 || y > grid.bottom() { continue; }
-            p.fill(Rect::new(x0, y, main.w - GUTTER, 1.0), pal.line);
+            p.fill(Rect::new(x0, y, columns_w, 1.0), pal.line);
             if h > h0 && y > grid.y + 4.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y, &fmt_hour(h, self.h12), pal.faint); }
             // limited hours: their first hour is named under its line, so the grid says where it starts
             else if h == h0 && h0 > 0 && (y - grid.y).abs() < 1.0 { p.text_right(Face::Ui, m.text_label, x0 - 8.0, y + 9.0, &fmt_hour(h, self.h12), pal.faint); }
         }
         let end_y = y_at(m1);
-        if h1 < 24 && end_y <= grid.bottom() + 0.5 { p.fill(Rect::new(x0, end_y.min(grid.bottom()), main.w - GUTTER, 1.0), pal.line); }
+        if h1 < 24 && end_y <= grid.bottom() + 0.5 { p.fill(Rect::new(x0, end_y.min(grid.bottom()), columns_w, 1.0), pal.line); }
         let working = self.working.clone();
         // none chosen or all seven: nothing to tell apart (as resolveWorkingDays)
         let shade = shades_days_off(&working);
@@ -2585,7 +2605,9 @@ impl Page {
         let (bg, ink) = self.event_ink(pal, c);
         let event = Hit::Event(o.id.clone());
         let hot = matches!(&self.hover, Some(Hit::Event(id) | Hit::Resize(id, _)) if id == &o.id);
-        let bg = kit::tint(kit::key(("calendar-block", &o.id, r.x.to_bits())), r, bg, mix(bg, pal.text, 0.06), mix(bg, pal.text, 0.12), kit::Ix::of(hot, self.pressed.as_ref() == Some(&event)));
+        let key = kit::key(("calendar-block", &o.id));
+        self.event_motion.0.insert(key);
+        let bg = kit::tint(key, r, bg, mix(bg, pal.text, 0.06), mix(bg, pal.text, 0.12), kit::Ix::of(hot, self.pressed.as_ref() == Some(&event)));
         if sel { crate::ui::elevation::mid(p, r, 4.0, pal.dark); }
         p.rbox(r, tk::RADIUS_SM, if dragging { mix(pal.page, c, 0.06) } else { bg });
         if self.tinted {
@@ -2626,7 +2648,7 @@ impl Page {
     /// off: the colour itself, the text on it. `month`: a chip of the month grid, where Timed
     /// events in month view may draw a one-day timed event as coloured text or a dot and text,
     /// with no fill (Bulwark EventCard "span", event-card.tsx:363).
-    fn draw_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics, month: bool) {
+    fn draw_chip(&mut self, p: &mut Painter, pal: &Palette, r: Rect, o: &Occ, m: &Metrics, day: NaiveDate, month: bool) {
         let caption = m.text_caption.min((r.h - 2.0) / 1.38);
         let c = self.color_of_occ(o);
         let sel = self.sel.as_deref() == Some(o.id.as_str());
@@ -2636,7 +2658,11 @@ impl Page {
         if style != 0 {
             // no fill: the hover's, the selection's ring
             if sel { p.frame(r, tk::RADIUS_SM, pal.page, c); }
-            else { kit::fill(p, kit::key(("calendar-chip", &o.id, r.x.to_bits(), r.y.to_bits())), r, tk::RADIUS_SM, pal.hover, pal.press, self.ix(&Hit::Event(o.id.clone()))); }
+            else {
+                let key = kit::key(("calendar-chip", &o.id, day));
+                self.event_motion.0.insert(key);
+                kit::fill(p, key, r, tk::RADIUS_SM, pal.hover, pal.press, self.ix(&Hit::Event(o.id.clone())));
+            }
             let mut x = r.x + 6.0;
             if style == 2 { p.rbox(Rect::new(x, r.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c); x += 13.0; }
             // the time where there is room for it (Bulwark @min-[5.5rem])
@@ -2802,7 +2828,7 @@ impl Page {
             for &index in day.iter().take(k) {
                 let Some(o) = self.occs.get(index).cloned() else { continue };
                 let r = Rect::new(cell.x + 4.0, y, cell.w - 8.0, CHIP_H);
-                self.draw_chip(p, pal, r, &o, m, true);
+                self.draw_chip(p, pal, r, &o, m, d, true);
                 y += CHIP_H + 2.0;
             }
             if day.len() > k {
@@ -2829,9 +2855,9 @@ impl Page {
     }
 
     fn draw_agenda(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics) {
-        let w = body.w.min(860.0);
+        let w = (body.w - kit::scroll::GUTTER).clamp(0.0, 860.0);
         let area = Rect::new(body.x, body.y, w, body.h);
-        self.scroll_area = area;
+        self.scroll_area = body;
         self.scroll_height = self.agenda_height() + 8.0;
         self.scroll = self.scroll.clamp(0.0, (self.scroll_height - area.h).max(0.0));
         if self.agenda.is_empty() {
@@ -2858,7 +2884,11 @@ impl Page {
             let sel = self.sel.as_deref() == Some(r.id.as_str());
             let hit = Hit::Row(r.id.clone());
             if sel { p.rbox(row, tk::RADIUS, pal.on); }
-            else { kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit)); }
+            else {
+                let key = control_key(&hit);
+                self.event_motion.0.insert(key);
+                kit::fill(p, key, row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
+            }
             if self.ctx_target(&r.id) { super::ctxtarget::mark(p, pal, row, tk::RADIUS); }
             p.text(Face::Ui, m.text_small, row.x + 12.0, row.y + 16.0 * scale, &r.time, pal.muted, 92.0);
             let c = self.occ(&r.id).and_then(|o| self.ev_colors.get(&o.base)).copied().unwrap_or([r.color.red(), r.color.green(), r.color.blue()]);
@@ -3973,7 +4003,7 @@ mod tests {
         p.set_view(View::Agenda);
         drawn(&mut p);
         let (a0, a1) = p.range();
-        assert!(matches!(p.wheel(0.0, 10.0), Act::Range));
+        assert!(matches!(p.wheel(0.0, 10.0), Act::ExtendAgenda));
         assert_eq!(p.range(), (a0, a1 + Duration::days(crate::calendar::AGENDA_DAYS)));
         // off: none of it
         let mut q = page();
@@ -4286,22 +4316,90 @@ mod tests {
         page.agenda = agenda_rows(20);
         drawn(&mut page);
         let extent = page.scroll_extent();
-        let bottom = kit::scroll::exercise_vertical_bar(&mut page.bar, extent);
+        let (track, thumb) = extent.bar().unwrap();
+        assert_eq!(track.right(), page.content.right());
+        assert!(page.bar.press(extent, thumb.cx(), thumb.cy(), std::time::Instant::now()).taken);
+        let bottom = page.bar.pointer_move(extent, thumb.cx(), track.bottom()).offset.unwrap();
         let days = page.agenda_days;
-        assert!(matches!(page.scroll_to(bottom), Act::Range));
+        assert!(matches!(page.scroll_to(bottom), Act::ExtendAgenda));
         assert_eq!(page.agenda_days, days + crate::calendar::AGENDA_DAYS);
-        assert!(matches!(page.scroll_to(bottom), Act::Redraw));
+        assert!(matches!(page.wheel(0.0, 10.0), Act::None));
+
+        // The worker hasn't returned. A move after repaint still belongs to the same thumb.
+        drawn(&mut page);
+        let pending = page.scroll_extent();
+        assert_eq!(pending.area, extent.area);
+        assert_eq!(pending.content, extent.content);
+        let moved = page.bar.pointer_move(pending, thumb.cx(), track.cy());
+        assert!(moved.taken && moved.offset.is_some_and(|offset| offset < bottom));
+        assert!(page.bar.holding());
+
+        // The extended range arrives while that same press is still down.
+        page.agenda = agenda_rows(40);
+        page.agenda_extending = false;
+        drawn(&mut page);
+        let extended = page.scroll_extent();
+        assert!(extended.content > pending.content);
+        assert!(page.bar.pointer_move(extended, thumb.cx(), track.bottom()).offset.is_some_and(|offset| offset > bottom));
+        assert!(page.bar.release(extended, thumb.cx(), track.bottom()).taken);
     }
 
     #[test]
-    fn the_week_grid_has_a_draggable_bar() {
+    fn the_day_and_week_bars_leave_event_resize_handles_clear() {
+        for view in [View::Day, View::Week] {
+            let mut page = page();
+            page.apply_prefs(&prefs(), false);
+            page.set_view(view);
+            page.cals = cal_a();
+            let last = *page.grid_days().last().unwrap();
+            page.occs = vec![ev("last-column", last, 10, 0, 60)];
+            drawn(&mut page);
+            let extent = page.scroll_extent();
+            let (track, _) = extent.bar().unwrap();
+            assert!(page.cols.iter().all(|(_, col)| col.right() <= track.x));
+            let event = page.rect_of_event("last-column").expect("event in the last column");
+            assert!(event.right() <= track.x);
+            assert!(page.hits.iter().any(|(hit, rect)| matches!(hit, Hit::Resize(id, _) if id == "last-column") && rect.right() <= track.x));
+            let bottom = kit::scroll::exercise_vertical_bar(&mut page.bar, extent);
+            assert!(matches!(page.scroll_to(bottom), Act::Redraw));
+            assert_eq!(f64::from(page.scroll), bottom);
+        }
+    }
+
+    #[test]
+    fn an_event_keeps_its_animation_when_repositioned_and_loses_it_when_removed() {
+        use std::time::{Duration as Step, Instant};
         let mut page = page();
-        page.set_view(View::Week);
+        page.set_view(View::Day);
+        page.occs = vec![ev("event", page.anchor, 10, 0, 60)];
+        let hit = Hit::Event("event".into());
+        let key = kit::key(("calendar-block", "event"));
+        let now = Instant::now();
+        page.hover = Some(hit);
+        kit::begin_frame(now, true, false);
+        kit::snap();
         drawn(&mut page);
-        let extent = page.scroll_extent();
-        let bottom = kit::scroll::exercise_vertical_bar(&mut page.bar, extent);
-        assert!(matches!(page.scroll_to(bottom), Act::Redraw));
-        assert_eq!(f64::from(page.scroll), bottom);
+        kit::end_frame();
+        assert!(page.event_motion.0.contains(&key));
+        let first = page.rect_of_event("event").unwrap();
+
+        page.cals = cal_a();
+        page.occs.push(ev("overlap", page.anchor, 10, 30, 30));
+        kit::begin_frame(now + Step::from_millis(16), true, false);
+        drawn(&mut page);
+        let moved = page.rect_of_event("event").unwrap();
+        assert_ne!(moved.w, first.w);
+        assert_eq!(kit::hover_press(key, moved, kit::Ix::hover(true)).0, 1.0);
+        kit::end_frame();
+
+        page.occs.clear();
+        kit::begin_frame(now + Step::from_millis(32), true, false);
+        drawn(&mut page);
+        kit::end_frame();
+        assert!(page.event_motion.0.is_empty());
+        kit::begin_frame(now + Step::from_millis(48), true, false);
+        assert_eq!(kit::hover_press(key, moved, kit::Ix::hover(true)).0, 0.0);
+        kit::end_frame();
     }
 
     fn agenda_rows(days: usize) -> Vec<AgendaRow> {
@@ -4326,7 +4424,7 @@ mod tests {
         assert!(matches!(p.wheel(0.0, 100_000.0), Act::Redraw));
         assert!((p.scroll - max).abs() < 0.5);
         // ... and only there free scrolling reads the next 30 days
-        assert!(matches!(p.wheel(0.0, 10.0), Act::Range));
+        assert!(matches!(p.wheel(0.0, 10.0), Act::ExtendAgenda));
         assert_eq!(p.range().1 - p.range().0, Duration::days(2 * crate::calendar::AGENDA_DAYS));
         // a short list: at its end at once
         let mut q = page();

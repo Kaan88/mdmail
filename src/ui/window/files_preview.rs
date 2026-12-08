@@ -191,7 +191,8 @@ impl FilePreview {
     }
 
     fn draw_text(p: &mut Painter, pal: &Palette, area: Rect, text: &str, note: &str, scroll: &mut f32, layout: &mut TextLayout) -> kit::scroll::Extent {
-        let col = area.inset(16.0);
+        let inset = area.inset(16.0);
+        let col = Rect::new(inset.x, inset.y, (inset.w - kit::scroll::GUTTER).max(0.0), inset.h);
         let view_h = (col.h - if note.is_empty() { 0.0 } else { 26.0 }).max(0.0);
         if layout.width != col.w {
             layout.width = col.w;
@@ -227,13 +228,32 @@ impl FilePreview {
         }
         p.restore(clip);
         if !note.is_empty() { p.text(Face::Ui, 12.0, col.x, col.bottom() - 8.0, note, pal.muted, col.w); }
-        kit::scroll::Extent::vertical(Rect::new(col.x, col.y, col.w, view_h), layout.height, *scroll)
+        kit::scroll::Extent::vertical(Rect::new(inset.x, inset.y, inset.w, view_h), layout.height, *scroll)
     }
 
     fn button(&mut self, p: &mut Painter, pal: &Palette, id: Control, r: Rect, label: &str, icon: &str, pointer: (f32, f32)) {
         let ix = kit::Ix::of(r.contains(pointer.0, pointer.1), self.pressed == Some(id));
         kit::button(p, pal, kit::key(("file-preview", id)), r, (!icon.is_empty()).then_some(icon), if icon.is_empty() { label } else { "" }, kit::Role::Subtle, ix);
         self.hits.push((id, r));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_text_wraps_before_the_scrollbar_track() {
+        let mut bmp = mdshared_text::Bitmap::new(400, 240);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut layout = TextLayout::default();
+        let mut scroll = 0.0;
+        let text = "A long text preview wraps before the scrollbar. ".repeat(100);
+        let extent = FilePreview::draw_text(&mut painter, &mdshared_ui::theme::LIGHT,
+            Rect::new(0.0, 0.0, 400.0, 240.0), &text, "", &mut scroll, &mut layout);
+        let (track, _) = extent.bar().expect("the text overflows");
+        assert_eq!(extent.area.x + layout.width, track.x);
     }
 }
 

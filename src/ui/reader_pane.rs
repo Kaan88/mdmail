@@ -1023,6 +1023,7 @@ impl Reader {
     pub(super) fn scroll_to(&mut self, offset: f64) {
         self.open_scroll = false;
         self.anchor = None;
+        self.reveal_new = None;
         self.scroll_goal = None;
         self.scroll_from = None;
         self.scroll.set_offset((self.scroll.offset().0, offset));
@@ -2433,12 +2434,14 @@ mod tests {
         reader.scroll.set_view((360.0, 400.0));
         reader.scroll.set_content((360.0, 2400.0));
         reader.anchor = Some((1, 0.0));
+        reader.reveal_new = Some("new-message".into());
         reader.scroll_goal = Some(500.0);
         let extent = reader.scroll_extent();
         let bottom = super::super::kit::scroll::exercise_vertical_bar(&mut reader.bar, extent);
         reader.scroll_to(bottom);
         assert_eq!(reader.scroll.offset().1, 2000.0);
         assert!(reader.anchor.is_none() && reader.scroll_goal.is_none());
+        assert!(reader.reveal_new.is_none());
     }
 
     #[test]

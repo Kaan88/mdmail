@@ -1,6 +1,11 @@
 //! Route the page families' native scrollbars before the content under their tracks.
 use super::*;
+use crate::ui::calendar_page::View as CalView;
 use crate::ui::kit::scroll::Input;
+
+fn task_panel_bar_blocked(blocked: bool, view: CalView) -> bool {
+    blocked || view != CalView::Tasks
+}
 
 impl Shell {
     pub(super) fn page_scroll(&mut self, cx: &mut Cx<'_, Msg>, input: Input<'_>) -> bool {
@@ -54,8 +59,9 @@ impl Shell {
         }
         if let Some(page) = self.cal.page.as_mut() {
             let blocked = blocked || self.view != RailItem::Calendar || page.popup_open();
+            let panel_blocked = task_panel_bar_blocked(blocked, page.view);
             if let Some(panel) = page.task_panel.as_mut() {
-                if blocked {
+                if panel_blocked {
                     panel.bar.block(cx);
                 } else if !obstructed || panel.bar.holding() {
                     let extent = panel.scroll_extent();
@@ -90,5 +96,19 @@ impl Shell {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_tasks_view_can_use_the_task_panel_bar() {
+        for view in [CalView::Day, CalView::Week, CalView::Month, CalView::Agenda] {
+            assert!(task_panel_bar_blocked(false, view));
+        }
+        assert!(!task_panel_bar_blocked(false, CalView::Tasks));
+        assert!(task_panel_bar_blocked(true, CalView::Tasks));
     }
 }
