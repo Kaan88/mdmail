@@ -344,7 +344,18 @@ fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    let real = chrono::Utc::now().timestamp_millis();
+    #[cfg(test)]
+    if let Some(clock) = TEST_CLOCK.get() {
+        return clock(real);
+    }
+    real
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's wall clock, from the real one (a skewed or a fixed clock).
+    static TEST_CLOCK: std::cell::Cell<Option<fn(i64) -> i64>> = const { std::cell::Cell::new(None) };
 }
 
 fn read_checkpoint(path: &Path) -> Result<Checkpoint, String> {
@@ -1398,6 +1409,8 @@ mod real_sync_tests {
         settings: Value,
         checkpoint: Option<String>,
         keys: BTreeMap<String, String>,
+        /// This installation's wall clock, from the real one; None: the real one.
+        clock: Option<fn(i64) -> i64>,
     }
 
     use std::collections::BTreeMap;
@@ -1414,6 +1427,7 @@ mod real_sync_tests {
                 settings: json!({"assistant": {"version": 3, "connections": connections}}),
                 checkpoint: None,
                 keys,
+                clock: None,
             }
         }
 
@@ -1439,7 +1453,9 @@ mod real_sync_tests {
             for (slot, raw) in &self.keys {
                 assert!(secrets::set(slot, raw));
             }
+            let previous = TEST_CLOCK.replace(self.clock);
             let result = f();
+            TEST_CLOCK.set(previous);
             self.settings = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
             self.checkpoint = std::fs::read_to_string(&checkpoint).ok();
             self.keys = SLOTS.iter().filter_map(|slot| Some((slot.to_string(), secrets::get(slot)?))).collect();
@@ -1717,6 +1733,96 @@ mod real_sync_tests {
                 assert_eq!(device.names(), pairs(&[("ca", "A"), ("cb", "B paused"), ("cc", "C")]), "{upgraded}");
                 assert!(device.has_key("cc"), "{upgraded}");
             }
+        }
+    }
+
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    /// An older build's whole-list write, stamped as that build does: its clock, but never
+    /// before the newest record it saw at its last sync.
+    fn older_build_write(world: &World, seen: i64, clock: i64, list: Value) {
+        let mut document = world.document();
+        let stamp = Stamp(clock.max(seen + 1), "older-build".into());
+        let record = crate::device_sync::Record { stamp, value: Some(list) };
+        merge_items(
+            document.items.get_mut(local::CONNECTIONS).unwrap(),
+            &Items::from([(String::new(), record)]),
+        );
+        world.set_document(&document);
+    }
+
+    fn newest(world: &World) -> i64 {
+        world.document().items.values().flat_map(|items| items.values()).map(|r| r.stamp.0).max().unwrap()
+    }
+
+    /// An older build whose clock is an hour behind edits and removes connections after a normal
+    /// sync: its stamp is still above every record it saw, so its write is the newest and lands
+    /// per connection. (Against a record written after its last sync it loses, as before R11.)
+    #[test]
+    fn a_clock_behind_on_an_older_build_still_lands_per_connection() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        let seen = newest(&world);
+        older_build_write(&world, seen, now() - HOUR, json!([conn("ca", "A on older"), conn("cc", "C")]));
+        a.sync(&world);
+        b.sync(&world);
+        for device in [&a, &b] {
+            // (cb's key goes by the older build's own key tombstone, not simulated here)
+            assert_eq!(device.names(), pairs(&[("ca", "A on older"), ("cc", "C")]));
+        }
+    }
+
+    /// A device whose clock is an hour ahead stamps its edits an hour ahead. Another device's
+    /// edit of the same connection loses to it only when made before that device synced the
+    /// skewed record; after one sync its clock is past it (`checkpoint.clock + 1`), so a later
+    /// edit wins. Other connections are not affected at all.
+    #[test]
+    fn a_clock_ahead_blocks_no_edit_made_after_seeing_it() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        b.clock = Some(|real| real + HOUR);
+        a.edit(&world, rename("ca", "A before seeing"));
+        a.edit(&world, rename("cb", "B on a"));
+        b.edit(&world, rename("ca", "A ahead"));
+        b.sync(&world);
+        a.sync(&world);
+        assert_eq!(a.names(), pairs(&[("ca", "A ahead"), ("cb", "B on a")]), "the earlier edit of ca loses");
+        a.edit(&world, rename("ca", "A after seeing"));
+        a.sync(&world);
+        b.sync(&world);
+        for device in [&a, &b] {
+            assert_eq!(device.names(), pairs(&[("ca", "A after seeing"), ("cb", "B on a")]));
+        }
+    }
+
+    /// Two devices with the same clock reading: equal times are ordered by installation ID, so
+    /// the outcome does not depend on which syncs first, and edits of other connections stay.
+    #[test]
+    fn the_same_clock_reading_orders_by_installation() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        for a_first in [true, false] {
+            let world = World::new();
+            let (mut a, mut b) = pair(&world);
+            let fixed: fn(i64) -> i64 = |real| (real / HOUR + 2) * HOUR;
+            a.clock = Some(fixed);
+            b.clock = Some(fixed);
+            a.edit(&world, rename("ca", "A on a"));
+            b.edit(&world, rename("ca", "A on b"));
+            a.edit(&world, rename("cb", "B on a"));
+            if a_first {
+                a.sync(&world);
+                b.sync(&world);
+            } else {
+                b.sync(&world);
+                a.sync(&world);
+            }
+            a.sync(&world);
+            b.sync(&world);
+            assert_eq!(a.names(), b.names());
+            let winner = if a.id > b.id { "A on a" } else { "A on b" };
+            assert_eq!(a.names(), pairs(&[("ca", winner), ("cb", "B on a")]), "{a_first}");
         }
     }
 }
