@@ -318,7 +318,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
         settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
-        settings::page::READING => "Opening messages, attachments and spam scores.",
+        settings::page::READING => "Opening messages, attachments, spam scores and downloads.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::FILTERS => "The filters the server runs on new mail.",
         settings::page::VACATION => "The automatic reply while you are away.",
@@ -326,7 +326,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::FOLDERS => "Organise mail with folders and tags.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
         settings::page::CONTACTS => "The contact list, import and export, and your address books.",
-        settings::page::FILES => "How files show, and how messages saved as files are named.",
+        settings::page::FILES => "How files show, sort and look.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
         settings::page::BACKUP => "Sync settings between devices and back them up.",
         settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
@@ -3266,7 +3266,7 @@ mod tests {
             ("new address", settings::page::ACCOUNT, "My other addresses"),
             ("add address", settings::page::ACCOUNT, "Your addresses"),
             ("Notification duration", "notifications", "Notification duration"),
-            ("Spaces", "files", "Spaces in file names"),
+            ("Spaces", "reading", "Spaces in file names"),
         ] {
             let mut page = Page::new(false, settings::Account::default());
             page.search(query);
@@ -3340,9 +3340,10 @@ mod tests {
             let id = form_row(i as u32, &page.rows[i]).unwrap().id().unwrap();
             assert!(page.form.focus_row(id), "{key}");
         }
-        for key in [PREVIEW_KEY, TONE_KEY] {
-            assert!(page.disabled.contains(key), "{key} needs system notifications");
-        }
+        assert!(page.disabled.contains(PREVIEW_KEY), "the preview needs system notifications");
+        assert!(catalog::dependency(TONE_KEY).is_none());
+        let tone = page.row_by_key("notifications", TONE_KEY).unwrap();
+        assert!(form_row(tone as u32, &page.rows[tone]).unwrap().id().is_some_and(|id| page.form.focus_row(id)), "the tone stays usable");
         assert!(catalog::dependency("server.vacation.forwardKeep").is_none());
     }
 
@@ -3743,8 +3744,8 @@ b@x.org
         let notes = s.rows("notifications", &cfg, &acc);
         let at = |k: &str| notes.iter().position(|r| r.key == k);
         let preview = at(crate::notify::PREVIEW_KEY).expect("the preview switch");
-        assert_eq!(at(crate::notify::DEVICE_KEY), Some(1));
-        assert_eq!(Some(preview), at(crate::notify::TONE_KEY).map(|i| i + 1));
+        assert_eq!(at("doNotDisturb"), Some(1));
+        assert_eq!(Some(preview), at(crate::notify::DEVICE_KEY).map(|i| i + 1));
         assert!(notes[preview].on);
         // every row of the two pages has a form row
         for (i, r) in notes.iter().enumerate() { assert!(form_row(i as u32, r).is_some(), "{}", r.key); }
