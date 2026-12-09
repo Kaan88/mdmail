@@ -365,6 +365,18 @@ fn basic_credentials(header: &str) -> Option<(String, String)> {
     Some((u, p))
 }
 
+const STALWART_CAP: &str = "urn:stalwart:jmap";
+
+/// Whether a session resource shows Stalwart's own capability anywhere: session level, any
+/// account's `accountCapabilities` or `primaryAccounts`. Note: an OAuth token without Stalwart's
+/// scopes gets the capability removed everywhere (session.rs capability_scopes), so such a
+/// session reads as not Stalwart.
+pub fn session_is_stalwart(session: &Value) -> bool {
+    session["capabilities"].get(STALWART_CAP).is_some()
+        || session["primaryAccounts"].get(STALWART_CAP).is_some()
+        || session["accounts"].as_object().is_some_and(|a| a.values().any(|r| r["accountCapabilities"].get(STALWART_CAP).is_some()))
+}
+
 /// Account-level grants, with the primary mapping for servers that omit accountCapabilities.
 pub fn account_supports(session: &Value, cap: &str, account: &str) -> bool {
     if account.is_empty() { return false; }
@@ -891,8 +903,13 @@ impl Client {
         Some(url)
     }
 
-    /// Whether the server is Stalwart (its `urn:stalwart:jmap` capability).
-    pub fn is_stalwart(&self) -> bool { self.has("urn:stalwart:jmap") }
+    /// Whether the server is Stalwart (its `urn:stalwart:jmap` capability). Stalwart 1.2.4 lists it
+    /// only per account (`accountCapabilities` and `primaryAccounts`, jmap/src/api/session.rs), never
+    /// in the session-level `capabilities`, so the current session's accounts are read first; the
+    /// session-level list stays as a fallback for servers that put it there.
+    pub fn is_stalwart(&self) -> bool {
+        self.has(STALWART_CAP) || session_is_stalwart(&self.live.read().unwrap_or_else(|e| e.into_inner()))
+    }
 
     /// Who owns cached sync states: server, user and account. Account ids alone repeat across
     /// servers (Stalwart's are short sequential ids), and a state must never cross accounts.
@@ -4294,6 +4311,94 @@ mod tests {
             "EmailSubmission/get" if tag == "ds" => Some(json!([method, {"state": "initial", "list": []}, tag])),
             _ => None,
         }
+    }
+
+    /// A Stalwart 1.2.4 session resource: `urn:stalwart:jmap` only per account and in
+    /// primaryAccounts, never at session level (jmap/src/api/session.rs).
+    fn stalwart_session() -> Value {
+        json!({
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxSizeUpload": 50000000}, "urn:ietf:params:jmap:mail": {},
+                "urn:ietf:params:jmap:submission": {}, "urn:ietf:params:jmap:websocket": {"url": "wss://mx.test/jmap/ws"}},
+            "accounts": {"d": {"name": "ann@example.test", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {
+                "urn:ietf:params:jmap:mail": {"maxMailboxesPerEmail": null},
+                "urn:ietf:params:jmap:submission": {"maxDelayedSend": 2592000, "submissionExtensions": {"FUTURERELEASE": [], "SIZE": []}},
+                "urn:stalwart:jmap": {}}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "d", "urn:ietf:params:jmap:submission": "d", "urn:stalwart:jmap": "d"},
+            "username": "ann@example.test", "apiUrl": "https://mx.test/jmap/", "state": "s0"})
+    }
+
+    fn not_stalwart(mut s: Value) -> Value {
+        s["accounts"]["d"]["accountCapabilities"].as_object_mut().unwrap().remove("urn:stalwart:jmap");
+        s["primaryAccounts"].as_object_mut().unwrap().remove("urn:stalwart:jmap");
+        s
+    }
+
+    fn client_with(session: Value, answer: impl Fn(&Value) -> R<Vec<Value>> + Send + Sync + 'static) -> Client {
+        let caps: Vec<String> = session["capabilities"].as_object().unwrap().keys().cloned().collect();
+        let caps: Vec<&str> = caps.iter().map(String::as_str).collect();
+        let c = Client::fake("https://mx.test", "d", &caps, answer);
+        *c.live.write().unwrap() = session;
+        c
+    }
+
+    #[test]
+    fn is_stalwart_reads_account_capabilities() {
+        assert!(client_with(stalwart_session(), |_| Ok(vec![])).is_stalwart());
+        assert!(!client_with(not_stalwart(stalwart_session()), |_| Ok(vec![])).is_stalwart());
+        let mut s = not_stalwart(stalwart_session());
+        s["primaryAccounts"]["urn:stalwart:jmap"] = json!("d");
+        assert!(session_is_stalwart(&s));
+        assert!(session_is_stalwart(&json!({"capabilities": {"urn:stalwart:jmap": {}}, "accounts": {}})));
+    }
+
+    #[test]
+    fn stalwart_delayed_send_is_seven_days() {
+        // Stalwart advertises 30 days; its futureRelease default is 7d (registry default, smtp/inbound/mail.rs).
+        assert_eq!(client_with(stalwart_session(), |_| Ok(vec![])).max_delayed_send(), 7 * 86400);
+        assert_eq!(client_with(not_stalwart(stalwart_session()), |_| Ok(vec![])).max_delayed_send(), 30 * 86400);
+    }
+
+    #[test]
+    fn stalwart_changes_rejects_a_state_that_went_back() {
+        let answer = |_: &Value| Ok(vec![json!(["Mailbox/changes", {"accountId": "d", "oldState": stalwart_state(500),
+            "newState": stalwart_state(20), "hasMoreChanges": false, "created": [], "updated": [], "destroyed": []}, "c"])]);
+        let since = stalwart_state(500);
+        assert!(client_with(stalwart_session(), answer).changes("Mailbox", "d", &since, None).unwrap().is_none());
+        assert!(client_with(not_stalwart(stalwart_session()), answer).changes("Mailbox", "d", &since, None).unwrap().is_some());
+    }
+
+    fn thread_answer(seen: Arc<std::sync::Mutex<Vec<String>>>, scoped: bool) -> impl Fn(&Value) -> R<Vec<Value>> + Send + Sync + 'static {
+        move |calls: &Value| {
+            let mut out = vec![];
+            for call in calls.as_array().unwrap() {
+                let m = call[0].as_str().unwrap().to_string();
+                seen.lock().unwrap().push(m.clone());
+                out.push(match m.as_str() {
+                    "Email/query" => {
+                        assert_eq!(call[1]["filter"].to_string().contains(r#"{"inThread":"T1"}"#), scoped, "{call}");
+                        json!(["Email/query", {"ids": ["m1"], "total": 1, "queryState": "q"}, call[2]])
+                    }
+                    "Thread/get" => json!(["Thread/get", {"list": [{"id": "T1", "emailIds": ["m1", "m2"]}]}, call[2]]),
+                    "Email/get" => json!(["Email/get", {"list": call[1]["ids"].as_array().unwrap().iter()
+                        .map(|id| json!({"id": id, "threadId": "T1"})).collect::<Vec<_>>()}, call[2]]),
+                    _ => json!(["error", {"type": "unknownMethod"}, call[2]]),
+                });
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn stalwart_complete_conversation_scopes_search_to_the_thread() {
+        let filter = json!({"text": "invoice"});
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rows = client_with(stalwart_session(), thread_answer(seen.clone(), true)).complete_conversation(&filter, "T1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(seen.lock().unwrap().first().map(String::as_str), Some("Email/query"));
+        assert!(!seen.lock().unwrap().iter().any(|m| m == "Thread/get"));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let _ = client_with(not_stalwart(stalwart_session()), thread_answer(seen.clone(), false)).complete_conversation(&filter, "T1");
+        assert_eq!(seen.lock().unwrap().first().map(String::as_str), Some("Thread/get"));
     }
 
     #[test]
