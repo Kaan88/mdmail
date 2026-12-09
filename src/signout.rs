@@ -25,7 +25,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, crate::reminders::STATE_BACKUP, "memory.txt", "avatars"];
+const PROFILE_FILES: &[&str] = &["search-history.json", "saved-searches.json", "files.json", crate::reminders::STATE_FILE, crate::reminders::STATE_BACKUP, "memory.txt", "avatars"];
 
 /// The folders one profile writes account data to.
 #[derive(Clone, Debug)]

@@ -11,7 +11,7 @@ An upgrade keeps the existing Inbox settings sync until the first successful Fil
 | Section | Data |
 | --- | --- |
 | Preferences | Known mdmail settings, including display, reading, composing, desktop behavior, accessibility, external content, and confirmation choices. |
-| Mail and Files | Pins, notification mutes, Do Not Disturb, trusted senders, folder appearance, keywords, identity preferences, Files view preferences and favorites. |
+| Mail and Files | Pins, notification mutes, Do Not Disturb, trusted senders, folder appearance, keywords, identity preferences, Files view preferences and favorites, saved searches. |
 | Calendar | View mode, display preferences and shared calendar colors. |
 | Assistant providers and preferences | Providers, endpoints, models, prompts, and assistant behavior. |
 | Assistant chat and memory | Per-account notes and saved chat transcripts. Chats finished while sync is enabled appear under **Assistant → Chat history**. The archive contains user-visible text without tool state, approvals or live Claude sessions. |
