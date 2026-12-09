@@ -8,7 +8,7 @@ const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_FILES: usize = 2048;
 
 pub(super) fn account_scope(owner: &str) -> String {
-    format!("{:x}", Sha256::digest(owner.as_bytes()))
+    crate::hex_lower(Sha256::digest(owner.as_bytes()))
 }
 
 fn hex_name(s: &str, len: usize) -> bool {
@@ -17,8 +17,8 @@ fn hex_name(s: &str, len: usize) -> bool {
 
 pub(super) fn path(root: &Path, scope: &str, key: &str) -> PathBuf {
     let kind = key.split_once(':').map_or("", |(kind, _)| kind);
-    let hash = Sha256::digest(format!("sender-v2:{key}").as_bytes());
-    root.join(scope).join(format!("{kind}-{hash:x}"))
+    let hash = crate::hex_lower(Sha256::digest(format!("sender-v2:{key}").as_bytes()));
+    root.join(scope).join(format!("{kind}-{hash}"))
 }
 
 #[derive(Default)]

@@ -255,7 +255,7 @@ pub fn set_image_bytes(cid: &str, bytes: Vec<u8>) {
 
 fn new_cid() -> String {
     let mut r = [0u8; 8];
-    let _ = getrandom::getrandom(&mut r);
+    let _ = getrandom::fill(&mut r);
     format!("img{}@mdmail", r.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 

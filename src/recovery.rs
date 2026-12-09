@@ -495,7 +495,7 @@ fn saved_marks(path: &Path) -> std::io::Result<Map<String, Value>> {
 /// Use the recorded revision, since later unsaved edits can reuse the same recovery ID.
 fn saved_mark_key(record: &Value) -> String {
     use sha2::Digest;
-    format!("{:x}", sha2::Sha256::digest(record.to_string().as_bytes()))
+    crate::hex_lower(sha2::Sha256::digest(record.to_string().as_bytes()))
 }
 
 fn saved_record(record: &Value, marks: &Map<String, Value>) -> bool {

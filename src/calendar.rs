@@ -1016,7 +1016,7 @@ pub fn task_overdue(due: &str, done: bool, today: &str) -> bool { !done && !due.
 
 pub fn new_uid() -> String {
     let mut b = [0u8; 16];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }

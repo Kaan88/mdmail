@@ -37,7 +37,7 @@ jobs:
       recorded_bulwark: ${{ steps.plan.outputs.recorded_bulwark }}
       latest_bulwark: ${{ steps.plan.outputs.latest_bulwark }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - id: plan
@@ -52,7 +52,7 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - env:
@@ -68,7 +68,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4
@@ -104,7 +104,7 @@ jobs:
             [ -f "$stage/$which/cases.json" ] && [ -f "$stage/$which/settings-review.sieve" ] \
               || { echo "the generator wrote no cases.json or settings-review.sieve for $which" >&2; exit 1; }
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bulwark-scripts
           path: ${{ runner.temp }}/bulwark-scripts
@@ -124,7 +124,7 @@ jobs:
       STALWART_VERSION: ${{ matrix.version }}
       RESULTS: ${{ github.workspace }}/upstream-results/live-${{ matrix.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -139,7 +139,7 @@ jobs:
       - name: Build the tests
         id: build
         run: cargo test --locked --bin mdmail --no-run
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         id: scripts
         with:
           name: bulwark-scripts
@@ -179,7 +179,7 @@ jobs:
           fi
       - name: Keep the logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: results-live-${{ matrix.version }}
           path: upstream-results
@@ -198,7 +198,7 @@ jobs:
       RESULTS: ${{ github.workspace }}/upstream-results/bulwark
       BULWARK_TAG: ${{ needs.plan.outputs.latest_bulwark }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -214,7 +214,7 @@ jobs:
       - name: Build the tests
         id: build
         run: cargo test --locked --bin mdmail --no-run
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         id: scripts
         with:
           name: bulwark-scripts
@@ -248,7 +248,7 @@ jobs:
           cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: results-bulwark
           path: upstream-results
@@ -264,10 +264,10 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           pattern: results-*

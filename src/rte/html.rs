@@ -1661,7 +1661,7 @@ fn quote_text_nested(h: &str, preserve_empty_tail: bool) -> String {
 /// A fresh random token (32 hex digits).
 fn fresh_token() -> String {
     let mut b = [0u8; 16];
-    if getrandom::getrandom(&mut b).is_err() {
+    if getrandom::fill(&mut b).is_err() {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         b = t.to_le_bytes();
     }

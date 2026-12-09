@@ -163,7 +163,7 @@ mod registry {
     fn calendar_registration_round_trip_in_scratch_hkcu() {
         use crate::platform::win::{delete_registry_tree, read_string, set_string_in};
         let mut bytes = [0u8; 16];
-        getrandom::getrandom(&mut bytes).unwrap();
+        getrandom::fill(&mut bytes).unwrap();
         let id = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let root = format!(r"Software\mdmail-test-{id}");
         struct Cleanup(String);

@@ -394,7 +394,7 @@ fn account_stores_separate_login_ids_and_preserve_them_for_shared_accounts() {
 #[cfg(test)]
 fn fake_login_id(base: &str, account: &str) -> String {
     use sha2::{Digest, Sha256};
-    let hex = format!("{:x}", Sha256::digest(format!("{base}\n{account}")));
+    let hex = crate::hex_lower(Sha256::digest(format!("{base}\n{account}")));
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 

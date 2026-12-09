@@ -97,7 +97,7 @@ fn move_action(f: &Folder) -> Value { json!({"type": "move", "value": f.path, "m
 
 pub fn new_id() -> String {
     let mut b = [0u8; 6];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     format!("bw-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 

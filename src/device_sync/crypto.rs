@@ -15,7 +15,7 @@ pub(super) struct Envelope {
 
 pub(super) fn random<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0; N];
-    getrandom::getrandom(&mut bytes).map_err(|_| "The system random number generator failed.")?;
+    getrandom::fill(&mut bytes).map_err(|_| "The system random number generator failed.")?;
     Ok(bytes)
 }
 

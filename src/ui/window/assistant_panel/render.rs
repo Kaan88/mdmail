@@ -2,13 +2,13 @@
 use super::*;
 use ai::markdown::{self, Align, Block, Inline};
 use mdshared_ui::gfx::Brush;
-use parley_panel::{Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, Layout, LayoutContext, LineHeight, StyleProperty};
+use parley::{Alignment, AlignmentOptions, FontFamily, FontStyle, FontWeight, Layout, LayoutContext, LineHeight, StyleProperty};
 use std::ops::Range;
 use std::cell::Cell;
 use std::rc::Rc;
 
 thread_local! {
-    static SHAPER: std::cell::RefCell<(parley_panel::FontContext, LayoutContext<Brush>)> =
+    static SHAPER: std::cell::RefCell<(parley::FontContext, LayoutContext<Brush>)> =
         std::cell::RefCell::new((mdshared_text::shared_fonts(), LayoutContext::new()));
 }
 
@@ -1464,8 +1464,8 @@ mod rich_tests {
         let Shape::Text(text) = &item.shape else { unreachable!() };
         let start = text.text.find(word).unwrap();
         let layout = text.layout.as_deref().unwrap();
-        let cursor = |i| parley_panel::Cursor::from_byte_index(layout, i, parley_panel::Affinity::Downstream);
-        let fragment = parley_panel::Selection::new(cursor(start), cursor(start + word.len())).geometry(layout)[0].0;
+        let cursor = |i| parley::Cursor::from_byte_index(layout, i, parley::Affinity::Downstream);
+        let fragment = parley::Selection::new(cursor(start), cursor(start + word.len())).geometry(layout)[0].0;
         let x = item.rect.x + (fragment.x0 + fragment.x1) as f32 / (2.0 * scale);
         let y = item.rect.y + (fragment.y0 + fragment.y1) as f32 / (2.0 * scale);
         let geometry = transcript::RowFlow::new(page.shown(), 0.0, 0.0);
@@ -1841,8 +1841,8 @@ mod rich_tests {
             let flow = geometry.flow(p.scale);
             let text = geometry.texts[0].0;
             let layout = text.layout.as_deref().unwrap();
-            let cursor = |index| parley_panel::Cursor::from_byte_index(layout, index, parley_panel::Affinity::Downstream);
-            let word = parley_panel::Selection::new(cursor(2), cursor(10));
+            let cursor = |index| parley::Cursor::from_byte_index(layout, index, parley::Affinity::Downstream);
+            let word = parley::Selection::new(cursor(2), cursor(10));
             let fragment = word.geometry(layout)[0].0;
             let view = entry.rich.as_mut().unwrap();
             let now = std::time::Instant::now();

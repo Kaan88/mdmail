@@ -660,7 +660,7 @@ impl Settings {
     fn new_id(&self, _kind: Kind) -> String {
         loop {
             let mut bytes = [0u8; 4];
-            getrandom::getrandom(&mut bytes).expect("random bytes");
+            getrandom::fill(&mut bytes).expect("random bytes");
             let id = format!("c{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
             if self.conn(&id).is_none() { return id; }
         }
