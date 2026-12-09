@@ -88,7 +88,7 @@ pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
 
 fn row_aliases(key: &str) -> &'static [&'static str] {
     match key {
-        "theme" => &["Light or dark"],
+        "theme" => &["Light or dark", "Theme"],
         crate::trust::POLICY_KEY => &["Privacy", "Privacy & security"],
         "hoverActionsMode" => &["Hover and swipe actions", "Message row hover actions"],
         "notificationSoundChoice" => &["Tone"],
@@ -104,6 +104,12 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "calendarTintedEvents" => &["Light event colors"],
         "calendarDayEndHour" => &["Visible hours"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
+        // lane 10 moved these to Accessibility; the words of their old places still find them
+        "fontSize" => &["Text & layout", "Font size"],
+        "plainTextFont" => &["Font for plain text mail"],
+        "toastDuration" => &["In-app notices", "Toast duration"],
+        "showRowActionButton" => &["Row action button"],
+        "unreadCountStyle" => &["Unread count style"],
         key if super::ai::key_test(key).is_some() => &["Test connection"],
         key if matches!(super::ai::conn_field(key), Some((_, "base"))) => &["Base URL", "Endpoint"],
         key if key.starts_with("folder.subscribe:") => &["Subscription"],

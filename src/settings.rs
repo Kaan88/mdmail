@@ -486,6 +486,8 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         ACCENT_KEY => ACCENTS.iter().map(|(v, l)| (json!(v), *l)).collect(),
         "menuShadow" => vec![(json!("none"), "None"), (json!("soft"), "Soft"), (json!("normal"), "Normal"), (json!("strong"), "Strong")],
         // Bulwark FONT_SIZES
+        // the Accessibility schema says "Same as above", but that page has no font row above it
+        "plainTextFont" => vec![(json!("sans"), "Same as the app"), (json!("mono"), "Monospace")],
         "fontSize" => vec![(json!("small"), "Small (87%)"), (json!("medium"), "Normal (100%)"), (json!("large"), "Large (112%)"), (json!("x-large"), "Larger (125%)"),
             (json!("xx-large"), "Extra large (150%)"), (json!("xxx-large"), "Huge (175%)"), (json!("huge"), "Maximum (200%)")],
         // Bulwark MAIL_TEXT_SCALES, MAIL_MIN_FONT_SIZES, TOAST_DURATIONS
@@ -590,9 +592,12 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     ("replyUnderMessage", "Replies under the message", "A reply or forward opens in the reading pane below its message, which folds to one line above it. When off, it takes the whole reading pane, like a new message."),
     ("underlineLinks", "Underline links", "Underlines links in messages, so they don't depend on colour."),
     ("unreadCountStyle", "Unread counts", "How the folder list shows unread mail."),
-    ("mailTextScale", "Message text size", "Overrides Text size (Appearance) for the text inside messages."),
+    ("mailTextScale", "Message text size", "Overrides Text size (above) for the text inside messages."),
+    ("fontSize", "Text size", "Size of text in the app. Messages use this size unless you set their scale separately."),
+    ("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident."),
     ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),
-    ("plainTextFont", "Font for plain text mail", "For messages sent without formatting."),
+    ("plainTextFont", "Plain text mail font", "For messages sent without formatting."),
+    ("a11y.reset", "Reset accessibility settings", "Puts every setting on this page back to its default, including Text size and the confirmations. Do not disturb is not changed."),
     ("groupListByDate", "Group by date", "Shows messages under date headers such as Today, Yesterday and Last week, while the list is sorted by date."),
     // Bulwark's Email tags > Nested tags (S-nestedTags): mdmail lists the tags in the sidebar
     ("nestedTags", "Show tags as a tree", "Nest tags underneath other tags, as Work/Clients under Work. Parents open and close like folders; one that is not a tag itself is a heading."),
@@ -600,6 +605,16 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     ("retentionTrashDays", "Trash retention (days)", "Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Trash keeps its mail until your server removes it."),
     ("retentionJunkDays", "Spam retention (days)", "Messages in Spam longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Spam keeps its mail until your server removes it."),
 ];
+
+/// The Text size option a stored value shows: Bulwark's older "extra-large" is "x-large" (the same
+/// scale in `a11y::font_scale`); anything unknown shows Normal.
+fn font_size_choice(v: Option<&Value>) -> &'static str {
+    match v.and_then(Value::as_str) {
+        Some("extra-large") => "x-large",
+        Some(s) => ["small", "medium", "large", "x-large", "xx-large", "xxx-large", "huge"].into_iter().find(|o| *o == s).unwrap_or("medium"),
+        None => "medium",
+    }
+}
 
 fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
 
@@ -611,17 +626,19 @@ pub const TAG_NEW_CREATE: &str = "tag.new.create";
 
 /// Settings that Bulwark shows on two pages: the one page mdmail shows each on (the schema row on
 /// any other page is left out; the home page builds or borrows it, see `Settings::arrange`).
+/// Text size, Message text size, Show messages as, Plain text mail font, the Actions button,
+/// Unread counts, Notification duration and the three Confirm rows are on Accessibility, as in
+/// Bulwark (settings-plan.md lane 10): their schema rows are native there; only Plain text mail font,
+/// which the Reading tab of the schema also has, needs an entry.
 pub const HOME: &[(&str, &str)] = &[
-    ("fontSize", "appearance"), ("mailTextScale", "appearance"), ("plainTextFont", "reading"),
-    ("sendConfirmation", "composing"), ("mailViewMode", "reading"), ("toastDuration", "notifications"),
+    ("plainTextFont", "accessibility"),
     ("filenameSpaceReplacement", "reading"), ("filenameLowercase", "reading"), ("filenameStripDiacritics", "reading"),
     ("filenameCollapseSeparators", "reading"), ("postExportAction", "reading"),
-    ("showRowActionButton", "message_list"), ("unreadCountStyle", "message_list"),
     ("autoSelectReplyIdentity", "composing"), ("replyIdentityMatch", "composing"),
     ("signaturePosition", "composing"), ("signatureNewMailEnabled", "composing"),
     ("signatureReplyForwardEnabled", "composing"), ("signatureSeparatorEnabled", "composing"),
-    ("deleteAction", "message_list"), ("archiveMode", "message_list"), ("confirmDelete", "message_list"),
-    ("confirmArchive", "message_list"), ("confirmBulkDelete", "message_list"), ("permanentlyDeleteJunk", "message_list"),
+    ("deleteAction", "message_list"), ("archiveMode", "message_list"),
+    ("confirmBulkDelete", "message_list"), ("permanentlyDeleteJunk", "message_list"),
     ("retentionTrashDays", "message_list"), ("retentionJunkDays", "message_list"),
 ];
 
@@ -769,38 +786,38 @@ pub fn page_def(id: &str) -> Option<&'static PageDef> {
 /// order (a key ending in ':' takes every row whose key starts with it).
 type Group = (&'static str, &'static str, &'static [&'static str]);
 
-const APPEARANCE: [Group; 6] = [
-    ("Theme", "", &["theme"]),
-    ("Text & layout", "", &["fontSize", "mailTextScale", "density", "mailLayout", "toolbarPosition", "showToolbarLabels"]),
-    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
+const APPEARANCE: [Group; 7] = [
+    ("Light or dark", "", &["theme"]),
     ("Colour", "Selected rows, buttons and links take the accent. A colour you choose is made readable on the theme.", &[ACCENT_KEY, ACCENT_CUSTOM_KEY]),
+    ("Text & motion", "", &["density"]),
+    ("Layout", "", &["mailLayout", "toolbarPosition", "showToolbarLabels"]),
+    ("Sidebar", "", &["colorfulSidebarIcons", "showFolderTotalCount", "sidebarAccountHead"]),
     ("Shape", "Set menu shadow.", &["menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 4] = [
     ("Display", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
-    ("Quick actions", "Choose the buttons shown when you point at a message.", &["showRowActionButton", "hoverAction:", "hoverActionsMode", "hoverActionsCorner", "unreadCountStyle"]),
-    ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmDelete", "confirmArchive", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
+    ("Quick actions", "Choose the buttons shown when you point at a message.", &["hoverAction:", "hoverActionsMode", "hoverActionsCorner"]),
+    ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
     ("Loading & search", "", &["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"]),
 ];
 const READING: [Group; 4] = [
     ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
-    ("Message display", "", &["mailViewMode", "messageSpacing", "plainTextFont", "emailAlwaysLightMode", "spam.showClean"]),
+    ("Message display", "", &["messageSpacing", "emailAlwaysLightMode", "spam.showClean"]),
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
     ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
 ];
 const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
-    ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
+    ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
 ];
-const NOTIFICATIONS: [Group; 6] = [
+const NOTIFICATIONS: [Group; 5] = [
     ("Do not disturb", "", &["doNotDisturb"]),
     ("New mail", "", &["emailNotificationsEnabled", "pushNotifyInboxOnly", "emailNotificationSound", "faviconUnreadBadge", "unreadBadgeAllAccounts"]),
     ("Calendar notifications", "", &["calendarNotificationsEnabled", "calendarNotificationSound"]),
     ("Sound", "", &[crate::notify::TONE_KEY]),
     ("On this computer", "", &[crate::notify::DEVICE_KEY, crate::notify::PREVIEW_KEY]),
-    ("In-app notices", "", &["toastDuration"]),
 ];
 const CALENDAR: [Group; 3] = [
     ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
@@ -1324,7 +1341,7 @@ impl Settings {
                             .map(|o| (o[0].clone(), o[1].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default(),
                     };
                     if opts.is_empty() { continue; }
-                    let cur = if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else if key == "mailLayout" { json!(mail_layout(&self.prefs)) } else {
+                    let cur = if key == "fontSize" { json!(font_size_choice(self.prefs.get(key))) } else if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else if key == "mailLayout" { json!(mail_layout(&self.prefs)) } else {
                         self.prefs.get(key).cloned().or_else(|| r.get("default").cloned())
                             .unwrap_or(if key == "theme" { json!("dark") } else { Value::Null })
                     };
@@ -1563,18 +1580,15 @@ impl Settings {
                 let sel_pref = |key: &str, label: &str, desc: &str| -> SettingRow {
                     let opts = option_override(key).unwrap_or_default();
                     let cur = self.prefs.get(key).cloned();
-                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, "menuShadow" => 2, _ => 0 });
+                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "calendarDayStartHour" => 8, "menuShadow" => 2, _ => 0 });
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {
-                    // The app and the message body use the same size unless the body has its own preference.
-                    out.push(sel_pref("fontSize", "Text size", "Size of text in the app. Messages use this size unless you set their scale separately."));
                     out.push(sel_pref(ACCENT_KEY, "Accent colour", "Default is mdmail's own terracotta. System accent follows your device colour."));
                     out.push(text("text", ACCENT_CUSTOM_KEY, "Custom colour", "A colour as #rrggbb, for example #0f7b5f. Something else keeps the default.", &self.str(ACCENT_CUSTOM_KEY, "")));
                     out.push(sel_pref("menuShadow", "Menu shadow", "How strong the shadow under popup menus is."));
                 }
                 if tab == "composing" {
-                    out.push(toggle("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident.", self.bool("sendConfirmation", false)));
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {

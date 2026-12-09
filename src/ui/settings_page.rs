@@ -3262,10 +3262,11 @@ mod tests {
             ("privacy", settings::page::PRIVACY, "Remote content"),
             ("remote content", settings::page::PRIVACY, "Remote content"),
             ("Starting and closing", settings::page::DESKTOP, "Starting and closing"),
-            ("Theme", "appearance", "Theme"),
+            ("Theme", settings::page::APPEARANCE, "Light or dark"),
             ("new address", settings::page::ACCOUNT, "My other addresses"),
             ("add address", settings::page::ACCOUNT, "Your addresses"),
-            ("Notification duration", "notifications", "Notification duration"),
+            ("Notification duration", settings::page::ACCESSIBILITY, "Notification duration"),
+            ("In-app notices", settings::page::ACCESSIBILITY, "Notification duration"),
             ("Spaces", "reading", "Spaces in file names"),
         ] {
             let mut page = Page::new(false, settings::Account::default());
@@ -3335,7 +3336,7 @@ mod tests {
         page.apply(master as u32, FormValue::Bool(false));
         for key in ["emailNotificationsEnabled", "emailNotificationSound", "pushNotifyInboxOnly",
             "calendarNotificationsEnabled", "calendarNotificationSound", "faviconUnreadBadge",
-            "unreadBadgeAllAccounts", "toastDuration", "doNotDisturb"] {
+            "unreadBadgeAllAccounts", "doNotDisturb"] {
             let i = page.row_by_key("notifications", key).unwrap();
             let id = form_row(i as u32, &page.rows[i]).unwrap().id().unwrap();
             assert!(page.form.focus_row(id), "{key}");
@@ -3351,17 +3352,23 @@ mod tests {
     fn moved_settings_keep_row_links() {
         let mut page = Page::new(false, settings::Account::default());
         for (link, destination, key) in [
-            ("accessibility/mailTextScale", "appearance", "mailTextScale"),
-            ("accessibility/toastDuration", "notifications", "toastDuration"),
+            ("accessibility/mailTextScale", settings::page::ACCESSIBILITY, "mailTextScale"),
+            ("appearance/fontSize", settings::page::ACCESSIBILITY, "fontSize"),
+            ("accessibility/toastDuration", settings::page::ACCESSIBILITY, "toastDuration"),
+            ("notifications/toastDuration", settings::page::ACCESSIBILITY, "toastDuration"),
+            ("reading/plainTextFont", settings::page::ACCESSIBILITY, "plainTextFont"),
+            ("composing/sendConfirmation", settings::page::ACCESSIBILITY, "sendConfirmation"),
             ("composing/signaturePosition", settings::page::COMPOSING, "signaturePosition"),
             ("addresses/signaturePosition", settings::page::COMPOSING, "signaturePosition"),
             ("addresses/subAddressDelimiter", settings::page::ACCOUNT, "subAddressDelimiter"),
-            ("retention/confirmDelete", settings::page::MESSAGE_LIST, "confirmDelete"),
-            ("message_list/confirmDelete", settings::page::MESSAGE_LIST, "confirmDelete"),
+            ("retention/confirmDelete", settings::page::ACCESSIBILITY, "confirmDelete"),
+            ("message_list/confirmDelete", settings::page::ACCESSIBILITY, "confirmDelete"),
+            ("message_list/showRowActionButton", settings::page::ACCESSIBILITY, "showRowActionButton"),
+            ("retention/retentionTrashDays", settings::page::MESSAGE_LIST, "retentionTrashDays"),
             ("privacy/externalContentPolicy", settings::page::PRIVACY, "externalContentPolicy"),
         ] {
             assert!(page.open_id(link), "{link}");
-            assert_eq!(page.tab_id(), destination);
+            assert_eq!(page.tab_id(), destination, "{link}");
             assert!(page.rows.iter().any(|row| row.key == key), "{link}: {:?}", page.rows);
         }
     }
