@@ -78,6 +78,8 @@ pub enum Cmd {
     DownloadAll,
     /// Save the open message as .eml, then what Settings > Files > After export says.
     SaveEml,
+    /// Save the open message as one of the user's templates.
+    SaveTemplate,
     OpenAtt(usize),
     SaveAtt(usize),
     /// The list's Select all (the list head's menu).
@@ -1521,6 +1523,9 @@ impl Shell {
             items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep().into());
             items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD).into());
             items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD).into());
+            if self.can_save_template() {
+                items.push(Item::new(d(Cmd::SaveTemplate), "Save as &template\u{2026}").icon(icons::MORE).into());
+            }
             if self.can_reader_files() {
                 items.push(Item::new(d(Cmd::Files(None)), "Save to Files…").icon(icons::FOLDER).into());
             }
@@ -1740,6 +1745,7 @@ impl Shell {
             Cmd::AddSender => self.add_message_sender(cx, reader_id),
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::SaveEml => self.save_eml(cx),
+            Cmd::SaveTemplate => self.save_message_as_template(cx),
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),

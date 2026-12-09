@@ -673,7 +673,18 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             let at = rows.iter().position(|r| r.label == "Mail server").unwrap_or(rows.len());
             rows.splice(at..at, meters);
             rows.extend(rest);
-        } else if matches!(tab, "composing" | "addresses") { rows.splice(0..0, extra); }
+        } else if tab == settings::page::COMPOSING || tab == settings::page::ADDRESSES {
+            let mut at = 0;
+            if tab == settings::page::COMPOSING {
+                // the server's template manager has its own heading and stands where the
+                // schema's empty one was (between Signatures and Proofreading)
+                if let Some(i) = rows.iter().position(|r| r.kind == "section" && r.label == "Email templates") {
+                    rows.remove(i);
+                    at = i;
+                }
+            }
+            rows.splice(at..at, extra);
+        }
         else if tab == "organize" {
             // the server describes the folders; the tags are mdmail's own rows (Bulwark's Email
             // tags section, which holds Show tags as a tree) and stand at the page's top, where

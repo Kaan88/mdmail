@@ -100,6 +100,8 @@ Remove template create, edit, insert, fill and save-from-draft in `src/server_se
 
 Parity rows: `G-032`, `G-033`, `G-034`, `G-035`. Restore with `git revert 92cd68b` and reconcile later edits in the affected files.
 
+**Restored 2026-12-09** (branch `wave2/templates`, owner: yes). The revert needed hand reconciliation in `composer_dialog.rs` (the dialog is now the builder's, so the template pages are kinds of the same `Dialog`), `settings_sync.rs` and `identities.rs` (kept main's versions, the signature cleaning no longer depends on `templates.rs`), `server_settings.rs` and `reader_live_tests.rs`. Bulwark 1.22.2's "Save as template" on a message was added on top (`G-111`).
+
 ### Q. Contact activity and related people
 
 Remove the mail and events timeline, related links, chooser and new-contact shortcut. Delete the activity modules and the cold Calendar preview route. Existing relationships stay visible as static contact data. Ordinary contact saves omit `relatedTo`, and vCard conversion still carries it.

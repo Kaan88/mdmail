@@ -130,6 +130,7 @@ pub struct DemoOut {
     pub sent: Vec<String>,
     pub drafts: u32,
     pub(super) hold_park_save: bool,
+    pub(super) templates: Vec<serde_json::Value>,
     /// Replies the demo sent into a conversation (as the server's Sent copies), and the
     /// messages deleted from a conversation card.
     pub thread: Vec<serde_json::Value>,
@@ -159,6 +160,7 @@ pub struct CompState {
     writing_pop: Option<Popover>,
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
+    template_request: u64,
     /// The identities were asked for with this reply; kept until they arrive (a send before
     /// then asks again instead of letting the server pick the sender).
     pub ids_pending: Option<compose::ReplyFrom>,
@@ -1224,6 +1226,7 @@ impl Shell {
                 if let Some(k) = self.composer.as_mut() { k.pop_out(); }
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
+            CPart::Templates => self.composer_templates(cx),
             CPart::Ai => self.open_writing(cx, writing::Entry::Open, false),
             CPart::Format(command) => {
                 let Some(c) = self.composer.as_mut() else { return };
@@ -1339,6 +1342,40 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn composer_templates(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(k) = self.composer.as_mut() else { return };
+        k.dialog = Some(Dialog::templates());
+        let gen = k.gen;
+        self.comp.template_request += 1;
+        let request = self.comp.template_request;
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let result = if crate::templates::supported(&c) { crate::templates::list(&c) }
+                        else { Err("This server cannot store templates.".into()) };
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) || sh.comp.template_request != request { return; }
+                        if let Some(dialog) = sh.composer.as_mut().filter(|c| c.gen == gen).and_then(|c| c.dialog.as_mut()) {
+                            dialog.templates_loaded(result);
+                            cx.request_redraw_all();
+                        }
+                    });
+                });
+            }
+            Session::Demo { .. } => {
+                let mut rows = self.demo_out.templates.clone();
+                rows.push(serde_json::json!({
+                    "name": "Meeting follow-up", "subject": "Following up with {{name}}",
+                    "body": "Hi {{name}},\n\nThanks for meeting on {{date}}.",
+                }));
+                if let Some(d) = k.dialog.as_mut() { d.templates_loaded(Ok(rows)); }
+            }
+            _ => if let Some(d) = k.dialog.as_mut() { d.templates_loaded(Err("Connect to use templates.".into())); },
+        }
+        cx.request_redraw_all();
+    }
+
     fn composer_dialog_action(&mut self, cx: &mut Cx<'_, Msg>, action: DialogAction) {
         let Some(k) = self.composer.as_mut() else { return };
         match action {
@@ -1348,7 +1385,82 @@ impl Shell {
                 k.dialog = None;
                 self.compose_send(cx, Some(at));
             }
+            DialogAction::PickTemplate(template) => {
+                let sender = k.sender_name();
+                let (names, values) = crate::tplflow::fill_values(&template, &sender);
+                if names.is_empty() {
+                    self.composer_dialog_action(cx, DialogAction::Insert(template, values));
+                } else {
+                    k.dialog = Some(Dialog::fill(template, names, values));
+                }
+            }
+            DialogAction::Insert(template, values) => {
+                k.dialog = None;
+                let content = crate::tplflow::render(&template, &values, true);
+                let fields = crate::tplflow::applied(&template, &content, k.input(Fld::Subject).trim().is_empty());
+                k.body_dirty |= k.insert_body_text(&content.body);
+                k.track_quote();
+                k.note.clear();
+                if let Some(subject) = fields.subject { k.set_text(Fld::Subject, &subject); }
+                for (field, addrs) in [(Fld::To, fields.to), (Fld::Cc, fields.cc), (Fld::Bcc, fields.bcc)] {
+                    if let Some(addrs) = addrs {
+                        let i = field as usize;
+                        k.recip[i] = crate::chips::commit(&k.recip[i], &addrs);
+                        if field != Fld::To { k.show_cc = true; }
+                    }
+                }
+                if let Some(index) = fields.identity.as_deref().and_then(compose::choose_identity) {
+                    self.compose_from(cx, index);
+                }
+                self.focus.focus(Fid::Comp(CPart::Body));
+            }
+            DialogAction::Save(name) if name.is_empty() => k.dialog = Some(Dialog::save(k.input(Fld::Subject))),
+            DialogAction::Save(name) => self.save_composer_template(cx, &name),
         }
+    }
+
+    fn save_composer_template(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let Some(k) = self.composer.as_mut() else { return };
+        k.sync_body();
+        let (fields, dropped) = crate::tplflow::draft_fields(true, k.input(Fld::Subject), name);
+        let preview = crate::templates::build(None, &fields, "1970-01-01T00:00:00.000Z", || "demo-template".into());
+        let entry = match preview {
+            Ok(entry) => entry,
+            Err(error) => {
+                if let Some(d) = k.dialog.as_mut() { d.failed(error); }
+                return;
+            }
+        };
+        let gen = k.gen;
+        k.dialog = None;
+        let success = if dropped { "Saved as template (inline images omitted)" } else { "Saved as template" };
+        match &self.session {
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                let guard = c.clone();
+                k.note = "Saving template…".into();
+                k.note_error = false;
+                crate::writeq::other(crate::writeq::global(), &c,
+                    move |c| crate::tplflow::save_fields(c, &fields, dropped),
+                    move |result| { post::hop(move |sh, cx| {
+                        if !sh.is_live(&guard) { return; }
+                        if let Some(k) = sh.composer.as_mut().filter(|k| k.gen == gen) {
+                            k.note_error = result.is_err();
+                            k.note = result.unwrap_or_else(|e| e);
+                        } else {
+                            sh.status = match result { Ok(m) => Status::success(m), Err(e) => Status::error(e) };
+                        }
+                        cx.request_redraw_all();
+                    }); });
+            }
+            Session::Demo { .. } => {
+                self.demo_out.templates.insert(0, entry);
+                k.note = success.into();
+                k.note_error = false;
+            }
+            _ => {}
+        }
+        cx.request_redraw_all();
     }
 
     pub(super) fn composer_body_menu_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
@@ -2628,6 +2740,7 @@ impl Shell {
             }
             "schedule-focus" if self.demo => { self.focus.focus(Fid::Comp(CPart::Schedule)); "ok".into() }
             "schedule-dialog" => { self.composer_act(cx, CPart::Schedule); "ok".into() }
+            "templates" => { self.composer_act(cx, CPart::Templates); "ok".into() }
             "proofread" => {
                 let part = match arg { "next" => CPart::SpellingNext, "prev" => CPart::SpellingPrev, _ => CPart::Proofread };
                 self.composer_act(cx, part);

@@ -203,8 +203,8 @@ fn fits(k: &Kind, v: &Value) -> bool {
         Kind::Days => v.as_array().is_some_and(|a| a.len() <= 7 && a.iter().all(|x| x.as_i64().is_some_and(|d| (0..7).contains(&d)))),
         Kind::Retention => v.as_i64().is_some_and(|n| (0..=crate::settings::RETENTION_MAX).contains(&n)),
         Kind::Delimiter => v.as_str().is_some_and(crate::identities::valid_delimiter),
-        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
-        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
     }
 }
 
@@ -1705,7 +1705,7 @@ mod tests {
         let mut ok = Map::new();
         ok.insert("x".into(), json!("y".repeat(MAX_BLOB_BYTES - 200)));
         let (parts, _) = encode(&ok, "2026-11-25T10:00:00.000Z", "aa").unwrap();
-        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
+        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| crate::templates::value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
         let d = describe(None, Some("Your settings are too big to sync (25000 of 20480 bytes)."));
         assert!(d.contains("Sign-ins") && d.ends_with("Last sync failed: Your settings are too big to sync (25000 of 20480 bytes)."), "{d}");
         assert!(describe(Some(UNSUPPORTED), None).starts_with("Not available"));

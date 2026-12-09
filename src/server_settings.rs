@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub struct Cache {
     /// The demo's pages: no server behind them (the parts that need one say so, `offline_note`).
     pub demo: bool,
+    /// Composing > Email templates: the New template form is open (it is closed until asked for).
+    pub tpl_open: bool,
     /// The account the pages are for (`Client::state_key`), set as the signed-in account changes
     /// (see [`set_account`]).
     pub account: String,
@@ -75,6 +77,27 @@ pub struct Cache {
     pub archived_more: bool,
     /// The server refused the archive to a browser (OAuth) sign-in: it only allows the `full` scope.
     pub archived_oauth: bool,
+    pub templates: Vec<Value>,
+    pub tpl_name: String,
+    pub tpl_subject: String,
+    pub tpl_body: String,
+    /// Id of the template the form edits ("" while it makes a new one).
+    pub tpl_edit: String,
+    pub tpl_category: String,
+    pub tpl_to: String,
+    pub tpl_cc: String,
+    pub tpl_bcc: String,
+    pub tpl_html: bool,
+    pub tpl_fav: bool,
+    pub tpl_error: String,
+    /// Whether the server keeps metadata: 0 not known yet (not loaded, or the load failed),
+    /// 1 it does, 2 it does not.
+    pub tpl_state: u8,
+    /// Bumped whenever the form is cleared, switched to another template or typed in, so a save
+    /// that finishes later clears only the form it was started from.
+    pub tpl_gen: u64,
+    /// The template the form edits, as it was loaded (its `updatedAt` is what a save checks).
+    pub tpl_old: Option<Value>,
     pub rules: Vec<Value>,
     pub rules_locked: bool,
     pub filters_loaded: bool,
@@ -155,6 +178,7 @@ pub fn demo_identities() -> Shared {
         let mut k = c.lock().unwrap_or_else(|e| e.into_inner());
         (k.owner, k.owner_user, k.owner_key, k.ids_loaded) = ("demo".into(), "robin@example.com".into(), "robin@example.com@demo".into(), true);
         k.demo = true;
+        k.tpl_state = 1;
         k.identities = vec![
             json!({"id": "i1", "email": "robin@example.com", "name": "Robin Ashgrove", "mayDelete": false,
                 "textSignature": "Robin Ashgrove
@@ -393,6 +417,21 @@ pub const CAL_COLORS: [(&str, &str); 14] = [
     ("#f97316", "Orange"), ("#06b6d4", "Cyan"), ("#84cc16", "Lime"), ("#6366f1", "Indigo"), ("#a855f7", "Purple"), ("#e11d48", "Rose"), ("#0ea5e9", "Sky"),
 ];
 
+fn form_fields(k: &Cache) -> crate::templates::Fields {
+    crate::templates::Fields {
+        name: k.tpl_name.clone(), subject: k.tpl_subject.clone(), body: k.tpl_body.clone(), html: k.tpl_html, category: k.tpl_category.clone(),
+        to: crate::templates::split_addrs(&k.tpl_to), cc: crate::templates::split_addrs(&k.tpl_cc), bcc: crate::templates::split_addrs(&k.tpl_bcc), favorite: k.tpl_fav,
+    }
+}
+
+fn clear_tpl_form(k: &mut Cache) {
+    k.tpl_open = false;
+    k.tpl_old = None;
+    k.tpl_gen += 1;
+    k.tpl_edit.clear(); k.tpl_name.clear(); k.tpl_subject.clear(); k.tpl_body.clear(); k.tpl_category.clear();
+    k.tpl_to.clear(); k.tpl_cc.clear(); k.tpl_bcc.clear(); k.tpl_html = false; k.tpl_fav = false; k.tpl_error.clear();
+}
+
 /// Calendars as the management page lists them: by sortOrder, then name.
 pub fn sorted_calendars(list: &[Value]) -> Vec<Value> {
     let mut v = list.to_vec();
@@ -526,6 +565,8 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.scripts.clear();
     k.script_text.clear();
     k.rules_locked = false;
+    clear_tpl_form(&mut k);
+    (k.templates, k.tpl_state) = (vec![], 0);
     (k.archived, k.archived_pos, k.archived_more, k.archived_oauth) = (vec![], 0, false, false);
     clear_vacation(&mut k);
 }
@@ -842,6 +883,16 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 k.identities = ids;
                 k.ids_loaded = true;
             }
+            "composing" => {
+                let owner = claim_client(cache, c);
+                // a failed load is an error on the page, not an empty list
+                let tpls = crate::templates::list(c)?;
+                let supported = crate::templates::supported(c);
+                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if k.owner != owner { return Ok(()); }
+                k.templates = tpls;
+                k.tpl_state = if supported { 1 } else { 2 };
+            }
             "security" => {
                 // the masked addresses load even when the account security part fails
                 let sec = crate::security::load(c, cache);
@@ -1128,7 +1179,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", &format!("folder.counter:{id}"), "Folder message count", "", count, false));
             }
         }
-        "account" | "addresses" if !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
+        "account" | "addresses" | "composing" if tab == "composing" || !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
             if tab == "account" { out.extend(quota); }
             let list = ordered_identities(&k);
             let edit_label = |id: &str| -> &str {
@@ -1163,6 +1214,47 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 identity_form_rows(&k, &mut out);
             }
             // the signatures are edited with their address on Account & addresses (Composing links there)
+            if tab == "composing" {
+                out.push(row("section", "", "Email templates", "Reusable messages, shared with Bulwark (kept in your Inbox's metadata). Insert them from the composer.", "", false));
+                if k.tpl_state == 2 {
+                    out.push(row("value", "", "This server keeps no metadata", "Templates need it (Stalwart 1.0 or later has it), so none can be stored or shown here.", "", false));
+                }
+                for t in &k.templates {
+                    let id = t["id"].as_str().unwrap_or("");
+                    let mut desc = t["subject"].as_str().unwrap_or("").to_string();
+                    if let Some(c) = t["category"].as_str().filter(|c| !c.is_empty()) { desc = if desc.is_empty() { c.into() } else { format!("{c} · {desc}") }; }
+                    if t["isHTML"] == true { desc = if desc.is_empty() { "Rich text".into() } else { format!("{desc} · rich text") }; }
+                    out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else if k.confirm_delete == format!("edit:{id}") { "Click again to discard what you typed" } else { "Edit" }, false));
+                    out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", "Delete", false));
+                }
+                let editing = !k.tpl_edit.is_empty();
+                // the form only when asked for (or holding something typed): ten fields always open
+                // under the list was most of the page
+                let typed = format!("{:?}", form_fields(&k)) != format!("{:?}", crate::templates::Fields::default());
+                if !editing && !k.tpl_open && !typed {
+                    if k.tpl_state != 2 {
+                        if k.templates.is_empty() {
+                            if let Some(h) = out.iter_mut().rev().find(|r| r.kind == "section" && r.label == "Email templates") { h.desc = format!("No templates yet. {}", h.desc); }
+                        }
+                        out.push(row("button", "server.tpl.new", "", "", "New template", false));
+                    }
+                    return Some(out);
+                }
+                out.push(row("section", "", if editing { "Edit template" } else { "New template" }, "", "", false));
+                out.push(row("text", "server.tpl.name", "Name", "", &k.tpl_name, false));
+                out.push(row("text", "server.tpl.category", "Category", "Optional", &k.tpl_category, false));
+                out.push(row("text", "server.tpl.subject", "Subject", "", &k.tpl_subject, false));
+                out.push(row("toggle", "server.tpl.html", "Rich text (HTML) body", "Off: plain text. On: the body below is HTML; scripts and the like are removed when it is saved.", "", k.tpl_html));
+                out.push(row("textarea", "server.tpl.body", if k.tpl_html { "Body (HTML)" } else { "Body" },
+                    "Placeholders: {{recipient_name}}, {{company}}, {{date}}, {{short_date}}, {{day}}, {{month}}, {{year}}, {{day_of_week}}, {{sender_name}}, or your own; {{name:default}} gives a default.", &k.tpl_body, false));
+                out.push(row("text", "server.tpl.to", "To", "Comma separated; put in new messages", &k.tpl_to, false));
+                out.push(row("text", "server.tpl.cc", "Cc", "", &k.tpl_cc, false));
+                out.push(row("text", "server.tpl.bcc", "Bcc", "", &k.tpl_bcc, false));
+                out.push(row("toggle", "server.tpl.fav", "Favourite", "", "", k.tpl_fav));
+                if !k.tpl_error.is_empty() { out.push(row("value", "", "Not saved", &k.tpl_error, "", false)); }
+                out.push(row("button", "server.tpl.create", "", "", if editing { "Save changes" } else { "Save template" }, false));
+                out.push(row("button", "server.tpl.cancel", "", "", "Cancel", false));
+            }
             return Some(out);
         }
         _ => return None,
@@ -1199,6 +1291,27 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
         }
         if let Some(editor) = &mut k.rule_editor { crate::rule_settings::edit(editor, field, value); }
         return None;
+    }
+    if key.starts_with("server.tpl.") { k.tpl_gen += 1; }
+    match key {
+        "server.tpl.name" => { k.tpl_name = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.subject" => { k.tpl_subject = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.body" => { k.tpl_body = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.category" => { k.tpl_category = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.to" => { k.tpl_to = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.cc" => { k.tpl_cc = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.bcc" => { k.tpl_bcc = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.html" => {
+            // the body changes format with the switch (Bulwark template-form.tsx toggleHTML)
+            let on = value.as_bool().unwrap_or(false);
+            if on != k.tpl_html {
+                k.tpl_body = if on { crate::rte::html::export(&crate::rte::model::Doc { blocks: crate::rte::html::import_text(&k.tpl_body) }) } else { crate::rte::html::html_text(&k.tpl_body) };
+            }
+            k.tpl_html = on;
+            return None;
+        }
+        "server.tpl.fav" => { k.tpl_fav = value.as_bool().unwrap_or(false); return None; }
+        _ => {}
     }
     if key == "server.cal.newname" { k.new_cal = value.as_str().unwrap_or("").to_string(); return None; }
     if key == "server.book.newname" { k.new_book = value.as_str().unwrap_or("").to_string(); return None; }
@@ -1447,6 +1560,7 @@ pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)
         "server.folder" => (&k.mailboxes, "folder", "The server may refuse to delete a folder that is in use.", |m| m["role"].as_str().unwrap_or("").is_empty()),
         "server.cal" => (&k.calendars, "calendar", "This also deletes all events in the calendar.", |v| v["isDefault"] != true),
         "server.book" => (&k.books, "address book", "This also deletes all contacts in the address book.", |v| v["isDefault"] != true),
+        "server.tpl" => (&k.templates, "template", "Existing messages are kept.", |_| true),
         "server.rule" if !k.rules_locked => (&k.rules, "rule", "The filter will stop acting on incoming mail.", |_| true),
         _ => return None,
     };
@@ -1573,6 +1687,59 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         let tags = if field == "new" || field.starts_with("edit:") { crate::tags::defs() } else { vec![] };
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         return crate::rule_settings::press(&mut k, field, tags);
+    }
+    // the New template form opens on this page only (nothing goes to the server)
+    if key == "server.tpl.new" {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_open = true;
+        return None;
+    }
+    if key == "server.tpl.cancel" {
+        clear_tpl_form(&mut cache.lock().unwrap_or_else(|e| e.into_inner()));
+        return None;
+    }
+    if let Some(id) = key.strip_prefix("server.tpl.edit:") {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.tpl_edit == id { return Some(Box::new(|_, _| Ok(()))); }
+        // what is half typed is not thrown away by one click
+        let dirty = format!("{:?}", form_fields(&k)) != format!("{:?}", k.tpl_old.as_ref().map(crate::templates::fields_of).unwrap_or_default());
+        let ask = format!("edit:{id}");
+        if dirty && k.confirm_delete != ask { k.confirm_delete = ask; return Some(Box::new(|_, _| Ok(()))); }
+        k.confirm_delete.clear();
+        if let Some(t) = k.templates.iter().find(|t| t["id"] == id).cloned() {
+            let f = crate::templates::fields_of(&t);
+            k.tpl_edit = id.to_string();
+            k.tpl_gen += 1;
+            (k.tpl_name, k.tpl_subject, k.tpl_body, k.tpl_category, k.tpl_html, k.tpl_fav) = (f.name, f.subject, f.body, f.category, f.html, f.favorite);
+            (k.tpl_to, k.tpl_cc, k.tpl_bcc) = (f.to.join(", "), f.cc.join(", "), f.bcc.join(", "));
+            k.tpl_error.clear();
+            k.tpl_old = Some(t);
+        }
+        return Some(Box::new(|_, _| Ok(())));
+    }
+    if key == "server.tpl.create" {
+        let (old, f, generation) = {
+            let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !k.tpl_edit.is_empty() && k.tpl_old.is_none() { return Some(Box::new(|_, k: &Shared| { let e = "This template is no longer in the list; reload and try again.".to_string(); k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) })); }
+            (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen)
+        };
+        return Some(Box::new(move |c: &Client, k: &Shared| {
+            match crate::templates::save(c, old.as_ref(), &f) {
+                // only when the form still holds what was saved (the user may have moved to another template)
+                Ok(()) => { let mut k = k.lock().unwrap_or_else(|e| e.into_inner()); if k.tpl_gen == generation { clear_tpl_form(&mut k); } Ok(()) }
+                Err(e) => { k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) }
+            }
+        }));
+    }
+    if let Some(id) = key.strip_prefix("server.tpl.delete:") {
+        if !confirmed { return None; }
+        let id = id.to_string();
+        return Some(Box::new(move |c: &Client, k: &Shared| {
+            crate::templates::delete(c, &id)?;
+            // the form was editing the template just deleted
+            let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
+            if k.tpl_edit == id { clear_tpl_form(&mut k); }
+            Ok(())
+        }));
     }
     if let Some(id) = key.strip_prefix("server.restore:") {
         let id = id.to_string();
@@ -2308,6 +2475,34 @@ mod tests {
     }
 
     #[test]
+    fn composing_page_lists_templates_and_edit_and_delete_reach_them() {
+        let cache = cache_with(vec![], vec![]);
+        let t = json!({"id": "t1", "name": "Hello", "subject": "Hi {{name}}", "body": "b", "isHTML": false, "category": "Work", "isFavorite": false});
+        { let mut k = cache.lock().unwrap(); k.templates = vec![t.clone()]; k.tpl_state = 1; }
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let r = rows("composing", &cache, &prefs).expect("Composing has server rows");
+        assert!(r.iter().any(|x| x.kind == "section" && x.label == "Email templates"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.edit:t1" && x.label == "Hello" && x.desc.contains("Work")));
+        assert!(r.iter().any(|x| x.key == "server.tpl.delete:t1"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.new"));
+        // the addresses page no longer carries them
+        assert!(rows("addresses", &cache, &prefs).is_none_or(|r| r.iter().all(|x| !x.key.starts_with("server.tpl."))));
+        assert!(crate::ui::settings_page::server_tab(crate::settings::page::COMPOSING));
+        // Edit opens the form with the template's fields; the delete prompt names it
+        assert!(button("server.tpl.edit:t1", &cache).is_some());
+        assert_eq!(cache.lock().unwrap().tpl_name, "Hello");
+        let r = rows("composing", &cache, &prefs).unwrap();
+        assert!(r.iter().any(|x| x.key == "server.tpl.name" && x.text == "Hello"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.create" && x.text == "Save changes"));
+        assert_eq!(delete_prompt("server.tpl.delete:t1", &cache).map(|p| p.0), Some("Delete template \u{201c}Hello\u{201d}?".to_string()));
+        assert!(button_impl("server.tpl.delete:t1", &cache, true).is_some());
+        // a new account starts without them
+        set_account(&cache, "other");
+        let k = cache.lock().unwrap();
+        assert!(k.templates.is_empty() && k.tpl_edit.is_empty() && k.tpl_name.is_empty());
+    }
+
+    #[test]
     fn account_page_shows_storage_usage_even_without_identities() {
         let q = vec![
             json!({"id": "1", "resourceType": "octets", "scope": "account", "types": ["Email"], "used": 1024 * 1024, "hardLimit": 4 * 1024 * 1024}),
@@ -2328,7 +2523,9 @@ mod tests {
     fn no_quota_adds_nothing_and_other_pages_never_show_it() {
         assert!(rows("account", &cache_with(vec![], vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
         let q = vec![json!({"resourceType": "octets", "used": 1, "hardLimit": 2})];
-        assert!(rows("composing", &cache_with(q.clone(), vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
+        // Composing shows no storage (its rows are the templates')
+        let composing = rows("composing", &cache_with(q.clone(), vec![]), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        assert!(composing.iter().all(|x| x.kind != "meter"));
         // The account page keeps storage and the address page shows identities.
         let ids = vec![json!({"id": "i1", "email": "ann@example.test", "name": "Ann"})];
         let cache = cache_with(q, ids);

@@ -141,7 +141,7 @@ pub const SERVER_FAILED: &str = "This page could not be read from the server: us
 
 /// The parts of pages whose rows come from the server, in part or whole (`server_settings::rows`),
 /// each read by `server_settings::load` under its own name.
-pub const SERVER_PARTS: [&str; 9] = ["account", "addresses", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
+pub const SERVER_PARTS: [&str; 10] = ["account", "addresses", "composing", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
 
 /// The server-backed parts of page `id` (`settings::PAGES`), in the page's order.
 pub fn server_parts(id: &str) -> Vec<&'static str> {
@@ -315,7 +315,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
         settings::page::READING => "Opening messages, attachments and remote content.",
-        settings::page::COMPOSING => "Writing, replying and sending.",
+        settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::RULES => "The automatic reply while you are away, and the filters the server runs on new mail.",
         settings::page::FOLDERS => "Organise mail with folders and tags.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
