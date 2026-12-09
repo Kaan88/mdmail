@@ -2006,11 +2006,12 @@ mod tests {
 
     #[test]
     fn import_export_reset_roundtrip() {
+        // the assistant's settings.json is shared: the lock; the prefs go to a file of this
+        // test's own (under cfg(test) config_dir() is one folder for every test, so APPDATA
+        // changes nothing, and other tests read and write the shared prefs.json meanwhile)
         let _files = TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("mdmail-settings-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        #[allow(unused_unsafe)]
-        unsafe { std::env::set_var("APPDATA", &dir); }
+        let _prefs = CacheScope::new();
+        let _ = std::fs::remove_file(crate::config_dir().join("settings.json"));
         let mut s = Settings { schema: schema(), prefs: Default::default() };
 
         // Bulwark-shaped: flat settings object.
@@ -2127,7 +2128,6 @@ mod tests {
         assert!(s.prefs.is_empty());
         assert!(!crate::config_dir().join("settings.json").exists());
         assert!(Settings::load().prefs.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

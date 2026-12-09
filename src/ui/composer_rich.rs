@@ -90,6 +90,8 @@ pub(super) struct Frame {
     pub(super) caret: Rect,
     pub(super) line: Rect,
     pub(super) candidate: Option<Rect>,
+    /// Where a reply's "•••" pill goes: under the text (folded quote) or under the open quote.
+    pub(super) pill_y: f32,
 }
 
 impl Frame {
@@ -157,6 +159,12 @@ impl SelectionUnit {
 
 pub(super) struct RichBody {
     pub(super) editor: Editor,
+    /// A reply's or forward's original (its lead, the quote, what follows it): kept as it is,
+    /// drawn under the editable text and sent after it.
+    island: Vec<crate::rte::model::Block>,
+    footer: String,
+    footer_stamp: u64,
+    footer_h: f32,
     projected: Projection,
     layouts: RichLayouts,
     ime: ime::Composer,
@@ -177,15 +185,88 @@ impl RichBody {
     // The current stable composer handles atomic images, reply/forward islands, and signature
     // boundaries. Enable this surface only where every displayed block has direct RTE offsets.
     pub(super) fn supported(doc: &Doc) -> bool {
-        crate::rte::model::rich_surface_supported(doc)
+        match crate::rte::quote::island_start(doc) {
+            // the original stays a block of its own; the text above it and after it is text
+            Some(at) => at > 0 && {
+                let (head, island) = doc.blocks.split_at(at);
+                crate::rte::model::rich_surface_supported(&Doc { blocks: head.to_vec() })
+                    && island.iter().filter(|b| !matches!(b.kind, Kind::Quoted { .. })).all(|b| {
+                        crate::rte::model::rich_surface_supported(&Doc { blocks: vec![b.clone()] })
+                    })
+                    && island.iter().filter(|b| matches!(b.kind, Kind::Quoted { .. })).count() == 1
+            },
+            None => crate::rte::model::rich_surface_supported(doc),
+        }
     }
 
-    pub(super) fn new(doc: Doc) -> Self {
+    pub(super) fn new(mut doc: Doc) -> Self {
+        let island = match crate::rte::quote::island_start(&doc) {
+            Some(at) if at > 0 => doc.blocks.split_off(at),
+            _ => Vec::new(),
+        };
+        let mut body = Self::editable(doc);
+        body.set_island(island);
+        body
+    }
+
+    /// The same original under new text (the body's text was replaced).
+    pub(super) fn with_island(doc: Doc, island: Vec<crate::rte::model::Block>) -> Self {
+        let mut body = Self::editable(doc);
+        body.set_island(island);
+        body
+    }
+
+    pub(super) fn island(&self) -> &[crate::rte::model::Block] { &self.island }
+
+    /// The whole document: the edited text, then the original as it is.
+    pub(super) fn full_doc(&self) -> Doc {
+        if self.island.is_empty() { return self.editor.doc.clone(); }
+        let mut blocks = self.editor.doc.blocks.clone();
+        blocks.extend(self.island.iter().cloned());
+        Doc { blocks }
+    }
+
+    /// Fold or open the quote under the text. True when it changed.
+    pub(super) fn set_quote_open(&mut self, want: bool) -> bool {
+        let Some(open) = self.island.iter_mut().find_map(|b| match &mut b.kind {
+            Kind::Quoted { open, cite: true, .. } => Some(open),
+            _ => None,
+        }) else { return false; };
+        if *open == want { return false; }
+        *open = want;
+        let island = std::mem::take(&mut self.island);
+        self.set_island(island);
+        true
+    }
+
+    fn set_island(&mut self, island: Vec<crate::rte::model::Block>) {
+        const SHOWN: usize = 256 * 1024;
+        let mut footer = if island.is_empty() { String::new() } else { crate::rte::quote::island_text(&island) };
+        if footer.len() > SHOWN {
+            let mut at = SHOWN;
+            while !footer.is_char_boundary(at) { at -= 1; }
+            footer.truncate(at);
+            footer.push_str("
+…");
+        }
+        let mut hash = DefaultHasher::new();
+        footer.hash(&mut hash);
+        self.footer_stamp = hash.finish();
+        self.footer = footer;
+        self.footer_h = 0.0;
+        self.island = island;
+    }
+
+    fn editable(doc: Doc) -> Self {
         let editor = Editor::new(doc).with_history_budget(mdshared_ui::textarea::MAX_UNDO_BYTES);
         let projected = Projection::new(&editor.doc);
         Self {
             heights: vec![None; projected.starts.len()],
             editor,
+            island: Vec::new(),
+            footer: String::new(),
+            footer_stamp: 0,
+            footer_h: 0.0,
             projected,
             layouts: RichLayouts::new(),
             ime: ime::Composer::new(),
@@ -448,7 +529,21 @@ impl RichBody {
     }
 
     fn content_height(&self) -> f32 {
+        self.text_height() + self.footer_h
+    }
+
+    fn text_height(&self) -> f32 {
         self.tops.last().copied().unwrap_or_default()
+    }
+
+    fn footer_layout(&mut self, gfx: &mut Gfx, style: Style, ink: Rgb) -> Option<Rc<RichBlock>> {
+        if self.footer.is_empty() { return None; }
+        let base = BlockStyle::new(style.area.size, ink, style.link).line_height(super::composer::BODY_LINE);
+        let width = (style.area.rect.w - 8.0).max(1.0);
+        let text = BlockText::new(&self.footer, base);
+        let mut stamp = DefaultHasher::new();
+        (self.footer_stamp, ink).hash(&mut stamp);
+        Some(self.layouts.layout(gfx, u64::MAX, stamp.finish(), width, style.area.scale, &text))
     }
 
     fn scroll_to(&mut self, y: f32, area: Rect) {
@@ -513,6 +608,7 @@ impl RichBody {
             }
         }
         self.update_tops(style, composition);
+        self.footer_h = self.footer_layout(gfx, style, style.colors.text).map_or(0.0, |l| l.height());
         if reveal {
             self.reveal_line(index, line, area);
         }
@@ -604,11 +700,20 @@ impl RichBody {
             block::draw(p, &layout, x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
             rows.push(Row { range, x, y, layout });
         }
+        let text_end = view.y + self.text_height() - self.scroll;
+        let mut pill_y = text_end;
+        if let Some(footer) = self.footer_layout(p.gfx, style, style.colors.text) {
+            if text_end < view.bottom() && text_end + footer.height() > view.y {
+                block::draw(p, &footer, view.x, text_end, &colors, &[], None);
+            }
+            let folded = self.island.iter().any(|b| matches!(b.kind, Kind::Quoted { open: false, cite: true, .. }));
+            if !folded { pill_y = text_end + footer.height(); }
+        }
         if let Some((track, thumb)) = self.bars(view) {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
         }
         p.restore(clip);
-        Frame { rows, caret: rect, line, candidate }
+        Frame { rows, caret: rect, line, candidate, pill_y }
     }
 
     fn bars(&self, view: Rect) -> Option<(Rect, Rect)> {
