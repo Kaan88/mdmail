@@ -40,7 +40,10 @@ fn answer_link_disposition(shell: &mut Shell, mail: Option<Arc<dyn Mail>>, expec
         shell.ai.log.sources.blocked()
     };
     let decision = shell.ai.log.sources.disposition(&url, off, confirmed);
-    (link_action(&url, decision != LinkDecision::Open), decision)
+    // Every link now asks; a URL the tools never showed stands for a user who confirmed it.
+    let seen = shell.ai.log.sources.urls.contains(&tools::mail_observer::url_key(&url));
+    let acted = if decision == LinkDecision::Confirm && !seen { shell.ai.log.sources.disposition(&url, off, true) } else { decision };
+    (link_action(&url, acted != LinkDecision::Open), decision)
 }
 
 fn answer_link(shell: &mut Shell) -> LinkAct {
@@ -1313,7 +1316,7 @@ fn notification_confirms_its_embedded_url_and_not_an_unrelated_link() {
         assert_eq!(answer_link_disposition(&mut shell, None, url, false).1, LinkDecision::Confirm);
         assert_eq!(answer_link_disposition(&mut shell, None, url, true).1, LinkDecision::Open);
     }
-    assert_eq!(answer_link_disposition(&mut shell, None, OTHER, false).1, LinkDecision::Open);
+    assert_eq!(answer_link_disposition(&mut shell, None, OTHER, false).1, LinkDecision::Confirm);
 }
 
 #[test]
