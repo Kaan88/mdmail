@@ -165,15 +165,6 @@ fn explain(err: String, tokens: Option<&crate::oauth::Tokens>) -> String {
     if curable && err == crate::jmap::NO_PERMISSION { format!("{err} If you signed in with your browser, sign in again to allow this.") } else { err }
 }
 
-/// The one entry for "Sign in again" buttons on Settings pages (masked addresses, account
-/// security). `reason` names what needs it. For now it only returns the line the sign-in form
-/// shows; the window then runs the existing repair flow (browser sign-in asking for the Stalwart
-/// scopes, replacing the saved sign-in when it comes back). It does not sign out. To be replaced
-/// by the shared reusable action at merge.
-pub fn sign_in_again(reason: &str) -> String {
-    format!("Continue in your browser to allow {reason}.")
-}
-
 /// The arguments of the first `method` response; else the server's method error; else a note.
 pub fn result_of<'a>(responses: &'a [Value], method: &str) -> Result<&'a Value, String> {
     if let Some(r) = responses.iter().find(|r| r[0] == method) { return Ok(&r[1]); }
@@ -666,6 +657,12 @@ fn run(st: &mut State, work: impl FnOnce(&Client) -> Result<Update, String> + Se
         match r { Ok(update) => { update(&mut g.sec); Ok(()) } Err(e) => Err(e) }
     }))
 }
+
+/// The key of a Settings button that signs the account out and opens the sign-in form again (the
+/// saved browser login is forgotten, the server and user stay filled in), for a page that needs a
+/// password or app-password sign-in. The window handles it (`Window::sign_in_again`); any page
+/// may use it as `row("button", SIGN_IN_AGAIN_KEY, ...)`.
+pub const SIGN_IN_AGAIN_KEY: &str = "server.sign-in-again";
 
 /// How the app signs out on the event loop (set by main): the password change ended this session,
 /// and the user is asked to sign in again with the message shown on the sign-in page. The hook is

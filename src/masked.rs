@@ -66,7 +66,7 @@ pub fn address_domains<'a>(emails: impl IntoIterator<Item = &'a str>) -> Vec<Str
 }
 
 /// What the page tells when it cannot show masked addresses (never a silent hide): the line and
-/// whether signing in again can cure it. `oauth`: a browser sign-in; `forbidden`: the server
+/// whether signing in again can cure it. `oauth`: a browser sign-in that lacks a scope it asked for (`oauth::lacks_requested_scope`); `forbidden`: the server
 /// refused the list.
 pub fn why_missing(oauth: bool, forbidden: bool) -> (&'static str, &'static str, bool) {
     match (forbidden, oauth) {

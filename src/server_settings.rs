@@ -69,6 +69,12 @@ pub struct Cache {
     pub confirm_delete: String,
     pub error: String,
     pub archived: Vec<Value>,
+    /// How many ids the server has handed out so far (the next page starts there, less the items
+    /// restored since), and whether the last page was full (there may be more).
+    pub archived_pos: usize,
+    pub archived_more: bool,
+    /// The server refused the archive to a browser (OAuth) sign-in: it only allows the `full` scope.
+    pub archived_oauth: bool,
     pub rules: Vec<Value>,
     pub rules_locked: bool,
     pub filters_loaded: bool,
@@ -112,7 +118,7 @@ pub struct Cache {
     /// account has addresses on, and whether the session is a browser sign-in (a new one can cure a missing capability).
     pub masked_domain: String,
     pub masked_domains: Vec<String>,
-    pub masked_oauth: bool,
+    pub masked_oauth: bool, // browser sign-in that signing in again can cure
     pub masked_notice: String,
     pub masked_busy: bool,
     pub masked_no_create: bool,
@@ -333,7 +339,6 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
     }
     if !k.masked_notice.is_empty() { out.push(row("value", "", &k.masked_notice, "", "", false)); }
     if k.masked_state != 0 && k.masked_state != 3 { out.push(row("button", "server.masked.refresh", "", "", "Refresh", false)); }
-    if k.masked_state == 4 && k.masked_oauth { out.push(row("button", "server.signin.again.masked", "", "", "Sign in again", false)); }
     out
 }
 
@@ -521,6 +526,7 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.scripts.clear();
     k.script_text.clear();
     k.rules_locked = false;
+    (k.archived, k.archived_pos, k.archived_more, k.archived_oauth) = (vec![], 0, false, false);
     clear_vacation(&mut k);
 }
 
@@ -566,7 +572,8 @@ fn archive_hint(err: String, oauth: bool) -> String {
 fn load_masked(c: &Client, cache: &Shared) {
     let owner = claim_client(cache, c);
     let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
-    let oauth = c.tokens().is_some();
+    // only a browser sign-in that lacks a scope it asked for can be cured by signing in again
+    let oauth = c.tokens().is_some_and(|t| crate::oauth::lacks_requested_scope(&t));
     // no management capability on this account: Bulwark hides the section; mdmail says why
     // (a browser sign-in without the Stalwart scopes is the usual cause on v1.2.4)
     if crate::masked::context(c).is_none() {
@@ -776,21 +783,30 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
             "organize" => store_mailboxes(cache, &c.state_key(), c.mailboxes()?),
             "recover" => {
                 // Stalwart's deleted-item archive (x:ArchivedItem), as Bulwark's Recover deleted items
-                let acc = c.account.clone();
-                let mut q = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/query", {"accountId": acc, "filter": {"accountId": acc}, "limit": 500}, "q"]]))?;
-                if q[0][0] == "error" && q[0][1]["type"] == "unsupportedFilter" {
-                    q = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/query", {"accountId": acc, "limit": 500}, "q"]]))?;
+                // a reload (after a restore or a Load more) keeps how deep the list was read
+                let depth = { let k = cache.lock().unwrap_or_else(|e| e.into_inner()); if k.account == key { k.archived_pos.max(ARCHIVE_PAGE) } else { ARCHIVE_PAGE } };
+                let mut all = ArchivePage { items: vec![], ids: 0, more: false };
+                loop {
+                    let page = match fetch_archived(c, all.ids) {
+                        Ok(p) => p,
+                        // Stalwart only lets the `full` OAuth scope reach the archive; mdmail never asks for it
+                        Err(e) if all.ids == 0 && e == crate::jmap::NO_PERMISSION && c.tokens().is_some() => {
+                            let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if k.account == key { k.archived = vec![]; k.archived_pos = 0; k.archived_more = false; k.archived_oauth = true; }
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    all.ids += page.ids;
+                    all.more = page.more;
+                    all.items.extend(page.items);
+                    if !all.more || all.ids >= depth { break; }
                 }
-                if q[0][0] == "error" { return Err(crate::jmap::method_error(&q[0][1])); }
-                let ids: Vec<Value> = q[0][1]["ids"].as_array().cloned().unwrap_or_default();
-                let mut items = vec![];
-                for chunk in ids.chunks(c.max_get()) {
-                    let g = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/get", {"accountId": acc, "ids": chunk}, "g"]]))?;
-                    if g[0][0] == "error" { return Err(crate::jmap::method_error(&g[0][1])); }
-                    items.extend(g[0][1]["list"].as_array().cloned().unwrap_or_default());
-                }
-                items.sort_by(|a, b| b["archivedAt"].as_str().unwrap_or("").cmp(a["archivedAt"].as_str().unwrap_or("")));
-                cache.lock().unwrap_or_else(|e| e.into_inner()).archived = items;
+                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if k.account != key { return Ok(()); }
+                k.archived_oauth = false;
+                (k.archived, k.archived_pos) = (vec![], 0);
+                absorb_archived(&mut k, all);
             }
             "calendars" => {
                 let acc = c.personal_account_for(crate::calendar::CAL).ok_or("This login has no personal calendar account.")?;
@@ -852,6 +868,68 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
 pub fn security_answered_empty(cache: &Shared) -> bool {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     k.sec.checked && k.masked_state != 0 && k.sec.cap.is_none() && !k.masked_shown
+}
+
+const ARCHIVE_PAGE: usize = 100;
+
+/// One page of the archive, newest first: the ids from `position` (Stalwart sorts by id only, and
+/// ids are time-ordered, so id descending is newest first), then their items.
+struct ArchivePage { items: Vec<Value>, ids: usize, more: bool }
+
+fn fetch_archived(c: &Client, position: usize) -> Result<ArchivePage, String> {
+    let acc = c.account.clone();
+    let query = |filter: bool, sort: bool| {
+        let mut a = json!({"accountId": acc, "limit": ARCHIVE_PAGE + 1, "position": position});
+        if filter { a["filter"] = json!({"accountId": acc}); }
+        if sort { a["sort"] = json!([{"property": "id", "isAscending": false}]); }
+        c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/query", a, "q"]]))
+    };
+    let (mut filter, mut sort) = (true, true);
+    let mut q = query(filter, sort)?;
+    for _ in 0..2 {
+        match q[0][1]["type"].as_str() {
+            Some("unsupportedFilter") if q[0][0] == "error" && filter => filter = false,
+            Some("unsupportedSort") if q[0][0] == "error" && sort => sort = false,
+            _ => break,
+        }
+        q = query(filter, sort)?;
+    }
+    if q[0][0] == "error" { return Err(crate::jmap::method_error(&q[0][1])); }
+    let mut ids: Vec<Value> = q[0][1]["ids"].as_array().cloned().unwrap_or_default();
+    // one more than a page asked for tells whether there is a next page
+    let more = ids.len() > ARCHIVE_PAGE;
+    ids.truncate(ARCHIVE_PAGE);
+    let mut items = vec![];
+    for chunk in ids.chunks(c.max_get()) {
+        let g = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/get", {"accountId": acc, "ids": chunk}, "g"]]))?;
+        if g[0][0] == "error" { return Err(crate::jmap::method_error(&g[0][1])); }
+        items.extend(g[0][1]["list"].as_array().cloned().unwrap_or_default());
+    }
+    Ok(ArchivePage { more, ids: ids.len(), items })
+}
+
+/// Add a page to the list: nothing twice, newest deletion first.
+fn absorb_archived(k: &mut Cache, page: ArchivePage) {
+    k.archived_pos += page.ids;
+    k.archived_more = page.more;
+    for it in page.items {
+        if k.archived.iter().any(|x| x["id"] == it["id"]) { continue; }
+        k.archived.push(it);
+    }
+    k.archived.sort_by(|a, b| b["archivedAt"].as_str().unwrap_or("").cmp(a["archivedAt"].as_str().unwrap_or("")));
+}
+
+/// What an archived item is called, what it is, and a detail line: by its real type, since the
+/// archive also holds events, contacts, files and filter scripts.
+fn archived_parts(it: &Value) -> (String, &'static str, String) {
+    let text = |k: &str| it[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    match it["@type"].as_str().unwrap_or("Email") {
+        "CalendarEvent" => (text("title").unwrap_or_else(|| "(no title)".into()), "Event", crate::mail::parse_time(&it["startTime"]).map(|t| format!("starts {}", crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false))).unwrap_or_default()),
+        "ContactCard" => (text("name").unwrap_or_else(|| "(no name)".into()), "Contact", String::new()),
+        "FileNode" => (text("name").unwrap_or_else(|| "(no name)".into()), "File", String::new()),
+        "SieveScript" => (text("name").unwrap_or_else(|| "(no name)".into()), "Filter script", String::new()),
+        _ => (text("subject").unwrap_or_else(|| "(no subject)".into()), "Message", text("from").unwrap_or_default()),
+    }
 }
 
 /// What a part that lives on the server shows without one (the demo, signed out): a heading with
@@ -919,7 +997,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 Some(rows) => out.extend(rows),
                 // the server answered and the account has no management capability: say so
                 // (a browser sign-in without the Stalwart scopes is the usual cause on v1.2.4)
-                None if k.sec.checked => out.extend(security_missing_rows(!k.sec.password_session)),
+                None if k.sec.checked && k.masked_state != 0 => out.extend(security_missing_rows(k.masked_oauth)),
                 None => {}
             }
             out.extend(masked.unwrap_or_default());
@@ -952,17 +1030,25 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "recover" => {
-            let empty = k.error.is_empty() && k.archived.is_empty();
+            let empty = k.error.is_empty() && k.archived.is_empty() && !k.archived_oauth;
             out.push(row("section", "", "Recover deleted items", "", "", false));
-            if empty {
-                out.push(row("empty", "", "Nothing to recover", "There are no recoverable messages in the server’s archive.", "archive", false));
+            if k.archived_oauth {
+                out.push(row("value", "", "Not available with this sign-in", "Your server only lets a password or app-password sign-in see its archive of deleted items. You signed in with your browser. Sign in again with your password or an app password to recover items.", "", false));
+                out.push(row("button", crate::security::SIGN_IN_AGAIN_KEY, "Sign in again", "Signs you out here, then sign in with a password or an app password.", "Sign in again", false));
             }
-            for it in k.archived.iter().take(300) {
+            if empty {
+                out.push(row("empty", "", "Nothing to recover", "There are no recoverable items in the server’s archive.", "archive", false));
+            }
+            for it in k.archived.iter() {
                 let id = it["id"].as_str().unwrap_or("");
                 let when = crate::mail::parse_time(&it["archivedAt"])
                     .map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false)).unwrap_or_default();
-                let subj = it["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
-                out.push(row("button", &format!("server.restore:{id}"), subj, &format!("{}  ·  deleted {when}", it["from"].as_str().unwrap_or("")), "Restore", false));
+                let (title, kind, detail) = archived_parts(it);
+                let desc = if detail.is_empty() { format!("{kind}  ·  deleted {when}") } else { format!("{kind}  ·  {detail}  ·  deleted {when}") };
+                out.push(row("button", &format!("server.restore:{id}"), &title, &desc, "Restore", false));
+            }
+            if k.archived_more {
+                out.push(row("button", "server.recover.more", "Older items", "There are more deleted items on the server.", "Load more", false));
             }
         }
         "calendars" => {
@@ -1491,7 +1577,17 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             let r = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/set", {"accountId": acc, "update": { id.clone(): {"status": "requestRestore"} }}, "r"]]))?;
             if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
             if let Some(e) = r[0][1]["notUpdated"].get(&id) { return Err(crate::jmap::set_error(e)); }
-            k.lock().unwrap_or_else(|e| e.into_inner()).archived.retain(|x| x["id"] != id.as_str());
+            let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
+            g.archived.retain(|x| x["id"] != id.as_str());
+            Ok(())
+        }));
+    }
+    if key == "server.recover.more" {
+        return Some(Box::new(|c: &Client, k: &Shared| {
+            let (pos, owner) = { let g = k.lock().unwrap_or_else(|e| e.into_inner()); (g.archived_pos, g.account.clone()) };
+            let page = fetch_archived(c, pos)?;
+            let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
+            if g.account == owner { absorb_archived(&mut g, page); }
             Ok(())
         }));
     }
@@ -2036,6 +2132,68 @@ pub fn default_collection(c: &Client, book: bool, id: &str) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recover_load_more_survives_the_reload_after_a_job() {
+        use super::{button, load, set_account, Shared};
+        use serde_json::{json, Value};
+        let all: Vec<u32> = (1..=250).rev().collect();
+        let gone = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+        let g2 = gone.clone();
+        let c = crate::jmap::Client::fake("https://recover.example.test", "acc", &[], move |calls| {
+            let (m, a, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], calls[0][2].clone());
+            let live: Vec<u32> = all.iter().copied().filter(|i| !g2.lock().unwrap().contains(i)).collect();
+            Ok(vec![match m {
+                "x:ArchivedItem/query" => {
+                    let (pos, lim) = (a["position"].as_u64().unwrap() as usize, a["limit"].as_u64().unwrap() as usize);
+                    json!([m, {"ids": live.iter().skip(pos).take(lim).map(|i| i.to_string()).collect::<Vec<_>>()}, tag])
+                }
+                "x:ArchivedItem/get" => {
+                    let list: Vec<Value> = a["ids"].as_array().unwrap().iter().map(|i| json!({"id": i, "@type": "Email", "subject": format!("m{i}"), "archivedAt": format!("2026-01-01T00:{:02}:{:02}Z", i.as_str().unwrap().parse::<u32>().unwrap() / 60 % 60, i.as_str().unwrap().parse::<u32>().unwrap() % 60)})).collect();
+                    json!([m, {"list": list}, tag])
+                }
+                "x:ArchivedItem/set" => {
+                    for id in a["update"].as_object().unwrap().keys() { g2.lock().unwrap().push(id.parse().unwrap()); }
+                    json!([m, {}, tag])
+                }
+                other => panic!("{other}"),
+            }])
+        });
+        let cache = Shared::default();
+        set_account(&cache, &c.state_key());
+        load("recover", &c, &cache);
+        let n = |cache: &Shared| { let k = cache.lock().unwrap(); (k.archived.len(), k.archived_more) };
+        assert_eq!(n(&cache), (100, true));
+        // Load more, then the reload every Settings job ends with
+        button("server.recover.more", &cache).unwrap()(&c, &cache).unwrap();
+        load("recover", &c, &cache);
+        assert_eq!(n(&cache), (200, true));
+        button("server.recover.more", &cache).unwrap()(&c, &cache).unwrap();
+        assert_eq!(n(&cache), (250, false));
+        // a restore and the reload: the depth stays, one item fewer
+        button("server.restore:250", &cache).unwrap()(&c, &cache).unwrap();
+        load("recover", &c, &cache);
+        assert_eq!(n(&cache), (249, false));
+    }
+
+    #[test]
+    fn recover_labels_items_by_type_and_pages_without_repeats() {
+        use super::{absorb_archived, archived_parts, ArchivePage, Cache};
+        use serde_json::json;
+        let ev = json!({"id": "e", "@type": "CalendarEvent", "title": "Dentist", "startTime": "2026-12-01T09:00:00Z", "archivedAt": "2026-12-03T00:00:00Z"});
+        assert_eq!(archived_parts(&ev).1, "Event");
+        assert_eq!(archived_parts(&ev).0, "Dentist");
+        assert_eq!(archived_parts(&json!({"@type": "ContactCard", "name": "Ann"})), ("Ann".into(), "Contact", String::new()));
+        assert_eq!(archived_parts(&json!({"@type": "FileNode", "name": "a.txt"})).1, "File");
+        assert_eq!(archived_parts(&json!({"@type": "Email", "subject": "", "from": "a@b.c"})), ("(no subject)".into(), "Message", "a@b.c".into()));
+        let mut k = Cache::default();
+        let mail = |id: &str, at: &str| json!({"id": id, "@type": "Email", "subject": id, "archivedAt": at});
+        absorb_archived(&mut k, ArchivePage { items: vec![mail("a", "2026-12-02T00:00:00Z"), mail("b", "2026-12-03T00:00:00Z")], ids: 2, more: true });
+        absorb_archived(&mut k, ArchivePage { items: vec![mail("b", "2026-12-03T00:00:00Z"), mail("c", "2026-12-01T00:00:00Z"), mail("d", "2026-11-30T00:00:00Z")], ids: 3, more: false });
+        let ids: Vec<&str> = k.archived.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["b", "a", "c", "d"]);
+        assert_eq!((k.archived_pos, k.archived_more), (5, false));
+    }
+
     #[test]
     fn settings_delete_requires_the_shared_confirmation_and_rechecks_the_item() {
         use super::{button, confirmed_delete, delete_prompt, Shared};

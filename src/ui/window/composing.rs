@@ -1588,7 +1588,7 @@ impl Shell {
             }
             // a session that cannot make one says why instead of offering it (never a silent gap)
             let gap = match &self.session {
-                Session::Live { client } if crate::masked::context(client).is_none() => Some(crate::masked::why_missing(client.tokens().is_some(), false)),
+                Session::Live { client } if crate::masked::context(client).is_none() => Some(crate::masked::why_missing(client.tokens().is_some_and(|t| crate::oauth::lacks_requested_scope(&t)), false)),
                 _ => None,
             };
             match gap {

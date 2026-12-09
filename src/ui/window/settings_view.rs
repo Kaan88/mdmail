@@ -632,6 +632,8 @@ impl Shell {
                 if matches!(tab.as_str(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES) && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
+                    // Restore and Load more are not saves
+                    Ok(()) if tab == "recover" => String::new().as_info(),
                     Ok(()) => Status::success("Saved."),
                     Err(e) if e.starts_with("Not saved:") => Status::error(e),
                     Err(e) => Status::error(format!("Not saved: {e}")),
@@ -1025,6 +1027,7 @@ impl Shell {
                 }
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
+            crate::security::SIGN_IN_AGAIN_KEY => self.sign_in_again(cx, "Sign in with your password or an app password to use that page."),
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();
@@ -1197,7 +1200,10 @@ impl Shell {
         if !matches!(self.session, Session::Live { .. }) { return; }
         self.repair_account_row(cx, &account);
         if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
-            self.signin.status = crate::security::sign_in_again("account settings and masked addresses");
+            // keep what the account had: a login that was not remembered stays so
+            self.signin.remember = !account.login.sign_again;
+            // Settings > Security opens again when the new sign-in is up
+            self.switch_settings_tab = Some(crate::settings::page::PRIVACY.to_string());
             self.submit_signin(cx, signin::Method::Sso);
         }
     }
