@@ -494,7 +494,6 @@ impl RichBody {
     }
 
     fn row_height(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> f32 {
-        if self.hidden(index) { return 0.0; }
         let ink = style.colors.placeholder;
         match self.quote_layout(gfx, style, index, ink) {
             Some(quote) => quote.height(),
@@ -502,15 +501,7 @@ impl RichBody {
         }
     }
 
-    /// A folded reply hides its attribution line with the quote (Bulwark folds both).
-    fn hidden(&self, i: usize) -> bool {
-        let Some(q) = self.quote_index() else { return false; };
-        let lead = crate::rte::quote::island_start(&self.editor.doc).unwrap_or(q);
-        (lead..q).contains(&i) && matches!(self.editor.doc.blocks[q].kind, Kind::Quoted { open: false, cite: true, .. })
-    }
-
     fn height(&self, style: Style, i: usize) -> f32 {
-        if self.hidden(i) { return 0.0; }
         self.heights[i].unwrap_or_else(|| {
             let text = &self.projected.text[self.projected.range(i)];
             let size = self.row_size(style, i);

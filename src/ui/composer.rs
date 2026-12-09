@@ -1256,7 +1256,7 @@ impl Composer {
         } else {
             let required = inline_images || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
             !required && (compose::plain_text_only()
-                || (self.quote.is_none() && !self.authored_formatting() && !self.template_html))
+                || (!self.has_quote() && !self.authored_formatting() && !self.template_html))
         };
         Fields {
             to: self.recip[0].clone(),
@@ -1930,6 +1930,14 @@ impl Composer {
     }
 
     /// Whether the "•••" pill shows: a reply has its original folded away or open.
+    /// The draft holds a quoted original (the formatting body's own block, or the text area's).
+    fn has_quote(&self) -> bool {
+        match &self.rich_body {
+            Some(rich) => rich.quote_state().is_some(),
+            None => self.quote.is_some(),
+        }
+    }
+
     pub fn quote_pill(&self) -> bool {
         match &self.rich_body {
             Some(rich) => rich.quote_state().is_some_and(|(_, cite)| cite),
@@ -1944,6 +1952,8 @@ impl Composer {
         match action {
             QuoteAction::Remove => {
                 if !rich.remove_quote() { return false; }
+                // AI writing, the greeting and the own-text checks stop using the original
+                self.quote = None;
                 self.sync_rich_preview();
             }
             QuoteAction::EditAsText => {
@@ -6615,7 +6625,9 @@ mod tests {
 
     fn rich_html(c: &mut Composer) -> String {
         c.body_dirty = true;
-        sent(c).html.unwrap()
+        // without a quote or formatting the draft goes out as text alone
+        let o = sent(c);
+        o.html.unwrap_or(o.text)
     }
 
     #[test]
@@ -6664,6 +6676,24 @@ mod tests {
         type_body(&mut c, &t);
         let o = sent(&mut c);
         assert!(o.text.starts_with("Hi\nOn ") && o.text.contains("> Lunch at two?"), "{}", o.text);
+    }
+
+    #[test]
+    fn a_folded_reply_keeps_its_attribution_line_visible_and_editable() {
+        // every row of the body is drawn: the caret never goes where nothing is shown
+        let _scopes = rich_prefs();
+        let mut c = opened_reply(&reply_msg());
+        assert!(!c.quote.as_ref().unwrap().open);
+        type_at(&mut c, 0, "Hi");
+        let at = c.body.text().find("On ").unwrap();
+        assert_eq!(&c.body.text()[..at], "Hi
+");
+        // Delete at the end of the text joins the visible attribution line, as any paragraph
+        let rich = c.rich_body.as_mut().unwrap();
+        assert!(rich.replace(2..3, ""));
+        let h = rich_html(&mut c);
+        assert!(h.contains("HiOn "), "{h}");
+        assert_eq!(h.matches("<blockquote>older</blockquote>").count(), 1, "{h}");
     }
 
     #[test]
