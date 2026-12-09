@@ -1627,7 +1627,7 @@ mod careful_tests {
                 vec![(Role::Cancel, "Cancel"), (Role::Primary, "Import 3 events")], "Import 3 events", Some("Cancel")),
             ("calendar import, results pending", cal_dialogs::built("Import calendar", 560.0, 300.0, "Dismiss remaining", true, "Import"),
                 vec![(Role::Cancel, "Dismiss remaining"), (Role::Secondary, "Check results"), (Role::Primary, "Import")], "Import", Some("Dismiss remaining")),
-            ("custom repeat", calendar_editor::custom_repeat_dialog(3), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Done")], "Done", Some("Cancel")),
+            ("custom repeat", crate::ui::repeat_dialog::custom_repeat_dialog(3), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Done")], "Done", Some("Cancel")),
             ("event editor", calendar_editor::event_dialog(300.0, "Save"), vec![(Role::Cancel, "Cancel"), (Role::Primary, "Save")], "Save", Some("Cancel")),
             ("upload conflict", files_view::conflict_dialog("a.txt", 480.0),
                 vec![(Role::Cancel, "Skip"), (Role::SafeDefault, "Keep both"), (Role::Secondary, "Replace")], "Keep both", None), // Escape gives the whole upload up: the window answers it, not a button

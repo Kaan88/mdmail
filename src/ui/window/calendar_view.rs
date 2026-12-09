@@ -951,7 +951,11 @@ impl Shell {
             Op::Move { id, scope, .. } if move_undoable(id, *scope) => self.cal.page.as_ref().and_then(|p| p.occurrence_start(id))
                 .map(|(to, all_day)| UndoOp::CalendarMove { id: id.clone(), to, all_day, scope: *scope }),
             // ticking off a repeating task completes one occurrence: Undo opens it again
-            Op::TaskDone(id, true) => self.task_tick_undo(id),
+            // an occurrence ticked on the grid: Undo opens that one again
+            Op::TaskDone(id, true) => match calendar::rid_of(id) {
+                Some(rid) => Some(UndoOp::TaskReopen { id: calendar::base_id(id).to_string(), rid: rid.to_string() }),
+                None => self.task_tick_undo(id),
+            },
             Op::TaskPatch(id, p) if p.get("progress") == Some(&json!("completed")) => self.task_tick_undo(id),
             _ => None,
         };
@@ -1105,10 +1109,16 @@ impl Shell {
             }
             Op::Visible(id, shown) => calendar::set_call(c, "Calendar/set", json!({"update": {id: {"isVisible": shown}}})),
             Op::TaskDone(id, done) => {
-                let mut patch = serde_json::Map::new();
-                patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
-                let patch = Self::fresh_series(c, find(&id), &id).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch));
-                cal_editor::update(c, &id, patch, false)
+                let base = calendar::base_id(&id);
+                let patch = match calendar::rid_of(&id) {
+                    Some(rid) => cal_extra::occurrence_progress_patch(&Self::fresh_series(c, find(&id), base).ok_or("That task is gone.")?, rid, done),
+                    None => {
+                        let mut patch = serde_json::Map::new();
+                        patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
+                        Self::fresh_series(c, find(&id), base).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch))
+                    }
+                };
+                cal_editor::update(c, base, patch, false)
             }
             Op::TaskReopen(id, rid) => {
                 let m = Self::fresh_series(c, find(&id), &id).ok_or("That task is gone.")?;
@@ -1537,9 +1547,14 @@ impl Shell {
             Op::Visible(..) => Ok(0),
             Op::TaskDone(id, done) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
-                let mut patch = serde_json::Map::new();
-                patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
-                let patch = cal_extra::series_progress_patch(&self.cal.events[at], patch);
+                let patch = match calendar::rid_of(&id) {
+                    Some(rid) => cal_extra::occurrence_progress_patch(&self.cal.events[at], rid, done),
+                    None => {
+                        let mut patch = serde_json::Map::new();
+                        patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
+                        cal_extra::series_progress_patch(&self.cal.events[at], patch)
+                    }
+                };
                 apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
                 Ok(0)
             }

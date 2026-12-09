@@ -8,6 +8,8 @@ use crate::ui::textin::UndoPass;
 use super::icons;
 use super::metrics::Metrics;
 use crate::cal_extra::{self, TaskForm, TaskItem};
+use crate::recurrence::Rule;
+use super::repeat_dialog::{RepeatDialog, RepeatOut, RText};
 use chrono::{Datelike, NaiveDate};
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::field::{self, FramedField};
@@ -72,6 +74,10 @@ pub struct TaskPanel {
     list: String,
     repeat: i32,
     repeat_text: String,
+    /// The custom rule (with `repeat` 5).
+    rule: Option<Rule>,
+    /// The custom repeat dialog (shared with the event editor), open over the window.
+    cust: Option<Box<RepeatDialog>>,
     steps: Vec<(String, bool)>,
     adding: bool,
     step_field: FramedField,
@@ -124,7 +130,7 @@ impl TaskPanel {
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
@@ -142,9 +148,9 @@ impl TaskPanel {
     pub fn scroll_pos(&self) -> f32 { self.scroll }
     pub fn set_scroll(&mut self, s: f32) { self.scroll = s; }
     /// The panel has the keyboard or a popup open: keys are its.
-    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.is_some() || self.due.is_open() }
+    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.is_some() || self.due.is_open() || self.cust.is_some() }
     /// A press is held on one of its buttons.
-    pub fn pressing(&self) -> bool { self.pressed.is_some() || self.due.is_open() }
+    pub fn pressing(&self) -> bool { self.pressed.is_some() || self.due.is_open() || self.cust.is_some() }
     /// Something else was pressed: popups close, text in the fields is written.
     pub fn blur(&mut self) -> TAct {
         self.drop = None;
@@ -157,10 +163,12 @@ impl TaskPanel {
     }
 
     /// Whether typed text goes to the panel.
-    pub fn wants_text(&self) -> bool { matches!(self.focus, PFoc::Title | PFoc::Step | PFoc::Notes | PFoc::Due | PFoc::DueTime) }
+    pub fn wants_text(&self) -> bool { self.cust.is_some() || matches!(self.focus, PFoc::Title | PFoc::Step | PFoc::Notes | PFoc::Due | PFoc::DueTime) }
     pub fn notes_focused(&self) -> bool { self.focus == PFoc::Notes }
     /// A list or the calendar is open over the notes.
-    pub fn overlay_open(&self) -> bool { self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() }
+    pub fn overlay_open(&self) -> bool { self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() || self.cust.is_some() }
+    /// The custom repeat dialog is open.
+    pub fn repeat_dialog_open(&self) -> bool { self.cust.is_some() }
     pub fn focus_notes(&mut self) { self.focus = PFoc::Notes; self.drop = None; }
     pub fn has_focus(&self) -> bool { self.focus != PFoc::None }
 
@@ -173,7 +181,7 @@ impl TaskPanel {
             due_date: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             has_time: time.is_some(), due_time: time.map(|t| format!("{:02}:{:02}", t.hour(), t.minute())).unwrap_or_else(|| "09:00".into()),
             priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
-            alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts, start: self.base.start.clone(), due_raw: self.base.due_raw.clone(),
+            rule: self.rule.clone().filter(|_| self.repeat == 5), alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts, start: self.base.start.clone(), due_raw: self.base.due_raw.clone(),
             steps: self.steps.clone(), list: self.list.clone(),
         }
     }
@@ -194,7 +202,40 @@ impl TaskPanel {
     pub fn set_alert(&mut self, n: i32) { if (0..cal_extra::TASK_ALERTS.len() as i32).contains(&n) { self.alert = n; } }
     /// A status ([`STATUSES`]): Completed is the done box.
     pub fn set_progress(&mut self, n: i32) { if (0..=3).contains(&n) { self.progress = n; self.done = n == 2; } }
-    pub fn set_repeat(&mut self, n: i32) { if (0..=4).contains(&n) { self.repeat = n; self.repeat_text.clear(); } }
+    pub fn set_repeat(&mut self, n: i32) { if (0..=4).contains(&n) { self.repeat = n; self.repeat_text.clear(); self.rule = None; } }
+    /// A rule from the custom repeat dialog: a plain one is its preset.
+    pub fn set_custom_rule(&mut self, r: Rule) {
+        if r.is_simple() {
+            self.set_repeat(match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 });
+        } else {
+            self.repeat = 5;
+            self.repeat_text = r.summary();
+            self.rule = Some(r);
+        }
+    }
+
+    /// Opens the custom repeat dialog on the task's rule, repeating from its due date (its start,
+    /// or today, without one), as Bulwark's task modal does.
+    pub fn open_custom_repeat(&mut self) {
+        if self.locked { return; }
+        let due = self.due.date().map(naive).map(|d| d.and_time(self.due.time().and_then(|t| chrono::NaiveTime::from_hms_opt(t.hour() as u32, t.minute() as u32, 0)).unwrap_or_default()));
+        let start = due.or_else(|| crate::recurrence::parse_local(&self.base.start)).unwrap_or_else(|| self.today.and_hms_opt(9, 0, 0).unwrap());
+        self.cust = Some(Box::new(RepeatDialog::new(self.rule.as_ref().filter(|_| self.repeat == 5), start, self.first_weekday)));
+        self.drop = None;
+        self.focus = PFoc::None;
+    }
+
+    /// The custom rule the open dialog gives (the automation channel and the tests).
+    pub fn custom_rule(&self) -> Option<Rule> { self.cust.as_ref().map(|c| c.rule()) }
+
+    /// The dialog's answer: Done writes the rule.
+    fn cust_out(&mut self, o: RepeatOut) -> TAct {
+        match o {
+            RepeatOut::Open => TAct::Redraw,
+            RepeatOut::Cancel => { self.cust = None; TAct::Redraw }
+            RepeatOut::Done(r) => { self.cust = None; self.set_custom_rule(r); self.flush_idle() }
+        }
+    }
     pub fn set_due(&mut self, d: Option<NaiveDate>, time: Option<(u8, u8)>) {
         self.due.set_date(d.map(date_of));
         self.due.set_time(time.and_then(|(h, m)| Time::new(h, m)));
@@ -247,6 +288,7 @@ impl TaskPanel {
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.ptr = (x, y);
+        if let Some(c) = self.cust.as_mut() { return c.pointer_move(x, y); }
         let h = self.hit_at(x, y);
         let listed = self.due.time_list_pointer(x, y);
         let changed = h != self.hover || self.due.is_open() || listed;
@@ -263,10 +305,11 @@ impl TaskPanel {
         }
     }
 
-    pub fn contains(&self, x: f32, y: f32) -> bool { self.rect.contains(x, y) || self.due.is_open() || self.drop.as_ref().is_some_and(Drop::is_open) }
+    pub fn contains(&self, x: f32, y: f32) -> bool { self.cust.is_some() || self.rect.contains(x, y) || self.due.is_open() || self.drop.as_ref().is_some_and(Drop::is_open) }
 
     pub fn press(&mut self, x: f32, y: f32) -> TAct {
         self.ptr = (x, y);
+        if let Some(c) = self.cust.as_mut() { c.press(x, y); return TAct::Redraw; }
         let today = date_of(self.today);
         let labels = self.labels();
         if self.due.is_open() {
@@ -300,6 +343,7 @@ impl TaskPanel {
 
     pub fn release(&mut self, x: f32, y: f32) -> TAct {
         self.ptr = (x, y);
+        if let Some(c) = self.cust.as_mut() { let o = c.release(x, y); return self.cust_out(o); }
         let o = self.due.release(self.due_r, x, y);
         if o == Outcome::Changed { return self.flush_idle(); }
         let Some(p) = self.pressed.take() else { return TAct::Redraw };
@@ -324,6 +368,7 @@ impl TaskPanel {
     }
 
     pub fn wheel(&mut self, dy: f32) -> bool {
+        if self.cust.is_some() { return false; }
         if self.due.time_list_open() {
             return self.due.time_list_wheel(self.ptr.0, self.ptr.1, dy);
         }
@@ -353,7 +398,9 @@ impl TaskPanel {
             DropKind::List => (self.lists.iter().map(|l| (l.1.clone(), Some(l.2))).collect(), self.lists.iter().position(|l| l.0 == self.list).unwrap_or(0)),
             DropKind::Repeat => {
                 let mut items: Vec<_> = REPEATS.iter().map(|s| (s.to_string(), None)).collect();
+                // a series repeats from its due date or start: without either, no custom rule (Bulwark task-modal)
                 if self.repeat == 5 { items.push((format!("Custom: {}", self.repeat_text), None)); }
+                else if self.can_repeat_custom() { items.push(("Custom\u{2026}".into(), None)); }
                 (items, self.repeat as usize)
             }
             DropKind::Reminder => {
@@ -363,14 +410,28 @@ impl TaskPanel {
             }
             DropKind::Status => (STATUSES.iter().map(|s| (s.to_string(), None)).collect(), self.status() as usize),
         };
-        Drop::new(kind, anchor, items, selected)
+        let drop = Drop::new(kind, anchor, items, selected);
+        // choosing the selected "Custom: ..." again opens the dialog on that rule
+        if kind == DropKind::Repeat { drop.reselect() } else { drop }
+    }
+
+    /// A custom rule can be made: the panel writes, and the task has a due date or a start.
+    fn can_repeat_custom(&self) -> bool { !self.locked && (self.due.date().is_some() || !self.base.start.is_empty()) }
+
+    /// A choice from the Repeat list: a preset, or the custom dialog (its last row).
+    fn choose_repeat(&mut self, i: usize) -> TAct {
+        if i < REPEATS.len() { self.set_repeat(i as i32); return self.flush_idle(); }
+        if self.repeat == 5 || self.can_repeat_custom() { self.open_custom_repeat(); }
+        TAct::Redraw
     }
 
     pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        if let Some(c) = self.cust.as_mut() { c.observe_dropdown(event); return; }
         Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
     }
 
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> Option<TAct> {
+        if let Some(c) = self.cust.as_mut() { return c.dropdown_event(cx, keyed, event).then_some(TAct::Redraw); }
         if self.due.is_open() { return None; }
         if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
             self.drop = None;
@@ -399,7 +460,7 @@ impl TaskPanel {
             InputOutcome::Chosen(i) => {
                 match kind {
                     DropKind::List => { if let Some(list) = self.lists.get(i) { self.list.clone_from(&list.0); } }
-                    DropKind::Repeat => { if i < REPEATS.len() { self.repeat = i as i32; } }
+                    DropKind::Repeat => return Some(self.choose_repeat(i)),
                     DropKind::Reminder => self.set_alert(i as i32),
                     DropKind::Status => self.set_progress(i as i32),
                 }
@@ -464,6 +525,8 @@ impl TaskPanel {
     }
 
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> TAct {
+        let today = self.today;
+        if let Some(c) = self.cust.as_mut() { let o = c.key(name, mods, typed, today); return self.cust_out(o); }
         let labels = self.labels();
         let td = date_of(self.today);
         let (r, area) = (self.due_r, self.rect);
@@ -662,16 +725,25 @@ impl TaskPanel {
         datepicker::draw_time_list(p, pal, &mut self.due, self.rect);
         if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, r); }
     }
+
+    /// The custom repeat dialog over the window `win` (drawn after the rest of the page).
+    pub fn draw_dialog(&mut self, p: &mut Painter, pal: &Palette, win: Rect, focused: bool) {
+        let today = self.today;
+        if let Some(c) = self.cust.as_mut() { c.draw(p, pal, win, focused, today); }
+    }
 }
 
 /// The panel's single-line fields, for the pointer's editing (`ui::textin`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextKey { Title, Step }
+pub enum TextKey { Title, Step, N, Count }
+
+fn text_key(k: RText) -> TextKey { match k { RText::N => TextKey::N, RText::Count => TextKey::Count } }
 
 impl textin::Fields for TaskPanel {
     type Key = TextKey;
 
     fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
+        if let Some(c) = self.cust.as_ref() { return c.text_at(x, y).map(text_key); }
         // an open list or calendar takes the press first
         if self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() { return None; }
         match self.hit_at(x, y) {
@@ -682,21 +754,27 @@ impl textin::Fields for TaskPanel {
     }
 
     fn text_focus(&self) -> Option<TextKey> {
+        if let Some(c) = self.cust.as_ref() { return c.text_focus().map(text_key); }
         match self.focus { PFoc::Title => Some(TextKey::Title), PFoc::Step => Some(TextKey::Step), _ => None }
     }
 
     fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
         let at = |h: PHit| self.hits.iter().find(|(k, _)| *k == h).map(|(_, r)| *r).unwrap_or_default();
         let (tr, sr) = (at(PHit::Title), at(PHit::StepField));
-        vec![
+        let mut v = vec![
             Slot { key: TextKey::Title, field: Field::Framed(&mut self.title), input: &mut self.title_in, r: tr },
             Slot { key: TextKey::Step, field: Field::Framed(&mut self.step_field), input: &mut self.step_in, r: sr },
-        ]
+        ];
+        if let Some(c) = self.cust.as_deref_mut() { v.extend(c.text_slots(text_key)); }
+        v
     }
 
-    fn text_edited(&mut self, _: TextKey) {}
+    fn text_edited(&mut self, k: TextKey) {
+        let r = match k { TextKey::N => RText::N, TextKey::Count => RText::Count, _ => return };
+        if let Some(c) = self.cust.as_deref_mut() { c.text_edited(r); }
+    }
 
-    fn text_menu_open(&self) -> bool { self.title_in.menu_open() || self.step_in.menu_open() }
+    fn text_menu_open(&self) -> bool { self.title_in.menu_open() || self.step_in.menu_open() || self.cust.as_ref().is_some_and(|c| c.text_menu_open()) }
 }
 
 #[cfg(test)]
@@ -836,6 +914,62 @@ mod tests {
         p.set_due(None, None);
         let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
         assert!(patch["due"].is_null());
+    }
+
+    #[test]
+    fn custom_in_the_repeat_list_opens_the_shared_dialog_and_done_writes_the_rule() {
+        let mut p = panel();
+        let items = p.dropdown_for(DropKind::Repeat, Rect::default());
+        assert_eq!(items.kind, DropKind::Repeat);
+        p.open_custom_repeat();
+        assert!(p.repeat_dialog_open() && p.captures() && p.contains(-1.0, -1.0));
+        // weekly on the due date's weekday (Wednesday 2026-11-25), every 2 weeks
+        let r = p.custom_rule().unwrap();
+        assert_eq!((r.freq.as_str(), r.by_day.clone()), ("weekly", vec![(chrono::Weekday::Wed, None)]));
+        p.key(&KeyName::Backspace, Mods::default(), None);
+        p.key(&KeyName::Char('2'), Mods::default(), Some("2"));
+        let TAct::Patch(_, patch) = p.key(&KeyName::Enter, Mods::default(), None) else { panic!("a patch") };
+        assert!(!p.repeat_dialog_open());
+        assert_eq!(patch["recurrenceRules"][0]["interval"], 2);
+        assert_eq!(patch["recurrenceRules"][0]["byDay"][0]["day"], "we");
+        assert_eq!(patch["start"], "2026-11-25T17:00:00");
+        assert_eq!(p.summary()["repeat"], 5);
+        // reopened: the rule; Escape changes nothing
+        p.open_custom_repeat();
+        assert_eq!(p.custom_rule().unwrap().interval, 2);
+        assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), TAct::Redraw);
+        assert_eq!(p.flush(), TAct::None);
+        // back to every week (still on Wednesday: a custom rule)
+        p.open_custom_repeat();
+        p.key(&KeyName::Backspace, Mods::default(), None);
+        p.key(&KeyName::Char('1'), Mods::default(), Some("1"));
+        let TAct::Patch(_, patch) = p.key(&KeyName::Enter, Mods::default(), None) else { panic!("a patch") };
+        assert_eq!((p.form().repeat, p.form().rule.unwrap().interval), (5, 1));
+        assert_eq!(patch["recurrenceRules"][0]["interval"], 1);
+    }
+
+    #[test]
+    fn the_selected_custom_row_reopens_its_rule_and_a_dateless_task_has_none() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "Report", "due": "2026-11-25T17:00:00", "start": "2026-11-25T17:00:00", "timeZone": "UTC", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "interval": 2}]});
+        let it = TaskItem { id: "t1".into(), form: cal_extra::task_form(Some(&t)), repeat_text: cal_extra::task_repeat_text(&t), ..Default::default() };
+        let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
+        let d = p.dropdown_for(DropKind::Repeat, Rect::default());
+        assert_eq!(d.kind, DropKind::Repeat);
+        // the selected row chosen again (the list reselects)
+        assert_eq!(p.choose_repeat(5), TAct::Redraw);
+        assert_eq!(p.custom_rule().unwrap().interval, 2);
+        p.key(&KeyName::Escape, Mods::default(), None);
+        // locked: no dialog
+        p.set_locked(true);
+        p.choose_repeat(5);
+        assert!(!p.repeat_dialog_open());
+        // no due date and no start: no Custom row, no dialog
+        let mut q = panel();
+        q.set_due(None, None);
+        assert!(!q.can_repeat_custom());
+        q.choose_repeat(5);
+        assert!(!q.repeat_dialog_open());
     }
 
     #[test]
