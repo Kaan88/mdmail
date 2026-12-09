@@ -2680,14 +2680,15 @@ impl Client {
                     // Stalwart ignores `ifInState` on EmailSubmission/set: before sending another
                     // copy, make sure the first submit did not land late
                     let late = if !resend { Ok(None) } else {
-                        self.operation_email(&op.message_id).and_then(|other| {
-                            let ids: Vec<String> = std::iter::once(email.clone()).chain(other.filter(|id| *id != email)).collect();
-                            self.settle_unconfirmed_submission(&sub_acc, &ids, op.missing_since, RECHECK_WAIT, SUBMIT_IN_FLIGHT)
-                        })
+                        self.settle_unconfirmed_submission(&sub_acc, &email, &op.message_id, op.missing_since)
                     };
-                    if let Ok(Some(id)) = late {
+                    if let Ok(Some(found)) = late {
                         self.finish_submission_backup(&op, &email, scope);
-                        return self.finish_confirmed_send(op, o, id);
+                        return match found {
+                            LateSend::Submission(id) => self.finish_confirmed_send(op, o, id, true),
+                            // no submission to undo: the copy already went out
+                            LateSend::Delivered(copy) => self.finish_confirmed_send(op, o, copy, false),
+                        };
                     }
                     *adopted = self.unconfirmed_submission(&mut op, &email, scope)?;
                     if late.is_err() { return Err(SEND_RECHECK_FAILED.into()); }
@@ -2707,7 +2708,7 @@ impl Client {
             },
             _ => None,
         };
-        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid); }
+        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid, true); }
         if let Some(Phase::Saved(id)) = op.phase.clone() {
             let explicit_original = o.replaces_draft.as_deref();
             if explicit_original != Some(id.as_str()) && (explicit_original.is_some() || o.operation_scope.is_none()) {
@@ -2870,31 +2871,56 @@ impl Client {
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
 
-    /// The journaled submit `sid` turned out to be accepted: the send is done.
-    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String) -> R<Option<String>> {
+    /// The journaled submit `sid` turned out to be accepted: the send is done. `undo`: `sid` is a
+    /// submission that a held send can still cancel.
+    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String, undo: bool) -> R<Option<String>> {
         if let Some(Phase::Submit(email)) = &op.phase { self.retire_journaled_draft(&op, email); }
         if !op.same_content { return Err("The earlier version was sent. Review your changes before sending again.".into()); }
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
         else { op.clear(); }
-        Ok((o.hold_seconds > 0 || o.send_at.is_some()).then_some(sid))
+        Ok((undo && (o.hold_seconds > 0 || o.send_at.is_some())).then_some(sid))
     }
 
-    /// Before an approved re-send of a message whose submit was never confirmed: a held or sent
-    /// submission of any of `emails` (the send copy, and another copy with the same Message-ID).
-    /// Stalwart does not check `ifInState` on EmailSubmission/set, so a create it was still
-    /// working on can land after a look that found none: this looks, waits `wait` (and at least
-    /// until `in_flight` has passed since `dispatched`, Unix seconds), and looks again. Err when
-    /// a look fails: then nothing may be sent again.
-    fn settle_unconfirmed_submission(&self, acc: &str, emails: &[String], dispatched: Option<i64>,
-        wait: std::time::Duration, in_flight: std::time::Duration) -> R<Option<String>>
+    /// Before an approved re-send of a message whose submit was never confirmed: whether it
+    /// went out after all. Its copies are the journaled send copy `email` and every message with
+    /// its `message_id` (a message to yourself also lands in Inbox): one that is no longer a
+    /// draft went out ([`LateSend::Delivered`]); else a held or sent submission of any of them
+    /// ([`LateSend::Submission`]). Stalwart does not check `ifInState` on EmailSubmission/set,
+    /// so a create it was still working on can land after a look that found nothing: this looks,
+    /// waits (`recheck_delay`: `RESEND_RECHECK_WAIT`, or until `SUBMIT_IN_FLIGHT` has passed
+    /// since `dispatched`, Unix seconds), and looks again. Err when a look fails: then nothing
+    /// may be sent again.
+    fn settle_unconfirmed_submission(&self, acc: &str, email: &str, message_id: &str, dispatched: Option<i64>)
+        -> R<Option<LateSend>>
     {
         for look in 0..2 {
-            if look > 0 { std::thread::sleep(recheck_delay(chrono::Utc::now().timestamp(), dispatched, wait, in_flight)); }
-            for email in emails {
-                if let Some((id, _)) = self.live_submission_of(acc, email, "")? { return Ok(Some(id)); }
+            if look > 0 {
+                recheck_pause(recheck_delay(chrono::Utc::now().timestamp(), dispatched, RESEND_RECHECK_WAIT, SUBMIT_IN_FLIGHT));
+            }
+            let copies = self.operation_copies(email, message_id)?;
+            if let Some((id, _)) = copies.iter().find(|(_, draft)| !draft) { return Ok(Some(LateSend::Delivered(id.clone()))); }
+            // the send copy may be gone (the recovery fence), its submission not
+            let ids = std::iter::once(email).chain(copies.iter().map(|(id, _)| id.as_str()).filter(|id| *id != email));
+            for id in ids {
+                if let Some((sid, _)) = self.live_submission_of(acc, id, "")? { return Ok(Some(LateSend::Submission(sid))); }
             }
         }
         Ok(None)
+    }
+
+    /// The send copy `email` (when it still exists) and every message with `message_id`, each
+    /// with whether it is still a draft. Err when the server's answers do not add up.
+    fn operation_copies(&self, email: &str, message_id: &str) -> R<Vec<(String, bool)>> {
+        let mut ids = self.query_all("Email/query", &self.account, json!({"filter": {"header": ["Message-ID", message_id]}}))?;
+        if !ids.iter().any(|id| id == email) { ids.push(json!(email)); }
+        let list = self.get_all("Email/get", &self.account, &ids, Some(&json!(["id", "messageId", "keywords"])))?;
+        if list.iter().any(|m| !ids.contains(&m["id"]))
+            || ids.iter().any(|id| id != email && !list.iter().any(|m| &m["id"] == id)) {
+            return Err("The server did not confirm the messages in the operation lookup.".into());
+        }
+        Ok(list.iter().filter(|m| m["id"] == email
+            || m["messageId"].as_array().is_some_and(|ids| ids.iter().any(|id| id == message_id)))
+            .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["keywords"]["$draft"] == true))).collect())
     }
 
     /// Move a scheduled submission to another time (Bulwark rescheduleEmailSubmission): cancel
@@ -3792,13 +3818,35 @@ const RECHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const RECHECK_WAIT: std::time::Duration = std::time::Duration::ZERO;
 
 /// How long a submit may still be on its way after it was sent: the request timeout.
-#[cfg(not(test))]
 const SUBMIT_IN_FLIGHT: std::time::Duration = std::time::Duration::from_secs(30);
-#[cfg(test)]
-const SUBMIT_IN_FLIGHT: std::time::Duration = std::time::Duration::ZERO;
+/// How long an approved re-send waits at least before it looks again for the earlier send.
+const RESEND_RECHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An approved re-send of an unconfirmed send whose check for a late submission failed.
-pub const SEND_RECHECK_FAILED: &str = "mdmail could not check whether the earlier send went out, so nothing was sent again. Try Send again later.";
+pub const SEND_RECHECK_FAILED: &str = "Could not check whether the earlier send went out, so no second copy was sent. Try again when the server can be reached.";
+
+/// What an approved re-send's check found of the earlier send.
+#[derive(Debug, PartialEq)]
+enum LateSend {
+    /// A held or sent submission of one of its copies.
+    Submission(String),
+    /// A copy that is no longer a draft (in Sent, or a copy to yourself).
+    Delivered(String),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The waits `recheck_pause` would have slept, in tests.
+    static RECHECK_PAUSES: std::cell::RefCell<Vec<std::time::Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Sleeps `wait` before the second look (tests record it instead).
+fn recheck_pause(wait: std::time::Duration) {
+    #[cfg(test)]
+    RECHECK_PAUSES.with(|pauses| pauses.borrow_mut().push(wait));
+    #[cfg(not(test))]
+    std::thread::sleep(wait);
+}
 
 /// How long to wait before looking again for a late submission: `wait`, or longer while a
 /// submit sent at `dispatched` (Unix seconds) could still be on its way (`in_flight`).
@@ -4666,6 +4714,73 @@ mod tests {
             let mut reopened = reopened;
             reopened.clear();
         }
+    }
+
+    /// The approved re-send of an unconfirmed send journaled for "lost-copy", against a server
+    /// that `answer`s every call but the composition ones: its result, the journal after it,
+    /// how many submissions were created and the waits before a second look.
+    fn approved_resend(scope: &str, dispatched_ago: i64,
+        answer: impl Fn(&str, &Value, &str) -> Option<R<Value>> + Send + Sync + 'static)
+        -> (R<Option<String>>, (Option<Phase>, bool), usize, Vec<std::time::Duration>)
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let creates = Arc::new(AtomicUsize::new(0));
+        let created = creates.clone();
+        let message_id = Arc::new(Mutex::new(String::new()));
+        let mid = message_id.clone();
+        let client = Client::fake("https://send-guard-copies.example.test", scope, &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            let mid = mid.lock().unwrap().clone();
+            if let Some(reply) = answer(method, args, &mid) { return reply.map(|r| vec![json!([method, r, tag])]); }
+            Ok(vec![match method {
+                "EmailSubmission/query" | "Email/query" => json!([method, {"ids": []}, tag]),
+                "Email/get" if tag != "state" => {
+                    let list = args["ids"].as_array().unwrap().iter().filter(|id| *id == "new-copy").map(|id| json!({"id": id,
+                        "messageId": ["new"], "mailboxIds": {"drafts": true}, "keywords": {"$draft": true}})).collect::<Vec<_>>();
+                    json!([method, {"state": "initial", "list": list}, tag])
+                }
+                "Email/set" if args["create"].is_object() => json!([method, {"created": {"d": {"id": "new-copy"}}}, tag]),
+                "Email/set" => json!([method, {}, tag]),
+                "EmailSubmission/set" => {
+                    created.fetch_add(1, Ordering::Relaxed);
+                    json!([method, {"created": {"s": {"id": "again"}}}, tag])
+                }
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        let draft = Outgoing { operation_scope: Some(scope.into()),
+            to: "recipient@example.test".into(), text: "Only once".into(), ..Default::default() };
+        let mut op = Operation::open(&client, "send", &draft, None).unwrap();
+        let previous = op.message_id.clone();
+        *message_id.lock().unwrap() = previous.clone();
+        op.unconfirmed = true;
+        op.missing_since = Some(chrono::Utc::now().timestamp() - dispatched_ago);
+        op.record(Phase::Submit("lost-copy".into())).unwrap();
+        drop(op);
+        RECHECK_PAUSES.with(|pauses| pauses.borrow_mut().clear());
+        let result = client.send_message_reviewed(&draft, &mut None, Some(&previous), &mut None);
+        let mut reopened = Operation::open(&client, "send", &draft, None).unwrap();
+        let journal = (reopened.phase.clone(), reopened.unconfirmed);
+        reopened.clear();
+        (result, journal, creates.load(Ordering::Relaxed), RECHECK_PAUSES.with(|pauses| pauses.borrow().clone()))
+    }
+
+    #[test]
+    fn a_copy_to_yourself_counts_as_the_earlier_send() {
+        // Sent and Inbox share the Message-ID, so the single-copy lookup refuses them
+        let (result, journal, creates, pauses) = approved_resend("send-guard-self", 121, |method, args, mid| match method {
+            "Email/query" if args["filter"]["header"].is_array() => Some(Ok(json!({"ids": ["sent-copy", "inbox-copy"]}))),
+            "Email/get" if args["ids"].as_array().unwrap().iter().any(|id| id == "sent-copy") => {
+                let list: Vec<Value> = ["sent-copy", "inbox-copy"].iter()
+                    .map(|id| json!({"id": id, "messageId": [mid], "keywords": {"$seen": true}})).collect();
+                Some(Ok(json!({"state": "initial", "list": list})))
+            }
+            _ => None,
+        });
+        assert_eq!(result.unwrap(), None, "no undo for a copy that went out");
+        assert!(matches!(&journal.0, Some(Phase::Sent(id)) if id == "sent-copy"));
+        assert_eq!(creates, 0);
+        assert!(pauses.is_empty(), "found on the first look");
     }
 
     #[test]
