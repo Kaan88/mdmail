@@ -4,8 +4,9 @@
 //! account's maps in Bulwark's formats: `folderIcons` {mailboxId: icon name}, `folderCountModes` {mailboxId:
 //! "unread" | "all" | "none"} and `notificationMutes` {accounts: [accountId], mailboxes:
 //! {"accountId/mailboxId": bool}} (lib/notification-mutes.ts, lib/folder-counts.ts,
-//! stores/settings-store.ts:946-947). Pinned folders have no Bulwark key; they use mdmail's own
-//! `pinnedFolders` (a list of mailbox ids).
+//! stores/settings-store.ts:946-947). The favourite folders (Bulwark's favoriteFolders, a list per
+//! login) are kept in mdmail's own `pinnedFolders`: folder keys (`pin_key`), in the order the
+//! Favourites section lists them.
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -205,6 +206,45 @@ pub fn encode_pin(v: Option<&Value>, id: &str, pin: bool) -> Value {
     json!(l)
 }
 
+/// Bulwark's favourites cap (MAX_FAVORITE_FOLDERS): a list longer than this is no shortcut list.
+pub const MAX_FAVOURITES: usize = 50;
+
+/// `pinnedFolders` (the favourites, in the order listed) with two favourites swapped: Move up /
+/// Move down with the one next to it (swapFavoriteFolders). Unchanged when either is missing.
+pub fn swap_pins(v: Option<&Value>, a: &str, b: &str) -> Value {
+    let mut l = decode_pinned(v);
+    if let (Some(i), Some(j)) = (l.iter().position(|x| x == a), l.iter().position(|x| x == b)) { l.swap(i, j); }
+    json!(l)
+}
+
+/// The setting that hides unsubscribed folders from the sidebar (Bulwark hideUnsubscribedFolders).
+pub const KEY_HIDE_UNSUBSCRIBED: &str = "hideUnsubscribedFolders";
+
+/// Whether a folder may leave the sidebar when unsubscribed (canHideFolder): no role.
+pub fn can_hide(m: &Value) -> bool { m["role"].as_str().is_none_or(str::is_empty) }
+
+/// The folders "Hide unsubscribed folders" takes out of the sidebar (withoutUnsubscribed): an
+/// unsubscribed folder without a role, unless a subfolder still shows (the way to it).
+pub fn hidden_unsubscribed(list: &[Value]) -> HashSet<String> {
+    let mut kids: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for m in list { kids.entry(m["parentId"].as_str().unwrap_or("")).or_default().push(m); }
+    fn walk<'a>(m: &'a Value, kids: &HashMap<&str, Vec<&'a Value>>, out: &mut HashSet<String>, depth: usize) -> bool {
+        let id = m["id"].as_str().unwrap_or("");
+        let mut shown_child = false;
+        if depth < 64 {
+            for c in kids.get(id).map(Vec::as_slice).unwrap_or(&[]) {
+                if !walk(c, kids, out, depth + 1) { shown_child = true; }
+            }
+        }
+        let hide = m["isSubscribed"] == false && can_hide(m) && !shown_child;
+        if hide { out.insert(id.to_string()); }
+        hide
+    }
+    let mut out = HashSet::new();
+    for m in kids.get("").map(Vec::as_slice).unwrap_or(&[]) { walk(m, &kids, &mut out, 0); }
+    out
+}
+
 // ---------------- notification mutes (lib/notification-mutes.ts) ----------------
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -351,6 +391,26 @@ pub fn role_patches(list: &[Value], id: &str, role: Option<&str>) -> Vec<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favourites_swap_and_unsubscribed_folders_hide_unless_a_subfolder_shows() {
+        let v = json!(["s/a", "s/b", "s/c"]);
+        assert_eq!(swap_pins(Some(&v), "s/c", "s/b"), json!(["s/a", "s/c", "s/b"]));
+        assert_eq!(swap_pins(Some(&v), "s/a", "s/x"), v);
+        let list = vec![
+            json!({"id": "inbox", "role": "inbox", "isSubscribed": false}),
+            json!({"id": "old", "isSubscribed": false}),
+            json!({"id": "way", "isSubscribed": false}),
+            json!({"id": "kept", "parentId": "way", "isSubscribed": true}),
+            json!({"id": "gone", "parentId": "old", "isSubscribed": false}),
+            json!({"id": "fine", "isSubscribed": true}),
+        ];
+        let h = hidden_unsubscribed(&list);
+        assert!(h.contains("old") && h.contains("gone"));
+        assert!(!h.contains("inbox"), "a folder with a role stays");
+        assert!(!h.contains("way"), "the way to a subscribed subfolder stays");
+        assert!(!h.contains("kept") && !h.contains("fine"));
+    }
 
     #[test]
     fn deleting_a_folder_keeps_its_messages() {

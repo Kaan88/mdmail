@@ -1636,11 +1636,12 @@ impl Shell {
     /// The folders were (re)loaded: the tree, the counts, the title.
     fn folders_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.show_head = crate::settings::Settings::load().bool(HEAD_KEY, false);
-        let rows = mail::folder_rows();
+        let rows = mail::sidebar_folder_rows();
         let inbox = rows.iter().find(|f| mail::mailbox_role(&f.id) == "inbox");
         let inbox_id = inbox.map(|f| f.id.clone());
         let inbox = inbox.map_or(0, |f| f.unread as i64);
         let tags = mail::tag_rows();
+        self.tree.set_favourites(mail::favourite_ids());
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
         // An aggregate folder can disappear after a settings change.
         if self.open.as_ref().is_some_and(|id| self.tree.folder(id).is_none()
@@ -1681,9 +1682,11 @@ impl Shell {
         // runs it again in the folder opened (the same folder, or an emptied search, still clears)
         let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
             && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
-        self.tree.select_folder(id);
+        // opened from its Favourites row: that row keeps the selection, the tree is not unfolded
+        let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
+        if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
-        self.reveal_selection(cx);
+        if !from_favourite { self.reveal_selection(cx); }
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
             let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
@@ -3000,6 +3003,7 @@ impl Shell {
             Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
+            Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
         }
         self.finish_tree_press(cx);
@@ -3262,7 +3266,7 @@ impl Shell {
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
-                    Some(Key::Folder(id)) => self.open_folder(cx, &id),
+                    Some(Key::Folder(id) | Key::Favourite(id)) => self.open_folder(cx, &id),
                     Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
                     _ => {}
                 }
@@ -3275,7 +3279,8 @@ impl Shell {
             self.reveal_selection(cx);
             // moving the selection opens the folder, as Bulwark's sidebar does on a click
             if self.tree.outline.selected() != before.as_ref() {
-                if let Some(id) = self.tree.selected_folder().map(String::from) { self.open_folder(cx, &id); }
+                let id = match self.tree.outline.selected() { Some(Key::Folder(id) | Key::Favourite(id)) => Some(id.clone()), _ => None };
+                if let Some(id) = id { self.open_folder(cx, &id); }
             }
         }
     }
@@ -3314,6 +3319,8 @@ impl Shell {
             // Bulwark's j and k move the cursor, o opens (single keys: off with singleKeyShortcuts)
             KeyName::Char('j') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Down,
             KeyName::Char('k') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Up,
+            // Bulwark's n: the next unread message below the current one opens
+            KeyName::Char('n') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => return self.next_unread(cx),
             KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && self.list_only() => return self.open_full(cx),
             KeyName::Enter | KeyName::Space if self.list_only() => return self.open_full(cx),
             KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => {
@@ -3337,6 +3344,25 @@ impl Shell {
             self.timers.arm(Timer::Open, cx.now());
             self.more_if_near_end(cx);
         }
+    }
+
+    /// `n`: the next unread message below the current one is selected and opened (Bulwark
+    /// onNextUnread); nothing happens when there is none.
+    fn next_unread(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(r) = self.mlist.next_unread() else {
+            self.status = "No more unread messages".as_info();
+            return cx.request_redraw_all();
+        };
+        let Some(id) = self.mlist.rows.get(r).map(|m| m.id.clone()) else { return };
+        // in check mode the ticks stay: only the cursor moves (as the arrows there)
+        if self.mlist.checks() {
+            self.mlist.sel.set_cursor(r);
+            self.mlist.reveal(r);
+            return cx.request_redraw_all();
+        }
+        self.mlist.select_id(&id);
+        self.open_message(cx, &id);
+        self.more_if_near_end(cx);
     }
 
     /// `x` / Space in the list: the cursor's row checked or unchecked (check mode).
@@ -3393,6 +3419,8 @@ impl Shell {
             match name {
                 KeyName::Char('j') => return self.step_message(cx, true),
                 KeyName::Char('k') => return self.step_message(cx, false),
+                // a conversation's own n (the next message) came first, in `conv_key`
+                KeyName::Char('n') => return self.next_unread(cx),
                 _ => {}
             }
         }
@@ -4429,7 +4457,9 @@ impl Shell {
             let Some(row) = visible.get(i) else { continue };
             let Some(r) = self.tree.outline.rect(area, m.row_pitch, self.tree_scroll, i) else { continue };
             let b = row_box(r, &m);
-            let selected = self.tree.outline.selected() == Some(&row.id);
+            // a favourite's row is lit with its folder's
+            let selected = self.tree.outline.selected() == Some(&row.id)
+                || matches!(&row.id, Key::Favourite(id) if self.open.as_deref() == Some(id.as_str()) && self.searching.is_none());
             let hot = self.hover == Some(Target::TreeRow(i));
             let rk = kit::key(("tree-row", format!("{:?}", row.id)));
             if matches!(row.id, Key::Section(_)) {
@@ -4481,7 +4511,7 @@ impl Shell {
                     p.rbox(Rect::new(icon_cx - 4.0, b.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c);
                     p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
                 }
-                Key::Folder(fid) => {
+                Key::Folder(fid) | Key::Favourite(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
                     // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
                     p.icon(folder_icon(&folder.icon), m.icon, icon_cx, b.cy(), if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
@@ -4568,7 +4598,7 @@ impl Shell {
                     let inbox = mail::mailbox_role(id) == "inbox";
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
-                Key::Section(_) => {}
+                Key::Section(_) | Key::Favourite(_) => {}
                 Key::TagGroup(_) => {}
             }
         }

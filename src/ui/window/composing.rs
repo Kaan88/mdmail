@@ -889,7 +889,16 @@ impl Shell {
 
     fn set_current_identities(&self, login: &str, base: &str, ids: &[Value], reply: &compose::ReplyFrom) -> (usize, Option<(String, String)>) {
         match &self.session {
-            Session::Live { client, .. } => compose::set_ordered_identities(&crate::identities::ordered_for_client(ids, client), reply),
+            Session::Live { client, .. } => {
+                let mut list = crate::identities::ordered_for_client(ids, client);
+                // Bulwark's reply-only addresses: kept out of From for new mail
+                if reply.is_new_mail() {
+                    let prefs = settings::Settings::load();
+                    let reply_only = crate::identities::reply_only_ids(prefs.prefs.get(crate::identities::KEY_REPLY_ONLY), &client.account_scope());
+                    list = crate::identities::offered_for_new_mail(list, &reply_only);
+                }
+                compose::set_ordered_identities(&list, reply)
+            }
             _ => compose::set_identities(login, base, ids, reply),
         }
     }
@@ -1307,11 +1316,20 @@ impl Shell {
         true
     }
 
-    /// The composer's keys: Ctrl+Enter sends, Escape closes, Enter or Space presses a button.
+    /// The composer's keys: Ctrl+Enter sends, Ctrl+Shift+Enter schedules, Ctrl+S saves the
+    /// draft (Bulwark's composer shortcuts), Escape closes, Enter or Space presses a button.
     fn composer_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) -> bool {
         let Some(name) = k.name.clone() else { return false };
         let focused = match self.focus.focused() { Some(Fid::Comp(p)) => Some(p), _ => None };
         match name {
+            KeyName::Enter if k.mods.ctrl && k.mods.shift && !k.mods.alt => { if !k.repeat { self.composer_act(cx, CPart::Schedule); } true }
+            KeyName::Char('s' | 'S') if k.mods.ctrl && !k.mods.shift && !k.mods.alt => {
+                // an untouched composer has nothing to save; the note says "Draft saved" once the server has it (`saved`)
+                if !k.repeat && self.composer.as_ref().is_some_and(|c| c.busy.is_none() && !composer::modal_open(c) && !c.is_blank()) {
+                    self.compose_save(cx, false);
+                }
+                true
+            }
             // a held key repeats: only the press itself sends (a repeat would confirm a warning)
             KeyName::Enter if k.mods.ctrl => { if !k.repeat { self.composer_act(cx, CPart::Send); } true }
             KeyName::Char('f') if k.mods.ctrl && !k.repeat && focused.is_some() => {

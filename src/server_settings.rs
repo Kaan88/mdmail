@@ -1273,6 +1273,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 // Bulwark's identity manager: the first is the primary (default) sender
                 out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
                 if list.is_empty() { out.push(row("value", "", "No addresses yet", "", "", false)); }
+                let reply_only = crate::identities::reply_only_ids(crate::settings::Settings::load().prefs.get(crate::identities::KEY_REPLY_ONLY), &k.owner_key);
                 for (n, i) in list.iter().enumerate() {
                     let id = i["id"].as_str().unwrap_or("");
                     let title = i["name"].as_str().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("(no name)");
@@ -1290,6 +1291,12 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     let mut r = row("identity", &format!("server.ident.edit:{id}"), title, &crate::identities::hint(i), edit_label(id), false);
                     r.options = flags;
                     out.push(r);
+                    // Bulwark's "Offer for new mail" (#1673): not for the default address, which new mail starts from
+                    if n > 0 && !k.owner_key.is_empty() {
+                        let offered = !reply_only.iter().any(|x| x == id);
+                        out.push(row("toggle", &format!("server.ident.offer:{id}"), "Offer for new mail",
+                            "Off: only used to reply to mail sent to this address.", "", offered));
+                    }
                 }
                 if k.id_busy && k.id_form.is_none() { out.push(row("value", "", "Deleting…", "", "", false)); }
                 if k.id_form.is_none() && !k.id_busy { out.push(row("button", "server.ident.new", "", "", "Add address", false)); }
@@ -1347,6 +1354,14 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
 /// Apply an edit locally (instant) and return a server write to run in the background.
 pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&Client) -> Result<(), String> + Send>> {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // Offer for new mail: kept on this machine (and settings sync) per account, as the default sender
+    if let Some(id) = key.strip_prefix("server.ident.offer:") {
+        if k.owner_key.is_empty() || !k.identities.iter().any(|i| i["id"] == id) { return None; }
+        let (account, reply_only) = (k.owner_key.clone(), !value.as_bool().unwrap_or(true));
+        drop(k);
+        crate::settings::update_pref(crate::identities::KEY_REPLY_ONLY, |v| crate::identities::set_reply_only(v, &account, id, reply_only));
+        return None;
+    }
     if let Some(field) = key.strip_prefix("server.sec.") {
         crate::security::edit(&mut k.sec, field, value);
         return None;
@@ -1563,6 +1578,8 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
             // per account, as Bulwark keys it (JMAP identity ids are the account's own)
             let account = c.account_scope();
             crate::settings::update_pref(ids::KEY_PREFERRED, |v| ids::encode_preferred(v, &account, &id));
+            // the default sender is offered for new mail (Bulwark drops its reply-only mark)
+            crate::settings::update_pref(ids::KEY_REPLY_ONLY, |v| ids::set_reply_only(v, &account, &id, false));
             Ok(())
         })));
     }

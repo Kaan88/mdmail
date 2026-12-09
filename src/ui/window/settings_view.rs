@@ -508,8 +508,9 @@ impl Shell {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
                 Act::Say(t) => notice = Some(if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }),
                 Act::Applied(key) if key.starts_with("tag.rename:") => {
-                    let rows = mail::folder_rows();
+                    let rows = mail::sidebar_folder_rows();
                     let tags = mail::tag_rows();
+                    self.tree.set_favourites(mail::favourite_ids());
                     self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
                 }
                 _ => {}
@@ -774,7 +775,7 @@ impl Shell {
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
             "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox"
-            | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" => self.folders_changed(cx),
+            | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" | "hideUnsubscribedFolders" => self.folders_changed(cx),
             // the Email tags section: a tag's name or colour changed (the page saved it)
             k if k.starts_with("tag.") => self.folders_changed(cx),
             "unifiedCrossAccount" if mail::showing_unified() => { self.reload_list(); }
