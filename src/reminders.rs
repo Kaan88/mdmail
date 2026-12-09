@@ -458,6 +458,10 @@ fn read_state() -> Result<Value, String> {
             let _ = std::fs::rename(&path, path.with_extension("json.bad"));
             let backup = std::fs::read_to_string(backup_path()).ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v.is_object());
+            // the file is made whole again now: the next read must not find nothing and start empty
+            if let Some(b) = &backup {
+                if let Err(e) = crate::settings::write_text(&path, &b.to_string()) { eprintln!("The calendar state could not be restored from its backup: {e}"); }
+            }
             Ok(backup.unwrap_or_else(|| json!({})))
         }
     }
@@ -846,6 +850,13 @@ mod tests {
         assert_eq!(last_check("o"), Some(8));
         assert_eq!(load_state()["subscriptions"][0]["url"], "webcal://x", "the subscriptions survived");
         assert!(own.0.with_extension("json.bad").exists(), "the torn file is kept aside");
+        // a read first (the runtime reads before it writes) restores the file, and a later update keeps it
+        std::fs::write(&own.0, "{torn").unwrap();
+        assert_eq!(load_state()["lastCheck"]["o"], 8);
+        assert_eq!(last_check("o"), Some(8));
+        assert!(own.0.exists(), "calendar.json is back");
+        update_state(|st| st["lastCheck"]["o"] = json!(9)).unwrap();
+        assert_eq!(load_state()["subscriptions"][0]["url"], "webcal://x");
         let _ = std::fs::remove_file(own.0.with_extension("json.bak"));
     }
 

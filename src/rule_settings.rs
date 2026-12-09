@@ -107,6 +107,7 @@ impl Editor {
     }
 
     fn buttons(&mut self, key: &str) -> bool {
+        self.close_asked = false;
         match key {
             "condition.add" => self.conditions.push(Cond { field: "from".into(), cmp: "contains".into(), ..Cond::default() }),
             "action.add" => self.actions.push(Act { kind: "move".into(), ..Act::default() }),
