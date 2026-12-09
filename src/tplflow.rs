@@ -191,21 +191,36 @@ pub fn strip_quoted_html(html: &str) -> (String, bool) {
     let is_quote = |b: &Block| matches!(b.kind, Kind::Quote | Kind::Quoted { .. });
     let mut blocks = original.clone();
     // a forward: from its header on
+    // (only outside quote blocks: a quoted forward is the quote's)
     let mut lines: Vec<String> = Vec::new();
     let mut origin: Vec<usize> = Vec::new();
-    for (i, b) in blocks.iter().enumerate() {
+    for (i, b) in blocks.iter().enumerate().filter(|(_, b)| !is_quote(b)) {
         for l in b.text().split('\n') { lines.push(l.to_string()); origin.push(i); }
     }
     let forward = (0..lines.len()).find(|&i| forward_line(&lines[i]) && starts_header_block(&lines, i + 1)).map(|i| origin[i]);
-    if let Some(f) = forward.filter(|f| blocks[..*f].iter().any(visible)) {
-        blocks.truncate(f);
+    if let Some(f) = forward {
+        // a forward with nothing written above it is the message: kept whole
+        if blocks[..f].iter().any(visible) { blocks.truncate(f); }
     } else if let Some(first) = blocks.iter().position(is_quote) {
         let mut run_end = first;
         while run_end < blocks.len() && is_quote(&blocks[run_end]) { run_end += 1; }
         // the attribution line before the quote goes with it
         let mut head = first;
         if let Some(p) = (0..first).rev().find(|&p| visible(&blocks[p])) {
-            if matches!(blocks[p].kind, Kind::Para) && attribution(&blocks[p].text()) { head = p; }
+            if matches!(blocks[p].kind, Kind::Para) {
+                let text = blocks[p].text();
+                if attribution(&text) { head = p; }
+                else if let Some(cut) = text.rfind('\n').filter(|c| attribution(&text[c + 1..])) {
+                    // the attribution shares its paragraph: only its line goes
+                    let mut seen = 0;
+                    for r in blocks[p].runs.iter_mut() {
+                        let len = r.text.len();
+                        if seen >= cut { r.text.clear(); } else if seen + len > cut { r.text.truncate(cut - seen); }
+                        seen += len;
+                    }
+                    blocks[p].runs.retain(|r| !r.text.is_empty());
+                }
+            }
         }
         let only_quote_after = blocks[run_end..].iter().all(|b| is_quote(b) || !visible(b));
         let end = if only_quote_after { blocks.len() } else { run_end };
@@ -337,6 +352,24 @@ mod tests {
         assert!(body.contains("only this"), "{body}");
         let (body, dropped) = strip_quoted_html("<p>Hi</p><img src=\"cid:a@b\">");
         assert!(dropped && !body.contains("cid:"), "{body}");
+    }
+
+    #[test]
+    fn html_forward_with_nothing_above_is_kept_whole_and_quoted_forwards_are_the_quotes() {
+        let h = "<p>---------- Forwarded message ----------</p><p>From: Ann &lt;a@x.test&gt;</p><p>Date: Mon</p><p>Subject: Hi</p><p>original text</p>";
+        let (body, _) = strip_quoted_html(h);
+        assert!(body.contains("Forwarded message") && body.contains("original text"), "{body}");
+        // a forward header inside a quote does not cut the reply above it
+        let h = "<p>Thanks.</p><p>On Mon, Ann wrote:</p><blockquote><p>---------- Forwarded message ----------</p><p>From: Ann &lt;a@x.test&gt;</p><p>Date: Mon</p><p>Subject: Hi</p></blockquote><p>my reply</p>";
+        let (body, _) = strip_quoted_html(h);
+        assert!(body.contains("Thanks.") && body.contains("my reply") && !body.contains("Forwarded"), "{body}");
+    }
+
+    #[test]
+    fn html_attribution_sharing_a_paragraph_loses_only_its_line() {
+        let h = "<p>Thanks.<br>On Mon, Ann wrote:</p><blockquote><p>old</p></blockquote>";
+        let (body, _) = strip_quoted_html(h);
+        assert!(body.contains("Thanks.") && !body.contains("wrote") && !body.contains("old"), "{body}");
     }
 
     #[test]

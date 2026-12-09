@@ -674,11 +674,16 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             rows.splice(at..at, meters);
             rows.extend(rest);
         } else if tab == settings::page::COMPOSING || tab == settings::page::ADDRESSES {
+            let mut at = 0;
             if tab == settings::page::COMPOSING {
-                // the server's template manager has its own heading: the schema's empty one goes
-                rows.retain(|r| !(r.kind == "section" && r.label == "Email templates"));
+                // the server's template manager has its own heading and stands where the
+                // schema's empty one was (between Signatures and Proofreading)
+                if let Some(i) = rows.iter().position(|r| r.kind == "section" && r.label == "Email templates") {
+                    rows.remove(i);
+                    at = i;
+                }
             }
-            rows.splice(0..0, extra);
+            rows.splice(at..at, extra);
         }
         else if tab == "organize" {
             // the server describes the folders; the tags are mdmail's own rows (Bulwark's Email

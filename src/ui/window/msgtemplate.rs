@@ -64,8 +64,10 @@ impl Shell {
         let own = crate::tplflow::is_own_mail(&t.msg, &crate::own_addresses(), |id| mail::mailbox_role(id));
         let name = name.to_string();
         match (&self.session, t.client) {
-            (Session::Live { .. }, Some(c)) => {
-                let guard = c.clone();
+            (Session::Live { client: session }, Some(c)) => {
+                // the window's own session client says whether the answer is still wanted (as
+                // save_eml does); the row's client, maybe another login's, does the write
+                let guard = session.clone();
                 let (m, id) = (t.msg, t.row);
                 self.status = Status::info("Saving template…");
                 crate::writeq::other(crate::writeq::global(), &c, move |c| {
