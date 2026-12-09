@@ -71,7 +71,7 @@ pub fn condition_text(c: &Value) -> String {
             "onlyTo" | "OnlyTo" => "Sent only to me".into(),
             "toOrCc" | "ToOrCc" => "Sent to me (To or Cc)".into(),
             "cc" | "Cc" => "I'm in Cc".into(),
-            "notTo" | "NotTo" => "Not sent to me".into(),
+            "notTo" | "NotTo" => "I'm not on the To line".into(),
             _ => "Sent to me".into(),
         },
         "SizeOver" => format!("Larger than {} KB", c["kilobytes"].as_u64().unwrap_or(0)),
@@ -79,11 +79,11 @@ pub fn condition_text(c: &Value) -> String {
         "HasAttachment" => "Has an attachment".into(),
         "Importance" => format!("Importance is {}", c["level"].as_str().unwrap_or("")),
         "Sensitivity" => format!("Sensitivity is {}", c["level"].as_str().unwrap_or("")),
-        "MessageType" => format!("Message type is {}", c["kind"].as_str().unwrap_or("")),
+        "MessageType" => format!("Is {}", kind_text(c["kind"].as_str().unwrap_or(""))),
         "MailingList" => "From a mailing list".into(),
         "SpamScore" => format!("Spam score at least {}%", c["percent"].as_u64().unwrap_or(0)),
-        "ReceivedAfter" => format!("Received after {}", c["date"].as_str().unwrap_or("")),
-        "ReceivedBefore" => format!("Received before {}", c["date"].as_str().unwrap_or("")),
+        "ReceivedAfter" => format!("Received after {}", date_text(&c["date"])),
+        "ReceivedBefore" => format!("Received before {}", date_text(&c["date"])),
         "Schedule" => "Within a schedule".into(),
         "PrivateEvent" => "A private event".into(),
         "Keyword" => format!("Has the tag {}", quoted(&set_keys(&c["keywords"]))),
@@ -93,6 +93,21 @@ pub fn condition_text(c: &Value) -> String {
         "" => "Unknown condition".into(),
         other => other.to_string(),
     }
+}
+
+fn kind_text(k: &str) -> String {
+    match k {
+        "meetingRequest" => "a meeting request", "meetingResponse" => "a meeting response", "meetingCancellation" => "a meeting cancellation",
+        "nonDeliveryReport" => "a non-delivery report", "readReceipt" => "a read receipt", "automaticReply" => "an automatic reply",
+        "signed" => "signed", "encrypted" => "encrypted", "automaticForward" => "an automatic forward", "voicemail" => "a voicemail",
+        other => return format!("a {other} message"),
+    }.to_string()
+}
+
+/// A UTC date-time as a local date ("9 Dec 2026"); anything else as it is.
+fn date_text(v: &Value) -> String {
+    let t = v.as_str().unwrap_or("");
+    chrono::DateTime::parse_from_rfc3339(t).map(|d| d.with_timezone(&chrono::Local).format("%-d %b %Y").to_string()).unwrap_or_else(|_| t.to_string())
 }
 
 /// The rule's conditions in words: all of, any of, none of.
@@ -231,5 +246,8 @@ mod tests {
         let a = json!({"redirect": {"addresses": {"x@example.test": true}, "keepCopy": true}, "reply": {"textBody": "hi", "days": 1}, "reject": {"reason": "no"}});
         assert_eq!(actions_text(&a, &name), "Forward to x@example.test and keep a copy, Send an automatic reply, Reject: no");
         assert_eq!(actions_text(&json!({}), &name), "Keep in Inbox");
+        assert_eq!(condition_text(&json!({"@type": "SentToMe", "placement": "notTo"})), "I'm not on the To line");
+        assert_eq!(condition_text(&json!({"@type": "MessageType", "kind": "readReceipt"})), "Is a read receipt");
+        assert!(condition_text(&json!({"@type": "ReceivedAfter", "date": "2026-12-09T12:00:00Z"})).ends_with("Dec 2026"));
     }
 }

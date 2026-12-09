@@ -663,6 +663,12 @@ fn load_masked(c: &Client, cache: &Shared) {
 /// them the section says why. Folder ids are shown by name.
 fn load_server_rules(c: &Client, cache: &Shared, key: &str) {
     let oauth = c.tokens().is_some_and(|t| crate::oauth::lacks_requested_scope(&t));
+    // no capability: say so without reading the folders for names
+    if crate::masked::context(c).is_none() {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.account == key { (k.srules_oauth, k.srules_state) = (oauth, 3); k.srules.clear(); }
+        return;
+    }
     let names: std::collections::HashMap<String, String> = c.mailboxes().unwrap_or_default().iter()
         .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["name"].as_str()?.to_string()))).collect();
     let folder = |id: &str| names.get(id).cloned().unwrap_or_else(|| "a folder".into());

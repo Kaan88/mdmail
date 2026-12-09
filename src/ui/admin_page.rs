@@ -292,15 +292,33 @@ pub(super) fn form_dialog(label: &str, content_h: f32) -> super::dialog::Dialog 
 
 /// A row's details (DNS records, why a queued message failed): Copy, then Done.
 pub(super) fn details_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
-    super::dialog::Dialog::new(label, "").width(FORM_W).content(content_h)
+    super::dialog::Dialog::new(label, "").width(DETAILS_W).content(content_h)
         .button(super::dialog::Role::Secondary, "Copy").button(super::dialog::Role::Primary, "Done")
 }
 
 /// The dialog shows a row's details, not an action (`admin::details_id`).
 fn is_details(id: &str) -> bool { !admin::details_title(id).is_empty() }
 
-/// The most detail lines the dialog shows (Copy takes them all).
-const DETAILS_SHOWN: usize = 18;
+/// The most text lines the details dialog shows (Copy takes them all), and its width.
+const DETAILS_LINES: usize = 24;
+const DETAILS_W: f32 = 720.0;
+const DETAILS_PITCH: f32 = 18.0;
+
+/// The details as drawn: each label on a line of its own (muted), its value wrapped under it
+/// into lines of `chars`, at most [`DETAILS_LINES`] in all (the last then says how many more).
+pub fn details_lines(lines: &[(String, String)], chars: usize) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = vec![];
+    for (k, v) in lines {
+        if !k.is_empty() { out.push((true, admin::clean_cell(k))); }
+        out.extend(admin::wrap_value(v, chars).into_iter().map(|l| (false, l)));
+    }
+    if out.len() > DETAILS_LINES {
+        let more = out.len() - (DETAILS_LINES - 1);
+        out.truncate(DETAILS_LINES - 1);
+        out.push((true, format!("{more} more lines: Copy takes them all")));
+    }
+    out
+}
 
 /// What an action answered: Done alone.
 pub(super) fn result_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
@@ -699,7 +717,11 @@ impl Page {
 
     /// What an action answered.
     pub fn action_done(&mut self, id: &str, res: Result<Vec<(String, String)>, String>) {
-        if self.dialog.as_ref().is_some_and(|d| d.id() == id) { self.dialog = Some(Dialog::Result { id: id.into(), res }); self.dlg_focus = 0; }
+        if self.dialog.as_ref().is_some_and(|d| d.id() == id) {
+            // a details dialog starts on Done (Copy is the first of its two buttons)
+            self.dlg_focus = usize::from(is_details(id) && res.is_ok());
+            self.dialog = Some(Dialog::Result { id: id.into(), res });
+        }
     }
 
     /// The form's message area (the window gives it its events first).
@@ -1523,11 +1545,11 @@ impl Page {
             }
             Dialog::Result { res, .. } => {
                 let lines: Vec<(String, String)> = match res { Ok(l) => l.clone(), Err(_) => vec![] };
-                let more = if details && lines.len() > DETAILS_SHOWN { lines.len() - (DETAILS_SHOWN - 1) } else { 0 };
-                let mut lines = lines;
-                if more > 0 { lines.truncate(DETAILS_SHOWN - 1); lines.push((String::new(), format!("{more} more: Copy takes them all"))); }
-                let shown = lines.len().min(if details { DETAILS_SHOWN } else { 14 });
-                let box_h = if shown == 0 { 0.0 } else { 20.0 + shown as f32 * 20.0 };
+                // the details: label over value, wrapped (about 7.5 px a character)
+                let chars = ((DETAILS_W - 2.0 * overlay::DIALOG_PAD - 24.0) / 7.5) as usize;
+                let dl = if details { details_lines(&lines, chars) } else { vec![] };
+                let shown = if details { dl.len() } else { lines.len().min(14) };
+                let box_h = if shown == 0 { 0.0 } else if details { 20.0 + shown as f32 * DETAILS_PITCH } else { 20.0 + shown as f32 * 20.0 };
                 let content = 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 };
                 let two = details && res.is_ok();
                 let dlg = if two { details_dialog(label, content) } else { result_dialog(label, content) };
@@ -1556,7 +1578,12 @@ impl Page {
                     y += 14.0;
                     let b = Rect::new(x0, y, tw, box_h);
                     p.frame(b, tk::RADIUS_POPUP, pal.pane, pal.line);
-                    for (k, (key, v)) in lines.iter().take(shown).enumerate() {
+                    for (k, (muted, t)) in dl.iter().enumerate() {
+                        let ly = b.y + 10.0 + k as f32 * DETAILS_PITCH + 9.0;
+                        let x = if *muted { b.x + 12.0 } else { b.x + 24.0 };
+                        p.text(Face::Ui, m.text, x, ly, t, if *muted { pal.muted } else { pal.text }, b.w - (x - b.x) - 12.0);
+                    }
+                    for (k, (key, v)) in lines.iter().take(if details { 0 } else { shown }).enumerate() {
                         let ly = b.y + 10.0 + k as f32 * 20.0 + 10.0;
                         p.text(Face::Ui, m.text, b.x + 12.0, ly, key, pal.muted, 150.0);
                         p.text(Face::Ui, m.text, b.x + 12.0 + 150.0 + 12.0, ly, v, pal.text, b.w - 186.0);
@@ -1940,6 +1967,16 @@ mod tests {
         assert_eq!(p.details_copy(), Act::Copy(admin::details_text(&res.unwrap())));
         let d = builder(p.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(d.buttons.len(), 2);
+        assert_eq!(p.dlg_focus, 1);
+        // long values wrap; nothing is cut but the lines past the most shown
+        let dl = details_lines(&[("bob@example.org".into(), format!("Temporary failure · 451 4.7.1 · {}", "x".repeat(300)))], 80);
+        assert_eq!(dl[0], (true, "bob@example.org".to_string()));
+        assert!(dl.len() >= 5 && dl[1..].iter().all(|(m, l)| !m && l.chars().count() <= 80));
+        assert!(dl[1].1.starts_with("Temporary failure · 451 4.7.1"));
+        let many: Vec<(String, String)> = (0..40).map(|i| (format!("k{i}"), "v".into())).collect();
+        let dl = details_lines(&many, 80);
+        assert_eq!(dl.len(), DETAILS_LINES);
+        assert_eq!(dl.last().unwrap().1, "57 more lines: Copy takes them all");
         assert_eq!(p.dialog_key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.dialog.is_none());
         // Domains: the DNS records
