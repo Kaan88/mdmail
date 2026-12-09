@@ -450,10 +450,14 @@ fn persist_keys(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     // only connection key entries: never another secret
-    let (slots, removed) = key_slot_set(
+    let (slots, mut removed) = key_slot_set(
         items.keys().chain(before.keys()).chain(baseline.keys()),
         connections,
     );
+    // a connection still in the file was edited here during the sync: its edit goes out next,
+    // so its key stays
+    let named = config::named_key_slots();
+    removed.retain(|slot| !named.contains(slot));
     let mut current = key_snapshot(&slots, &removed)?;
     let mut changed = false;
     for slot in &slots {
@@ -589,6 +593,7 @@ fn plan_keys<'a>(
         }),
     );
     keep_revived_keys(&mut items, &old, &before, revived, stamp);
+    keep_live_connection_keys(&mut items, &before, connections, stamp);
     let envelope = match existing {
         Some(existing) if !rotate && items == old => existing.clone(),
         _ => crypto::Envelope::seal(&items, next)?,
@@ -623,6 +628,34 @@ fn keep_revived_keys(
         } else if let Some(value) = before.get(&slot) {
             items.insert(
                 slot,
+                super::Record {
+                    stamp: stamp.clone(),
+                    value: Some(value.clone()),
+                },
+            );
+        }
+    }
+}
+
+/// A key tombstone older than its connection's live record does not apply (the connection was
+/// edited after the removal that sent it, also when keys were locked here at the time): this
+/// device's key goes out instead.
+fn keep_live_connection_keys(
+    items: &mut Items,
+    before: &Values,
+    connections: Option<&Items>,
+    stamp: &Stamp,
+) {
+    for (slot, value) in before {
+        let Some(tombstone) = items.get(slot).filter(|record| record.value.is_none()) else {
+            continue;
+        };
+        let live = local::key_connection(slot)
+            .and_then(|id| connections?.get(&id))
+            .is_some_and(|record| record.value.is_some() && record.stamp > tombstone.stamp);
+        if live {
+            items.insert(
+                slot.clone(),
                 super::Record {
                     stamp: stamp.clone(),
                     value: Some(value.clone()),
@@ -1209,6 +1242,8 @@ mod real_sync_tests {
         state: u64,
         text: Option<String>,
         upload: Option<String>,
+        /// Runs once when the next write arrives: an edit made during a sync.
+        during_write: Option<Box<dyn FnOnce() + Send>>,
     }
 
     pub(super) struct World {
@@ -1245,6 +1280,9 @@ mod real_sync_tests {
                             json!({"blobId": "uploaded"})
                         }
                         "FileNode/set" => {
+                            if let Some(edit) = cloud.during_write.take() {
+                                edit();
+                            }
                             assert_eq!(call[1]["ifInState"], format!("s{}", cloud.state));
                             cloud.text = cloud.upload.take();
                             cloud.state += 1;
@@ -1271,6 +1309,11 @@ mod real_sync_tests {
             assert!(secrets::set(&format!("device-sync-passphrase/{}", client.login_key()), "a long test passphrase"));
             let prior = ACTIVE.lock().unwrap().replace(client.clone());
             World { client, cloud, prior, _scope: scope }
+        }
+
+        /// `edit` runs while the next sync's write is on its way.
+        pub(super) fn during_next_write(&self, edit: impl FnOnce() + Send + 'static) {
+            self.cloud.lock().unwrap().during_write = Some(Box::new(edit));
         }
 
         pub(super) fn document(&self) -> Document {
@@ -1491,6 +1534,53 @@ mod real_sync_tests {
             assert_eq!(device.names(), pairs(&[("ca", "A")]), "cb stays removed");
             assert!(device.has_key("cc"), "the stale list does not delete cc's key");
             assert!(!device.has_key("cb"));
+        }
+    }
+
+    /// An edit made here during a sync, to a connection another device removed: the edit is
+    /// kept (local differs from what the sync read), its key is not deleted, and the next sync
+    /// sends both, so the connection comes back with its key on the other device.
+    #[test]
+    fn a_connection_edited_during_the_sync_that_removes_it_keeps_its_key() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        a.edit(&world, |settings| settings.remove_connection("cb"));
+        a.sync(&world);
+        world.during_next_write(|| {
+            config::update_v2_settings(|settings| settings.conn_mut("cb").unwrap().name = "B during".into()).unwrap();
+        });
+        b.sync(&world);
+        assert_eq!(b.names(), pairs(&[("ca", "A"), ("cb", "B during")]), "the edit is kept");
+        assert!(b.has_key("cb"), "its key is not deleted");
+        b.sync(&world);
+        a.sync(&world);
+        for device in [&a, &b] {
+            assert_eq!(device.names(), pairs(&[("ca", "A"), ("cb", "B during")]));
+            assert!(device.has_key("cb"), "the key follows its connection");
+        }
+    }
+
+    /// A connection removed on `a` and edited on `b` while `b`'s keys were locked: the edit is
+    /// newer and wins; once the keys open on `b`, its key goes out and `a` has it again.
+    #[test]
+    fn a_key_follows_its_connection_when_keys_were_locked_during_the_edit() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        a.edit(&world, |settings| settings.remove_connection("cb"));
+        a.sync(&world);
+        b.edit(&world, rename("cb", "B on b"));
+        let pass = format!("device-sync-passphrase/{}", world.client.login_key());
+        let phrase = secrets::get(&pass).unwrap();
+        secrets::delete(&pass);
+        assert!(b.sync(&world).keys_locked);
+        assert!(secrets::set(&pass, &phrase));
+        b.sync(&world);
+        a.sync(&world);
+        for device in [&a, &b] {
+            assert_eq!(device.names(), pairs(&[("ca", "A"), ("cb", "B on b")]));
+            assert!(device.has_key("cb"), "the key follows its connection");
         }
     }
 }
