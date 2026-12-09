@@ -1,7 +1,7 @@
 //! The event editor dialog (mockup `cal-event-editor.html`, Bulwark components/calendar/
 //! event-modal.tsx): title and calendar, all day, start and end (the toolkit's date picker with
-//! its time field), repeat, reminders, location, guests, notes, and the footer (Delete, Show as,
-//! Cancel, Save). It builds a `cal_editor::Form`; what a save writes is `cal_editor`'s
+//! its time field), repeat, reminders, location, meeting link, guests, notes, a warning when the
+//! event overlaps another one, and the footer (Delete, Show as, Status, Cancel, Save). It builds a `cal_editor::Form`; what a save writes is `cal_editor`'s
 //! (`build_data`, `save_scoped`), run by the window (`window/calendar_view.rs`).
 //!
 //! The custom repeat has its own small dialog over this one (every N units, the weekdays, the
@@ -9,9 +9,9 @@
 //! (chips inside the field's frame) with suggestions from the contacts and the people written to
 //! (`recipients::suggest`).
 //!
-//! Not here: the time zone picker (the mockup cuts it: a new event is in the local zone; an event in another zone keeps it and the editor says so, with "Your time") and "Add
-//! video call" (the mockup draws it, but nothing in the app or the server says what link it
-//! would add, so it would do nothing).
+//! Not here: the time zone picker (the mockup cuts it: a new event is in the local zone; an event
+//! in another zone keeps it and the editor says so, with "Your time"). The meeting link is typed
+//! or pasted (Bulwark's field; its plugins that fill it are not in mdmail).
 
 use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
@@ -84,16 +84,16 @@ pub enum EdAct {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Location, Guests, Notes }
+enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Location, Link, Guests, Notes }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum EHit {
-    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, AddReminderButton, Location, Guests, Notes, Send,
-    Delete, FreeBusy, Cancel, Save, Backdrop, Sugg(usize),
+    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, AddReminderButton, Location, Link, Guests, Notes, Send,
+    Delete, FreeBusy, Status, Cancel, Save, Backdrop, Sugg(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { Calendar, Repeat, Reminder(Option<usize>), AddReminderButton, FreeBusy }
+enum DropKind { Calendar, Repeat, Reminder(Option<usize>), AddReminderButton, FreeBusy, Status }
 
 pub(super) const GRANT_REVOKED: &str = "You no longer have access to this shared calendar. Your edits are still here.";
 
@@ -112,6 +112,8 @@ pub struct Editor {
     series: bool,
     title: FramedField,
     location: FramedField,
+    /// Bulwark's "Meeting link" (the event's virtual location).
+    link: FramedField,
     pub notes: TextArea,
     pub notes_rect: Rect,
     send: bool,
@@ -121,6 +123,7 @@ pub struct Editor {
     /// The pointer's editing of the title, the place and the guests' text (`ui::textin`).
     title_in: FieldInput,
     location_in: FieldInput,
+    link_in: FieldInput,
     guest_in: FieldInput,
     guests: Vec<Person>,
     sources: Option<Rc<Sources>>,
@@ -146,6 +149,11 @@ pub struct Editor {
     default_alerts: Option<Value>,
     freebusy: i32,
     privacy: Option<i32>,
+    /// 0 confirmed, 1 tentative, 2 cancelled (`ce::STATUSES`); only the organizer sets it.
+    status: i32,
+    /// The loaded occurrences the overlap warning compares with, and the clock it writes.
+    others: Vec<ce::Other>,
+    h12: bool,
     me: Vec<String>,
     first_weekday: u8,
     focus: Foc,
@@ -197,13 +205,13 @@ impl Editor {
             initial: None,
             event: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_undo().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
-            location: plain("Add a place or a link", ""), notes: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
+            location: plain("Add a place", ""), link: plain("Meeting link: https://meet.example.com/\u{2026}", ""), notes: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
             guest_tf: TokenField::new().removable().with_placeholder("Add guests by email"), guest_layout: tokenfield::Layout::default(), guest_frame: Rect::default(),
-            title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), guest_in: textin::input("mdmail.field.cal-guests"),
+            title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), link_in: textin::input("mdmail.field.cal-link"), guest_in: textin::input("mdmail.field.cal-guests"),
             guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
             cals: list, cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()).with_time_list(time_list()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()).with_time_list(time_list()),
-            tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None,
+            tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None, status: 0, others: vec![], h12: false,
             me, first_weekday: 0, focus: Foc::Title, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(),
             area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, grant_revoked: false, pending: None,
             today: NaiveDate::default(), act: EdAct::None,
@@ -246,7 +254,9 @@ impl Editor {
         let (start, end, _) = ce::occurrence_of(&event, occ.as_ref().map(|o| o.0.as_str()));
         let (start, end) = occ.as_ref().map(|o| (o.1, o.2)).unwrap_or((start, end));
         e.title.field_mut().set_text(event["title"].as_str().unwrap_or(""));
-        e.location.field_mut().set_text(&crate::calendar::location_of(&event));
+        e.location.field_mut().set_text(&ce::place_of(&event));
+        e.link.field_mut().set_text(&ce::meeting_link_of(&event));
+        e.status = ce::status_choice(&event);
         let notes = ce::description_text(&event);
         e.notes.set_text(&notes);
         e.tz = event["timeZone"].as_str().filter(|z| !z.is_empty() && !all_day).map(String::from);
@@ -305,6 +315,8 @@ impl Editor {
         if one { e.repeat = 0; e.custom = None; }
         e.organizer = true;
         e.organizer_email = e.me.first().cloned().unwrap_or_default();
+        // a copy starts confirmed, as in Bulwark
+        e.status = 0;
         // The copy is unsaved even before another field changes.
         e.initial = None;
         e
@@ -334,6 +346,29 @@ impl Editor {
     pub fn request_save(&mut self) { self.act = EdAct::Save; }
     pub fn set_title(&mut self, t: &str) { self.title.field_mut().set_text(t); }
     pub fn set_location(&mut self, t: &str) { self.location.field_mut().set_text(t); }
+    pub fn set_link(&mut self, t: &str) { self.link.field_mut().set_text(t); }
+    /// Sets the status (0 confirmed, 1 tentative, 2 cancelled).
+    pub fn set_status(&mut self, n: i32) { if (0..=2).contains(&n) { self.status = n; } }
+    /// The loaded occurrences the overlap warning compares with (`ce::overlap_candidates`), and
+    /// whether it writes times on the 12-hour clock.
+    pub fn set_others(&mut self, others: Vec<ce::Other>, h12: bool) { self.others = others; self.h12 = h12; }
+    /// The overlap warning's lines for what the form holds now.
+    pub fn overlap_lines(&self) -> Vec<String> {
+        let f = self.form();
+        let uid = self.event.as_ref().and_then(|e| e["uid"].as_str());
+        ce::overlap_lines(&ce::overlaps(&self.others, &f, uid), f.start.date(), self.h12)
+    }
+    /// The editor counts as changed even before a field does (a prefilled new event).
+    pub fn mark_unsaved(&mut self) { self.initial = None; }
+    /// A new event filled in from a message (Bulwark eventDraftFromEmail): its title, notes and
+    /// guests. The times and the calendar stay the editor's.
+    pub fn prefill(&mut self, title: &str, notes: &str, guests: Vec<Person>) {
+        self.title.field_mut().set_text(title);
+        self.notes.set_text(notes);
+        let me = self.me.clone();
+        ce::add_attendees(&mut self.guests, guests, Some(self.organizer_email.as_str()), self.organizer, &me);
+        self.sync_tokens();
+    }
     pub fn set_notes(&mut self, t: &str) { self.notes.set_text(t); }
     /// Where the guest suggestions come from (the contacts and the people written to).
     pub fn set_sources(&mut self, s: Rc<Sources>) { self.sources = Some(s); }
@@ -403,12 +438,12 @@ impl Editor {
     pub fn form(&self) -> Form {
         let description = self.notes.text().to_string();
         Form {
-            title: self.title.text().to_string(), description, location: self.location.text().to_string(),
+            title: self.title.text().to_string(), description, location: self.location.text().to_string(), link: self.link.text().to_string(),
             start: self.start_dt(), end: self.end_dt(), all_day: self.all_day.on(), tz: if self.all_day.on() { None } else { self.tz.clone() },
             calendar: self.cals.get(self.cal).map(|c| c.0.clone()).unwrap_or_default(), repeat: self.repeat, custom: self.custom.clone(),
             use_default_alerts: self.use_default, default_alerts: self.default_alerts.clone(), rows: self.rows.clone(), kept: self.kept.clone(),
             reserved_alert_ids: self.reserved.clone(), attendees: self.guests.clone(), send: self.send, organizer: self.organizer,
-            freebusy: self.freebusy, privacy: self.privacy, me: self.me.clone(),
+            freebusy: self.freebusy, privacy: self.privacy, status: self.status, me: self.me.clone(),
         }
     }
 
@@ -599,6 +634,7 @@ impl Editor {
             }
             Some(EHit::Title) => { self.focus = Foc::Title; }
             Some(EHit::Location) => { self.focus = Foc::Location; }
+            Some(EHit::Link) => { self.focus = Foc::Link; }
             Some(EHit::Guests) => { self.focus = Foc::Guests; let (l, f) = (self.guest_layout.clone(), self.guest_frame); self.guest_tf.press(&l, f, x, y); }
             Some(EHit::Notes) => { self.focus = Foc::Notes; }
             _ => {}
@@ -667,6 +703,7 @@ impl Editor {
             EHit::Cal => DropKind::Calendar,
             EHit::Repeat => DropKind::Repeat,
             EHit::FreeBusy => DropKind::FreeBusy,
+            EHit::Status => DropKind::Status,
             EHit::Reminder(i) => DropKind::Reminder(Some(i)),
             EHit::AddReminder => DropKind::Reminder(None),
             EHit::AddReminderButton => DropKind::AddReminderButton,
@@ -683,6 +720,7 @@ impl Editor {
                 (v, self.repeat as usize)
             }
             DropKind::FreeBusy => (vec!["Show as busy".into(), "Show as free".into()], self.freebusy as usize),
+            DropKind::Status => (ce::STATUS_LABELS.iter().map(|s| s.to_string()).collect(), self.status as usize),
             DropKind::Reminder(None) | DropKind::AddReminderButton => (
                 PRESETS.iter().map(|&(value, unit)| reminders::row_label(&Row { value, unit, action: 0 })).collect(), 0,
             ),
@@ -785,6 +823,7 @@ impl Editor {
             }
             DropKind::Repeat => { if i < 5 { self.repeat = i as i32; self.custom = None; } else { self.open_cust(); } }
             DropKind::FreeBusy => self.freebusy = i as i32,
+            DropKind::Status => { if i < 3 { self.status = i as i32; } }
             DropKind::Reminder(None) | DropKind::AddReminderButton => {
                 if let Some(&(value, unit)) = PRESETS.get(i) {
                     self.touch_reminders();
@@ -854,6 +893,7 @@ impl Editor {
             Foc::EndTime => { self.end.time_key_in(name, mods, self.end_r); }
             Foc::Title => { if *name == KeyName::Enter { self.focus = Foc::StartDate; } else { self.text_key(Foc::Title, name, mods, typed); } }
             Foc::Location => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Location, name, mods, typed); } }
+            Foc::Link => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Link, name, mods, typed); } }
             Foc::Notes => { self.text_key(Foc::Notes, name, mods, typed); }
             Foc::Guests => self.guest_key(name, mods, typed),
         }
@@ -867,7 +907,7 @@ impl Editor {
 
     fn text_key(&mut self, f: Foc, name: &KeyName, mods: Mods, typed: Option<&str>) {
         if f == Foc::Notes { return; }
-        let fld = match f { Foc::Title => &mut self.title, _ => &mut self.location };
+        let fld = match f { Foc::Title => &mut self.title, Foc::Link => &mut self.link, _ => &mut self.location };
         let _ = fld.key_pass(name, mods, typed);
     }
 
@@ -880,7 +920,8 @@ impl Editor {
         v.push(Dropdown(DropKind::Repeat));
         v.extend((0..self.rows.len()).map(|i| Dropdown(DropKind::Reminder(Some(i)))));
         v.push(Dropdown(if self.rows.is_empty() { DropKind::Reminder(None) } else { DropKind::AddReminderButton }));
-        v.extend([Field(Foc::Location), Field(Foc::Guests), Field(Foc::Notes), Dropdown(DropKind::FreeBusy)]);
+        v.extend([Field(Foc::Location), Field(Foc::Link), Field(Foc::Guests), Field(Foc::Notes), Dropdown(DropKind::FreeBusy)]);
+        if self.organizer { v.push(Dropdown(DropKind::Status)); }
         v
     }
 
@@ -945,7 +986,9 @@ impl Editor {
         let card_w = W.min(win.w - 32.0).max(200.0);
         let guest_lay = self.guest_tf.layout(p, Rect::new(0.0, 0.0, card_w - 2.0 * overlay::DIALOG_PAD - 32.0, ROW));
         let guest_h = guest_lay.height.max(ROW);
-        let content_h = 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + guest_h + GAP + NOTES_H
+        let overlap = self.overlap_lines();
+        let content_h = 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + ROW + GAP + guest_h + GAP + NOTES_H
+            + if overlap.is_empty() { 0.0 } else { 8.0 + overlap.len() as f32 * 18.0 }
             + if self.organizer && !self.guests.is_empty() { 30.0 } else { 0.0 }
             + if self.grant_revoked || self.error.is_some() { 24.0 } else { 0.0 };
         let can_save = self.can_save();
@@ -1028,6 +1071,12 @@ impl Editor {
         crate::ui::fieldstyle::draw_framed(p, pal, lr, &mut self.location, field::Look { focused: self.focus == Foc::Location, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Location && focused, lr));
         self.hits.push((EHit::Location, lr));
         y += ROW + GAP;
+        // meeting link
+        self.icon_row(p, pal, x0, y, icons::VIDEO);
+        let kr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
+        crate::ui::fieldstyle::draw_framed(p, pal, kr, &mut self.link, field::Look { focused: self.focus == Foc::Link, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Link && focused, kr));
+        self.hits.push((EHit::Link, kr));
+        y += ROW + GAP;
         // guests
         self.icon_row(p, pal, x0, y, icons::PEOPLE);
         let gr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
@@ -1058,6 +1107,16 @@ impl Editor {
         self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, tk::TEXT, p.scale), false);
         self.hits.push((EHit::Notes, nr));
         y = nr.bottom() + GAP;
+        // the overlap warning: a notice, not a block (Bulwark #1685)
+        if !overlap.is_empty() {
+            let ink = pal.warn;
+            for (i, line) in overlap.iter().enumerate() {
+                let ly = y - 4.0 + i as f32 * 18.0 + 9.0;
+                if i == 0 { p.icon(icons::WARN, 14.0, x0 + 8.0, ly, ink); }
+                p.text(Face::Ui, m.text_small, x0 + 32.0, ly, line, pal.text, iw - 32.0);
+            }
+            y += 8.0 + overlap.len() as f32 * 18.0;
+        }
         let error = if self.grant_revoked { Some(GRANT_REVOKED) } else { self.error.as_deref() };
         if let Some(e) = error {
             p.text(Face::Ui, m.text_small, x0, y + 8.0, e, tk::danger_ink(pal), iw);
@@ -1075,7 +1134,13 @@ impl Editor {
         }
         let fb = if self.freebusy == 1 { "Show as free" } else { "Show as busy" };
         self.dropdown(p, pal, Rect::new(fx, by + 2.0, 140.0, 28.0), fb, EHit::FreeBusy, None);
+        // only the organizer sets an event's status: an invitation's is theirs (Bulwark #1909)
         let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
+        // never over Cancel and Save on a narrow card
+        if self.organizer && fx + 148.0 + 124.0 + 8.0 <= cancel.x {
+            let st = ce::STATUS_LABELS[self.status.clamp(0, 2) as usize];
+            self.dropdown(p, pal, Rect::new(fx + 148.0, by + 2.0, 124.0, 28.0), st, EHit::Status, None);
+        }
         dlg.finish(p, pal, &fr);
         if can_save { self.hits.push((EHit::Save, save)); }
         self.hits.push((EHit::Cancel, cancel));
@@ -1126,7 +1191,7 @@ impl Editor {
 
 /// The editor's single-line fields, for the pointer's editing (`ui::textin`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextKey { Title, Location, Guests, N, Count }
+pub enum TextKey { Title, Location, Link, Guests, N, Count }
 
 fn text_key(k: RText) -> TextKey { match k { RText::N => TextKey::N, RText::Count => TextKey::Count } }
 
@@ -1138,6 +1203,7 @@ impl Editor {
         match k {
             TextKey::Title => self.focus = Foc::Title,
             TextKey::Location => self.focus = Foc::Location,
+            TextKey::Link => self.focus = Foc::Link,
             TextKey::Guests => { self.focus = Foc::Guests; self.guest_tf.focus_text(); }
             TextKey::N | TextKey::Count => if let Some(c) = self.cust.as_deref_mut() { c.focus_text(if k == TextKey::N { RText::N } else { RText::Count }); },
         }
@@ -1158,6 +1224,7 @@ impl textin::Fields for Editor {
         match (self.cust.as_ref(), top) {
             (None, Some(EHit::Title)) => Some(TextKey::Title),
             (None, Some(EHit::Location)) => Some(TextKey::Location),
+            (None, Some(EHit::Link)) => Some(TextKey::Link),
             (None, Some(EHit::Guests)) => Some(TextKey::Guests),
             _ => None,
         }
@@ -1172,16 +1239,18 @@ impl textin::Fields for Editor {
         match self.focus {
             Foc::Title => Some(TextKey::Title),
             Foc::Location => Some(TextKey::Location),
+            Foc::Link => Some(TextKey::Link),
             Foc::Guests if self.guest_tf.focused_token().is_none() => Some(TextKey::Guests),
             _ => None,
         }
     }
 
     fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
-        let (tr, lr) = (self.hit_rect(&EHit::Title), self.hit_rect(&EHit::Location));
+        let (tr, lr, kr) = (self.hit_rect(&EHit::Title), self.hit_rect(&EHit::Location), self.hit_rect(&EHit::Link));
         let mut v = vec![
             Slot { key: TextKey::Title, field: Field::Framed(&mut self.title), input: &mut self.title_in, r: tr },
             Slot { key: TextKey::Location, field: Field::Framed(&mut self.location), input: &mut self.location_in, r: lr },
+            Slot { key: TextKey::Link, field: Field::Framed(&mut self.link), input: &mut self.link_in, r: kr },
             Slot { key: TextKey::Guests, field: Field::Token(&mut self.guest_tf, self.guest_layout.clone()), input: &mut self.guest_in, r: self.guest_frame },
         ];
         if let Some(c) = self.cust.as_deref_mut() { v.extend(c.text_slots(text_key)); }
@@ -1199,12 +1268,12 @@ impl textin::Fields for Editor {
             TextKey::N | TextKey::Count => {
                 if let Some(c) = self.cust.as_deref_mut() { c.text_edited(if k == TextKey::N { RText::N } else { RText::Count }); }
             }
-            TextKey::Title | TextKey::Location => {}
+            TextKey::Title | TextKey::Location | TextKey::Link => {}
         }
     }
 
     fn text_menu_open(&self) -> bool {
-        self.title_in.menu_open() || self.location_in.menu_open() || self.guest_in.menu_open()
+        self.title_in.menu_open() || self.location_in.menu_open() || self.link_in.menu_open() || self.guest_in.menu_open()
             || self.cust.as_ref().is_some_and(|c| c.text_menu_open())
     }
 }
@@ -1220,6 +1289,35 @@ mod tests {
     }
 
     fn dt(s: &str) -> NaiveDateTime { crate::recurrence::parse_local(s).unwrap() }
+
+    #[test]
+    fn the_editor_holds_a_meeting_link_a_status_and_warns_of_overlaps() {
+        let tz = crate::platform::local_tz();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], tz, None);
+        e.set_link("https://meet.example.com/1");
+        e.set_status(1);
+        let f = e.form();
+        assert_eq!((f.link.as_str(), f.status), ("https://meet.example.com/1", 1));
+        assert!(e.overlap_lines().is_empty());
+        let other = ce::Other { uid: "o".into(), title: "Standup".into(), start: dt("2026-11-27T14:30:00"), end: dt("2026-11-27T15:30:00"), all_day: false, calendar: "Work".into() };
+        e.set_others(vec![other], false);
+        assert_eq!(e.overlap_lines(), ["Overlaps with Standup (14:30\u{2013}15:30, Work)"]);
+        // a message's draft: its title, notes and guests, never the user
+        e.prefill("Budget", "Agenda", vec![Person { name: "".into(), email: "me@example.com".into() }, Person { name: "Ann".into(), email: "ann@x.org".into() }]);
+        e.mark_unsaved();
+        let f = e.form();
+        assert_eq!((f.title.as_str(), f.description.as_str()), ("Budget", "Agenda"));
+        assert_eq!(f.attendees.iter().map(|p| p.email.as_str()).collect::<Vec<_>>(), ["ann@x.org"]);
+        assert!(e.has_unsaved_changes());
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        drawn(&mut e, &mut gfx);
+        assert!(e.hit_rect(&EHit::Link).w > 0.0 && e.hit_rect(&EHit::Status).w > 0.0, "the link field and the status are drawn");
+        // an edit opens on the event's place, link and status
+        let ev = json!({"id": "e1", "title": "T", "start": "2026-11-27T14:00:00", "duration": "PT1H", "calendarIds": {"c1": true}, "status": "cancelled",
+            "locations": {"l": {"name": "Room"}}, "virtualLocations": {"v": {"uri": "https://meet.example.com/2"}}});
+        let f = Editor::edit(ev, "e1".into(), None, &cals(), vec![]).form();
+        assert_eq!((f.location.as_str(), f.link.as_str(), f.status), ("Room", "https://meet.example.com/2", 2));
+    }
 
     /// The editor drawn once at 1280 x 800 (its fields' rectangles are known after a draw).
     fn drawn(e: &mut Editor, gfx: &mut mdshared_ui::gfx::Gfx) {

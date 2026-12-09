@@ -175,6 +175,21 @@ pub struct CalPrefs {
     pub birthdays: bool,
     /// Calendar opens in (Bulwark's persisted viewMode): "month", "week", "day" or "agenda".
     pub view_mode: String,
+    /// defaultEventLength: how long a new event lasts, in minutes (one of [`EVENT_LENGTHS`]).
+    pub event_length: i64,
+}
+
+/// The lengths "Default event length" offers, in minutes (Bulwark EVENT_LENGTHS).
+pub const EVENT_LENGTHS: [i64; 6] = [15, 30, 45, 60, 90, 120];
+
+/// A length the setting offers, else an hour (Bulwark eventLengthMs).
+pub fn event_length_of(v: Option<&serde_json::Value>) -> i64 {
+    v.and_then(|v| v.as_i64()).filter(|m| EVENT_LENGTHS.contains(m)).unwrap_or(60)
+}
+
+/// The setting's choice as Bulwark words it ("30 minutes", "1 hour", "1.5 hours").
+pub fn event_length_label(m: i64) -> &'static str {
+    match m { 15 => "15 minutes", 30 => "30 minutes", 45 => "45 minutes", 90 => "1.5 hours", 120 => "2 hours", _ => "1 hour" }
 }
 
 impl CalPrefs {
@@ -246,6 +261,7 @@ pub fn cal_prefs_of(p: &crate::settings::Settings) -> CalPrefs {
         tasks_on_calendar: p.bool("showTasksOnCalendar", true),
         birthdays: p.bool("showBirthdayCalendar", false),
         view_mode: view_mode(&p.str(VIEW_MODE_KEY, "month")).to_string(),
+        event_length: event_length_of(p.prefs.get("defaultEventLength")),
     }
 }
 
@@ -1290,7 +1306,11 @@ pub fn event_ics(e: &Value) -> (String, String) {
     if let Some(d) = e["description"].as_str().filter(|d| !d.is_empty()) { l.push(format!("DESCRIPTION:{}", ics_escape(d))); }
     if let Some(loc) = e["locations"].as_object().and_then(|o| o.values().next()).and_then(|x| x["name"].as_str()) { l.push(format!("LOCATION:{}", ics_escape(loc))); }
     if let Some(s) = e["status"].as_str() { l.push(format!("STATUS:{}", s.to_uppercase())); }
-    if let Some(rules) = e["recurrenceRules"].as_array() {
+    // the meeting link (Bulwark calendar-ics-export: URL)
+    if let Some(u) = e["virtualLocations"].as_object().and_then(|o| o.values().find_map(|v| v["uri"].as_str().filter(|u| !u.is_empty()))) { l.push(format!("URL:{u}")); }
+    // Stalwart writes one `recurrenceRule`, JSCalendar 2.0 a `recurrenceRules` list
+    let rules = recurrence::rules(e);
+    {
         for r in rules {
             let mut parts = vec![format!("FREQ={}", r["frequency"].as_str().unwrap_or("daily").to_uppercase())];
             if let Some(i) = r["interval"].as_u64().filter(|i| *i > 1) { parts.push(format!("INTERVAL={i}")); }
@@ -1303,6 +1323,18 @@ pub fn event_ics(e: &Value) -> (String, String) {
             if let Some(md) = r["byMonthDay"].as_array() { parts.push(format!("BYMONTHDAY={}", md.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))); }
             if let Some(m) = r["byMonth"].as_array() { parts.push(format!("BYMONTH={}", m.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))); }
             l.push(format!("RRULE:{}", parts.join(";")));
+        }
+        // removed occurrences, in DTSTART's own form
+        if !rules.is_empty() {
+            if let Some(o) = e["recurrenceOverrides"].as_object() {
+                for (rid, v) in o.iter().filter(|(_, v)| v["excluded"] == true) {
+                    let x = ics_local(rid);
+                    l.push(if all_day { format!("EXDATE;VALUE=DATE:{}", x.chars().take(8).collect::<String>()) } else {
+                        match tz { Some("Etc/UTC") | Some("UTC") => format!("EXDATE:{x}Z"), Some(tz) => format!("EXDATE;TZID={tz}:{x}"), None => format!("EXDATE:{x}") }
+                    });
+                    let _ = v;
+                }
+            }
         }
     }
     if let Some(ps) = e["participants"].as_object() {
@@ -1323,6 +1355,20 @@ pub fn event_ics(e: &Value) -> (String, String) {
     // a raw value (UID, TZID, a name, a rule part) carries no line break or other control into
     // the file: it cannot add lines of its own (Z52); text values are already escaped
     (format!("{}.ics", crate::sanitize_name(title)), l.iter().map(|x| ics_fold(&x.chars().filter(|c| !c.is_control()).collect::<String>())).collect())
+}
+
+#[cfg(test)]
+#[test]
+fn a_stalwart_repeating_event_exports_its_rule_removed_dates_and_link() {
+    let e = serde_json::json!({"id": "e", "uid": "u", "title": "Standup", "start": "2026-11-02T09:00:00", "duration": "PT15M", "timeZone": "Europe/Berlin",
+        "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "weekly", "byDay": [{"day": "mo"}]},
+        "recurrenceOverrides": {"2026-11-09T09:00:00": {"excluded": true}, "2026-11-16T09:00:00": {"title": "Moved"}},
+        "virtualLocations": {"v": {"uri": "https://meet.example.com/x"}}});
+    let (_, t) = event_ics(&e);
+    assert!(t.contains("RRULE:FREQ=WEEKLY;BYDAY=MO\r\n"), "{t}");
+    assert!(t.contains("EXDATE;TZID=Europe/Berlin:20261109T090000\r\n"), "{t}");
+    assert!(!t.contains("20261116T090000"));
+    assert!(t.contains("URL:https://meet.example.com/x\r\n"));
 }
 
 #[cfg(test)]

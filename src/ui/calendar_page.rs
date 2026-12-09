@@ -174,6 +174,8 @@ pub enum Act {
     Rsvp(String, String, Option<String>),
     /// Open the editor on a copy of an occurrence.
     Duplicate(String),
+    /// Save the event of an occurrence as an .ics file (Bulwark "Export as .ics").
+    ExportIcs(String),
     /// Move an event to another calendar (the occurrence, the calendar id).
     SetCalendar(String, String),
     /// Give an event a colour of its own (`None`: its calendar's again).
@@ -198,6 +200,7 @@ pub enum CtxAct {
     Open(String),
     Edit(String),
     Duplicate(String),
+    ExportIcs(String),
     Delete(String),
     Rsvp(String, &'static str),
     /// The calendars the event can move to (a second menu in the same place).
@@ -486,6 +489,8 @@ pub struct Page {
     agenda_row_scale: f32,
     /// Event hover preview: the delay in ms, 0 at once, -1 off.
     pub hover_delay: i32,
+    /// Settings > Calendar > Default event length, in minutes.
+    pub event_len: i64,
     /// The event the pointer rests on while the delay runs; the event previewed; whether the
     /// window has a timer to arm for the delay.
     peek_wait: Option<String>,
@@ -624,7 +629,7 @@ impl Page {
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_extending: false, agenda_row_scale: 1.0,
-            hover_delay: 500, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
+            hover_delay: 500, event_len: 60, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
         }
     }
 
@@ -652,6 +657,7 @@ impl Page {
             self.agenda_days = crate::calendar::AGENDA_DAYS;
         }
         self.hover_delay = cp.hover_delay;
+        self.event_len = cp.event_length;
         if self.hover_delay < 0 { self.unpeek(); }
         if self.tasks_enabled && !cp.tasks {
             pending = self.select_task(None);
@@ -1504,8 +1510,11 @@ impl Page {
     /// A new event at `t`, on the hour; a day cell starts at 09:00.
     fn new_at(&self, t: NaiveDateTime) -> Act {
         let all_day = matches!(self.view, View::Month) && false;
-        Act::New(t, t + Duration::hours(1), all_day)
+        Act::New(t, t + self.length(), all_day)
     }
+
+    /// How long a new event lasts (Settings > Calendar > Default event length).
+    fn length(&self) -> Duration { Duration::minutes(if self.event_len > 0 { self.event_len } else { 60 }) }
 
     /// The top of an occurrence's block as last drawn (to take a drag at the right place).
     fn event_top(&self, o: &Occ) -> Option<f32> {
@@ -1559,7 +1568,7 @@ impl Page {
             Hit::New if self.view == View::Tasks => Act::NewTaskButton,
             Hit::New => {
                 let t = if self.anchor == self.today { (self.now + Duration::hours(1)).date().and_hms_opt((self.now.hour() + 1).min(23), 0, 0).unwrap_or(self.now) } else { self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap() };
-                Act::New(t, t + Duration::hours(1), false)
+                Act::New(t, t + self.length(), false)
             }
             Hit::Today => self.nav("today"),
             Hit::Prev => self.nav("prev"),
@@ -1865,7 +1874,7 @@ impl Page {
     pub fn new_event(&self) -> Act {
         // a day the view shows (the Week view may hide the anchor's)
         let start = self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap();
-        Act::New(start, start + Duration::hours(1), false)
+        Act::New(start, start + self.length(), false)
     }
 
     /// A key for the open import or subscription dialog (`repeat`: held, never a second Import
@@ -3178,6 +3187,7 @@ impl Page {
         if !event { return v; }
         if mine { v.push(Item::new(CtxAct::Edit(id.clone()), "&Edit\u{2026}").icon(icons::EDIT).hint("Enter").into()); }
         v.push(Item::new(CtxAct::Duplicate(id.clone()), "D&uplicate\u{2026}").icon(icons::PLUS).into());
+        v.push(Item::new(CtxAct::ExportIcs(id.clone()), "E&xport as .ics").icon(icons::DOWNLOAD).into());
         if let Some(st) = self.rsvp_of.get(&o.base) {
             for (k, (label, status)) in ANSWERS.iter().enumerate() {
                 let mut it = Item::new(CtxAct::Rsvp(id.clone(), status), *label);
@@ -3212,11 +3222,12 @@ impl Page {
             }
             CtxAct::Edit(id) => Act::Edit(id),
             CtxAct::Duplicate(id) => Act::Duplicate(id),
+            CtxAct::ExportIcs(id) => Act::ExportIcs(id),
             CtxAct::Delete(id) => self.ask_delete(id),
             CtxAct::Rsvp(id, st) => Act::Rsvp(id, st.to_string(), None),
             CtxAct::MoveTo(id, cal) => Act::SetCalendar(id, cal),
             CtxAct::Color(id, c) => Act::SetColor(id, c),
-            CtxAct::New(t, all_day) => Act::New(t, t + Duration::hours(1), all_day),
+            CtxAct::New(t, all_day) => Act::New(t, t + self.length(), all_day),
             CtxAct::SubRefresh(id) => Act::SubRefresh(id),
             CtxAct::SubEdit(id) => Act::SubEdit(id),
             CtxAct::SubRemove(id) => { self.confirm_focus = super::confirm::Choice::Cancel; self.ask = Some(Ask::Unsubscribe(id)); Act::Redraw }
@@ -3753,19 +3764,19 @@ mod tests {
         let p = with_event(Some("tentative"));
         let menu = Menu::new_marked(p.event_menu("e"), 0.0, 0.0, false);
         let labels: Vec<String> = menu.items.iter().map(|i| i.label.replace('&', "")).collect();
-        assert_eq!(labels, ["Open", "Edit\u{2026}", "Duplicate\u{2026}", "Accept", "Maybe", "Decline", "Move to calendar\u{2026}", "Colour\u{2026}", "Delete\u{2026}"]);
-        assert!(menu.is_radio(4) && menu.items[4].checked && !menu.items[3].checked, "the answer given is marked");
+        assert_eq!(labels, ["Open", "Edit\u{2026}", "Duplicate\u{2026}", "Export as .ics", "Accept", "Maybe", "Decline", "Move to calendar\u{2026}", "Colour\u{2026}", "Delete\u{2026}"]);
+        assert!(menu.is_radio(5) && menu.items[5].checked && !menu.items[4].checked, "the answer given is marked");
         // no two rows share an access key
         let keys: Vec<char> = menu.items.iter().filter_map(|i| mdshared_ui::menu::access_key_of(&i.label)).map(|c| c.to_ascii_lowercase()).collect();
         assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)), "{keys:?}");
         // only the other writable calendars of the event's own account
         let to: Vec<&str> = p.move_targets("a").iter().map(|c| c.id.as_str()).collect();
         assert_eq!(to, ["b"]);
-        // a read-only calendar's event: open and copy only; no answers without an invitation
+        // a read-only calendar's event: open, copy and export only; no answers without an invitation
         let mut q = with_event(None);
         q.occs[0].calendar = "s".into();
         let labels: Vec<String> = Menu::new_marked(q.event_menu("e"), 0.0, 0.0, false).items.iter().map(|i| i.label.replace('&', "")).collect();
-        assert_eq!(labels, ["Open", "Duplicate\u{2026}"]);
+        assert_eq!(labels, ["Open", "Duplicate\u{2026}", "Export as .ics"]);
     }
 
 
@@ -3953,10 +3964,21 @@ mod tests {
         Occ { id: id.into(), base: id.into(), rid: None, title: id.into(), start, end: start + Duration::minutes(mins), all_day: false, calendar: "a".into(), location: "".into(), kind: 0, done: false }
     }
 
+    #[test]
+    fn a_new_event_lasts_the_default_event_length() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        let mut p = Page::new(today, today.and_hms_opt(10, 0, 0).unwrap());
+        assert!(matches!(p.new_event(), Act::New(s, e, false) if e - s == Duration::hours(1)));
+        p.apply_prefs(&CalPrefs { event_length: 30, ..prefs() }, false);
+        assert!(matches!(p.new_event(), Act::New(s, e, false) if e - s == Duration::minutes(30)));
+        assert_eq!(crate::calendar::event_length_of(Some(&serde_json::json!(90))), 90);
+        assert_eq!(crate::calendar::event_length_of(Some(&serde_json::json!(20))), 60, "a length the setting doesn't offer is an hour");
+    }
+
     fn prefs() -> CalPrefs {
         CalPrefs { first_dow: 1, week_numbers: false, hour_from: 0, hour_to: 24, day_start: 8, hide_non_working: false, working: vec![1, 2, 3, 4, 5],
             time_in_month: false, tinted: true, h12: false, month_timed: 0, free_scroll: true, hover_delay: 500, narrow_all_days: false,
-            tasks: true, tasks_on_calendar: true, birthdays: false, view_mode: String::new() }
+            tasks: true, tasks_on_calendar: true, birthdays: false, view_mode: String::new(), event_length: 60 }
     }
 
     /// Draws the page as the window would (1200 x 800, a 260 px sidebar): its hits are current.

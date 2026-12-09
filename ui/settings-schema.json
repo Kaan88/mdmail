@@ -1619,6 +1619,14 @@
     },
     {
      "kind": "select",
+     "label": "Default event length",
+     "desc": "How long a new event is when you click a time in the calendar or create one.",
+     "key": "defaultEventLength",
+     "options": [],
+     "default": 60
+    },
+    {
+     "kind": "select",
      "label": "Organise invitations as",
      "desc": "The calendar address used as organiser when you invite people to events.",
      "key": "",

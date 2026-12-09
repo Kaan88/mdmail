@@ -159,6 +159,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "tintListRowsByTag" => &["Tint list rows by tag color"],
         "calendarTintedEvents" => &["Light event colors"],
         "calendarDayEndHour" => &["Visible hours"],
+        "defaultEventLength" => &["Event duration", "Meeting length"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
         "backup.mail.eml" | "backup.mail.mbox" => &["Mail files", "Export all mail", "Download all mail", "Mail backup", "mbox eml export mail"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
