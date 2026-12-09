@@ -634,7 +634,7 @@ impl Shell {
                     return;
                 }
                 let ok = r.is_ok();
-                if matches!(tab.as_str(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES) && ok { sh.load_sender_identities(); }
+                if matches!(tab.as_str(), crate::settings::page::ACCOUNT) && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
                     // Restore and Load more are not saves
@@ -2183,7 +2183,7 @@ mod tests {
         let page = shell.settings_page.as_mut().unwrap();
         assert_eq!(page.save_next_draft(), None);
         page.end_save();
-        assert_eq!(page.tab_id(), settings::page::ADDRESSES, "the Save stops on the form's page");
+        assert_eq!(page.tab_id(), settings::page::ACCOUNT, "the Save stops on the form's page");
         shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
         let (tx, done) = std::sync::mpsc::channel();
         let (rtx, result) = std::sync::mpsc::channel();

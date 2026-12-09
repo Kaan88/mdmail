@@ -785,7 +785,7 @@ impl Shell {
     fn install_sender_identities(&mut self, cx: &mut Cx<'_, Msg>, client: &jmap::Client, ids: &[Value]) {
         crate::set_identities(client, ids);
         self.compose_identities_changed(ids);
-        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES)) { page.load(); }
+        if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::ACCOUNT) { page.load(); }
         cx.request_redraw_all();
     }
 

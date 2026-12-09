@@ -27,8 +27,6 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts"),
             ("Account", "storage usage quota"),
             ("All mail", "All mail view All mail folder selection Show Hide Include Exclude Use defaults"),
-        ],
-        settings::page::ADDRESSES => &[
             ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version"),
             ("My other addresses", "personal addresses new address remove address"),
         ],
@@ -174,7 +172,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::ADDRESSES | settings::page::SECURITY | settings::page::FOLDERS | settings::page::RULES) }
+pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::RULES) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }

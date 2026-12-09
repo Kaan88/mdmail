@@ -673,9 +673,10 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             let at = rows.iter().position(|r| r.label == "Mail server").unwrap_or(rows.len());
             rows.splice(at..at, meters);
             rows.extend(rest);
-        } else if tab == settings::page::COMPOSING || tab == settings::page::ADDRESSES {
+        } else if tab == "composing" || tab == "addresses" {
+            // addresses: the identities stand above Sub-addressing, at the part's top
             let mut at = 0;
-            if tab == settings::page::COMPOSING {
+            if tab == "composing" {
                 // the server's template manager has its own heading and stands where the
                 // schema's empty one was (between Signatures and Proofreading)
                 if let Some(i) = rows.iter().position(|r| r.kind == "section" && r.label == "Email templates") {

@@ -615,9 +615,9 @@ pub const HOME: &[(&str, &str)] = &[
     ("fontSize", "appearance"), ("mailTextScale", "appearance"), ("plainTextFont", "reading"),
     ("sendConfirmation", "composing"), ("mailViewMode", "reading"), ("toastDuration", "notifications"),
     ("showRowActionButton", "message_list"), ("unreadCountStyle", "message_list"),
-    ("autoSelectReplyIdentity", "addresses"), ("replyIdentityMatch", "addresses"),
-    ("signaturePosition", "addresses"), ("signatureNewMailEnabled", "addresses"),
-    ("signatureReplyForwardEnabled", "addresses"), ("signatureSeparatorEnabled", "addresses"),
+    ("autoSelectReplyIdentity", "composing"), ("replyIdentityMatch", "composing"),
+    ("signaturePosition", "composing"), ("signatureNewMailEnabled", "composing"),
+    ("signatureReplyForwardEnabled", "composing"), ("signatureSeparatorEnabled", "composing"),
     ("deleteAction", "retention"), ("archiveMode", "retention"), ("confirmDelete", "retention"),
     ("confirmArchive", "retention"), ("confirmBulkDelete", "retention"), ("permanentlyDeleteJunk", "retention"),
     ("retentionTrashDays", "retention"), ("retentionJunkDays", "retention"),
@@ -703,15 +703,16 @@ pub mod page {
     pub const CONTACTS: &str = "contacts";
     pub const FILES: &str = "files";
     pub const AI: &str = "ai";
-    pub const ADDRESSES: &str = "addresses";
     pub const BACKUP: &str = "backup";
     pub const TROUBLESHOOTING: &str = "troubleshooting";
     pub const ABOUT: &str = "about";
     pub const MESSAGE_LIST: &str = "message_list";
     pub const RETENTION: &str = "retention";
     pub const PRIVACY: &str = "privacy";
-    // Old id kept as an alias (settings-plan.md §6.2): `sync` was Backup & sync's id.
+    // Old ids kept as aliases (settings-plan.md §6.2): `sync` was Backup & sync's id, `addresses`
+    // was Addresses & signatures' (Account took it in, lane 4).
     pub const SYNC: &str = "sync";
+    pub const ADDRESSES: &str = "addresses";
     // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Not
     // pages yet: today `desktop`, `organize`, `filters` and `vacation` are aliases of the current
     // pages, and `recovery` is not an id at all.
@@ -723,9 +724,8 @@ pub mod page {
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
-pub const PAGES: [PageDef; 21] = [
-    PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[], earlier_names: &["Accounts", "Account & addresses"] },
-    PageDef { id: page::ADDRESSES, label: "Addresses & signatures", group: "accounts", parts: &[all("addresses")], aliases: &["identities"], earlier_names: &[] },
+pub const PAGES: [PageDef; 20] = [
+    PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), all("addresses"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[page::ADDRESSES, "identities"], earlier_names: &["Accounts", "Account & addresses", "Addresses & signatures", "Addresses"] },
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
     PageDef { id: page::PRIVACY, label: "Privacy & security", group: "accounts", parts: &[all("privacy")], aliases: &[], earlier_names: &["Remote content"] },
     PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &[page::DESKTOP], earlier_names: &[] },
@@ -778,10 +778,6 @@ const MESSAGE_LIST: [Group; 3] = [
 const RETENTION: [Group; 1] = [
     ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmDelete", "confirmArchive", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
 ];
-const ADDRESSES: [Group; 2] = [
-    ("Reply address", "", &["autoSelectReplyIdentity", "replyIdentityMatch"]),
-    ("Signatures", "Edit a signature with its sending address above.", &["signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
-];
 const READING: [Group; 3] = [
     ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
     ("Message display", "", &["mailViewMode", "messageSpacing", "plainTextFont", "emailAlwaysLightMode"]),
@@ -789,7 +785,7 @@ const READING: [Group; 3] = [
 ];
 const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
-    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled"]),
+    ("Replying", "Edit a signature with its sending address in Account > Email addresses.", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
 ];
 const NOTIFICATIONS: [Group; 7] = [
@@ -1662,12 +1658,6 @@ impl Settings {
                     }
                 }
                 out = self.arrange(tab, out);
-            }
-        }
-        if tab == "addresses" {
-            out = regroup(self.arrange(tab, out), &ADDRESSES);
-            if let Some(index) = out.iter().position(|r| r.kind == "section" && r.label == "Sub-addressing") {
-                out.rotate_left(index);
             }
         }
         out
