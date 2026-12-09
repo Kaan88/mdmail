@@ -880,6 +880,7 @@ impl Snapshot {
                 ("search", "search-history.json", Shape::Search),
                 ("compose", "compose-style.json", Shape::Tree),
                 ("mail", "files.json", Shape::Set),
+                ("mail", crate::saved_searches::FILE, Shape::Set),
                 ("history", "chat.json", Shape::Set),
             ] {
                 if blocked(&prefs, section) {
@@ -2073,4 +2074,29 @@ fn chat_upload_keeps_the_newest_and_local_history_stays_whole() {
     items.get_mut(name).unwrap().insert(item_id(&Shape::Set, &chat(0)), Record { stamp: Stamp(9, "d".into()), value: None });
     let next = resolved(name, &block, &items);
     assert!(next.as_array().unwrap().iter().all(|c| c["id"] != "c0"));
+}
+
+#[cfg(test)]
+mod saved_search_tests {
+    use super::*;
+
+    fn saved(id: &str, name: &str) -> Value {
+        json!({"id": id, "name": name, "query": "from:ann"})
+    }
+
+    #[test]
+    fn saved_searches_replicate_per_id_with_rename_and_delete() {
+        let local = json!([saved("a", "Invoices"), saved("b", "Bills")]);
+        let mut items: Items = split(&Shape::Set, &local)
+            .into_iter()
+            .map(|(k, v)| (k, Record { stamp: Stamp(1, "x".into()), value: Some(v) }))
+            .collect();
+        // the record id comes from the saved search id, so a rename keeps its record
+        let id_a = item_id(&Shape::Set, &saved("a", ""));
+        items.get_mut(&id_a).unwrap().value = Some(saved("a", "Renamed"));
+        let id_b = item_id(&Shape::Set, &saved("b", ""));
+        items.get_mut(&id_b).unwrap().value = None;
+        let out = assemble(&Shape::Set, &items, &local);
+        assert_eq!(out, json!([saved("a", "Renamed")]));
+    }
 }

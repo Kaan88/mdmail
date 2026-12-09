@@ -68,6 +68,8 @@ pub enum Ask {
     Recovered(Vec<String>),
     RemoveLogin { login: crate::oauth::LoginId, count: usize },
     RemoveOldSignIns,
+    /// A saved search (of `login`), by id; `name` is asked about.
+    SavedSearchDelete { login: String, id: String, name: String },
     LoseSettings { login: crate::oauth::LoginId, count: usize },
     SettingsDelete { key: String, title: String, body: &'static str, epoch: u64, rule_state: Option<String> },
     SettingsReset,
@@ -116,7 +118,7 @@ impl Ask {
         use crate::ui::confirm::Tone::{Careful, Destructive, Plain};
         match self {
             Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
-            | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SettingsDelete { .. }
+            | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
             | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) => Destructive,
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, .. } => if permanent.is_empty() && action == "archive" { Careful } else { Destructive },
@@ -718,6 +720,8 @@ impl Shell {
                     (format!("Delete {what}?"), format!("{permanent} will be deleted for good. The rest will move to Trash."), "Delete")
                 }
             }
+            Ask::SavedSearchDelete { name, .. } => (format!("Delete the saved search \u{201c}{name}\u{201d}?"),
+                "Only the saved search goes. No message is changed.".into(), "Delete saved search"),
             Ask::MaskedAddress(_) => ("Create a masked address?".into(),
                 "Mail sent to the new address will be delivered to your account.".into(), "Create address"),
             Ask::CancelSend { .. } => ("Cancel this scheduled send?".into(), "The message will not be sent. It goes back to Drafts.".into(), "Cancel send"),
@@ -887,6 +891,15 @@ impl Shell {
                         if let Some(p) = self.settings_page.as_mut() { p.load(); }
                         self.folders_changed(cx);
                     }
+                    Err(e) => self.status = e.as_error(),
+                }
+            }
+            Ask::SavedSearchDelete { login, id, .. } => {
+                let done = if self.demo { Ok(true) } else { crate::saved_searches::remove(&login, &id) };
+                self.sx.stale();
+                match done {
+                    Ok(true) => self.status = "Saved search deleted".into(),
+                    Ok(false) => self.status = "That saved search is already gone.".as_info(),
                     Err(e) => self.status = e.as_error(),
                 }
             }
@@ -1517,6 +1530,7 @@ mod careful_tests {
             (Ask::Delete("f".into()), Tone::Destructive),
             (Ask::TagDelete("work".into()), Tone::Destructive),
             (Ask::Contact("c".into()), Tone::Destructive),
+            (Ask::SavedSearchDelete { login: "l".into(), id: "i".into(), name: "Invoices".into() }, Tone::Destructive),
             (Ask::MergeContacts { sets: vec![vec!["a".into(), "b".into()]] }, Tone::Careful),
             (Ask::Files(vec![("n".into(), false)]), Tone::Destructive),
             (Ask::Files(vec![("n".into(), true)]), Tone::Destructive),

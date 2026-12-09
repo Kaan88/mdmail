@@ -114,6 +114,7 @@ mod writeq;
 mod shortcuts;
 mod gsearch;
 mod palette;
+mod saved_searches;
 mod search_history;
 mod signout;
 mod smart_compose;
