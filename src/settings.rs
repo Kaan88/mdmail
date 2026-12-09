@@ -498,6 +498,8 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "hoverActionsMode" => vec![(json!("inline"), "In the row"), (json!("floating"), "Floating in a corner")],
         "hoverActionsCorner" => vec![(json!("top-right"), "Top right"), (json!("top-left"), "Top left"), (json!("bottom-right"), "Bottom right"), (json!("bottom-left"), "Bottom left")],
         crate::calendar::VIEW_MODE_KEY => vec![(json!("month"), "Month"), (json!("week"), "Week"), (json!("day"), "Day"), (json!("agenda"), "Agenda")],
+        // Bulwark EVENT_LENGTHS (lib/calendar-event-length.ts)
+        "defaultEventLength" => crate::calendar::EVENT_LENGTHS.iter().map(|&m| (json!(m), crate::calendar::event_length_label(m))).collect(),
         "calendarDayStartHour" => (0..13).map(|h| (json!(h), ["0:00","1:00","2:00","3:00","4:00","5:00","6:00","7:00","8:00","9:00","10:00","11:00","12:00"][h as usize])).collect(),
         "calendarDayEndHour" => (13..=24).map(|h| (json!(h), ["13:00","14:00","15:00","16:00","17:00","18:00","19:00","20:00","21:00","22:00","23:00","24:00"][(h - 13) as usize])).collect(),
         // Bulwark ReadReceiptResponse (privacy-settings.tsx)
@@ -802,7 +804,7 @@ const MESSAGE_LIST: [Group; 4] = [
     ("Loading & search", "", &["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"]),
 ];
 const READING: [Group; 4] = [
-    ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
+    ("Opening messages", "", &["markAsReadDelay", "markReadOnReply", "returnToListAfterAction"]),
     ("Message display", "", &["messageSpacing", "emailAlwaysLightMode", "spam.showClean"]),
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
     ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
@@ -810,7 +812,7 @@ const READING: [Group; 4] = [
 const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
-    ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
+    ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "archiveAfterReply"]),
 ];
 const NOTIFICATIONS: [Group; 5] = [
     ("Do not disturb", "", &["doNotDisturb"]),
@@ -820,7 +822,7 @@ const NOTIFICATIONS: [Group; 5] = [
     ("On this computer", "", &[crate::notify::DEVICE_KEY, crate::notify::PREVIEW_KEY]),
 ];
 const CALENDAR: [Group; 3] = [
-    ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
+    ("Views", "", &["calendarViewMode", "defaultEventLength", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
     ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["calendarHideNonWorkingDays", "workday:"]),
     ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];
@@ -1155,7 +1157,7 @@ impl Settings {
                 else { Err("No setting in this file could be used.".into()) };
         }
         for key in [crate::shared_mail::ALL_FOLDERS,
-            crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
+            crate::identities::KEY_PREFERRED, crate::identities::KEY_REPLY_ONLY, "sharedCalendarColors"] {
             if let Some(Value::Object(imported)) = kept.get_mut(key) {
                 if let Some(existing) = self.prefs.get(key).and_then(Value::as_object) {
                     let mut by_login = existing.clone();
@@ -1228,6 +1230,7 @@ impl Settings {
                 _ if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "sharedCalendarColors" => v.is_object(),
                 _ if k == crate::identities::KEY_PREFERRED => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
+                _ if k == crate::identities::KEY_REPLY_ONLY => v.as_object().is_some_and(|m| m.values().all(|ids| ids.as_array().is_some_and(|a| a.iter().all(Value::is_string)))),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 // no row any more; only its Mountain View value still means something (`inbox_type`)
                 _ if k == INTERFACE_LAYOUT => v.is_string(),
@@ -2316,8 +2319,10 @@ impl Settings {
             changed |= *value != next;
             *value = next;
         }
-        if let Some(map) = self.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
-            changed |= map.remove(scope).is_some();
+        for key in [crate::identities::KEY_PREFERRED, crate::identities::KEY_REPLY_ONLY] {
+            if let Some(map) = self.prefs.get_mut(key).and_then(Value::as_object_mut) {
+                changed |= map.remove(scope).is_some();
+            }
         }
         for key in crate::folders::APPEARANCE_KEYS {
             if crate::folders::appearance_map(self.prefs.get(key), scope).is_some() {

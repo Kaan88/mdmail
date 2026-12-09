@@ -104,7 +104,7 @@ fn journal_key(key: &str) -> bool { is_synced(key) || retired_pending(key) }
 fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
 /// carries only it (Bulwark PER_ACCOUNT_MAP_KEYS).
-const PER_ACCOUNT: &[&str] = &["preferredIdentityIds"];
+const PER_ACCOUNT: &[&str] = &["preferredIdentityIds", crate::identities::KEY_REPLY_ONLY];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static str]), Days, Retention, Delimiter, Obj, Arr }
@@ -123,7 +123,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("accent", "oneof"), ("accentCustom", "text"), ("menuShadow", "oneof"),
     ("emailKeywords", "arr"), (crate::other_addresses::KEY, "arr"), ("sharedCalendarColors", "obj"),
     ("folderIcons", "obj"), ("folderCountModes", "obj"),
-    ("preferredIdentityIds", "obj"),
+    ("preferredIdentityIds", "obj"), (crate::identities::KEY_REPLY_ONLY, "obj"),
     // Settings > Files (src/files_view.rs normalises what it reads)
     ("filesSettings", "obj"),
 ];

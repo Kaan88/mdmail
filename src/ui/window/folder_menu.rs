@@ -37,11 +37,21 @@ pub enum FCmd {
     MoveTo(String, String),
     Empty(String),
     Delete(String),
+    /// The folder's Rules submenu (its rules load when it opens), a rule to run over the mail
+    /// already in the folder (folder, rule id, rule name), and Manage rules (Bulwark 1.22.2).
+    Rules(String),
+    RunRule(String, String, String),
+    ManageRules,
     TagRename(String),
     TagColours(String),
     TagColour(String, String),
     TagDelete(String),
+    /// Add to / Remove from Favourites.
     Pin(String),
+    /// Move a favourite up (true) or down past the one next to it.
+    FavMove(String, bool),
+    /// Hide from sidebar: unsubscribe (Hide unsubscribed folders on).
+    Hide(String),
     Mute(String),
     Icon(String, String),
     Counter(String, String),
@@ -60,6 +70,9 @@ pub enum Ask {
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
     MergeContacts { sets: Vec<Vec<String>> },
+    /// A rule run over a folder would move mail to Trash (Bulwark askTrash): the folder, the
+    /// rule's name, the scanned plan and its Email state, and how many go to Trash.
+    RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
     Files(Vec<(String, bool)>),
     Draft(u64),
     MaskedAddress(u64),
@@ -126,7 +139,7 @@ impl Ask {
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
-            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } => Careful,
+            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } => Careful,
         }
     }
 }
@@ -202,6 +215,23 @@ pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
     (a.tone() == crate::ui::confirm::Tone::Plain || matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_))) && since.is_some_and(|d| d < ASK_SETTLE)
 }
 
+/// What "Empty" does to a folder: Trash and Spam are emptied for good; any other folder moves its
+/// mail to Trash, or deletes it for good with Delete set to "permanent" (Bulwark
+/// emptyFolderMovesToTrash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EmptyKind { TrashOrSpam, ToTrash, Forever }
+
+/// How many messages a rule's plan moves to Trash (`trash`: that folder's id).
+pub(super) fn trashed_by(steps: &[(String, Vec<String>, String)], trash: Option<&str>) -> usize {
+    steps.iter().filter(|(kind, _, to)| kind == "move" && Some(to.as_str()) == trash).map(|(_, ids, _)| ids.len()).sum()
+}
+
+pub(super) fn empty_kind(role: &str) -> EmptyKind {
+    if matches!(role, "trash" | "junk") { EmptyKind::TrashOrSpam }
+    else if settings::str_pref("deleteAction", "trash") == "permanent" { EmptyKind::Forever }
+    else { EmptyKind::ToTrash }
+}
+
 impl Shell {
     // ---------------- menus ----------------
 
@@ -234,12 +264,17 @@ impl Shell {
         let f = |c: FCmd| Pick::Folder(login.clone(), c);
         // rows that open their choices beside them (the Import and Export formats): (row, choices)
         let mut opens: Vec<(usize, Vec<MarkedItem<Pick>>)> = Vec::new();
+        // the Rules row: its rules are read from the server when it opens
+        let mut lazy: Option<usize> = None;
         let items: Vec<MarkedItem<Pick>> = match &key {
             // tags: the tags part of the Folders page (there is no tag editor of its own yet)
             Key::Section(Section::Tags) | Key::TagGroup(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
+            Key::Section(Section::Favourites) => return,
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
-            Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
-            Key::Folder(id) => {
+            Key::Folder(id) | Key::Favourite(id) if id == PENDING || mail::is_virtual_folder(id) => return,
+            Key::Folder(id) | Key::Favourite(id) => {
+                // the favourite's own row can move among the favourites (Bulwark 1.22.2)
+                let fav_row = matches!(key, Key::Favourite(_));
                 let role = mail::mailbox_role(id);
                 let system = !role.is_empty();
                 let boxes = mail::mailboxes();
@@ -248,9 +283,16 @@ impl Shell {
                 let unread = m["unreadEmails"].as_i64().unwrap_or(0);
                 let can_read = m["myRights"]["maySetSeen"] != false;
                 let trash_or_spam = matches!(role.as_str(), "trash" | "junk");
-                let mut v: Vec<MarkedItem<Pick>> = vec![
+                let mut v: Vec<MarkedItem<Pick>> = Vec::new();
+                if fav_row {
+                    let favs = self.tree.favourites();
+                    let at = favs.iter().position(|x| x == id).unwrap_or(0);
+                    if at > 0 { v.push(Item::new(f(FCmd::FavMove(id.clone(), true)), "Move up").icon(icons::UP).into()); }
+                    if at + 1 < favs.len() { v.push(Item::new(f(FCmd::FavMove(id.clone(), false)), "Move down").icon(icons::DOWN).into()); }
+                }
+                v.extend([
                     Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as &read").icon(icons::UNREAD).enabled(can_read && unread > 0).into(),
-                ];
+                ]);
                 if crate::folders::has_children(&boxes, id) {
                     v.push(Item::new(f(FCmd::MarkRead(id.clone(), true)), "Mark folder and subfolders as read").icon(icons::UNREAD)
                         .enabled(can_read && crate::folders::subtree_unread(&boxes, id) > 0).into());
@@ -262,10 +304,21 @@ impl Shell {
                     v.push(Item::new(f(FCmd::Rename(id.clone())), "Rena&me").icon(icons::EDIT).hint("F2").into());
                     v.push(Item::new(f(FCmd::Move(id.clone())), "M&ove to\u{2026}").icon(icons::MOVE_TO).into());
                 }
-                v.push(Item::new(f(FCmd::Pin(id.clone())), if mail::is_pinned(id) { "Unpin folder" } else { "Pin folder" }).icon(mdshared_ui::glyph::PIN).into());
+                v.push(Item::new(f(FCmd::Pin(id.clone())), if mail::is_pinned(id) { "Remove from Favourites" } else { "Add to Favourites" }).icon(icons::STAR).into());
+                // Rules: run a saved rule over the mail already here (Bulwark FolderRulesSubMenu;
+                // not for folders that get no incoming mail, nor without Sieve)
+                if self.can_run_rules() && !matches!(role.as_str(), "sent" | "drafts" | "scheduled" | "trash" | "junk") {
+                    lazy = Some(v.len());
+                    v.push(Item::new(f(FCmd::Rules(id.clone())), "R&ules").icon(icons::TAG).into());
+                }
                 if !crate::folders::mute_hidden(&role) && role != "scheduled" {
                     let muted = mail::is_muted(id);
                     v.push(Item::new(f(FCmd::Mute(id.clone())), if muted { "Unmute notifications" } else { "Mute notifications" }).icon(icons::BELL).into());
+                }
+                // Hide from sidebar: only while unsubscribed folders are hidden, for a folder without a role
+                if settings::Settings::load().bool(crate::folders::KEY_HIDE_UNSUBSCRIBED, false) && crate::folders::can_hide(m)
+                    && !crate::shared_mail::is_shared(id) && m["isSubscribed"] != false {
+                    v.push(Item::new(f(FCmd::Hide(id.clone())), "Hide from sidebar").icon(icons::EYE_OFF).into());
                 }
                 // Import and Export open their formats beside them (a cascade); disabled, they open nothing
                 if !trash_or_spam {
@@ -284,9 +337,14 @@ impl Shell {
                     let label = if role == "trash" { "&Empty Trash\u{2026}" } else { "&Empty Spam\u{2026}" };
                     v.push(Item::new(f(FCmd::Empty(id.clone())), label).icon(icons::DELETE).sep().enabled(total > 0).danger());
                 }
+                // any other folder of the user's own: "Empty folder…" (Bulwark mail_p2_folders)
+                if !system && role != "scheduled" {
+                    let can = m["myRights"]["mayRemoveItems"] != false;
+                    v.push(Item::new(f(FCmd::Empty(id.clone())), "Empty folder\u{2026}").icon(icons::DELETE).sep().enabled(total > 0 && can).danger());
+                }
                 // a tree that holds a system folder is not deleted (`jmap::delete_folder_tree` refuses too)
                 let holds_system = crate::folders::subtree_has_role(&boxes, id);
-                if !system { v.push(Item::new(f(FCmd::Delete(id.clone())), "&Delete folder\u{2026}").icon(icons::DELETE).sep().enabled(!holds_system).danger()); }
+                if !system { v.push(Item::new(f(FCmd::Delete(id.clone())), "&Delete folder\u{2026}").icon(icons::DELETE).enabled(!holds_system).danger()); }
                 v
             }
             // a tag: Rename, Colour (its colours open beside it: a cascade) and Delete tag
@@ -305,7 +363,7 @@ impl Shell {
         };
         self.rx.menu_for.clear();
         self.fm.folder_menu_at = at;
-        if opens.is_empty() {
+        if opens.is_empty() && lazy.is_none() {
             let mut m = Menu::new_marked(items, at.0, at.1, false).access_keys(true).min_width(220.0);
             m.set_high_contrast(cx.high_contrast());
             self.menu = Some(m.into());
@@ -313,6 +371,7 @@ impl Shell {
             let mut opens = opens.into_iter().peekable();
             let nodes = items.into_iter().enumerate().map(|(i, it)| match opens.next_if(|(k, _)| *k == i) {
                 Some((_, kids)) => MarkedNode::submenu(it, kids.into_iter().map(MarkedNode::new).collect()),
+                None if lazy == Some(i) => MarkedNode::lazy(it, "Loading rules\u{2026}").when_empty("No rules yet"),
                 None => MarkedNode::new(it),
             }).collect();
             self.menu = Some(WinMenu::tree(nodes, at, 220.0, cx.high_contrast()));
@@ -377,12 +436,37 @@ impl Shell {
                 self.folders_changed(cx);
             }
             FCmd::Empty(id) => self.ask_empty(cx, id),
+            FCmd::Rules(_) => {}
+            FCmd::RunRule(folder, rule, name) => self.run_rule_on_folder(cx, folder, rule, name),
+            FCmd::ManageRules => {
+                self.open_settings(cx);
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::settings::page::FILTERS); }
+            }
             FCmd::Delete(id) if crate::folders::subtree_has_role(&mail::mailboxes(), &id) => self.status = "That folder holds a system folder and is not deleted.".as_warning(),
             FCmd::Delete(id) => self.ask_open(Ask::Delete(id)),
             FCmd::TagDelete(id) => self.ask_open(Ask::TagDelete(id)),
             FCmd::Pin(id) => {
-                crate::ctxmenu::toggle_pin(&id);
+                if !crate::ctxmenu::toggle_pin(&id) { self.status = format!("Favourites hold at most {} folders.", crate::folders::MAX_FAVOURITES).as_warning(); }
                 self.folders_changed(cx);
+            }
+            FCmd::FavMove(id, up) => {
+                let favs = self.tree.favourites();
+                if let Some(at) = favs.iter().position(|x| *x == id) {
+                    let other = if up { at.checked_sub(1) } else { Some(at + 1) };
+                    if let Some(other) = other.and_then(|o| favs.get(o)) {
+                        let (a, b) = (mail::pin_key_of(&id), mail::pin_key_of(other));
+                        crate::settings::update_pref(crate::folders::KEY_PINNED, |v| crate::folders::swap_pins(v, &a, &b));
+                    }
+                }
+                self.folders_changed(cx);
+            }
+            FCmd::Hide(id) => {
+                if self.demo {
+                    mail::patch_mailboxes(|boxes| for m in boxes { if m["id"] == id.as_str() { m["isSubscribed"] = json!(false); } });
+                    self.folders_changed(cx);
+                }
+                let name = self.tree.label(&Key::Folder(id.clone()));
+                self.folder_write(move |c| c.set_mailbox_subscribed(&id, false), format!("{name} is hidden from the sidebar"));
             }
             FCmd::Mute(id) => {
                 self.status = crate::ctxmenu::toggle_mute(&id).into();
@@ -639,6 +723,7 @@ impl Shell {
             return;
         };
         let c = client.clone();
+        let trash_or_spam = matches!(mail::mailbox_role(&folder).as_str(), "trash" | "junk");
         self.fm.empty_request += 1;
         let request = self.fm.empty_request;
         self.status = "Checking messages to delete…".as_info();
@@ -646,6 +731,10 @@ impl Shell {
             let snapshot = c.empty_mailbox_snapshot(&folder);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) || sh.fm.empty_request != request { return; }
+                // a folder of the user's own goes for good only with Delete set to "permanent"
+                let snapshot = snapshot.map(|ids| if trash_or_spam { ids } else {
+                    ids.into_iter().filter_map(|(id, c)| Some((id, jmap::DeleteConfirmation::from_mailboxes(c.mailboxes().to_vec(), jmap::DeleteReason::Setting)?))).collect()
+                });
                 match snapshot {
                     Ok(ids) if ids.is_empty() => sh.status = "The folder is already empty.".into(),
                     Ok(ids) => {
@@ -658,6 +747,156 @@ impl Shell {
             });
         });
         cx.request_redraw_all();
+    }
+
+    /// "Empty folder…" of a folder of the user's own, with Delete moving to Trash: everything in
+    /// it goes to Trash, noted so Restore puts it back here.
+    fn empty_to_trash(&mut self, cx: &mut Cx<'_, Msg>, folder: String, ids: Vec<String>, name: String) {
+        let origin = serde_json::Map::from_iter([(folder.clone(), json!(true))]);
+        let noted: Vec<_> = ids.iter().map(|id| (id.clone(), origin.clone())).collect();
+        crate::trash_origin::remember(&mail::trash_scope(), &noted, &|f| mail::mailbox_role(f));
+        if self.demo {
+            self.demo_out.gone.extend(ids.iter().cloned());
+            mail::remove_local(&ids);
+            self.mlist.rebuild(mail::list_rows());
+            if self.open.as_deref() == Some(folder.as_str()) { self.close_reader(cx); }
+            self.folders_changed(cx);
+        }
+        let n = ids.len();
+        self.folder_write_status(move |c| {
+            let trash = c.move_destination("trash")?;
+            let mut moved = 0;
+            let mut failed: Vec<String> = Vec::new();
+            for group in crate::folders::batches(&ids, c.max_set()) {
+                match c.move_to(group, &trash) {
+                    Ok((ok, bad)) => { moved += ok; failed.extend(bad); }
+                    Err(e) => { failed.push(e); break }
+                }
+            }
+            if failed.is_empty() { return Ok(format!("{name} emptied")); }
+            Ok(format!("Moved {moved} of {n} messages from {name} to Trash. {}", failed[0]))
+        }, "Folder emptied".into());
+        cx.request_redraw_all();
+    }
+
+    /// A folder's Rules submenu can be offered: the account has Sieve (or the demo).
+    fn can_run_rules(&self) -> bool {
+        self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"))
+    }
+
+    /// The Rules submenu of a folder opened: its rules come from the server's filter script, each
+    /// a row that runs it over the folder (disabled when it can only act on new mail), then Manage
+    /// rules (Bulwark 1.22.2 FolderRulesContent).
+    pub(super) fn load_folder_rules(&mut self, request: mdshared_ui::submenu::ChildrenWanted<Pick>, generation: Arc<()>, login: String, folder: String) {
+        if self.demo {
+            let rules = Ok(vec![("demo-news".to_string(), "Newsletters".to_string(), true), ("demo-fwd".to_string(), "Forward invoices".to_string(), false)]);
+            return self.folder_rules_loaded(&request, &generation, &login, &folder, rules);
+        }
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let rules = crate::server_settings::read_filter_script(&c)
+                .and_then(|script| crate::filters_x::folder_rules(&crate::sieve::parse(&script.text)));
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                sh.folder_rules_loaded(&request, &generation, &login, &folder, rules);
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    fn folder_rules_loaded(&mut self, request: &mdshared_ui::submenu::ChildrenWanted<Pick>, generation: &Arc<()>, login: &str, folder: &str, rules: Result<Vec<(String, String, bool)>, String>) {
+        let Some(super::winmenu::WinMenu::Tree(cascade, state)) = self.menu.as_mut() else { return };
+        if !Arc::ptr_eq(&state.generation, generation) { return; }
+        let f = |c: FCmd| Pick::Folder(login.to_string(), c);
+        match rules {
+            Ok(rules) => {
+                let mut kids: Vec<MarkedNode<Pick>> = rules.into_iter().map(|(id, name, runs)| {
+                    let label = menu::escape_access(&name);
+                    let mut it = Item::new(f(FCmd::RunRule(folder.to_string(), id, name)), label).icon(icons::PLAY).enabled(runs);
+                    if !runs { it = it.hint("Only for new messages"); }
+                    MarkedNode::new(it)
+                }).collect();
+                if kids.is_empty() { kids.push(MarkedNode::new(Item::new(f(FCmd::Rules(folder.to_string())), "No rules yet").enabled(false))); }
+                kids.push(MarkedNode::new(Item::new(f(FCmd::ManageRules), "Manage rules").icon(icons::SLIDERS).sep()));
+                cascade.set_children_for(&request.path, &request.id, kids);
+            }
+            Err(e) => {
+                let words = if e.contains("by hand") { e } else { "Could not load the rules".to_string() };
+                cascade.set_failed_for(&request.path, &request.id, words);
+            }
+        }
+    }
+
+    /// Run a saved rule over the mail already in `folder` (Bulwark runRuleOnFolder): the rule is
+    /// read again from the server, the folder looked through, and the changes made in one go.
+    fn run_rule_on_folder(&mut self, cx: &mut Cx<'_, Msg>, folder: String, rule: String, name: String) {
+        let where_ = self.tree.label(&Key::Folder(folder.clone()));
+        if self.demo {
+            self.status = Status::success(format!("Demo: \u{201c}{name}\u{201d} would run on {where_}."));
+            return cx.request_redraw_all();
+        }
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        self.status = format!("Running \u{201c}{name}\u{201d} on {where_}\u{2026}").as_info();
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let scan = (|| {
+                let script = crate::server_settings::read_filter_script(&c)?;
+                let parsed = crate::sieve::parse(&script.text);
+                let r = parsed.metadata["rules"].as_array().into_iter().flatten().find(|r| r["id"] == rule.as_str()).cloned()
+                    .ok_or("The rule is no longer there.")?;
+                let trash = c.role_ids()?.get("trash").cloned();
+                let (steps, state) = crate::filters_x::scan_folder(&c, &r, &folder)?;
+                Ok::<_, String>((steps, state, trash))
+            })();
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                match scan {
+                    Ok((steps, state, trash)) => {
+                        let trashed = trashed_by(&steps, trash.as_deref());
+                        if trashed > 0 {
+                            sh.status.clear();
+                            sh.ask_open(Ask::RuleTrash { folder, name, steps, state, trashed });
+                        } else {
+                            sh.apply_rule_on_folder(cx, folder, name, steps, state);
+                        }
+                    }
+                    Err(e) => sh.status = Status::error(format!("Could not apply the rule to existing messages: {e}")),
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    /// The scanned plan of a rule run over `folder` goes to the server; what it moves to Trash is
+    /// noted so Restore puts it back in `folder`.
+    fn apply_rule_on_folder(&mut self, cx: &mut Cx<'_, Msg>, folder: String, name: String, steps: crate::filters_x::Steps, state: String) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        if let Some(trash) = mail::role_id("trash") {
+            let origin = serde_json::Map::from_iter([(folder.clone(), json!(true))]);
+            let noted: Vec<_> = steps.iter().filter(|(kind, _, to)| kind == "move" && *to == trash)
+                .flat_map(|(_, ids, _)| ids.iter().map(|id| (id.clone(), origin.clone()))).collect();
+            crate::trash_origin::remember(&mail::trash_scope(), &noted, &|f| mail::mailbox_role(f));
+        }
+        self.status = format!("Running \u{201c}{name}\u{201d}\u{2026}").as_info();
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let n = crate::filters_x::plan_count(&steps);
+            let applied = crate::filters_x::apply_plan(&c, state, &steps);
+            let result = crate::filters_x::folder_run_text(&applied).ok_or_else(|| crate::filters_x::applied_text(&applied, n));
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                sh.status = match result {
+                    Ok(said) => Status::success(format!("{said} ({name})")),
+                    Err(e) => Status::error(format!("Could not apply the rule to existing messages: {e}")),
+                };
+                sh.reload_folders_from(true);
+                sh.sync_list();
+                cx.request_redraw_all();
+            });
+        });
     }
 
     pub(super) fn ask_open(&mut self, a: Ask) {
@@ -684,7 +923,14 @@ impl Shell {
             Ask::Empty { folder: id, ids } => {
                 let n = ids.len();
                 let noun = if n == 1 { "message" } else { "messages" };
-                (format!("Empty {}?", folder(id)), format!("{n} {noun} will be deleted for good.\nThis cannot be undone."), "Delete for good")
+                let name = folder(id);
+                // any other folder: Bulwark mail_p2_folders.empty_folder_confirm_trash / _delete
+                let all = if n == 1 { "the message".to_string() } else { format!("all {n} messages") };
+                match empty_kind(&mail::mailbox_role(id)) {
+                    EmptyKind::ToTrash => (format!("Empty {name}?"), format!("Move {all} in {name} to the Trash?"), "Move to Trash"),
+                    EmptyKind::Forever => (format!("Empty {name}?"), format!("Delete {all} in {name} forever? You can't undo this."), "Delete forever"),
+                    EmptyKind::TrashOrSpam => (format!("Empty {name}?"), format!("{n} {noun} will be deleted for good.\nThis cannot be undone."), "Delete for good"),
+                }
             }
             Ask::Delete(id) => {
                 let kids = crate::folders::has_children(&mail::mailboxes(), id);
@@ -699,6 +945,10 @@ impl Shell {
                 (format!("Delete the tag “{path}”?"),
                     "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete")
             }
+            Ask::RuleTrash { name, trashed, .. } => (
+                format!("Move {trashed} {} to Trash?", if *trashed == 1 { "message" } else { "messages" }),
+                format!("\u{201c}{name}\u{201d} moves {} to Trash. You can restore {} from there.", if *trashed == 1 { "it" } else { "them" }, if *trashed == 1 { "it" } else { "them" }),
+                "Move to Trash"),
             Ask::MergeContacts { sets } => (
                 if sets.len() == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {} sets of duplicate contacts?", sets.len()) },
                 "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
@@ -860,6 +1110,9 @@ impl Shell {
                     });
                     self.folders_changed(cx);
                 }
+                if empty_kind(&mail::mailbox_role(&folder)) == EmptyKind::ToTrash {
+                    return self.empty_to_trash(cx, folder, ids.iter().map(|(id, _)| id.clone()).collect(), name);
+                }
                 let done = format!("Deleted {} confirmed messages from {name}.", ids.len());
                 self.folder_write_status(move |c| {
                     let failures = c.destroy_confirmed(&ids);
@@ -880,6 +1133,7 @@ impl Shell {
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
             Ask::Retention { .. } => {}
+            Ask::RuleTrash { folder, name, steps, state, .. } => self.apply_rule_on_folder(cx, folder, name, steps, state),
             Ask::TagDelete(id) => {
                 // the tags are this login's, and the list only: no message is touched
                 let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
@@ -1231,7 +1485,7 @@ impl Shell {
         };
         let open = self.open.clone().unwrap_or_default();
         match &key {
-            Key::Folder(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
+            Key::Folder(f) | Key::Favourite(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
             Key::Section(_) | Key::TagGroup(_) => None,
         }
@@ -1306,7 +1560,7 @@ impl Shell {
         if self.fm.reorder.target().is_some_and(|t| t.zone == "inside" && matches!(key, Key::Folder(id) if *id == t.id)) { return true; }
         match (self.fm.drag.target(), key) {
             // another account's messages are not dropped into this account's folders: none lights
-            (Some(MailDrop::Folder(f)), Key::Folder(k)) => f == k && !self.fm.drag.source().is_some_and(|ids| ids.iter().any(|i| mail::foreign(i))),
+            (Some(MailDrop::Folder(f)), Key::Folder(k) | Key::Favourite(k)) => f == k && !self.fm.drag.source().is_some_and(|ids| ids.iter().any(|i| mail::foreign(i))),
             (Some(MailDrop::Tag(t)), Key::Tag(k)) => t == k,
             _ => false,
         }
@@ -1459,12 +1713,9 @@ fn conversation_count(n: usize) -> String {
     if n == 1 { "this conversation".into() } else { format!("{n} conversations") }
 }
 
-fn pinned_ids(boxes: &[Value]) -> HashSet<String> {
-    let prefs = settings::Settings::load();
-    let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
-    boxes.iter().filter_map(|m| m["id"].as_str())
-        .filter(|id| pins.contains(&mail::pin_key_of(id))).map(String::from).collect()
-}
+/// The folders that keep a place of their own in the sibling order: none since favourites
+/// (Bulwark 1.22.2) stay where they are in the tree and are listed again under Favourites.
+fn pinned_ids(_boxes: &[Value]) -> HashSet<String> { HashSet::new() }
 
 /// Each folder a plan changes, with the `parentId` and `sortOrder` it has now (only the keys the plan sets):
 /// the patches that put it back.
@@ -1722,5 +1973,32 @@ mod careful_tests {
         assert!(plan_reorder(&boxes, &pins, "p", &drop("c", "inside")).is_err());
         assert!(plan_reorder(&boxes, &pins, "p", &drop("t", "inside")).is_err());
         assert!(plan_reorder(&boxes, &pins, "c", &drop("p", "after")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod empty_kind_tests {
+    use super::*;
+
+    /// Bulwark 1.22.2 emptyFolderMovesToTrash: Trash and Spam go for good; another folder's mail
+    /// goes to Trash unless Delete is set to delete permanently.
+    #[test]
+    fn empty_moves_to_trash_except_trash_spam_and_permanent_delete() {
+        let _prefs = crate::settings::CacheScope::new();
+        assert_eq!(empty_kind("trash"), EmptyKind::TrashOrSpam);
+        assert_eq!(empty_kind("junk"), EmptyKind::TrashOrSpam);
+        assert_eq!(empty_kind(""), EmptyKind::ToTrash);
+        crate::settings::set_pref("deleteAction", serde_json::json!("permanent"));
+        assert_eq!(empty_kind(""), EmptyKind::Forever);
+        assert_eq!(empty_kind("trash"), EmptyKind::TrashOrSpam);
+    }
+
+    #[test]
+    fn a_rule_that_moves_to_trash_is_counted_before_it_runs() {
+        let steps = vec![("keyword".to_string(), vec!["a".to_string()], "$seen".to_string()),
+            ("move".to_string(), vec!["a".to_string(), "b".to_string()], "tr".to_string())];
+        assert_eq!(trashed_by(&steps, Some("tr")), 2);
+        assert_eq!(trashed_by(&steps, Some("other")), 0);
+        assert_eq!(trashed_by(&steps, None), 0);
     }
 }

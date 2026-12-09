@@ -1162,6 +1162,13 @@
     },
     {
      "kind": "toggle",
+     "label": "Mark as read after replying or forwarding",
+     "desc": "A message you reply to or forward is marked as read, also when messages are never marked as read on opening.",
+     "key": "markReadOnReply",
+     "default": true
+    },
+    {
+     "kind": "toggle",
      "label": "Return to list after delete, archive, move or mark unread",
      "desc": "After deleting, archiving, moving, reporting as spam or marking the open message unread, go back to the message list instead of opening the next message.",
      "key": "returnToListAfterAction",
@@ -1396,6 +1403,13 @@
      "default": true
     },
     {
+     "kind": "toggle",
+     "label": "Archive after replying",
+     "desc": "When you reply to or forward a message in your Inbox, archive it once your message is sent.",
+     "key": "archiveAfterReply",
+     "default": false
+    },
+    {
      "kind": "section",
      "label": "Signatures",
      "desc": "Added at the end of the messages you write. Each address has its own."
@@ -1441,6 +1455,12 @@
      "kind": "section",
      "label": "Your folders",
      "desc": "Click a folder icon to customise it"
+    },
+    {
+     "kind": "toggle",
+     "label": "Hide unsubscribed folders",
+     "desc": "Folders you unsubscribe from here or in another app, such as Thunderbird, leave the sidebar. Their mail stays on the server.",
+     "key": "hideUnsubscribedFolders"
     },
     {
      "kind": "section",
@@ -1610,6 +1630,14 @@
        "Agenda"
       ]
      ]
+    },
+    {
+     "kind": "select",
+     "label": "Default event length",
+     "desc": "How long a new event is when you click a time in the calendar or create one.",
+     "key": "defaultEventLength",
+     "options": [],
+     "default": 60
     },
     {
      "kind": "select",

@@ -159,6 +159,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "tintListRowsByTag" => &["Tint list rows by tag color"],
         "calendarTintedEvents" => &["Light event colors"],
         "calendarDayEndHour" => &["Visible hours"],
+        "defaultEventLength" => &["Event duration", "Meeting length"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
         "backup.mail.eml" | "backup.mail.mbox" => &["Mail files", "Export all mail", "Download all mail", "Mail backup", "mbox eml export mail"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
@@ -171,6 +172,8 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         key if super::ai::key_test(key).is_some() => &["Test connection"],
         key if matches!(super::ai::conn_field(key), Some((_, "base"))) => &["Base URL", "Endpoint"],
         key if key.starts_with("folder.subscribe:") => &["Subscription"],
+        key if key.starts_with("server.ident.offer:") => &["Reply-only addresses", "Replies only", "New mail"],
+        "hideUnsubscribedFolders" => &["Hide from sidebar", "Unsubscribed folders", "Subscriptions"],
         key if key.starts_with("folder.counter:") => &["Counter"],
         // Bulwark's synonyms (`tabSearchEntries` `synonyms`, en locale), on the matching mdmail rows
         "desktop.closeToTray" | "desktop.startMinimized" => &[BW_TRAY],
@@ -184,6 +187,9 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "firstDayOfWeek" => &[BW_WEEK_START],
         "deleteAction" => &[BW_EMPTY_TRASH],
         "signatureNewMailEnabled" => &[BW_SIGNATURE],
+        // wave 3: Bulwark's own words for these rows, so a search with either finds them
+        "markReadOnReply" => &["Mark read after reply", "Read after forwarding"],
+        "archiveAfterReply" => &["Archive after reply", "Archive when replied", "Auto archive"],
         _ => &[],
     }
 }
@@ -422,6 +428,11 @@ mod tests {
             ("reading pane", "appearance", "mailLayout"), ("threads", "message_list", "disableThreading"),
             ("block images", "privacy", crate::trust::POLICY_KEY), ("quiet hours", "notifications", "doNotDisturb"),
             ("empty trash", "message_list", "deleteAction"), ("zoom", "accessibility", "fontSize")] {
+            assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
+        }
+        // wave 3: Bulwark's rows, on Bulwark's pages
+        for (q, id, key) in [("mark read after reply", "reading", "markReadOnReply"), ("read after forwarding", "reading", "markReadOnReply"),
+            ("archive after replying", "composing", "archiveAfterReply"), ("auto archive", "composing", "archiveAfterReply")] {
             assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
         }
         for (q, id) in [("2fa", "security"), ("logout", "account"), ("autoreply", "vacation"), ("openpgp", "security")] {

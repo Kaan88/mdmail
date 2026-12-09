@@ -439,8 +439,8 @@ fn execute(a: &Value, ctx: &Ctx, send: bool) -> Result<Outcome, String> {
     // Best-effort bookkeeping after confirmed submission. Failure does not make it safe to
     // submit again, and the checkpoint prevents this second request from starting after Stop.
     if let Some(id) = p["answering"].as_str() {
-        let flag = if p["forwarding"] == true { "$forwarded" } else { "$answered" };
-        let _ = mail::update(ctx, &t, &[id.to_owned()], &json!({(format!("keywords/{flag}")): true}));
+        let patch = jmap::answered_patch(p["forwarding"] == true, jmap::mark_read_on_reply());
+        let _ = mail::update(ctx, &t, &[id.to_owned()], &patch);
     }
     Ok(with_draft_target(Outcome::ok("Sent."), a, &t))
 }

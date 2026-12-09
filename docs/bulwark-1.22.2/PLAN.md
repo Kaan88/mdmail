@@ -99,13 +99,45 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 
 Mark as read after replying (Bulwark's default); restore from Trash to the original folder and Move
 to Inbox from Archive; Edit as new; archive after replying and file in folder after send; copy to a
-folder in the same account; Empty folder and Run rules on a folder; Favourites and hiding
-unsubscribed folders; search filters and syntax (to, subject, before, `body:`, size, untagged);
+folder in the same account; Empty folder and Run rules on a folder (**these first six done on
+`wave3/mail-actions`, 2026-12-09**: Reading > "Mark as read after replying or forwarding" (on);
+Archive slot is Restore in Trash (back to the folder this device saw the message leave, else
+Inbox) and Move to Inbox in Archive; "Edit as new" on Sent mail (message menu and More);
+Composing > "Archive after replying" and the composer's "File in folder" (after the Undo
+window); "Copy to" lists the message's own account first (adds the folder); "Empty folder…" and
+a "Rules" submenu on a folder's menu); Favourites and hiding unsubscribed folders; search filters and syntax (to, subject, before, `body:`, size, untagged);
 composer shortcuts (Ctrl+S, Ctrl+Shift+Enter, Ctrl+K, `n`); create event from a message; event
 editor fields from 1.21.3 to 1.22.1 (status, meeting link, overlap warning, default length);
 export event as .ics and Files copy/paste/duplicate (code exists, no UI); reply-only addresses;
 Admin domain DNS records and queue failure details (done 2026-12-09, wave2/server-rules: Enter or double-click a row); the Admin dashboard's message when the server
 has no valid licence (fallback); OS high contrast and reduced motion on Linux and macOS.
+
+Done on `wave3/folders-search` (2026-12-09):
+- **Favourites and hiding unsubscribed folders**: a Favourites section at the top of the sidebar
+  (Add to / Remove from Favourites replaces Pin folder; Move up / Move down on a favourite's row;
+  at most 50), the folder stays in its tree place. Settings > Folders & tags > Hide unsubscribed
+  folders (`hideUnsubscribedFolders`, synced), and "Hide from sidebar" in a folder's menu while it
+  is on. Favourites keep mdmail's `pinnedFolders` key (old pins become favourites).
+- **Search filters and syntax**: `body:`, `larger:` / `smaller:` (KB; `k`/`m` suffixes),
+  `is:untagged` / `has:notag`; the Filters panel has From, To, Subject, Body, Has the words, Date,
+  Read, Before, Larger/Smaller than (KB), Has attachment, Starred and No tags. Bulwark's own query
+  syntax has no `body:` or size operators (only its panel does); mdmail's panel writes into the
+  query, so it needs them.
+- **Composer shortcuts**: Ctrl+S saves the draft, Ctrl+Shift+Enter opens Schedule send (Bulwark's
+  meaning, not Send), Ctrl+K inserts a link in the rich body (it was already bound there; outside
+  the body it stays the palette), `n` opens the next unread message (Bulwark's meaning; in an
+  open conversation `n` stays Next message).
+- **Reply-only addresses**: Account > Your addresses > "Offer for new mail" on each address but
+  the default (`replyOnlyIdentities`, per account, synced); a new message's From leaves them out,
+  replies, forwards and drafts still use them; making one the default clears its mark.
+
+Done on `wave3/calendar-files` (2026-12-09): create event from a message (reader menu "Create
+event…": subject without prefixes, the text cut at 4000 characters, sender and recipients as
+guests; Bulwark's link back to the mail is a `mid:` Message-ID line on the desktop); event editor
+Status (organizer only), Meeting link (its own field; Location is a place only), the overlap
+warning and Settings > Calendar > Default event length; Export as .ics in the event menu; Files
+Cut, Copy, Paste (menus, empty-space menu, Ctrl+X/C/V) and Duplicate on a file; the Admin
+dashboard's message when Stalwart refuses metrics for want of a valid Enterprise licence.
 
 ## Settings reorganisation
 
