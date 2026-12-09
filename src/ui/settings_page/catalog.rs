@@ -24,24 +24,24 @@ fn index() -> &'static [PageEntry] {
 fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
     match page {
         settings::page::ACCOUNT => &[
-            ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts"),
+            ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts log out logout log off sign off"),
             ("Account", "storage usage quota"),
             ("All mail", "All mail view All mail folder selection Show Hide Include Exclude Use defaults"),
             ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version"),
             ("My other addresses", "personal addresses new address remove address"),
         ],
         settings::page::SECURITY => &[
-            ("Change password", "current password new password confirm new password verification code"),
-            ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key setup link copy link"),
+            ("Change password", "current password new password confirm new password verification code change password"),
+            ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key setup link copy link two-step MFA OTP one-time code"),
             ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
             ("API keys", "key name expires allowed IPs create API key revoke"),
             ("Encryption at rest", "encryption algorithm encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
-            ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption"),
+            ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption smime OpenPGP certificate"),
             ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again"),
             ("Create masked address", "new masked address website (optional) domain description (optional) refresh"),
         ],
         settings::page::VACATION => &[
-            ("Out of office", "vacation auto-reply automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
+            ("Out of office", "vacation autoreply away holiday auto-reply automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
             ("Message", "subject message HTML unsaved message save message discard edits"),
             ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
         ],
@@ -67,34 +67,73 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-fn contains(text: &str, q: &str) -> bool { text.to_lowercase().contains(q) }
+// Bulwark 1.22.2 `lib/settings-search.ts`: `searchWords`, `matchesAllWords`, `matchesSubResult`.
 
+/// Scripts written without spaces between words (Han, Hiragana, Katakana, Thai): a query word
+/// there can only be found inside the text, not at the start of a word.
+fn no_word_breaks(word: &str) -> bool {
+    word.chars().any(|c| matches!(c as u32, 0x0E00..=0x0E7F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F))
+}
+
+/// The words of a text or query: letters and digits, lower case.
+pub(super) fn search_words(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// Every word of the query starts a word of the text, in any order ("lock" finds "App lock",
+/// not "Clock" or "Block"). In Chinese, Japanese and Thai a query word may sit anywhere.
+pub(super) fn matches_all_words(text: &str, q: &str) -> bool {
+    let words = search_words(q);
+    if words.is_empty() { return false; }
+    let haystack = search_words(text);
+    let flat = text.to_lowercase();
+    words.iter().all(|word| if no_word_breaks(word) { flat.contains(word.as_str()) } else { haystack.iter().any(|w| w.starts_with(word.as_str())) })
+}
+
+/// Shortest one-word query that is looked for in a row's description too (Bulwark
+/// `DESCRIPTION_MIN_WORD`): a short word on its own starts a word in many descriptions.
+const DESCRIPTION_MIN_WORD: usize = 6;
+
+/// One row matches when every word of the query starts a word of its name, description or
+/// synonyms; a single word of up to five letters only in its name and synonyms. Words spread
+/// over several rows don't count.
+fn row_matches(name: &str, desc: &str, keywords: &str, q: &str) -> bool {
+    let words = search_words(q);
+    match words.as_slice() {
+        [] => false,
+        [only] if only.chars().count() < DESCRIPTION_MIN_WORD && !no_word_breaks(only) => matches_all_words(&format!("{name} {keywords}"), q),
+        _ => matches_all_words(&format!("{name} {desc} {keywords}"), q),
+    }
+}
+
+/// A page matches by its name, its id, its aliases and earlier names (Bulwark: label, id and
+/// `tabKeywords` as one text).
 pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
-    contains(label, q)
-        || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
-            page.aliases.iter().any(|alias| contains(&alias.replace('_', " "), q))
-        }))
-        || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
-            page.earlier_names.iter().any(|name| contains(name, q))
-        }))
+    let mut text = format!("{label} {}", id.replace('_', " "));
+    if let Some(page) = settings::page_def(id) {
+        for alias in page.aliases { text.push(' '); text.push_str(&alias.replace('_', " ")); }
+        for name in page.earlier_names { text.push(' '); text.push_str(name); }
+    }
+    matches_all_words(&text, q)
 }
 
 pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
-    [&row.label, &row.desc].into_iter().chain(&row.options)
-        .chain(matches!(row.kind.as_str(), "button" | "value").then_some(&row.text))
-        .any(|text| contains(text, q))
-        || row_aliases(&row.key).iter().any(|alias| contains(alias, q))
+    // mdmail also names a row by its choices and its button text; they count as its name.
+    let mut name = row.label.clone();
+    for text in row.options.iter().chain(matches!(row.kind.as_str(), "button" | "value").then_some(&row.text)) {
+        name.push(' '); name.push_str(text);
+    }
+    row_matches(&name, &row.desc, &row_aliases(&row.key).join(" "), q)
 }
 
 fn row_aliases(key: &str) -> &'static [&'static str] {
     match key {
-        "theme" => &["Light or dark", "Theme"],
-        crate::trust::POLICY_KEY => &["Privacy", "Privacy & security"],
+        "theme" => &["Light or dark", "Theme", BW_DARK_MODE],
         "hoverActionsMode" => &["Hover and swipe actions", "Message row hover actions"],
         "notificationSoundChoice" => &["Tone"],
         "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
         "filenameSpaceReplacement" => &["Spaces"],
-        "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge"],
+        "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge", BW_TASKBAR],
         crate::notify::PREVIEW_KEY => &["Previews", "Preview"],
         "spam.showClean" => &["Show for clean mail too"],
         "ai.effort" => &["Effort"],
@@ -105,7 +144,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "calendarDayEndHour" => &["Visible hours"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
-        "fontSize" => &["Text & layout", "Font size"],
+        "fontSize" => &["Text & layout", "Font size", BW_TEXT_SIZE],
         "plainTextFont" => &["Font for plain text mail"],
         "toastDuration" => &["In-app notices", "Toast duration"],
         "showRowActionButton" => &["Row action button"],
@@ -114,9 +153,41 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         key if matches!(super::ai::conn_field(key), Some((_, "base"))) => &["Base URL", "Endpoint"],
         key if key.starts_with("folder.subscribe:") => &["Subscription"],
         key if key.starts_with("folder.counter:") => &["Counter"],
+        // Bulwark's synonyms (`tabSearchEntries` `synonyms`, en locale), on the matching mdmail rows
+        "desktop.closeToTray" | "desktop.startMinimized" => &[BW_TRAY],
+        "desktop.startAtLogin" => &[BW_AUTOSTART],
+        "mailapp.register" => &[BW_DEFAULT_APP],
+        "desktop.autoUpdate" => &[BW_UPDATES, BW_VERSION],
+        "doNotDisturb" => &[BW_QUIET_HOURS, BW_DO_NOT_DISTURB],
+        "disableThreading" => &[BW_THREADS],
+        crate::trust::POLICY_KEY => &["Privacy", "Privacy & security", BW_REMOTE_CONTENT, BW_BLOCK_IMAGES],
+        "mailLayout" => &[BW_READING_PANE],
+        "firstDayOfWeek" => &[BW_WEEK_START],
+        "deleteAction" => &[BW_EMPTY_TRASH],
+        "signatureNewMailEnabled" => &[BW_SIGNATURE],
         _ => &[],
     }
 }
+
+// Bulwark 1.22.2 `locales/en/common.json` `uxs_structure.search` and `uxp2_settings.search`.
+// The sign-out, password, two-factor, encryption and vacation synonyms are in `extra` terms.
+const BW_SIGNATURE: &str = "signature email signature sign-off footer";
+const BW_TEXT_SIZE: &str = "font size bigger text larger text zoom";
+const BW_REMOTE_CONTENT: &str = "remote images external content tracking pixels trusted senders";
+const BW_VERSION: &str = "version update about source code GitHub license";
+const BW_TRAY: &str = "tray system tray notification area background close to tray minimize to tray";
+const BW_AUTOSTART: &str = "autostart startup start with Windows launch at login open at login run at startup";
+const BW_DEFAULT_APP: &str = "default mail app default email program mailto email links";
+const BW_UPDATES: &str = "updates update new version beta channel";
+const BW_TASKBAR: &str = "taskbar flash blink Dock bounce attention";
+const BW_QUIET_HOURS: &str = "quiet hours do not disturb silent mute night";
+const BW_THREADS: &str = "threads thread conversation view conversations";
+const BW_BLOCK_IMAGES: &str = "block images remote images load images external images";
+const BW_DARK_MODE: &str = "dark mode light mode night mode dark theme";
+const BW_READING_PANE: &str = "reading pane preview pane split view";
+const BW_WEEK_START: &str = "week start start of week Monday Sunday";
+const BW_EMPTY_TRASH: &str = "empty trash trash bin deleted items";
+const BW_DO_NOT_DISTURB: &str = "quiet hours mute silence";
 
 pub(super) fn page_has_rows(id: &str, q: &str, store: bool) -> bool {
     sections(id, q).next().is_some() || index().iter().find(|page| page.id == id).is_some_and(|page| page.rows.iter().any(|row| {
@@ -126,7 +197,7 @@ pub(super) fn page_has_rows(id: &str, q: &str, store: bool) -> bool {
 }
 
 pub(super) fn sections<'a>(id: &str, q: &'a str) -> impl Iterator<Item = &'static str> + 'a {
-    extra(id).iter().filter(move |(heading, terms)| contains(heading, q) || contains(terms, q))
+    extra(id).iter().filter(move |(heading, terms)| row_matches(heading, "", terms, q))
         .map(|&(heading, _)| heading)
 }
 
@@ -289,6 +360,36 @@ impl<'a> Scopes<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_follows_bulwarks_word_prefix_rule_within_one_row() {
+        // lane 12: Bulwark 1.22.2 lib/settings-search.ts matchesAllWords / matchesSubResult
+        assert!(matches_all_words("Email notifications", "notif email"));
+        assert!(!matches_all_words("Email notifications", "ail"));
+        assert!(!matches_all_words("Block clock", "lock"));
+        assert!(matches_all_words("设置 邮件", "邮"));
+        assert!(search_words("").is_empty() && !matches_all_words("anything", " "));
+        // a single word under six letters looks at the name and synonyms only, not the description
+        assert!(!row_matches("Name", "Shown in the tray", "", "tray"));
+        assert!(row_matches("Name", "Shown in the tray", "", "shown tray"));
+        assert!(row_matches("Name", "Reading the address", "", "address"));
+        // words spread over two rows do not count
+        let page = |id: &str| index().iter().find(|p| p.id == id).unwrap();
+        assert!(page_has_rows("composing", "undo send", true));
+        assert!(!page_has_rows("composing", "undo spellcheck zzz", true));
+        // Bulwark synonyms
+        for (q, id, key) in [("dark mode", "appearance", "theme"), ("autostart", "desktop", "desktop.startAtLogin"),
+            ("reading pane", "appearance", "mailLayout"), ("threads", "message_list", "disableThreading"),
+            ("block images", "privacy", crate::trust::POLICY_KEY), ("quiet hours", "notifications", "doNotDisturb"),
+            ("empty trash", "message_list", "deleteAction"), ("zoom", "accessibility", "fontSize")] {
+            assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
+        }
+        for (q, id) in [("2fa", "security"), ("logout", "account"), ("autoreply", "vacation"), ("openpgp", "security")] {
+            assert!(sections(id, q).next().is_some(), "{q}");
+        }
+        assert!(page_hit("security", "Password & sign-in", "security"));
+        assert!(!page_hit("security", "Password & sign-in", "ign"));
+    }
 
     #[test]
     fn preference_scopes_follow_the_sync_engine_for_every_indexed_key() {
