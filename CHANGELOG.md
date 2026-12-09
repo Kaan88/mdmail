@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Linux (X11 and XWayland): with no saved size, the window now opens at its full size instead of about 70 px smaller (the room for its shadow was taken out of it).
+
 ## 0.9.0 — 2026-12-09
 
 Linux window shadow and a working message view, no double send when you send again, AI connections that merge across devices, and Settings that no longer lose unsaved changes.
