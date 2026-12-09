@@ -553,7 +553,7 @@ impl Shell {
         }).collect();
         if !copies.is_empty() {
             nodes.push(mdshared_ui::submenu::MarkedNode::submenu(
-                Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep(), copies,
+                Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep(), copies,
             ));
         }
         self.set_menu_targets(vec![id], false);

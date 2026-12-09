@@ -3063,6 +3063,10 @@ impl Shell {
                 return;
             }
             Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
+            Pick::FileIn(folder) => {
+                if let Some(folder) = folder { self.file_in_chosen(cx, &folder); }
+                return;
+            }
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Folder(login, c) => return self.folder_cmd(cx, &login, c),
@@ -4691,6 +4695,9 @@ impl Shell {
                 idle: self.reader_idle(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
+            // the Archive button is Move to Inbox in Archive and Restore in Trash
+            let open_ids: Vec<String> = self.command_reader_id().map(String::from).into_iter().collect();
+            rp::set_archive_as(self.archive_slot(&open_ids, self.open.as_deref().unwrap_or_default()).map(|(_, label)| label));
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }

@@ -413,6 +413,18 @@ pub enum Shown {
     Failed(String),
 }
 
+thread_local! {
+    static ARCHIVE_AS: std::cell::Cell<Option<(&'static str, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the Archive button is for the open message: "Move to Inbox" in Archive, "Restore" in
+/// Trash (Bulwark 1.22.2 reader toolbar), as (label, icon); None: Archive. Set before each draw.
+pub fn set_archive_as(label: Option<&'static str>) {
+    ARCHIVE_AS.with(|a| a.set(label.map(|l| (l, if l == "Restore" { icons::RECENT } else { icons::INBOX }))));
+}
+
+fn archive_as() -> Option<(&'static str, &'static str)> { ARCHIVE_AS.with(|a| a.get()) }
+
 /// The toolbar's buttons, in order. Only Back (the pane off), Newer and Older work in U4b.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool { Back, Reply, ReplyAll, Forward, Archive, Delete, Spam, Move, Tag, Unread, Star, Newer, Older, More }
@@ -427,7 +439,7 @@ impl Tool {
                 if reply == Kind::ReplyAll { icons::REPLY_ALL } else { icons::REPLY }
             }
             Tool::Forward => icons::FWD,
-            Tool::Archive => icons::ARCHIVE, Tool::Delete => icons::DELETE, Tool::Spam => icons::SPAM, Tool::Move => icons::MOVE_TO,
+            Tool::Archive => archive_as().map_or(icons::ARCHIVE, |(_, icon)| icon), Tool::Delete => icons::DELETE, Tool::Spam => icons::SPAM, Tool::Move => icons::MOVE_TO,
             Tool::Tag => icons::TAG, Tool::Unread => icons::UNREAD, Tool::Star => icons::STAR, Tool::Newer => icons::UP,
             Tool::Older => icons::DOWN, Tool::More => icons::MORE,
         }
@@ -435,7 +447,7 @@ impl Tool {
 
     pub fn label(self) -> &'static str {
         match self {
-            Tool::Back => "Back", Tool::Reply => super::actions::Kind::primary_reply().label(), Tool::ReplyAll => super::actions::Kind::alternate_reply().label(), Tool::Forward => "Forward", Tool::Archive => "Archive",
+            Tool::Back => "Back", Tool::Reply => super::actions::Kind::primary_reply().label(), Tool::ReplyAll => super::actions::Kind::alternate_reply().label(), Tool::Forward => "Forward", Tool::Archive => archive_as().map_or("Archive", |(label, _)| label),
             Tool::Delete => "Delete", Tool::Spam => "Report spam", Tool::Move => "Move", Tool::Tag => "Tag", Tool::Unread => "Mark as unread",
             Tool::Star => "Star", Tool::Newer => "Newer", Tool::Older => "Older", Tool::More => "More actions",
         }
@@ -450,7 +462,7 @@ impl Tool {
         match self {
             Tool::Back => Some("Back"),
             _ if !labelled => None,
-            Tool::Reply | Tool::ReplyAll => Some(self.label()), Tool::Forward => Some("Forward"), Tool::Archive => Some("Archive"),
+            Tool::Reply | Tool::ReplyAll => Some(self.label()), Tool::Forward => Some("Forward"), Tool::Archive => Some(self.label()),
             Tool::Delete => Some("Delete"), Tool::Spam => Some("Spam"), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
             Tool::Unread => Some("Unread"), Tool::Star => Some("Star"),
             Tool::Newer | Tool::Older | Tool::More => None,

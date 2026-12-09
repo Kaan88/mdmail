@@ -187,6 +187,9 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "firstDayOfWeek" => &[BW_WEEK_START],
         "deleteAction" => &[BW_EMPTY_TRASH],
         "signatureNewMailEnabled" => &[BW_SIGNATURE],
+        // wave 3: Bulwark's own words for these rows, so a search with either finds them
+        "markReadOnReply" => &["Mark read after reply", "Read after forwarding"],
+        "archiveAfterReply" => &["Archive after reply", "Archive when replied", "Auto archive"],
         _ => &[],
     }
 }
@@ -425,6 +428,11 @@ mod tests {
             ("reading pane", "appearance", "mailLayout"), ("threads", "message_list", "disableThreading"),
             ("block images", "privacy", crate::trust::POLICY_KEY), ("quiet hours", "notifications", "doNotDisturb"),
             ("empty trash", "message_list", "deleteAction"), ("zoom", "accessibility", "fontSize")] {
+            assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
+        }
+        // wave 3: Bulwark's rows, on Bulwark's pages
+        for (q, id, key) in [("mark read after reply", "reading", "markReadOnReply"), ("read after forwarding", "reading", "markReadOnReply"),
+            ("archive after replying", "composing", "archiveAfterReply"), ("auto archive", "composing", "archiveAfterReply")] {
             assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
         }
         for (q, id) in [("2fa", "security"), ("logout", "account"), ("autoreply", "vacation"), ("openpgp", "security")] {

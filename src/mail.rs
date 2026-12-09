@@ -1410,7 +1410,7 @@ pub fn role_groups(folder: &str, ids: &[String]) -> Vec<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod role_tests {
-    use super::{acting_role, confirm_groups, delete_destroys, role_groups, roles_role, set_conv_messages, BOXES, CONFIRM_BULK, CONFIRM_PAUSE, CONV};
+    use super::{acting_role, archive_slot, mailbox_role, trash_scope, confirm_groups, delete_destroys, role_groups, roles_role, set_conv_messages, BOXES, CONFIRM_BULK, CONFIRM_PAUSE, CONV};
     use serde_json::json;
 
     /// The Opus review's data-loss case: a conversation opened from Trash, Delete on its Inbox
@@ -1436,6 +1436,28 @@ mod role_tests {
         // a card the conversation does not know acts as from a folder of the user's own (never destroyed)
         assert_eq!(acting_role(CONV, &ids(&["nope"])), "");
         set_conv_messages(Vec::new());
+        BOXES.with(|b| b.borrow_mut().list.clear());
+    }
+
+    /// Wave 3 (Bulwark 1.22.2): in Archive the Archive slot moves to the Inbox; in Trash it
+    /// restores to the folder the message left, or the Inbox when that is gone or unknown.
+    #[test]
+    fn archive_slot_moves_to_inbox_from_archive_and_restores_from_trash() {
+        BOXES.with(|b| b.borrow_mut().list = vec![json!({"id": "w3-in", "role": "inbox"}), json!({"id": "w3-ar", "role": "archive"}),
+            json!({"id": "w3-tr", "role": "trash"}), json!({"id": "w3-work", "role": null}), json!({"id": "w3-ro", "role": null, "myRights": {"mayAddItems": false}})]);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let roles = |f: &str| mailbox_role(f);
+        crate::trash_origin::remember(&trash_scope(), &[("w3-a".into(), json!({"w3-work": true}).as_object().unwrap().clone()),
+            ("w3-b".into(), json!({"w3-ro": true}).as_object().unwrap().clone())], &roles);
+        assert_eq!(archive_slot("archive", true, &ids(&["m"])), Some(("move:w3-in".to_string(), "Move to Inbox")));
+        assert_eq!(archive_slot("trash", true, &ids(&["w3-a"])), Some(("move:w3-work".to_string(), "Restore")));
+        // the folder takes no mail: the Inbox; an unknown message: the Inbox
+        assert_eq!(archive_slot("trash", true, &ids(&["w3-b"])), Some(("move:w3-in".to_string(), "Restore")));
+        assert_eq!(archive_slot("trash", true, &ids(&["w3-zz"])), Some(("move:w3-in".to_string(), "Restore")));
+        assert_eq!(archive_slot("trash", true, &ids(&["w3-a", "w3-zz"])), Some(("move:w3-in".to_string(), "Restore")));
+        // anywhere else, or another account's rows: Archive as before
+        assert_eq!(archive_slot("inbox", true, &ids(&["m"])), None);
+        assert_eq!(archive_slot("archive", false, &ids(&["m"])), None);
         BOXES.with(|b| b.borrow_mut().list.clear());
     }
 
@@ -2441,6 +2463,8 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
     let received: Vec<(String, String)> = if action == "archive" && archive_mode != "single" {
         ids.iter().map(|i| (crate::unified::real_id(i).to_string(), email(i).and_then(|m| m["receivedAt"].as_str().map(String::from)).unwrap_or_default())).collect()
     } else { vec![] };
+    // Restore puts it back where it was (Bulwark rememberTrashOrigins)
+    if action == "delete" && !permanent { remember_trash_origins(ids); }
     let mut removed = false;
     match action {
         "star" => patch_local(ids, |m| m["keywords"]["$flagged"] = json!(true)),
@@ -2467,6 +2491,44 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
     let read_after = action == "delete" && !permanent && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
     ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, confirmed_delete, read_after, received, archive_mode, removed, close_reader, open_next,
         expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new(), restore_destinations: HashMap::new() }
+}
+
+/// Note the folder each of `ids` is in as it goes to Trash ([`crate::trash_origin`]).
+pub fn remember_trash_origins(ids: &[String]) {
+    // another login's or a shared account's rows are not noted: their folders are not this
+    // account's (Restore then takes them to the Inbox)
+    let messages: Vec<_> = ids.iter().filter(|i| !foreign(i)).filter_map(|i| {
+        let m = email(i)?;
+        Some((crate::unified::real_id(i).to_string(), m["mailboxIds"].as_object()?.clone()))
+    }).collect();
+    crate::trash_origin::remember(&trash_scope(), &messages, &|f| mailbox_role(f));
+}
+
+/// The account on screen, for [`crate::trash_origin`].
+pub fn trash_scope() -> String {
+    crate::trash_origin::scope(&view_login(), &BOXES.with(|b| b.borrow().scope.clone()))
+}
+
+/// Where Restore puts `ids` (all in Trash): the folder they came from while it still exists and
+/// takes mail, else the Inbox (Bulwark restoreTargetForAll).
+pub fn restore_target(ids: &[String]) -> Option<String> {
+    let boxes = mailboxes();
+    let usable = |f: &str| boxes.iter().any(|m| m["id"] == f && m["myRights"]["mayAddItems"] != false
+        && !matches!(m["role"].as_str(), Some("trash" | "junk" | "drafts" | "sent" | "scheduled")));
+    let real: Vec<String> = ids.iter().map(|i| crate::unified::real_id(i).to_string()).collect();
+    crate::trash_origin::target_for_all(&trash_scope(), &real, &usable, role_id("inbox"))
+}
+
+/// What the Archive slot (button, key E, menu row) does for `ids` acting from `role`, all of the
+/// account on screen (`own`): in Archive it is "Move to Inbox", in Trash "Restore" (Bulwark
+/// 1.22.2 email-viewer: Archive is hidden there and these take its place). None: plain Archive.
+pub fn archive_slot(role: &str, own: bool, ids: &[String]) -> Option<(String, &'static str)> {
+    if !own || ids.is_empty() { return None; }
+    match role {
+        "archive" => role_id("inbox").map(|i| (format!("move:{i}"), "Move to Inbox")),
+        "trash" => restore_target(ids).map(|t| (format!("move:{t}"), "Restore")),
+        _ => None,
+    }
 }
 
 /// The keyword (and the value it is set to) a mark or tag action changes.

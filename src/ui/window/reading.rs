@@ -37,6 +37,8 @@ pub enum Pick {
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
     Folder(String, super::folder_menu::FCmd),
+    /// The composer's File in folder menu: a folder ("" for Don't file); None is its title row.
+    FileIn(Option<String>),
     /// An entry of the message body's menu (`window/body_ctx.rs`).
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
@@ -80,6 +82,8 @@ pub enum Cmd {
     SaveEml,
     /// Save the open message as one of the user's templates.
     SaveTemplate,
+    /// A sent message as a new one (Bulwark 1.22.2 "Edit as new").
+    EditAsNew,
     /// "Create event…": a new calendar event filled in from the open message.
     CreateEvent,
     OpenAtt(usize),
@@ -1084,6 +1088,12 @@ impl Shell {
         None
     }
 
+    /// The Archive slot's action and label for `ids` in `folder` ([`mail::archive_slot`]).
+    pub(super) fn archive_slot(&self, ids: &[String], folder: &str) -> Option<(String, &'static str)> {
+        let own = super::reader_actions::by_source(ids).iter().all(|(source, _)| source.is_empty());
+        mail::archive_slot(&mail::acting_role(folder, ids), own, ids)
+    }
+
     pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
         let id = self.command_reader_id()?;
         if !crate::shared_mail::is_shared(id) { return None; }
@@ -1102,6 +1112,11 @@ impl Shell {
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool, expand: bool) -> bool {
         if ids.is_empty() { return false; }
+        // "slot": the controls labelled by [`Self::archive_slot`] (reader toolbar, message menus,
+        // selection bar): Move to Inbox in Archive, Restore in Trash, else Archive. Every other
+        // control says Archive and sends "archive", which stays Archive.
+        let slot = (action == SLOT).then(|| self.archive_slot(&ids, folder)).flatten();
+        let action = if action == SLOT { slot.as_ref().map_or("archive", |(a, _)| a.as_str()) } else { action };
         let from_rows = expand && !confirmed;
         if from_rows {
             let (selection, command, view) = (ids.clone(), action.to_string(), folder.to_string());
@@ -1333,7 +1348,12 @@ impl Shell {
             }
             t => match actions::tool_action(t, flagged, unread, junk) {
                 Some(Do::Compose(k)) => self.compose(cx, k, false),
-                Some(Do::Mail(a)) => { let ids = self.targets(false); self.act(cx, ids, &a, false); }
+                Some(Do::Mail(a)) => {
+                    let ids = self.targets(false);
+                    // the toolbar's Archive is labelled by the folder (`reader_pane::set_archive_as`)
+                    let a = if t == Tool::Archive { SLOT.to_string() } else { a };
+                    self.act(cx, ids, &a, false);
+                }
                 None => {}
             },
         }
@@ -1438,9 +1458,20 @@ impl Shell {
             items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R").into());
             items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into());
             items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F").into());
+            // Sent mail: send it again, changed (Bulwark 1.22.2 #1781)
+            if self.draft_is_ours(&ids[0]) && edit_as_new_offered(&mail::acting_role(self.open.as_deref().unwrap_or(mail::CONV), ids), &first) {
+                items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());
+            }
         }
         let folder = self.open.as_deref().unwrap_or(mail::CONV);
         let enabled = |action| self.shared_action_error(ids, action, folder).is_none();
+        // Archive in Archive is Move to Inbox; in Trash, Restore comes first after answering
+        let slot = self.archive_slot(ids, folder).map(|(_, label)| label);
+        if slot == Some("Restore") {
+            let mut restore = Item::new(d(Cmd::Mail(SLOT.into())), "Rest&ore").icon(icons::RECENT).enabled(enabled("move"));
+            if !items.is_empty() { restore = restore.sep(); }
+            items.push(restore.into());
+        }
         let mark_sep = !items.is_empty();
         let mut mark = Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" }).enabled(enabled("read"));
         if mark_sep { mark = mark.sep(); }
@@ -1457,7 +1488,11 @@ impl Shell {
         items.push(move_item.clone().into());
         let tag_row = items.len();
         items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")).into());
-        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into());
+        match slot {
+            Some("Restore") => {}
+            Some(_) => items.push(Item::new(d(Cmd::Mail(SLOT.into())), "Move to &Inbox").icon(icons::INBOX).hint("E").enabled(enabled("move")).into()),
+            None => items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into()),
+        }
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").enabled(enabled(if junk { "notspam" } else { "spam" })).into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").enabled(enabled("delete")).danger());
         // "Find emails from <sender>": the search box with from:
@@ -1469,7 +1504,7 @@ impl Shell {
         let copies = self.copy_rows(ids);
         let copy_row = items.len();
         if !copies.is_empty() {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         let tags = if enabled("tag") { self.tag_rows(ids, from_list) } else { vec![] };
         Some(items.into_iter().enumerate().map(|(i, it)| {
@@ -1524,6 +1559,9 @@ impl Shell {
         if reachable && self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
             items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep().into());
             items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD).into());
+            if ids.first().is_some_and(|id| self.draft_is_ours(id)) && message.as_ref().is_some_and(|m| edit_as_new_offered(&mail::acting_role(folder, &ids), m)) {
+                items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());
+            }
             items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD).into());
             if self.can_save_template() {
                 items.push(Item::new(d(Cmd::SaveTemplate), "Save as &template\u{2026}").icon(icons::MORE).into());
@@ -1563,7 +1601,7 @@ impl Shell {
         let copies = self.copy_rows(&ids);
         let copy_row = items.len();
         if !copies.is_empty() {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
         let tags = if enabled("tag") { self.tag_rows(&ids, false) } else { vec![] };
@@ -1755,6 +1793,7 @@ impl Shell {
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::SaveEml => self.save_eml(cx),
             Cmd::SaveTemplate => self.save_message_as_template(cx),
+            Cmd::EditAsNew => if live.is_some() { self.edit_as_new(cx, reader_id) },
             Cmd::CreateEvent => { self.create_event_from_message(); cx.request_redraw_all(); }
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
@@ -2844,6 +2883,14 @@ fn load_full_completion_cannot_install_into_a_same_id_row_in_another_account() {
     assert!(!full_body_owner(&a, "same-id", &b, "same-id"));
     assert!(!full_body_owner(&a, "same-id", &other, "same-id"));
 }
+/// "Edit as new" is offered on a message in Sent that is not a draft (Bulwark message-actions).
+/// The action of the controls labelled Restore / Move to Inbox / Archive by the folder.
+pub(super) const SLOT: &str = "archive-slot";
+
+pub(super) fn edit_as_new_offered(role: &str, m: &Value) -> bool {
+    role == "sent" && m["keywords"]["$draft"] != true
+}
+
 pub(super) fn folder_picker(rows: impl IntoIterator<Item = FolderRow<Pick>>, current: Option<&Pick>) -> FolderPicker<Pick> {
     FolderPicker::new(rows, current, "Find a folder").fold_diacritics(true)
 }
@@ -2853,6 +2900,7 @@ fn picker_destination(pick: &Pick) -> Option<&str> {
         Pick::Do(Cmd::MoveTo { mailbox, .. }) => Some(mailbox),
         Pick::Do(Cmd::CopyTo(dest)) => Some(&dest.mailbox),
         Pick::RuleFolder { folder, .. } => folder.as_deref(),
+        Pick::FileIn(folder) => folder.as_deref(),
         Pick::FileMove { to, .. } => Some(to),
         Pick::Folder(_, super::folder_menu::FCmd::MoveTo(_, dest)) => Some(dest),
         _ => None,
