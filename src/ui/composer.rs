@@ -163,7 +163,7 @@ fn legacy_has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
 }
 
 fn rich_preview_enabled() -> bool {
-    std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1")
+    compose::configured_editor_mode()
 }
 
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
@@ -723,7 +723,7 @@ impl Composer {
 
     /// Whether the draft goes out with formatting ("Plain text only" is off): templates then keep
     /// theirs, on every surface (Bulwark: isHTML = !plainTextMode).
-    pub(super) fn rich_format_active(&self) -> bool { !crate::settings::bool_pref("plainTextMode", false) }
+    pub(super) fn rich_format_active(&self) -> bool { !compose::plain_text_only() }
 
     /// Put a template's body in at the caret (replacing the selection). With formatting on, its
     /// blocks go in whole: into the opt-in rich editor, else into the document the text area
@@ -979,6 +979,22 @@ impl Composer {
         true
     }
 
+    /// Tests outside `ui`: type `text` at the end of the rich body, as the keyboard would.
+    #[cfg(test)]
+    pub(crate) fn type_in_rich_body(&mut self, text: &str) {
+        let rich = self.rich_body.as_mut().expect("the rich body");
+        let end = rich.text().len();
+        assert!(rich.replace(end..end, text));
+        let end = rich.text().len();
+        rich.select(end..end);
+        self.sync_rich_preview();
+        self.body_dirty = true;
+    }
+
+    /// Tests outside `ui`: Undo, from the body's menu or Ctrl+Z.
+    #[cfg(test)]
+    pub(crate) fn undo_body(&mut self) -> bool { self.body_menu_action(mdshared_ui::textarea::MenuAction::Undo) }
+
     pub(super) fn body_menu_action(&mut self, action: mdshared_ui::textarea::MenuAction) -> bool {
         use mdshared_ui::textarea::MenuAction;
         if let Some(rich) = &mut self.rich_body {
@@ -1006,7 +1022,7 @@ impl Composer {
     }
 
     pub(super) fn format_editor(&self) -> Option<&crate::rte::editor::Editor> {
-        self.rich_body.as_ref().filter(|_| !crate::settings::bool_pref("plainTextMode", false)).map(|body| &body.editor)
+        self.rich_body.as_ref().filter(|_| !compose::plain_text_only()).map(|body| &body.editor)
     }
 
     pub(super) fn apply_format(&mut self, command: Format) -> bool {
@@ -1191,7 +1207,7 @@ impl Composer {
     pub fn form(&self) -> Fields {
         let inline_images = self.visible_images().next().is_some();
         let plain = if !compose::rich_editor_enabled() {
-            if self.recovered_html { false } else if crate::settings::bool_pref("plainTextMode", false) {
+            if self.recovered_html { false } else if compose::plain_text_only() {
                 !compose::reopened() || !(inline_images
                     || compose::quote_has_inline_images(self.quote.as_ref().map(|q| q.origin.html.as_str())))
             } else {
@@ -1201,7 +1217,7 @@ impl Composer {
             }
         } else {
             let required = inline_images || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
-            !required && (crate::settings::bool_pref("plainTextMode", false)
+            !required && (compose::plain_text_only()
                 || (self.quote.is_none() && !self.authored_formatting() && !self.template_html))
         };
         Fields {
@@ -1972,10 +1988,11 @@ impl Composer {
         if !self.show_cc { v.extend([Part::CcBcc, Part::BccLink]); }
         v.extend(self.shown_fields().into_iter().filter(|f| *f != Fld::To).map(Part::Field));
         if self.find.is_some() { v.extend([Part::Find, Part::FindPrev, Part::FindNext, Part::FindClose]); }
+        v.push(Part::Body);
+        // the formatting toolbar comes after the body, so Tab from Subject goes straight to the text
         if let Some(editor) = self.format_editor() {
             v.extend(Format::BAR.into_iter().filter(|part| part.enabled(editor)).map(Part::Format));
         }
-        v.push(Part::Body);
         if self.quote_pill() { v.push(Part::Quote); }
         if self.proofreading { v.extend([Part::SpellingPrev, Part::SpellingNext]); }
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext)).map(|(p, _)| *p));
@@ -3323,6 +3340,8 @@ mod tests {
         assert!(crate::rte::to_text().contains("a <b> line"));
         // plain-text mode: the text of the template
         crate::settings::set_pref("plainTextMode", json!(true));
+        // (an open composer keeps its mode: this stands for one opened after the change)
+        compose::clear_recovery_mode();
         let r = c.insert_template_body(&t, &values);
         assert!(!r.html && !r.body.contains("<strong") && !r.body.contains("<li") && r.body.contains("Hi A<b>"), "{}", r.body);
     }
@@ -3518,6 +3537,8 @@ mod tests {
         let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
         assert!(f.html && f.body.contains("<h2") && f.body.contains("<em>end</em>"), "{}", f.body);
         crate::settings::set_pref("plainTextMode", json!(true));
+        assert!(c.rich_format_active(), "an open composer keeps its mode");
+        compose::clear_recovery_mode();
         assert!(!c.rich_format_active());
         let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
         assert!(!f.html && !f.body.contains('<'));
@@ -5379,6 +5400,8 @@ mod tests {
 
     #[test]
     fn ordinary_typing_in_a_large_draft_keeps_the_rich_undo_snapshot_until_its_step_expires() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::{keys::{KeyName, Mods}, textarea::{MenuAction, Outcome}};
         let large = format!("{}<p><b>Original</b></p>", "<p>Filler for the draft buffer.</p>".repeat(7_200));
         let before = crate::rte::model::Doc { blocks: crate::rte::html::import(&large) };
@@ -5416,6 +5439,8 @@ mod tests {
 
     #[test]
     fn byte_cap_keeps_the_ai_result_as_the_oldest_reachable_state() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::textarea::{MAX_UNDO_BYTES, MenuAction};
         let doc = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Original</b></p>") };
         crate::rte::set_doc(doc);
@@ -5439,6 +5464,8 @@ mod tests {
 
     #[test]
     fn full_undo_history_evicts_the_oldest_step_and_still_groups_typed_words() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::{keys::{KeyName, Mods}, textarea::{MAX_UNDO_STEPS, MenuAction, Outcome}};
         let doc = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Original</b></p>") };
         crate::rte::set_doc(doc);
@@ -5468,6 +5495,8 @@ mod tests {
 
     #[test]
     fn right_click_at_full_undo_history_preserves_the_first_word_and_autosaves_it() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::{keys::{KeyName, Mods}, textarea::{MAX_UNDO_STEPS, Outcome}};
         let doc = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Original</b> body </p>") };
         crate::rte::set_doc(doc);
@@ -5596,14 +5625,90 @@ mod tests {
 
     #[test]
     fn cc_shows_when_the_opening_has_one() {
+        let _scope = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        let _rich = crate::compose::RichEditorScope::enabled();
         crate::rte::set_doc(crate::rte::model::Doc::default());
         let c = Composer::new("Reply all", "m1", &opening("a@example.org", "b@example.org", "Re: x"));
+        assert!(c.format_editor().is_some(), "the rich body has its toolbar");
         assert!(c.show_cc);
         assert_eq!(c.shown_fields(), Fld::ALL.to_vec());
         let stops = c.stops();
         assert!(!stops.contains(&Part::CcBcc));
         let subject = stops.iter().position(|p| *p == Part::Field(Fld::Subject)).unwrap();
         assert_eq!(&stops[subject..subject + 2], &[Part::Field(Fld::Subject), Part::Body]);
+        // the toolbar's buttons follow the body
+        assert!(matches!(stops[subject + 2], Part::Format(_)), "{stops:?}");
+    }
+
+    #[test]
+    fn a_new_message_with_a_text_signature_keeps_the_toolbar_and_sends_the_signature_once() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let o = compose::start(compose::ComposeKind::New, None, "robin@example.test", &[]);
+        let mut c = Composer::new("New message", "", &o);
+        assert!(c.format_editor().is_some());
+        let (sender, _) = compose::set_identities("robin@example.test", "", &[json!({
+            "id": "identity", "email": "robin@example.test", "textSignature": "Robin\nFernwood Ltd", "htmlSignature": ""
+        })], &compose::ReplyFrom::default());
+        // the identities arrive after the composer opened: the signature goes in, the toolbar stays
+        assert!(compose::apply_signature(sender as i32));
+        c.reload_body();
+        c.from_index = sender;
+        assert!(c.format_editor().is_some(), "the signature no longer takes the toolbar away");
+        assert!(!compose::apply_signature(sender as i32), "inserted once");
+        let rich = c.rich_body.as_mut().unwrap();
+        rich.select(0..0);
+        assert_eq!(rich.replace(0..0, "Hello"), true);
+        rich.select(0..5);
+        assert!(rich.apply_format(|e| e.toggle_mark(crate::rte::model::Mark::Bold)));
+        c.body_dirty = true;
+        c.sync_body();
+        let doc = crate::rte::doc();
+        assert_eq!(doc.blocks.iter().filter(|b| b.signature && b.text() == "Robin").count(), 1);
+        let out = compose::outgoing(&c.form());
+        let html = out.html.expect("formatted text goes out as HTML");
+        assert!(html.contains("<strong>Hello</strong>") || html.contains("<b>Hello</b>"), "{html}");
+        assert_eq!(html.matches("Fernwood Ltd").count(), 1, "{html}");
+        assert_eq!(out.text.matches("Fernwood Ltd").count(), 1);
+    }
+
+    #[test]
+    fn an_open_composer_keeps_its_mode_when_plain_text_only_changes() {
+        if std::env::var_os("MDMAIL_RICH_COMPOSE").is_some() { return; }
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        // rich at open, "Plain text only" turned on while writing
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let o = compose::start(compose::ComposeKind::New, None, "robin@example.test", &[]);
+        let mut c = Composer::new("New message", "", &o);
+        assert!(c.rich_body_active());
+        let rich = c.rich_body.as_mut().unwrap();
+        assert!(rich.replace(0..0, "Hello"));
+        rich.select(0..5);
+        assert!(rich.apply_format(|e| e.toggle_mark(crate::rte::model::Mark::Bold)));
+        c.body_dirty = true;
+        crate::settings::set_pref("plainTextMode", json!(true));
+        assert!(compose::rich_editor_enabled());
+        assert!(c.format_editor().is_some());
+        c.sync_body();
+        assert!(compose::outgoing(&c.form()).html.is_some(), "the formatted draft keeps its HTML");
+        compose::clear_recovery_mode();
+        // plain at open, the setting turned off while writing
+        let o = compose::start(compose::ComposeKind::New, None, "robin@example.test", &[]);
+        let mut c = Composer::new("New message", "", &o);
+        assert!(!c.rich_body_active());
+        crate::settings::set_pref("plainTextMode", json!(false));
+        assert!(!compose::rich_editor_enabled());
+        assert!(c.format_editor().is_none());
+        assert!(c.insert_body_text("Plain words"));
+        c.body_dirty = true;
+        c.sync_body();
+        assert!(compose::outgoing(&c.form()).html.is_none(), "the plain message stays plain");
+        compose::clear_recovery_mode();
+        assert!(compose::rich_editor_enabled(), "the next composer follows the setting");
     }
 
     #[test]
@@ -5700,6 +5805,8 @@ mod tests {
 
     #[test]
     fn the_body_reaches_compose_only_when_it_changed() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         crate::rte::set_doc(crate::rte::model::Doc::from_text("first"));
         let mut c = Composer::new("New message", "", &opening("", "", ""));
         c.body.set_text("second line\nthird");

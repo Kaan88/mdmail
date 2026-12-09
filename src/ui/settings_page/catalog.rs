@@ -164,6 +164,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         // lane 10 moved these to Accessibility; the words of their old places still find them
         "fontSize" => &["Text & layout", "Font size", "Fonts", BW_TEXT_SIZE],
         "plainTextFont" => &["Font for plain text mail", "Fonts"],
+        "plainTextMode" => &["Rich text editor", "HTML compose", "Formatting"],
         "toastDuration" => &["In-app notices", "Toast duration", "Undo"],
         "showRowActionButton" => &["Row action button"],
         "unreadCountStyle" => &["Unread count style"],
