@@ -15,6 +15,13 @@ use winit::raw_window_handle::HasWindowHandle;
 use wry::http::{Method, Request, Response};
 use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewExtUnix};
 
+/// Whether `MDMAIL_WEBKIT_GPU=1` keeps WebKitGTK's own hardware acceleration policy for the
+/// reader's, cards' and file previews' views (by default they draw without the GPU). Read once.
+fn gpu_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("MDMAIL_WEBKIT_GPU").is_some_and(|v| v == "1"))
+}
+
 const SCHEME: &str = "mdmail-preview";
 const SHELL: &str = "mdmail-preview://local/shell.html";
 const EMPTY: &str = "mdmail-preview://local/empty.html";
@@ -237,6 +244,10 @@ impl MailWeb {
             WebViewExt::settings(&widget).ok_or("WebKitGTK settings are unavailable.")?;
         settings.set_enable_dns_prefetching(false);
         settings.set_enable_hyperlink_auditing(false);
+        // no GPU path (L1: its buffers can fail, a black page) unless MDMAIL_WEBKIT_GPU=1 asks for it
+        if !gpu_wanted() {
+            settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+        }
         if pdf && !widget.can_show_mime_type("application/pdf") {
             return Err("This WebKitGTK installation cannot display PDF files inline.".into());
         }

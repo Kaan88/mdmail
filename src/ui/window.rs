@@ -346,6 +346,8 @@ pub struct Shell {
     reader: Reader,
     pane_off: bool,
     responsive: layout::Responsive,
+    /// The window's surface around the client area (Linux's shadow margin, `layout::Surface`).
+    surface: layout::Surface,
     compact_side_open: bool,
     /// A pane state the automation command `state` forces for the shots (the mockups' empty,
     /// loading and error panes); `Off` always outside the automation mode.
@@ -589,6 +591,7 @@ impl Shell {
             reader: Reader::new(),
             pane_off: settings::mail_layout_pref() == "focus",
             responsive: layout::Responsive::default(),
+            surface: layout::Surface::default(),
             compact_side_open: false,
             forced: states::Forced::Off,
             specimen: false,
@@ -651,7 +654,7 @@ impl Shell {
     fn auto_sidebar(&self) -> bool { self.responsive.fold }
 
     fn base_frame(&self, cx: &Cx<'_, Msg>) -> Frame {
-        let (w, h) = layout::client_size(cx.window(), cx.size());
+        let (w, h) = self.surface.client_size(cx.window(), cx.size());
         #[cfg(target_os = "macos")]
         let metrics = Metrics { mark_w: self.m.mark_w + crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset), ..self.m };
         #[cfg(not(target_os = "macos"))]
@@ -791,7 +794,7 @@ impl Shell {
     }
 
     fn resize_layout(&mut self, cx: &mut Cx<'_, Msg>) {
-        let responsive = self.responsive.resized(layout::client_size(cx.window(), cx.size()).0);
+        let responsive = self.responsive.resized(self.surface.client_size(cx.window(), cx.size()).0);
         if responsive == self.responsive { return; }
         let was_single = self.list_only();
         let was_folded = self.folded();
@@ -3854,7 +3857,9 @@ impl Shell {
                     // winit's resize of a maximized window restores it outside the host's guard
                     // (it would raise a background window): the host's restore first
                     if cx.window().is_maximized() { cx.restore(); }
-                    let _ = cx.window().request_inner_size(winit::dpi::LogicalSize::new(w as f64, h as f64));
+                    // W H is the client area; winit sizes the surface (Linux's shadow margin)
+                    let (w, h) = self.surface.surface_size(w as f64, h as f64, cx.window().scale_factor());
+                    let _ = cx.window().request_inner_size(winit::dpi::LogicalSize::new(w, h));
                     "ok".into()
                 }
                 _ => "usage: resize W H".into(),
@@ -4919,8 +4924,9 @@ impl App for Shell {
         self.blink = platform::caret_blink_time();
         // Set NOACTIVATE before restoring a background test window.
         if self.background { self.no_activate(cx); }
+        self.surface.learn(cx.window(), cx.size(), cx.scale());
         self.restore_window(cx);
-        self.responsive = layout::Responsive::at(layout::client_size(cx.window(), cx.size()).0);
+        self.responsive = layout::Responsive::at(self.surface.client_size(cx.window(), cx.size()).0);
         if self.background && crate::automation::enabled() {
             if let Some(path) = std::env::var_os("MDMAIL_STARTUP_SHOT").and_then(|p| super::shot::check(&p.to_string_lossy()).ok()) {
                 self.shots.push((path, std::sync::mpsc::channel().0));
@@ -4971,6 +4977,8 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        // the host's client size is the window's again: the shadow's margin is learnt from both
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.surface.learn(cx.window(), cx.size(), cx.scale()); }
         if interrupts_assistant_link_check(&event) && self.ai_cancel_link_check() {
             cx.request_redraw_all();
         }
@@ -5706,7 +5714,7 @@ impl App for Shell {
         self.text_view_check(cx);
         // a popup that just opened over the page: its still first, before the frame is shown
         self.update_card_page_intents(cx.child_window_capabilities().embedding);
-        let (w, h) = layout::client_size(cx.window(), cx.size());
+        let (w, h) = self.surface.client_size(cx.window(), cx.size());
         // the menu's rectangle before the pages are placed: only those it meets are parked
         if let Some(m) = self.menu.as_mut() { m.place(p, Rect::new(0.0, 0.0, w, h), Self::menu_look(), cx.high_contrast()); }
         #[cfg(target_os = "macos")]
