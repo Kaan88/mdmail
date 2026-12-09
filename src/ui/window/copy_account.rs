@@ -1,4 +1,5 @@
-//! Copy a frozen menu selection to a folder in another connected account.
+//! Copy a frozen menu selection to a folder of its own account or of another connected one
+//! (Bulwark 1.22.2 "Copy to": the messages' own login first, then the others).
 use super::*;
 use super::status::StatusKind;
 use super::winmenu::WinMenu;
@@ -24,21 +25,21 @@ impl Shell {
 
     fn copy_targets(&self, ids: &[String]) -> Vec<(copymsg::Place, String)> {
         if self.demo {
-            return demo::accounts().into_iter().enumerate().filter(|(i, _)| self.demo_login(*i) != mail::view_login()).map(|(i, account)|
+            let mut v: Vec<_> = demo::accounts().into_iter().enumerate().map(|(i, account)|
                 (copymsg::Place { login: self.demo_login(i), account: account.id }, account.name)).collect();
+            v.sort_by_key(|(place, _)| place.login != mail::view_login());
+            return v;
         }
         let (items, clients) = self.copy_selection(ids);
         let mut targets = Vec::new();
         for (login, c) in &clients {
             let place = copymsg::Place { login: login.clone(), account: c.account.clone() };
-            if c.session["accounts"][&place.account]["isReadOnly"] == true || !items.iter().any(|(_, source)| {
-                source.account != place.account || clients.get(&source.login).is_none_or(|src| src.base != c.base)
-            }) {
-                continue;
-            }
+            if c.session["accounts"][&place.account]["isReadOnly"] == true { continue; }
             targets.push((place, login.clone()));
         }
-        targets.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.account.cmp(&b.0.account)));
+        // the messages' own account first (its folders take a copy as a second folder)
+        let own = |place: &copymsg::Place| items.iter().any(|(_, source)| source.login == place.login && source.account == place.account);
+        targets.sort_by(|a, b| own(&b.0).cmp(&own(&a.0)).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.account.cmp(&b.0.account)));
         targets
     }
 
@@ -55,6 +56,12 @@ impl Shell {
             return self.install_copy_picker(cx);
         };
         for request in wanted {
+            // a folder's Rules submenu (`window/folder_menu.rs`)
+            if let Pick::Folder(login, super::folder_menu::FCmd::Rules(folder)) = &request.id {
+                let (login, folder) = (login.clone(), folder.clone());
+                self.load_folder_rules(request, generation.clone(), login, folder);
+                continue;
+            }
             let Pick::Do(Cmd::CopyFolders(place)) = &request.id else { continue };
             let place = place.clone();
             let Some(WinMenu::Tree(_, state)) = self.menu.as_mut() else { return };

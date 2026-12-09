@@ -2891,9 +2891,9 @@ impl Client {
         self.retire_journaled_draft(&op, &draft_copy);
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
         else { op.clear(); }
+        SENT_EMAIL.with(|w| *w.borrow_mut() = Some(draft_copy.clone()));
         if let Some(orig) = &o.answering {
-            let kw = if o.forwarding { "$forwarded" } else { "$answered" };
-            let _ = self.call(json!([["Email/set", {"accountId": self.account, "update": { orig: { format!("keywords/{kw}"): true } }}, "a"]]));
+            let _ = self.call(json!([["Email/set", {"accountId": self.account, "update": { orig: answered_patch(o.forwarding, mark_read_on_reply()) }}, "a"]]));
         }
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
@@ -3797,6 +3797,29 @@ thread_local! {
 
 /// The warning the last send on this thread left (some recipients refused), taken once.
 pub(crate) fn take_send_warning() -> Option<String> { SEND_WARNING.with(|w| w.borrow_mut().take()) }
+
+thread_local! {
+    static SENT_EMAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The sent copy (its Email id) the last send on this thread made, taken once: "File in folder"
+/// files it with the message it answers.
+pub(crate) fn take_sent_email() -> Option<String> { SENT_EMAIL.with(|w| w.borrow_mut().take()) }
+
+/// Settings > Reading > "Mark as read after replying or forwarding" (Bulwark 1.22.2
+/// `markReadOnReply`, on by default).
+pub(crate) const MARK_READ_ON_REPLY: &str = "markReadOnReply";
+
+pub(crate) fn mark_read_on_reply() -> bool { crate::settings::bool_pref(MARK_READ_ON_REPLY, true) }
+
+/// The patch a sent reply or forward makes on the message it answers: `$answered` or
+/// `$forwarded`, and `$seen` with `read` (Bulwark markEmailKeyword: one Email/set).
+pub(crate) fn answered_patch(forwarding: bool, read: bool) -> Value {
+    let kw = if forwarding { "$forwarded" } else { "$answered" };
+    let mut patch = json!({ format!("keywords/{kw}"): true });
+    if read { patch["keywords/$seen"] = json!(true); }
+    patch
+}
 
 /// Refused recipients in a `deliveryStatus` map, and whether every recipient was refused.
 fn refused_in(status: &Value) -> Option<(Vec<(String, String)>, bool)> {
@@ -6423,4 +6446,17 @@ mod tests {
         assert_eq!(tokens.load(Ordering::SeqCst), 1, "renewed once");
         assert_eq!(gets.load(Ordering::SeqCst), 3, "sign-in, the 401, the retry");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_reply_marks_its_original_answered_and_read_unless_turned_off() {
+    assert_eq!(answered_patch(false, true), json!({"keywords/$answered": true, "keywords/$seen": true}));
+    assert_eq!(answered_patch(true, true), json!({"keywords/$forwarded": true, "keywords/$seen": true}));
+    assert_eq!(answered_patch(false, false), json!({"keywords/$answered": true}));
+    let _prefs = crate::settings::CacheScope::new();
+    assert!(mark_read_on_reply(), "Bulwark's default is on");
+    assert!(crate::settings::default_bool(MARK_READ_ON_REPLY));
+    crate::settings::set_pref(MARK_READ_ON_REPLY, json!(false));
+    assert!(!mark_read_on_reply());
 }

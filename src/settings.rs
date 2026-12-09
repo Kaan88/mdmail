@@ -802,7 +802,7 @@ const MESSAGE_LIST: [Group; 4] = [
     ("Loading & search", "", &["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"]),
 ];
 const READING: [Group; 4] = [
-    ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
+    ("Opening messages", "", &["markAsReadDelay", "markReadOnReply", "returnToListAfterAction"]),
     ("Message display", "", &["messageSpacing", "emailAlwaysLightMode", "spam.showClean"]),
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
     ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
@@ -810,7 +810,7 @@ const READING: [Group; 4] = [
 const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
-    ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
+    ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "archiveAfterReply"]),
 ];
 const NOTIFICATIONS: [Group; 5] = [
     ("Do not disturb", "", &["doNotDisturb"]),

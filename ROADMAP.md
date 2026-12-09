@@ -103,8 +103,8 @@ Todo:
 
 - **Fixed 2026-12-09 (fix/task-editor, fix/task-repeat-grid). Bug, repeating tasks:** ticking a repeating task completes the whole series (`calendar_view.rs:1030`, `:1449`) and the grid shows only the base due date (`calendar.rs:536-549`). Bulwark 1.22.0-1.22.2 marks the occurrence in `recurrenceOverrides` and lists each series at its next open occurrence (M).
 - Replying marks the original read, with a setting (1.21.3) (S). Withdraw a new-mail notification once the message is read in the app (1.22.2) (S/M).
-- Folders: favourites (S), hide unsubscribed via `Mailbox.isSubscribed` (S), Empty folder for user folders reusing `empty_mailbox_snapshot` (S), saved searches synced per account (M).
-- Mail: Edit as new (S), Archive after replying (S), Delete conversation (S), show received High/Low importance (S), delivery notifications by default (S), "No tags" search filter (S), Ctrl+Shift+V plain paste if unbound (S).
+- Folders: favourites (S), hide unsubscribed via `Mailbox.isSubscribed` (S), Empty folder for user folders reusing `empty_mailbox_snapshot` (S, done 2026-12-09 wave3/mail-actions), saved searches synced per account (M).
+- Mail: Edit as new (S, done 2026-12-09), Archive after replying (S, done 2026-12-09), Delete conversation (S), show received High/Low importance (S), delivery notifications by default (S), "No tags" search filter (S), Ctrl+Shift+V plain paste if unbound (S).
 - Calendar: create event from a message (S/M), default event length (S), event status (S), copy from a read-only calendar (S), location on tiles (S), per-event colour (S), overlap warning (S). Tasks: subtasks (M, done 2026-12-09 fix/task-subtasks).
 - Unverified Bulwark fixes to check: marking a conversation read from its row; draft marker ignoring a draft in Trash; Empty Trash continuing past a refused message.
 

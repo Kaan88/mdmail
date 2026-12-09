@@ -70,6 +70,7 @@ mod msgload;
 mod rte;
 mod mail;
 mod undo;
+mod trash_origin;
 mod unified;
 mod shared_mail;
 mod oauth;

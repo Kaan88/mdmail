@@ -202,7 +202,7 @@ impl Shell {
         let copies = self.copy_rows(ids);
         let copy_row = items.len();
         if !copies.is_empty() {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         if let Some(addr) = m["from"][0]["email"].as_str() {
             let who = m["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();

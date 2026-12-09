@@ -1228,6 +1228,13 @@
     },
     {
      "kind": "toggle",
+     "label": "Mark as read after replying or forwarding",
+     "desc": "A message you reply to or forward is marked as read, also when messages are never marked as read on opening.",
+     "key": "markReadOnReply",
+     "default": true
+    },
+    {
+     "kind": "toggle",
      "label": "Return to list after delete, archive, move or mark unread",
      "desc": "After deleting, archiving, moving, reporting as spam or marking the open message unread, go back to the message list instead of opening the next message.",
      "key": "returnToListAfterAction",
@@ -1460,6 +1467,13 @@
      "desc": "Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], template fields left empty, or unfinished text like TODO or TBD.",
      "key": "placeholderWarningEnabled",
      "default": true
+    },
+    {
+     "kind": "toggle",
+     "label": "Archive after replying",
+     "desc": "When you reply to or forward a message in your Inbox, archive it once your message is sent.",
+     "key": "archiveAfterReply",
+     "default": false
     },
     {
      "kind": "section",

@@ -226,6 +226,9 @@ pub enum Part {
     PopOut,
     /// The footer's priority button: Normal, High, Low.
     Priority,
+    /// A reply or forward's "File in folder" (Bulwark 1.22.2 composer-file-in-menu): once sent,
+    /// the message and the one it answers go to the folder picked.
+    FileIn,
     Proofread,
     Ai,
     Templates,
@@ -276,6 +279,8 @@ pub struct Composer {
     pub quiet: Vec<String>,
     /// Importance (G-077): 1 high, -1 low, 0 normal.
     pub priority: i8,
+    /// "File in folder": the folder (id, name) the reply and its original go to once sent.
+    pub file_in: Option<(String, String)>,
     pub recovered_read_receipt: bool,
     pub recovered_html: bool,
     pub recovered_keywords: Vec<String>,
@@ -455,6 +460,7 @@ impl Composer {
             inline: None,
             quiet: Vec::new(),
             priority: 0,
+            file_in: None,
             recovered_read_receipt: false,
             recovered_html: false,
             recovered_keywords: Vec::new(),
@@ -1981,7 +1987,9 @@ impl Composer {
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext)).map(|(p, _)| *p));
         // the attachments drawn (a hidden card is reached through "+N more")
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority, Part::Proofread, Part::Discard]);
+        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority]);
+        if self.offers_file_in() { v.push(Part::FileIn); }
+        v.extend([Part::Proofread, Part::Discard]);
         v
     }
 
@@ -2135,6 +2143,14 @@ impl Composer {
     }
 
     /// Priority: Normal, then High, then Low.
+    /// "File in folder" is offered on a reply or forward (Bulwark: with the answered message).
+    pub fn offers_file_in(&self) -> bool { crate::compose::answering().is_some() }
+
+    /// The footer's File in label: "File in <folder>" once one is picked.
+    pub fn file_in_label(&self) -> String {
+        match &self.file_in { Some((_, name)) => format!("File in {name}"), None => "File in folder".into() }
+    }
+
     pub fn cycle_priority(&mut self) {
         self.priority = match self.priority { 0 => 1, 1 => -1, _ => 0 };
         self.note.clear();
@@ -3121,6 +3137,18 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.icon(FLAG, 16.0, r.x + ICON_BTN / 2.0, r.cy(), ink);
         if lw > 0.0 { p.text(Face::Ui, m.text, r.x + ICON_BTN - 2.0, r.cy(), label, ink, lw); }
         c.parts.push((Part::Priority, r));
+        bx += r.w + 4.0;
+    }
+    // File in folder (Bulwark composer-file-in-menu): the folder's name once one is picked
+    if c.offers_file_in() {
+        let label = c.file_in.as_ref().map(|(_, name)| name.clone()).unwrap_or_default();
+        let lw = if label.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text, &label).min(140.0) + 6.0 };
+        let r = Rect::new(bx, by, ICON_BTN + lw, ICON_BTN);
+        button::draw(p, pal, r, "", button::Kind::Subtle, lk(Part::FileIn));
+        let ink = if c.file_in.is_none() { tool_ink } else { pal.accent };
+        p.icon(icons::MOVE_TO, 16.0, r.x + ICON_BTN / 2.0, r.cy(), ink);
+        if lw > 0.0 { p.text(Face::Ui, m.text, r.x + ICON_BTN - 2.0, r.cy(), &label, ink, lw); }
+        c.parts.push((Part::FileIn, r));
         bx += r.w + 4.0;
     }
     let proof = Rect::new(bx, by, ICON_BTN, ICON_BTN);

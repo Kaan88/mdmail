@@ -1134,6 +1134,26 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     (o, fetch)
 }
 
+/// "Edit as new" on a sent message (Bulwark 1.22.2 composerDataForEditAsNew, #1781): a new
+/// message filled in as `m` went out (From, recipients, subject, body, attachments). It is neither
+/// the sent message, which must stay as it is (no draft id), nor a reply to it (no In-Reply-To or
+/// References). Its attachments are still the sent message's parts (same account: no copy).
+pub fn start_as_new(m: &Value) -> Opening {
+    let (o, _) = start_draft(m);
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.draft_id = None;
+        s.reopened = false;
+        s.saved_attachment_count = 0;
+        s.in_reply_to.clear();
+        s.references.clear();
+        s.answering = None;
+        s.forwarding = false;
+        s.kind_new = true;
+    });
+    o
+}
+
 /// The composer opened a saved or recovered draft.
 pub fn reopened() -> bool { ST.with(|s| s.borrow().reopened) }
 
@@ -1414,6 +1434,9 @@ pub fn put_carried(atts: Vec<Attachment>, inline: Vec<(String, Attachment)>) {
 /// The answered message is another account's (a unified row of another login or a shared
 /// account): sending marks nothing here as answered or forwarded (its id here is another message).
 pub fn not_answering() { ST.with(|s| s.borrow_mut().answering = None); }
+
+/// The message the open composer answers (a reply or forward), if any.
+pub fn answering() -> Option<String> { ST.with(|s| s.borrow().answering.clone()) }
 
 /// The composer's attachments as (name, size as shown, type badge).
 pub fn attachment_rows() -> Vec<(String, String, String)> {

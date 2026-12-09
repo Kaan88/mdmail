@@ -99,8 +99,13 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 
 Mark as read after replying (Bulwark's default); restore from Trash to the original folder and Move
 to Inbox from Archive; Edit as new; archive after replying and file in folder after send; copy to a
-folder in the same account; Empty folder and Run rules on a folder; Favourites and hiding
-unsubscribed folders; search filters and syntax (to, subject, before, `body:`, size, untagged);
+folder in the same account; Empty folder and Run rules on a folder (**these first six done on
+`wave3/mail-actions`, 2026-12-09**: Reading > "Mark as read after replying or forwarding" (on);
+Archive slot is Restore in Trash (back to the folder this device saw the message leave, else
+Inbox) and Move to Inbox in Archive; "Edit as new" on Sent mail (message menu and More);
+Composing > "Archive after replying" and the composer's "File in folder" (after the Undo
+window); "Copy to" lists the message's own account first (adds the folder); "Empty folder…" and
+a "Rules" submenu on a folder's menu); Favourites and hiding unsubscribed folders; search filters and syntax (to, subject, before, `body:`, size, untagged);
 composer shortcuts (Ctrl+S, Ctrl+Shift+Enter, Ctrl+K, `n`); create event from a message; event
 editor fields from 1.21.3 to 1.22.1 (status, meeting link, overlap warning, default length);
 export event as .ics and Files copy/paste/duplicate (code exists, no UI); reply-only addresses;
