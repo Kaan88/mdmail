@@ -794,13 +794,12 @@ const COMPOSING: [Group; 3] = [
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
 ];
-const NOTIFICATIONS: [Group; 7] = [
-    ("Notifications", "", &[crate::notify::DEVICE_KEY]),
-    ("New mail", "", &["emailNotificationsEnabled", "pushNotifyInboxOnly", "emailNotificationSound"]),
-    ("Calendar reminders", "", &["calendarNotificationsEnabled", "calendarNotificationSound"]),
-    ("Sound and previews", "", &[crate::notify::TONE_KEY, crate::notify::PREVIEW_KEY]),
+const NOTIFICATIONS: [Group; 6] = [
     ("Do not disturb", "", &["doNotDisturb"]),
-    ("Taskbar badge", "", &["faviconUnreadBadge", "unreadBadgeAllAccounts"]),
+    ("New mail", "", &["emailNotificationsEnabled", "pushNotifyInboxOnly", "emailNotificationSound", "faviconUnreadBadge", "unreadBadgeAllAccounts"]),
+    ("Calendar notifications", "", &["calendarNotificationsEnabled", "calendarNotificationSound"]),
+    ("Sound", "", &[crate::notify::TONE_KEY]),
+    ("On this computer", "", &[crate::notify::DEVICE_KEY, crate::notify::PREVIEW_KEY]),
     ("In-app notices", "", &["toastDuration"]),
 ];
 const CALENDAR: [Group; 3] = [
@@ -1579,7 +1578,7 @@ impl Settings {
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {
-                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device.", self.bool(crate::notify::DEVICE_KEY, true)));
+                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device. Turning it off also silences their sounds here.", self.bool(crate::notify::DEVICE_KEY, true)));
                     out.push(toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
                         "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\". Notifications may appear on your lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));
