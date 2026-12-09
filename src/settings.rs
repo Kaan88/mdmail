@@ -729,7 +729,7 @@ pub const PAGES: [PageDef; 23] = [
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
     PageDef { id: page::PRIVACY, label: "Privacy & security", group: "accounts", parts: &[all("privacy")], aliases: &[], earlier_names: &["Remote content"] },
     PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general")], aliases: &[], earlier_names: &[] },
-    // always shown: the app is always the desktop app, and every row works on each platform
+    // always shown: the app is always the desktop app, and every row works on each platform. "General" is not an earlier name: the lane-1 test forbids an earlier name equal to a current label.
     PageDef { id: page::DESKTOP, label: "Desktop app", group: "top", parts: &[all("desktop"), all("mailapp")], aliases: &[], earlier_names: &["Default mail app", "Startup", "Link handling"] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
@@ -1522,7 +1522,7 @@ impl Settings {
                 out.push(row("section", "", "Stalwart admin", &format!("Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports.{why}")));
                 out.push(text("password", "admin.key", "Admin API key", &format!("Kept in {}. Leave empty to hide the admin tab.", crate::platform::keystore_name()), &if indexing { String::new() } else { crate::admin::key() }));
             }
-            // General > Default mail app (Bulwark protocol-handler-settings / desktop "Default mail app")
+            // Desktop app > Mail links and files (Bulwark protocol-handler-settings / desktop "Default mail app")
             "mailapp" => {
                 out.push(row("section", "", "Mail links and files", "Open mail and calendar links in mdmail."));
                 let choices = option_override("protocolOpenMode").unwrap_or_default();

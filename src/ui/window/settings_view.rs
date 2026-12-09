@@ -1145,7 +1145,7 @@ impl Shell {
                     self.status = "Calendar link registration is unavailable in this session.".as_warning();
                 }
             }
-            // Composing > Default mail app
+            // Desktop app > Mail links and files
             "mailapp.register" | "mailapp.unregister" => {
                 let r = if key == "mailapp.register" { crate::mailto::register_default() } else { crate::mailto::unregister() };
                 crate::mailto::refresh_default();
