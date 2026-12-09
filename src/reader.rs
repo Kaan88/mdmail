@@ -456,7 +456,7 @@ fn banners(s: &State) -> Vec<RxBannerData> {
         }
         View::Message => {}
     }
-    // first, as in Bulwark: read before the phishing mark and the attachments
+    // above the phishing mark, as in Bulwark (refresh_banners may still put others above it)
     if let Some(b) = sender_check_banner(s) { v.push(b); }
     if crate::ui::actions::links_off_at_open(&s.msg, false) {
         v.push(banner("phish", "rose", "\u{E7BA}", "Phishing",

@@ -399,14 +399,22 @@ pub fn sender_check(t: &Trust, from: &str) -> Option<SenderCheck> {
     let domain = domain_of(from)?;
     let dkim = res.iter().find(|r| r.method == "dkim" && r.result == "pass")
         .and_then(|r| r.prop("header.d")).and_then(|d| domain_of(&format!("@{d}")));
-    let envelope = res.iter().find(|r| r.method == "spf").and_then(|r| r.prop("smtp.mailfrom"));
+    // Stalwart writes the HELO result before the MAIL FROM one: take the first with a mailfrom
+    let envelope = res.iter().filter(|r| r.method == "spf").find_map(|r| r.prop("smtp.mailfrom"));
     let sender = dkim.or_else(|| envelope.and_then(|e| {
         srs_original_domain(e).or_else(|| domain_of(&if e.contains('@') { e.to_string() } else { format!("@{e}") }))
     }));
     let sent_from = sender.filter(|s| *s != domain);
     let aligned = aligned_pass(res, from);
-    let status = if failure(res, aligned) { CheckStatus::Failed } else if aligned { return None } else { CheckStatus::Unverified };
+    let status = if spoofed(res) { CheckStatus::Failed } else if aligned { return None } else { CheckStatus::Unverified };
     Some(SenderCheck { status, domain, sent_from })
+}
+
+/// Bulwark `isAuthenticationSpoofed`: DMARC failed, or SPF failed with no DKIM pass at all.
+/// (Separate from [`failure`], which `trust::forged` uses.)
+fn spoofed(res: &[AuthResult]) -> bool {
+    let has = |m: &str, v: &str| res.iter().any(|r| r.method == m && r.result.eq_ignore_ascii_case(v));
+    has("dmarc", "fail") || (has("spf", "fail") && !has("dkim", "pass"))
 }
 
 /// Bulwark's result words (`email_viewer.authentication.result.*`).
@@ -424,6 +432,8 @@ pub fn check_lines(t: &Trust) -> Vec<String> {
     for (m, name, key) in [("spf", "SPF", "smtp.mailfrom"), ("dkim", "DKIM", "header.d"), ("dmarc", "DMARC", "header.from")] {
         for r in t.results.iter().filter(|r| r.method == m) {
             let extra = r.prop(key).or_else(|| if m == "spf" { r.prop("smtp.helo") } else { None });
+            let name = match (m, r.prop("smtp.mailfrom"), r.prop("smtp.helo")) {
+                ("spf", Some(_), _) => "SPF (MAIL FROM)", ("spf", None, Some(_)) => "SPF (HELO)", _ => name };
             v.push(match extra {
                 Some(e) => format!("{name}: {} \u{00B7} {e}", result_word(&r.result)),
                 None => format!("{name}: {}", result_word(&r.result)),
@@ -453,12 +463,19 @@ mod check_tests {
         assert_eq!(sender_check(&t("mx; iprev=pass"), "a@b.com"), None);
         let c = sender_check(&t("mx; spf=pass smtp.mailfrom=SRS0=h=tt=orig.org=u@fwd.net"), "u@bank.com").unwrap();
         assert_eq!(c.sent_from.as_deref(), Some("orig.org"));
+        // Stalwart: the HELO result first, then MAIL FROM
+        let c = sender_check(&t("mx; spf=pass smtp.helo=mx.fwd.net; spf=pass smtp.mailfrom=SRS0=h=tt=orig.org=u@fwd.net"), "u@bank.com").unwrap();
+        assert_eq!(c.sent_from.as_deref(), Some("orig.org"));
+        let c = sender_check(&t("mx; spf=softfail smtp.mailfrom=bank.com; dkim=none; dmarc=none header.from=bank.com"), "a@bank.com").unwrap();
+        assert_eq!(c.status, CheckStatus::Unverified);
+        let c = sender_check(&t("mx; dkim=fail header.d=bank.com; dkim=pass header.d=list.org; dmarc=none header.from=bank.com"), "a@bank.com").unwrap();
+        assert_eq!(c.status, CheckStatus::Unverified);
     }
 
     #[test]
     fn detail_lines() {
         let l = check_lines(&t("mx; spf=softfail smtp.mailfrom=a@x.net; dkim=pass header.d=x.net; dmarc=fail header.from=bank.com"));
-        assert_eq!(l, vec!["SPF: Soft fail \u{00B7} a@x.net", "DKIM: Pass \u{00B7} x.net", "DMARC: Fail \u{00B7} bank.com"]);
+        assert_eq!(l, vec!["SPF (MAIL FROM): Soft fail \u{00B7} a@x.net", "DKIM: Pass \u{00B7} x.net", "DMARC: Fail \u{00B7} bank.com"]);
     }
 }
 
