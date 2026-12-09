@@ -718,6 +718,26 @@ impl Composer {
 
     /// At an image boundary, printable input starts its own paragraph. The text area's
     /// grapheme navigation and undo handle the image token itself as one character.
+    /// Whether the body is the rich editor with formatting on (templates keep their formatting then).
+    pub(super) fn rich_format_active(&self) -> bool { self.format_allowed() }
+
+    /// Put a template's body in at the caret (replacing the selection): the formatted body into
+    /// the rich editor, its text anywhere else. Returns what was inserted.
+    pub(super) fn insert_template_body(&mut self, template: &serde_json::Value, values: &std::collections::HashMap<String, String>) -> crate::tplflow::Rendered {
+        let rich = self.rich_format_active();
+        let content = crate::tplflow::render(template, values, !rich);
+        if rich && content.html {
+            let blocks = crate::rte::html::import(&content.body);
+            self.format_edit(|e| e.insert_blocks(blocks));
+        } else if rich {
+            let blocks = crate::rte::html::import_text(&content.body);
+            self.format_edit(|e| e.insert_blocks(blocks));
+        } else {
+            self.body_dirty |= self.insert_body_text(&content.body);
+        }
+        content
+    }
+
     pub fn insert_body_text(&mut self, text: &str) -> bool {
         if self.rich_body.is_some() { return self.replace_preview(self.body.selection(), text); }
         if self.reject_partial_link_edit(self.body.selection()) { return false; }
@@ -3202,6 +3222,63 @@ mod tests {
         c.sync_body();
         assert!(!c.quote.as_ref().unwrap().open);
         assert_eq!(compose::outgoing(&c.saved_form()).text.matches("Updated quote").count(), 1);
+    }
+
+    fn formatted_draft_composer() -> Composer {
+        use crate::rte::{html, model::Doc};
+        let doc = Doc { blocks: html::import("<h2>Draft</h2><p>Body <em>end</em></p>") };
+        let draft = serde_json::json!({"id": "d", "keywords": {"$draft": true},
+            "htmlBody": [{"partId": "h", "type": "text/html"}], "bodyValues": {"h": {"value": html::export(&doc)}}});
+        let (opening, _) = compose::start_draft(&draft);
+        let c = Composer::new_with_editor("Draft", "", &opening, true);
+        assert!(c.rich_body_active());
+        c
+    }
+
+    #[test]
+    fn template_insert_keeps_formatting_in_the_rich_editor_and_text_in_plain_mode() {
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        compose::reset();
+        let t = json!({"subject": "", "isHTML": true, "body": "<p>Hi <strong>{{name}}</strong></p><ul><li>one</li></ul>"});
+        let values: std::collections::HashMap<String, String> = [("name".to_string(), "A<b>".to_string())].into();
+        let mut c = formatted_draft_composer();
+        c.rich_body.as_mut().unwrap().select(0..0);
+        let r = c.insert_template_body(&t, &values);
+        assert!(r.html);
+        c.sync_body();
+        let html = crate::rte::to_html();
+        assert!(html.contains("<strong>A&lt;b&gt;</strong>") && html.contains("<ul") && html.contains("<li") && html.contains("<em>end</em>"), "{html}");
+        // a text template goes in as paragraphs, not markup
+        let mut c = formatted_draft_composer();
+        c.rich_body.as_mut().unwrap().select(0..0);
+        c.insert_template_body(&json!({"subject": "", "isHTML": false, "body": "a <b> line"}), &Default::default());
+        c.sync_body();
+        assert!(crate::rte::to_text().contains("a <b> line"));
+        // plain-text mode: the text of the template
+        crate::settings::set_pref("plainTextMode", json!(true));
+        let r = c.insert_template_body(&t, &values);
+        assert!(!r.html && !r.body.contains("<strong") && !r.body.contains("<li") && r.body.contains("Hi A<b>"), "{}", r.body);
+    }
+
+    #[test]
+    fn composer_quick_save_stores_html_when_the_draft_is_rich() {
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        compose::reset();
+        let mut c = formatted_draft_composer();
+        c.sync_body();
+        assert!(c.rich_format_active());
+        let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
+        assert!(f.html && f.body.contains("<h2") && f.body.contains("<em>end</em>"), "{}", f.body);
+        crate::settings::set_pref("plainTextMode", json!(true));
+        assert!(!c.rich_format_active());
+        let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
+        assert!(!f.html && !f.body.contains('<'));
     }
 
     #[test]

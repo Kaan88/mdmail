@@ -1396,9 +1396,9 @@ impl Shell {
             }
             DialogAction::Insert(template, values) => {
                 k.dialog = None;
-                let content = crate::tplflow::render(&template, &values, true);
-                let fields = crate::tplflow::applied(&template, &content, k.input(Fld::Subject).trim().is_empty());
-                k.body_dirty |= k.insert_body_text(&content.body);
+                let subject_empty = k.input(Fld::Subject).trim().is_empty();
+                let content = k.insert_template_body(&template, &values);
+                let fields = crate::tplflow::applied(&template, &content, subject_empty);
                 k.track_quote();
                 k.note.clear();
                 if let Some(subject) = fields.subject { k.set_text(Fld::Subject, &subject); }
@@ -1422,7 +1422,7 @@ impl Shell {
     fn save_composer_template(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
-        let (fields, dropped) = crate::tplflow::draft_fields(true, k.input(Fld::Subject), name);
+        let (fields, dropped) = crate::tplflow::draft_fields(!k.rich_format_active(), k.input(Fld::Subject), name);
         let preview = crate::templates::build(None, &fields, "1970-01-01T00:00:00.000Z", || "demo-template".into());
         let entry = match preview {
             Ok(entry) => entry,
