@@ -95,13 +95,32 @@ pub fn fill_values(t: &Value, sender_name: &str) -> (Vec<String>, HashMap<String
 pub fn draft_fields(plain: bool, subject: &str, name: &str) -> (templates::Fields, bool) {
     let html = !plain;
     let mut d = rte::doc();
-    // the quoted original of a reply is not part of what the user wrote; a forward's original is
-    d.blocks.retain(|b| !matches!(b.kind, rte::model::Kind::Quoted { cite: true, .. }));
+    // the quoted original a reply or forward carries is not part of what the user wrote, nor is
+    // the line that introduces it ("On ... wrote:", the forward's header block), as when saving
+    // from the reader (`message_fields`; Bulwark lib/template-from-email.ts)
+    strip_quote_blocks(&mut d.blocks);
     let before = d.blocks.len();
     d.blocks.retain(|b| !matches!(&b.kind, rte::model::Kind::Image(i) if i.cid.is_some()));
     let dropped = d.blocks.len() != before;
     let body = if html { rte::html::export(&d) } else { rte::html::to_text(&d) };
     (templates::Fields { name: name.to_string(), subject: subject.to_string(), body, html, ..Default::default() }, dropped)
+}
+
+/// Takes the quoted originals out of a composer document, each with the paragraphs right above it
+/// that only introduce it (attribution, forward line, From/Date/Subject header lines).
+fn strip_quote_blocks(blocks: &mut Vec<rte::model::Block>) {
+    let intro = |b: &rte::model::Block| matches!(b.kind, rte::model::Kind::Para) && !b.is_empty()
+        && b.text().lines().filter(|l| !l.trim().is_empty())
+            .all(|l| attribution(l) || forward_line(l) || header_line(l));
+    let mut keep = vec![true; blocks.len()];
+    for (i, b) in blocks.iter().enumerate() {
+        if !matches!(b.kind, rte::model::Kind::Quoted { .. }) { continue; }
+        keep[i] = false;
+        let mut j = i;
+        while j > 0 && keep[j - 1] && intro(&blocks[j - 1]) { j -= 1; keep[j] = false; }
+    }
+    let mut k = keep.into_iter();
+    blocks.retain(|_| k.next().unwrap_or(true));
 }
 
 const MAX_ATTRIBUTION: usize = 500;

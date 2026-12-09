@@ -3635,13 +3635,16 @@ mod tests {
     }
 
     #[test]
-    fn quick_save_drops_a_reply_quote_but_keeps_a_forwarded_original() {
+    fn quick_save_drops_the_quoted_original_and_its_intro() {
         use crate::rte::{self, model::{Block, Doc, Kind}};
         let q = |cite| Block::new(Kind::Quoted { html: "<p>Orig</p>".into(), text: "Orig".into(), open: false, cite });
-        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(true)] });
-        assert!(!crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
-        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(false)] });
-        assert!(crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), Block::para("On Mon, 1 Dec 2026, Ann wrote:"), q(true)] });
+        let body = crate::tplflow::draft_fields(false, "S", "n").0.body;
+        assert!(body.contains("Mine") && !body.contains("Orig") && !body.contains("wrote"), "{body}");
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), Block::para("---------- Forwarded message ----------"),
+            Block::para("From: Ann <ann@x.test>\nDate: Mon\nSubject: Plan"), q(false)] });
+        let body = crate::tplflow::draft_fields(true, "S", "n").0.body;
+        assert_eq!(body.trim(), "Mine");
     }
 
     #[test]

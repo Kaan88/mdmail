@@ -39,8 +39,11 @@ pub fn scope(login: &str, account: &str) -> String { format!("{login}\u{1f}{acco
 pub fn remember(scope: &str, messages: &[(String, Map<String, Value>)], roles: &dyn Fn(&str) -> String) {
     let mut fresh: Vec<(String, String)> = Vec::new();
     for (id, folders) in messages {
-        let Some(from) = folders.iter().filter(|(_, on)| **on == Value::Bool(true)).map(|(f, _)| f)
-            .find(|f| !matches!(roles(f).as_str(), "trash" | "junk")) else { continue };
+        // the Inbox when it is one of them, else the first by id (the same answer every time)
+        let mut kept: Vec<&String> = folders.iter().filter(|(_, on)| **on == Value::Bool(true)).map(|(f, _)| f)
+            .filter(|f| !matches!(roles(f).as_str(), "trash" | "junk")).collect();
+        kept.sort_by_key(|f| (roles(f) != "inbox", f.as_str()));
+        let Some(from) = kept.first().copied() else { continue };
         fresh.push((key(scope, id), from.clone()));
     }
     if fresh.is_empty() { return; }
@@ -92,6 +95,11 @@ mod tests {
         assert_eq!(origin("s", "m1").as_deref(), Some("work"));
         assert_eq!(origin("s", "m2").as_deref(), Some("news"));
         assert_eq!(origin("s", "m3"), None, "nothing but Spam to go back to");
+        // in several folders: the Inbox first, else the same one each time
+        remember("s", &[("m4".into(), boxes(json!({"a": true, "i": true, "z": true}))),
+            ("m5".into(), boxes(json!({"z": true, "b": true})))], &roles);
+        assert_eq!(origin("s", "m4").as_deref(), Some("i"));
+        assert_eq!(origin("s", "m5").as_deref(), Some("b"));
         let all = |_: &str| true;
         let inbox = Some("i".to_string());
         assert_eq!(target("s", "m1", &all, inbox.clone()).as_deref(), Some("work"));

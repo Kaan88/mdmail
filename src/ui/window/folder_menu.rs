@@ -307,7 +307,10 @@ impl Shell {
                 v.push(Item::new(f(FCmd::Pin(id.clone())), if mail::is_pinned(id) { "Remove from Favourites" } else { "Add to Favourites" }).icon(icons::STAR).into());
                 // Rules: run a saved rule over the mail already here (Bulwark FolderRulesSubMenu;
                 // not for folders that get no incoming mail, nor without Sieve)
-                if self.can_run_rules() && !matches!(role.as_str(), "sent" | "drafts" | "scheduled" | "trash" | "junk") {
+                // nor for a shared account's folder: the rules and the scan are the login's own
+                // account's (`filters_x::scan_folder` reads `c.account`)
+                let shared = crate::shared_mail::is_shared(id);
+                if self.can_run_rules() && !shared && !matches!(role.as_str(), "sent" | "drafts" | "scheduled" | "trash" | "junk") {
                     lazy = Some(v.len());
                     v.push(Item::new(f(FCmd::Rules(id.clone())), "R&ules").icon(icons::TAG).into());
                 }
@@ -337,8 +340,10 @@ impl Shell {
                     let label = if role == "trash" { "&Empty Trash\u{2026}" } else { "&Empty Spam\u{2026}" };
                     v.push(Item::new(f(FCmd::Empty(id.clone())), label).icon(icons::DELETE).sep().enabled(total > 0).danger());
                 }
-                // any other folder of the user's own: "Empty folder…" (Bulwark mail_p2_folders)
-                if !system && role != "scheduled" {
+                // any other folder of the user's own: "Empty folder…" (Bulwark mail_p2_folders);
+                // not a shared account's, whose messages the login's own account would be asked
+                // for and moved in (`empty_mailbox_snapshot`, `move_to` use `c.account`)
+                if !system && !shared && role != "scheduled" {
                     let can = m["myRights"]["mayRemoveItems"] != false;
                     v.push(Item::new(f(FCmd::Empty(id.clone())), "Empty folder\u{2026}").icon(icons::DELETE).sep().enabled(total > 0 && can).danger());
                 }

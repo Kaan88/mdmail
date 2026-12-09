@@ -606,6 +606,15 @@ impl Shell {
             if let Some(owner) = owner {
                 let key = draft_origin_key(&owner, id);
                 compose::assistant_origins(crate::assistant::draft_origins::cached(&key));
+                // a reply reopened from Drafts: the message it answers, found by its In-Reply-To
+                // in the draft's account, so sending it marks, archives or files that message
+                if let Some(irt) = compose::unresolved_reply() {
+                    std::thread::spawn(move || {
+                        if let Ok(Some(original)) = owner.answered_original(&irt) {
+                            post::hop(move |_, _| compose::restore_answering(&irt, original));
+                        }
+                    });
+                }
             }
         }
         self.open_composer(cx, "Draft", "", o, true);
