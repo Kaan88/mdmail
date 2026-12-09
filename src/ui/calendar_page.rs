@@ -165,6 +165,8 @@ pub enum Act {
     /// Several, in order.
     Seq(Vec<Act>),
     NewTask(String),
+    /// Make a subtask of a task (its id) with this title.
+    NewSubtask(String, String),
     /// A task's calendar list id was picked (Tasks view's New task).
     NewTaskButton,
     /// Answer an invitation: the occurrence, the participationStatus, and the note to the
@@ -915,6 +917,7 @@ impl Page {
             let mut tp = TaskPanel::new(&item, lists, self.today, self.first_dow);
             if let Some(s) = scroll { tp.set_scroll(s); }
             tp.set_locked(locked);
+            tp.set_parents(crate::cal_extra::parent_choices(&self.tasks, &id));
             if let Some(draft) = self.task_notes.borrow().drafts.get(&id) {
                 tp.set_notes(&draft.text);
                 if draft.failed { tp.notes_failed(&draft.acknowledged.1); }
@@ -960,6 +963,7 @@ impl Page {
                 Act::Redraw
             }
             TAct::Patch(id, m) => Act::TaskPatch(id, m),
+            TAct::NewSubtask(id, title) => Act::NewSubtask(id, title),
         }
     }
 
@@ -2932,8 +2936,11 @@ impl Page {
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
         let tone_of = |t: &TaskItem| if t.finished { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
+        // a subtask is listed right under its parent (Bulwark nestTasks), so in its top task's group
+        let mut root = 0;
+        let sections: Vec<usize> = self.tasks.iter().map(|t| { if t.depth == 0 { root = tone_of(t); } root }).collect();
         let titles = ["Overdue", "Today", "Later", "Done"];
-        let groups = (0..titles.len()).filter(|&i| self.tasks.iter().any(|t| tone_of(t) == i)).count();
+        let groups = (0..titles.len()).filter(|&i| sections.contains(&i)).count();
         self.scroll_area = list;
         self.scroll_height = groups as f32 * 32.0 + self.tasks.len() as f32 * 46.0;
         self.scroll = self.scroll.clamp(0.0, (self.scroll_height - list.h).max(0.0));
@@ -2941,7 +2948,7 @@ impl Page {
         let clip = p.clip(list);
         let mut any = false;
         for (s, title) in titles.iter().enumerate() {
-            let items: Vec<TaskItem> = self.tasks.iter().filter(|t| tone_of(t) == s).cloned().collect();
+            let items: Vec<TaskItem> = self.tasks.iter().zip(&sections).filter(|(_, g)| **g == s).map(|(t, _)| t.clone()).collect();
             if items.is_empty() { continue; }
             any = true;
             let h = Rect::new(list.x + 16.0, y, list.w - 32.0, 32.0);
@@ -2953,10 +2960,12 @@ impl Page {
                 if row.bottom() < list.y || row.y > list.bottom() { continue; }
                 let hit = Hit::TaskRow(t.id.clone());
                 kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
-                let rad = Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0);
+                // a subtask starts further in, one step per level, up to four (Bulwark DEPTH_INDENT)
+                let indent = t.depth.clamp(0, 4) as f32 * 24.0;
+                let rad = Rect::new(row.x + 12.0 + indent, row.cy() - 8.0, 16.0, 16.0);
                 let edge = if t.done { pal.accent } else { mix(pal.line, pal.text, 0.35) };
                 if t.done { p.rbox(rad, tk::RADIUS_POPUP, pal.accent); p.icon(icons::CHECK, 11.0, rad.cx(), rad.cy(), pal.on_accent); } else { p.frame(rad, tk::RADIUS_POPUP, pal.field, edge); }
-                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0, row.h)));
+                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0 + indent, row.h)));
                 let tx = rad.right() + 12.0;
                 let mut right = row.right() - 12.0;
                 if !t.due.is_empty() {

@@ -137,6 +137,8 @@ enum Op {
     /// Reopen occurrence (recurrence id) of a repeating task: the Undo of its tick.
     TaskReopen(String, String),
     NewTask(String, String),
+    /// A subtask of a task (its id), with this title, in the task's list.
+    NewSubtask(String, String),
     /// Changes to a task: its id and the update.
     TaskPatch(String, serde_json::Map<String, Value>),
     /// An answer to an invitation: the event, the user's participant id, the status, the note.
@@ -817,7 +819,7 @@ impl Shell {
                 let said = if self.cal_tells_guests(&id) { "Event changed. Guests are told." } else { "Event changed." };
                 self.cal_write(Op::Resize { id, start, end, scope }, said.into())
             }
-            Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewTaskButton
+            Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewSubtask(..) | Act::NewTaskButton
                 if !self.cal.page.as_ref().is_some_and(|p| p.tasks_enabled) => {}
             Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),
             Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(Op::TaskPatch(id, patch), String::new()),
@@ -827,6 +829,8 @@ impl Shell {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
                 match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(Op::NewTask(t, d), "Task added.".into()), None => {} }
             }
+            // the panel of a task in a read-only list offers no Add subtask
+            Act::NewSubtask(id, title) => self.cal_write(Op::NewSubtask(id, title), "Subtask added.".into()),
             Act::NewTaskButton => {
                 self.focus.focus(Fid::Calendar);
                 if let Some(pending) = self.cal.page.as_mut().map(Page::begin_task) { self.cal_act(cx, pending); }
@@ -995,7 +999,7 @@ impl Shell {
         // only the editor's own save closes the editor (an answer, a colour or a move landing
         // while it is open leaves it alone)
         let save = matches!(op, Op::Save(..));
-        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::Rsvp { .. } | Op::EventPatch(..) = op {
+        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::EventPatch(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
         let me = self.cal_me();
@@ -1133,6 +1137,11 @@ impl Shell {
                 let list = calendar::default_task_list(cals, subs).ok_or("There is no calendar to put the task in.")?;
                 let t = calendar::new_task(&title, &due).ok_or("The task has no title.")?;
                 let _ = today;
+                calendar::create_in(c, &list, t)
+            }
+            Op::NewSubtask(id, title) => {
+                let parent = find(&id).ok_or("That task is gone.")?;
+                let (list, t) = cal_extra::new_subtask(&parent, &title).ok_or("The subtask has no title.")?;
                 calendar::create_in(c, &list, t)
             }
             Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
@@ -1573,6 +1582,15 @@ impl Shell {
             Op::NewTask(title, due) => {
                 let list = calendar::default_task_list(&self.cal.cals, &self.cal.subs).ok_or("There is no calendar to put the task in.")?;
                 let mut t = calendar::new_task(&title, &due).ok_or("The task has no title.")?;
+                self.cal.demo_seq += 1;
+                t["id"] = json!(format!("demo-task-{}", self.cal.demo_seq));
+                t["calendarIds"] = json!({ list: true });
+                Arc::make_mut(&mut self.cal.events).push(t);
+                Ok(0)
+            }
+            Op::NewSubtask(id, title) => {
+                let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
+                let (list, mut t) = cal_extra::new_subtask(&self.cal.events[at], &title).ok_or("The subtask has no title.")?;
                 self.cal.demo_seq += 1;
                 t["id"] = json!(format!("demo-task-{}", self.cal.demo_seq));
                 t["calendarIds"] = json!({ list: true });

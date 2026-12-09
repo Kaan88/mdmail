@@ -431,6 +431,10 @@ pub struct TaskItem {
     /// What the panel edits.
     pub form: TaskForm,
     pub repeat_text: String,
+    /// 0 for a task at the top level, 1 for its subtasks and so on (Bulwark nestTasks, #1048).
+    pub depth: i32,
+    /// The title of the task it is listed under (depth > 0).
+    pub parent_title: String,
 }
 
 /// The Tasks view: the tasks of `events` outside `hidden` calendars that `filter` (see
@@ -458,9 +462,10 @@ pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::H
             list: cals.iter().find(|c| c["id"] == cal.as_str()).and_then(|c| c["name"].as_str()).unwrap_or("").into(),
             color: calendar::color_for(cals, &cal),
             form: task_form(Some(master)), repeat_text: task_repeat_text(master),
+            depth: 0, parent_title: String::new(),
         }
     }).collect();
-    (rows, counts)
+    (nest_tasks(rows), counts)
 }
 
 /// A date at the end of a quick task's title (Bulwark parseTaskDue): "today", "tomorrow", a
@@ -549,6 +554,97 @@ pub struct TaskForm {
     pub steps: Vec<(String, bool)>,
     /// The task list (calendar id, namespaced).
     pub list: String,
+    /// The task's uid, and the uid of the task it is a subtask of (empty: none), from its
+    /// `relatedTo` (Bulwark task-subtasks.ts).
+    pub uid: String,
+    pub parent: String,
+    /// The `relatedTo` as read: a new parent replaces only the parent link, other apps' links stay.
+    pub related: Value,
+}
+
+/// The uid of a task's parent task (Bulwark taskParentUid, #1048): a relation marked `parent`,
+/// or a bare one (RFC 5545 RELATED-TO defaults to PARENT; tasks.org writes it so).
+pub fn task_parent_uid(t: &Value) -> String {
+    let own = t["uid"].as_str().unwrap_or("");
+    t["relatedTo"].as_object().and_then(|m| m.iter().find(|(uid, r)| {
+        if uid.is_empty() || uid.as_str() == own { return false; }
+        let kinds: Vec<&String> = r["relation"].as_object().map(|k| k.iter().filter(|(_, on)| **on == true).map(|(k, _)| k).collect()).unwrap_or_default();
+        kinds.is_empty() || kinds.iter().any(|k| k.as_str() == "parent")
+    }).map(|(uid, _)| uid.clone())).unwrap_or_default()
+}
+
+/// The `relatedTo` of a task whose parent becomes `parent` (empty: none): the old parent link
+/// goes, other links stay (Bulwark subtaskRelatedTo for the new one). Null when nothing is left.
+pub fn related_with_parent(related: &Value, old_parent: &str, parent: &str) -> Value {
+    let mut m = related.as_object().cloned().unwrap_or_default();
+    if !old_parent.is_empty() { m.remove(old_parent); }
+    if !parent.is_empty() { m.insert(parent.into(), json!({"@type": "Relation", "relation": {"parent": true}})); }
+    if m.is_empty() { Value::Null } else { Value::Object(m) }
+}
+
+// A uid names a task within one account (Bulwark familyKey).
+fn family_key(list: &str, uid: &str) -> (Option<String>, String) { (calendar::split_ns(list).0, uid.to_string()) }
+
+/// The rows with each subtask right under its parent, siblings in the order they had (Bulwark
+/// nestTasks): a subtask whose parent is not listed (filtered out, deleted, another account), or
+/// one in a loop of parents, is at the top level.
+pub fn nest_tasks(rows: Vec<TaskItem>) -> Vec<TaskItem> {
+    use std::collections::HashMap;
+    let mut by_uid: HashMap<(Option<String>, String), usize> = HashMap::new();
+    for (i, t) in rows.iter().enumerate() { if !t.form.uid.is_empty() { by_uid.entry(family_key(&t.form.list, &t.form.uid)).or_insert(i); } }
+    let mut parent_of: Vec<Option<usize>> = rows.iter().enumerate().map(|(i, t)| {
+        if t.form.parent.is_empty() { return None; }
+        by_uid.get(&family_key(&t.form.list, &t.form.parent)).copied().filter(|p| *p != i)
+    }).collect();
+    let in_loop = |parent_of: &Vec<Option<usize>>, i: usize| {
+        let mut seen = vec![i];
+        let mut up = parent_of[i];
+        while let Some(u) = up { if seen.contains(&u) { return true; } seen.push(u); up = parent_of[u]; }
+        false
+    };
+    let looped: Vec<usize> = (0..rows.len()).filter(|&i| parent_of[i].is_some() && in_loop(&parent_of, i)).collect();
+    for i in looped { parent_of[i] = None; }
+    let mut children: Vec<Vec<usize>> = vec![vec![]; rows.len()];
+    for (i, p) in parent_of.iter().enumerate() { if let Some(p) = p { children[*p].push(i); } }
+    let mut order: Vec<(usize, i32, Option<usize>)> = Vec::with_capacity(rows.len());
+    let mut done = vec![false; rows.len()];
+    fn visit(i: usize, depth: i32, parent: Option<usize>, children: &[Vec<usize>], done: &mut [bool], order: &mut Vec<(usize, i32, Option<usize>)>) {
+        if done[i] { return; }
+        done[i] = true;
+        order.push((i, depth, parent));
+        for &c in &children[i] { visit(c, depth + 1, Some(i), children, done, order); }
+    }
+    for i in 0..rows.len() { if parent_of[i].is_none() { visit(i, 0, None, &children, &mut done, &mut order); } }
+    let titles: Vec<String> = rows.iter().map(|t| t.title.clone()).collect();
+    let mut slots: Vec<Option<TaskItem>> = rows.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|(i, depth, parent)| {
+        let mut t = slots[i].take()?;
+        t.depth = depth;
+        t.parent_title = parent.map(|p| titles[p].clone()).unwrap_or_default();
+        Some(t)
+    }).collect()
+}
+
+/// The tasks task `id` can be made a subtask of (uid, title): those in its own list, not itself
+/// and not one of its own subtasks (no loop of parents).
+pub fn parent_choices(items: &[TaskItem], id: &str) -> Vec<(String, String)> {
+    let Some(me) = items.iter().find(|t| t.id == id) else { return vec![] };
+    let mut below: Vec<String> = vec![me.form.uid.clone()];
+    loop {
+        let more: Vec<String> = items.iter().filter(|t| t.form.list == me.form.list && below.contains(&t.form.parent) && !below.contains(&t.form.uid)).map(|t| t.form.uid.clone()).collect();
+        if more.is_empty() { break; }
+        below.extend(more);
+    }
+    items.iter().filter(|t| t.form.list == me.form.list && !t.form.uid.is_empty() && !below.contains(&t.form.uid)).map(|t| (t.form.uid.clone(), t.title.clone())).collect()
+}
+
+/// A new subtask of `parent` (Bulwark task-modal with parentTask): titled `title`, in its parent's
+/// list, linked by `relatedTo`. Returns the list and the task.
+pub fn new_subtask(parent: &Value, title: &str) -> Option<(String, Value)> {
+    let uid = parent["uid"].as_str().filter(|u| !u.is_empty())?;
+    let mut t = calendar::new_task(title, "")?;
+    t["relatedTo"] = related_with_parent(&Value::Null, "", uid);
+    Some((calendar::first_calendar(parent), t))
 }
 
 /// The steps a task carries (`checklist`: title and done each).
@@ -589,6 +685,9 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
         due_raw: t["due"].as_str().unwrap_or("").into(),
         steps: task_steps(t),
         list: calendar::first_calendar(t),
+        uid: t["uid"].as_str().unwrap_or("").into(),
+        parent: task_parent_uid(t),
+        related: t["relatedTo"].as_object().filter(|m| !m.is_empty()).map_or(Value::Null, |m| Value::Object(m.clone())),
     }
 }
 
@@ -609,6 +708,7 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
         b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
     }
     if new.list != old.list && !new.list.is_empty() { b.insert("calendarIds".into(), json!({ new.list.clone(): true })); }
+    if new.parent != old.parent && new.parent != old.uid { b.insert("relatedTo".into(), related_with_parent(&old.related, &old.parent, &new.parent)); }
     // a custom rule made or changed in the dialog (Bulwark task-modal: recurrenceRules = [customRule])
     // (a series repeats from its due date or start: without either nothing is written, Bulwark task-modal)
     if let (5, Some(r), false) = (new.repeat, new.rule.as_ref(), new.due_date.trim().is_empty() && old.start.is_empty()) {
@@ -2269,5 +2369,104 @@ mod tests {
         assert!(hits.iter().any(|(p, m)| p.name == "Annual team" && m.len() == 2));
         assert!(people_matching("ann", &["ann@x.org".into()], 8).iter().all(|(p, _)| p.email != "ann@x.org"));
         set_people(vec![]);
+    }
+
+    fn sub_task(id: &str, title: &str, due: Option<&str>, parent: Option<&str>) -> Value {
+        let mut t = json!({"@type": "Task", "id": id, "uid": format!("uid-{id}"), "title": title, "progress": "needs-action", "calendarIds": {"a~c1": true}});
+        if let Some(d) = due { t["due"] = json!(d); t["showWithoutTime"] = json!(true); }
+        if let Some(p) = parent { t["relatedTo"] = json!({ format!("uid-{p}"): {"@type": "Relation", "relation": {"parent": true}} }); }
+        t
+    }
+
+    fn sub_rows(events: &[Value]) -> Vec<TaskItem> {
+        tasks_view(events, &[], &Default::default(), 0, None, NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), &crate::cal_fmt::DateFmt::default()).0
+    }
+
+    fn listed(events: &[Value]) -> Vec<(String, i32)> { sub_rows(events).into_iter().map(|t| (t.id, t.depth)).collect() }
+
+    #[test]
+    fn subtasks_list_under_their_parent() {
+        // due first, so the sort puts it above its parent (Bulwark task-subtasks.test)
+        let ev = [sub_task("c", "Book the van", Some("2026-11-20T00:00:00"), Some("p")), sub_task("o", "Call the bank", Some("2026-11-25T00:00:00"), None), sub_task("p", "Move house", None, None),
+            sub_task("g", "Find a van firm", None, Some("c"))];
+        assert_eq!(listed(&ev), vec![("o".into(), 0), ("p".into(), 0), ("c".into(), 1), ("g".into(), 2)]);
+        assert_eq!(sub_rows(&ev)[2].parent_title, "Move house");
+        // a parent filtered out or deleted: the subtask is at the top level
+        assert_eq!(listed(&ev[..2]), vec![("c".into(), 0), ("o".into(), 0)]);
+        // a bare relation is a parent (RFC 5545); a sibling relation is not
+        let mut bare = sub_task("c", "x", None, None);
+        bare["relatedTo"] = json!({"uid-p": {"@type": "Relation"}});
+        assert_eq!(task_parent_uid(&bare), "uid-p");
+        bare["relatedTo"] = json!({"uid-p": {"@type": "Relation", "relation": {"sibling": true}}});
+        assert_eq!(task_parent_uid(&bare), "");
+        // another account's uid is another task
+        let mut far = sub_task("c", "x", None, Some("p"));
+        far["calendarIds"] = json!({"b~c1": true});
+        assert_eq!(listed(&[far, sub_task("p", "y", None, None)]).iter().map(|r| r.1).collect::<Vec<_>>(), vec![0, 0]);
+    }
+
+    #[test]
+    fn a_loop_of_parents_lists_at_the_top_level() {
+        let ev = [sub_task("a", "A", None, Some("b")), sub_task("b", "B", None, Some("a")), sub_task("s", "S", None, Some("s"))];
+        assert_eq!(listed(&ev), vec![("a".into(), 0), ("b".into(), 0), ("s".into(), 0)]);
+    }
+
+    #[test]
+    fn parent_choices_keep_to_the_list_and_never_loop() {
+        let mut other = sub_task("x", "Elsewhere", None, None);
+        other["calendarIds"] = json!({"a~c2": true});
+        let ev = [sub_task("p", "Parent", None, None), sub_task("c", "Child", None, Some("p")), sub_task("g", "Grandchild", None, Some("c")), sub_task("q", "Other", None, None), other];
+        let rows = sub_rows(&ev);
+        let uids = |id: &str| { let mut v: Vec<String> = parent_choices(&rows, id).into_iter().map(|c| c.0).collect(); v.sort(); v };
+        // not itself, not its subtasks (nor theirs), not another list
+        assert_eq!(uids("p"), vec!["uid-q"]);
+        assert_eq!(uids("c"), vec!["uid-p", "uid-q"]);
+        assert_eq!(uids("g"), vec!["uid-c", "uid-p", "uid-q"]);
+    }
+
+    #[test]
+    fn subtask_link_round_trips_through_the_editor() {
+        let mut t = sub_task("c", "Child", None, Some("p"));
+        t["relatedTo"]["uid-other"] = json!({"@type": "Relation", "relation": {"sibling": true}});
+        let old = task_form(Some(&t));
+        assert_eq!((old.uid.as_str(), old.parent.as_str()), ("uid-c", "uid-p"));
+        // an untouched link is not written
+        assert!(!task_patch(&old, &old.clone(), "UTC").contains_key("relatedTo"));
+        // a new parent replaces the old link; other apps' links stay
+        let new = TaskForm { parent: "uid-q".into(), ..old.clone() };
+        let p = task_patch(&old, &new, "UTC");
+        assert_eq!(p["relatedTo"], json!({"uid-q": {"@type": "Relation", "relation": {"parent": true}}, "uid-other": {"@type": "Relation", "relation": {"sibling": true}}}));
+        let mut after = t.clone();
+        after["relatedTo"] = p["relatedTo"].clone();
+        assert_eq!(task_form(Some(&after)).parent, "uid-q");
+        // cleared: only the other link is left; with none left, null
+        let none = TaskForm { parent: String::new(), ..old.clone() };
+        assert_eq!(task_patch(&old, &none, "UTC")["relatedTo"], json!({"uid-other": {"@type": "Relation", "relation": {"sibling": true}}}));
+        let plain = task_form(Some(&sub_task("c", "Child", None, Some("p"))));
+        assert_eq!(task_patch(&plain, &TaskForm { parent: String::new(), ..plain.clone() }, "UTC")["relatedTo"], Value::Null);
+        // never its own parent
+        assert!(!task_patch(&old, &TaskForm { parent: "uid-c".into(), ..old.clone() }, "UTC").contains_key("relatedTo"));
+    }
+
+    #[test]
+    fn a_new_subtask_goes_in_its_parents_list_linked_to_it() {
+        let (list, t) = new_subtask(&sub_task("p", "Move house", None, None), " Book the van ").unwrap();
+        assert_eq!(list, "a~c1");
+        assert_eq!(t["title"], "Book the van");
+        assert_eq!(t["relatedTo"], json!({"uid-p": {"@type": "Relation", "relation": {"parent": true}}}));
+        assert_eq!(task_parent_uid(&t), "uid-p");
+        assert!(new_subtask(&sub_task("p", "x", None, None), "  ").is_none());
+    }
+
+    #[test]
+    fn completing_or_deleting_a_parent_leaves_its_subtasks() {
+        // Bulwark: a tick changes only that task; a deleted parent's subtasks list at the top level
+        let ev = vec![sub_task("p", "Parent", None, None), sub_task("c", "Child", None, Some("p"))];
+        let patch = series_progress_patch(&ev[0], Map::from_iter([("progress".into(), json!("completed"))]));
+        assert_eq!(patch.keys().collect::<Vec<_>>(), vec!["progress"]);
+        let mut done = ev.clone();
+        done[0]["progress"] = json!("completed");
+        assert!(sub_rows(&done).iter().find(|t| t.id == "c").is_some_and(|t| !t.done && t.depth == 1));
+        assert_eq!(listed(&ev[1..]), vec![("c".into(), 0)]);
     }
 }
