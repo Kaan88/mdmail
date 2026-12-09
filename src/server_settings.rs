@@ -106,6 +106,11 @@ pub struct Cache {
     pub filters_loaded: bool,
     pub filter_state: String,
     pub rule_editor: Option<crate::rule_settings::Editor>,
+    /// Stalwart's server-side mail rules (`x:MailRule`, read-only; src/server_rules.rs).
+    pub srules: Vec<crate::server_rules::Rule>,
+    /// 0 loading, 1 ready, 2 forbidden, 3 unavailable, 4 the load failed.
+    pub srules_state: u8,
+    pub srules_oauth: bool,
     pub sieve_ext: Vec<String>,
     pub calendars: Vec<Value>,
     pub books: Vec<Value>,
@@ -565,6 +570,8 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.filter_state.clear();
     k.rule_editor = None;
     k.rules.clear();
+    k.srules.clear();
+    k.srules_state = 0;
     k.scripts.clear();
     k.script_text.clear();
     k.rules_locked = false;
@@ -649,6 +656,45 @@ fn load_masked(c: &Client, cache: &Shared) {
             // "not supported" shows too, with its reason (never a silent hide)
             k.masked_shown = true;
         }
+    }
+}
+
+/// Filters' read-only Server rules (Stalwart's `x:MailRule`): on an account or server without
+/// them the section says why. Folder ids are shown by name.
+fn load_server_rules(c: &Client, cache: &Shared, key: &str) {
+    let oauth = c.tokens().is_some_and(|t| crate::oauth::lacks_requested_scope(&t));
+    // no capability: say so without reading the folders for names
+    if crate::masked::context(c).is_none() {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.account == key { (k.srules_oauth, k.srules_state) = (oauth, 3); k.srules.clear(); }
+        return;
+    }
+    let names: std::collections::HashMap<String, String> = c.mailboxes().unwrap_or_default().iter()
+        .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["name"].as_str()?.to_string()))).collect();
+    let folder = |id: &str| names.get(id).cloned().unwrap_or_else(|| "a folder".into());
+    let r = crate::server_rules::list(c, &folder);
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if k.account != key { return; }
+    k.srules_oauth = oauth;
+    match r {
+        None => { k.srules.clear(); k.srules_state = 3; }
+        Some(Ok(l)) => { k.srules = l; k.srules_state = 1; }
+        Some(Err(e)) => { k.srules.clear(); k.srules_state = if e.unavailable() { 3 } else if e.forbidden() { 2 } else { 4 }; }
+    }
+}
+
+/// The Server rules section of Filters (read-only).
+pub(crate) fn server_rules_rows(k: &Cache, out: &mut Vec<SettingRow>) {
+    out.push(row("section", "", "Server rules", "Rules kept on the server, such as those made in Outlook or Stalwart's web admin. They can only be changed where they were made.", "", false));
+    if let Some((label, why)) = crate::server_rules::why_missing(k.srules_state, k.srules_oauth) {
+        out.push(row("value", "", label, why, "", false));
+        return;
+    }
+    if k.srules_state == 0 && !k.demo { out.push(row("value", "", "Loading server rules…", "", "", false)); return; }
+    if k.srules.is_empty() { out.push(row("value", "", "No server rules", "", "", false)); }
+    for r in &k.srules {
+        let label = if r.enabled { r.name.clone() } else { format!("{} (off)", r.name) };
+        out.push(row("value", "", &label, &format!("When {}. Then {}.", r.when, r.then), "", false));
     }
 }
 
@@ -809,6 +855,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 Ok(())
             })?,
             "filters" => {
+                load_server_rules(c, cache, &key);
                 let FilterScript { scripts, state, text, extensions } = read_filter_script(c)?;
                 let p = crate::sieve::parse(&text);
                 // The rule editor needs mailbox paths. A failed load must not leave it using
@@ -1106,6 +1153,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", "server.rule.reload", "Filters and folders", "Read the filters and available folders again.", "Retry", false));
             }
             if k.rule_editor.is_some() { return Some(out); }
+            server_rules_rows(&k, &mut out);
             out.push(row("section", "", "Script", "The mail filter script your server runs (advanced).", "", false));
             if let Some(script) = crate::vacation::target_script(&k.scripts) {
                 let label = if script["isActive"] == true { "Active script" } else { "Filters script" };
@@ -3010,6 +3058,33 @@ mod tests {
         }
         let prefs = crate::settings::Settings::with_prefs(Default::default());
         assert!(rows("vacation", &shared, &prefs).unwrap().iter().any(|r| r.key.as_str() == "server.vacation.textBody"));
+    }
+
+    #[test]
+    fn filters_show_the_server_rules_read_only_or_say_why_not() {
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Away")));
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let labels = |s: &Shared| rows("filters", s, &prefs).unwrap().iter().map(|r| (r.label.to_string(), r.desc.to_string(), r.kind.to_string())).collect::<Vec<_>>();
+        {
+            let mut k = shared.lock().unwrap();
+            k.filters_loaded = true;
+            k.srules_state = 3;
+        }
+        let l = labels(&shared);
+        assert!(l.iter().any(|(a, _, k)| a == "Server rules" && k == "section"));
+        assert!(l.iter().any(|(a, d, _)| a == "Not available" && d.contains("Stalwart 1.2")));
+        {
+            let mut k = shared.lock().unwrap();
+            k.srules_state = 1;
+            k.srules = vec![crate::server_rules::Rule { id: "r1".into(), name: "From Outlook".into(), enabled: false, position: 0, when: "From contains \u{201C}x\u{201D}".into(), then: "Delete".into() }];
+        }
+        let l = labels(&shared);
+        let r = l.iter().find(|(a, _, _)| a == "From Outlook (off)").unwrap();
+        assert_eq!(r.1, "When From contains \u{201C}x\u{201D}. Then Delete.");
+        assert_eq!(r.2, "value");
+        // another account: the rules go with the rest
+        set_account(&shared, "other");
+        assert!(shared.lock().unwrap().srules.is_empty());
     }
 
     #[test]

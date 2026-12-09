@@ -1085,6 +1085,8 @@ impl Shell {
             }
             // Backup > Import settings: a mdmail export or Bulwark's own; applied at once
             "backup.import" => self.ask_open(super::folder_menu::Ask::SettingsImport),
+            // Backup > Mail files: the whole account as files (mailexport::export_account)
+            "backup.mail.eml" | "backup.mail.mbox" => self.export_account(key == "backup.mail.mbox"),
             "backup.reset" => self.ask_open(super::folder_menu::Ask::SettingsReset),
             // About > Refresh cached data (cachedata.rs): sender pictures, brand answers, bodies
             "cache.refresh" => {

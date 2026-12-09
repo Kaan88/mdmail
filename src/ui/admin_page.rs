@@ -233,6 +233,8 @@ pub enum Hit {
     Bar(usize, usize),
     DlgOk,
     DlgCancel,
+    /// A details dialog's Copy.
+    DlgCopy,
     Field(usize),
     Tls,
     Message,
@@ -267,6 +269,8 @@ const FORM_SETTLE: Duration = super::dialog::SETTLE;
 fn builder(d: &Dialog) -> Option<super::dialog::Dialog> {
     let label = admin::ACTIONS.iter().find(|(k, _, _)| *k == d.id()).map_or("", |a| a.1);
     match d {
+        Dialog::Result { id, res: Ok(_) } if is_details(id) => Some(details_dialog(admin::details_title(id), 0.0)),
+        Dialog::Result { id, .. } if is_details(id) => Some(result_dialog(admin::details_title(id), 0.0)),
         Dialog::Confirm { .. } => Some(run_dialog(false, 0.0)),
         Dialog::Result { .. } => Some(result_dialog(label, 0.0)),
         Dialog::Form { .. } | Dialog::Running { .. } => None,
@@ -284,6 +288,36 @@ pub(super) fn run_dialog(running: bool, desc_h: f32) -> super::dialog::Dialog {
 /// The action's form: the checks only read (nothing on the server changes), an ordinary question.
 pub(super) fn form_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
     super::confirm::dialog(label, "", "Run", super::confirm::Tone::Plain).width(FORM_W).content(content_h)
+}
+
+/// A row's details (DNS records, why a queued message failed): Copy, then Done.
+pub(super) fn details_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
+    super::dialog::Dialog::new(label, "").width(DETAILS_W).content(content_h)
+        .button(super::dialog::Role::Secondary, "Copy").button(super::dialog::Role::Primary, "Done")
+}
+
+/// The dialog shows a row's details, not an action (`admin::details_id`).
+fn is_details(id: &str) -> bool { !admin::details_title(id).is_empty() }
+
+/// The most text lines the details dialog shows (Copy takes them all), and its width.
+const DETAILS_LINES: usize = 24;
+const DETAILS_W: f32 = 720.0;
+const DETAILS_PITCH: f32 = 18.0;
+
+/// The details as drawn: each label on a line of its own (muted), its value wrapped under it
+/// into lines of `chars`, at most [`DETAILS_LINES`] in all (the last then says how many more).
+pub fn details_lines(lines: &[(String, String)], chars: usize) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = vec![];
+    for (k, v) in lines {
+        if !k.is_empty() { out.push((true, admin::clean_cell(k))); }
+        out.extend(admin::wrap_value(v, chars).into_iter().map(|l| (false, l)));
+    }
+    if out.len() > DETAILS_LINES {
+        let more = out.len() - (DETAILS_LINES - 1);
+        out.truncate(DETAILS_LINES - 1);
+        out.push((true, format!("{more} more lines: Copy takes them all")));
+    }
+    out
 }
 
 /// What an action answered: Done alone.
@@ -310,6 +344,10 @@ pub enum Act {
     RangeMenu(Rect),
     /// Open Settings at the Stalwart admin key (Password & sign-in).
     KeySettings,
+    /// Read a row's details (`admin::fetch_details`) under this id.
+    Details(String),
+    /// Put this text on the clipboard.
+    Copy(String),
 }
 
 /// A panel as laid out in the last frame (for the hover).
@@ -528,7 +566,7 @@ impl Page {
 
     /// The hits that are buttons: they act on release; the rest (rows, fields, charts) on press.
     fn is_button(h: Hit) -> bool {
-        matches!(h, Hit::KeyLink | Hit::Nav(_) | Hit::Range | Hit::Refresh | Hit::Sub(_) | Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls)
+        matches!(h, Hit::KeyLink | Hit::Nav(_) | Hit::Range | Hit::Refresh | Hit::Sub(_) | Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::DlgCopy | Hit::Tls)
     }
 
     fn activate(&mut self, h: Hit, clicks: u8) -> Act {
@@ -548,16 +586,18 @@ impl Page {
             Hit::Row(i) => {
                 self.sel = Some(i);
                 if clicks >= 2 && self.nav.section() == "actions" { return self.open_action(i); }
+                if clicks == 2 { return self.open_details(i); }
                 Act::Redraw
             }
             // the further clicks of a double or triple click are not presses of their own: they
             // never confirm a delete, run an action or answer the dialog the first click opened
-            Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls if clicks > 1 => Act::None,
+            Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::DlgCopy | Hit::Tls if clicks > 1 => Act::None,
             Hit::Run(i) => { self.sel = Some(i); self.open_action(i) }
             Hit::Delete(i) => { self.sel = Some(i); self.delete_selected() }
             Hit::Plot(_) | Hit::Info(_) | Hit::Bar(..) | Hit::Spark(_) => Act::None,
             Hit::DlgOk => self.dialog_ok(),
             Hit::DlgCancel => self.dialog_cancel(),
+            Hit::DlgCopy => self.details_copy(),
             // the field's own input places the caret and holds its clear button (`ui::textin`)
             Hit::Field(i) => {
                 if let Some(Dialog::Form { focus, .. }) = self.dialog.as_mut() { *focus = i; }
@@ -616,6 +656,25 @@ impl Page {
         Act::Say(format!("Delete the message to {to} for good? Press Delete again to confirm."))
     }
 
+    /// A row's details on Domains (the DNS records Stalwart wants) or Queue (why a message is
+    /// waiting or failed): the dialog, read from the server (`Act::Details`).
+    pub fn open_details(&mut self, i: usize) -> Act {
+        let Some(id) = self.table.rows.get(i).and_then(|r| admin::details_id(self.nav.section(), &r.id)) else { return Act::None };
+        self.dialog = Some(Dialog::Running { id: id.clone() });
+        self.hover = None;
+        self.dlg_focus = 0;
+        self.dlg_opened = Some(Instant::now());
+        Act::Details(id)
+    }
+
+    /// Copy on a details dialog: all of its lines.
+    fn details_copy(&self) -> Act {
+        match &self.dialog {
+            Some(Dialog::Result { id, res: Ok(l) }) if is_details(id) => Act::Copy(admin::details_text(l)),
+            _ => Act::None,
+        }
+    }
+
     /// Run… on an action: the confirm dialog, or its form.
     pub fn open_action(&mut self, i: usize) -> Act {
         if self.nav.section() != "actions" { return Act::None; }
@@ -658,7 +717,11 @@ impl Page {
 
     /// What an action answered.
     pub fn action_done(&mut self, id: &str, res: Result<Vec<(String, String)>, String>) {
-        if self.dialog.as_ref().is_some_and(|d| d.id() == id) { self.dialog = Some(Dialog::Result { id: id.into(), res }); self.dlg_focus = 0; }
+        if self.dialog.as_ref().is_some_and(|d| d.id() == id) {
+            // a details dialog starts on Done (Copy is the first of its two buttons)
+            self.dlg_focus = usize::from(is_details(id) && res.is_ok());
+            self.dialog = Some(Dialog::Result { id: id.into(), res });
+        }
     }
 
     /// The form's message area (the window gives it its events first).
@@ -691,6 +754,7 @@ impl Page {
             if *name == KeyName::Escape { return self.dialog_cancel(); }
             return match d.on_key(self.dlg_focus.min(d.buttons.len().saturating_sub(1)), name, mods.shift, false) {
                 Some(super::dialog::Key::Move(i)) => { self.dlg_focus = i; Act::Redraw }
+                Some(super::dialog::Key::Answer(0)) if d.buttons.len() == 2 && matches!(self.dialog, Some(Dialog::Result { .. })) => self.details_copy(),
                 Some(super::dialog::Key::Answer(i)) if matches!(self.dialog, Some(Dialog::Result { .. })) || i == 1 => self.dialog_ok(),
                 Some(super::dialog::Key::Answer(_)) => self.dialog_cancel(),
                 None => Act::None,
@@ -728,7 +792,7 @@ impl Page {
             }
             KeyName::Home if table && n > 0 => { self.sel = Some(0); self.reveal(0); Act::Redraw }
             KeyName::End if table && n > 0 => { self.sel = Some(n - 1); self.reveal(n - 1); Act::Redraw }
-            KeyName::Enter if table => match self.sel { Some(i) => self.open_action(i), None => Act::None },
+            KeyName::Enter if table => match self.sel { Some(i) if self.nav.section() == "actions" => self.open_action(i), Some(i) => self.open_details(i), None => Act::None },
             KeyName::Delete => self.delete_selected(),
             KeyName::F(5) => Act::Load,
             KeyName::PageDown => { self.wheel(self.body.h * 0.9); Act::Redraw }
@@ -1411,7 +1475,8 @@ impl Page {
         let Some(d) = self.dialog.as_mut() else { return };
         let win = Rect::new(0.0, 0.0, w, h);
         let id = d.id().to_string();
-        let (_, label, desc) = admin::ACTIONS.iter().find(|(k, _, _)| *k == id).copied().unwrap_or(("", "", ""));
+        let (_, label, desc) = admin::ACTIONS.iter().find(|(k, _, _)| *k == id).copied().unwrap_or(("", admin::details_title(&id), ""));
+        let details = is_details(&id);
         let mut hits = vec![];
         let hover = self.hover;
         let key = super::kit::key("admin-dialog");
@@ -1422,7 +1487,7 @@ impl Page {
                 let running = matches!(d, Dialog::Running { .. });
                 let tw = DIALOG_W - 2.0 * overlay::DIALOG_PAD;
                 let desc_h = p.paragraph_height(Face::Ui, m.text, tw, desc).max(20.0);
-                let dlg = run_dialog(running, desc_h);
+                let dlg = if details { dialog::Dialog::new("Loading\u{2026}", "").width(DIALOG_W).content(26.0 + desc_h) } else { run_dialog(running, desc_h) };
                 let look = dialog::Look { disabled: 0, hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: (!running).then_some(self.dlg_focus) };
                 let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
                 let c = fr.content;
@@ -1480,10 +1545,16 @@ impl Page {
             }
             Dialog::Result { res, .. } => {
                 let lines: Vec<(String, String)> = match res { Ok(l) => l.clone(), Err(_) => vec![] };
-                let shown = lines.len().min(14);
-                let box_h = if shown == 0 { 0.0 } else { 20.0 + shown as f32 * 20.0 };
-                let dlg = result_dialog(label, 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 });
-                let look = dialog::Look { disabled: 0, hover: (hover == Some(Hit::DlgOk)).then_some(0), pressed: None, focus: Some(self.dlg_focus) };
+                // the details: label over value, wrapped (about 7.5 px a character)
+                let chars = ((DETAILS_W - 2.0 * overlay::DIALOG_PAD - 24.0) / 7.5) as usize;
+                let dl = if details { details_lines(&lines, chars) } else { vec![] };
+                let shown = if details { dl.len() } else { lines.len().min(14) };
+                let box_h = if shown == 0 { 0.0 } else if details { 20.0 + shown as f32 * DETAILS_PITCH } else { 20.0 + shown as f32 * 20.0 };
+                let content = 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 };
+                let two = details && res.is_ok();
+                let dlg = if two { details_dialog(label, content) } else { result_dialog(label, content) };
+                let hov = if two { at(Hit::DlgCopy, Hit::DlgOk) } else { (hover == Some(Hit::DlgOk)).then_some(0) };
+                let look = dialog::Look { disabled: 0, hover: hov, pressed: None, focus: Some(self.dlg_focus) };
                 let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
                 let tw = fr.content.w;
                 let x0 = fr.content.x;
@@ -1492,12 +1563,14 @@ impl Page {
                     Ok(l) => {
                         let sc = severity_colors(Severity::Success, pal);
                         p.icon(icons::CHECK_CIRCLE, 16.0, x0 + 8.0, y + 9.0, sc.ink);
-                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, if l.is_empty() { "The action completed." } else { "The action completed:" }, pal.text, tw - 22.0);
+                        let head = if details { if id.starts_with("dns:") { "Add these records at your DNS provider:" } else { "Each recipient's delivery:" } } else if l.is_empty() { "The action completed." } else { "The action completed:" };
+                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, head, pal.text, tw - 22.0);
                     }
                     Err(e) => {
                         let sc = severity_colors(Severity::Error, pal);
                         p.icon(icons::WARN, 16.0, x0 + 8.0, y + 9.0, sc.ink);
-                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, &format!("The action failed: {e}"), pal.text, tw - 22.0);
+                        let t = if details { format!("Could not read the details: {e}") } else { format!("The action failed: {e}") };
+                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, &t, pal.text, tw - 22.0);
                     }
                 }
                 y += 20.0;
@@ -1505,14 +1578,19 @@ impl Page {
                     y += 14.0;
                     let b = Rect::new(x0, y, tw, box_h);
                     p.frame(b, tk::RADIUS_POPUP, pal.pane, pal.line);
-                    for (k, (key, v)) in lines.iter().take(shown).enumerate() {
+                    for (k, (muted, t)) in dl.iter().enumerate() {
+                        let ly = b.y + 10.0 + k as f32 * DETAILS_PITCH + 9.0;
+                        let x = if *muted { b.x + 12.0 } else { b.x + 24.0 };
+                        p.text(Face::Ui, m.text, x, ly, t, if *muted { pal.muted } else { pal.text }, b.w - (x - b.x) - 12.0);
+                    }
+                    for (k, (key, v)) in lines.iter().take(if details { 0 } else { shown }).enumerate() {
                         let ly = b.y + 10.0 + k as f32 * 20.0 + 10.0;
                         p.text(Face::Ui, m.text, b.x + 12.0, ly, key, pal.muted, 150.0);
                         p.text(Face::Ui, m.text, b.x + 12.0 + 150.0 + 12.0, ly, v, pal.text, b.w - 186.0);
                     }
                 }
                 dlg.finish(p, pal, &fr);
-                hits = vec![(Hit::DlgOk, fr.buttons[0])];
+                hits = if two { vec![(Hit::DlgCopy, fr.buttons[0]), (Hit::DlgOk, fr.buttons[1])] } else { vec![(Hit::DlgOk, fr.buttons[0])] };
             }
         }
         self.dlg_hits = hits;
@@ -1872,6 +1950,50 @@ mod tests {
         q.sel = Some(0);
         assert_eq!(q.delete_selected(), Act::None);
         assert_eq!(q.delete_selected(), Act::None);
+    }
+
+    #[test]
+    fn enter_on_a_queued_message_or_domain_shows_its_details_and_copy_takes_them() {
+        let mut p = queue_page();
+        p.sel = Some(0);
+        let id = format!("queue:{}", p.table.rows[0].id);
+        assert_eq!(p.key(&KeyName::Enter, Mods::default()), Act::Details(id.clone()));
+        assert_eq!(p.dialog.as_ref().map(Dialog::stage), Some("running"));
+        let res = crate::ui::demo_admin::details(&id);
+        p.action_done(&id, res.clone());
+        assert_eq!(p.dialog.as_ref().map(Dialog::stage), Some("result"));
+        assert!(res.as_ref().unwrap().iter().any(|(_, v)| v.contains("Greylisted")));
+        // Copy (the first button), then Done closes it
+        assert_eq!(p.details_copy(), Act::Copy(admin::details_text(&res.unwrap())));
+        let d = builder(p.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(d.buttons.len(), 2);
+        assert_eq!(p.dlg_focus, 1);
+        // long values wrap; nothing is cut but the lines past the most shown
+        let dl = details_lines(&[("bob@example.org".into(), format!("Temporary failure · 451 4.7.1 · {}", "x".repeat(300)))], 80);
+        assert_eq!(dl[0], (true, "bob@example.org".to_string()));
+        assert!(dl.len() >= 5 && dl[1..].iter().all(|(m, l)| !m && l.chars().count() <= 80));
+        assert!(dl[1].1.starts_with("Temporary failure · 451 4.7.1"));
+        let many: Vec<(String, String)> = (0..40).map(|i| (format!("k{i}"), "v".into())).collect();
+        let dl = details_lines(&many, 80);
+        assert_eq!(dl.len(), DETAILS_LINES);
+        assert_eq!(dl.last().unwrap().1, "57 more lines: Copy takes them all");
+        assert_eq!(p.dialog_key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+        assert!(p.dialog.is_none());
+        // Domains: the DNS records
+        let mut q = Page::new();
+        q.go(Nav::of_side("domains").unwrap(), "");
+        q.set_table(crate::ui::demo_admin::section("domains", ""));
+        q.sel = Some(0);
+        assert!(matches!(q.key(&KeyName::Enter, Mods::default()), Act::Details(i) if i.starts_with("dns:")));
+        // a failed read has Done alone
+        q.action_done(&format!("dns:{}", q.table.rows[0].id), Err("No".into()));
+        assert_eq!(builder(q.dialog.as_ref().unwrap()).unwrap().buttons.len(), 1);
+        // Accounts has no details
+        let mut a = Page::new();
+        a.go(Nav::of_side("accounts").unwrap(), "");
+        a.set_table(crate::ui::demo_admin::section("accounts", ""));
+        a.sel = Some(0);
+        assert_eq!(a.key(&KeyName::Enter, Mods::default()), Act::None);
     }
 
     #[test]

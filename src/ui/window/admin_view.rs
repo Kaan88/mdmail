@@ -191,6 +191,10 @@ impl Shell {
             }
             Act::Delete(id) => self.admin_delete(id),
             Act::Run(id, values) => self.admin_run(id, values),
+            Act::Details(id) => self.admin_details(id),
+            Act::Copy(text) => {
+                self.status = if crate::platform::copy_text(&text) { Status::success("Copied") } else { "Could not copy to the clipboard.".as_warning() };
+            }
             // the admin key's one home: Settings > Password & sign-in > Stalwart admin
             Act::KeySettings => { self.open_settings_at(cx, Some(crate::settings::page::SECURITY)); return; }
         }
@@ -223,6 +227,28 @@ impl Shell {
                         // deleted row never stays on it
                         if let Some(p) = sh.admin.page.as_mut() { p.sel = None; }
                         if sh.admin.page.is_some() { sh.admin_load(); }
+                        cx.request_redraw_all();
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads a row's details (a domain's DNS records, a queued message's delivery) into its dialog.
+    fn admin_details(&mut self, id: String) {
+        match &self.session {
+            Session::Demo { .. } => {
+                let res = demo_admin::details(&id);
+                if let Some(p) = self.admin.page.as_mut() { p.action_done(&id, res); }
+            }
+            Session::Live { client, .. } => {
+                let c = client.clone();
+                std::thread::spawn(move || {
+                    let res = crate::admin::fetch_details(&c, &id);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&c) { return; }
+                        if let Some(p) = sh.admin.page.as_mut() { p.action_done(&id, res); }
                         cx.request_redraw_all();
                     });
                 });

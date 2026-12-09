@@ -26,6 +26,8 @@ zeroize = "1"
 # the TOTP code of the account security page (src/security.rs); already in the tree through other crates
 sha1 = "0.10"
 png = "0.17"
+# the two-step sign-in setup QR code (src/security.rs, Settings): modules only, no image output
+qrcode = { version = "0.14", default-features = false }
 iana-time-zone = "0.1"
 # app, tray and badge icons drawn from ui/mdmail.svg
 resvg = { version = "0.48", default-features = false }

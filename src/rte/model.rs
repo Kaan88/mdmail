@@ -256,9 +256,21 @@ pub struct Doc {
 /// The rich surface can give every byte of these blocks a layout position. Protected
 /// signatures, forwarded/quoted originals, pictures, code blocks and tables use other paths.
 pub(crate) fn rich_compose_supported(doc: &Doc) -> bool {
+    rich_blocks_supported(doc, false)
+}
+
+/// What the composer's rich body can show and edit: `rich_compose_supported`, plus a signature
+/// made of text blocks (its separator, lines and lists; the flag survives splits and is sent as
+/// it was). Signatures with pictures or tables, quoted originals, code and tables stay on the
+/// plain composer.
+pub(crate) fn rich_surface_supported(doc: &Doc) -> bool {
+    rich_blocks_supported(doc, true)
+}
+
+fn rich_blocks_supported(doc: &Doc, signatures: bool) -> bool {
     !doc.blocks.is_empty() && doc.blocks.iter().all(|block| {
         matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote)
-            && !block.signature
+            && (signatures || !block.signature)
             && block.runs.iter().all(|run| !run.text.chars().any(|ch| {
                 matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_control() && !matches!(ch, '\n' | '\t'))
             }))
