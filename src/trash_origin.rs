@@ -27,38 +27,51 @@ fn write(list: &[(String, String)]) {
     let _ = crate::settings::write_text(&path(), &v.to_string());
 }
 
+/// An entry's key: message ids repeat across accounts, so each is noted under its login and
+/// account (`scope`, see [`scope`]).
+fn key(scope: &str, id: &str) -> String { format!("{scope}\u{1f}{id}") }
+
+/// The scope of a login's account: Restore in one account never reads another's notes.
+pub fn scope(login: &str, account: &str) -> String { format!("{login}\u{1f}{account}") }
+
 /// The folder each message is in as it goes to Trash: the first of its folders that is neither
 /// Trash nor Spam (`roles`: folder id to role). Messages with no such folder are not noted.
-pub fn remember(messages: &[(String, Map<String, Value>)], roles: &dyn Fn(&str) -> String) {
-    let mut list = read();
-    let mut changed = false;
+pub fn remember(scope: &str, messages: &[(String, Map<String, Value>)], roles: &dyn Fn(&str) -> String) {
+    let mut fresh: Vec<(String, String)> = Vec::new();
     for (id, folders) in messages {
         let Some(from) = folders.iter().filter(|(_, on)| **on == Value::Bool(true)).map(|(f, _)| f)
             .find(|f| !matches!(roles(f).as_str(), "trash" | "junk")) else { continue };
-        // newest last, so the oldest go first when the list is full
-        list.retain(|(i, _)| i != id);
-        list.push((id.clone(), from.clone()));
-        changed = true;
+        fresh.push((key(scope, id), from.clone()));
     }
-    if !changed { return; }
+    if fresh.is_empty() { return; }
+    // newest last, so the oldest go first when the list is full
+    let keys: std::collections::HashSet<&str> = fresh.iter().map(|(k, _)| k.as_str()).collect();
+    let mut list: Vec<(String, String)> = read().into_iter().filter(|(k, _)| !keys.contains(k.as_str())).collect();
+    let mut seen = std::collections::HashSet::new();
+    let fresh: Vec<_> = fresh.into_iter().rev().filter(|(k, _)| seen.insert(k.clone())).collect::<Vec<_>>().into_iter().rev().collect();
+    list.extend(fresh);
     if list.len() > KEPT { list.drain(..list.len() - KEPT); }
     write(&list);
 }
 
-/// The folder this device saw `id` leave for Trash, if any.
-pub fn origin(id: &str) -> Option<String> {
-    read().into_iter().rev().find(|(i, _)| i == id).map(|(_, f)| f)
+/// The folders this device saw `ids` leave for Trash in `scope`, read once.
+fn origins(scope: &str, ids: &[String]) -> Vec<Option<String>> {
+    let list = read();
+    ids.iter().map(|id| { let k = key(scope, id); list.iter().rev().find(|(i, _)| *i == k).map(|(_, f)| f.clone()) }).collect()
 }
 
-/// Where Restore puts `id`: the folder it came from while that still exists, is not Trash and
-/// takes mail (`usable`), else `inbox`.
-pub fn target(id: &str, usable: &dyn Fn(&str) -> bool, inbox: Option<String>) -> Option<String> {
-    origin(id).filter(|f| usable(f)).or(inbox)
+/// The folder this device saw `id` leave for Trash in `scope`, if any.
+pub fn origin(scope: &str, id: &str) -> Option<String> { origins(scope, &[id.to_string()]).pop().flatten() }
+
+/// Where Restore puts `id`: the folder it came from while that still exists in this account, is
+/// not Trash and takes mail (`usable`), else `inbox`.
+pub fn target(scope: &str, id: &str, usable: &dyn Fn(&str) -> bool, inbox: Option<String>) -> Option<String> {
+    origin(scope, id).filter(|f| usable(f)).or(inbox)
 }
 
 /// One place for several messages: where they all came from, or the Inbox when they differ.
-pub fn target_for_all(ids: &[String], usable: &dyn Fn(&str) -> bool, inbox: Option<String>) -> Option<String> {
-    let mut targets = ids.iter().map(|id| target(id, usable, inbox.clone()));
+pub fn target_for_all(scope: &str, ids: &[String], usable: &dyn Fn(&str) -> bool, inbox: Option<String>) -> Option<String> {
+    let mut targets = origins(scope, ids).into_iter().map(|o| o.filter(|f| usable(f)).or(inbox.clone()));
     let first = targets.next()??;
     if targets.all(|t| t.as_deref() == Some(first.as_str())) { Some(first) } else { inbox }
 }
@@ -74,32 +87,34 @@ mod tests {
     fn restore_goes_back_where_the_message_came_from_or_to_the_inbox() {
         let _ = std::fs::remove_file(path());
         let roles = |f: &str| match f { "t" => "trash".to_string(), "j" => "junk".into(), "i" => "inbox".into(), _ => String::new() };
-        remember(&[("m1".into(), boxes(json!({"work": true}))), ("m2".into(), boxes(json!({"t": true, "news": true}))),
+        remember("s", &[("m1".into(), boxes(json!({"work": true}))), ("m2".into(), boxes(json!({"t": true, "news": true}))),
             ("m3".into(), boxes(json!({"j": true})))], &roles);
-        assert_eq!(origin("m1").as_deref(), Some("work"));
-        assert_eq!(origin("m2").as_deref(), Some("news"));
-        assert_eq!(origin("m3"), None, "nothing but Spam to go back to");
+        assert_eq!(origin("s", "m1").as_deref(), Some("work"));
+        assert_eq!(origin("s", "m2").as_deref(), Some("news"));
+        assert_eq!(origin("s", "m3"), None, "nothing but Spam to go back to");
         let all = |_: &str| true;
         let inbox = Some("i".to_string());
-        assert_eq!(target("m1", &all, inbox.clone()).as_deref(), Some("work"));
-        assert_eq!(target("m3", &all, inbox.clone()).as_deref(), Some("i"));
+        assert_eq!(target("s", "m1", &all, inbox.clone()).as_deref(), Some("work"));
+        assert_eq!(target("s", "m3", &all, inbox.clone()).as_deref(), Some("i"));
         // the folder is gone
-        assert_eq!(target("m1", &|f| f != "work", inbox.clone()).as_deref(), Some("i"));
-        assert_eq!(target_for_all(&["m1".into()], &all, inbox.clone()).as_deref(), Some("work"));
-        assert_eq!(target_for_all(&["m1".into(), "m2".into()], &all, inbox.clone()).as_deref(), Some("i"));
+        assert_eq!(target("s", "m1", &|f| f != "work", inbox.clone()).as_deref(), Some("i"));
+        assert_eq!(target_for_all("s", &["m1".into()], &all, inbox.clone()).as_deref(), Some("work"));
+        assert_eq!(target_for_all("s", &["m1".into(), "m2".into()], &all, inbox.clone()).as_deref(), Some("i"));
         // deleted again from elsewhere: the newest note counts
-        remember(&[("m1".into(), boxes(json!({"news": true})))], &roles);
-        assert_eq!(origin("m1").as_deref(), Some("news"));
-        assert_eq!(target_for_all(&["m1".into(), "m2".into()], &all, inbox).as_deref(), Some("news"));
+        remember("s", &[("m1".into(), boxes(json!({"news": true})))], &roles);
+        assert_eq!(origin("s", "m1").as_deref(), Some("news"));
+        assert_eq!(target_for_all("s", &["m1".into(), "m2".into()], &all, inbox).as_deref(), Some("news"));
     }
 
     #[test]
     fn the_list_keeps_the_newest() {
         let _ = std::fs::remove_file(path());
         let many: Vec<_> = (0..KEPT + 5).map(|i| (format!("x{i}"), boxes(json!({"f": true})))).collect();
-        remember(&many, &|_| String::new());
+        remember("s", &many, &|_| String::new());
         assert_eq!(read().len(), KEPT);
-        assert_eq!(origin("x0"), None);
-        assert_eq!(origin(&format!("x{}", KEPT + 4)).as_deref(), Some("f"));
+        // another account's note is not this one's
+        assert_eq!(origin("other", &format!("x{}", KEPT + 4)), None);
+        assert_eq!(origin("s", "x0"), None);
+        assert_eq!(origin("s", &format!("x{}", KEPT + 4)).as_deref(), Some("f"));
     }
 }

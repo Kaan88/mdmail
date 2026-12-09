@@ -65,6 +65,9 @@ pub enum Ask {
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
     MergeContacts { sets: Vec<Vec<String>> },
+    /// A rule run over a folder would move mail to Trash (Bulwark askTrash): the folder, the
+    /// rule's name, the scanned plan and its Email state, and how many go to Trash.
+    RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
     Files(Vec<(String, bool)>),
     Draft(u64),
     MaskedAddress(u64),
@@ -131,7 +134,7 @@ impl Ask {
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
-            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } => Careful,
+            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } => Careful,
         }
     }
 }
@@ -213,6 +216,11 @@ pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EmptyKind { TrashOrSpam, ToTrash, Forever }
 
+/// How many messages a rule's plan moves to Trash (`trash`: that folder's id).
+pub(super) fn trashed_by(steps: &[(String, Vec<String>, String)], trash: Option<&str>) -> usize {
+    steps.iter().filter(|(kind, _, to)| kind == "move" && Some(to.as_str()) == trash).map(|(_, ids, _)| ids.len()).sum()
+}
+
 pub(super) fn empty_kind(role: &str) -> EmptyKind {
     if matches!(role, "trash" | "junk") { EmptyKind::TrashOrSpam }
     else if settings::str_pref("deleteAction", "trash") == "permanent" { EmptyKind::Forever }
@@ -284,7 +292,7 @@ impl Shell {
                 v.push(Item::new(f(FCmd::Pin(id.clone())), if mail::is_pinned(id) { "Unpin folder" } else { "Pin folder" }).icon(mdshared_ui::glyph::PIN).into());
                 // Rules: run a saved rule over the mail already here (Bulwark FolderRulesSubMenu;
                 // not for folders that get no incoming mail, nor without Sieve)
-                if self.can_run_rules() && !matches!(role.as_str(), "sent" | "drafts" | "scheduled") {
+                if self.can_run_rules() && !matches!(role.as_str(), "sent" | "drafts" | "scheduled" | "trash" | "junk") {
                     lazy = Some(v.len());
                     v.push(Item::new(f(FCmd::Rules(id.clone())), "R&ules").icon(icons::TAG).into());
                 }
@@ -707,7 +715,7 @@ impl Shell {
     fn empty_to_trash(&mut self, cx: &mut Cx<'_, Msg>, folder: String, ids: Vec<String>, name: String) {
         let origin = serde_json::Map::from_iter([(folder.clone(), json!(true))]);
         let noted: Vec<_> = ids.iter().map(|id| (id.clone(), origin.clone())).collect();
-        crate::trash_origin::remember(&noted, &|f| mail::mailbox_role(f));
+        crate::trash_origin::remember(&mail::trash_scope(), &noted, &|f| mail::mailbox_role(f));
         if self.demo {
             self.demo_out.gone.extend(ids.iter().cloned());
             mail::remove_local(&ids);
@@ -794,16 +802,51 @@ impl Shell {
         self.status = format!("Running \u{201c}{name}\u{201d} on {where_}\u{2026}").as_info();
         cx.request_redraw_all();
         std::thread::spawn(move || {
-            let result = (|| {
+            let scan = (|| {
                 let script = crate::server_settings::read_filter_script(&c)?;
                 let parsed = crate::sieve::parse(&script.text);
                 let r = parsed.metadata["rules"].as_array().into_iter().flatten().find(|r| r["id"] == rule.as_str()).cloned()
                     .ok_or("The rule is no longer there.")?;
+                let trash = c.role_ids()?.get("trash").cloned();
                 let (steps, state) = crate::filters_x::scan_folder(&c, &r, &folder)?;
-                let n = crate::filters_x::plan_count(&steps);
-                let applied = crate::filters_x::apply_plan(&c, state, &steps);
-                crate::filters_x::folder_run_text(&applied).ok_or_else(|| crate::filters_x::applied_text(&applied, n))
+                Ok::<_, String>((steps, state, trash))
             })();
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                match scan {
+                    Ok((steps, state, trash)) => {
+                        let trashed = trashed_by(&steps, trash.as_deref());
+                        if trashed > 0 {
+                            sh.status.clear();
+                            sh.ask_open(Ask::RuleTrash { folder, name, steps, state, trashed });
+                        } else {
+                            sh.apply_rule_on_folder(cx, folder, name, steps, state);
+                        }
+                    }
+                    Err(e) => sh.status = Status::error(format!("Could not apply the rule to existing messages: {e}")),
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
+    /// The scanned plan of a rule run over `folder` goes to the server; what it moves to Trash is
+    /// noted so Restore puts it back in `folder`.
+    fn apply_rule_on_folder(&mut self, cx: &mut Cx<'_, Msg>, folder: String, name: String, steps: crate::filters_x::Steps, state: String) {
+        let Session::Live { client, .. } = &self.session else { return };
+        let c = client.clone();
+        if let Some(trash) = mail::role_id("trash") {
+            let origin = serde_json::Map::from_iter([(folder.clone(), json!(true))]);
+            let noted: Vec<_> = steps.iter().filter(|(kind, _, to)| kind == "move" && *to == trash)
+                .flat_map(|(_, ids, _)| ids.iter().map(|id| (id.clone(), origin.clone()))).collect();
+            crate::trash_origin::remember(&mail::trash_scope(), &noted, &|f| mail::mailbox_role(f));
+        }
+        self.status = format!("Running \u{201c}{name}\u{201d}\u{2026}").as_info();
+        cx.request_redraw_all();
+        std::thread::spawn(move || {
+            let n = crate::filters_x::plan_count(&steps);
+            let applied = crate::filters_x::apply_plan(&c, state, &steps);
+            let result = crate::filters_x::folder_run_text(&applied).ok_or_else(|| crate::filters_x::applied_text(&applied, n));
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.status = match result {
@@ -863,6 +906,10 @@ impl Shell {
                 (format!("Delete the tag “{path}”?"),
                     "It leaves your list of tags only.\nNo message is changed on the server.\nIf you create a tag with the same name later, messages that still carry it will show it again.".into(), "Delete")
             }
+            Ask::RuleTrash { name, trashed, .. } => (
+                format!("Move {trashed} {} to Trash?", if *trashed == 1 { "message" } else { "messages" }),
+                format!("\u{201c}{name}\u{201d} moves {} to Trash. You can restore {} from there.", if *trashed == 1 { "it" } else { "them" }, if *trashed == 1 { "it" } else { "them" }),
+                "Move to Trash"),
             Ask::MergeContacts { sets } => (
                 if sets.len() == 1 { "Merge these duplicate contacts?".into() } else { format!("Merge {} sets of duplicate contacts?", sets.len()) },
                 "The contacts in each set become one card and the others are deleted from the address book.\nThis cannot be undone.".into(), "Merge"),
@@ -1047,6 +1094,7 @@ impl Shell {
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
             Ask::Retention { .. } => {}
+            Ask::RuleTrash { folder, name, steps, state, .. } => self.apply_rule_on_folder(cx, folder, name, steps, state),
             Ask::TagDelete(id) => {
                 // the tags are this login's, and the list only: no message is touched
                 let login = self.settings_page.as_ref().and_then(|p| p.login.clone()).unwrap_or_else(mail::view_login);
@@ -1907,5 +1955,14 @@ mod empty_kind_tests {
         crate::settings::set_pref("deleteAction", serde_json::json!("permanent"));
         assert_eq!(empty_kind(""), EmptyKind::Forever);
         assert_eq!(empty_kind("trash"), EmptyKind::TrashOrSpam);
+    }
+
+    #[test]
+    fn a_rule_that_moves_to_trash_is_counted_before_it_runs() {
+        let steps = vec![("keyword".to_string(), vec!["a".to_string()], "$seen".to_string()),
+            ("move".to_string(), vec!["a".to_string(), "b".to_string()], "tr".to_string())];
+        assert_eq!(trashed_by(&steps, Some("tr")), 2);
+        assert_eq!(trashed_by(&steps, Some("other")), 0);
+        assert_eq!(trashed_by(&steps, None), 0);
     }
 }

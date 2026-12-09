@@ -1390,7 +1390,7 @@ pub fn role_groups(folder: &str, ids: &[String]) -> Vec<(String, Vec<String>)> {
 
 #[cfg(test)]
 mod role_tests {
-    use super::{acting_role, archive_slot, mailbox_role, confirm_groups, delete_destroys, role_groups, roles_role, set_conv_messages, BOXES, CONFIRM_BULK, CONFIRM_PAUSE, CONV};
+    use super::{acting_role, archive_slot, mailbox_role, trash_scope, confirm_groups, delete_destroys, role_groups, roles_role, set_conv_messages, BOXES, CONFIRM_BULK, CONFIRM_PAUSE, CONV};
     use serde_json::json;
 
     /// The Opus review's data-loss case: a conversation opened from Trash, Delete on its Inbox
@@ -1427,7 +1427,7 @@ mod role_tests {
             json!({"id": "w3-tr", "role": "trash"}), json!({"id": "w3-work", "role": null}), json!({"id": "w3-ro", "role": null, "myRights": {"mayAddItems": false}})]);
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let roles = |f: &str| mailbox_role(f);
-        crate::trash_origin::remember(&[("w3-a".into(), json!({"w3-work": true}).as_object().unwrap().clone()),
+        crate::trash_origin::remember(&trash_scope(), &[("w3-a".into(), json!({"w3-work": true}).as_object().unwrap().clone()),
             ("w3-b".into(), json!({"w3-ro": true}).as_object().unwrap().clone())], &roles);
         assert_eq!(archive_slot("archive", true, &ids(&["m"])), Some(("move:w3-in".to_string(), "Move to Inbox")));
         assert_eq!(archive_slot("trash", true, &ids(&["w3-a"])), Some(("move:w3-work".to_string(), "Restore")));
@@ -2475,20 +2475,28 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
 
 /// Note the folder each of `ids` is in as it goes to Trash ([`crate::trash_origin`]).
 pub fn remember_trash_origins(ids: &[String]) {
-    let messages: Vec<_> = ids.iter().filter_map(|i| {
+    // another login's or a shared account's rows are not noted: their folders are not this
+    // account's (Restore then takes them to the Inbox)
+    let messages: Vec<_> = ids.iter().filter(|i| !foreign(i)).filter_map(|i| {
         let m = email(i)?;
         Some((crate::unified::real_id(i).to_string(), m["mailboxIds"].as_object()?.clone()))
     }).collect();
-    crate::trash_origin::remember(&messages, &|f| mailbox_role(f));
+    crate::trash_origin::remember(&trash_scope(), &messages, &|f| mailbox_role(f));
+}
+
+/// The account on screen, for [`crate::trash_origin`].
+pub fn trash_scope() -> String {
+    crate::trash_origin::scope(&view_login(), &BOXES.with(|b| b.borrow().scope.clone()))
 }
 
 /// Where Restore puts `ids` (all in Trash): the folder they came from while it still exists and
 /// takes mail, else the Inbox (Bulwark restoreTargetForAll).
 pub fn restore_target(ids: &[String]) -> Option<String> {
     let boxes = mailboxes();
-    let usable = |f: &str| boxes.iter().any(|m| m["id"] == f && m["role"] != "trash" && m["myRights"]["mayAddItems"] != false);
+    let usable = |f: &str| boxes.iter().any(|m| m["id"] == f && m["myRights"]["mayAddItems"] != false
+        && !matches!(m["role"].as_str(), Some("trash" | "junk" | "drafts" | "sent" | "scheduled")));
     let real: Vec<String> = ids.iter().map(|i| crate::unified::real_id(i).to_string()).collect();
-    crate::trash_origin::target_for_all(&real, &usable, role_id("inbox"))
+    crate::trash_origin::target_for_all(&trash_scope(), &real, &usable, role_id("inbox"))
 }
 
 /// What the Archive slot (button, key E, menu row) does for `ids` acting from `role`, all of the

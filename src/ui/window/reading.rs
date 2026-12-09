@@ -1086,13 +1086,13 @@ impl Shell {
         None
     }
 
-/// The Archive slot's action and label for `ids` in `folder` ([`mail::archive_slot`]).
+    /// The Archive slot's action and label for `ids` in `folder` ([`mail::archive_slot`]).
     pub(super) fn archive_slot(&self, ids: &[String], folder: &str) -> Option<(String, &'static str)> {
         let own = super::reader_actions::by_source(ids).iter().all(|(source, _)| source.is_empty());
         mail::archive_slot(&mail::acting_role(folder, ids), own, ids)
     }
 
-        pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
+    pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
         let id = self.command_reader_id()?;
         if !crate::shared_mail::is_shared(id) { return None; }
         let folder = self.open.as_deref().unwrap_or(mail::CONV);
@@ -1110,9 +1110,11 @@ impl Shell {
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool, expand: bool) -> bool {
         if ids.is_empty() { return false; }
-        // in Archive "Archive" brings the mail back to the Inbox, in Trash it restores it
-        let slot = (action == "archive").then(|| self.archive_slot(&ids, folder)).flatten();
-        let action = slot.as_ref().map_or(action, |(a, _)| a.as_str());
+        // "slot": the controls labelled by [`Self::archive_slot`] (reader toolbar, message menus,
+        // selection bar): Move to Inbox in Archive, Restore in Trash, else Archive. Every other
+        // control says Archive and sends "archive", which stays Archive.
+        let slot = (action == SLOT).then(|| self.archive_slot(&ids, folder)).flatten();
+        let action = if action == SLOT { slot.as_ref().map_or("archive", |(a, _)| a.as_str()) } else { action };
         let from_rows = expand && !confirmed;
         if from_rows {
             let (selection, command, view) = (ids.clone(), action.to_string(), folder.to_string());
@@ -1344,7 +1346,12 @@ impl Shell {
             }
             t => match actions::tool_action(t, flagged, unread, junk) {
                 Some(Do::Compose(k)) => self.compose(cx, k, false),
-                Some(Do::Mail(a)) => { let ids = self.targets(false); self.act(cx, ids, &a, false); }
+                Some(Do::Mail(a)) => {
+                    let ids = self.targets(false);
+                    // the toolbar's Archive is labelled by the folder (`reader_pane::set_archive_as`)
+                    let a = if t == Tool::Archive { SLOT.to_string() } else { a };
+                    self.act(cx, ids, &a, false);
+                }
                 None => {}
             },
         }
@@ -1450,7 +1457,7 @@ impl Shell {
             items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into());
             items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F").into());
             // Sent mail: send it again, changed (Bulwark 1.22.2 #1781)
-            if edit_as_new_offered(&mail::acting_role(self.open.as_deref().unwrap_or(mail::CONV), ids), &first) {
+            if self.draft_is_ours(&ids[0]) && edit_as_new_offered(&mail::acting_role(self.open.as_deref().unwrap_or(mail::CONV), ids), &first) {
                 items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());
             }
         }
@@ -1459,7 +1466,7 @@ impl Shell {
         // Archive in Archive is Move to Inbox; in Trash, Restore comes first after answering
         let slot = self.archive_slot(ids, folder).map(|(_, label)| label);
         if slot == Some("Restore") {
-            let mut restore = Item::new(d(Cmd::Mail("archive".into())), "Rest&ore").icon(icons::RECENT).enabled(enabled("move"));
+            let mut restore = Item::new(d(Cmd::Mail(SLOT.into())), "Rest&ore").icon(icons::RECENT).enabled(enabled("move"));
             if !items.is_empty() { restore = restore.sep(); }
             items.push(restore.into());
         }
@@ -1481,7 +1488,7 @@ impl Shell {
         items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")).into());
         match slot {
             Some("Restore") => {}
-            Some(_) => items.push(Item::new(d(Cmd::Mail("archive".into())), "Move to &Inbox").icon(icons::INBOX).hint("E").enabled(enabled("move")).into()),
+            Some(_) => items.push(Item::new(d(Cmd::Mail(SLOT.into())), "Move to &Inbox").icon(icons::INBOX).hint("E").enabled(enabled("move")).into()),
             None => items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into()),
         }
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").enabled(enabled(if junk { "notspam" } else { "spam" })).into());
@@ -1550,7 +1557,7 @@ impl Shell {
         if reachable && self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
             items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep().into());
             items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD).into());
-            if message.as_ref().is_some_and(|m| edit_as_new_offered(&mail::acting_role(folder, &ids), m)) {
+            if ids.first().is_some_and(|id| self.draft_is_ours(id)) && message.as_ref().is_some_and(|m| edit_as_new_offered(&mail::acting_role(folder, &ids), m)) {
                 items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());
             }
             items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD).into());
@@ -2867,6 +2874,9 @@ fn load_full_completion_cannot_install_into_a_same_id_row_in_another_account() {
     assert!(!full_body_owner(&a, "same-id", &other, "same-id"));
 }
 /// "Edit as new" is offered on a message in Sent that is not a draft (Bulwark message-actions).
+/// The action of the controls labelled Restore / Move to Inbox / Archive by the folder.
+pub(super) const SLOT: &str = "archive-slot";
+
 pub(super) fn edit_as_new_offered(role: &str, m: &Value) -> bool {
     role == "sent" && m["keywords"]["$draft"] != true
 }
