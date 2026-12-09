@@ -2685,9 +2685,9 @@ impl Client {
                     if let Ok(Some(found)) = late {
                         self.finish_submission_backup(&op, &email, scope);
                         return match found {
-                            LateSend::Submission(id) => self.finish_confirmed_send(op, o, id, true),
+                            LateSend::Submission(id) => self.finish_confirmed_send(op, o, id, true, adopted),
                             // no submission to undo: the copy already went out
-                            LateSend::Delivered(copy) => self.finish_confirmed_send(op, o, copy, false),
+                            LateSend::Delivered(copy) => self.finish_confirmed_send(op, o, copy, false, adopted),
                         };
                     }
                     *adopted = self.unconfirmed_submission(&mut op, &email, scope)?;
@@ -2708,7 +2708,7 @@ impl Client {
             },
             _ => None,
         };
-        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid, true); }
+        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid, true, adopted); }
         if let Some(Phase::Saved(id)) = op.phase.clone() {
             let explicit_original = o.replaces_draft.as_deref();
             if explicit_original != Some(id.as_str()) && (explicit_original.is_some() || o.operation_scope.is_none()) {
@@ -2874,17 +2874,7 @@ impl Client {
         };
         // Stalwart refuses recipients at RCPT yet still creates a final submission whose
         // deliveryStatus says `delivered: "no"` (F11): read it rather than report a plain send.
-        let refused = self.refused_recipients(&sub_acc, &sid, created_reply.as_ref().unwrap_or(&Value::Null));
-        if let Some((list, true)) = &refused {
-            // nothing went out: the copy goes back to Drafts and the send is reported as refused
-            self.restore_draft_in(&self.account, &draft_copy);
-            let _ = self.call(json!([["EmailSubmission/set", {"accountId": sub_acc, "destroy": [sid]}, "d"]]));
-            *adopted = self.refused_send_copy(&mut op, &draft_copy, o)?;
-            return Err(format!("the server refused every recipient: {}.", refused_list(list)));
-        }
-        if let Some((list, false)) = &refused {
-            SEND_WARNING.with(|w| *w.borrow_mut() = Some(format!("Not delivered to {}.", refused_list(list))));
-        }
+        self.check_refused(&mut op, o, &sub_acc, &sid, Some(&draft_copy), created_reply.as_ref().unwrap_or(&Value::Null), adopted)?;
         self.retire_journaled_draft(&op, &draft_copy);
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
         else { op.clear(); }
@@ -2895,8 +2885,35 @@ impl Client {
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
 
-    /// The journaled submit `sid` turned out to be accepted: the send is done. `undo`: `sid` is a
-    /// submission that a held send can still cancel.
+    /// After an accepted submit `sid`: when every recipient was refused at RCPT, nothing went
+    /// out, so the copy `email` (if known) goes back to Drafts, the record is destroyed once it
+    /// is back, and the send is an error naming them; when some were, a warning
+    /// ([`take_send_warning`]).
+    #[allow(clippy::too_many_arguments)]
+    fn check_refused(&self, op: &mut Operation, o: &Outgoing, sub_acc: &str, sid: &str, email: Option<&str>,
+        created: &Value, adopted: &mut Option<String>) -> R<()>
+    {
+        match self.refused_recipients(sub_acc, sid, created) {
+            Some((list, true)) => {
+                let refused = format!("the server refused every recipient: {}.", refused_list(&list));
+                let Some(email) = email else {
+                    op.clear();
+                    return Err(format!("{refused} The message is in Sent."));
+                };
+                if self.restore_draft_in(&self.account, email) {
+                    let _ = self.call(json!([["EmailSubmission/set", {"accountId": sub_acc, "destroy": [sid]}, "d"]]));
+                }
+                *adopted = self.refused_send_copy(op, email, o)?;
+                Err(refused)
+            }
+            Some((list, false)) => {
+                SEND_WARNING.with(|w| *w.borrow_mut() = Some(format!("Not delivered to {}.", refused_list(&list))));
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// The recipients a submission's `deliveryStatus` marks `delivered: "no"` (refused at RCPT),
     /// each with the server's SMTP reply, and whether that is every recipient. Reads the status
     /// from the create answer `created`, else from EmailSubmission/get; `None` when nothing was
@@ -2910,7 +2927,16 @@ impl Client {
         refused_in(&status)
     }
 
-    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String, undo: bool) -> R<Option<String>> {
+    /// The journaled submit `sid` turned out to be accepted: the send is done. `undo`: `sid` is a
+    /// submission that a held send can still cancel.
+    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String, undo: bool,
+        adopted: &mut Option<String>) -> R<Option<String>>
+    {
+        if undo {
+            let email = match &op.phase { Some(Phase::Submit(email)) => Some(email.clone()), _ => None };
+            let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
+            self.check_refused(&mut op, o, &sub_acc, &sid, email.as_deref(), &Value::Null, adopted)?;
+        }
         if let Some(Phase::Submit(email)) = &op.phase { self.retire_journaled_draft(&op, email); }
         if !op.same_content { return Err("The earlier version was sent. Review your changes before sending again.".into()); }
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
