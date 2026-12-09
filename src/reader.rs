@@ -319,6 +319,8 @@ struct State {
     /// Save to Files: the Files account, its draft-18 shape and own folders (id, name, depth).
     files: Option<(String, bool, Vec<(String, String, i32)>)>,
     files_loading: bool,
+    /// The sender-check details (SPF, DKIM, DMARC) are open.
+    checks_open: bool,
 }
 
 thread_local! {
@@ -419,6 +421,22 @@ fn banner(id: &str, tone: &str, icon: &str, kicker: &str, title: &str, detail: &
     RxBannerData { id: id.into(), tone: tone.into(), icon: icon.into(), kicker: kicker.into(), title: title.into(), detail: detail.into(), extra: extra.into(), actions }
 }
 
+/// The sender-check warning (Bulwark 1.22.2 email-viewer `sender-check-warning`): our server's
+/// SPF/DKIM/DMARC results do not back the From. "Details" opens the checks themselves.
+fn sender_check_banner(s: &State) -> Option<RxBannerData> {
+    let c = s.client.as_ref()?;
+    let t = trust_of(&s.msg, c);
+    let from = s.msg["from"][0]["email"].as_str().unwrap_or("");
+    let check = crate::auth::sender_check(&t, from)?;
+    let tone = match check.status { crate::auth::CheckStatus::Failed => "rose", crate::auth::CheckStatus::Unverified => "amber" };
+    let extra = if s.checks_open { crate::auth::check_lines(&t).join("\n") } else { String::new() };
+    let toggle = if s.checks_open { act("hide", "Hide details", 2) } else { act("details", "Details", 2) };
+    Some(banner("sender", tone, "\u{E7BA}", check.label(), &check.message(), crate::auth::CHECK_CAUTION, &extra, vec![toggle]))
+}
+
+/// "Details" / "Hide details" on the sender-check warning.
+pub fn toggle_sender_checks(open: bool) { set_step(|s| s.checks_open = open); }
+
 /// The banners of the open message.
 pub fn current_banners() -> Vec<RxBannerData> { ST.with(|s| banners(&s.borrow())) }
 
@@ -438,6 +456,8 @@ fn banners(s: &State) -> Vec<RxBannerData> {
         }
         View::Message => {}
     }
+    // first, as in Bulwark: read before the phishing mark and the attachments
+    if let Some(b) = sender_check_banner(s) { v.push(b); }
     if crate::ui::actions::links_off_at_open(&s.msg, false) {
         v.push(banner("phish", "rose", "\u{E7BA}", "Phishing",
             "This message is marked as phishing. Its links are turned off.", "", "", vec![]));
