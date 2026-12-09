@@ -13,8 +13,11 @@ on:
   push:
     tags: ["v*"]
 
+# Only publish can write (review F24). The other jobs run third-party build tools and keep no
+# credentials. No Actions cache: a release must not restore anything another workflow (pull
+# requests, the scheduled Upstream run with Bulwark's code) could have written (review F1).
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -25,6 +28,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Entry for the tag, and the release tools' tests
         shell: pwsh
         run: |
@@ -40,8 +45,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Version from the tag
         shell: bash
         run: |
@@ -109,8 +115,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Build dependencies
         run: |
           sudo apt-get update
@@ -140,8 +147,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Version from the tag
         run: |
           test "$(uname -m)" = arm64
@@ -162,8 +170,12 @@ jobs:
   publish:
     needs: [changelog, windows, linux, macos]
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: dist

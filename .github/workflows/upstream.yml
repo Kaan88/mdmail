@@ -59,12 +59,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/upstream_watch.py watch
 
-  # Runs Bulwark's code. No token reaches it, its job can only read, and nothing it writes is used
-  # except the checked *.sieve and cases.json files in the bulwark-scripts artifact.
+  # Runs Bulwark's code. No GITHUB_TOKEN reaches it, its job can only read, and nothing it writes is
+  # used except the checked *.sieve and cases.json files in the bulwark-scripts artifact.
+  # cache-mode: none, because the cache token is separate from permissions: and a schedule run
+  # could otherwise write main-scope caches that other workflows restore (review F1).
   bulwark-generate:
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    cache-mode: none
     permissions:
       contents: read
     steps:
@@ -277,5 +280,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLAN_RESULT: ${{ needs.plan.result }}
           GENERATE_RESULT: ${{ needs.bulwark-generate.result }}
+          LIVE_RESULT: ${{ needs.stalwart-live.result }}
+          BULWARK_RESULT: ${{ needs.bulwark.result }}
+          VERSIONS: ${{ needs.plan.outputs.versions }}
           BULWARK_TAG: ${{ needs.plan.outputs.latest_bulwark }}
         run: python3 tools/upstream_watch.py report-live downloaded
