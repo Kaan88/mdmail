@@ -77,6 +77,9 @@ pub struct Cache {
     pub archived_more: bool,
     /// The server refused the archive to a browser (OAuth) sign-in: it only allows the `full` scope.
     pub archived_oauth: bool,
+    /// The account (`account` key) whose server answered that the archive needs an Enterprise
+    /// licence it does not have: Recover deleted items leaves the list for that account (L11).
+    pub archive_unlicensed: Option<String>,
     pub templates: Vec<Value>,
     pub tpl_name: String,
     pub tpl_subject: String,
@@ -568,6 +571,7 @@ pub fn set_account(cache: &Shared, key: &str) {
     clear_tpl_form(&mut k);
     (k.templates, k.tpl_state) = (vec![], 0);
     (k.archived, k.archived_pos, k.archived_more, k.archived_oauth) = (vec![], 0, false, false);
+    k.archive_unlicensed = None;
     clear_vacation(&mut k);
 }
 
@@ -836,6 +840,11 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                             if k.account == key { k.archived = vec![]; k.archived_pos = 0; k.archived_more = false; k.archived_oauth = true; }
                             return Ok(());
                         }
+                        Err(e) if all.ids == 0 && e == UNLICENSED => {
+                            let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if k.account == key { k.archived = vec![]; k.archived_pos = 0; k.archived_more = false; k.archive_unlicensed = Some(key.clone()); }
+                            return Ok(());
+                        }
                         Err(e) => return Err(e),
                     };
                     all.ids += page.ids;
@@ -846,6 +855,8 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if k.account != key { return Ok(()); }
                 k.archived_oauth = false;
+                // the archive answered: a licence was added since, Recover is listed again
+                k.archive_unlicensed = None;
                 (k.archived, k.archived_pos) = (vec![], 0);
                 absorb_archived(&mut k, all);
             }
@@ -922,6 +933,22 @@ pub fn security_answered_empty(cache: &Shared) -> bool {
 
 const ARCHIVE_PAGE: usize = 100;
 
+/// The archive's answer without an Enterprise licence (Stalwart v1.2.4
+/// `jmap/src/registry/mod.rs` assert_enterprise_object: forbidden, "only available in the
+/// Enterprise edition").
+pub const UNLICENSED: &str = "Recovering deleted items needs a Stalwart Enterprise licence, and this server has none.";
+
+fn unlicensed(err: &Value) -> bool {
+    err["type"] == "forbidden" && ["description", "detail", "details"].iter()
+        .any(|f| err[*f].as_str().is_some_and(|d| d.contains("Enterprise edition")))
+}
+
+/// Why a page left the list for this session (settings-plan.md §3, L11), shown at the top of
+/// the page when a search or a link opens it anyway.
+pub fn unavailable_note(reason: &str) -> SettingRow {
+    row("section", "", "Not available on this server", reason, "", false)
+}
+
 /// One page of the archive, newest first: the ids from `position` (Stalwart sorts by id only, and
 /// ids are time-ordered, so id descending is newest first), then their items.
 struct ArchivePage { items: Vec<Value>, ids: usize, more: bool }
@@ -944,7 +971,10 @@ fn fetch_archived(c: &Client, position: usize) -> Result<ArchivePage, String> {
         }
         q = query(filter, sort)?;
     }
-    if q[0][0] == "error" { return Err(crate::jmap::method_error(&q[0][1])); }
+    if q[0][0] == "error" {
+        if unlicensed(&q[0][1]) { return Err(UNLICENSED.into()); }
+        return Err(crate::jmap::method_error(&q[0][1]));
+    }
     let mut ids: Vec<Value> = q[0][1]["ids"].as_array().cloned().unwrap_or_default();
     // one more than a page asked for tells whether there is a next page
     let more = ids.len() > ARCHIVE_PAGE;
@@ -2341,7 +2371,10 @@ mod tests {
         });
         let cache = Shared::default();
         set_account(&cache, &c.state_key());
+        // a licence answer from before goes once the archive answers
+        cache.lock().unwrap().archive_unlicensed = Some(c.state_key());
         load("recover", &c, &cache);
+        assert_eq!(cache.lock().unwrap().archive_unlicensed, None);
         let n = |cache: &Shared| { let k = cache.lock().unwrap(); (k.archived.len(), k.archived_more) };
         assert_eq!(n(&cache), (100, true));
         // Load more, then the reload every Settings job ends with
@@ -3690,5 +3723,12 @@ mod tests {
             assert!(plan.patch["textBody"].as_str().unwrap().contains("Thank you"));
             assert!(plan.patch["htmlBody"].is_string());
         }
+    }
+
+    #[test]
+    fn the_archive_without_a_licence_is_told_apart_from_a_missing_permission() {
+        assert!(unlicensed(&json!({"type": "forbidden", "description": "This feature is only available in the Enterprise edition. Obtain your trial license at https://license.stalw.art/trial."})));
+        assert!(!unlicensed(&json!({"type": "forbidden"})));
+        assert!(!unlicensed(&json!({"type": "unknownMethod", "description": "Enterprise edition"})));
     }
 }

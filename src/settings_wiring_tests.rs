@@ -500,6 +500,8 @@ fn the_pages_are_few_and_none_is_empty() {
     let ids: Vec<String> = p.tabs.iter().map(|t| t.id.clone()).collect();
     // the demo's list: no keystore pages
     assert!(!ids.iter().any(|i| i == "ai"));
+    // the demo has no session capabilities: it keeps every page (L11)
+    assert_eq!(p.shown().len(), ids.len());
     for id in &ids {
         assert!(p.open_id(id), "{id}");
         let settings = p.rows.iter().filter(|r| r.kind != "section").count();
