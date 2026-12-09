@@ -375,14 +375,19 @@ fn write_checkpoint(path: &Path, checkpoint: &Checkpoint) -> Result<(), String> 
     .map_err(|e| e.to_string())
 }
 
-fn device_id() -> Result<String, String> {
+/// Where this installation's device sync ID is kept.
+fn device_id_path() -> std::path::PathBuf {
     #[cfg(windows)]
-    let path = crate::platform::data_dir()
+    return crate::platform::data_dir()
         .join("device-sync")
         .join(crate::profile::current())
         .join("id");
     #[cfg(not(windows))]
-    let path = crate::account_data_dir().join("device-sync-id");
+    crate::account_data_dir().join("device-sync-id")
+}
+
+fn device_id() -> Result<String, String> {
+    let path = device_id_path();
     match std::fs::read_to_string(&path) {
         Ok(id) if crate::login_store::valid_id(&id) => Ok(id),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1445,8 +1450,10 @@ mod real_sync_tests {
                 Some(text) => std::fs::write(&checkpoint, text).unwrap(),
                 None => { let _ = std::fs::remove_file(&checkpoint); }
             }
-            std::fs::create_dir_all(crate::account_data_dir()).unwrap();
-            std::fs::write(crate::account_data_dir().join("device-sync-id"), &self.id).unwrap();
+            // the ID's own path: on Windows it is not under the account data folder
+            let id_path = device_id_path();
+            std::fs::create_dir_all(id_path.parent().unwrap()).unwrap();
+            std::fs::write(&id_path, &self.id).unwrap();
             for slot in SLOTS {
                 secrets::delete(slot);
             }
