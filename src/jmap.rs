@@ -207,7 +207,7 @@ pub const SESSION_EXPIRED: &str = "Session expired; sign in again.";
 /// A sign-in the server turned down (wrong or revoked credentials), as opposed to a network
 /// or server error that may pass: only the first kind is final and never retried.
 pub fn auth_rejected(e: &str) -> bool {
-    e.starts_with("The server did not accept the sign-in token") || e.starts_with("Wrong username or password")
+    e.starts_with("The server did not accept the sign-in token") || e.starts_with("Wrong username or password") || e.starts_with(MFA_REQUIRED)
         || e.starts_with("Session expired")
         || (e.starts_with("Token request failed (4") && ["invalid_grant", "invalid_client", "unauthorized_client"].iter().any(|k| e.contains(k)))
 }
@@ -345,6 +345,10 @@ pub fn cleared_password_rejection(v: &Value) -> Option<String> {
 /// `auth_rejected` treats it as one), then says the server was not asked and what to do. It does
 /// not name a cause: turning two-step sign-in on and a password change that ended the session
 /// both clear the saved password.
+/// What the server's 402 "MFA code required" says: the password was right, but it cannot sign in
+/// on its own (Stalwart does not take `password$code`). Final, like a rejection: nothing to retry.
+pub const MFA_REQUIRED: &str = "This account uses two-step sign-in (2FA): sign in with single sign-on in your browser, or with an app password.";
+
 /// What a rejected password sign-in says: also the way out for an account with 2FA.
 pub const PASSWORD_REJECTED: &str = "Wrong username or password. If this account uses two-step sign-in (2FA), a password alone cannot sign in here: use Sign in with single sign-on to sign in in your browser, or sign in with an app password.";
 
@@ -430,6 +434,7 @@ impl Client {
         if status == 401 {
             return Err(if oauth.is_some() { "The server did not accept the sign-in token.".into() } else { PASSWORD_REJECTED.into() });
         }
+        if status == 402 && oauth.is_none() { return Err(MFA_REQUIRED.into()); }
         if s.is_null() {
             return Err(format!("Server returned {status}"));
         }

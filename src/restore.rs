@@ -83,7 +83,7 @@ pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
         };
         crate::jmap::Client::connect_oauth(server, t)
     } else if let Some(e) = crate::jmap::cleared_password_rejection(&v) {
-        // a password that was cleared (two-step sign-in was turned on): nothing to try
+        // a password that was cleared (it cannot sign in on its own): nothing to try
         Err(e)
     } else {
         crate::jmap::Client::connect(server, v["authUser"].as_str().unwrap_or(user), v["pass"].as_str().unwrap_or(""))
@@ -176,7 +176,7 @@ mod tests {
         assert!(m.starts_with("This account: the saved"), "{m}");
         assert!(!m.starts_with(':') && !m.starts_with(' '));
         // the same for a token the JMAP server turned down and for a wrong password
-        for e in ["The server did not accept the sign-in token.", "Wrong username or password"] {
+        for e in ["The server did not accept the sign-in token.", "Wrong username or password", crate::jmap::MFA_REQUIRED] {
             assert!(matches!(restore_outcome(e, 0, "ann@example.test", "x"), RestoreOutcome::ShowForm(_)));
         }
     }

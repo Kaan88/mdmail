@@ -754,6 +754,7 @@ mod tests {
         let complete = r#"{"apiUrl":"/api","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"},"username":"mail"}"#;
         for (status, body, expected_error) in [
             ("401 Unauthorized", "{}", Some(jmap::PASSWORD_REJECTED)),
+            ("402 Payment Required", "{}", Some(jmap::MFA_REQUIRED)),
             ("200 OK", r#"{"apiUrl":"/api","username":"mail"}"#, Some("Account has no mail capability")),
             ("200 OK", r#"{"apiUrl":"","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"}}"#, Some("The server's API address is not valid.")),
             ("200 OK", complete, None),
