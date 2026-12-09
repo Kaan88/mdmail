@@ -1579,6 +1579,18 @@ mod tests {
     }
 
     #[test]
+    fn the_invitation_switch_syncs_as_a_setting_not_as_a_retired_value() {
+        assert!(!crate::settings::retired_key("calendarInvitationParsingEnabled"));
+        assert!(is_synced("calendarInvitationParsingEnabled"));
+        let mut s = Map::new();
+        s.insert("calendarInvitationParsingEnabled".into(), json!(false));
+        let (parts, manifest) = encode(&s, "2026-12-09T10:00:00.000Z", "0a1c").unwrap();
+        let Remote::Blob { settings, opaque, .. } = decode(&meta_of(&parts, &manifest)) else { panic!() };
+        assert_eq!(settings.get("calendarInvitationParsingEnabled"), Some(&json!(false)));
+        assert!(!opaque.contains_key("calendarInvitationParsingEnabled"), "not carried as opaque");
+    }
+
+    #[test]
     fn a_legacy_blob_with_string_parts_still_decodes() {
         let expected = blob(json!({"theme":"light"}), "2026-11-25T10:00:00.000Z");
         let text = r#"{"format":1,"settings":{"theme":"light"}}"#;

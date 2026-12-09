@@ -27,7 +27,7 @@ line = 700
 from = 150
 to = 230
 delta = 24
-expect = 212
+expect = 186
 tol = 3
 
 [[probe]]
@@ -36,16 +36,16 @@ pkg = "CAL"
 kind = "edge"
 axis = "y"
 line = 700
-from = 568
+from = 560
 to = 700
 delta = 24
-expect = 587
+expect = 613
 tol = 3
 
 [[probe]]
 id = "CAL.save"
 pkg = "CAL"
 kind = "present"
-rect = [909, 541, 985, 563]
+rect = [880, 565, 985, 595]
 token = "--accent"
 min = 300

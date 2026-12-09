@@ -1130,6 +1130,66 @@ pub fn apply_event_patch(target: &mut Value, patch: &serde_json::Map<String, Val
     }
 }
 
+/// Answer an invitation in the loaded copy of the events (`events`, the view's raw events), so
+/// the answer shows at once; then send it with [`rsvp`]. False when the event is not loaded.
+pub fn rsvp_local(events: &mut [Value], id: &str, pid: &str, status: &str, comment: Option<&str>) -> bool {
+    let id = base_id(id);
+    match events.iter_mut().find(|e| e["id"] == id) {
+        Some(e) => {
+            let p = &mut e["participants"][pid];
+            p["participationStatus"] = json!(status);
+            match comment.map(str::trim) {
+                Some("") => { if let Some(o) = p.as_object_mut() { o.remove("participationComment"); } }
+                Some(c) => p["participationComment"] = json!(c),
+                None => {}
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// The update that answers as participant `pid`: its participationStatus, and its note to the
+/// organizer (`Some("")` takes an old note away, `None` leaves it as it is).
+pub fn rsvp_update(pid: &str, status: &str, comment: Option<&str>) -> Value {
+    let mut p = crate::invite::rsvp_patch(pid, status);
+    if let (Some(c), Some(o)) = (comment.map(str::trim), p.as_object_mut()) {
+        let esc = pid.replace('~', "~0").replace('/', "~1");
+        o.insert(format!("participants/{esc}/participationComment"), if c.is_empty() { Value::Null } else { json!(c) });
+    }
+    p
+}
+
+/// Whether the user may answer invitations in calendar `cal`: not a webcal subscription (a
+/// refresh would undo it, and nobody is told), and the calendar grants `mayRSVP` or writing.
+/// An unknown calendar may not.
+pub fn may_rsvp(cal: Option<&Value>, subscription: bool) -> bool {
+    !subscription && cal.is_some_and(|c| c["myRights"]["mayRSVP"] == true || crate::cal_editor::writable(c, false))
+}
+
+/// The user's answer to an invitation in `e`, when they may give one there ([`may_rsvp`] of the
+/// event's calendar, `subs` the subscription calendars' ids): (participant id, status, note).
+pub fn rsvp_in(e: &Value, cals: &[Value], subs: &[String], mine: &[String]) -> Option<(String, String, String)> {
+    let cal = first_calendar(e);
+    if !may_rsvp(cals.iter().find(|c| c["id"] == cal.as_str()), subs.contains(&cal)) { return None; }
+    my_rsvp(e, mine)
+}
+
+/// The user's answer to an invitation as the event holds it: (participant id, status, note).
+/// None when the user is not a guest of it (or only organizes it).
+pub fn my_rsvp(e: &Value, mine: &[String]) -> Option<(String, String, String)> {
+    let (pid, st) = participation_in(e, mine)?;
+    let note = e["participants"][&pid]["participationComment"].as_str().unwrap_or("").to_string();
+    Some((pid, st, note))
+}
+
+/// Answer an invitation: patch the participant's participationStatus and let the server send the
+/// iTIP REPLY (blocking). The loaded copy is patched first with [`rsvp_local`].
+pub fn rsvp(c: &Client, id: &str, pid: &str, status: &str, comment: Option<&str>) -> Result<(), String> {
+    let id = base_id(id).to_string();
+    set_call(c, "CalendarEvent/set", json!({"update": {id: rsvp_update(pid, status, comment)}, "sendSchedulingMessages": true}))
+}
+
 fn ics_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
 }
@@ -1322,7 +1382,7 @@ mod glance_tests {
     use super::*;
 
     #[test]
-    fn no_tile_without_calendars_or_outside_the_range() {
+    fn no_tile_without_calendars_or_outside_the_range_and_rsvp_shows_at_once() {
         let now = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap().and_hms_opt(9, 0, 0).unwrap();
         let wk = (NaiveDate::from_ymd_opt(2026, 11, 16).unwrap(), NaiveDate::from_ymd_opt(2026, 11, 23).unwrap());
         let hidden = HashSet::new();
@@ -1331,6 +1391,10 @@ mod glance_tests {
         assert_eq!(glance_today(&[], &hidden, wk, true, now, false), Some((0, String::new())));
         assert_eq!(glance_tasks(&[], false), None);
         assert_eq!(glance_tasks(&[], true), Some((0, String::new())));
+        let mut evs = vec![json!({"id": "e1", "participants": {"p1": {"participationStatus": "needs-action"}}})];
+        assert!(rsvp_local(&mut evs, "e1|2026-11-20", "p1", "accepted", None));
+        assert_eq!(evs[0]["participants"]["p1"]["participationStatus"], "accepted");
+        assert!(!rsvp_local(&mut evs, "e2", "p1", "accepted", None));
     }
 
     fn occ(h: u32, m: u32, mins: i64) -> Occ {
@@ -1371,4 +1435,43 @@ mod glance_tests {
         assert_eq!(lanes(&[occ(9, 0, 10), occ(9, 30, 10)]), [(0, 1, 1), (0, 1, 1)]);
     }
 
+    #[test]
+    fn an_answer_carries_its_note_and_a_cleared_note_goes() {
+        let u = rsvp_update("p/1", "tentative", Some(" Late by 10 "));
+        assert_eq!(u["participants/p~11/participationStatus"], "tentative");
+        assert_eq!(u["participants/p~11/participationComment"], "Late by 10");
+        assert!(rsvp_update("p1", "accepted", Some("")).as_object().unwrap()["participants/p1/participationComment"].is_null());
+        assert!(rsvp_update("p1", "accepted", None).get("participants/p1/participationComment").is_none());
+        let mine = vec!["me@x.org".to_string()];
+        let mut evs = vec![json!({"id": "e1", "participants": {
+            "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}, "participationStatus": "accepted"},
+            "m": {"calendarAddress": "mailto:Me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}}})];
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "needs-action".into(), String::new())));
+        assert!(rsvp_local(&mut evs, "e1", "m", "declined", Some("Away")));
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "declined".into(), "Away".into())));
+        assert!(rsvp_local(&mut evs, "e1", "m", "accepted", Some("")));
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "accepted".into(), String::new())));
+        // the organizer has no answer to give
+        assert_eq!(my_rsvp(&evs[0], &["org@x.org".to_string()]), None);
+    }
+
+    #[test]
+    fn no_answers_in_subscriptions_or_calendars_without_the_right() {
+        let mine = vec!["me@x.org".to_string()];
+        let cals = vec![
+            json!({"id": "own", "myRights": {"mayWriteAll": true}}),
+            json!({"id": "B~ro", "myRights": {"mayReadItems": true}}),
+            json!({"id": "B~rsvp", "myRights": {"mayReadItems": true, "mayRSVP": true}}),
+            json!({"id": "sub", "myRights": {"mayWriteAll": true}}),
+        ];
+        let subs = vec!["sub".to_string()];
+        let ev = |cal: &str| json!({"id": "e", "calendarIds": {cal: true}, "participants": {
+            "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}},
+            "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}}});
+        assert!(rsvp_in(&ev("own"), &cals, &subs, &mine).is_some());
+        assert!(rsvp_in(&ev("B~rsvp"), &cals, &subs, &mine).is_some(), "mayRSVP is enough");
+        assert!(rsvp_in(&ev("B~ro"), &cals, &subs, &mine).is_none(), "read-only");
+        assert!(rsvp_in(&ev("sub"), &cals, &subs, &mine).is_none(), "a webcal subscription");
+        assert!(rsvp_in(&ev("gone"), &cals, &subs, &mine).is_none(), "an unknown calendar");
+    }
 }

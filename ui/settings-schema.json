@@ -1673,6 +1673,25 @@
      ]
     },
     {
+     "kind": "select",
+     "label": "Organise invitations as",
+     "desc": "The calendar address used as organiser when you invite people to events.",
+     "key": "",
+     "options": [
+      [
+       "i.id",
+       "i.name && i.name !== address ? `${i.name"
+      ]
+     ]
+    },
+    {
+     "kind": "toggle",
+     "label": "Show invitations from mail",
+     "desc": "Detect calendar invitations in email attachments and show calendar actions",
+     "key": "calendarInvitationParsingEnabled",
+     "default": true
+    },
+    {
      "kind": "toggle",
      "label": "Show time in month view",
      "desc": "Display event times in the month calendar view. On small screens this shows full event entries instead of dots.",
