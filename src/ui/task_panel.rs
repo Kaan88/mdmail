@@ -231,6 +231,9 @@ impl TaskPanel {
         let patch = cal_extra::task_patch(&self.base, &cur, &crate::platform::local_tz());
         if patch.is_empty() { return TAct::None; }
         self.base = TaskForm { title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.clone() }, ..cur };
+        // what the server now holds, so a start keeps following the due date
+        if let Some(s) = patch.get("start") { self.base.start = s.as_str().unwrap_or("").into(); }
+        if let Some(d) = patch.get("due") { self.base.due_raw = d.as_str().unwrap_or("").into(); }
         TAct::Patch(self.id.clone(), patch)
     }
 
@@ -780,6 +783,17 @@ mod tests {
         p.remove_step(0);
         let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
         assert_eq!(patch["checklist"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_start_set_by_repeating_follows_later_due_moves() {
+        let mut p = panel();
+        p.set_repeat(2);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["start"], "2026-11-25T17:00:00");
+        p.set_due(NaiveDate::from_ymd_opt(2026, 11, 27), Some((17, 0)));
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["start"], patch["due"]);
     }
 
     #[test]

@@ -258,33 +258,48 @@ pub fn due_label(t: &Value, today: NaiveDate, f: &crate::cal_fmt::DateFmt) -> (S
 
 // ---------------- repeating tasks (Bulwark lib/calendar-tasks.ts) ----------------
 
-/// The occurrences of a repeating task whose due date lies in [from, to): recurrence id, due
-/// date and override. A series repeats by its due date (by its start when it has none).
-pub fn task_occurrences(t: &Value, from: chrono::NaiveDateTime, to: chrono::NaiveDateTime) -> Vec<(String, chrono::NaiveDateTime, Option<Value>)> {
-    let anchor = if t["due"].is_string() { &t["due"] } else { &t["start"] };
-    if !anchor.is_string() { return vec![]; }
+/// One occurrence of a repeating task: its recurrence id (the occurrence's start, as Stalwart
+/// and Bulwark key overrides), start, due date and override.
+#[derive(Clone, Debug)]
+pub struct TaskOcc {
+    pub rid: String,
+    pub start: chrono::NaiveDateTime,
+    pub due: chrono::NaiveDateTime,
+    pub patch: Option<Value>,
+}
+
+/// The occurrences of a repeating task starting in [from, to). The series repeats from its start
+/// (its due date when it has none); each occurrence is due as long after its start as the series
+/// is, unless its override moves the due date. `all_overrides` reads every override (reminders,
+/// the next open one), not the view's capped number; excluded ones then come back marked.
+pub fn task_occurrences(t: &Value, from: chrono::NaiveDateTime, to: chrono::NaiveDateTime, all_overrides: bool) -> Vec<TaskOcc> {
+    let due = t["due"].as_str().and_then(parse_local);
+    let start = t["start"].as_str().and_then(parse_local);
+    let Some(anchor) = start.or(due) else { return vec![] };
+    let lead = due.map_or(Duration::zero(), |d| d - anchor);
     let mut s = t.clone();
-    s["start"] = anchor.clone();
+    s["start"] = json!(recurrence::fmt_local(anchor));
     s["duration"] = json!("PT0S");
     s["showWithoutTime"] = json!(false);
-    if let Some(o) = s["recurrenceOverrides"].as_object_mut() {
-        for p in o.values_mut() { if let Some(d) = p.get("due").cloned() { p["start"] = d; } }
-    }
-    recurrence::occurrences(&s, from, to).into_iter().filter(|o| o.start >= from)
-        .map(|o| (o.rid.unwrap_or_else(|| recurrence::fmt_local(o.start)), o.start, o.patch)).collect()
+    let occ = if all_overrides { recurrence::occurrences_for_reminders(&s, from, to).0 } else { recurrence::occurrences(&s, from, to) };
+    occ.into_iter().filter(|o| o.start >= from).map(|o| {
+        let due = o.patch.as_ref().and_then(|p| p["due"].as_str()).and_then(parse_local).unwrap_or(o.start + lead);
+        TaskOcc { rid: o.rid.unwrap_or_else(|| recurrence::fmt_local(o.start)), start: o.start, due, patch: o.patch }
+    }).collect()
+}
+
+fn occ_finished(p: &Option<Value>) -> bool {
+    p.as_ref().is_some_and(|p| p["progress"] == "completed" || p["progress"] == "cancelled" || p["excluded"] == true)
 }
 
 /// The first occurrence of a repeating task that is neither done, cancelled nor left out (Bulwark
-/// nextOpenOccurrence): its recurrence id and due date. None for a task that does not repeat or
-/// a series that is finished.
-pub fn next_open_occurrence(t: &Value) -> Option<(String, chrono::NaiveDateTime)> {
+/// nextOpenOccurrence). None for a task that does not repeat or a series that is finished.
+pub fn next_open_occurrence(t: &Value) -> Option<TaskOcc> {
     if recurrence::rules(t).is_empty() || t["progress"] == "completed" || t["progress"] == "cancelled" { return None; }
     let anchor = t["start"].as_str().or(t["due"].as_str()).and_then(parse_local)?;
     for year in 0..25 {
         let from = anchor + Duration::days(year * 366);
-        let open = task_occurrences(t, from, from + Duration::days(366)).into_iter()
-            .find(|(_, _, p)| !p.as_ref().is_some_and(|p| p["progress"] == "completed" || p["progress"] == "cancelled" || p["excluded"] == true));
-        if let Some((rid, due, _)) = open { return Some((rid, due)); }
+        if let Some(o) = task_occurrences(t, from, from + Duration::days(366), true).into_iter().find(|o| !occ_finished(&o.patch)) { return Some(o); }
     }
     None
 }
@@ -292,36 +307,77 @@ pub fn next_open_occurrence(t: &Value) -> Option<(String, chrono::NaiveDateTime)
 /// A task as the list shows it (Bulwark asListedTask): a series as its first open occurrence
 /// (that due date, its override's changes), under the series' id. Other tasks as they are.
 pub fn listed_task(t: &Value) -> Value {
-    let Some((rid, due)) = next_open_occurrence(t) else { return t.clone() };
+    let Some(o) = next_open_occurrence(t) else { return t.clone() };
     let mut l = t.clone();
-    if let Some(p) = t["recurrenceOverrides"].get(&rid).and_then(Value::as_object) {
-        for (k, v) in p { if !["id", "uid", "@type", "calendarIds", "recurrenceRules", "recurrenceOverrides"].contains(&k.as_str()) { l[k] = v.clone(); } }
+    if let Some(p) = o.patch.as_ref().and_then(Value::as_object) {
+        for (k, v) in p { if !OVERRIDE_DROP.contains(&k.as_str()) { l[k] = v.clone(); } }
     }
-    if t["due"].is_string() { l["due"] = json!(recurrence::fmt_local(due)); }
+    if t["due"].is_string() { l["due"] = json!(recurrence::fmt_local(o.due)); }
+    if t["start"].is_string() { l["start"] = json!(recurrence::fmt_local(o.start)); }
     l
 }
 
-/// A write of `patch` to task `master`: ticking off a series completes its first open
-/// occurrence through a recurrence override, and the series only when none is left open
-/// (Bulwark task-store toggleTaskComplete). Anything else goes as it is.
-pub fn series_progress_patch(master: &Value, mut patch: Map<String, Value>) -> Map<String, Value> {
-    if patch.get("progress") != Some(&json!("completed")) { return patch; }
-    let Some((rid, _)) = next_open_occurrence(master) else { return patch };
-    patch.remove("progress");
-    let mut entry = master["recurrenceOverrides"].get(&rid).and_then(Value::as_object).cloned().unwrap_or_default();
-    for k in ["id", "uid", "@type", "calendarIds", "recurrenceRules", "recurrenceOverrides"] { entry.remove(k); }
-    entry.insert("progress".into(), json!("completed"));
-    let mut after = master.clone();
-    if !after["recurrenceOverrides"].is_object() { after["recurrenceOverrides"] = json!({}); }
-    after["recurrenceOverrides"][&rid] = Value::Object(entry.clone());
+const OVERRIDE_DROP: [&str; 6] = ["id", "uid", "@type", "calendarIds", "recurrenceRules", "recurrenceOverrides"];
+
+/// The patch setting override `rid` of `master` to `entry`: a path into an existing map, the
+/// whole map when there is none yet (Bulwark overridePatch).
+fn override_patch(master: &Value, rid: &str, entry: Map<String, Value>, patch: &mut Map<String, Value>) {
     if master["recurrenceOverrides"].as_object().is_some_and(|o| !o.is_empty()) {
         patch.insert(format!("recurrenceOverrides/{rid}"), Value::Object(entry));
     } else {
         patch.insert("recurrenceOverrides".into(), json!({ rid: Value::Object(entry) }));
     }
+}
+
+fn override_entry(master: &Value, rid: &str, progress: &str) -> Map<String, Value> {
+    let mut entry = master["recurrenceOverrides"].get(rid).and_then(Value::as_object).cloned().unwrap_or_default();
+    for k in OVERRIDE_DROP { entry.remove(k); }
+    entry.insert("progress".into(), json!(progress));
+    entry
+}
+
+/// The occurrence a series ticked off last: its latest completed override.
+pub fn last_completed_occurrence(master: &Value) -> Option<String> {
+    master["recurrenceOverrides"].as_object()?.iter().filter(|(_, p)| p["progress"] == "completed")
+        .filter_map(|(k, _)| parse_local(k).map(|d| (d, k.clone()))).max().map(|(_, k)| k)
+}
+
+/// Reopen occurrence `rid` of a series (the last one ticked off when None), and the series with
+/// it when it was closed: the Undo of a tick and an unticked series.
+pub fn task_reopen_patch(master: &Value, rid: Option<&str>) -> Option<Map<String, Value>> {
+    let rid = rid.map(String::from).or_else(|| last_completed_occurrence(master))?;
+    let mut patch = Map::new();
+    override_patch(master, &rid, override_entry(master, &rid, "needs-action"), &mut patch);
+    if master["progress"] == "completed" { patch.insert("progress".into(), json!("needs-action")); }
+    Some(patch)
+}
+
+/// A write of `patch` to task `master`: ticking off a series completes its first open
+/// occurrence through a recurrence override, and the series only when none is left open
+/// (Bulwark task-store toggleTaskComplete); unticking one reopens the occurrence ticked off
+/// last. Anything else goes as it is.
+pub fn series_progress_patch(master: &Value, mut patch: Map<String, Value>) -> Map<String, Value> {
+    if recurrence::rules(master).is_empty() { return patch; }
+    if patch.get("progress") == Some(&json!("needs-action")) && !patch.contains_key("recurrenceRules") {
+        let Some(reopen) = task_reopen_patch(master, None) else { return patch };
+        patch.remove("progress");
+        patch.extend(reopen);
+        return patch;
+    }
+    if patch.get("progress") != Some(&json!("completed")) { return patch; }
+    let Some(o) = next_open_occurrence(master) else { return patch };
+    patch.remove("progress");
+    let entry = override_entry(master, &o.rid, "completed");
+    let mut after = master.clone();
+    if !after["recurrenceOverrides"].is_object() { after["recurrenceOverrides"] = json!({}); }
+    after["recurrenceOverrides"][&o.rid] = Value::Object(entry.clone());
+    override_patch(master, &o.rid, entry, &mut patch);
     if next_open_occurrence(&after).is_none() { patch.insert("progress".into(), json!("completed")); }
     patch
 }
+
+/// The occurrence a tick of `master` completes (for its Undo): None when the task does not repeat.
+pub fn tick_target(master: &Value) -> Option<String> { next_open_occurrence(master).map(|o| o.rid) }
 
 /// Which tasks a filter lists: 0 all, 1 pending, 2 overdue, 3 completed.
 pub fn task_matches(t: &Value, filter: i32, today: NaiveDate) -> bool {
@@ -540,6 +596,8 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
         b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
     }
     if new.list != old.list && !new.list.is_empty() { b.insert("calendarIds".into(), json!({ new.list.clone(): true })); }
+    // Never takes the occurrences' changes off with the rule
+    if b.get("recurrenceRules").is_some_and(Value::is_null) { b.insert("recurrenceOverrides".into(), Value::Null); }
     // a series repeats from its start: a task that becomes one gets its due date as start, and
     // a start at the due date moves with it (Bulwark task-modal)
     let new_due = fields(new).get("due").cloned().filter(Value::is_string);
@@ -1840,7 +1898,7 @@ mod tests {
     #[test]
     fn ticking_a_series_completes_one_occurrence() {
         let t = weekly_task();
-        assert_eq!(next_open_occurrence(&t).unwrap().0, "2026-12-01T09:00:00");
+        assert_eq!(next_open_occurrence(&t).unwrap().rid, "2026-12-01T09:00:00");
         let mut done = Map::new();
         done.insert("progress".into(), json!("completed"));
         let p = series_progress_patch(&t, done.clone());
@@ -1864,6 +1922,63 @@ mod tests {
         let mut open = Map::new();
         open.insert("progress".into(), json!("in-process"));
         assert_eq!(series_progress_patch(&t, open.clone()), open);
+    }
+
+    /// Start a day before the due date; overrides keyed by start (as Bulwark and Stalwart write).
+    fn start_keyed_task() -> Value {
+        json!({"id": "s2", "@type": "Task", "title": "Report", "start": "2026-12-01T09:00:00", "due": "2026-12-02T17:00:00", "timeZone": "UTC", "showWithoutTime": false,
+            "progress": "needs-action", "calendarIds": {"c1": true}, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "count": 3}],
+            "recurrenceOverrides": {"2026-12-01T09:00:00": {"progress": "completed"}},
+            "alerts": {"a": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT1H", "relativeTo": "end"}, "action": "display"},
+                "b": {"@type": "Alert", "trigger": {"@type": "AbsoluteTrigger", "when": "2026-11-30T08:00:00Z"}, "action": "display"}}})
+    }
+
+    #[test]
+    fn series_with_a_start_key_occurrences_by_start() {
+        let t = start_keyed_task();
+        let o = next_open_occurrence(&t).unwrap();
+        assert_eq!(o.rid, "2026-12-08T09:00:00", "the start-keyed override marks the first done");
+        assert_eq!(recurrence::fmt_local(o.due), "2026-12-09T17:00:00", "due as long after the start as the series");
+        let l = listed_task(&t);
+        assert_eq!((l["start"].as_str(), l["due"].as_str()), (Some("2026-12-08T09:00:00"), Some("2026-12-09T17:00:00")));
+        let mut done = Map::new();
+        done.insert("progress".into(), json!("completed"));
+        assert_eq!(series_progress_patch(&t, done)["recurrenceOverrides/2026-12-08T09:00:00"], json!({"progress": "completed"}));
+        // reminders: before each open occurrence's due date; the set-time one once
+        let due = crate::reminders::due_between(&[t], &[], 1_793_000_000_000, 1_799_000_000_000, true);
+        let mut fire: Vec<String> = due.iter().map(|d| chrono::DateTime::from_timestamp_millis(d.fire_ms).unwrap().format("%m-%d %H:%M").to_string()).collect();
+        fire.sort();
+        assert_eq!(fire, ["11-30 08:00", "12-09 16:00", "12-16 16:00"]);
+    }
+
+    #[test]
+    fn a_ticked_occurrence_can_be_reopened() {
+        let t = weekly_task();
+        let mut done = Map::new();
+        done.insert("progress".into(), json!("completed"));
+        let rid = tick_target(&t).unwrap();
+        let mut after = t.clone();
+        crate::calendar::apply_event_patch(&mut after, &series_progress_patch(&t, done));
+        assert_eq!(listed_task(&after)["due"], "2026-12-08T09:00:00");
+        // the Undo opens that one again
+        let p = task_reopen_patch(&after, Some(&rid)).unwrap();
+        assert_eq!(p[&format!("recurrenceOverrides/{rid}")]["progress"], "needs-action");
+        assert!(!p.contains_key("progress"));
+        // unticking reopens the one ticked last, and a closed series with it
+        let mut closed = t.clone();
+        closed["progress"] = json!("completed");
+        closed["recurrenceOverrides"] = json!({"2026-12-01T09:00:00": {"progress": "completed"}, "2026-12-08T09:00:00": {"progress": "completed"}, "2026-12-15T09:00:00": {"progress": "completed"}});
+        let mut undone = Map::new();
+        undone.insert("progress".into(), json!("needs-action"));
+        let p = series_progress_patch(&closed, undone);
+        assert_eq!(p["recurrenceOverrides/2026-12-15T09:00:00"]["progress"], "needs-action");
+        assert_eq!(p["progress"], "needs-action");
+        // Never takes the overrides off with the rule
+        let old = task_form(Some(&closed));
+        let mut f = old.clone();
+        f.repeat = 0;
+        let p = task_patch(&old, &f, "UTC");
+        assert!(p["recurrenceRules"].is_null() && p["recurrenceOverrides"].is_null() && p.contains_key("recurrenceOverrides"));
     }
 
     #[test]

@@ -105,7 +105,7 @@ impl CalExpansion {
             let own = cal_extra::own_lists(&self.cals, &self.subs);
             let flagged = own.iter().any(|c| c["_tasks"] == true);
             let mut open = HashMap::new();
-            for task in tasks.iter().filter(|t| !t.done) { *open.entry(task.form.list.as_str()).or_insert(0) += 1; }
+            for task in tasks.iter().filter(|t| !t.finished) { *open.entry(task.form.list.as_str()).or_insert(0) += 1; }
             let lists = own.into_iter().filter(|c| c["id"] != calendar::BIRTHDAY_CAL && (!flagged || c["_tasks"] == true)).map(|c| {
                 let id = c["id"].as_str().unwrap_or_default();
                 (id.to_owned(), cal_editor::calendar_label(c), cp::color_of(&self.cals, id), open.get(id).copied().unwrap_or(0))
@@ -134,6 +134,8 @@ enum Op {
     Resize { id: String, start: NaiveDateTime, end: NaiveDateTime, scope: i32 },
     Visible(String, bool),
     TaskDone(String, bool),
+    /// Reopen occurrence (recurrence id) of a repeating task: the Undo of its tick.
+    TaskReopen(String, String),
     NewTask(String, String),
     /// Changes to a task: its id and the update.
     TaskPatch(String, serde_json::Map<String, Value>),
@@ -937,15 +939,37 @@ impl Shell {
 
     /// Runs a change: on the server through the write queue, or on the demo's events. The page
     /// shows "Saving..." until it is done; `ok` is the status line after it.
+    fn task_tick_undo(&self, id: &str) -> Option<UndoOp> {
+        let m = self.cal.events.iter().find(|e| e["id"] == calendar::base_id(id))?;
+        cal_extra::tick_target(m).map(|rid| UndoOp::TaskReopen { id: id.to_string(), rid })
+    }
+
     fn cal_write(&mut self, op: Op, ok: String) {
         // a drag that moved an event offers Undo, but not for a series moved whole or from here on: its
         // occurrences take new ids once the start moves, so a move back could not find them
         let undo = match &op {
             Op::Move { id, scope, .. } if move_undoable(id, *scope) => self.cal.page.as_ref().and_then(|p| p.occurrence_start(id))
                 .map(|(to, all_day)| UndoOp::CalendarMove { id: id.clone(), to, all_day, scope: *scope }),
+            // ticking off a repeating task completes one occurrence: Undo opens it again
+            Op::TaskDone(id, true) => self.task_tick_undo(id),
+            Op::TaskPatch(id, p) if p.get("progress") == Some(&json!("completed")) => self.task_tick_undo(id),
             _ => None,
         };
+        let ok = if undo.is_some() && ok.is_empty() { "Occurrence done.".to_string() } else { ok };
         self.cal_write_with(op, ok, undo);
+    }
+
+    /// A repeating task as the server holds it now (another device may have ticked off an
+    /// occurrence since the list was read; Bulwark task-store reads it first). Others: None.
+    fn fresh_series(c: &crate::jmap::Client, local: Option<Value>, id: &str) -> Option<Value> {
+        let m = local?;
+        if recurrence::rules(&m).is_empty() { return None; }
+        Some(cal_editor::read_event(c, id).unwrap_or(m))
+    }
+
+    /// The Undo of a ticked occurrence: it is open again (this write offers no Undo itself).
+    pub(super) fn cal_undo_task(&mut self, id: String, rid: String) {
+        self.cal_write_with(Op::TaskReopen(id, rid), "Task reopened.".into(), None);
     }
 
     /// Undo of a drag: the occurrence goes back to its old start (this write offers no Undo itself).
@@ -1083,11 +1107,16 @@ impl Shell {
             Op::TaskDone(id, done) => {
                 let mut patch = serde_json::Map::new();
                 patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
-                let patch = find(&id).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch));
-                calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: patch}}))
+                let patch = Self::fresh_series(c, find(&id), &id).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch));
+                cal_editor::update(c, &id, patch, false)
+            }
+            Op::TaskReopen(id, rid) => {
+                let m = Self::fresh_series(c, find(&id), &id).ok_or("That task is gone.")?;
+                let patch = cal_extra::task_reopen_patch(&m, Some(&rid)).ok_or("That task is gone.")?;
+                cal_editor::update(c, &id, patch, false)
             }
             Op::TaskPatch(id, patch) => {
-                let patch = find(&id).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch));
+                let patch = Self::fresh_series(c, find(&id), &id).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch));
                 cal_editor::update(c, &id, patch, false)
             }
             Op::NewTask(title, due) => {
@@ -1511,6 +1540,12 @@ impl Shell {
                 let mut patch = serde_json::Map::new();
                 patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
                 let patch = cal_extra::series_progress_patch(&self.cal.events[at], patch);
+                apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
+                Ok(0)
+            }
+            Op::TaskReopen(id, rid) => {
+                let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
+                let patch = cal_extra::task_reopen_patch(&self.cal.events[at], Some(&rid)).ok_or("That task is gone.")?;
                 apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
                 Ok(0)
             }

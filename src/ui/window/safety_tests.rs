@@ -18,6 +18,7 @@ const TABLE: &[Row] = &[
     Row { command: "Contacts: merge duplicates (one set or all)", net: Net::Confirm, file: "contacts_view.rs", anchor: "fn contacts_merge_ask", must: "Ask::MergeContacts" },
     Row { command: "Contacts: delete a contact", net: Net::Confirm, file: "contacts_view.rs", anchor: "Act::Delete(id) =>", must: "Ask::Contact" },
     Row { command: "Calendar: drag an event to a new time", net: Net::Undo, file: "calendar_view.rs", anchor: "fn cal_write(", must: "UndoOp::CalendarMove" },
+    Row { command: "Tasks: tick off a repeating task", net: Net::Undo, file: "calendar_view.rs", anchor: "fn task_tick_undo(", must: "UndoOp::TaskReopen" },
     Row { command: "Calendar: delete an event", net: Net::Confirm, file: "../calendar_page.rs", anchor: "pub fn ask_delete", must: "Ask::Delete" },
     Row { command: "Calendar: unsubscribe from a calendar", net: Net::Confirm, file: "../calendar_page.rs", anchor: "CtxAct::SubRemove(id) =>", must: "Ask::Unsubscribe" },
     Row { command: "Folders: drag a folder in the tree", net: Net::Undo, file: "folder_menu.rs", anchor: "fn reorder_folder", must: "folder_write_undoable" },
@@ -73,6 +74,7 @@ fn a_drags_undo_belongs_to_its_account_and_says_undo() {
         UndoOp::CalendarMove { id: "e".into(), to: moved, all_day: false, scope: 2 },
         UndoOp::FolderOrder(vec![("f".into(), json!({"parentId": null, "sortOrder": 3}))]),
         UndoOp::FilesMove(vec![("acc".into(), json!({"update": {"n": {"parentId": null}}}))]),
+        UndoOp::TaskReopen { id: "t".into(), rid: "2040-02-07T09:00:00".into() },
     ] {
         let line = Status::success("Moved").with_action(sh.undo_action(op));
         assert_eq!(line.action().map(StatusAction::label), Some("Undo"));

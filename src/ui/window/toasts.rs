@@ -341,6 +341,7 @@ impl Shell {
     fn run_undo_op(&mut self, cx: &mut Cx<'_, Msg>, op: UndoOp) {
         match op {
             UndoOp::CalendarMove { id, to, all_day, scope } => self.cal_undo_move(id, to, all_day, scope),
+            UndoOp::TaskReopen { id, rid } => self.cal_undo_task(id, rid),
             UndoOp::FolderOrder(patches) => self.folder_undo_order(cx, patches),
             UndoOp::FilesMove(plans) => self.files_undo_move(cx, plans),
         }
