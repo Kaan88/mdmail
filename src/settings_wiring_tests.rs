@@ -463,6 +463,33 @@ fn every_setting_has_one_page() {
     for key in ["fontSize", "plainTextFont", "sendConfirmation", "confirmDelete", "confirmArchive", "mailViewMode", "spellCheck"] {
         assert!(seen.contains_key(key), "{key} has no page");
     }
+    // Bulwark's Accessibility homes (settings-plan.md lane 10)
+    for key in ["fontSize", "mailTextScale", "mailViewMode", "plainTextFont", "showRowActionButton", "unreadCountStyle",
+        "toastDuration", "sendConfirmation", "confirmDelete", "confirmArchive"] {
+        assert_eq!(seen.get(key).map(String::as_str), Some(settings::page::ACCESSIBILITY), "{key}");
+    }
+}
+
+#[test]
+fn accessibility_and_appearance_sections_follow_bulwark() {
+    let s = Settings::with_prefs(Map::new());
+    let heads = |id: &str| -> Vec<String> { page_rows(&s, id).into_iter().filter(|r| r.kind == "section").map(|r| r.label).collect() };
+    assert_eq!(heads(settings::page::APPEARANCE), ["Light or dark", "Colour", "Text & motion", "Layout", "Sidebar", "Shape"]);
+    assert_eq!(heads(settings::page::ACCESSIBILITY), ["Text and reading", "Colour and contrast", "Motion", "Keyboard and focus",
+        "Pointer and touch", "Mail", "Timing and mistakes", "Alerts and distractions", "Reset"]);
+    assert!(!heads(settings::page::NOTIFICATIONS).iter().any(|h| h == "In-app notices"));
+    let section_of = |id: &str, key: &str| -> String {
+        let mut cur = String::new();
+        for r in page_rows(&s, id) {
+            if r.kind == "section" { cur = r.label; } else if r.key == key { return cur; }
+        }
+        panic!("{key} not on {id}")
+    };
+    for (key, head) in [("fontSize", "Text and reading"), ("plainTextFont", "Text and reading"), ("showRowActionButton", "Pointer and touch"),
+        ("mailViewMode", "Mail"), ("mailTextScale", "Mail"), ("toastDuration", "Timing and mistakes"), ("sendConfirmation", "Timing and mistakes"),
+        ("confirmDelete", "Timing and mistakes"), ("confirmArchive", "Timing and mistakes"), ("unreadCountStyle", "Alerts and distractions")] {
+        assert_eq!(section_of(settings::page::ACCESSIBILITY, key), head, "{key}");
+    }
 }
 
 #[test]
@@ -851,14 +878,17 @@ fn a_backup_that_holds_removed_settings_imports_without_them() {
 }
 
 #[test]
-fn accessibility_reset_touches_only_what_its_page_is_home_of() {
+fn accessibility_reset_puts_back_exactly_its_page_rows() {
     let _scope = settings::CacheScope::new();
     let mut s = Settings::with_prefs(Map::new());
     let page_keys: Vec<String> = page_rows(&s, "accessibility").into_iter().map(|r| r.key).collect();
-    for k in crate::a11y::reset_keys() { assert!(page_keys.iter().any(|p| p == k), "{k} is reset but not on the Accessibility page"); }
-    for k in ["fontSize", "plainTextFont", "mailViewMode", "mailTextScale", "toastDuration", "showRowActionButton", "unreadCountStyle", "confirmDelete", "confirmArchive", "doNotDisturb"] {
-        assert!(!crate::a11y::reset_keys().contains(&k), "{k} belongs to another page");
-    }
+    // exactly the page's rows, no more, no less
+    let mut shown: Vec<&str> = page_keys.iter().map(String::as_str).filter(|k| !k.is_empty() && *k != "a11y.reset").collect();
+    let mut reset = crate::a11y::reset_keys();
+    shown.sort_unstable();
+    reset.sort_unstable();
+    assert_eq!(reset, shown);
+    assert!(!crate::a11y::reset_keys().contains(&"doNotDisturb"), "Do not disturb belongs to Notifications");
     let before = serde_json::json!({
         "underlineLinks": true, "mailTextScale": 2, "fontSize": "huge", "plainTextFont": "mono",
         "mailViewMode": "plain", "confirmDelete": true, "doNotDisturb": true, "theme": "light",
@@ -867,9 +897,9 @@ fn accessibility_reset_touches_only_what_its_page_is_home_of() {
     let start = s.prefs.clone();
     s.set("a11y.reset", serde_json::Value::Null, &mut crate::ai::Config::default());
     let changed = settings::changed_keys(&start, &settings::snapshot());
-    assert_eq!(changed, ["underlineLinks"]);
+    assert_eq!(changed, ["confirmDelete", "fontSize", "mailTextScale", "mailViewMode", "plainTextFont", "underlineLinks"]);
     let after = settings::snapshot();
-    for k in ["fontSize", "plainTextFont", "mailViewMode", "confirmDelete", "doNotDisturb", "theme"] { assert_eq!(after.get(k), start.get(k), "{k}"); }
+    for k in ["doNotDisturb", "theme"] { assert_eq!(after.get(k), start.get(k), "{k}"); }
 }
 
 #[test]

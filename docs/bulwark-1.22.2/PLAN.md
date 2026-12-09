@@ -151,7 +151,7 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
 7. Message list absorbs Deleting & retention (S). Done 2026-12-09 (branch `settings/lane7-messagelist`).
 8. Reading › Downloads (S). Done 2026-12-09 (branch `settings/lane8-reading`).
 9. Notifications regroup (S). Done 2026-12-09 (branch `settings/lane9-notifications`).
-10. Accessibility homes, as Bulwark (M).
+10. Accessibility homes, as Bulwark (M). Done 2026-12-09 (branch `settings/lane10-a11y`).
 11. Capability gating (M). Recover deleted items also needs a password or app-password session: no
     OAuth scope except `full` (which mdmail never asks for) allows `x:ArchivedItem` on v1.2.4.
     Pages that signing in again would fix stay visible with a "Sign in again" button (owner, 2026-12-09).
