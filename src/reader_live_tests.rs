@@ -947,8 +947,10 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
             "accountId": submission_account, "ifInState": submission_state,
             "update": { sid.as_str(): {"undoStatus": "canceled"} }
         }, "c"]])).unwrap();
-        assert_eq!(stale_cancel[0][0], "error");
-        assert_eq!(stale_cancel[0][1]["type"], "stateMismatch");
+        // Stalwart does not check ifInState on EmailSubmission/set (crates/jmap/src/submission/set.rs),
+        // so the stale cancel goes through; this fails the day it starts checking (see send-guard)
+        assert_eq!(stale_cancel[0][0], "EmailSubmission/set", "{stale_cancel:?}");
+        assert!(stale_cancel[0][1]["updated"].get(sid.as_str()).is_some(), "{stale_cancel:?}");
         assert_eq!(received[0][1]["list"][0]["undoStatus"], "pending");
 
         let draft_folder = bob.role_ids().unwrap()["drafts"].clone();
@@ -958,7 +960,7 @@ fn live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_accou
         bob.update("Email/set", &bob.account, vec![(draft.clone(), json!({"keywords/$flagged":true}))]).unwrap();
         assert_eq!(bob.email_set_in_state(&before, json!({"destroy":[draft]})).unwrap(), None);
         assert!(bob.email_mailboxes(&draft).unwrap().is_some());
-        eprintln!("PASS stale ifInState refused both submission cancellation and send-copy destruction");
+        eprintln!("PASS Stalwart ignores a stale ifInState on submission cancellation and refuses send-copy destruction");
 
 
         // Expose the two real loopback accounts as different mail and submission targets.
