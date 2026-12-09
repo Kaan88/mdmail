@@ -4793,6 +4793,62 @@ mod tests {
     }
 
     #[test]
+    fn the_recheck_looks_at_every_copy_and_waits_before_its_second_look() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let late = |method: &str, args: &Value, email: &str, id: &str, on_look: usize, looks: &AtomicUsize| -> Option<R<Value>> {
+            match method {
+                // the reconciliation asks with both ids at once; the re-check one id at a time
+                "EmailSubmission/query" if args["filter"]["emailIds"] == json!([email]) => {
+                    let look = looks.fetch_add(1, Ordering::Relaxed);
+                    Some(Ok(json!({"ids": if look == on_look { json!([id]) } else { json!([]) }})))
+                }
+                "EmailSubmission/get" => Some(Ok(json!({"list": [{"id": id, "emailId": email, "undoStatus": "pending"}]}))),
+                _ => None,
+            }
+        };
+        // a submission of the other copy with the Message-ID, on the second look
+        let looks = AtomicUsize::new(0);
+        let (result, journal, creates, pauses) = approved_resend("send-guard-other", 121, move |method, args, mid| match method {
+            "Email/query" if args["filter"]["header"].is_array() => Some(Ok(json!({"ids": ["other"]}))),
+            "Email/get" if args["ids"].as_array().unwrap().iter().any(|id| id == "other") => Some(Ok(json!({"state": "initial",
+                "list": [{"id": "other", "messageId": [mid], "keywords": {"$draft": true}}]}))),
+            _ => late(method, args, "other", "late-other", 1, &looks),
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(matches!(&journal.0, Some(Phase::Sent(id)) if id == "late-other"));
+        assert_eq!((creates, pauses), (0, vec![RESEND_RECHECK_WAIT]));
+
+        // found on the first look: no wait
+        let looks = AtomicUsize::new(0);
+        let (result, journal, creates, pauses) = approved_resend("send-guard-first", 121, move |method, args, _| {
+            // call 0 is the reconciliation's own query
+            late(method, args, "lost-copy", "late", 1, &looks)
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(matches!(&journal.0, Some(Phase::Sent(id)) if id == "late"));
+        assert_eq!((creates, pauses), (0, vec![]));
+
+        // the Message-ID lookup fails: nothing is sent and the send stays unconfirmed
+        let (result, journal, creates, pauses) = approved_resend("send-guard-lookup", 121, |method, args, _| {
+            (method == "Email/query" && args["filter"]["header"].is_array()).then(|| Err("The server is unavailable.".into()))
+        });
+        assert_eq!(result.unwrap_err(), SEND_RECHECK_FAILED);
+        assert!(matches!(&journal.0, Some(Phase::Submit(id)) if id == "lost-copy") && journal.1);
+        assert_eq!((creates, pauses), (0, vec![]));
+
+        // nothing either time: the re-send goes ahead after the wait, which lasts until the
+        // request timeout has passed since the submit when that is longer
+        for (ago, at_least) in [(121, RESEND_RECHECK_WAIT), (10, SUBMIT_IN_FLIGHT - Duration::from_secs(11))] {
+            let (result, journal, creates, pauses) = approved_resend(&format!("send-guard-none-{ago}"), ago, |_, _, _| None);
+            result.unwrap();
+            assert!(matches!(&journal.0, Some(Phase::Sent(id)) if id == "again"));
+            assert_eq!((creates, pauses.len()), (1, 1));
+            assert!(pauses[0] >= at_least && pauses[0] <= SUBMIT_IN_FLIGHT, "{pauses:?}");
+        }
+    }
+
+    #[test]
     fn a_recheck_waits_out_a_submit_that_may_still_be_on_its_way() {
         use std::time::Duration;
         let (wait, window) = (Duration::from_secs(5), Duration::from_secs(30));
