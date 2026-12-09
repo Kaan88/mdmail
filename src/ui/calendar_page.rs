@@ -2224,7 +2224,7 @@ impl Page {
             Ask::Scope(ScopeFor::Resize(..)) => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
-            Ask::Delete(_) => ("Delete this event?", "The event is removed from the calendar.", vec![]),
+            Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
             Ask::Unsubscribe(_) => ("Unsubscribe from this calendar?", "The calendar and its events leave mdmail.\nThe web calendar itself is not changed.", vec![]),
             Ask::FinishSplit { summary, .. } => ("Finish this split?", summary, vec![]),
         };

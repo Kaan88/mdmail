@@ -22,11 +22,11 @@ Remove listing and editing `shareWith`, share destinations and badges from `src/
 
 Parity rows: `G-014-C`, `G-043-C`. Restore with `git revert 79c01f3` and reconcile later edits in the affected files.
 
-### D. Meeting invitations
+### D. Meeting invitations (restored 2026-12-09)
 
-Remove the reader’s invitation actions, editor guest controls, RSVP and scheduling mail. Drop `src/invite.rs`. CalendarEvent writes suppress scheduling mail at the JMAP transport. Edits to imported or existing events preserve participants.
+Restored on the owner's request with `git revert 9246149`, reconciled with later edits (branch `wave2/invitations`). The reader's invitation banner, Accept, Maybe and Decline in the calendar, the editor's guests and `src/invite.rs` are back, and the `calendarInvitationParsingEnabled` switch is in Settings > Calendar again. The JMAP transport no longer forces `sendSchedulingMessages: false`; Stalwart treats a missing value as false, so only answers, saves by an organizer with guests and series splits send scheduling mail. Events with a foreign organizer keep their organizer and participants on save and move. The phishing parts of the old reader code belong to group I and stay archived.
 
-Parity rows: `G-001`, `G-002`, `G-098`, `G-099-D`, `S-calendarInvitationParsingEnabled`, `S-keyless-050`. Restore with `git revert 9246149` and reconcile later edits in the affected files.
+Parity rows: `G-001`, `G-002`, `G-098`, `G-099-D`, `S-calendarInvitationParsingEnabled`, `S-keyless-050`.
 
 ### E. Server change notices
 

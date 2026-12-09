@@ -142,11 +142,6 @@ pub fn iso_minutes(m: i64) -> String {
     match (h, mm) { (0, mm) => format!("PT{mm}M"), (h, 0) => format!("PT{h}H"), (h, mm) => format!("PT{h}H{mm}M") }
 }
 
-/// CalendarEvent/set arguments for a moved event.
-pub fn update_args(id: &str, patch: Value, _event: &Value) -> Value {
-    json!({"update": {id: patch}, "sendSchedulingMessages": false})
-}
-
 // ---------------- panes ----------------
 
 /// 0 = no width saved: the pane takes the width of the current style (Bento/Nordic).
@@ -224,17 +219,6 @@ mod tests {
         assert_eq!(moved_event(s, d, 0, 5, false), (s, d));
         assert_eq!(moved_event(s, d, 0, -7, true), (s, d));
         assert_ne!(moved_event(s, d, 0, 8, false), (s, d));
-    }
-
-    #[test]
-    fn moving_an_event_suppresses_scheduling() {
-        let p = json!({"start": "2026-01-05T10:00:00"});
-        let a = update_args("e1", p.clone(), &json!({"participants": {"x": {"email": "a@b"}}}));
-        assert_eq!(a["sendSchedulingMessages"], false);
-        assert_eq!(a["update"]["e1"], p);
-        let a = update_args("e1", p.clone(), &json!({"participants": {}}));
-        assert_eq!(a["sendSchedulingMessages"], false);
-        assert_eq!(update_args("e1", p, &json!({}))["sendSchedulingMessages"], false);
     }
 
     fn tree() -> Vec<Value> {
