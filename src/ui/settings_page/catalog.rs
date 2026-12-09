@@ -162,8 +162,8 @@ pub(super) fn parent_off(rows: &[SettingRow], parent: &str) -> bool {
 pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     let fixed = match key {
         "all-mail:all:" => Some((settings::page::ACCOUNT, "All mail view")),
-        "externalContentPolicy" => Some((settings::page::READING, "Remote content")),
-        "trustedSenders" | "trustedSendersText" => Some((settings::page::READING, "Trusted senders")),
+        "externalContentPolicy" => Some((settings::page::PRIVACY, "Remote content")),
+        "trustedSenders" | "trustedSendersText" => Some((settings::page::PRIVACY, "Trusted senders")),
         "recover-deleted-items" => Some((settings::page::RETENTION, "Recover deleted items")),
         _ => None,
     };

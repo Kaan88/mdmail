@@ -314,7 +314,8 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::APPEARANCE => "Customise the look and feel of mdmail.",
         settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
-        settings::page::READING => "Opening messages, attachments and remote content.",
+        settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
+        settings::page::READING => "Opening messages, attachments and spam scores.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::RULES => "The automatic reply while you are away, and the filters the server runs on new mail.",
         settings::page::FOLDERS => "Organise mail with folders and tags.",
@@ -336,6 +337,7 @@ pub fn tab_icon(id: &str) -> &'static str {
     match id {
         settings::page::ACCOUNT | settings::page::ADDRESSES => i::USER,
         settings::page::SECURITY => i::SHIELD,
+        settings::page::PRIVACY => i::EYE_OFF,
         settings::page::NOTIFICATIONS => i::BELL,
         settings::page::ACCESSIBILITY => i::EYE,
         settings::page::READING | settings::page::MESSAGE_LIST => i::MAIL,
@@ -2985,7 +2987,7 @@ mod tests {
     fn typed_trusted_senders(login: Option<&str>) -> (Page, String) {
         let mut p = Page::new(false, settings::Account::default());
         p.login = login.map(String::from);
-        assert!(p.open_id(crate::settings::page::READING));
+        assert!(p.open_id(crate::settings::page::PRIVACY));
         let i = p.rows.iter().position(|r| r.kind == "textarea" && r.label == "Trusted senders").expect("the editor's row");
         let key = p.rows[i].key.clone();
         assert_eq!(p.open_lines(i), Act::Redraw);
@@ -3010,7 +3012,7 @@ mod tests {
         assert!(p.has_unsaved(), "the draft is kept while the search hides it");
         // clearing the search brings it back with its text
         p.search("");
-        p.open_id(crate::settings::page::READING);
+        p.open_id(crate::settings::page::PRIVACY);
         assert_eq!(open_text(&p), Some((key.as_str(), typed.as_str())));
     }
 
@@ -3021,13 +3023,13 @@ mod tests {
         assert!(p.open_id(crate::settings::page::GENERAL));
         assert!(p.lines.is_none());
         assert!(p.has_unsaved());
-        assert!(p.open_id(crate::settings::page::READING));
+        assert!(p.open_id(crate::settings::page::PRIVACY));
         assert_eq!(open_text(&p), Some((key.as_str(), typed.as_str())));
         // an editor opened and not typed into closes as before
         p.lines.as_mut().unwrap().area = TextArea::with_text(&p.lines.as_ref().unwrap().original.clone());
         assert!(!p.has_unsaved());
         assert!(p.open_id(crate::settings::page::GENERAL));
-        assert!(p.open_id(crate::settings::page::READING));
+        assert!(p.open_id(crate::settings::page::PRIVACY));
         assert!(p.lines.is_none());
     }
 
@@ -3038,13 +3040,13 @@ mod tests {
         // the rail's Settings reads a fresh page: the same account's drafts move into it
         let mut again = Page::new(false, settings::Account::default());
         again.login = Some("a@example.test".into());
-        again.open_id(crate::settings::page::READING);
+        again.open_id(crate::settings::page::PRIVACY);
         again.adopt_unsaved(p.take_unsaved());
         assert_eq!(open_text(&again), Some((key.as_str(), typed.as_str())));
         // another account's page never takes them
         let mut other = Page::new(false, settings::Account::default());
         other.login = Some("b@example.test".into());
-        other.open_id(crate::settings::page::READING);
+        other.open_id(crate::settings::page::PRIVACY);
         other.adopt_unsaved(again.take_unsaved());
         assert!(other.lines.is_none());
         assert!(!other.has_unsaved());
@@ -3059,12 +3061,12 @@ mod tests {
         p.begin_save();
         assert!(p.save_next_draft().is_none(), "nothing is applied");
         p.end_save();
-        assert!(!p.open_id(crate::settings::page::READING) || p.lines.is_none(), "the draft does not open for the other account");
+        assert!(!p.open_id(crate::settings::page::PRIVACY) || p.lines.is_none(), "the draft does not open for the other account");
         // the account change itself drops them
         p.discard_unsaved();
         assert!(!p.has_unsaved());
         p.login = Some("a@example.test".into());
-        p.open_id(crate::settings::page::READING);
+        p.open_id(crate::settings::page::PRIVACY);
         assert!(p.lines.is_none());
     }
 
@@ -3242,8 +3244,8 @@ mod tests {
         for (query, destination, label) in [
             ("app password", settings::page::SECURITY, "App passwords"),
             ("two-step", settings::page::SECURITY, "Two-step sign-in"),
-            ("privacy", "reading", "Remote content"),
-            ("remote content", "reading", "Remote content"),
+            ("privacy", settings::page::PRIVACY, "Remote content"),
+            ("remote content", settings::page::PRIVACY, "Remote content"),
             ("Starting and closing", "general", "Starting and closing"),
             ("Theme", "appearance", "Theme"),
             ("new address", "addresses", "My other addresses"),
@@ -3337,7 +3339,7 @@ mod tests {
             ("accessibility/toastDuration", "notifications", "toastDuration"),
             ("composing/signaturePosition", "addresses", "signaturePosition"),
             ("message_list/confirmDelete", "retention", "confirmDelete"),
-            ("privacy/externalContentPolicy", "reading", "externalContentPolicy"),
+            ("privacy/externalContentPolicy", settings::page::PRIVACY, "externalContentPolicy"),
         ] {
             assert!(page.open_id(link), "{link}");
             assert_eq!(page.tab_id(), destination);
