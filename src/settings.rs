@@ -498,6 +498,8 @@ fn option_override(key: &str) -> Option<Vec<(Value, &'static str)>> {
         "hoverActionsMode" => vec![(json!("inline"), "In the row"), (json!("floating"), "Floating in a corner")],
         "hoverActionsCorner" => vec![(json!("top-right"), "Top right"), (json!("top-left"), "Top left"), (json!("bottom-right"), "Bottom right"), (json!("bottom-left"), "Bottom left")],
         crate::calendar::VIEW_MODE_KEY => vec![(json!("month"), "Month"), (json!("week"), "Week"), (json!("day"), "Day"), (json!("agenda"), "Agenda")],
+        // Bulwark EVENT_LENGTHS (lib/calendar-event-length.ts)
+        "defaultEventLength" => crate::calendar::EVENT_LENGTHS.iter().map(|&m| (json!(m), crate::calendar::event_length_label(m))).collect(),
         "calendarDayStartHour" => (0..13).map(|h| (json!(h), ["0:00","1:00","2:00","3:00","4:00","5:00","6:00","7:00","8:00","9:00","10:00","11:00","12:00"][h as usize])).collect(),
         "calendarDayEndHour" => (13..=24).map(|h| (json!(h), ["13:00","14:00","15:00","16:00","17:00","18:00","19:00","20:00","21:00","22:00","23:00","24:00"][(h - 13) as usize])).collect(),
         // Bulwark ReadReceiptResponse (privacy-settings.tsx)
@@ -820,7 +822,7 @@ const NOTIFICATIONS: [Group; 5] = [
     ("On this computer", "", &[crate::notify::DEVICE_KEY, crate::notify::PREVIEW_KEY]),
 ];
 const CALENDAR: [Group; 3] = [
-    ("Views", "", &["calendarViewMode", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
+    ("Views", "", &["calendarViewMode", "defaultEventLength", "calendarDayStartHour", "calendarLimitHours", "calendarDayEndHour", "showWeekNumbers", "showTimeInMonthView", "calendarMonthTimedEvents", "calendarTintedEvents", "calendarFreeScroll", "calendarHoverPreview"]),
     ("Working days", "The days the week view keeps when non-working days are hidden; the others are shaded.", &["calendarHideNonWorkingDays", "workday:"]),
     ("Invitations, birthdays & tasks", "", &["calendarInvitationParsingEnabled", "showBirthdayCalendar", "enableCalendarTasks", "showTasksOnCalendar"]),
 ];

@@ -40,6 +40,8 @@ pub(super) struct CalUi {
     pub(super) again: bool,
     search_event: Option<String>,
     pending_import: Option<std::path::PathBuf>,
+    /// "Create event…" on a message: the event the editor opens on once the calendar is loaded.
+    pending_draft: Option<(cal_editor::MailDraft, std::time::Instant)>,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
     /// This login's webcal subscriptions as `cal_extra::subscriptions` keeps them (address,
@@ -328,6 +330,53 @@ impl Shell {
     fn cal_open_pending_file(&mut self) {
         if self.cal.loading { return; }
         if let Some(path) = self.cal.pending_import.take() { self.cal_import_path(path); }
+        // a draft older than five minutes is dropped (Bulwark DRAFT_TTL_MS)
+        if let Some((draft, at)) = self.cal.pending_draft.take() { if at.elapsed() < std::time::Duration::from_secs(300) { self.cal_open_draft(draft); } }
+    }
+
+    /// "Export as .ics" (Bulwark downloadEventICS): the event of occurrence `id`, the whole
+    /// series for a repeating one, as an iCalendar file where the user says.
+    fn cal_export_ics(&mut self, id: &str) {
+        let Some((master, _)) = self.cal_event(id) else { self.status = "That event is gone.".as_warning(); return };
+        let (name, text) = calendar::event_ics(&master);
+        let Some(path) = crate::automation::save_file(&name, "iCalendar file", &["ics"]) else { return };
+        self.status = match std::fs::write(&path, text) {
+            Ok(()) => format!("Saved {}", path.display()).into(),
+            Err(e) => format!("The event could not be saved: {e}").as_error(),
+        };
+    }
+
+    /// "Create event…" on the open message (Bulwark 1.22.0 #1579): the calendar opens on a new
+    /// event filled in from it; nothing is saved until Save.
+    pub(super) fn create_event_from_message(&mut self) {
+        let Some(m) = self.rx.msg.clone() else { return };
+        if self.cal.modal() {
+            self.status = "Save or close the event you\u{2019}re editing first.".as_warning();
+            return;
+        }
+        let draft = cal_editor::event_draft_from_mail(&m, &self.cal_me());
+        self.open_calendar();
+        if self.cal.no_calendar {
+            self.status = "This account has no calendar support.".as_warning();
+            return;
+        }
+        self.cal.pending_draft = Some((draft, std::time::Instant::now()));
+        self.cal_open_pending_file();
+    }
+
+    /// The editor of a new event from a message: at the next full hour, for the default length.
+    fn cal_open_draft(&mut self, d: cal_editor::MailDraft) {
+        let (today, _) = self.cal_today();
+        let (start, _) = cal_editor::new_event_times(today, -1, 0);
+        let len = self.cal.prefs.as_ref().map_or(60, |p| p.event_length);
+        if let Err(e) = self.cal_open_new(start, start + chrono::Duration::minutes(len), false) {
+            self.status = e.as_warning();
+            return;
+        }
+        if let Some(ed) = self.cal.page.as_mut().and_then(|p| p.editor.as_mut()) {
+            ed.prefill(&d.title, &d.notes, d.guests);
+            ed.mark_unsaved();
+        }
     }
 
     pub(super) fn open_global_event(&mut self, id: &str, date: &str) {
@@ -651,9 +700,19 @@ impl Shell {
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| c["id"] == cal.as_str() || !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
         let mut ed = Editor::edit(merged, id.to_string(), occ, &own, self.cal_me());
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_overlap_source(&mut ed);
         self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
+    }
+
+    /// The loaded events an editor warns about overlapping (Bulwark #1685): the occurrences from a
+    /// week before the event to two months after it.
+    fn cal_overlap_source(&self, ed: &mut Editor) {
+        let day = ed.form().start.date();
+        let occs = calendar::occurrences_in(&self.cal.events, day - chrono::Duration::days(7), day + chrono::Duration::days(62));
+        let h12 = self.cal.prefs.as_ref().is_some_and(|p| p.h12);
+        ed.set_others(cal_editor::overlap_candidates(&self.cal.events, &occs, &self.cal.cals, &self.cal_me()), h12);
     }
 
     /// The guest suggestions of an editor: the contacts and the people written to, read once per
@@ -677,6 +736,7 @@ impl Shell {
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
         let mut ed = Editor::duplicate(merged, occ, &own, self.cal_me());
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_overlap_source(&mut ed);
         self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
@@ -687,6 +747,7 @@ impl Shell {
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
         let mut ed = Editor::new_event(start, end, all_day, &own, self.cal_me(), crate::platform::local_tz(), None);
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_overlap_source(&mut ed);
         self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
@@ -863,6 +924,7 @@ impl Shell {
                 }
             }
             Act::Duplicate(id) => if let Err(t) = self.cal_open_duplicate(&id) { self.status = t.as_warning(); },
+            Act::ExportIcs(id) => self.cal_export_ics(&id),
             Act::SetCalendar(id, cal) => {
                 let id = calendar::base_id(&id);
                 if let Some(event) = self.cal.events.iter().find(|event| event["id"] == id) {

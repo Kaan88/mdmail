@@ -107,6 +107,14 @@ export event as .ics and Files copy/paste/duplicate (code exists, no UI); reply-
 Admin domain DNS records and queue failure details (done 2026-12-09, wave2/server-rules: Enter or double-click a row); the Admin dashboard's message when the server
 has no valid licence (fallback); OS high contrast and reduced motion on Linux and macOS.
 
+Done on `wave3/calendar-files` (2026-12-09): create event from a message (reader menu "Create
+event…": subject without prefixes, the text cut at 4000 characters, sender and recipients as
+guests; Bulwark's link back to the mail is a `mid:` Message-ID line on the desktop); event editor
+Status (organizer only), Meeting link (its own field; Location is a place only), the overlap
+warning and Settings > Calendar > Default event length; Export as .ics in the event menu; Files
+Cut, Copy, Paste (menus, empty-space menu, Ctrl+X/C/V) and Duplicate on a file; the Admin
+dashboard's message when Stalwart refuses metrics for want of a valid Enterprise licence.
+
 ## Settings reorganisation
 
 Bulwark's order and names, adapted for a desktop app. The nav has no headings except **Mail** and

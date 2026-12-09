@@ -141,6 +141,21 @@ pub struct Admin {
     last: std::cell::RefCell<Vec<Value>>,
 }
 
+/// What a call refused for want of an Enterprise licence answers (Stalwart 1.2.4
+/// `assert_enterprise_object`: Metric, Trace and ArchivedItem without a valid licence).
+pub const LICENCE_REFUSED: &str = "This needs a Stalwart Enterprise licence, and the server has no valid one.";
+
+/// A method error as the admin pages say it: Stalwart's refusal of an Enterprise object
+/// (`forbidden`, "only available in the Enterprise edition") is [`LICENCE_REFUSED`], not a
+/// missing permission.
+pub fn admin_error(err: &Value) -> String {
+    let d = err["description"].as_str().unwrap_or("").to_ascii_lowercase();
+    if err["type"] == "forbidden" && (d.contains("enterprise edition") || d.contains("license.stalw.art") || d.contains("enterprise licen")) {
+        return LICENCE_REFUSED.into();
+    }
+    crate::jmap::method_error(err)
+}
+
 impl Admin {
     pub fn new(c: &crate::jmap::Client) -> Option<Admin> {
         let key = key_for(c);
@@ -167,7 +182,7 @@ impl Admin {
         }
         let v: Value = r.json().map_err(|e| e.to_string())?;
         let res = v["methodResponses"][0].clone();
-        if res[0] == "error" { return Err(crate::jmap::method_error(&res[1])); }
+        if res[0] == "error" { return Err(admin_error(&res[1])); }
         Ok(res[1].clone())
     }
 
