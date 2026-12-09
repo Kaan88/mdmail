@@ -3403,10 +3403,7 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Apply: `config::connections_by_id` applies by id; a connection changed here during the sync
   keeps this device's version, and the applied baseline records it as read, so it goes out next.
   The whole-list baseline is kept too (for a downgrade). `carry_connection_baseline`: a profile an
-  older build synced gets a per-item baseline from it when the list is unchanged since; a list
-  edited before the upgrade and not synced counts as edited in full (the older build's behaviour;
-  a removal in it is lost and the connection comes back: unlikely, the edit's sync runs 2 s after
-  it and at exit).
+  older build synced gets a per-item baseline from it (see review fix 1).
 - Removal vs edit: the later change wins, as in every synced list (a tombstone is a record with
   its stamp). Keys: `key_slot_set` returns the entries of tombstoned connections as removed (out
   of the snapshot, so a tombstone syncs; deleted in `persist_keys` whatever the envelope holds),
@@ -3416,9 +3413,33 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
 - Mixed versions: an older build ignores `connectionItems` (kept in the document), reads and
   writes the whole list as before; its writes are merged per connection, but a write from a stale
   list still reverts connections it had not seen change (as before R11).
-- Unlikely, not handled: key sync locked during the sync where a removal loses (the key can be
-  lost); a connection removed elsewhere and edited here in the same sub-second window (its key is
-  deleted while the connection stays).
+- Review fixes. (1) The carry runs once the document is read (`needs_connection_baseline` holds
+  the connections' edits back until then): the local list when it matches the whole baseline,
+  else the document's list when that is the one last applied (exact three-way base), else edited
+  in full as before. (2) `reconcile_connections` never turns a tombstone live again, and a removal
+  it reads from a whole list is stamped `<device>/list` (old builds copy records as they are), which
+  `removes_key` exempts from key removal. Chosen over remembering this sync's removals: every
+  other device sees the tombstone in later syncs, so only a mark on the record keeps the key
+  everywhere. A real removal on an older build deletes the key there and sends its own key
+  tombstone; a stale list's removal leaves the key in keystores and the envelope (an orphan,
+  harmless). (3) `keep_live_connection_keys`: a key tombstone older than the connection's live
+  record gives way to this device's key (covers keys locked during a revive; a key cleared on
+  one device, then its connection renamed there, can come back from a device that has not synced
+  in between: unlikely). `persist_keys` deletes a removed connection's key only when
+  `config::named_key_slots()` after apply no longer names it, so an edit made during the sync
+  (between `Snapshot::read` and apply) keeps it, and the next sync revives the connection with
+  it. (4) The whole baseline is hashed from the saved list (`config::sync_settings`) in its own
+  order when it holds the applied connections. (5) `reconcile_connections` returns unless the
+  whole record holds an array.
+- Tests: `connection_merge_tests` (pure, the worker's steps per device) and `real_sync_tests`
+  (two installations taking turns through `worker::sync` against a fake Files account, each with
+  its own settings.json, keys, checkpoint and device ID; an edit during a sync runs from the fake's
+  `FileNode/set`): merge, the paused-and-upgraded carry, a stale older-build list after a removal,
+  a key following its connection with keys locked, an edit during the sync, the ordered baseline.
+- Also: `claude_process::spawn` retries while Linux answers ExecutableFileBusy (the flaky
+  `settings_tests_the_fake_cli_and_reports_its_version`).
+- Unlikely, not handled: a removal that loses while keys are locked on every device that has the
+  key; a stale older-build list removes a connection it never saw (as before R11, key kept).
 
 ## appearance-cleanup
 
