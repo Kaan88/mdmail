@@ -209,7 +209,7 @@ pub fn strip_quoted_html(html: &str) -> (String, bool) {
         if let Some(p) = (0..first).rev().find(|&p| visible(&blocks[p])) {
             if matches!(blocks[p].kind, Kind::Para) {
                 let text = blocks[p].text();
-                if attribution(&text) { head = p; }
+                if !text.contains('\n') && attribution(&text) { head = p; }
                 else if let Some(cut) = text.rfind('\n').filter(|c| attribution(&text[c + 1..])) {
                     // the attribution shares its paragraph: only its line goes
                     let mut seen = 0;
