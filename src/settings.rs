@@ -1578,7 +1578,7 @@ impl Settings {
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {
-                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device.", self.bool(crate::notify::DEVICE_KEY, true)));
+                    out.push(toggle(crate::notify::DEVICE_KEY, "Show system notifications", "Show alerts from your operating system on this device. Turning it off also silences their sounds here.", self.bool(crate::notify::DEVICE_KEY, true)));
                     out.push(toggle(crate::notify::PREVIEW_KEY, "Show the message in notifications",
                         "The sender, subject and first lines, and an event's title in reminders. Turn it off to show only \"New mail\" and \"Calendar reminder\". Notifications may appear on your lock screen.",
                         self.bool(crate::notify::PREVIEW_KEY, true)));

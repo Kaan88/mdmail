@@ -94,6 +94,8 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "notificationSoundChoice" => &["Tone"],
         "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
         "filenameSpaceReplacement" => &["Spaces"],
+        "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge"],
+        crate::notify::PREVIEW_KEY => &["Previews", "Preview"],
         "spam.showClean" => &["Show for clean mail too"],
         "ai.effort" => &["Effort"],
         "senderFavicons" => &["Sender pictures from the web"],
