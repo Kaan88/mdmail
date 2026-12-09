@@ -141,6 +141,9 @@ pub const SERVER_FAILED: &str = "This page could not be read from the server: us
 
 /// The parts of pages whose rows come from the server, in part or whole (`server_settings::rows`),
 /// each read by `server_settings::load` under its own name.
+/// Opens Account scrolled to Your addresses (a fixed `catalog::deep_link` entry), for `open_id`.
+pub const YOUR_ADDRESSES: &str = "your-addresses";
+
 pub const SERVER_PARTS: [&str; 10] = ["account", "addresses", "composing", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
 
 /// The server-backed parts of page `id` (`settings::PAGES`), in the page's order.
@@ -306,8 +309,7 @@ fn lines_preview(text: &str, desc: &str) -> String {
 /// The line under a page's title (`docs/mockups/settings-*.html`).
 pub fn subtitle(id: &str) -> &'static str {
     match id {
-        settings::page::ACCOUNT => "Manage sign-ins and mail across accounts.",
-        settings::page::ADDRESSES => "Choose the addresses and signatures you send from.",
+        settings::page::ACCOUNT => "Your sign-ins, the addresses you send from, and mail across accounts.",
         settings::page::SECURITY => "Passwords, sign-in and access to your mail account.",
         settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
         settings::page::GENERAL => "Dates, times, startup and links.",
@@ -335,7 +337,7 @@ pub fn subtitle(id: &str) -> &'static str {
 pub fn tab_icon(id: &str) -> &'static str {
     use crate::ui::icons as i;
     match id {
-        settings::page::ACCOUNT | settings::page::ADDRESSES => i::USER,
+        settings::page::ACCOUNT => i::USER,
         settings::page::SECURITY => i::SHIELD,
         settings::page::PRIVACY => i::EYE_OFF,
         settings::page::NOTIFICATIONS => i::BELL,
@@ -862,7 +864,8 @@ impl Page {
         self.drafts.extend(run.queue);
         let stuck = self.srv.as_ref().and_then(|c| crate::server_settings::unsaved_forms(c).into_iter().find(|f| run.forms.contains(&f.save)));
         if let Some(form) = stuck {
-            self.open_id(form.page);
+            // a refused address opens at Your addresses, where its form is
+            self.open_id(if form.save == "server.ident.save" { YOUR_ADDRESSES } else { form.page });
             self.load();
             return;
         }
@@ -1007,11 +1010,15 @@ impl Page {
                 }
             }
         }
-        if id == settings::page::ADDRESSES {
-            if let Some(login) = &self.login { rows.extend(self.other_address_rows(s, login)); }
-        }
         if id == settings::page::ACCOUNT {
-            rows.splice(0..0, self.managed_accounts.iter().cloned());
+            // Account > Email addresses: My other addresses between Your addresses and Sub-addressing
+            if let Some(login) = &self.login {
+                let at = rows.iter().position(|r| r.kind == "section" && r.label == "Sub-addressing").unwrap_or(rows.len());
+                rows.splice(at..at, self.other_address_rows(s, login));
+            }
+            // Signed-in accounts after the addresses, just above Multiple accounts
+            let at = rows.iter().position(|r| r.kind == "section" && r.label == "Multiple accounts").unwrap_or(rows.len());
+            rows.splice(at..at, self.managed_accounts.iter().cloned());
             rows.extend(crate::shared_mail::settings_rows(s));
         }
         if id == settings::page::AI && self.store && crate::device_sync::status().keys_locked {
@@ -1043,7 +1050,7 @@ impl Page {
     pub(super) fn edit_other_addresses(&mut self, key: &str) -> Option<Result<(), String>> {
         let add = key == OTHER_ADDRESS_ADD;
         let address = if add { &self.other_address_input } else { key.strip_prefix(OTHER_ADDRESS_REMOVE)? };
-        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == crate::settings::page::ADDRESSES);
+        let login = self.login.as_deref().filter(|_| !self.accounts_only && self.tab_id() == crate::settings::page::ACCOUNT);
         let result = login.ok_or_else(|| "Sign in to manage your other addresses.".to_string())
             .and_then(|login| crate::other_addresses::edit(login, address, add));
         if result.is_ok() {
@@ -2506,8 +2513,9 @@ mod tests {
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
         assert!(page.open_id("addresses"));
-        let id = page.row_by_key("addresses", "subAddressDelimiter").unwrap() as u32;
-        let identity = page.row_by_key("addresses", "server.ident.edit:i2").unwrap();
+        assert_eq!(page.tab_id(), settings::page::ACCOUNT, "the old id opens Account");
+        let id = page.row_by_key(settings::page::ACCOUNT, "subAddressDelimiter").unwrap() as u32;
+        let identity = page.row_by_key(settings::page::ACCOUNT, "server.ident.edit:i2").unwrap();
         let fi = page.form_index(identity).unwrap();
         let mut bitmap = mdshared_text::Bitmap::new(1280, 1600);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -3136,7 +3144,7 @@ mod tests {
         assert_eq!(p.tab_id(), crate::settings::page::RULES);
         assert!(!p.waits_for_key("server.vacation.saveMessage"));
         assert_eq!(p.save_next_draft(), Some(Act::Button("server.ident.save".into())));
-        assert_eq!(p.tab_id(), crate::settings::page::ADDRESSES);
+        assert_eq!(p.tab_id(), crate::settings::page::ACCOUNT);
         assert!(!p.waits_for_key("server.ident.save"), "the form's own data is in the cache");
         assert_eq!(p.save_next_draft(), None, "a Save the window could not send is not pressed again");
         // neither Save was sent (the window does that): the first section still unsaved stays shown
@@ -3248,8 +3256,8 @@ mod tests {
             ("remote content", settings::page::PRIVACY, "Remote content"),
             ("Starting and closing", "general", "Starting and closing"),
             ("Theme", "appearance", "Theme"),
-            ("new address", "addresses", "My other addresses"),
-            ("add address", "addresses", "Your addresses"),
+            ("new address", settings::page::ACCOUNT, "My other addresses"),
+            ("add address", settings::page::ACCOUNT, "Your addresses"),
             ("Notification duration", "notifications", "Notification duration"),
             ("Spaces", "files", "Spaces in file names"),
         ] {
@@ -3337,7 +3345,9 @@ mod tests {
         for (link, destination, key) in [
             ("accessibility/mailTextScale", "appearance", "mailTextScale"),
             ("accessibility/toastDuration", "notifications", "toastDuration"),
-            ("composing/signaturePosition", "addresses", "signaturePosition"),
+            ("composing/signaturePosition", settings::page::COMPOSING, "signaturePosition"),
+            ("addresses/signaturePosition", settings::page::COMPOSING, "signaturePosition"),
+            ("addresses/subAddressDelimiter", settings::page::ACCOUNT, "subAddressDelimiter"),
             ("message_list/confirmDelete", "retention", "confirmDelete"),
             ("privacy/externalContentPolicy", settings::page::PRIVACY, "externalContentPolicy"),
         ] {

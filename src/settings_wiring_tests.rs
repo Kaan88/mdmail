@@ -492,7 +492,7 @@ fn the_pages_are_few_and_none_is_empty() {
 fn page_ids_are_constants_and_labels_follow_bulwark() {
     use settings::page;
     use crate::ui::settings_page::{subtitle, tab_icon};
-    let current = [page::ACCOUNT, page::ADDRESSES, page::SECURITY, page::GENERAL, page::APPEARANCE, page::NOTIFICATIONS,
+    let current = [page::ACCOUNT, page::SECURITY, page::GENERAL, page::APPEARANCE, page::NOTIFICATIONS,
         page::ACCESSIBILITY, page::MESSAGE_LIST, page::PRIVACY, page::READING, page::COMPOSING, page::RETENTION, page::RULES, page::FOLDERS,
         page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::BACKUP, page::TROUBLESHOOTING, page::ABOUT];
     let ids: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
@@ -508,6 +508,10 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
         assert!(!ids.contains(&future), "{future} is not a page yet");
         assert_eq!(settings::page_def(future).map(|p| p.id), today, "{future}");
     }
+    // lane 4: Account took in Addresses & signatures; the old id still opens it
+    assert!(!ids.contains(&page::ADDRESSES));
+    assert_eq!(settings::page_def(page::ADDRESSES).map(|p| p.id), Some(page::ACCOUNT));
+    assert_eq!(settings::page_def("identities").map(|p| p.id), Some(page::ACCOUNT));
     let label = |id| settings::page_def(id).unwrap().label;
     assert_eq!(label(page::ACCOUNT), "Account");
     assert_eq!(label(page::SECURITY), "Password & sign-in");
@@ -525,7 +529,8 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     // search still finds pages by the names they had
     let mut p = crate::ui::settings_page::Page::new(false, acc());
     for (q, id) in [("accounts", page::ACCOUNT), ("security", page::SECURITY), ("sync & backup", page::BACKUP), ("password", page::SECURITY),
-        ("backup & reset", page::TROUBLESHOOTING), ("about & backup", page::ABOUT)] {
+        ("backup & reset", page::TROUBLESHOOTING), ("about & backup", page::ABOUT),
+        ("addresses & signatures", page::ACCOUNT)] {
         p.search(q);
         assert!(p.shown().iter().any(|&i| p.tabs[i].id == id), "{q} finds {id}");
     }

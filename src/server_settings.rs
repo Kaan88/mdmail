@@ -865,15 +865,14 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
             }
             "account" => {
                 let owner = claim_client(cache, c);
-                // the storage line is a courtesy: a server without quotas, or one that refuses, keeps the page
+                // the storage line is a courtesy: a server without quotas, or one that refuses,
+                // keeps the page. The identities are the `addresses` part's (on the same page since
+                // lane 4), so their failure never blanks the storage line, nor this the identities.
                 let quota = c.quotas().unwrap_or_default();
-                let ids = c.identities()?;
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                 // another account's load started since: this one is out of date
                 if k.owner != owner { return Ok(()); }
                 k.quota = quota;
-                k.identities = ids;
-                k.ids_loaded = true;
             }
             "addresses" => {
                 let owner = claim_client(cache, c);
@@ -1035,7 +1034,13 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
     }
     let mut out = vec![];
-    if !k.error.is_empty() {
+    // the account part cannot fail (its storage line is a courtesy): an error on Account is the
+    // addresses part's, said once, there
+    if !k.error.is_empty() && tab != "account" {
+        // nothing loaded yet: the error stands under the identities' own heading
+        if tab == "addresses" && !k.ids_loaded && k.identities.is_empty() {
+            out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
+        }
         out.push(row("value", "", "Could not load from the server", &k.error, "", false));
         // Filters has its own Retry below; every other server page reads again from here
         if tab != "filters" { out.push(row("button", "server.rule.reload", "This page", "Read this page from the server again.", "Retry", false)); }
@@ -1179,7 +1184,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", &format!("folder.counter:{id}"), "Folder message count", "", count, false));
             }
         }
-        "account" | "addresses" | "composing" if tab == "composing" || !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
+        "account" | "addresses" | "composing" if tab == "composing" || !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded || (tab == "addresses" && !k.error.is_empty()) => {
             if tab == "account" { out.extend(quota); }
             let list = ordered_identities(&k);
             let edit_label = |id: &str| -> &str {
@@ -1213,7 +1218,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 if k.id_form.is_none() && !k.id_busy { out.push(row("button", "server.ident.new", "", "", "Add address", false)); }
                 identity_form_rows(&k, &mut out);
             }
-            // the signatures are edited with their address on Account & addresses (Composing links there)
+            // the signatures are edited with their address on Account > Email addresses (Composing links there)
             if tab == "composing" {
                 out.push(row("section", "", "Email templates", "Reusable messages, shared with Bulwark (kept in your Inbox's metadata). Insert them from the composer.", "", false));
                 if k.tpl_state == 2 {
@@ -1875,7 +1880,7 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
         out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.rule.save", label: "Filter" });
     }
     if !k.id_busy && form_dirty(&k) {
-        out.push(UnsavedForm { page: crate::settings::page::ADDRESSES, save: "server.ident.save", label: "Address" });
+        out.push(UnsavedForm { page: crate::settings::page::ACCOUNT, save: "server.ident.save", label: "Address" });
     }
     out
 }
@@ -2785,6 +2790,26 @@ mod tests {
         assert!(rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).is_none());
     }
 
+    /// Lane 4: Account shows both the storage line (`account` part) and the identities
+    /// (`addresses` part). A failed identities read is said once, in the addresses part, with its
+    /// Retry, and the storage line stays.
+    #[test]
+    fn account_page_error_is_the_addresses_parts_and_keeps_the_storage_line() {
+        let c = Shared::default();
+        {
+            let mut k = c.lock().unwrap_or_else(|e| e.into_inner());
+            k.quota = vec![json!({"used": 10, "hardLimit": 100, "resourceType": "octets"})];
+            k.error = "server refused".into();
+        }
+        let p = crate::settings::Settings::with_prefs(Default::default());
+        let account = rows("account", &c, &p).unwrap_or_default();
+        assert!(!account.iter().any(|r| r.label.as_str() == "Could not load from the server"), "{account:?}");
+        let addresses = rows("addresses", &c, &p).expect("the error shows without identities");
+        assert_eq!(addresses.iter().filter(|r| r.label.as_str() == "Could not load from the server").count(), 1);
+        assert_eq!(addresses[0].label.as_str(), "Your addresses", "{addresses:?}");
+        assert!(addresses.iter().any(|r| r.key.as_str() == "server.rule.reload"));
+    }
+
     fn masked_page(n: usize) -> Shared {
         let c = Shared::default();
         {
@@ -3091,7 +3116,7 @@ mod tests {
         button("server.ident.edit:i2", &ids);
         assert!(!unsaved(&ids));
         edit("server.ident.f.name", &json!("Robin (desk)"), &ids);
-        assert_eq!(unsaved_forms(&ids).iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::ADDRESSES, "server.ident.save")]);
+        assert_eq!(unsaved_forms(&ids).iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::ACCOUNT, "server.ident.save")]);
         let job = button("server.ident.save", &ids).expect("the form's Save");
         assert!(!unsaved(&ids), "a save on its way is not counted");
         // refused (here: it reached another account's session): unsaved again, the error on the form
