@@ -244,7 +244,8 @@ pub(crate) fn retry_save() -> Result<(), String> {
 
 /// What the window says when a write failed (the one wording, for the notice and the tests).
 pub(crate) fn write_failure_notice(error: &str) -> String {
-    format!("Could not save your settings: {error}. They apply until you quit. Choose Save settings again under About & updates to retry.")
+    let place = page_def(page::TROUBLESHOOTING).map_or("", |p| p.label);
+    format!("Could not save your settings: {error}. They apply until you quit. Choose Save settings again under {place} to retry.")
 }
 
 /// The keys whose value differs between two sets of prefs (set, changed or removed), sorted.
@@ -742,7 +743,7 @@ pub const PAGES: [PageDef; 20] = [
     PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"], earlier_names: &[] },
     PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::BACKUP, label: "Backup & sync", group: "bottom", parts: &[all("sync")], aliases: &[page::SYNC, "backup & reset"], earlier_names: &["Sync & backup", "Backup & import", "About & backup", "Backup & reset"] },
+    PageDef { id: page::BACKUP, label: "Backup & sync", group: "bottom", parts: &[all("sync")], aliases: &[page::SYNC], earlier_names: &["Sync & backup", "Backup & import"] },
     // the "backup" source tab holds Fix problems, Updates and About; Troubleshooting takes the first
     PageDef { id: page::TROUBLESHOOTING, label: "Troubleshooting", group: "bottom", parts: &[Part { tab: "backup", only: &["Fix problems"], except: &[] }], aliases: &[], earlier_names: &["Backup & reset"] },
     PageDef { id: page::ABOUT, label: "About & updates", group: "bottom", parts: &[Part { tab: "backup", only: &[], except: &["Fix problems"] }], aliases: &[], earlier_names: &["About & backup"] },
@@ -1513,8 +1514,8 @@ impl Settings {
                     out.push(text("button", "settings.retry", "Save settings again", "The last change could not be written to the settings file. Try again now.", "Save"));
                 }
                 out.push(text("button", "backup.reset", "Reset settings", "Puts every setting back to its default. Your mail is not touched.", "Reset"));
-                out.extend(crate::desktop::settings_rows_for("about", self, indexing));
                 out.push(row("section", "", "About", &format!("mdmail {}: mail, calendar and contacts for Stalwart.", crate::updater::VERSION)));
+                out.extend(crate::desktop::settings_rows_for("about", self, indexing));
             }
             "admin" => {
                 let why = if indexing { "" } else { crate::admin::hidden_note(&crate::admin::status()) };
@@ -2766,6 +2767,7 @@ mod bad_file_tests {
         s.remember("timeFormat", json!("24h"));
         let e = write_failure().expect("the failed write is reported");
         assert!(write_failure_notice(&e).starts_with("Could not save your settings"));
+        assert!(write_failure_notice(&e).contains("under Troubleshooting to retry"), "{}", write_failure_notice(&e));
         assert_eq!(Settings::load().str("timeFormat", ""), "24h", "the values are kept for the session");
         assert!(retry_save().is_err(), "still failing: the notice stays");
         // writing works again: Retry lands the newest value alone

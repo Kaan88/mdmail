@@ -346,7 +346,7 @@ pub fn tab_icon(id: &str) -> &'static str {
         settings::page::CALENDAR => i::CALENDAR,
         settings::page::CONTACTS => i::CONTACTS,
         settings::page::BACKUP | settings::page::RETENTION => i::ARCHIVE,
-        settings::page::TROUBLESHOOTING => i::WARN,
+        settings::page::TROUBLESHOOTING => i::RELOAD,
         settings::page::ABOUT => i::INFO,
         settings::page::APPEARANCE => i::PALETTE,
         settings::page::AI => i::STAR,
