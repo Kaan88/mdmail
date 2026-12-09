@@ -1453,6 +1453,26 @@ pub fn not_answering() { ST.with(|s| s.borrow_mut().answering = None); }
 /// The message the open composer answers (a reply or forward), if any.
 pub fn answering() -> Option<String> { ST.with(|s| s.borrow().answering.clone()) }
 
+/// The In-Reply-To a reopened draft answers, when it does not yet know its original: what to
+/// look up (`Client::answered_original`) so that sending it marks and files that original.
+pub fn unresolved_reply() -> Option<String> {
+    ST.with(|s| { let s = s.borrow(); (s.answering.is_none() && s.reopened).then(|| s.in_reply_to.first().cloned()).flatten() })
+}
+
+/// The lookup of `in_reply_to` found `original`: the composer, if it still replies to that
+/// message (a save in between gives the draft a new id, so the reply's In-Reply-To says which)
+/// and still answers nothing, now answers it.
+/// `draft_account`: the draft's account the lookup ran in, which the composer must still hold.
+pub fn restore_answering(in_reply_to: &str, draft_account: Option<&str>, original: String) {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.answering.is_none() && s.reopened && s.in_reply_to.first().map(String::as_str) == Some(in_reply_to)
+            && s.draft_account.as_deref() == draft_account {
+            s.answering = Some(original);
+        }
+    });
+}
+
 /// The composer's attachments as (name, size as shown, type badge).
 pub fn attachment_rows() -> Vec<(String, String, String)> {
     ST.with(|s| s.borrow().attachments.iter().map(|a| (a.name.clone(), crate::human_size(a.size as u64), file_badge(&a.name))).collect())
@@ -2834,6 +2854,27 @@ mod parked_state_tests {
         let marked = Fields { missing_attachments: Some("plan.pdf".into()), ..f.clone() };
         assert_ne!(content_key(&f), content_key(&marked), "the draft and its recovered copy are written again");
         assert_eq!(outgoing(&marked).missing_attachments.as_deref(), Some("plan.pdf"));
+    }
+
+    #[test]
+    fn a_reopened_reply_draft_gets_its_original_back() {
+        reset();
+        let d = serde_json::json!({"id": "d1", "subject": "Re: Plan", "inReplyTo": ["m1@x"], "references": ["m1@x"],
+            "keywords": {"$draft": true}, "textBody": [], "bodyValues": {}});
+        start_draft(&d);
+        assert_eq!(answering(), None);
+        assert_eq!(unresolved_reply().as_deref(), Some("m1@x"));
+        restore_answering("other@x", None, "o9".into());
+        assert_eq!(answering(), None, "a lookup for another message changes nothing");
+        restore_answering("m1@x", Some("shared-acc"), "o8".into());
+        assert_eq!(answering(), None, "a lookup in another account changes nothing");
+        restore_answering("m1@x", None, "o1".into());
+        assert_eq!(answering().as_deref(), Some("o1"));
+        assert_eq!(unresolved_reply(), None);
+        assert_eq!(outgoing(&Fields::default()).answering.as_deref(), Some("o1"));
+        reset();
+        start_draft(&serde_json::json!({"id": "d2", "subject": "Hi", "keywords": {"$draft": true}}));
+        assert_eq!(unresolved_reply(), None, "a new message's draft answers nothing");
     }
 
     #[test]
