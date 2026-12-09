@@ -316,6 +316,51 @@ fn instant(e: &Value, wall: NaiveDateTime) -> i64 {
     recurrence::zone_to_utc_ms(wall, zone)
 }
 
+/// The wall clock of `e` (its zone, or the user's) at instant `ms`.
+fn wall_of(e: &Value, ms: i64) -> NaiveDateTime {
+    let zone = if e["showWithoutTime"] == true { None } else { e["timeZone"].as_str().filter(|z| !z.is_empty()) };
+    let utc = chrono::Utc.timestamp_millis_opt(ms).single().map(|t| t.naive_utc()).unwrap_or_default();
+    recurrence::local_to_zone(Local.from_utc_datetime(&utc).naive_local(), zone)
+}
+
+/// The reminders of a repeating task in [from_ms, to_ms): the series repeats by its due date
+/// (Bulwark groupTasksByDueDay); an occurrence done, cancelled or left out has none.
+#[allow(clippy::too_many_arguments)]
+fn task_series_due(e: &Value, alerts: &serde_json::Map<String, Value>, id: &str, title: &str, cal_name: &str, from_ms: i64, to_ms: i64, wf: NaiveDateTime, wt: NaiveDateTime) -> Vec<Due> {
+    let mut out = vec![];
+    let Some(due) = e["due"].as_str().and_then(parse_local) else { return out };
+    let lead = e["start"].as_str().and_then(parse_local).map(|s| due - s);
+    // the occurrences as an event's, anchored at the due date, an override's due moving one
+    let mut s = e.clone();
+    s["start"] = json!(e["due"]);
+    s["duration"] = json!("PT0S");
+    if let Some(o) = s["recurrenceOverrides"].as_object_mut() {
+        for p in o.values_mut() { if let Some(d) = p.get("due").cloned() { p["start"] = d; } }
+    }
+    let longest = alerts.values().filter_map(|a| a["trigger"]["offset"].as_str().and_then(offset_ms)).map(|x| x.abs()).max().unwrap_or(0);
+    let margin = chrono::Duration::milliseconds(longest + 2 * 86_400_000);
+    let (occ, _) = recurrence::occurrences_for_reminders(&s, wf - margin, wt + margin);
+    for o in occ {
+        let p = o.patch.as_ref();
+        if p.is_some_and(|p| p["excluded"] == true || p["progress"] == "completed" || p["progress"] == "cancelled") { continue; }
+        let d = instant(e, o.start);
+        let st = lead.map(|l| instant(e, o.start - l));
+        let alerts = p.and_then(|p| p["alerts"].as_object()).unwrap_or(alerts);
+        for (aid, a) in alerts {
+            if a["action"].as_str().unwrap_or("display") != "display" || a["acknowledged"].is_string() { continue; }
+            if a["trigger"]["@type"] == "AbsoluteTrigger" { continue; }
+            let base = if a["trigger"]["relativeTo"] != "end" && st.is_some() { st } else { Some(d) };
+            let Some(fire) = trigger_time(&a["trigger"], base, Some(d)) else { continue };
+            if fire >= from_ms && fire < to_ms {
+                let eid = match &o.rid { Some(r) => format!("{id}|{r}"), None => id.to_string() };
+                let t = p.and_then(|p| p["title"].as_str()).unwrap_or(title).to_string();
+                out.push(Due { key: alert_key(&eid, aid, fire), event: eid, alert: aid.clone(), fire_ms: fire, start_ms: Some(d), title: t, calendar: cal_name.to_string(), task: true });
+            }
+        }
+    }
+    out
+}
+
 /// Whether an event repeats (rules or per-occurrence overrides), so its occurrences must be
 /// expanded within a window.
 fn is_series(e: &Value) -> bool {
@@ -336,6 +381,10 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
         if calendar::is_task(e) {
             if !tasks || e["progress"] == "completed" || e["progress"] == "cancelled" { continue; }
             let Some(alerts) = e["alerts"].as_object() else { continue };
+            if is_series(e) {
+                out.extend(task_series_due(e, alerts, &id, &title, &cal_name, from_ms, to_ms, wall_of(e, from_ms), wall_of(e, to_ms)));
+                continue;
+            }
             let due = e["due"].as_str().and_then(parse_local).map(|d| instant(e, d));
             let start = e["start"].as_str().and_then(parse_local).map(|d| instant(e, d));
             for (aid, a) in alerts {

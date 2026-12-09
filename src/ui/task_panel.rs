@@ -173,7 +173,7 @@ impl TaskPanel {
             due_date: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             has_time: time.is_some(), due_time: time.map(|t| format!("{:02}:{:02}", t.hour(), t.minute())).unwrap_or_else(|| "09:00".into()),
             priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
-            alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts,
+            alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts, start: self.base.start.clone(), due_raw: self.base.due_raw.clone(),
             steps: self.steps.clone(), list: self.list.clone(),
         }
     }

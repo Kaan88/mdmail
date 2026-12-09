@@ -2158,7 +2158,7 @@ impl Page {
             let tt = self.tasks_title();
             let tx = head.x + 16.0;
             let tw = p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
-            let open = self.tasks.iter().filter(|t| !t.done).count();
+            let open = self.tasks.iter().filter(|t| !t.finished).count();
             p.text(Face::Ui, m.text_small, tx + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, (end - tx - tw - 20.0).max(0.0));
         } else {
             // Keep date navigation and a readable heading before the view selector.
@@ -2919,7 +2919,7 @@ impl Page {
         crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, crate::ui::caret::on(self.task_focus && focused, fr));
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
-        let tone_of = |t: &TaskItem| if t.done { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
+        let tone_of = |t: &TaskItem| if t.finished { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
         let titles = ["Overdue", "Today", "Later", "Done"];
         let groups = (0..titles.len()).filter(|&i| self.tasks.iter().any(|t| tone_of(t) == i)).count();
         self.scroll_area = list;

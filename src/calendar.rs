@@ -539,7 +539,7 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
             let due = if e["showWithoutTime"] == true { due } else { recurrence::zone_to_local(due, e["timeZone"].as_str()) };
             let day = due.date().and_hms_opt(0, 0, 0).unwrap();
             if day < f || day >= t { continue; }
-            let done = e["progress"] == "completed";
+            let done = e["progress"] == "completed" || e["progress"] == "cancelled";
             if rows == cap { limited = true; continue; }
             rows += 1;
             occ.push(Occ {

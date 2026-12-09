@@ -1080,8 +1080,16 @@ impl Shell {
                 return run_save(c, &out, Some(&m), scope);
             }
             Op::Visible(id, shown) => calendar::set_call(c, "Calendar/set", json!({"update": {id: {"isVisible": shown}}})),
-            Op::TaskDone(id, done) => calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: {"progress": if done { "completed" } else { "needs-action" }}}})),
-            Op::TaskPatch(id, patch) => cal_editor::update(c, &id, patch, false),
+            Op::TaskDone(id, done) => {
+                let mut patch = serde_json::Map::new();
+                patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
+                let patch = find(&id).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch));
+                calendar::set_call(c, "CalendarEvent/set", json!({"update": {id: patch}}))
+            }
+            Op::TaskPatch(id, patch) => {
+                let patch = find(&id).map_or(patch.clone(), |m| cal_extra::series_progress_patch(&m, patch));
+                cal_editor::update(c, &id, patch, false)
+            }
             Op::NewTask(title, due) => {
                 let list = calendar::default_task_list(cals, subs).ok_or("There is no calendar to put the task in.")?;
                 let t = calendar::new_task(&title, &due).ok_or("The task has no title.")?;
@@ -1500,11 +1508,15 @@ impl Shell {
             Op::Visible(..) => Ok(0),
             Op::TaskDone(id, done) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
-                Arc::make_mut(&mut self.cal.events)[at]["progress"] = json!(if done { "completed" } else { "needs-action" });
+                let mut patch = serde_json::Map::new();
+                patch.insert("progress".into(), json!(if done { "completed" } else { "needs-action" }));
+                let patch = cal_extra::series_progress_patch(&self.cal.events[at], patch);
+                apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
                 Ok(0)
             }
             Op::TaskPatch(id, patch) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
+                let patch = cal_extra::series_progress_patch(&self.cal.events[at], patch);
                 apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
                 Ok(0)
             }

@@ -256,6 +256,73 @@ pub fn due_label(t: &Value, today: NaiveDate, f: &crate::cal_fmt::DateFmt) -> (S
     (format!("{date}{time}"), 0)
 }
 
+// ---------------- repeating tasks (Bulwark lib/calendar-tasks.ts) ----------------
+
+/// The occurrences of a repeating task whose due date lies in [from, to): recurrence id, due
+/// date and override. A series repeats by its due date (by its start when it has none).
+pub fn task_occurrences(t: &Value, from: chrono::NaiveDateTime, to: chrono::NaiveDateTime) -> Vec<(String, chrono::NaiveDateTime, Option<Value>)> {
+    let anchor = if t["due"].is_string() { &t["due"] } else { &t["start"] };
+    if !anchor.is_string() { return vec![]; }
+    let mut s = t.clone();
+    s["start"] = anchor.clone();
+    s["duration"] = json!("PT0S");
+    s["showWithoutTime"] = json!(false);
+    if let Some(o) = s["recurrenceOverrides"].as_object_mut() {
+        for p in o.values_mut() { if let Some(d) = p.get("due").cloned() { p["start"] = d; } }
+    }
+    recurrence::occurrences(&s, from, to).into_iter().filter(|o| o.start >= from)
+        .map(|o| (o.rid.unwrap_or_else(|| recurrence::fmt_local(o.start)), o.start, o.patch)).collect()
+}
+
+/// The first occurrence of a repeating task that is neither done, cancelled nor left out (Bulwark
+/// nextOpenOccurrence): its recurrence id and due date. None for a task that does not repeat or
+/// a series that is finished.
+pub fn next_open_occurrence(t: &Value) -> Option<(String, chrono::NaiveDateTime)> {
+    if recurrence::rules(t).is_empty() || t["progress"] == "completed" || t["progress"] == "cancelled" { return None; }
+    let anchor = t["start"].as_str().or(t["due"].as_str()).and_then(parse_local)?;
+    for year in 0..25 {
+        let from = anchor + Duration::days(year * 366);
+        let open = task_occurrences(t, from, from + Duration::days(366)).into_iter()
+            .find(|(_, _, p)| !p.as_ref().is_some_and(|p| p["progress"] == "completed" || p["progress"] == "cancelled" || p["excluded"] == true));
+        if let Some((rid, due, _)) = open { return Some((rid, due)); }
+    }
+    None
+}
+
+/// A task as the list shows it (Bulwark asListedTask): a series as its first open occurrence
+/// (that due date, its override's changes), under the series' id. Other tasks as they are.
+pub fn listed_task(t: &Value) -> Value {
+    let Some((rid, due)) = next_open_occurrence(t) else { return t.clone() };
+    let mut l = t.clone();
+    if let Some(p) = t["recurrenceOverrides"].get(&rid).and_then(Value::as_object) {
+        for (k, v) in p { if !["id", "uid", "@type", "calendarIds", "recurrenceRules", "recurrenceOverrides"].contains(&k.as_str()) { l[k] = v.clone(); } }
+    }
+    if t["due"].is_string() { l["due"] = json!(recurrence::fmt_local(due)); }
+    l
+}
+
+/// A write of `patch` to task `master`: ticking off a series completes its first open
+/// occurrence through a recurrence override, and the series only when none is left open
+/// (Bulwark task-store toggleTaskComplete). Anything else goes as it is.
+pub fn series_progress_patch(master: &Value, mut patch: Map<String, Value>) -> Map<String, Value> {
+    if patch.get("progress") != Some(&json!("completed")) { return patch; }
+    let Some((rid, _)) = next_open_occurrence(master) else { return patch };
+    patch.remove("progress");
+    let mut entry = master["recurrenceOverrides"].get(&rid).and_then(Value::as_object).cloned().unwrap_or_default();
+    for k in ["id", "uid", "@type", "calendarIds", "recurrenceRules", "recurrenceOverrides"] { entry.remove(k); }
+    entry.insert("progress".into(), json!("completed"));
+    let mut after = master.clone();
+    if !after["recurrenceOverrides"].is_object() { after["recurrenceOverrides"] = json!({}); }
+    after["recurrenceOverrides"][&rid] = Value::Object(entry.clone());
+    if master["recurrenceOverrides"].as_object().is_some_and(|o| !o.is_empty()) {
+        patch.insert(format!("recurrenceOverrides/{rid}"), Value::Object(entry));
+    } else {
+        patch.insert("recurrenceOverrides".into(), json!({ rid: Value::Object(entry) }));
+    }
+    if next_open_occurrence(&after).is_none() { patch.insert("progress".into(), json!("completed")); }
+    patch
+}
+
 /// Which tasks a filter lists: 0 all, 1 pending, 2 overdue, 3 completed.
 pub fn task_matches(t: &Value, filter: i32, today: NaiveDate) -> bool {
     let finished = t["progress"] == "completed" || t["progress"] == "cancelled";
@@ -289,6 +356,8 @@ pub struct TaskItem {
     /// 0 dim, 1 today (accent), 2 overdue (rose)
     pub due_tone: i32,
     pub done: bool,
+    /// Done or cancelled: counted as finished, not open.
+    pub finished: bool,
     /// 0 none, 1 high, 2 medium, 3 low
     pub priority: i32,
     pub list: String,
@@ -303,12 +372,13 @@ pub struct TaskItem {
 /// title; and how many tasks each of the four filters lists.
 #[allow(clippy::too_many_arguments)]
 pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::HashSet<String>, filter: i32, day: Option<NaiveDate>, today: NaiveDate, f: &crate::cal_fmt::DateFmt) -> (Vec<TaskItem>, Vec<i32>) {
-    let tasks: Vec<&Value> = events.iter().filter(|e| calendar::is_task(e) && !hidden.contains(&calendar::first_calendar(e))).collect();
-    let counts: Vec<i32> = (0..4).map(|f| tasks.iter().filter(|t| task_matches(t, f, today)).count() as i32).collect();
-    let mut list: Vec<&Value> = tasks.into_iter().filter(|t| task_matches(t, filter, today) && day.is_none_or(|d| task_due_on(t, d))).collect();
-    list.sort_by_key(|t| (t["progress"] == "completed" || t["progress"] == "cancelled", t["due"].as_str().unwrap_or("9999").to_string(),
+    // a series lists as its first open occurrence; the panel edits the series itself
+    let tasks: Vec<(&Value, Value)> = events.iter().filter(|e| calendar::is_task(e) && !hidden.contains(&calendar::first_calendar(e))).map(|e| (e, listed_task(e))).collect();
+    let counts: Vec<i32> = (0..4).map(|f| tasks.iter().filter(|(_, t)| task_matches(t, f, today)).count() as i32).collect();
+    let mut list: Vec<(&Value, Value)> = tasks.into_iter().filter(|(_, t)| task_matches(t, filter, today) && day.is_none_or(|d| task_due_on(t, d))).collect();
+    list.sort_by_key(|(_, t)| (t["progress"] == "completed" || t["progress"] == "cancelled", t["due"].as_str().unwrap_or("9999").to_string(),
         match t["priority"].as_i64().unwrap_or(0) { 0 => 10, p => p }, t["title"].as_str().unwrap_or("").to_lowercase()));
-    let rows = list.iter().map(|t| {
+    let rows = list.iter().map(|(master, t)| {
         let (due, tone) = due_label(t, today, f);
         let cal = calendar::first_calendar(t);
         TaskItem {
@@ -317,10 +387,11 @@ pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::H
             notes: t["description"].as_str().unwrap_or("").lines().next().unwrap_or("").into(),
             due, due_tone: tone,
             done: t["progress"] == "completed",
+            finished: t["progress"] == "completed" || t["progress"] == "cancelled",
             priority: priority_level(t["priority"].as_i64().unwrap_or(0)),
             list: cals.iter().find(|c| c["id"] == cal.as_str()).and_then(|c| c["name"].as_str()).unwrap_or("").into(),
             color: calendar::color_for(cals, &cal),
-            form: task_form(Some(t)), repeat_text: task_repeat_text(t),
+            form: task_form(Some(master)), repeat_text: task_repeat_text(master),
         }
     }).collect();
     (rows, counts)
@@ -402,6 +473,10 @@ pub struct TaskForm {
     /// others, Bulwark #504), and whether they were the calendar's defaults.
     pub alerts: Value,
     pub default_alerts: bool,
+    /// The task's start and due as read (a series repeats from its start; one anchored at the
+    /// due date moves with it).
+    pub start: String,
+    pub due_raw: String,
     /// The steps (a checklist): title and done.
     pub steps: Vec<(String, bool)>,
     /// The task list (calendar id, namespaced).
@@ -420,7 +495,9 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
     let timed = due.is_some() && t["showWithoutTime"] != true && due.is_some_and(|d| d.time() != NaiveTime::MIN || t["showWithoutTime"] == false);
     let first = t["alerts"].as_object().and_then(|m| m.values().next());
     let alert = first.map(|a| {
-        let ms = (a["trigger"]["@type"] != "AbsoluteTrigger").then(|| a["trigger"]["offset"].as_str().and_then(crate::reminders::offset_ms)).flatten();
+        // the choices are before the due date: one before a start the task has is another
+        let due_relative = a["trigger"]["relativeTo"] == "end" || !t["start"].is_string();
+        let ms = (a["trigger"]["@type"] != "AbsoluteTrigger" && due_relative).then(|| a["trigger"]["offset"].as_str().and_then(crate::reminders::offset_ms)).flatten();
         ms.and_then(|ms| TASK_ALERT_MIN.iter().position(|m| *m >= 0 && *m * 60_000 == -ms)).map_or(TASK_ALERT_CUSTOM, |i| i as i32)
     });
     TaskForm {
@@ -439,6 +516,8 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
         alert: alert.unwrap_or(0),
         alerts: t["alerts"].as_object().filter(|m| !m.is_empty()).map_or(Value::Null, |m| Value::Object(m.clone())),
         default_alerts: t["useDefaultAlerts"] == true,
+        start: t["start"].as_str().unwrap_or("").into(),
+        due_raw: t["due"].as_str().unwrap_or("").into(),
         steps: task_steps(t),
         list: calendar::first_calendar(t),
     }
@@ -461,6 +540,15 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
         b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
     }
     if new.list != old.list && !new.list.is_empty() { b.insert("calendarIds".into(), json!({ new.list.clone(): true })); }
+    // a series repeats from its start: a task that becomes one gets its due date as start, and
+    // a start at the due date moves with it (Bulwark task-modal)
+    let new_due = fields(new).get("due").cloned().filter(Value::is_string);
+    if let Some(d) = new_due {
+        let now_repeats = new.repeat != 0;
+        if (now_repeats && old.repeat == 0 && old.start.is_empty()) || (!old.start.is_empty() && old.start == old.due_raw && b.contains_key("due")) {
+            b.insert("start".into(), d);
+        }
+    }
     if let (Some(edited), Some(had)) = (b.get("alerts").cloned(), old.alerts.as_object()) {
         // the choice changes the first alert (the one shown); the others stay (Bulwark #504);
         // a cleared due date takes them all off (nothing to be relative to)
@@ -511,7 +599,7 @@ pub fn task_fields(title: &str, notes: &str, due: &str, time: Option<&str>, prio
     // 5 is a custom rule the editor does not hold: it stays out
     if repeat != 5 { m.insert("recurrenceRules".into(), match repeat { 1..=4 => json!([Rule::simple(["daily", "weekly", "monthly", "yearly"][repeat as usize - 1]).to_json()]), _ => Value::Null }); }
     // a reminder the choices can't show stays as it is
-    if alert == TASK_ALERT_CUSTOM { return Ok(m); }
+    if alert == TASK_ALERT_CUSTOM && !due.is_empty() { return Ok(m); }
     let mins = TASK_ALERT_MIN[alert.clamp(0, 6) as usize];
     m.insert("alerts".into(), if mins < 0 || due.is_empty() { Value::Null } else {
         json!({"alert1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": if mins == 0 { "PT0S".to_string() } else { format!("-PT{mins}M") }, "relativeTo": "end"}, "action": "display"}})
@@ -526,6 +614,7 @@ pub fn save_task(c: &Client, id: &str, list: &str, fields: Map<String, Value>) -
         let mut t = Value::Object(fields);
         t["@type"] = json!("Task");
         t["uid"] = json!(calendar::new_uid());
+        if t["recurrenceRules"].is_array() && t["due"].is_string() { t["start"] = t["due"].clone(); }
         if let Some(o) = t.as_object_mut() { o.retain(|_, v| !v.is_null()); }
         return calendar::create_in(c, list, t);
     }
@@ -1729,6 +1818,94 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert!(due[0].task);
         assert_eq!(due[0].fire_ms, due[0].start_ms.unwrap() - 15 * 60_000);
+    }
+
+    fn weekly_task() -> Value {
+        json!({"id": "s1", "@type": "Task", "title": "Water plants", "due": "2026-12-01T09:00:00", "start": "2026-12-01T09:00:00", "timeZone": "UTC", "showWithoutTime": false,
+            "progress": "needs-action", "calendarIds": {"c1": true}, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "count": 3}],
+            "alerts": {"a": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT15M", "relativeTo": "end"}, "action": "display"}}})
+    }
+
+    #[test]
+    fn a_repeating_task_reminds_for_each_open_occurrence() {
+        let mut t = weekly_task();
+        t["recurrenceOverrides"] = json!({"2026-12-08T09:00:00": {"progress": "completed"}});
+        let due = crate::reminders::due_between(&[t], &[], 1_793_000_000_000, 1_799_000_000_000, true);
+        let fire: Vec<String> = due.iter().map(|d| chrono::DateTime::from_timestamp_millis(d.fire_ms).unwrap().format("%m-%d %H:%M").to_string()).collect();
+        assert_eq!(fire, ["12-01 08:45", "12-15 08:45"], "the done occurrence has none");
+        assert!(due.iter().all(|d| d.task));
+        assert_eq!(due[1].event, "s1|2026-12-15T09:00:00");
+    }
+
+    #[test]
+    fn ticking_a_series_completes_one_occurrence() {
+        let t = weekly_task();
+        assert_eq!(next_open_occurrence(&t).unwrap().0, "2026-12-01T09:00:00");
+        let mut done = Map::new();
+        done.insert("progress".into(), json!("completed"));
+        let p = series_progress_patch(&t, done.clone());
+        assert!(!p.contains_key("progress"), "the series stays open");
+        assert_eq!(p["recurrenceOverrides"], json!({"2026-12-01T09:00:00": {"progress": "completed"}}));
+        // with overrides already there: a path into the map; the last one open finishes the series
+        let mut t2 = t.clone();
+        t2["recurrenceOverrides"] = json!({"2026-12-01T09:00:00": {"progress": "completed"}, "2026-12-08T09:00:00": {"progress": "completed", "title": "Water ferns"}});
+        assert_eq!(listed_task(&t2)["due"], "2026-12-15T09:00:00");
+        let p = series_progress_patch(&t2, done.clone());
+        assert_eq!(p["recurrenceOverrides/2026-12-15T09:00:00"], json!({"progress": "completed"}));
+        assert_eq!(p["progress"], "completed");
+        // the list shows the open occurrence with its override
+        let mut t3 = t.clone();
+        t3["recurrenceOverrides"] = json!({"2026-12-01T09:00:00": {"progress": "completed"}, "2026-12-08T09:00:00": {"title": "Water ferns"}});
+        let l = listed_task(&t3);
+        assert_eq!((l["due"].as_str(), l["title"].as_str()), (Some("2026-12-08T09:00:00"), Some("Water ferns")));
+        // a single task and other progress go as they are
+        let single = json!({"id": "x", "@type": "Task", "due": "2026-12-01T09:00:00", "progress": "needs-action"});
+        assert_eq!(series_progress_patch(&single, done.clone()), done);
+        let mut open = Map::new();
+        open.insert("progress".into(), json!("in-process"));
+        assert_eq!(series_progress_patch(&t, open.clone()), open);
+    }
+
+    #[test]
+    fn a_task_that_starts_repeating_gets_a_start() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "x", "due": "2026-12-01T09:00:00", "timeZone": "UTC", "showWithoutTime": false, "calendarIds": {"c1": true}});
+        let old = task_form(Some(&t));
+        let mut f = old.clone();
+        f.repeat = 2;
+        assert_eq!(task_patch(&old, &f, "UTC")["start"], "2026-12-01T09:00:00");
+        // a start at the due date moves with it
+        let old = task_form(Some(&weekly_task()));
+        let mut f = old.clone();
+        f.due_date = "2026-12-02".into();
+        assert_eq!(task_patch(&old, &f, "UTC")["start"], "2026-12-02T09:00:00");
+        let mut f = old.clone();
+        f.priority = 1;
+        assert!(!task_patch(&old, &f, "UTC").contains_key("start"));
+    }
+
+    #[test]
+    fn custom_and_start_relative_reminders() {
+        // a start-relative reminder on a task with a start reads as custom
+        let mut t = weekly_task();
+        t["alerts"]["a"]["trigger"]["relativeTo"] = json!("start");
+        assert_eq!(task_form(Some(&t)).alert, TASK_ALERT_CUSTOM);
+        t.as_object_mut().unwrap().remove("start");
+        assert_eq!(task_form(Some(&t)).alert, 3, "without a start it is before the due date");
+        // the due date cleared takes a custom reminder off too
+        let mut t = weekly_task();
+        t["alerts"] = json!({"x": {"@type": "Alert", "trigger": {"@type": "AbsoluteTrigger", "when": "2026-11-30T08:00:00Z"}}});
+        let old = task_form(Some(&t));
+        let mut f = old.clone();
+        f.due_date.clear();
+        let p = task_patch(&old, &f, "UTC");
+        assert!(p["alerts"].is_null() && p.contains_key("alerts"));
+    }
+
+    #[test]
+    fn a_cancelled_task_counts_as_finished() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "x", "progress": "cancelled", "calendarIds": {"c1": true}});
+        let (rows, _) = tasks_view(&[t], &[], &Default::default(), 0, None, NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), &crate::cal_fmt::DateFmt::default());
+        assert!(rows[0].finished && !rows[0].done);
     }
 
     #[test]
