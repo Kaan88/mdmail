@@ -601,6 +601,7 @@ fn plan_keys<'a>(
         );
         key_snapshot(&slots, &removed)?
     };
+    let first_contact = checkpoint.applied.get(KEY_BLOCK).is_none();
     let old = items.clone();
     let edits = checkpoint.edits(KEY_BLOCK, &before, stamp, &|value| {
         secret_digest(&marker, value)
@@ -609,6 +610,9 @@ fn plan_keys<'a>(
     keep_revived_keys(&mut items, &old, &before, revived, stamp);
     keep_keys_of_unremoved(&mut items, &old, &edits, connections, &config::named_key_slots());
     keep_live_connection_keys(&mut items, &before, connections, stamp);
+    if first_contact {
+        keep_local_keys_on_first_contact(&mut items, &before, stamp);
+    }
     let envelope = match existing {
         Some(existing) if !rotate && items == old => existing.clone(),
         _ => crypto::Envelope::seal(&items, next)?,
@@ -620,6 +624,21 @@ fn plan_keys<'a>(
         marker,
         remember: operation.map(|_| next),
     }))
+}
+
+/// On first contact this device never agreed to the envelope's key tombstones: a removal made
+/// elsewhere before the devices met (two installs migrated to the same fixed connection ids) must
+/// not delete a key held here. The local key goes out instead. A connection removed here or
+/// elsewhere still loses its key through the connection block (`persist_keys`).
+fn keep_local_keys_on_first_contact(items: &mut Items, before: &Values, stamp: &Stamp) {
+    for (slot, value) in before {
+        if items.get(slot).is_some_and(|record| record.value.is_none()) {
+            items.insert(
+                slot.clone(),
+                super::Record { stamp: stamp.clone(), value: Some(value.clone()) },
+            );
+        }
+    }
 }
 
 /// A connection whose removal lost to an edit (see `local::revived_connections`) keeps its key:
@@ -1173,6 +1192,21 @@ mod connection_key_tests {
 
     fn record(value: Option<&str>) -> Record {
         Record { stamp: Stamp(1, "other-device".into()), value: value.map(|v| json!(v)) }
+    }
+
+    #[test]
+    fn first_contact_tombstone_does_not_delete_a_local_key() {
+        let slot = "ai-openai-key";
+        let stamp = Stamp(5, "here".into());
+        let mut items = Items::from([
+            (slot.to_string(), record(None)),
+            ("ai-gone-key".to_string(), record(None)),
+        ]);
+        let before = Values::from_iter([(slot.to_string(), json!("local"))]);
+        keep_local_keys_on_first_contact(&mut items, &before, &stamp);
+        assert_eq!(items[slot].value, Some(json!("local")), "the local key wins over the tombstone");
+        assert_eq!(items[slot].stamp, stamp);
+        assert_eq!(items["ai-gone-key"].value, None, "a tombstone with no local key stays");
     }
 
     #[test]
