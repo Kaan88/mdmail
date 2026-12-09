@@ -345,6 +345,140 @@ pub fn needs_sender_trace(m: &Value) -> (bool, bool) {
     (pass, fail)
 }
 
+/// The reader's sender check (Bulwark 1.22.2 `getSenderVerification`, message-details.tsx
+/// `senderCheckText`): whether our server's checks back the visible From domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckStatus { Failed, Unverified }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderCheck {
+    pub status: CheckStatus,
+    /// The From domain.
+    pub domain: String,
+    /// The domain that actually sent it (a passing DKIM signer, else the envelope), when it differs.
+    pub sent_from: Option<String>,
+}
+
+impl SenderCheck {
+    /// Bulwark's label (`email_viewer.sender_check.*_label`).
+    pub fn label(&self) -> &'static str {
+        match self.status { CheckStatus::Failed => "Sender check failed", CheckStatus::Unverified => "Unverified sender" }
+    }
+    /// Bulwark's sentence (`email_viewer.sender_check.*`).
+    pub fn message(&self) -> String {
+        let d = &self.domain;
+        match (self.status, &self.sent_from) {
+            (CheckStatus::Failed, Some(h)) => format!("This message claims to be from {d}, but it was sent from {h} and failed {d}'s sender checks. It may be forged."),
+            (CheckStatus::Failed, None) => format!("This message claims to be from {d}, but it failed that domain's sender checks. It may be forged."),
+            (CheckStatus::Unverified, Some(h)) => format!("This message claims to be from {d}, but it was sent from {h} and has no valid signature from {d}."),
+            (CheckStatus::Unverified, None) => format!("This message claims to be from {d}, but nothing confirms that. It has no valid signature from {d} and didn't come from a server {d} authorizes."),
+        }
+    }
+}
+
+/// Bulwark `email_viewer.sender_check.caution`.
+pub const CHECK_CAUTION: &str = "Be careful with links, attachments and requests for passwords or payment details.";
+
+/// The original domain of an SRS-rewritten envelope address (Bulwark `srsOriginalDomain`).
+fn srs_original_domain(addr: &str) -> Option<String> {
+    let at = addr.rfind('@')?;
+    let fields: Vec<&str> = addr[..at].split('=').collect();
+    let tag = fields[0].to_ascii_uppercase();
+    let i = if tag == "SRS0" { 3 } else if tag == "SRS1" && fields.get(3) == Some(&"") { 6 } else { return None };
+    if fields.len() <= i + 1 { return None; }
+    domain_of(&format!("@{}", fields[i]))
+}
+
+/// The sender check of a message whose results are `t` and whose From is `from`. None when the
+/// checks back the From, when there are no results of our server's to judge by (imported, own
+/// mail, results the sender wrote: Bulwark reads only the server's own), or no From domain.
+pub fn sender_check(t: &Trust, from: &str) -> Option<SenderCheck> {
+    if !t.trusted { return None; }
+    let res = &t.results;
+    if !res.iter().any(|r| matches!(r.method.as_str(), "spf" | "dkim" | "dmarc")) { return None; }
+    let domain = domain_of(from)?;
+    let dkim = res.iter().find(|r| r.method == "dkim" && r.result == "pass")
+        .and_then(|r| r.prop("header.d")).and_then(|d| domain_of(&format!("@{d}")));
+    // Stalwart writes the HELO result before the MAIL FROM one: take the first with a mailfrom
+    let envelope = res.iter().filter(|r| r.method == "spf").find_map(|r| r.prop("smtp.mailfrom"));
+    let sender = dkim.or_else(|| envelope.and_then(|e| {
+        srs_original_domain(e).or_else(|| domain_of(&if e.contains('@') { e.to_string() } else { format!("@{e}") }))
+    }));
+    let sent_from = sender.filter(|s| *s != domain);
+    let aligned = aligned_pass(res, from);
+    let status = if spoofed(res) { CheckStatus::Failed } else if aligned { return None } else { CheckStatus::Unverified };
+    Some(SenderCheck { status, domain, sent_from })
+}
+
+/// Bulwark `isAuthenticationSpoofed`: DMARC failed, or SPF failed with no DKIM pass at all.
+/// (Separate from [`failure`], which `trust::forged` uses.)
+fn spoofed(res: &[AuthResult]) -> bool {
+    let has = |m: &str, v: &str| res.iter().any(|r| r.method == m && r.result.eq_ignore_ascii_case(v));
+    has("dmarc", "fail") || (has("spf", "fail") && !has("dkim", "pass"))
+}
+
+/// Bulwark's result words (`email_viewer.authentication.result.*`).
+pub fn result_word(r: &str) -> String {
+    match r.to_ascii_lowercase().as_str() {
+        "pass" => "Pass".into(), "fail" => "Fail".into(), "softfail" => "Soft fail".into(), "neutral" => "Neutral".into(),
+        "permerror" => "Permanent error".into(), "temperror" => "Temporary error".into(), "none" => "None".into(), _ => r.to_string(),
+    }
+}
+
+/// The SPF, DKIM and DMARC lines of the details panel, one per result of our server's
+/// (Bulwark message-details.tsx AuthChip: name, result word, then the domain checked).
+pub fn check_lines(t: &Trust) -> Vec<String> {
+    let mut v = vec![];
+    for (m, name, key) in [("spf", "SPF", "smtp.mailfrom"), ("dkim", "DKIM", "header.d"), ("dmarc", "DMARC", "header.from")] {
+        for r in t.results.iter().filter(|r| r.method == m) {
+            let extra = r.prop(key).or_else(|| if m == "spf" { r.prop("smtp.helo") } else { None });
+            let name = match (m, r.prop("smtp.mailfrom"), r.prop("smtp.helo")) {
+                ("spf", Some(_), _) => "SPF (MAIL FROM)", ("spf", None, Some(_)) => "SPF (HELO)", _ => name };
+            v.push(match extra {
+                Some(e) => format!("{name}: {} \u{00B7} {e}", result_word(&r.result)),
+                None => format!("{name}: {}", result_word(&r.result)),
+            });
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::*;
+    fn t(ar: &str) -> Trust { Trust { present: true, trusted: true, results: parse(ar) } }
+
+    #[test]
+    fn verdicts_follow_bulwark() {
+        assert_eq!(sender_check(&t("mx; dkim=pass header.d=shop.com; dmarc=pass header.from=shop.com"), "a@shop.com"), None);
+        let c = sender_check(&t("mx; spf=pass smtp.mailfrom=x@attacker.net; dmarc=none header.from=bank.com"), "ceo@bank.com").unwrap();
+        assert_eq!(c.status, CheckStatus::Unverified);
+        assert_eq!(c.sent_from.as_deref(), Some("attacker.net"));
+        assert!(c.message().contains("sent from attacker.net"));
+        let c = sender_check(&t("mx; spf=fail smtp.mailfrom=bank.com; dmarc=fail header.from=bank.com"), "ceo@bank.com").unwrap();
+        assert_eq!(c.status, CheckStatus::Failed);
+        assert_eq!(c.sent_from, None);
+        assert!(c.message().ends_with("It may be forged."));
+        assert_eq!(sender_check(&Trust { present: true, trusted: false, results: vec![] }, "a@b.com"), None, "results the sender wrote");
+        assert_eq!(sender_check(&t("mx; iprev=pass"), "a@b.com"), None);
+        let c = sender_check(&t("mx; spf=pass smtp.mailfrom=SRS0=h=tt=orig.org=u@fwd.net"), "u@bank.com").unwrap();
+        assert_eq!(c.sent_from.as_deref(), Some("orig.org"));
+        // Stalwart: the HELO result first, then MAIL FROM
+        let c = sender_check(&t("mx; spf=pass smtp.helo=mx.fwd.net; spf=pass smtp.mailfrom=SRS0=h=tt=orig.org=u@fwd.net"), "u@bank.com").unwrap();
+        assert_eq!(c.sent_from.as_deref(), Some("orig.org"));
+        let c = sender_check(&t("mx; spf=softfail smtp.mailfrom=bank.com; dkim=none; dmarc=none header.from=bank.com"), "a@bank.com").unwrap();
+        assert_eq!(c.status, CheckStatus::Unverified);
+        let c = sender_check(&t("mx; dkim=fail header.d=bank.com; dkim=pass header.d=list.org; dmarc=none header.from=bank.com"), "a@bank.com").unwrap();
+        assert_eq!(c.status, CheckStatus::Unverified);
+    }
+
+    #[test]
+    fn detail_lines() {
+        let l = check_lines(&t("mx; spf=softfail smtp.mailfrom=a@x.net; dkim=pass header.d=x.net; dmarc=fail header.from=bank.com"));
+        assert_eq!(l, vec!["SPF (MAIL FROM): Soft fail \u{00B7} a@x.net", "DKIM: Pass \u{00B7} x.net", "DMARC: Fail \u{00B7} bank.com"]);
+    }
+}
+
 pub fn prepare_sender_row(m: &mut Value, host: &str, roles: &[String], full_body: bool) {
     if !m.is_object() { return; }
     let (brand, failed, pass_hint, fail_hint) = if m["headers"].is_array() {

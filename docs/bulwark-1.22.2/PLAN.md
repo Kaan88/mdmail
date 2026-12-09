@@ -86,7 +86,7 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 | Gap | Size | Where it is documented |
 | --- | --- | --- |
 | Rich composer on by default (now behind `MDMAIL_RICH_COMPOSE=1`, `src/compose.rs:917`) | L | ROADMAP #1 |
-| Sender check shown: forged/unverified From warning and an SPF/DKIM/DMARC details panel (verdict already in `auth.rs`, `trust.rs`) | M | audit-mail |
+| Sender check shown: forged/unverified From warning and an SPF/DKIM/DMARC details panel (verdict already in `auth.rs`, `trust.rs`). **Done** on `wave2/sender-check` (2026-12-09): reader banner with Bulwark 1.22.2 wording (failed / unverified, sent-from host, caution line) and a Details toggle listing our server's SPF/DKIM/DMARC results; only when the results are our server's own. Not yet: a details panel for mail that passes (needs the expandable header, audit-mail row 51) | M | audit-mail |
 | Answer invitations you receive: restore archived group D (owner: yes, 2026-12-09) | M | audit-other, ARCHIVE.md |
 | Templates, with 1.22.2's "Save as template": restore archived group P (owner: yes, 2026-12-09) | M | audit-mail, ARCHIVE.md |
 | Two-step sign-in setup QR code (`src/security.rs:500-503` shows only the secret) | S | audit-other |
