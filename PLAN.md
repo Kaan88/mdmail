@@ -3437,14 +3437,18 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   `FileNode/set`): merge, the paused-and-upgraded carry, a stale older-build list after a removal,
   a key following its connection with keys locked, an edit during the sync, the ordered baseline.
 - Re-review: the carry's last fallback (local and document lists both changed) now decides per
-  connection from the document's records and this device's own `devices[id].last_sync`: a
-  connection whose record is at or below it is compared with the local list (missing here means
-  removed here: a tombstone goes out), one changed since keeps the document's version. With no
-  records or no check-in it is still edited in full. A check-in made while Assistant sync was
-  paused also counts, so a connection another device added before such a check-in and that this
-  device never applied is taken as removed here (unlikely: pause, a remote addition, a check-in,
-  an upgrade, then resume). `keep_keys_of_unremoved`: this device's key tombstone for a
-  connection the file no longer names gives way when the connection is live after the sync, so a
+  connection held here from the document's records and this device's own `devices[id].last_sync`:
+  one whose record is at or below it is compared with the local list (a local edit goes out), one
+  changed since keeps the document's version. A device never sends a removal for a connection it
+  did not have: the older build's applied record for the list is one hash (`{"": digest}`), not
+  ids, so a connection missing here may be one added elsewhere during a pause; it is never taken
+  as removed, and the document's version comes in. Cost: a removal made with Assistant sync
+  paused before the upgrade, with the list also changed elsewhere, is undone once (the connection
+  comes back with its key; remove it again). After the carry the per-connection baseline holds the
+  applied ids, and only those can become tombstones, so this build never has the gap. With no
+  records or no check-in the local list is still edited in full (no removals either).
+- `keep_keys_of_unremoved`: this device's key tombstone for a connection the file no longer names
+  gives way when the connection is live after the sync, so a
   removal-made key tombstone never deletes a live connection's key; a key cleared on a named
   connection still goes out. `keep_live_connection_keys` keeps the strict `>`: a key cleared and
   its connection edited in one save share a stamp, and `>=` would send the cleared key back.
