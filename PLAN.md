@@ -3389,6 +3389,82 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   per-item records by a three-way diff against the array record it replaced, not against the
   current items (otherwise an item edited here since is reverted).
 
+## ai-connections-merge — AI connections sync by connection id (R11)
+
+- Built as designed under ai-key-sync R11, both caveats in. `assistant/connectionItems` is a
+  `Shape::Set` block (`Source::Assistant("connections")`, item id `digest(id)`) and replaces the
+  `Shape::Value` `assistant/connections` block in the snapshot. In `worker::sync`, on the document
+  as read: `reconcile_connections` (a list record newer than every item record, or no items yet,
+  is three-way diffed against the live items, which are what it replaced, and merged in with the
+  list's stamp); then this device's edits; then `publish_connections` writes the list from the
+  merged items (the document's order, then additions) with the newest item's stamp, never older
+  than the record it replaces. A local edit not yet synced is not in the items, so an older
+  build's write cannot revert it.
+- Apply: `config::connections_by_id` applies by id; a connection changed here during the sync
+  keeps this device's version, and the applied baseline records it as read, so it goes out next.
+  The whole-list baseline is kept too (for a downgrade). `carry_connection_baseline`: a profile an
+  older build synced gets a per-item baseline from it (see review fix 1).
+- Removal vs edit: the later change wins, as in every synced list (a tombstone is a record with
+  its stamp). Keys: `key_slot_set` returns the entries of tombstoned connections as removed (out
+  of the snapshot, so a tombstone syncs; deleted in `persist_keys` whatever the envelope holds),
+  only while Assistant sync is on here. `revived_connections` (a document tombstone this device's
+  edit overrode, or this device's removal that lost) feeds `keep_revived_keys`: the removal's key
+  tombstone gives way to the envelope's live key, else this device's key with the sync's stamp.
+- Mixed versions: an older build ignores `connectionItems` (kept in the document), reads and
+  writes the whole list as before; its writes are merged per connection, but a write from a stale
+  list still reverts connections it had not seen change (as before R11).
+- Review fixes. (1) The carry runs once the document is read (`needs_connection_baseline` holds
+  the connections' edits back until then): the local list when it matches the whole baseline,
+  else the document's list when that is the one last applied (exact three-way base), else edited
+  in full as before. (2) `reconcile_connections` never turns a tombstone live again, and a removal
+  it reads from a whole list is stamped `<device>/list` (old builds copy records as they are), which
+  `removes_key` exempts from key removal. Chosen over remembering this sync's removals: every
+  other device sees the tombstone in later syncs, so only a mark on the record keeps the key
+  everywhere. A real removal on an older build deletes the key there and sends its own key
+  tombstone; a stale list's removal leaves the key in keystores and the envelope (an orphan,
+  harmless). (3) `keep_live_connection_keys`: a key tombstone older than the connection's live
+  record gives way to this device's key (covers keys locked during a revive). Known gap: after a key is
+  cleared, any later edit of that connection on any device lets a device that has not synced
+  since (and still holds the key) send the key back. `persist_keys` deletes a removed connection's key only when
+  `config::named_key_slots()` after apply no longer names it, so an edit made during the sync
+  (between `Snapshot::read` and apply) keeps it, and the next sync revives the connection with
+  it. (4) The whole baseline is hashed from the saved list (`config::sync_settings`) in its own
+  order when it holds the applied connections. (5) `reconcile_connections` returns unless the
+  whole record holds an array.
+- Tests: `connection_merge_tests` (pure, the worker's steps per device) and `real_sync_tests`
+  (two installations taking turns through `worker::sync` against a fake Files account, each with
+  its own settings.json, keys, checkpoint and device ID; an edit during a sync runs from the fake's
+  `FileNode/set`): merge, the paused-and-upgraded carry, a stale older-build list after a removal,
+  a key following its connection with keys locked, an edit during the sync, the ordered baseline.
+- Re-review: the carry's last fallback (local and document lists both changed) now decides per
+  connection held here from the document's records and this device's own `devices[id].last_sync`:
+  one whose record is at or below it is compared with the local list (a local edit goes out), one
+  changed since keeps the document's version. A device never sends a removal for a connection it
+  did not have: the older build's applied record for the list is one hash (`{"": digest}`), not
+  ids, so a connection missing here may be one added elsewhere during a pause; it is never taken
+  as removed, and the document's version comes in. Cost: a removal made with Assistant sync
+  paused before the upgrade, with the list also changed elsewhere, is undone once (the connection
+  comes back with its key; remove it again). After the carry the per-connection baseline holds the
+  applied ids, and only those can become tombstones, so this build never has the gap. With no
+  records or no check-in the local list is still edited in full (no removals either).
+- `keep_keys_of_unremoved`: this device's key tombstone for a connection the file no longer names
+  gives way when the connection is live after the sync, so a
+  removal-made key tombstone never deletes a live connection's key; a key cleared on a named
+  connection still goes out. `keep_live_connection_keys` keeps the strict `>`: a key cleared and
+  its connection edited in one save share a stamp, and `>=` would send the cleared key back.
+- Clock skew (`real_sync_tests`, a test clock per installation): an older build an hour behind
+  still lands per connection after a normal sync; a device an hour ahead wins only against edits
+  made before the other device synced its record; equal readings order by installation ID. No
+  code change was needed.
+- Also (external review): a browser sign-in keeps the Stalwart scopes it asked for
+  (`Tokens::scopes_requested`, saved as `scopesRequested`; absent in an older saved session,
+  which keeps the `scopesOffered` rule), and "sign in again" shows only for a scope asked for
+  and not granted (`oauth::lacks_requested_scope`).
+- Also: `claude_process::spawn` retries while Linux answers ExecutableFileBusy (the flaky
+  `settings_tests_the_fake_cli_and_reports_its_version`).
+- Unlikely, not handled: a removal that loses while keys are locked on every device that has the
+  key; a stale older-build list removes a connection it never saw (as before R11, key kept).
+
 ## appearance-cleanup
 
 - A1: Mica and Acrylic are gone. The "backdrop" setting is a removed key (`REMOVED_KEYS`: an old value in a settings file, backup or sync payload loads and is ignored; sync no longer lists it). `Shell::apply_backdrop`, `backdrop_for` and its test, the `cx.frost` marks, the over-chrome fills (`kit::fill`, the settings nav row, the rail and sidebar ink), `platform::win::hold_window_mode` with its test and the frosted-hover test are removed. The toolkit's backdrop defaults to Off and mdmail never asks for another, so the chrome is opaque everywhere. Windows: the window's dark flag is put back at mdmail's theme (`Shell::restore_window_mode`) on a theme change and when the window gets focus, since winit resets it on a setting change.
