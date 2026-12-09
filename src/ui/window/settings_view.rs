@@ -875,7 +875,7 @@ impl Shell {
     /// A row's button.
     fn open_rule_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         let Some(page) = self.settings_page.as_ref() else { return };
-        if page.waits_for_key(key) { self.status = sp::SERVER_WAIT.as_info(); return; }
+        if page.waits_for_key(key) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
         let Some((editor, choices)) = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .and_then(|cache| crate::rule_settings::folder_choices(&cache, key)) else { return };
         let anchor = page.row_rect_for_key(key).unwrap_or_else(|| Rect::new(self.pointer.0, self.pointer.1, 0.0, 0.0));
@@ -1032,7 +1032,7 @@ impl Shell {
             k if k.starts_with("server.rule.action.folder:") => self.open_rule_folder_picker(cx, k),
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let Some(page) = self.settings_page.as_mut() else { return };
-                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.as_info(); return; }
+                if page.waits_for_key(k) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);
                 if k == "server.rule.new" || k.starts_with("server.rule.edit:") {

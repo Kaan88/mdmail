@@ -25,7 +25,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, "memory.txt", "avatars"];
+const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, crate::reminders::STATE_BACKUP, "memory.txt", "avatars"];
 
 /// The folders one profile writes account data to.
 #[derive(Clone, Debug)]
@@ -157,7 +157,7 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
             continue;
         }
         // calendar.json goes while no reminder runner or webcal refresh writes it (`reminders::update_state`)
-        let _state = (p.file_name().is_some_and(|n| n == crate::reminders::STATE_FILE)).then(crate::reminders::state_guard);
+        let _state = (p.file_name().is_some_and(|n| n == crate::reminders::STATE_FILE || n == crate::reminders::STATE_BACKUP)).then(crate::reminders::state_guard);
         let mut done = false;
         for i in 0..attempts.max(1) {
             if remove(&p).is_ok() || gone(&p) { done = true; break; }
@@ -250,7 +250,11 @@ fn forget_owner(file: &Path, owner: &str) -> io::Result<()> {
         subs.retain(|s| s["owner"] != owner);
         changed |= subs.len() != before;
     }
-    if changed { crate::settings::write_file(file, &v)?; }
+    if changed {
+        crate::settings::write_file(file, &v)?;
+        // the backup still has the owner; the next state write makes a new one
+        let _ = std::fs::remove_file(file.with_file_name(crate::reminders::STATE_BACKUP));
+    }
     Ok(())
 }
 

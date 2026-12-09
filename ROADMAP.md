@@ -49,6 +49,8 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 
 **External review 2026-12-09 (z.ai and Fable), checked:** [docs/reviews/2026-12-09-zai-fable.md](docs/reviews/2026-12-09-zai-fable.md). Noted only, not started. New High: Sieve body "does not contain" written as "contains" (Z40/F30). Corrections there apply to H1 (newest 500, real cut is `take(300)`), H4, H5, S1, L1 and the RSVP item below.
 
+**Medium smalls, review item 17 (fix/medium-smalls, 2026-12-09).** Done: Z49 (`calendar.json` written by synced temp file and rename, never directly; `calendar.json.bak` read when the file is torn; the sign-out wipe removes the backup), Z69 (the filter editor asks before Close drops typing and counts in the unsaved-forms Save/Discard guard), F77 (a failed server page shows a Retry and says the read failed). Left: F62 (toolkit), F69 (accessibility, far future), F67. **F59 (toolkit, Linux only, not built here):** `show_main` calls `show_window()` and `focus_window()` in one call, but the window is mapped later (`reveal`), and the winit fork's X11 `focus_window` sends `_NET_ACTIVE_WINDOW` only when visible, so the request is dropped. Fix in the toolkit: `reveal` repeats the focus request after the map. Needs a run on a real X11 desktop.
+
 **Stalwart 1.x follow-ups (release check 0.16.27 → v1.2.4, 2026-12-08)**
 
 mdmail already runs on Stalwart 1.x (x: objects, managed vacation script, photo blobs). Todo:

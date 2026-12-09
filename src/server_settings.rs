@@ -859,7 +859,11 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
     }
     let mut out = vec![];
-    if !k.error.is_empty() { out.push(row("value", "", "Could not load from the server", &k.error, "", false)); }
+    if !k.error.is_empty() {
+        out.push(row("value", "", "Could not load from the server", &k.error, "", false));
+        // Filters has its own Retry below; every other server page reads again from here
+        if tab != "filters" { out.push(row("button", "server.rule.reload", "This page", "Read this page from the server again.", "Retry", false)); }
+    }
     let quota = if tab == "account" { quota_rows(&k.quota) } else { vec![] };
     match tab {
         "security" => {
@@ -1546,6 +1550,9 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
         // a reply change not written (refused, or its write failed): written again with the rest
         out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.vacation.retry", label: "Automatic reply" });
     }
+    if !k.rules_locked && k.rule_editor.as_ref().is_some_and(|e| e.dirty()) {
+        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.rule.save", label: "Filter" });
+    }
     if !k.id_busy && form_dirty(&k) {
         out.push(UnsavedForm { page: crate::settings::page::ADDRESSES, save: "server.ident.save", label: "Address" });
     }
@@ -1560,6 +1567,7 @@ pub fn unsaved(cache: &Shared) -> bool { !unsaved_forms(cache).is_empty() }
 pub fn discard_unsaved(cache: &Shared) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     (k.vac_message, k.vac_message_switch) = (None, None);
+    if k.rule_editor.as_ref().is_some_and(|e| e.dirty()) { k.rule_editor = None; }
     // a reply change not written: the page reads what the server has again
     if vac_current(&k) && k.vac_reply_dirty { clear_vacation(&mut k); }
     if !k.id_busy && form_dirty(&k) {
@@ -1978,6 +1986,18 @@ pub fn default_collection(c: &Client, book: bool, id: &str) -> Result<(), String
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_that_failed_to_load_offers_a_retry() {
+        let shared = Shared::default();
+        shared.lock().unwrap_or_else(|e| e.into_inner()).error = "timed out".into();
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let r = rows("calendars", &shared, &prefs).unwrap();
+        assert!(r.iter().any(|r| r.label.as_str() == "Could not load from the server"));
+        assert!(r.iter().any(|r| r.key.as_str() == "server.rule.reload" && r.kind.as_str() == "button"));
+        shared.lock().unwrap_or_else(|e| e.into_inner()).error.clear();
+        assert!(!rows("calendars", &shared, &prefs).unwrap().iter().any(|r| r.key.as_str() == "server.rule.reload"));
+    }
+
     #[test]
     fn settings_delete_requires_the_shared_confirmation_and_rechecks_the_item() {
         use super::{button, confirmed_delete, delete_prompt, Shared};

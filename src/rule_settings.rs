@@ -27,13 +27,17 @@ pub struct Editor {
     message: String,
     scan: Option<(fx::Steps, String)>,
     token: Arc<()>,
+    /// What the form held when it opened ([`Editor::fingerprint`]): typing is unsaved when it differs.
+    start: String,
+    /// Close was pressed once with unsaved typing: the next press discards it.
+    close_asked: bool,
 }
 
 impl Editor {
     fn new(base: Value, k: &Cache, tags: Vec<crate::tags::TagDef>) -> Self {
         let folders = fx::folder_paths(&k.mailboxes);
         let (conditions, actions) = fx::editor_rows(&base, &folders);
-        Self {
+        let mut e = Self {
             name: base["name"].as_str().unwrap_or_default().into(),
             enabled: base["enabled"] != false,
             any: base["matchType"] == "any",
@@ -45,8 +49,19 @@ impl Editor {
             extensions: k.sieve_ext.clone(),
             state: k.filter_state.clone(),
             pending: false, message: String::new(), scan: None, token: Arc::new(()),
-        }
+            start: String::new(), close_asked: false,
+        };
+        e.start = e.fingerprint();
+        e
     }
+
+    /// Every field the form edits, as one text.
+    fn fingerprint(&self) -> String {
+        format!("{:?}", (&self.name, self.enabled, self.any, self.stop, self.spam, &self.from, &self.until, &self.conditions, &self.actions))
+    }
+
+    /// Typing the form holds that no Save has sent.
+    pub(crate) fn dirty(&self) -> bool { !self.pending && self.fingerprint() != self.start }
 
     pub(crate) fn id(&self) -> Option<&str> { self.base["id"].as_str() }
 
@@ -151,6 +166,37 @@ mod tests {
         assert_eq!(saved["name"], "New");
         assert_eq!(saved["conditions"], base["conditions"]);
         assert_eq!(saved["activeFrom"], base["activeFrom"]);
+    }
+
+    #[test]
+    fn typing_in_the_filter_editor_is_asked_about_before_it_is_dropped() {
+        let mut k = Cache::default();
+        k.filters_loaded = true;
+        press(&mut k, "new", vec![]);
+        // opened and untouched: closes at once, nothing to lose
+        assert!(!k.rule_editor.as_ref().unwrap().dirty());
+        assert!(press(&mut k, "close", vec![]).is_none() && k.rule_editor.is_none());
+        press(&mut k, "new", vec![]);
+        edit(k.rule_editor.as_mut().unwrap(), "condition.value:0", &json!("invoices"));
+        let shared = Shared::default();
+        *shared.lock().unwrap() = k;
+        let forms = server::unsaved_forms(&shared);
+        assert_eq!(forms.iter().map(|f| f.save).collect::<Vec<_>>(), ["server.rule.save"]);
+        let mut k = std::mem::take(&mut *shared.lock().unwrap());
+        // the first Close asks, an edit in between starts over, the second Close discards
+        press(&mut k, "close", vec![]);
+        assert!(k.rule_editor.as_ref().unwrap().message.contains("not saved"));
+        edit(k.rule_editor.as_mut().unwrap(), "condition.value:0", &json!("bills"));
+        press(&mut k, "close", vec![]);
+        assert!(k.rule_editor.is_some());
+        press(&mut k, "close", vec![]);
+        assert!(k.rule_editor.is_none());
+        // the asked Discard drops it too
+        press(&mut k, "new", vec![]);
+        edit(k.rule_editor.as_mut().unwrap(), "condition.value:0", &json!("x"));
+        *shared.lock().unwrap() = k;
+        server::discard_unsaved(&shared);
+        assert!(shared.lock().unwrap().rule_editor.is_none());
     }
 
     #[test]
@@ -321,6 +367,7 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
 
 pub fn edit(e: &mut Editor, key: &str, value: &Value) {
     if e.pending { return; }
+    e.close_asked = false;
     let value_text = || value.as_str().unwrap_or_default().to_string();
     let on = value == true;
     let idx = value.as_u64().unwrap_or_default() as usize;
@@ -378,7 +425,16 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
     }
     let e = k.rule_editor.as_mut()?;
     if e.pending { return None; }
-    if key == "close" { k.rule_editor = None; return None; }
+    if key == "close" {
+        // typing is not dropped without a question: the first press asks, the second discards
+        if e.dirty() && !e.close_asked {
+            e.close_asked = true;
+            e.message = "This filter has changes that are not saved. Press Close again to discard them, or Save.".into();
+            return None;
+        }
+        k.rule_editor = None;
+        return None;
+    }
     if e.buttons(key) { return None; }
     if key == "dismissScan" { e.scan = None; e.message.clear(); return None; }
     if k.demo { e.message = "Sign in to save or run filters.".into(); return None; }
