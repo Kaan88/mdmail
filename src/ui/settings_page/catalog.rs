@@ -142,6 +142,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "tintListRowsByTag" => &["Tint list rows by tag color"],
         "calendarTintedEvents" => &["Light event colors"],
         "calendarDayEndHour" => &["Visible hours"],
+        "defaultEventLength" => &["Event duration", "Meeting length"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
         "fontSize" => &["Text & layout", "Font size", BW_TEXT_SIZE],

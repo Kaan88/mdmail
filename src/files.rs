@@ -826,6 +826,12 @@ pub fn set_clipboard(k: &str, cut: bool) {
     ST.with(|s| s.borrow_mut().clipboard = Some((vec![k.to_string()], cut)));
 }
 
+/// Cut or copy several nodes (keys) for a later paste; nothing when `keys` is empty.
+pub fn set_clipboard_keys(keys: Vec<String>, cut: bool) {
+    if keys.is_empty() { return; }
+    ST.with(|s| s.borrow_mut().clipboard = Some((keys, cut)));
+}
+
 pub fn has_clipboard() -> bool { ST.with(|s| s.borrow().clipboard.as_ref().is_some_and(|c| !c.0.is_empty())) }
 
 /// Copy a node (a folder with everything below it) into `parent` under `name`: files reuse their blob.

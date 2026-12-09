@@ -80,6 +80,8 @@ pub enum Cmd {
     SaveEml,
     /// Save the open message as one of the user's templates.
     SaveTemplate,
+    /// "Create event…": a new calendar event filled in from the open message.
+    CreateEvent,
     OpenAtt(usize),
     SaveAtt(usize),
     /// The list's Select all (the list head's menu).
@@ -1530,6 +1532,11 @@ impl Shell {
                 items.push(Item::new(d(Cmd::Files(None)), "Save to Files…").icon(icons::FOLDER).into());
             }
         }
+        // Bulwark 1.22.0 "Create event…": where there is a calendar to put it in
+        let has_calendar = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has(crate::calendar::CAL));
+        if has_calendar && self.rx.msg.is_some() {
+            items.push(Item::new(d(Cmd::CreateEvent), "Create event\u{2026}").icon(icons::CALENDAR).into());
+        }
         let can_rules = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"));
         if can_rules && ids.first().is_some_and(|id| self.draft_is_ours(id))
             && (self.demo || crate::reader::rule_subject().is_some_and(|s| !s.senders.is_empty())) {
@@ -1746,6 +1753,7 @@ impl Shell {
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::SaveEml => self.save_eml(cx),
             Cmd::SaveTemplate => self.save_message_as_template(cx),
+            Cmd::CreateEvent => { self.create_event_from_message(); cx.request_redraw_all(); }
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),

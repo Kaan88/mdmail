@@ -175,6 +175,21 @@ pub struct CalPrefs {
     pub birthdays: bool,
     /// Calendar opens in (Bulwark's persisted viewMode): "month", "week", "day" or "agenda".
     pub view_mode: String,
+    /// defaultEventLength: how long a new event lasts, in minutes (one of [`EVENT_LENGTHS`]).
+    pub event_length: i64,
+}
+
+/// The lengths "Default event length" offers, in minutes (Bulwark EVENT_LENGTHS).
+pub const EVENT_LENGTHS: [i64; 6] = [15, 30, 45, 60, 90, 120];
+
+/// A length the setting offers, else an hour (Bulwark eventLengthMs).
+pub fn event_length_of(v: Option<&serde_json::Value>) -> i64 {
+    v.and_then(|v| v.as_i64()).filter(|m| EVENT_LENGTHS.contains(m)).unwrap_or(60)
+}
+
+/// The setting's choice as Bulwark words it ("30 minutes", "1 hour", "1.5 hours").
+pub fn event_length_label(m: i64) -> &'static str {
+    match m { 15 => "15 minutes", 30 => "30 minutes", 45 => "45 minutes", 90 => "1.5 hours", 120 => "2 hours", _ => "1 hour" }
 }
 
 impl CalPrefs {
@@ -246,6 +261,7 @@ pub fn cal_prefs_of(p: &crate::settings::Settings) -> CalPrefs {
         tasks_on_calendar: p.bool("showTasksOnCalendar", true),
         birthdays: p.bool("showBirthdayCalendar", false),
         view_mode: view_mode(&p.str(VIEW_MODE_KEY, "month")).to_string(),
+        event_length: event_length_of(p.prefs.get("defaultEventLength")),
     }
 }
 

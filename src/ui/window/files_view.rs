@@ -400,9 +400,45 @@ impl Shell {
                 if !items.is_empty() { self.ask_open(super::folder_menu::Ask::Files(items)); }
             }
             Act::Attach(keys) => self.files_attach(cx, keys),
+            Act::Paste => self.files_paste(),
+            Act::Duplicate(k) => self.files_duplicate(cx, &k),
             Act::Cancel => { self.files.picker = None; self.focus.focus(Fid::Comp(super::super::composer::Part::Body)); }
         }
         cx.request_redraw_all();
+    }
+
+    /// Paste what Cut or Copy took into the folder on screen (Bulwark 1.22.2): a cut within one
+    /// account moves, anything else copies.
+    fn files_paste(&mut self) {
+        if self.files.page.as_ref().is_none_or(|p| p.busy.is_some()) { return; }
+        let Session::Live { client, .. } = &self.session else { self.status = "Paste needs a server: the demo's files stay as they are.".as_warning(); return };
+        let Some(op) = files::paste_op() else { return };
+        let c = client.clone();
+        self.files_busy("Pasting\u{2026}".into());
+        std::thread::spawn(move || {
+            let res = files::paste(&c, &op);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                sh.files_done(cx, match res { Ok(true) => Status::success("Moved here"), Ok(false) => Status::success("Pasted"), Err(e) => Status::error(format!("Paste failed: {e}")) });
+            });
+        });
+    }
+
+    /// "Duplicate": a copy of a file next to it, "name (copy).ext".
+    fn files_duplicate(&mut self, cx: &mut Cx<'_, Msg>, k: &str) {
+        if self.files.page.as_ref().is_none_or(|p| p.busy.is_some()) { return; }
+        let Session::Live { client, .. } = &self.session else { self.status = "Duplicate needs a server: the demo's files stay as they are.".as_warning(); return };
+        let Some(op) = files::duplicate_op(k) else { return self.files_done(cx, Status::warning("That item is no longer there.")) };
+        let c = client.clone();
+        let name = op.name.clone();
+        self.files_busy("Duplicating\u{2026}".into());
+        std::thread::spawn(move || {
+            let res = files::duplicate(&c, &op);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) { return; }
+                sh.files_done(cx, match res { Ok(()) => Status::success(format!("Made {name}")), Err(e) => Status::error(format!("Duplicate failed: {e}")) });
+            });
+        });
     }
 
     fn files_busy(&mut self, msg: String) {

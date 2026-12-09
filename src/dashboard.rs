@@ -728,11 +728,22 @@ pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) ->
             (rows, if d.samples.is_empty() { "No metrics recorded for this period.".into() } else { String::new() })
         }
         Err(e) => {
-            let msg = if e.contains("unknownMethod") || e.contains("Unknown method") { "Metrics are not available on this server (Enterprise feature).".to_string() } else { e };
+            let msg = metrics_error(e);
             let d = Data { from: 0, to: 1, buckets: 2, samples: vec![], extra: HashMap::new() };
             (layout(tab, &Ctx { d: &d, range, h12 }), msg)
         }
     }
+}
+
+/// What the dashboard says when its metrics can't be read: a server without metrics at all, or
+/// one without a valid Enterprise licence (Stalwart refuses `x:Metric` then), and otherwise the
+/// error itself.
+pub fn metrics_error(e: String) -> String {
+    if e.contains("unknownMethod") || e.contains("Unknown method") {
+        "Metrics are not available on this server (Enterprise feature).".into()
+    } else if e == crate::admin::LICENCE_REFUSED {
+        "Metrics need a Stalwart Enterprise licence, and this server has no valid one. Add or renew it in Stalwart's Enterprise settings.".into()
+    } else { e }
 }
 
 /// The dashboard's pages (tab index order of [`load_tab`]). The first is the admin's Dashboard
@@ -781,6 +792,25 @@ pub fn demo_tab(tab: usize, range: usize, h12: bool, to: i64) -> Vec<DashRow> {
     let extra: HashMap<String, f64> = [("dir.accounts".to_string(), 128.0), ("dir.domains".to_string(), 4.0)].into_iter().collect();
     let d = Data { from, to, buckets, samples, extra };
     layout(tab, &Ctx { d: &d, range, h12 })
+}
+
+#[cfg(test)]
+mod licence_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_server_without_a_valid_licence_says_so() {
+        // Stalwart 1.2.4 assert_enterprise_object, word for word
+        let refused = json!({"type": "forbidden", "description": "This feature is only available in the Enterprise edition. Obtain your trial license at https://license.stalw.art/trial."});
+        let e = crate::admin::admin_error(&refused);
+        assert_eq!(e, crate::admin::LICENCE_REFUSED);
+        assert!(super::metrics_error(e).contains("Enterprise licence"));
+        // other refusals keep their own words
+        let plain = crate::admin::admin_error(&json!({"type": "forbidden"}));
+        assert_eq!(plain, crate::jmap::NO_PERMISSION);
+        assert_eq!(super::metrics_error(plain.clone()), plain);
+        assert!(super::metrics_error("unknownMethod".into()).contains("not available"));
+    }
 }
 
 #[cfg(test)]
