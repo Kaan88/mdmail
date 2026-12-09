@@ -1473,11 +1473,6 @@
     },
     {
      "kind": "section",
-     "label": "Export & import",
-     "desc": "Back up your templates or transfer them to another device"
-    },
-    {
-     "kind": "section",
      "label": "Proofreading",
      "desc": "Underline spelling and grammar mistakes while you write, with suggestions to fix them."
     },

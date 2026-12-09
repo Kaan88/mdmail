@@ -219,7 +219,21 @@ pub struct Fields {
 }
 
 /// Comma separated addresses as the editor shows them.
-pub fn split_addrs(s: &str) -> Vec<String> { s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() }
+/// A comma inside a quoted name ("Smith, Ann" <a@x>) does not split.
+pub fn split_addrs(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut escaped) = (Vec::new(), String::new(), false, false);
+    for c in s.chars() {
+        if escaped { escaped = false; cur.push(c); continue; }
+        match c {
+            '\\' if quoted => { escaped = true; cur.push(c); }
+            '"' => { quoted = !quoted; cur.push(c); }
+            ',' if !quoted => { out.push(std::mem::take(&mut cur)); }
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    out.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
 
 /// The editor's fields for a template as loaded: the body as stored (not the cleaned copy).
 pub fn fields_of(t: &Value) -> Fields {
@@ -665,5 +679,8 @@ mod tests {
     #[test]
     fn splits_addresses() {
         assert_eq!(split_addrs(" a@example.test, ,b@example.test "), vec!["a@example.test", "b@example.test"]);
+        // a comma inside a quoted name stays in it, and round-trips through the editor's text
+        let list = vec![crate::compose::format_recipient("Smith, Ann", "ann@example.test"), "b@example.test".to_string()];
+        assert_eq!(split_addrs(&list.join(", ")), list);
     }
 }

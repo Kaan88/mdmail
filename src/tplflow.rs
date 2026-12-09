@@ -100,47 +100,135 @@ pub fn draft_fields(plain: bool, subject: &str, name: &str) -> (templates::Field
     (templates::Fields { name: name.to_string(), subject: subject.to_string(), body, html, ..Default::default() }, dropped)
 }
 
-/// A reply attribution line ("On Monday, Ann wrote:") in the languages the quote markers of
-/// the common mail clients come in.
+const MAX_ATTRIBUTION: usize = 500;
+
+/// What introduces a quote: a line ending with a colon ("On Mon, Ann wrote:", "Le ... a écrit :").
 fn attribution(line: &str) -> bool {
-    let t = line.trim().to_lowercase();
-    t.len() < 300 && ["wrote:", "schrieb:", "a \u{e9}crit :", "a \u{e9}crit:", "escribi\u{f3}:", "ha scritto:", "yazd\u{131}:", "skrev:", "schreef:"]
-        .iter().any(|e| t.ends_with(e))
+    let t = line.trim();
+    t.ends_with(':') && t.chars().count() <= MAX_ATTRIBUTION
 }
 
-/// A plain-text message without the quoted original of a reply or forward: the "> " lines, the
-/// attribution line above them and everything after an "-----Original Message-----" rule
-/// (Bulwark stripPlainTextQuotes).
-pub fn strip_plain_quotes(text: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with("-----") && t.to_lowercase().contains("original message") { break; }
-        if t.starts_with('>') {
-            if kept.last().is_some_and(|l| attribution(l)) { kept.pop(); }
-            continue;
-        }
-        kept.push(line);
+/// A forward's header line in every language: "---------- Forwarded message ----------".
+fn forward_line(line: &str) -> bool {
+    let t = line.trim();
+    let inner = t.trim_start_matches('-');
+    let lead = t.len() - inner.len();
+    let core = inner.trim_end_matches('-');
+    let trail = inner.len() - core.len();
+    lead >= 3 && trail >= 3 && !core.trim().is_empty()
+}
+
+/// "From: x", "Date: y": a short label, a colon, something after it (any language).
+fn header_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let mut chars = t.chars();
+    if !chars.next().is_some_and(char::is_alphabetic) { return false; }
+    let mut n = 0;
+    for c in chars.by_ref() {
+        if c == ':' { return chars.any(|c| !c.is_whitespace()); }
+        n += 1;
+        if n > 30 || !(c.is_alphabetic() || ('\u{300}'..='\u{36f}').contains(&c) || matches!(c, ' ' | '.' | '-')) { return false; }
     }
-    while kept.last().is_some_and(|l| l.trim().is_empty()) { kept.pop(); }
-    kept.join("\n")
+    false
 }
 
-/// A message's HTML as a template keeps it: without its quoted original (the first blockquote
-/// and what follows it) and the attribution above it, without inline (cid) images, which
-/// cannot live in an 8 KB entry (the flag says some were). Through the sanitiser again.
+/// Whether the lines from `from` on are a forwarded message's header block (From, Date, Subject
+/// ... in any language): two header lines with an address among them, or three.
+fn starts_header_block(lines: &[String], from: usize) -> bool {
+    let (mut count, mut address) = (0, false);
+    for l in lines.iter().skip(from).take_while(|l| header_line(l)) {
+        count += 1;
+        address |= l.contains('@');
+    }
+    count >= 3 || (count >= 2 && address)
+}
+
+/// A plain-text message without its quoted original: a forwarded message from its separator line
+/// on, or the trailing run of "> " lines with the attribution line before it. A "-- " signature
+/// after the quote stays. Kept whole when the quote is all there is (Bulwark stripPlainTextQuotes).
+pub fn strip_plain_quotes(text: &str) -> String {
+    if text.is_empty() { return String::new(); }
+    let lines: Vec<String> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
+    let blank = |l: &str| l.trim().is_empty();
+    let join = |part: &[String]| part.join("\n").trim_end().to_string();
+    let forward = lines.iter().enumerate().position(|(i, l)| forward_line(l) && starts_header_block(&lines, i + 1));
+    if let Some(f) = forward.filter(|f| *f > 0 && lines[..*f].iter().any(|l| !blank(l))) { return join(&lines[..f]); }
+    let is_quote = |l: &str| l.trim_start().starts_with('>');
+    let Some(end) = lines.iter().rposition(|l| is_quote(l)) else { return text.to_string() };
+    // only blank lines or a "-- " signature may follow; else the reply is interleaved
+    let mut in_signature = false;
+    for l in &lines[end + 1..] {
+        if in_signature || blank(l) { continue; }
+        if l.trim() == "--" { in_signature = true; continue; }
+        return text.to_string();
+    }
+    let mut start = end;
+    for i in (0..end).rev() {
+        if is_quote(&lines[i]) { start = i; } else if !blank(&lines[i]) { break; }
+    }
+    let mut cut = start;
+    for i in (0..start).rev() {
+        if blank(&lines[i]) { continue; }
+        if attribution(&lines[i]) { cut = i; }
+        break;
+    }
+    if !lines[..cut].iter().any(|l| !blank(l)) { return text.to_string(); }
+    let before = join(&lines[..cut]);
+    let after = join(&lines[end + 1..]);
+    let after = after.trim_start_matches(|c: char| c == '\n' || c == '\r' || c == ' ' || c == '\t');
+    if after.trim().is_empty() { before } else { format!("{before}\n\n{after}") }
+}
+
+/// A message's HTML as a template keeps it. Like the reader's fold: the first quote (blockquote)
+/// goes with the attribution above it, and with everything after it when only more quote follows;
+/// a reply or signature below it stays. A forward goes from its "---------- Forwarded message"
+/// header on. Without inline (cid) images, which cannot live in an 8 KB entry (the flag says some
+/// were). Kept whole when the quote is all there is. Through the sanitiser again.
 pub fn strip_quoted_html(html: &str) -> (String, bool) {
-    use rte::model::Kind;
-    let mut blocks = rte::html::import(html);
-    if let Some(i) = blocks.iter().position(|b| matches!(b.kind, Kind::Quote | Kind::Quoted { .. })) { blocks.truncate(i); }
+    use rte::model::{Block, Kind};
+    let original = rte::html::import(html);
+    let visible = |b: &Block| !matches!(b.kind, Kind::Para) || !b.text().trim().is_empty();
+    let is_quote = |b: &Block| matches!(b.kind, Kind::Quote | Kind::Quoted { .. });
+    let mut blocks = original.clone();
+    // a forward: from its header on
+    let mut lines: Vec<String> = Vec::new();
+    let mut origin: Vec<usize> = Vec::new();
+    for (i, b) in blocks.iter().enumerate() {
+        for l in b.text().split('\n') { lines.push(l.to_string()); origin.push(i); }
+    }
+    let forward = (0..lines.len()).find(|&i| forward_line(&lines[i]) && starts_header_block(&lines, i + 1)).map(|i| origin[i]);
+    if let Some(f) = forward.filter(|f| blocks[..*f].iter().any(visible)) {
+        blocks.truncate(f);
+    } else if let Some(first) = blocks.iter().position(is_quote) {
+        let mut run_end = first;
+        while run_end < blocks.len() && is_quote(&blocks[run_end]) { run_end += 1; }
+        // the attribution line before the quote goes with it
+        let mut head = first;
+        if let Some(p) = (0..first).rev().find(|&p| visible(&blocks[p])) {
+            if matches!(blocks[p].kind, Kind::Para) && attribution(&blocks[p].text()) { head = p; }
+        }
+        let only_quote_after = blocks[run_end..].iter().all(|b| is_quote(b) || !visible(b));
+        let end = if only_quote_after { blocks.len() } else { run_end };
+        blocks.drain(head..end);
+    }
+    let empty = |b: &Block| matches!(b.kind, Kind::Para) && b.text().trim().is_empty();
+    while blocks.last().is_some_and(empty) { blocks.pop(); }
+    // never the whole message away
+    if !blocks.iter().any(visible) { blocks = original; }
     let before = blocks.len();
     blocks.retain(|b| !matches!(&b.kind, Kind::Image(i) if i.cid.is_some()));
     let dropped = blocks.len() != before;
-    let empty = |b: &rte::model::Block| matches!(b.kind, Kind::Para) && b.text().trim().is_empty();
-    while blocks.last().is_some_and(empty) { blocks.pop(); }
-    if blocks.last().is_some_and(|b| matches!(b.kind, Kind::Para) && attribution(&b.text())) { blocks.pop(); }
-    while blocks.last().is_some_and(empty) { blocks.pop(); }
     (templates::clean_html(&rte::html::export(&rte::model::Doc { blocks })), dropped)
+}
+
+/// Whether message `m` is the user's own: in Sent or Drafts (by the roles of its own mailboxes),
+/// or from one of their addresses (Bulwark isOwnMail). A folder is no evidence: the message is
+/// the one asked about, wherever the list showed it.
+pub fn is_own_mail(m: &Value, own_addresses: &[String], role_of: impl Fn(&str) -> String) -> bool {
+    let in_own_folder = m["mailboxIds"].as_object().is_some_and(|ids| ids.keys().any(|id| matches!(role_of(id).as_str(), "sent" | "drafts")));
+    if in_own_folder { return true; }
+    let from = m["from"][0]["email"].as_str().unwrap_or("").to_lowercase();
+    !from.is_empty() && own_addresses.iter().any(|a| a.to_lowercase() == from)
 }
 
 /// The template "Save as template" makes of a message `m` read in full: its subject without
@@ -208,20 +296,67 @@ mod tests {
     }
 
     #[test]
-    fn plain_message_loses_its_quoted_original_and_attribution() {
+    fn plain_message_keeps_interleaved_replies_and_a_signature() {
         let text = "Thanks, see below.\n\nOn Mon, Ann wrote:\n> old line\n> older\n\n";
         assert_eq!(strip_plain_quotes(text), "Thanks, see below.");
-        assert_eq!(strip_plain_quotes("Hi\n-----Original Message-----\nFrom: x"), "Hi");
+        // an attribution split over a blank line, and a signature after the quote
+        let text = "Yes.\n\nOn Mon, Ann wrote:\n\n> q\n\n-- \nBo";
+        assert_eq!(strip_plain_quotes(text), "Yes.\n\n-- \nBo");
+        // interleaved: a reply after the quote keeps everything
+        let text = "On Mon, Ann wrote:\n> q1\nanswer\n> q2\nanswer 2";
+        assert_eq!(strip_plain_quotes(text), text);
+        // the quote is all there is
+        let text = "> only quoted";
+        assert_eq!(strip_plain_quotes(text), text);
     }
 
     #[test]
-    fn html_message_loses_quote_and_inline_images() {
-        let h = "<p>Thanks.</p><p>On Mon, Ann wrote:</p><blockquote><p>old</p></blockquote><p>tail</p>";
+    fn plain_forward_goes_from_its_header_on() {
+        let text = "FYI\n\n---------- Forwarded message ----------\nFrom: Ann <a@x.test>\nDate: Mon\nSubject: Hi\n\nbody";
+        assert_eq!(strip_plain_quotes(text), "FYI");
+        // a dashed heading without a header block is text
+        let text = "Intro\n--- Agenda ---\n1. one";
+        assert_eq!(strip_plain_quotes(text), text);
+        // nothing before the forward: whole
+        let text = "---------- Forwarded message ----------\nFrom: Ann <a@x.test>\nDate: Mon\nSubject: Hi\n\nbody";
+        assert_eq!(strip_plain_quotes(text), text);
+    }
+
+    #[test]
+    fn html_message_loses_trailing_quote_but_keeps_what_follows_it() {
+        let h = "<p>Thanks.</p><p>On Mon, Ann wrote:</p><blockquote><p>old</p></blockquote>";
         let (body, dropped) = strip_quoted_html(h);
-        assert!(body.contains("Thanks.") && !body.contains("old") && !body.contains("wrote") && !body.contains("tail"), "{body}");
+        assert!(body.contains("Thanks.") && !body.contains("old") && !body.contains("wrote"), "{body}");
         assert!(!dropped);
+        // bottom-posted: the reply and signature after the quote stay
+        let h = "<p>On Mon, Ann wrote:</p><blockquote><p>old</p></blockquote><p>my answer</p><p>Bo</p>";
+        let (body, _) = strip_quoted_html(h);
+        assert!(body.contains("my answer") && body.contains("Bo") && !body.contains("old"), "{body}");
+        // the quote is all there is: kept whole
+        let (body, _) = strip_quoted_html("<blockquote><p>only this</p></blockquote>");
+        assert!(body.contains("only this"), "{body}");
         let (body, dropped) = strip_quoted_html("<p>Hi</p><img src=\"cid:a@b\">");
         assert!(dropped && !body.contains("cid:"), "{body}");
+    }
+
+    #[test]
+    fn html_forward_goes_from_its_header_on() {
+        let h = "<p>FYI</p><p>---------- Forwarded message ----------</p><p>From: Ann &lt;a@x.test&gt;</p><p>Date: Mon</p><p>Subject: Hi</p><p>original text</p>";
+        let (body, _) = strip_quoted_html(h);
+        assert!(body.contains("FYI") && !body.contains("original") && !body.contains("Forwarded"), "{body}");
+        // mdmail's own forward: one header paragraph of three lines
+        let h = "<p>FYI</p><p>---------- Forwarded message ----------</p><p>From: Ann<br>Date: Mon<br>Subject: Hi</p><p>original text</p>";
+        let (body, _) = strip_quoted_html(h);
+        assert!(body.contains("FYI") && !body.contains("original"), "{body}");
+    }
+
+    #[test]
+    fn own_mail_is_told_by_the_messages_own_folders_or_its_sender() {
+        let role = |id: &str| if id == "mb-sent" { "sent".to_string() } else { "inbox".to_string() };
+        let me = vec!["Me@Example.test".to_string()];
+        assert!(is_own_mail(&json!({"mailboxIds": {"mb-sent": true}, "from": [{"email": "x@y.test"}]}), &me, role));
+        assert!(is_own_mail(&json!({"mailboxIds": {"mb-in": true}, "from": [{"email": "me@example.test"}]}), &me, role));
+        assert!(!is_own_mail(&json!({"mailboxIds": {"mb-in": true}, "from": [{"email": "ann@y.test"}]}), &me, role));
     }
 
     #[test]

@@ -11,8 +11,9 @@ use mdshared_ui::theme::Palette;
 pub struct TplUi {
     dialog: Dialog,
     msg: Arc<Value>,
-    /// The folder the message was opened in (a message in Sent or Drafts is the user's own).
-    folder: String,
+    /// The row the message was opened from, and the login that row belongs to, both taken when
+    /// the dialog opened (the reader may move on while the name is typed).
+    row: String,
     client: Option<Arc<jmap::Client>>,
 }
 
@@ -20,7 +21,7 @@ impl Shell {
     /// Whether the open message can be saved as a template: the demo, or a connected login whose
     /// server keeps metadata.
     pub(super) fn can_save_template(&self) -> bool {
-        self.demo || self.reader_client().is_some_and(|c| crate::templates::supported(&c))
+        self.demo || self.rx.shown_row.as_deref().and_then(|row| self.row_client(row)).is_some_and(|c| crate::templates::supported(&c))
     }
 
     pub(super) fn tpl_modal(&self) -> bool { self.tpl.is_some() }
@@ -31,13 +32,14 @@ impl Shell {
     /// "Save as template…" on the open message: asks for the name.
     pub(super) fn save_message_as_template(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(m) = self.rx.msg.clone() else { return };
-        if matches!(self.session, Session::Live { .. }) && self.reader_client().is_none() {
+        let row = self.rx.shown_row.clone().unwrap_or_default();
+        let client = self.row_client(&row);
+        if matches!(self.session, Session::Live { .. }) && client.is_none() {
             self.status = "That account is not connected.".as_warning();
             return;
         }
         let name = crate::reader::strip_subject_prefixes(m["subject"].as_str().unwrap_or(""));
-        let client = self.reader_client();
-        self.tpl = Some(TplUi { dialog: Dialog::save(&name), msg: m, folder: self.open.clone().unwrap_or_default(), client });
+        self.tpl = Some(TplUi { dialog: Dialog::save(&name), msg: m, row, client });
         cx.request_redraw_all();
     }
 
@@ -59,14 +61,12 @@ impl Shell {
 
     fn tpl_save(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         let Some(t) = self.tpl.take() else { return };
-        let from = t.msg["from"][0]["email"].as_str().unwrap_or("").to_lowercase();
-        let role = mail::mailbox_role(&t.folder);
-        let own = matches!(role.as_str(), "sent" | "drafts") || (!from.is_empty() && crate::own_addresses().iter().any(|a| a.to_lowercase() == from));
+        let own = crate::tplflow::is_own_mail(&t.msg, &crate::own_addresses(), |id| mail::mailbox_role(id));
         let name = name.to_string();
         match (&self.session, t.client) {
             (Session::Live { .. }, Some(c)) => {
                 let guard = c.clone();
-                let (m, id) = (t.msg, self.shown_id());
+                let (m, id) = (t.msg, t.row);
                 self.status = Status::info("Saving template…");
                 crate::writeq::other(crate::writeq::global(), &c, move |c| {
                     // the list has the head of a long message only
@@ -93,10 +93,5 @@ impl Shell {
             _ => {}
         }
         cx.request_redraw_all();
-    }
-
-    /// The id the open message is read by.
-    fn shown_id(&self) -> String {
-        self.rx.shown_row.clone().unwrap_or_default()
     }
 }

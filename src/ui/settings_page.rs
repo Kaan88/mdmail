@@ -141,7 +141,7 @@ pub const SERVER_FAILED: &str = "This page could not be read from the server: us
 
 /// The parts of pages whose rows come from the server, in part or whole (`server_settings::rows`),
 /// each read by `server_settings::load` under its own name.
-pub const SERVER_PARTS: [&str; 9] = ["account", "addresses", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
+pub const SERVER_PARTS: [&str; 10] = ["account", "addresses", "composing", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
 
 /// The server-backed parts of page `id` (`settings::PAGES`), in the page's order.
 pub fn server_parts(id: &str) -> Vec<&'static str> {

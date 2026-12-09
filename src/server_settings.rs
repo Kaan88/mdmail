@@ -565,6 +565,8 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.scripts.clear();
     k.script_text.clear();
     k.rules_locked = false;
+    clear_tpl_form(&mut k);
+    (k.templates, k.tpl_state) = (vec![], 0);
     (k.archived, k.archived_pos, k.archived_more, k.archived_oauth) = (vec![], 0, false, false);
     clear_vacation(&mut k);
 }
@@ -876,14 +878,20 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
             "addresses" => {
                 let owner = claim_client(cache, c);
                 let ids = c.identities()?;
-                // a failed load is an error on the page, not an empty list
-                let tpls = crate::templates::list(c)?;
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if k.owner != owner { return Ok(()); }
                 k.identities = ids;
                 k.ids_loaded = true;
+            }
+            "composing" => {
+                let owner = claim_client(cache, c);
+                // a failed load is an error on the page, not an empty list
+                let tpls = crate::templates::list(c)?;
+                let supported = crate::templates::supported(c);
+                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if k.owner != owner { return Ok(()); }
                 k.templates = tpls;
-                k.tpl_state = if crate::templates::supported(c) { 1 } else { 2 };
+                k.tpl_state = if supported { 1 } else { 2 };
             }
             "security" => {
                 // the masked addresses load even when the account security part fails
@@ -1171,7 +1179,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", &format!("folder.counter:{id}"), "Folder message count", "", count, false));
             }
         }
-        "account" | "addresses" if !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
+        "account" | "addresses" | "composing" if tab == "composing" || !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
             if tab == "account" { out.extend(quota); }
             let list = ordered_identities(&k);
             let edit_label = |id: &str| -> &str {
@@ -2467,6 +2475,34 @@ mod tests {
     }
 
     #[test]
+    fn composing_page_lists_templates_and_edit_and_delete_reach_them() {
+        let cache = cache_with(vec![], vec![]);
+        let t = json!({"id": "t1", "name": "Hello", "subject": "Hi {{name}}", "body": "b", "isHTML": false, "category": "Work", "isFavorite": false});
+        { let mut k = cache.lock().unwrap(); k.templates = vec![t.clone()]; k.tpl_state = 1; }
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let r = rows("composing", &cache, &prefs).expect("Composing has server rows");
+        assert!(r.iter().any(|x| x.kind == "section" && x.label == "Email templates"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.edit:t1" && x.label == "Hello" && x.desc.contains("Work")));
+        assert!(r.iter().any(|x| x.key == "server.tpl.delete:t1"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.new"));
+        // the addresses page no longer carries them
+        assert!(rows("addresses", &cache, &prefs).is_none_or(|r| r.iter().all(|x| !x.key.starts_with("server.tpl."))));
+        assert!(crate::ui::settings_page::server_tab(crate::settings::page::COMPOSING));
+        // Edit opens the form with the template's fields; the delete prompt names it
+        assert!(button("server.tpl.edit:t1", &cache).is_some());
+        assert_eq!(cache.lock().unwrap().tpl_name, "Hello");
+        let r = rows("composing", &cache, &prefs).unwrap();
+        assert!(r.iter().any(|x| x.key == "server.tpl.name" && x.text == "Hello"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.create" && x.text == "Save changes"));
+        assert_eq!(delete_prompt("server.tpl.delete:t1", &cache).map(|p| p.0), Some("Delete template \u{201c}Hello\u{201d}?".to_string()));
+        assert!(button_impl("server.tpl.delete:t1", &cache, true).is_some());
+        // a new account starts without them
+        set_account(&cache, "other");
+        let k = cache.lock().unwrap();
+        assert!(k.templates.is_empty() && k.tpl_edit.is_empty() && k.tpl_name.is_empty());
+    }
+
+    #[test]
     fn account_page_shows_storage_usage_even_without_identities() {
         let q = vec![
             json!({"id": "1", "resourceType": "octets", "scope": "account", "types": ["Email"], "used": 1024 * 1024, "hardLimit": 4 * 1024 * 1024}),
@@ -2487,7 +2523,9 @@ mod tests {
     fn no_quota_adds_nothing_and_other_pages_never_show_it() {
         assert!(rows("account", &cache_with(vec![], vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
         let q = vec![json!({"resourceType": "octets", "used": 1, "hardLimit": 2})];
-        assert!(rows("composing", &cache_with(q.clone(), vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
+        // Composing shows no storage (its rows are the templates')
+        let composing = rows("composing", &cache_with(q.clone(), vec![]), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        assert!(composing.iter().all(|x| x.kind != "meter"));
         // The account page keeps storage and the address page shows identities.
         let ids = vec![json!({"id": "i1", "email": "ann@example.test", "name": "Ann"})];
         let cache = cache_with(q, ids);
