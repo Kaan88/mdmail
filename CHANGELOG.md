@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Linux: under XWayland the mail window now opens at its full size the first time (before, the room for its shadow was taken out of it, about 70 px narrower and lower). A size you set is kept as before.
+
 ## 0.9.0 — 2026-12-09
 
 Linux window shadow and a working message view, no double send when you send again, AI connections that merge across devices, and Settings that no longer lose unsaved changes.

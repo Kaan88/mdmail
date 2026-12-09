@@ -4924,7 +4924,7 @@ impl App for Shell {
         self.blink = platform::caret_blink_time();
         // Set NOACTIVATE before restoring a background test window.
         if self.background { self.no_activate(cx); }
-        self.surface.learn(cx.window(), cx.size(), cx.scale());
+        self.surface.learn(cx.margin(), cx.scale());
         self.restore_window(cx);
         self.responsive = layout::Responsive::at(self.surface.client_size(cx.window(), cx.size()).0);
         if self.background && crate::automation::enabled() {
@@ -4977,8 +4977,8 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        // the host's client size is the window's again: the shadow's margin is learnt from both
-        if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.surface.learn(cx.window(), cx.size(), cx.scale()); }
+        // the host reads the shadow's margin with the window's size: the client area follows it
+        if matches!(event, Event::Resize { .. } | Event::Scale(_)) { self.surface.learn(cx.margin(), cx.scale()); }
         if interrupts_assistant_link_check(&event) && self.ai_cancel_link_check() {
             cx.request_redraw_all();
         }

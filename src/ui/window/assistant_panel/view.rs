@@ -395,13 +395,11 @@ fn card_on_screen(rect: Rect, scale: f32, origin: (i32, i32), size: (u32, u32),
     })
 }
 
-/// `surface`: winit's window is the surface, larger than the client area by Linux's shadow margin;
-/// the card is placed in the client area inside it.
-fn window_card_on_screen(window: &winit::window::Window, surface: crate::ui::layout::Surface, rect: Rect, scale: f32) -> bool {
-    let Ok(origin) = window.inner_position() else { return false; };
-    let size = window.inner_size();
-    let (origin, size) = surface.client_rect((origin.x, origin.y), (size.width, size.height));
-    card_on_screen(rect, scale, origin, size, window.available_monitors().map(|monitor| {
+/// `content`: the client area on the desktop (`Cx::content_rect`, inside Linux's shadow margin);
+/// `None` where the system does not tell the window's position.
+fn window_card_on_screen(window: &winit::window::Window, content: Option<mdshared_app::sister::Rect>, rect: Rect, scale: f32) -> bool {
+    let Some(content) = content else { return false; };
+    card_on_screen(rect, scale, (content.x, content.y), (content.w, content.h), window.available_monitors().map(|monitor| {
         let origin = monitor.position();
         let size = monitor.size();
         (origin.x, origin.y, size.width, size.height)
@@ -948,7 +946,7 @@ impl Shell {
         let demo = self.demo_approval_automation();
         let samples = std::mem::take(&mut self.ai.view.card_samples);
         let verified = samples.into_iter().map(|(hit, rect, sample)| {
-            let verified = window_card_on_screen(cx.window(), self.surface, rect, cx.scale())
+            let verified = window_card_on_screen(cx.window(), cx.content_rect(), rect, cx.scale())
                 && sample.as_ref().map_or(demo, |sample| sample.verified(cx.window()));
             (hit, rect, verified)
         });
@@ -1184,7 +1182,7 @@ impl Shell {
 
     fn ai_click(&mut self, cx: &mut Cx<'_, Msg>, hit: Hit) {
         if !self.ai_input_visible(cx) || !self.ai.view.action_ready(hit, self.ai.input, card_delay()) { return; }
-        if card_action(hit) && !self.ai.view.rect(hit).is_some_and(|rect| window_card_on_screen(cx.window(), self.surface, rect, cx.scale())) { return; }
+        if card_action(hit) && !self.ai.view.rect(hit).is_some_and(|rect| window_card_on_screen(cx.window(), cx.content_rect(), rect, cx.scale())) { return; }
         match hit {
             Hit::Prompt => self.ai.view.focus = Some(Hit::Prompt),
             Hit::Transcript => {}
