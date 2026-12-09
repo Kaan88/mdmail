@@ -47,6 +47,8 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+**External review 2026-12-09 (z.ai and Fable), checked:** [docs/reviews/2026-12-09-zai-fable.md](docs/reviews/2026-12-09-zai-fable.md). Noted only, not started. New High: Sieve body "does not contain" written as "contains" (Z40/F30). Corrections there apply to H1 (newest 500, real cut is `take(300)`), H4, H5, S1, L1 and the RSVP item below.
+
 **Stalwart 1.x follow-ups (release check 0.16.27 → v1.2.4, 2026-12-08)**
 
 mdmail already runs on Stalwart 1.x (x: objects, managed vacation script, photo blobs). Todo:
