@@ -3423,9 +3423,9 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   everywhere. A real removal on an older build deletes the key there and sends its own key
   tombstone; a stale list's removal leaves the key in keystores and the envelope (an orphan,
   harmless). (3) `keep_live_connection_keys`: a key tombstone older than the connection's live
-  record gives way to this device's key (covers keys locked during a revive; a key cleared on
-  one device, then its connection renamed there, can come back from a device that has not synced
-  in between: unlikely). `persist_keys` deletes a removed connection's key only when
+  record gives way to this device's key (covers keys locked during a revive). Known gap: after a key is
+  cleared, any later edit of that connection on any device lets a device that has not synced
+  since (and still holds the key) send the key back. `persist_keys` deletes a removed connection's key only when
   `config::named_key_slots()` after apply no longer names it, so an edit made during the sync
   (between `Snapshot::read` and apply) keeps it, and the next sync revives the connection with
   it. (4) The whole baseline is hashed from the saved list (`config::sync_settings`) in its own
@@ -3436,6 +3436,18 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   its own settings.json, keys, checkpoint and device ID; an edit during a sync runs from the fake's
   `FileNode/set`): merge, the paused-and-upgraded carry, a stale older-build list after a removal,
   a key following its connection with keys locked, an edit during the sync, the ordered baseline.
+- Re-review: the carry's last fallback (local and document lists both changed) now decides per
+  connection from the document's records and this device's own `devices[id].last_sync`: a
+  connection whose record is at or below it is compared with the local list (missing here means
+  removed here: a tombstone goes out), one changed since keeps the document's version. With no
+  records or no check-in it is still edited in full. A check-in made while Assistant sync was
+  paused also counts, so a connection another device added before such a check-in and that this
+  device never applied is taken as removed here (unlikely: pause, a remote addition, a check-in,
+  an upgrade, then resume). `keep_keys_of_unremoved`: this device's key tombstone for a
+  connection the file no longer names gives way when the connection is live after the sync, so a
+  removal-made key tombstone never deletes a live connection's key; a key cleared on a named
+  connection still goes out. `keep_live_connection_keys` keeps the strict `>`: a key cleared and
+  its connection edited in one save share a stamp, and `>=` would send the cleared key back.
 - Also: `claude_process::spawn` retries while Linux answers ExecutableFileBusy (the flaky
   `settings_tests_the_fake_cli_and_reports_its_version`).
 - Unlikely, not handled: a removal that loses while keys are locked on every device that has the
