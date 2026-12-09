@@ -40,7 +40,9 @@ impl MErr {
     pub fn http(status: Option<u16>, desc: &str) -> MErr {
         match status { Some(403) => MErr::new("forbidden", desc), Some(401) => MErr::new("unauthorized", desc), _ => MErr::new("transport", desc) }
     }
-    /// maskedEmailUnavailable: not supported (on Stalwart v1.2.4 only ArchivedItem, Metric and Trace are Enterprise-gated).
+    /// maskedEmailUnavailable: not supported. The `forbidden` + "only available in the enterprise edition"
+    /// arm is for servers before v1.1.1, which gated MaskedEmail to Enterprise; it is dead on v1.2.4,
+    /// where only ArchivedItem, Metric and Trace are Enterprise-gated.
     pub fn unavailable(&self) -> bool {
         matches!(self.kind.as_str(), "unknownMethod" | "unknownCapability" | "notImplemented" | "unsupported")
             || (self.kind == "forbidden" && self.desc.to_lowercase().contains("only available in the enterprise edition"))
@@ -324,7 +326,7 @@ mod tests {
         assert!(ent.unavailable() && !ent.forbidden());
         let perm = MErr::new("forbidden", "no");
         assert!(perm.forbidden() && !perm.unavailable());
-        // Community: the query works, the get does not
+        // a server where the query works but the get does not
         let r = list_with(ACC, "enable", 50, |c: Value| {
             if c[0][0] == "x:MaskedEmail/query" { Ok(vec![json!(["x:MaskedEmail/query", {"accountId": ACC, "ids": [], "total": 0}, "masked"])]) }
             else { Ok(vec![json!(["error", {"type": "forbidden", "description": "only available in the enterprise edition"}, "masked"])]) }

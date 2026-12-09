@@ -153,7 +153,7 @@ signs in with OAuth (mdmail requests `security` + `settings`, never `full`) or w
   (`scope.rs@v1.2.4:514-518`).
 - It isn't Enterprise-gated (not in `assert_enterprise_object`, `registry/mod.rs@v1.2.4:24-31`; CHANGELOG 1.1.1).
 - Stale in mdmail:
-  - `src/masked.rs:7-8` ("Stalwart Community among them, have none").
+  - `src/masked.rs:7-8` and two other comments ("Stalwart Community among them, have none"): reworded 2026-12-09 (comments only).
   - The Enterprise-message branch in `MErr::unavailable` (`src/masked.rs:44-47`) is now dead.
 - Create also accepts `emailPrefix` (1–64 `[a-z0-9_]`, not starting with `_`), `emailDomain` (one of the account's domains), `url` and `expiresAt`
   (`stalwart/crates/jmap/src/registry/mapping/masked_email.rs@v1.2.4:55-131`; `structs.rs@v1.2.4:4454-4470`). mdmail sends only
