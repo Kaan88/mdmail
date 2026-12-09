@@ -482,11 +482,16 @@ impl Shell {
         acts.extend(p.take_deferred());
         if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         p.forget_typed_secrets();
-        let notice = self.settings_plain_acts(acts);
+        let mut notice = self.settings_plain_acts(acts);
         self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
         // the admin key may have been entered or removed (Settings > Security): the rail's
         // Admin follows it
+        let had_admin = self.admin.key;
         self.admin_recheck();
+        // the rail's Admin went with the key: say why and where the key goes back
+        if had_admin && !self.admin.key && !matches!(self.session, Session::Demo { .. }) {
+            notice.get_or_insert_with(|| "Admin is hidden: no Stalwart admin key is stored for this server. Add one in Settings > Security > Stalwart admin to bring it back.".as_info());
+        }
         notice
     }
 

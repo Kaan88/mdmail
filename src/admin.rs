@@ -175,6 +175,17 @@ fn when(v: &Value) -> String {
         .unwrap_or_else(|| s(v))
 }
 
+/// An account's disk quota: Stalwart 1.2.x keeps it in `quotas.maxDiskQuota` (bytes, 0 or absent
+/// for none); older servers have a plain `quota`.
+fn quota_text(x: &Value) -> String {
+    let q = x["quotas"].get("maxDiskQuota").filter(|v| !v.is_null()).unwrap_or(&x["quota"]);
+    match q.as_u64().or_else(|| q.as_str().and_then(|t| t.parse().ok())) {
+        Some(0) => String::new(),
+        Some(n) => crate::human_size(n),
+        None => s(q),
+    }
+}
+
 fn s(v: &Value) -> String {
     match v { Value::String(x) => x.clone(), Value::Null => String::new(), x => x.to_string() }
 }
@@ -212,7 +223,7 @@ pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Resul
                     x
                 }).collect();
                 (vec!["Name".into(), "Domain".into(), "Type".into(), "Quota".into()],
-                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["domainId"]), s(&x["@type"]), s(&x["quota"])])).collect(), vec![])
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["domainId"]), s(&x["@type"]), quota_text(x)])).collect(), vec![])
             }
             "domains" => {
                 let (_, l) = a.list("Domain", 500, None)?;

@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 const BEGIN: &str = "/* @metadata:begin";
 const END: &str = "@metadata:end */";
 const EXTERNAL: &str = "# --- External rules (managed outside Bulwark) ---";
+const SERVER_BEGIN: &str = "# --- Server rules (managed outside Bulwark) ---";
+const SERVER_END: &str = "# --- End of server rules ---";
 const VACATION_FORWARD_MARKER: &str = "# Vacation forwarding";
 /// Metadata keys this editor regenerates.
 const KNOWN_KEYS: [&str; 6] = ["version", "rules", "vacation", "includeVacation", "vacationForward", "vacationAudience"];
@@ -28,6 +30,35 @@ pub struct Parsed {
     pub audience_idle: bool,
 }
 
+/// Bulwark extractServerRules (lib/sieve/server-rules.ts, 1.22): the first region the mail host
+/// manages, between two marker lines. Returns the script without it and the interior, trimmed;
+/// without an end marker the script is returned as it is.
+fn extract_server_rules(content: &str) -> (String, String) {
+    let line_end = |at: usize| content[at..].find('\n').map_or(content.len(), |n| at + n + 1);
+    let find = |marker: &str, from: usize| -> Option<usize> {
+        let mut i = from;
+        while let Some(rel) = content[i..].find(marker) {
+            let idx = i + rel;
+            let start = content[..idx].rfind('\n').map_or(0, |n| n + 1);
+            if content[start..line_end(idx)].trim() == marker { return Some(start); }
+            i = idx + marker.len();
+        }
+        None
+    };
+    let Some(begin) = find(SERVER_BEGIN, 0) else { return (content.to_string(), String::new()) };
+    let interior = line_end(begin);
+    let Some(end) = find(SERVER_END, interior) else { return (content.to_string(), String::new()) };
+    (format!("{}{}", &content[..begin], &content[line_end(end)..]), content[interior..end].trim().to_string())
+}
+
+/// The region as the generator writes it.
+fn render_server_rules(region: &str) -> String { format!("{SERVER_BEGIN}\n{}\n{SERVER_END}", region.trim()) }
+
+/// `external` as `Parsed` carries it: the server rules region (kept first, verbatim), then the rest.
+fn with_server_region(region: &str, rest: String) -> String {
+    if region.is_empty() { rest } else if rest.is_empty() { render_server_rules(region) } else { format!("{}\n\n{rest}", render_server_rules(region)) }
+}
+
 pub fn parse(script: &str) -> Parsed {
     let Some(b) = script.find(BEGIN) else {
         // Stalwart writes a bare vacation script (no metadata): Bulwark reads it as the auto-reply
@@ -37,7 +68,8 @@ pub fn parse(script: &str) -> Parsed {
         // nothing in it is Bulwark's: every block is kept, whatever its comments say (Bulwark
         // parseScript filters "# Rule:" / "# Vacation auto-reply" only after its metadata)
         let metadata = json!({"version": 1, "rules": []});
-        let external = external_blocks(script.trim(), &metadata, false);
+        let (cleaned, region) = extract_server_rules(script);
+        let external = with_server_region(&region, external_blocks(cleaned.trim(), &metadata, false));
         return Parsed { metadata, external, locked: false, include_name: None, audience_idle: false };
     };
     let e = script[b..].find(END).map(|i| b + i).unwrap_or(script.len());
@@ -46,9 +78,10 @@ pub fn parse(script: &str) -> Parsed {
     let rest = &script[(e + END.len()).min(script.len())..];
     let locked = parsed.as_ref().is_none_or(|m| !metadata_ok(m));
     let metadata = parsed.unwrap_or(json!({"version": 1, "rules": []}));
-    let external = external_blocks(rest, &metadata, true);
+    let (rest_clean, region) = extract_server_rules(rest);
+    let external = with_server_region(&region, external_blocks(&rest_clean, &metadata, true));
     let (include_name, audience_idle) = if metadata["includeVacation"] == true {
-        vacation_include_of(rest, metadata.get("vacationAudience").is_some())
+        vacation_include_of(&rest_clean, metadata.get("vacationAudience").is_some())
     } else { (None, false) };
     Parsed { metadata, external, locked, include_name, audience_idle }
 }
@@ -624,6 +657,9 @@ pub fn generate_meta(meta: &Value, external: &str, server_ext: &[String]) -> Str
 /// also runs the server's own rules and sender lists) is written for every sender while the
 /// audience waits in the metadata (Bulwark vacationAudienceIdle).
 pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[String], vacation_script: &str, once: bool, audience_idle: bool) -> String {
+    // the host's region goes first after `require`, ahead of the vacation include and the rules
+    let (external, server_region) = extract_server_rules(external);
+    let external = external.as_str();
     let has_ext = |e: &str| server_ext.iter().any(|x| x == e);
     let guard_ok = has_ext("spamtestplus") && has_ext("relational");
     let use_mbid = has_ext("mailboxid");
@@ -680,7 +716,7 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
     // the audience narrows the include only while the auto-reply is on, and only within its period
     let narrow = audience.as_ref().filter(|_| include_vac && !audience_idle);
     let narrow_period = narrow.filter(|_| has_ext("date") && has_ext("relational")).and_then(period_tests).unwrap_or_default();
-    if include_vac { req.push("include"); }
+    if include_vac || has_word(&server_region, "include") { req.push("include"); }
     if narrow.is_some() { req.push("envelope"); }
     if !narrow_period.is_empty() { req.extend(PERIOD_REQUIRES); }
     let forward = forward.filter(|f| f["enabled"] == true);
@@ -698,6 +734,10 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
 
     let mut lines: Vec<String> = vec![BEGIN.into(), meta_txt, END.into(), String::new()];
     if !all_req.is_empty() { lines.push(format!("require [{}];", all_req.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", "))); }
+    if !server_region.is_empty() {
+        lines.push(String::new());
+        lines.push(render_server_rules(&server_region));
+    }
     if include_vac {
         lines.push(String::new());
         lines.push("# Vacation auto-reply".into());
@@ -1113,5 +1153,40 @@ mod tests {
             if !same { eprintln!("--- Bulwark\n{original}\n--- mdmail\n{saved}\n---"); }
         }
         assert!(failed.is_empty() && fixed.is_empty(), "changed by a round trip: {failed:?}; known failures that now pass: {fixed:?}");
+    }
+
+    #[test]
+    fn server_rules_region_stays_first_and_keeps_its_end_marker() {
+        let script = "/* @metadata:begin
+{\"version\":1,\"rules\":[]}
+@metadata:end */
+require [\"fileinto\", \"include\"];
+
+# --- Server rules (managed outside Bulwark) ---
+include :personal :optional \"host-rules\";
+# --- End of server rules ---
+
+# mine
+if true { fileinto \"A\"; }
+";
+        let p = super::parse(script);
+        assert!(p.external.starts_with("# --- Server rules (managed outside Bulwark) ---
+include :personal :optional \"host-rules\";
+# --- End of server rules ---"), "{}", p.external);
+        let rules = vec![super::rule("R", "subject", "contains", "x", "mark_read", "", false)];
+        let g = super::generate_meta(&super::with_rules(&p.metadata, &rules), &p.external, &["fileinto".into()]);
+        let (region, rule, mine) = (g.find("# --- Server rules").unwrap(), g.find("# Rule: R").unwrap(), g.find("# mine").unwrap());
+        assert!(g.find("require").unwrap() < region && region < rule && rule < mine, "{g}");
+        assert!(g.contains("# --- End of server rules ---") && g.contains("\"include\""), "{g}");
+        assert!(super::parse(&g).external.starts_with("# --- Server rules (managed outside Bulwark) ---
+include :personal :optional \"host-rules\";
+# --- End of server rules ---"));
+        // no end marker: nothing is taken for a region
+        assert!(!super::parse("/* @metadata:begin
+{\"version\":1,\"rules\":[]}
+@metadata:end */
+# --- Server rules (managed outside Bulwark) ---
+include \"x\";
+").external.contains("End of server rules"));
     }
 }

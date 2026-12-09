@@ -1847,11 +1847,6 @@
      "kind": "section",
      "label": "Address books",
      "desc": "Rename or delete your address books"
-    },
-    {
-     "kind": "section",
-     "label": "Categories",
-     "desc": "Rename or delete contact categories"
     }
    ]
   },
