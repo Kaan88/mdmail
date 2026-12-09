@@ -298,7 +298,10 @@ impl Shell {
                 sh.sched.busy = false;
                 if !sh.is_live(&client) { sh.refresh_banners(); return cx.request_redraw_all(); }
                 let unknown = res.as_ref().is_err_and(|e| e == jmap::RESCHEDULE_UNKNOWN);
+                let stranded = res.as_ref().is_err_and(|e| e == jmap::DRAFTS_RESTORE_FAILED);
                 sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
+                // cancelled, in Sent, not back in Drafts: the same Retry as after a cancel
+                if stranded { sh.sched_not_restored(client.clone(), submission.clone()); }
                 if unknown {
                     // nothing more was changed: the row stays, its buttons off until the list says
                     sh.sched.unsure = Some((row, submission));

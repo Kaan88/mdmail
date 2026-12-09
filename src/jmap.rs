@@ -2966,11 +2966,27 @@ impl Client {
         let from = if from.is_empty() { self.username.clone() } else { from };
         let roles = self.role_ids()?;
         let sent = roles.get("sent").cloned();
-        let c = self.call(json!([["EmailSubmission/set", {"accountId": acc, "update": { id: {"undoStatus": "canceled"} }}, "c"]]))?;
-        if let Some(err) = c[0][1]["notUpdated"].get(id) { return Err(set_error(err)); }
-        // every create below names the state after the cancel, so at most one of them can land
-        // where the server checks it (Stalwart does since 1.2.0, older ones do not, and a lost answer is not covered: see `settle_lost_submission`)
-        let after_cancel = c[0][1]["newState"].as_str().map(String::from);
+        let after_cancel = match self.call(json!([["EmailSubmission/set", {"accountId": acc, "update": { id: {"undoStatus": "canceled"} }}, "c"]])) {
+            Ok(c) => {
+                if let Some(err) = c[0][1]["notUpdated"].get(id) { return Err(set_error(err)); }
+                // every create below names the state after the cancel, so at most one of them can land
+                // where the server checks it (Stalwart does since 1.2.0, older ones do not, and a lost answer is not covered: see `settle_lost_submission`)
+                c[0][1]["newState"].as_str().map(String::from)
+            }
+            // the answer may have been lost after the server applied the cancel: read the
+            // submission again before deciding, or the message would sit cancelled in Sent
+            Err(e) => {
+                let Ok(r) = self.call(json!([["EmailSubmission/get", {"accountId": acc, "ids": [id], "properties": ["undoStatus"]}, "r"]])) else {
+                    return Err(RESCHEDULE_UNKNOWN.into());
+                };
+                match r[0][1]["list"][0]["undoStatus"].as_str() {
+                    Some("canceled") => None,
+                    Some("pending") => return Err(format!("Nothing was changed: {e}. The message is still scheduled.")),
+                    Some("final") => return Err("This message was already sent.".into()),
+                    _ => return Err("This message is no longer scheduled.".into()),
+                }
+            }
+        };
         let create = |until: Option<i64>| -> Resubmit {
             let mut mail_from = json!({"email": from});
             if let Some(t) = until {
@@ -2995,6 +3011,7 @@ impl Client {
                 made => made,
             }
         };
+        let mut keep_record = false;
         let res = match create(Some(at_ms)) {
             Resubmit::Made(n) | Resubmit::Found(n, _) => Ok(n),
             // it may be scheduled at the new time: a fallback could send it twice
@@ -3021,6 +3038,10 @@ impl Client {
                             // the message lives in the submission's account (RFC 8621 §7)
                             if self.restore_draft_in(&acc, &email_id) {
                                 out = Err(format!("Reschedule failed: {e}. The message is back in Drafts."));
+                            } else {
+                                // cancelled, in Sent, not moved back: the record stays for Retry
+                                keep_record = true;
+                                out = Err(DRAFTS_RESTORE_FAILED.into());
                             }
                         }
                     }
@@ -3029,7 +3050,7 @@ impl Client {
             }
         };
         // the canceled record is housekeeping only (counts against the submission limit)
-        let _ = self.call(json!([["EmailSubmission/set", {"accountId": acc, "destroy": [id]}, "d"]]));
+        if !keep_record { let _ = self.call(json!([["EmailSubmission/set", {"accountId": acc, "destroy": [id]}, "d"]])); }
         res
     }
 
@@ -5521,7 +5542,17 @@ mod tests {
     /// Reschedules held submission `sub` of email `mail` (held for two hours) to five hours
     /// ahead against a fake server; the result and the calls made, by kind.
     fn reschedule_against(creates: &[CreateAnswer], checks: &[CheckAnswer]) -> (R<String>, Vec<String>) {
+        reschedule_world(creates, checks, CancelAnswer::Applied, true)
+    }
+
+    /// How the fake server answers the cancel: applied; reply lost after it applied (re-reads
+    /// as canceled); reply lost without applying (re-reads as pending); reply lost and the re-read fails.
+    #[derive(Clone, Copy)]
+    enum CancelAnswer { Applied, LostApplied, LostNotApplied, LostUnreadable }
+
+    fn reschedule_world(creates: &[CreateAnswer], checks: &[CheckAnswer], cancel: CancelAnswer, restore_ok: bool) -> (R<String>, Vec<String>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let cancel_done = AtomicUsize::new(0);
         let calls_seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = calls_seen.clone();
         let (creates, checks) = (creates.to_vec(), checks.to_vec());
@@ -5543,12 +5574,17 @@ mod tests {
             seen.lock().unwrap().push(kind.into());
             fn nth<T: Copy>(list: &[T], n: usize) -> T { list[n.min(list.len() - 1)] }
             Ok(vec![match kind {
+                "get" if cancel_done.load(Ordering::Relaxed) == 2 && matches!(cancel, CancelAnswer::LostUnreadable) => return Err("Connection lost.".into()),
+                "get" if cancel_done.load(Ordering::Relaxed) == 2 => json!([method, {"list": [{"id": "sub", "emailId": "mail",
+                    "undoStatus": if matches!(cancel, CancelAnswer::LostApplied) { "canceled" } else { "pending" }}]}, tag]),
                 "get" => json!([method, {"list": [{"id": "sub", "emailId": "mail", "identityId": "identity",
                     "undoStatus": "pending", "sendAt": (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
                     "envelope": {"mailFrom": {"email": "ann@example.test"}, "rcptTo": [{"email": "bob@example.test"}]}}]}, tag]),
+                "cancel" if !matches!(cancel, CancelAnswer::Applied) => { cancel_done.store(2, Ordering::Relaxed); return Err("The request timed out.".into()) }
                 "cancel" => json!([method, {"updated": {"sub": null}, "newState": "after-cancel"}, tag]),
                 "create" => {
-                    assert_eq!(args["ifInState"], "after-cancel", "every create names the state after the cancel");
+                    let state_ok = cancel_done.load(Ordering::Relaxed) == 2;
+                    if !state_ok { assert_eq!(args["ifInState"], "after-cancel", "every create names the state after the cancel"); }
                     match nth(&creates, made.fetch_add(1, Ordering::Relaxed)) {
                         CreateAnswer::Made => json!([method, {"created": {"n": {"id": "again"}}}, tag]),
                         CreateAnswer::Lost => return Err("The request timed out.".into()),
@@ -5578,6 +5614,7 @@ mod tests {
                     json!([method, {"list": list}, tag])
                 }
                 "destroy" => json!([method, {"destroyed": ["sub"]}, tag]),
+                _ if !restore_ok => json!([method, {"notUpdated": {"mail": {"type": "forbidden"}}}, tag]),
                 _ => json!([method, {"updated": {"mail": null}}, tag]),
             }])
         });
@@ -5591,6 +5628,33 @@ mod tests {
 
     use CreateAnswer as Create;
     use CheckAnswer as Check;
+
+    #[test]
+    fn a_lost_cancel_reply_is_re_read_before_anything_else() {
+        // applied: carry on and reschedule
+        let (res, calls) = reschedule_world(&[Create::Made], &[Check::None], CancelAnswer::LostApplied, true);
+        assert_eq!(res.unwrap(), "again");
+        assert_eq!(calls, ["get", "cancel", "get", "create", "destroy"]);
+        // not applied: still scheduled, nothing created or moved
+        let (res, calls) = reschedule_world(&[Create::Made], &[Check::None], CancelAnswer::LostNotApplied, true);
+        assert!(res.unwrap_err().ends_with("The message is still scheduled."));
+        assert_eq!(calls, ["get", "cancel", "get"]);
+        // cannot be read: unknown, nothing else changed
+        let (res, calls) = reschedule_world(&[Create::Made], &[Check::None], CancelAnswer::LostUnreadable, true);
+        assert_eq!(res.unwrap_err(), RESCHEDULE_UNKNOWN);
+        assert_eq!(calls, ["get", "cancel", "get"]);
+        // applied, then refused and Drafts works: never stranded
+        let (res, calls) = reschedule_world(&[Create::Refused], &[Check::None], CancelAnswer::LostApplied, true);
+        assert!(res.unwrap_err().ends_with("back in Drafts."));
+        assert!(calls.contains(&"restore".to_string()));
+    }
+
+    #[test]
+    fn a_reschedule_whose_every_fallback_failed_keeps_the_canceled_record_for_retry() {
+        let (res, calls) = reschedule_world(&[Create::Refused], &[Check::None], CancelAnswer::Applied, false);
+        assert_eq!(res.unwrap_err(), DRAFTS_RESTORE_FAILED);
+        assert!(!calls.contains(&"destroy".to_string()), "{calls:?}");
+    }
 
     #[test]
     fn a_lost_reschedule_reply_that_the_server_made_counts_as_done() {
