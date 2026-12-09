@@ -2515,6 +2515,24 @@ mod tests {
     }
 
     #[test]
+    fn moves_and_copies_into_trash_or_junk_ask_in_automatic_mode() {
+        for (name, folder, asks) in [
+            ("move_messages", "Trash", true), ("move_messages", "Junk", true),
+            ("copy_messages", "Trash", true), ("move_messages", "Clients", false),
+        ] {
+            let store = fake::store()
+                .mailbox("a", json!({"id":"junk","name":"Junk","role":"junk"}));
+            let host = Arc::new(fake::TestHost::new(true));
+            let ctx = Ctx::new(&Settings { actions: Actions::Auto, ..Settings::default() },
+                host.clone(), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+            // a model-supplied private flag is discarded and recomputed from the folder's role
+            let args = json!({"ids": [fake::message("M1")], "folder": folder, "destinationLogin": "l1", "destinationAccount": "a", "_toTrashJunk": !asks});
+            super::super::run_tool(&ToolCall { id:"t".into(), name:name.into(), args, invalid:false }, &ctx).unwrap();
+            assert_eq!(host.asked()[0].always, asks, "{name} {folder}");
+        }
+    }
+
+    #[test]
     fn automatic_transfers_report_counts_destinations_and_can_be_undone() {
         for (name, args, destination) in [
             ("move_messages", json!({"folder": "Clients"}), "/Inbox/Clients"),
