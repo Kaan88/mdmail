@@ -409,6 +409,9 @@ pub const FROM_NEW_MASKED: usize = usize::MAX - 2;
 pub const FROM_NONE: usize = usize::MAX - 3;
 pub const FROM_SUB_ADDRESS: usize = usize::MAX - 4;
 pub const FROM_CLEAR_SUB_ADDRESS: usize = usize::MAX - 5;
+/// The row that stands in for "New masked address" when the session cannot make one: it opens
+/// Settings > Security, which says why and offers to sign in again.
+pub const FROM_MASKED_GAP: usize = usize::MAX - 6;
 const FROM_MASKED0: usize = usize::MAX - 16;
 const MASKED_MAX: usize = 1 << 20;
 pub fn from_masked(i: usize) -> usize { FROM_MASKED0 - i.min(MASKED_MAX - 1) }

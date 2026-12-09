@@ -76,7 +76,7 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
    The dashboard's "You do not have permission" without a valid licence (`src/dashboard.rs:731` only
    knows `unknownMethod`) does not affect the owner's Enterprise server. It moves to wave 3 as a
    fallback.
-5. **Masked addresses**: find the cause on the owner's server, then the fix above.
+5. **Masked addresses**: done on `fix/masked-addresses` (2026-12-09): never hidden without a word (no capability, sign in again with a button that restarts the browser sign-in, refused by the server), composer "New masked address" gated the same way, domain picker (`emailDomain`), Security page says why instead of "Nothing to manage". The cause on the owner's server is still to confirm with the read-only checks above.
 6. **Contact categories** Settings section is an empty heading (`src/contacts.rs:710,717` have no
    caller). Wire it or drop the heading.
 7. **parity.csv** corrections from both audits.
