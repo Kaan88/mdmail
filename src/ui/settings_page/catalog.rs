@@ -106,7 +106,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "admin.key" => &["Stalwart admin key", "admin access token"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
         "fontSize" => &["Text & layout", "Font size"],
-        "plainTextFont" => &["Plain text mail font"],
+        "plainTextFont" => &["Font for plain text mail"],
         "toastDuration" => &["In-app notices", "Toast duration"],
         "showRowActionButton" => &["Row action button"],
         "unreadCountStyle" => &["Unread count style"],

@@ -596,7 +596,8 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     ("fontSize", "Text size", "Size of text in the app. Messages use this size unless you set their scale separately."),
     ("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident."),
     ("toastDuration", "Notification duration", "How long messages such as \"Message sent\" stay at the bottom of the window. One about a problem stays at least 12 seconds."),
-    ("plainTextFont", "Font for plain text mail", "For messages sent without formatting."),
+    ("plainTextFont", "Plain text mail font", "For messages sent without formatting."),
+    ("a11y.reset", "Reset accessibility settings", "Puts every setting on this page back to its default, including Text size and the confirmations. Do not disturb is not changed."),
     ("groupListByDate", "Group by date", "Shows messages under date headers such as Today, Yesterday and Last week, while the list is sorted by date."),
     // Bulwark's Email tags > Nested tags (S-nestedTags): mdmail lists the tags in the sidebar
     ("nestedTags", "Show tags as a tree", "Nest tags underneath other tags, as Work/Clients under Work. Parents open and close like folders; one that is not a tag itself is a heading."),
@@ -604,6 +605,16 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     ("retentionTrashDays", "Trash retention (days)", "Messages in Trash longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Trash keeps its mail until your server removes it."),
     ("retentionJunkDays", "Spam retention (days)", "Messages in Spam longer than this are deleted for good when mdmail syncs, once you say yes to it here (a value from settings sync only offers it). Empty or 0: Spam keeps its mail until your server removes it."),
 ];
+
+/// The Text size option a stored value shows: Bulwark's older "extra-large" is "x-large" (the same
+/// scale in `a11y::font_scale`); anything unknown shows Normal.
+fn font_size_choice(v: Option<&Value>) -> &'static str {
+    match v.and_then(Value::as_str) {
+        Some("extra-large") => "x-large",
+        Some(s) => ["small", "medium", "large", "x-large", "xx-large", "xxx-large", "huge"].into_iter().find(|o| *o == s).unwrap_or("medium"),
+        None => "medium",
+    }
+}
 
 fn row_text(key: &str) -> Option<(&'static str, &'static str)> { ROW_TEXT.iter().find(|t| t.0 == key).map(|t| (t.1, t.2)) }
 
@@ -1330,7 +1341,7 @@ impl Settings {
                             .map(|o| (o[0].clone(), o[1].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default(),
                     };
                     if opts.is_empty() { continue; }
-                    let cur = if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else if key == "mailLayout" { json!(mail_layout(&self.prefs)) } else {
+                    let cur = if key == "fontSize" { json!(font_size_choice(self.prefs.get(key))) } else if key == "mvInboxType" { json!(inbox_type(&self.prefs)) } else if key == "mailLayout" { json!(mail_layout(&self.prefs)) } else {
                         self.prefs.get(key).cloned().or_else(|| r.get("default").cloned())
                             .unwrap_or(if key == "theme" { json!("dark") } else { Value::Null })
                     };
@@ -1569,7 +1580,7 @@ impl Settings {
                 let sel_pref = |key: &str, label: &str, desc: &str| -> SettingRow {
                     let opts = option_override(key).unwrap_or_default();
                     let cur = self.prefs.get(key).cloned();
-                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "fontSize" => 1, "calendarDayStartHour" => 8, "menuShadow" => 2, _ => 0 });
+                    let idx = opts.iter().position(|(v, _)| Some(v) == cur.as_ref()).unwrap_or(match key { "calendarDayStartHour" => 8, "menuShadow" => 2, _ => 0 });
                     select(key, label, desc, &opts.iter().map(|(_, l)| *l).collect::<Vec<_>>(), idx as i32)
                 };
                 if tab == "appearance" {

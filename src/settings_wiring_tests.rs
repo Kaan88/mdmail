@@ -955,3 +955,16 @@ fn privacy_rows_live_on_the_privacy_page_only() {
         assert!(p.rows.iter().any(|r| r.key == key));
     }
 }
+#[test]
+fn the_accessibility_reset_says_what_it_resets_and_text_size_reads_old_values() {
+    let t = crate::a11y::RESET_TEXT;
+    for (key, words) in [("fontSize", "Text size"), ("sendConfirmation", "sending"), ("confirmDelete", "deleting"), ("confirmArchive", "archiving")] {
+        assert!(crate::a11y::reset_keys().contains(&key) && t.contains(words), "{key}");
+    }
+    assert!(t.contains("Do not disturb is not changed") && !crate::a11y::reset_keys().contains(&"doNotDisturb"));
+    for (stored, shown) in [("extra-large", "Larger (125%)"), ("bogus", "Normal (100%)"), ("huge", "Maximum (200%)")] {
+        let s = Settings::with_prefs(serde_json::json!({"fontSize": stored}).as_object().unwrap().clone());
+        let r = page_rows(&s, settings::page::ACCESSIBILITY).into_iter().find(|r| r.key == "fontSize").unwrap();
+        assert_eq!(r.options[r.index as usize], shown, "{stored}");
+    }
+}
