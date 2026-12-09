@@ -3,7 +3,7 @@
 mock = "admin"
 demo = "mockups"
 theme = "dark"
-steps = ["admin open overview", "sleep 0.4", "hover 1150 386", "sleep 0.5"]
+steps = ["admin open overview", "sleep 0.4", "hover 1150 402", "sleep 0.5"]
 
 [[probe]]
 id = "AD.tip-bar-top"
@@ -11,18 +11,18 @@ pkg = "AD"
 kind = "edge"
 axis = "y"
 line = 1150
-from = 341
-to = 380
+from = 357
+to = 396
 token = "--popup-line"
 ctol = 6
-expect = 345
+expect = 361
 tol = 3
 
 [[probe]]
 id = "AD.tip-bar-frame"
 pkg = "AD"
 kind = "present"
-rect = [980, 342, 1262, 373]
+rect = [980, 358, 1262, 389]
 token = "--popup-line"
 ctol = 3
 min = 40
@@ -31,7 +31,7 @@ min = 40
 id = "AD.row-clear"
 pkg = "AD"
 kind = "absent"
-rect = [985, 377, 1258, 396]
+rect = [985, 393, 1258, 412]
 token = "--popup-line"
 ctol = 1
 max = 0

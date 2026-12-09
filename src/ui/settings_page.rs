@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 
 mod ai_split;
 mod catalog;
+/// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
+pub(crate) use catalog::matches_all_words;
 pub mod commit;
 
 /// The shaped text route of a pointer event: its time, the window's Gfx and the scale.

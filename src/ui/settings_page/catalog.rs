@@ -76,13 +76,13 @@ fn no_word_breaks(word: &str) -> bool {
 }
 
 /// The words of a text or query: letters and digits, lower case.
-pub(super) fn search_words(text: &str) -> Vec<String> {
+pub(crate) fn search_words(text: &str) -> Vec<String> {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
 }
 
 /// Every word of the query starts a word of the text, in any order ("lock" finds "App lock",
 /// not "Clock" or "Block"). In Chinese, Japanese and Thai a query word may sit anywhere.
-pub(super) fn matches_all_words(text: &str, q: &str) -> bool {
+pub(crate) fn matches_all_words(text: &str, q: &str) -> bool {
     let words = search_words(q);
     if words.is_empty() { return false; }
     let haystack = search_words(text);

@@ -69,6 +69,22 @@ pub fn status() -> KeyStatus {
     scoped_profile(&login).map(|scope| key_status_in(crate::secrets::store(), &scope, &base, &account)).unwrap_or(KeyStatus::Absent)
 }
 
+/// The admin API answered 401: the key is wrong.
+pub const KEY_REJECTED: &str = "The admin API key was rejected.";
+/// The admin API answered 403: the key may not do that.
+pub const KEY_NO_PERMISSION: &str = "This key lacks the permission for that.";
+/// No key is kept for this server: the start of the message (`missing_key`).
+pub const KEY_MISSING: &str = "Add a Stalwart admin API key in ";
+
+/// The message for a missing key, naming where it is entered.
+pub fn missing_key() -> String { format!("{KEY_MISSING}{}.", crate::settings::admin_key_place()) }
+
+/// An error about the key (rejected, not allowed, missing): the page offers the key's place.
+pub fn key_error(e: &str) -> bool {
+    let e = e.trim();
+    e == KEY_REJECTED || e == KEY_NO_PERMISSION || e == crate::jmap::NO_PERMISSION || e.starts_with(KEY_MISSING)
+}
+
 /// Why Admin is missing from the rail, for the Settings "Stalwart admin" section ("" with a key).
 pub fn hidden_note(status: &KeyStatus) -> &'static str {
     match status {
@@ -144,8 +160,8 @@ impl Admin {
         let body = json!({"using": ["urn:ietf:params:jmap:core", CAP], "methodCalls": [[method, args, "a"]]});
         let r = crate::redirect::send(&self.api, false, |u| self.http.post(u).bearer_auth(&self.key).json(&body))?;
         match r.status().as_u16() {
-            401 => return Err("The admin API key was rejected.".into()),
-            403 => return Err("This key lacks the permission for that.".into()),
+            401 => return Err(KEY_REJECTED.into()),
+            403 => return Err(KEY_NO_PERMISSION.into()),
             s if s >= 400 => return Err(format!("Admin request failed ({s}).")),
             _ => {}
         }
@@ -238,7 +254,7 @@ pub fn pick_sub(section: &str, current: &str) -> String {
 /// Fetch an admin section (accounts, domains, queue, logs, reports, tasks, cluster, actions; anything
 /// else gives the overview tiles) with its sub-page (see `pick_sub`). Blocking: call off the UI thread.
 pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Result<AdminPage, String> {
-    let a = Admin::new(c).ok_or_else(|| format!("Add a Stalwart admin API key in {}.", crate::settings::admin_key_place()))?;
+    let a = Admin::new(c).ok_or_else(missing_key)?;
     let mut note = String::new();
     let mut raw: Option<Vec<Value>> = None;
     let res: Result<(Vec<String>, Vec<AdminRow>, Vec<(String, String)>), String> = (|| {
@@ -477,6 +493,35 @@ pub const SECTIONS: [(&str, &str); 8] = [
     ("accounts", "Accounts"), ("domains", "Domains"), ("queue", "Delivery queue"), ("reports", "DMARC reports"),
     ("logs", "Logs"), ("tasks", "Tasks"), ("cluster", "Cluster"), ("actions", "Actions"),
 ];
+
+/// The admin sidebar's groups, as Bulwark 1.22.2's `lib/admin/admin-nav.ts` has them: a heading
+/// ("" for the top group, which has none) and its pages. "dashboard" is the Overview cards,
+/// "monitoring" the dashboard's metric pages (`dashboard::TABS` after Overview), the rest are
+/// [`SECTIONS`].
+pub const GROUPS: [(&str, &[&str]); 4] = [
+    ("", &["dashboard"]),
+    ("Server", &["accounts", "domains", "queue", "reports", "cluster"]),
+    ("Operations", &["tasks", "actions"]),
+    ("System", &["monitoring", "logs"]),
+];
+
+/// A sidebar page's description line (Bulwark's `AdminPageHeader`) and the extra words its search
+/// finds it by (Bulwark's `AdminSectionDef.keywords`).
+pub fn page_info(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "dashboard" => ("The server at a glance: mail flow, queue, storage and security over the period.", "overview summary stats home"),
+        "accounts" => ("The server's accounts, groups and lists, with their addresses and quotas.", "users principals people individuals groups lists mailboxes quota"),
+        "domains" => ("The mail domains this server receives for.", "dns dkim mx domain names"),
+        "queue" => ("Messages waiting to be delivered, and why each one is waiting.", "outbound outgoing delivery retries stuck smtp queued"),
+        "reports" => ("DMARC reports other servers sent about mail from your domains.", "dmarc tls-rpt arf aggregate reports authentication"),
+        "cluster" => ("The servers of this cluster and what each one does.", "nodes roles servers peers"),
+        "tasks" => ("Scheduled and failed background tasks, and the search index queue.", "jobs background scheduled failed index queue"),
+        "actions" => ("Server maintenance actions. Each one asks before it runs.", "maintenance reload restart troubleshoot purge reindex dns check"),
+        "monitoring" => ("Metrics recorded by the server, over the period picked.", "metrics charts graphs network delivery security message authentication encryption performance storage search index task manager cache telemetry"),
+        "logs" => ("The server's recent log lines.", "log lines events errors tracing history"),
+        _ => ("", ""),
+    }
+}
 
 /// Input fields of an action with a form: (property, label, kind: text | multiline | set | bool).
 pub fn form_fields(action: &str) -> &'static [(&'static str, &'static str, &'static str)] {

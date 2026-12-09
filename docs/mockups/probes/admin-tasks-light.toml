@@ -24,7 +24,7 @@ tol = 4
 id = "AD.nav-on"
 pkg = "AD"
 kind = "color"
-at = [160, 648]
+at = [160, 392]
 token = "--on"
 tol = 4
 
@@ -34,27 +34,29 @@ pkg = "AD"
 kind = "edge"
 axis = "y"
 line = 700
-from = 95
-to = 130
+from = 151
+to = 186
 token = "--line"
 ctol = 6
-expect = 122
+expect = 178
 tol = 1
 
 [[probe]]
 id = "AD.sub-on"
 pkg = "AD"
 kind = "color"
-at = [400, 60]
+at = [400, 127]
 token = "--accent"
 tol = 4
 
 [[probe]]
+# lane 13: the chips moved under the header (y 127); their left edge is now content x + 16, not
+# measurable without a shot: from/to/expect x are the old title-row values, re-measure with mockshot.
 id = "AD.sub-left"
 pkg = "AD"
 kind = "edge"
 axis = "x"
-line = 60
+line = 127
 from = 340
 to = 380
 token = "--accent"
