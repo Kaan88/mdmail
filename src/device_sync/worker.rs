@@ -1655,8 +1655,9 @@ mod real_sync_tests {
     }
 
     /// Both sides changed before the upgrade: `b` (Assistant sync paused) removed `cb`, `a`
-    /// renamed `ca` afterwards. When `b` resumes, its removal goes out as a removal, `a`'s rename
-    /// is kept, and `cb`'s key is gone everywhere while `ca`'s stays.
+    /// renamed `ca` afterwards. When `b` resumes, `a`'s rename is kept. The older build kept only
+    /// a hash of what `b` applied, so `b` cannot tell its removal from a connection it never had:
+    /// `cb` comes back, with its key on both (never lost).
     #[test]
     fn an_upgraded_profile_with_changes_on_both_sides_merges_by_connection() {
         let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1677,8 +1678,45 @@ mod real_sync_tests {
         a.sync(&world);
         b.sync(&world);
         for device in [&a, &b] {
-            assert_eq!(device.names(), pairs(&[("ca", "A on a")]));
-            assert!(device.has_key("ca") && !device.has_key("cb"));
+            assert_eq!(device.names(), pairs(&[("ca", "A on a"), ("cb", "B")]));
+            assert!(device.has_key("ca") && device.has_key("cb"));
+        }
+    }
+
+    /// `a` adds `cc` while Assistant sync is paused on `b`, `b` checks in during the pause (and
+    /// edits `cb`), then resumes: `cc` survives with its key, for a profile of this build and
+    /// for one an older build synced.
+    #[test]
+    fn a_connection_added_during_a_pause_survives_the_resume() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        for upgraded in [false, true] {
+            let world = World::new();
+            let (mut a, mut b) = pair(&world);
+            if upgraded {
+                let whole = world.document().items[local::CONNECTIONS][""].value.clone().unwrap();
+                b.edit_checkpoint(|checkpoint| {
+                    checkpoint.applied.remove(local::CONNECTION_ITEMS);
+                    checkpoint.applied.insert(local::CONNECTIONS.into(), [(String::new(), value_digest(&whole))].into());
+                });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            a.add(conn("cc", "C"));
+            a.sync(&world);
+            Settings::put("deviceSync.only.assistant", Some(json!(true)));
+            b.edit(&world, rename("cb", "B paused"));
+            // an old check-in, so the paused sync records a new one after cc was added
+            let mut document = world.document();
+            document.devices.get_mut(&b.id).unwrap().last_sync = 0;
+            world.set_document(&document);
+            b.sync(&world);
+            assert!(world.document().devices[&b.id].last_sync > 0);
+            Settings::put("deviceSync.only.assistant", None);
+            b.sync(&world);
+            a.sync(&world);
+            for device in [&a, &b] {
+                assert_eq!(device.names(), pairs(&[("ca", "A"), ("cb", "B paused"), ("cc", "C")]), "{upgraded}");
+                assert!(device.has_key("cc"), "{upgraded}");
+            }
         }
     }
 }

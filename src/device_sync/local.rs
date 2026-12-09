@@ -675,10 +675,12 @@ impl Snapshot {
     /// the local list when it is unchanged since, else the document's list when that is the one
     /// last applied here (an exact three-way base: only what changed here becomes an edit). When
     /// both changed, the document's records and this device's last check-in (`last_sync`) decide
-    /// per connection: one not changed since that check-in is compared with the local list (a
-    /// local edit goes out, and one missing here was removed here: a tombstone goes out); one
-    /// changed since keeps the document's version. Without records or a check-in, the local
-    /// list counts as edited in full, as the older build would have sent it.
+    /// per connection held here: one not changed since that check-in is compared with the local
+    /// list (a local edit goes out); one changed since keeps the document's version. A connection
+    /// not held here never becomes a removal: the older build kept only a hash of the list it
+    /// applied, so it may never have been here (added elsewhere during a pause); the document's
+    /// version comes in. Without records or a check-in, the local list counts as edited in full,
+    /// as the older build would have sent it.
     pub(super) fn carry_connection_baseline(
         &self,
         applied: &mut Blocks<String>,
@@ -702,9 +704,10 @@ impl Snapshot {
                 .iter()
                 .filter_map(|(id, record)| {
                     let base = match (&record.value, here.get(id)) {
-                        (Some(value), _) if record.stamp.0 <= since => value,
+                        (Some(value), Some(_)) if record.stamp.0 <= since => value,
                         (_, Some(value)) => value,
-                        // changed elsewhere since and not here: the document's comes in
+                        // not here: the older build's baseline is one hash, so whether this
+                        // device ever had it is unknown; the document's comes in
                         _ => return None,
                     };
                     Some((id.clone(), value_digest(base)))
