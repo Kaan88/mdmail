@@ -614,13 +614,13 @@ pub const TAG_NEW_CREATE: &str = "tag.new.create";
 pub const HOME: &[(&str, &str)] = &[
     ("fontSize", "appearance"), ("mailTextScale", "appearance"), ("plainTextFont", "reading"),
     ("sendConfirmation", "composing"), ("mailViewMode", "reading"), ("toastDuration", "notifications"),
-    ("showRowActionButton", "message_list"), ("unreadCountStyle", "message_list"),
+    ("showRowActionButton", page::MESSAGE_LIST), ("unreadCountStyle", page::MESSAGE_LIST),
     ("autoSelectReplyIdentity", "composing"), ("replyIdentityMatch", "composing"),
     ("signaturePosition", "composing"), ("signatureNewMailEnabled", "composing"),
     ("signatureReplyForwardEnabled", "composing"), ("signatureSeparatorEnabled", "composing"),
-    ("deleteAction", "retention"), ("archiveMode", "retention"), ("confirmDelete", "retention"),
-    ("confirmArchive", "retention"), ("confirmBulkDelete", "retention"), ("permanentlyDeleteJunk", "retention"),
-    ("retentionTrashDays", "retention"), ("retentionJunkDays", "retention"),
+    ("deleteAction", page::MESSAGE_LIST), ("archiveMode", page::MESSAGE_LIST), ("confirmDelete", page::MESSAGE_LIST),
+    ("confirmArchive", page::MESSAGE_LIST), ("confirmBulkDelete", page::MESSAGE_LIST), ("permanentlyDeleteJunk", page::MESSAGE_LIST),
+    ("retentionTrashDays", page::MESSAGE_LIST), ("retentionJunkDays", page::MESSAGE_LIST),
 ];
 
 fn home_elsewhere(key: &str, tab: &str) -> bool { HOME.iter().any(|(k, h)| *k == key && *h != tab) }
@@ -706,6 +706,7 @@ pub mod page {
     pub const TROUBLESHOOTING: &str = "troubleshooting";
     pub const ABOUT: &str = "about";
     pub const MESSAGE_LIST: &str = "message_list";
+    // Lane 7: Deleting & retention became sections of Message list; its old id stays an alias.
     pub const RETENTION: &str = "retention";
     pub const PRIVACY: &str = "privacy";
     // Old ids kept as aliases (settings-plan.md §6.2): `sync` was Backup & sync's id, `addresses`
@@ -724,7 +725,7 @@ pub mod page {
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
-pub const PAGES: [PageDef; 23] = [
+pub const PAGES: [PageDef; 22] = [
     PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), all("addresses"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[page::ADDRESSES, "identities"], earlier_names: &["Accounts", "Account & addresses", "Addresses & signatures", "Addresses"] },
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
     PageDef { id: page::PRIVACY, label: "Privacy & security", group: "accounts", parts: &[all("privacy")], aliases: &[], earlier_names: &["Remote content"] },
@@ -734,10 +735,9 @@ pub const PAGES: [PageDef; 23] = [
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[page::RETENTION], earlier_names: &["Deleting & retention", "Deleting & archiving", "Retention"] },
     PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("spam")], aliases: &["spam"], earlier_names: &[] },
     PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::RETENTION, label: "Deleting & retention", group: "mail", parts: &[all("retention")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::FOLDERS, label: "Folders & tags", group: "mail", parts: &[all("organize")], aliases: &[page::ORGANIZE], earlier_names: &[] },
     // `rules` was Rules & auto-reply's id: a bare old link opens Filters, a keyed one routes by key
     PageDef { id: page::FILTERS, label: "Filters", group: "mail", parts: &[all("filters")], aliases: &["rules"], earlier_names: &["Rules & auto-reply", "Filters & out of office", "Rules"] },
@@ -775,13 +775,11 @@ const APPEARANCE: [Group; 6] = [
     ("Shape", "Set menu shadow.", &["menuShadow"]),
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
-const MESSAGE_LIST: [Group; 3] = [
-    ("Message list", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "emailsPerPage", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
+const MESSAGE_LIST: [Group; 4] = [
+    ("Message list", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
     ("Quick actions", "Choose the buttons shown when you point at a message.", &["showRowActionButton", "hoverAction:", "hoverActionsMode", "hoverActionsCorner", "unreadCountStyle"]),
-    ("Search", "", &["searchDefaultScope", "clearSearchOnFolderChange"]),
-];
-const RETENTION: [Group; 1] = [
     ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmDelete", "confirmArchive", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
+    ("Loading & search", "", &["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"]),
 ];
 const READING: [Group; 3] = [
     ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
@@ -813,7 +811,6 @@ fn layout(tab: &str) -> Option<&'static [Group]> {
         "appearance" => &APPEARANCE,
         "message_list" => &MESSAGE_LIST,
         "reading" => &READING,
-        "retention" => &RETENTION,
         "composing" => &COMPOSING,
         "calendar" => &CALENDAR,
         "notifications" => &NOTIFICATIONS,

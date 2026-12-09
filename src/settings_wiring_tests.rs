@@ -467,8 +467,8 @@ fn every_setting_has_one_page() {
 
 #[test]
 fn the_pages_are_few_and_none_is_empty() {
-    // the target structure has 23 pages here (settings-plan.md §3; lane 6 added Desktop app)
-    assert!(settings::PAGES.len() <= 23);
+    // the target structure has 22 pages here (settings-plan.md §3; lane 6 added Desktop app, lane 7 merged Deleting & retention into Message list)
+    assert!(settings::PAGES.len() <= 22);
     let mut p = crate::ui::settings_page::Page::new(false, acc());
     let ids: Vec<String> = p.tabs.iter().map(|t| t.id.clone()).collect();
     // the demo's list: no keystore pages
@@ -493,7 +493,7 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     use settings::page;
     use crate::ui::settings_page::{subtitle, tab_icon};
     let current = [page::ACCOUNT, page::SECURITY, page::GENERAL, page::DESKTOP, page::APPEARANCE, page::NOTIFICATIONS,
-        page::ACCESSIBILITY, page::MESSAGE_LIST, page::PRIVACY, page::READING, page::COMPOSING, page::RETENTION, page::FILTERS, page::VACATION, page::RECOVERY, page::FOLDERS,
+        page::ACCESSIBILITY, page::MESSAGE_LIST, page::PRIVACY, page::READING, page::COMPOSING, page::FILTERS, page::VACATION, page::RECOVERY, page::FOLDERS,
         page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::BACKUP, page::TROUBLESHOOTING, page::ABOUT];
     let ids: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
     assert_eq!(ids.len(), current.len());
@@ -511,6 +511,23 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     assert!(!ids.contains(&page::ADDRESSES));
     assert_eq!(settings::page_def(page::ADDRESSES).map(|p| p.id), Some(page::ACCOUNT));
     assert_eq!(settings::page_def("identities").map(|p| p.id), Some(page::ACCOUNT));
+    // lane 7: Message list took in Deleting & retention; its old id and name still find it
+    assert!(!ids.contains(&page::RETENTION));
+    assert_eq!(settings::page_def(page::RETENTION).map(|p| p.id), Some(page::MESSAGE_LIST));
+    assert!(settings::page_def(page::MESSAGE_LIST).unwrap().earlier_names.contains(&"Deleting & retention"));
+    let mut ml = crate::ui::settings_page::Page::new(false, acc());
+    assert!(ml.open_id(page::RETENTION));
+    assert_eq!(ml.tab_id(), page::MESSAGE_LIST);
+    let section_of = |ml: &crate::ui::settings_page::Page, key: &str| {
+        let at = ml.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key} is on Message list"));
+        ml.rows[..at].iter().rev().find(|r| r.kind == "section").map(|r| r.label.to_string()).unwrap_or_default()
+    };
+    for key in ["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"] {
+        assert_eq!(section_of(&ml, key), "Deleting & archiving", "{key}");
+    }
+    for key in ["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"] {
+        assert_eq!(section_of(&ml, key), "Loading & search", "{key}");
+    }
     let label = |id| settings::page_def(id).unwrap().label;
     assert_eq!(label(page::ACCOUNT), "Account");
     assert_eq!(label(page::SECURITY), "Password & sign-in");
@@ -553,7 +570,7 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     assert_eq!(p.tab_id(), "composing");
     assert!(p.rows.iter().any(|r| r.key == "sendDelaySeconds"));
     p.search("trash retention");
-    assert!(shown(&p).contains(&"retention".to_string()));
+    assert!(shown(&p).contains(&settings::page::MESSAGE_LIST.to_string()));
     p.search("out of office");
     assert!(shown(&p).contains(&"vacation".to_string()));
     p.search("refresh cached data");

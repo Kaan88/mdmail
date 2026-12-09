@@ -1909,8 +1909,8 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut shell = Shell::new(true);
         let mut page = sp::Page::new(false, settings::Account::default());
-        assert!(page.open_id("retention"));
-        let row = page.row_by_key("retention", "retentionTrashDays").unwrap();
+        assert!(page.open_id(settings::page::RETENTION));
+        let row = page.row_by_key(settings::page::MESSAGE_LIST, "retentionTrashDays").unwrap();
         assert_eq!(page.apply(row as u32, mdshared_ui::settings::Value::Text("abc".into())), Act::Redraw);
         shell.settings_page = Some(page);
         let notice = shell.leave_settings_notice().expect("the refused value is reported");
