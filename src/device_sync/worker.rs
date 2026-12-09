@@ -403,7 +403,8 @@ fn checked_secret(slot: &str) -> Result<Option<String>, String> {
 /// added, or one removed here), so a key is never seen as missing only because the file does not
 /// name it. The second set holds the entries of connections the synced list has removed
 /// (`connections`, the merged per-connection records, when Assistant sync is on here): those keys
-/// count as removed, so the removal syncs and no key outlives its connection.
+/// count as removed, so the removal syncs and no key outlives its connection. A removal read from
+/// an older build's whole list is not one of them (see `local::removes_key`).
 fn key_slot_set<'a>(
     extra: impl Iterator<Item = &'a String>,
     connections: Option<&Items>,
@@ -417,7 +418,7 @@ fn key_slot_set<'a>(
         .filter(|slot| {
             local::key_connection(slot)
                 .and_then(|id| connections?.get(&id))
-                .is_some_and(|record| record.value.is_none())
+                .is_some_and(local::removes_key)
         })
         .cloned()
         .collect();
@@ -1371,6 +1372,13 @@ mod real_sync_tests {
             names
         }
 
+        /// Adds a connection and its key, as if typed here.
+        pub(super) fn add(&mut self, connection: Value) {
+            let id = connection["id"].as_str().unwrap().to_string();
+            self.settings["assistant"]["connections"].as_array_mut().unwrap().push(connection);
+            self.keys.insert(config::secret_name(&id), key(&id));
+        }
+
         pub(super) fn has_key(&self, id: &str) -> bool {
             self.keys.contains_key(&config::secret_name(id))
         }
@@ -1451,6 +1459,38 @@ mod real_sync_tests {
         for device in [&a, &b] {
             assert_eq!(device.names(), pairs(&[("ca", "A")]));
             assert!(device.has_key("ca") && !device.has_key("cb"));
+        }
+    }
+
+    /// An older build's write of a stale list (made before it saw a removal and an addition):
+    /// the removed connection does not come back, the one it lacks is removed (as before), and
+    /// that connection's key is not deleted on any device or in the envelope.
+    #[test]
+    fn a_stale_older_build_list_after_a_removal() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        let stale = world.document().items[local::CONNECTIONS][""].value.clone().unwrap();
+        a.add(conn("cc", "C"));
+        a.edit(&world, |settings| settings.remove_connection("cb"));
+        a.sync(&world);
+        b.sync(&world);
+        assert_eq!(b.names(), pairs(&[("ca", "A"), ("cc", "C")]));
+        assert!(b.has_key("cc") && !b.has_key("cb"));
+        let mut document = world.document();
+        let newest = document.items.values().flat_map(|items| items.values()).map(|r| r.stamp.0).max().unwrap();
+        document.items.get_mut(local::CONNECTIONS).unwrap().insert(String::new(), crate::device_sync::Record {
+            stamp: Stamp(newest + 1, "older-build".into()),
+            value: Some(stale),
+        });
+        world.set_document(&document);
+        a.sync(&world);
+        b.sync(&world);
+        a.sync(&world);
+        for device in [&a, &b] {
+            assert_eq!(device.names(), pairs(&[("ca", "A")]), "cb stays removed");
+            assert!(device.has_key("cc"), "the stale list does not delete cc's key");
+            assert!(!device.has_key("cb"));
         }
     }
 }
