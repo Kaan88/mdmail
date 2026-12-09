@@ -709,11 +709,9 @@ pub mod page {
     pub const ABOUT: &str = "about";
     pub const MESSAGE_LIST: &str = "message_list";
     pub const RETENTION: &str = "retention";
-    // Old ids kept as aliases (settings-plan.md §6.2): `sync` was Backup & sync's id. `privacy` was
-    // Password & sign-in's id until lane 2; it opens Reading, where Remote content is, until the
-    // Privacy & security page (lane 3) takes the id.
-    pub const SYNC: &str = "sync";
     pub const PRIVACY: &str = "privacy";
+    // Old id kept as an alias (settings-plan.md §6.2): `sync` was Backup & sync's id.
+    pub const SYNC: &str = "sync";
     // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Not
     // pages yet: today `desktop`, `organize`, `filters` and `vacation` are aliases of the current
     // pages, and `recovery` is not an id at all.
@@ -725,16 +723,17 @@ pub mod page {
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
-pub const PAGES: [PageDef; 20] = [
+pub const PAGES: [PageDef; 21] = [
     PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[], earlier_names: &["Accounts", "Account & addresses"] },
     PageDef { id: page::ADDRESSES, label: "Addresses & signatures", group: "accounts", parts: &[all("addresses")], aliases: &["identities"], earlier_names: &[] },
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
+    PageDef { id: page::PRIVACY, label: "Privacy & security", group: "accounts", parts: &[all("privacy")], aliases: &[], earlier_names: &["Remote content"] },
     PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &[page::DESKTOP], earlier_names: &[] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("privacy"), all("spam")], aliases: &["spam", page::PRIVACY], earlier_names: &[] },
+    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("spam")], aliases: &["spam"], earlier_names: &[] },
     PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::RETENTION, label: "Deleting & retention", group: "mail", parts: &[all("retention"), all("recover")], aliases: &["recover"], earlier_names: &[] },
     PageDef { id: page::RULES, label: "Rules & auto-reply", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &[page::VACATION, page::FILTERS], earlier_names: &["Filters & out of office"] },
@@ -791,7 +790,7 @@ const READING: [Group; 3] = [
 const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled"]),
-    ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "requestReadReceiptDefault"]),
+    ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
 ];
 const NOTIFICATIONS: [Group; 7] = [
     ("Notifications", "", &[crate::notify::DEVICE_KEY]),
@@ -1580,7 +1579,6 @@ impl Settings {
                 }
                 if tab == "composing" {
                     out.push(toggle("sendConfirmation", "Confirm before sending", "Press Send twice to send, so a message doesn't go out by accident.", self.bool("sendConfirmation", false)));
-                    out.push(toggle("requestReadReceiptDefault", "Ask for a read receipt", "New messages ask the recipient to confirm they read them.", self.bool("requestReadReceiptDefault", false)));
                     out.push(sel_pref("defaultReplyMode", "Default reply mode", "What the primary Reply action does. Reply and Reply all are also available in the message menu."));
                 }
                 if tab == "notifications" {
@@ -1614,7 +1612,7 @@ impl Settings {
                 // Desktop app page, and Updates under About (src/desktop.rs)
                 out.extend(crate::desktop::settings_rows_for(tab, self, indexing));
                 if tab == "privacy" {
-                    out.insert(0, row("section", "", "Remote content", "Images and other content loaded from the internet can tell senders when you read their mail."));
+                    out.insert(0, row("section", "", "Images & external content", "Images and other content loaded from the internet can tell senders when you read their mail."));
                     // Bulwark externalContentPolicy (stores/settings-store.ts:444): ask / block / allow
                     let policy = crate::trust::policy(&self.prefs);
                     out.insert(1, select(crate::trust::POLICY_KEY, "Remote content", "Ask: blocked until you load a message's images or trust its sender. Always block: only trusted senders load. Always load: never blocked.",
@@ -1640,8 +1638,14 @@ impl Settings {
                     };
                     trust_rows.push(toggle(crate::trustbook::SETTING_KEY, "Sync with address book", book_desc, crate::trustbook::setting_on(&self.prefs)));
                     out.splice(2..2, trust_rows);
-                    out.push(row("section", "", "Read receipts", ""));
-                    out.push(sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."));
+                    // Read receipts sit between the images and the sender pictures (settings-plan.md §3)
+                    let receipts = vec![
+                        row("section", "", "Read receipts", ""),
+                        toggle("requestReadReceiptDefault", "Ask for a read receipt", "New messages ask the recipient to confirm they read them.", self.bool("requestReadReceiptDefault", false)),
+                        sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."),
+                    ];
+                    let at = out.iter().position(|r| r.kind == "section" && r.label == "Sender pictures").unwrap_or(out.len());
+                    out.splice(at..at, receipts);
                 }
                 if tab == "general" {
                     // mdmail is in English and follows Windows' time zone: the heading names what is here
