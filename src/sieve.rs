@@ -20,19 +20,25 @@ pub struct Parsed {
     /// The metadata is something Bulwark itself would take for a hand-edited script (unknown
     /// version or keys, a period or forward it cannot read): do not rewrite it.
     pub locked: bool,
+    /// The script the vacation include names ("vacation", "managed") as written (Bulwark
+    /// parseScript vacationScriptName). None without an include.
+    pub include_name: Option<String>,
+    /// That include stands outside the audience test, as it is written while the auto-reply is
+    /// off (Bulwark vacationAudienceIdle).
+    pub audience_idle: bool,
 }
 
 pub fn parse(script: &str) -> Parsed {
     let Some(b) = script.find(BEGIN) else {
         // Stalwart writes a bare vacation script (no metadata): Bulwark reads it as the auto-reply
         if let Some(v) = vacation_only(script) {
-            return Parsed { metadata: json!({"version": 1, "rules": [], "vacation": v}), external: String::new(), locked: false };
+            return Parsed { metadata: json!({"version": 1, "rules": [], "vacation": v}), external: String::new(), locked: false, include_name: None, audience_idle: false };
         }
         // nothing in it is Bulwark's: every block is kept, whatever its comments say (Bulwark
         // parseScript filters "# Rule:" / "# Vacation auto-reply" only after its metadata)
         let metadata = json!({"version": 1, "rules": []});
         let external = external_blocks(script.trim(), &metadata, false);
-        return Parsed { metadata, external, locked: false };
+        return Parsed { metadata, external, locked: false, include_name: None, audience_idle: false };
     };
     let e = script[b..].find(END).map(|i| b + i).unwrap_or(script.len());
     let json_txt = script[b + BEGIN.len()..e].replace("*\\/", "*/");
@@ -41,7 +47,33 @@ pub fn parse(script: &str) -> Parsed {
     let locked = parsed.as_ref().is_none_or(|m| !metadata_ok(m));
     let metadata = parsed.unwrap_or(json!({"version": 1, "rules": []}));
     let external = external_blocks(rest, &metadata, true);
-    Parsed { metadata, external, locked }
+    let (include_name, audience_idle) = if metadata["includeVacation"] == true {
+        vacation_include_of(rest, metadata.get("vacationAudience").is_some())
+    } else { (None, false) };
+    Parsed { metadata, external, locked, include_name, audience_idle }
+}
+
+/// The script the "# Vacation auto-reply" block includes, and whether that include stands outside
+/// the audience test (Bulwark parseScript: the include statement on its own line; the audience
+/// test opens its block right before it).
+fn vacation_include_of(rest: &str, has_audience: bool) -> (Option<String>, bool) {
+    for b in scan_top_level(rest) {
+        let raw = b.raw.as_str();
+        if !raw.lines().any(|l| l.trim_start().strip_prefix('#').is_some_and(|c| c.trim_start().to_lowercase().starts_with("vacation auto-reply"))) { continue; }
+        let mut offset = 0;
+        for line in raw.split_inclusive('\n') {
+            let t = line.trim();
+            let is_include = t.strip_prefix("include").is_some_and(|r| r.starts_with([' ', '\t', ':', '"'])) && t.ends_with(';');
+            if let Some((q, name)) = quoted(t).first().filter(|_| is_include) {
+                if !t[..*q].contains(';') {
+                    let idle = has_audience && !raw[..offset].trim_end().ends_with('{');
+                    return (Some(unescape_sieve(name)), idle);
+                }
+            }
+            offset += line.len();
+        }
+    }
+    (None, false)
 }
 
 /// Everything after the metadata that is not Bulwark's own output, as Bulwark's parser finds it:
@@ -284,7 +316,42 @@ pub fn vacation_only(content: &str) -> Option<Value> {
     Some(json!({"isEnabled": true, "subject": subject, "textBody": text}))
 }
 
-/// What Bulwark's parser accepts as its own metadata, limited to the keys this editor writes back.
+/// The comparators the generator writes as what they say for a condition field (Bulwark
+/// generator.ts generateCondition).
+pub fn field_comparators(field: &str) -> &'static [&'static str] {
+    const TEXT: [&str; 8] = ["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex"];
+    const ADDRESS: [&str; 10] = ["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex", "address_is", "domain_is"];
+    match field {
+        "from" | "to" | "cc" => &ADDRESS,
+        "subject" | "header" | "body" => &TEXT,
+        "delivered_to" => &["contains", "address_is", "domain_is"],
+        "size" => &["greater_than", "less_than"],
+        "attachment" => &["has_any", "has_type"],
+        _ => &[],
+    }
+}
+
+const ACTION_TYPES: [&str; 10] = ["move", "copy", "forward", "mark_read", "star", "add_label", "discard", "reject", "keep", "stop"];
+
+fn keys_within(v: &Value, allowed: &[&str]) -> bool {
+    v.as_object().is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
+}
+
+/// A condition written back as it reads (F32): a known field with one of its comparators, and no
+/// key this editor would drop.
+fn condition_ok(c: &Value) -> bool {
+    if !keys_within(c, &["field", "comparator", "value", "headerName"]) { return false; }
+    let Some(field) = c["field"].as_str() else { return false };
+    field == "all" || field_comparators(field).contains(&c["comparator"].as_str().unwrap_or("contains"))
+}
+
+fn action_ok(a: &Value) -> bool {
+    keys_within(a, &["type", "value", "mailboxId", "keepCopy"]) && a["type"].as_str().is_some_and(|t| ACTION_TYPES.contains(&t))
+}
+
+/// What Bulwark's parser accepts as its own metadata, limited to what this editor writes back as
+/// it reads: an unknown rule field, comparator or action, or an unknown key of the auto-reply,
+/// its forwarding or its audience, locks the script (F32).
 fn metadata_ok(m: &Value) -> bool {
     let Some(o) = m.as_object() else { return false };
     if !(m["version"] == 1 || m["version"] == 2) { return false; }
@@ -292,9 +359,14 @@ fn metadata_ok(m: &Value) -> bool {
     let Some(rules) = m["rules"].as_array() else { return false };
     let bound_ok = |x: &Value, k: &str| x.get(k).is_none_or(|v| v.as_str().and_then(period_boundary).is_some());
     if !rules.iter().all(|r| bound_ok(r, "activeFrom") && bound_ok(r, "activeUntil")) { return false; }
-    if m.get("vacationForward").is_some_and(|f| !valid_forward(f)) { return false; }
-    if m.get("vacationAudience").is_some_and(|a| !valid_audience(a)) { return false; }
-    m.get("vacation").is_none_or(|v| v.is_object())
+    let rule_ok = |r: &Value| r.is_object()
+        && r.get("matchType").is_none_or(|t| t == "all" || t == "any")
+        && r.get("conditions").is_none_or(|c| c.as_array().is_some_and(|c| c.iter().all(condition_ok)))
+        && r.get("actions").is_none_or(|a| a.as_array().is_some_and(|a| a.iter().all(action_ok)));
+    if !rules.iter().all(rule_ok) { return false; }
+    if m.get("vacationForward").is_some_and(|f| !valid_forward(f) || !keys_within(f, &["enabled", "to", "keepCopy", "activeFrom", "activeUntil"])) { return false; }
+    if m.get("vacationAudience").is_some_and(|a| !valid_audience(a) || !keys_within(a, &["only", "domains", "activeFrom", "activeUntil"])) { return false; }
+    m.get("vacation").is_none_or(|v| keys_within(v, &["isEnabled", "subject", "textBody"]))
 }
 
 fn strip_requires(s: &str) -> String {
@@ -350,8 +422,25 @@ fn condition(c: &Value, req: &mut Vec<&'static str>) -> String {
     let vals = values(&c["value"]);
     if field == "body" {
         req.push("body");
-        let (neg, m) = match cmp { "is" => ("", ":is"), "not_is" => ("not ", ":is"), "regex" => ("", ":regex"), "not_contains" => ("not ", ":contains"), _ => ("", ":contains") };
-        return format!("{neg}body {m} {}", arg(&vals, |s| s.into()));
+        return match cmp {
+            "not_contains" => format!("not body :contains {}", arg(&vals, |s| s.into())),
+            "is" => format!("body :is {}", arg(&vals, |s| s.into())),
+            "not_is" => format!("not body :is {}", arg(&vals, |s| s.into())),
+            "starts_with" => format!("body :matches {}", arg(&vals, |s| format!("{s}*"))),
+            "ends_with" => format!("body :matches {}", arg(&vals, |s| format!("*{s}"))),
+            "matches" => format!("body :matches {}", arg(&vals, |s| s.into())),
+            "regex" => format!("body :regex {}", arg(&vals, |s| s.into())),
+            _ => format!("body :contains {}", arg(&vals, |s| s.into())),
+        };
+    }
+    if field == "delivered_to" {
+        // RFC 5228 5.4: the envelope recipient, which To or Cc need not name (Bcc, lists, aliases)
+        req.push("envelope");
+        return match cmp {
+            "address_is" => format!(r#"envelope :is "to" {}"#, arg(&vals, |s| s.into())),
+            "domain_is" => format!(r#"envelope :domain :is "to" {}"#, arg(&vals, |s| s.into())),
+            _ => format!(r#"envelope :contains "to" {}"#, arg(&vals, |s| s.into())),
+        };
     }
     if field == "attachment" {
         req.push("mime");
@@ -503,7 +592,8 @@ pub fn valid_forward(f: &Value) -> bool {
 
 /// Bulwark isValidVacationAudience.
 pub fn valid_audience(a: &Value) -> bool {
-    matches!(a["only"].as_str(), Some("internal" | "external"))
+    let b = |k: &str| a.get(k).is_none_or(|v| v.as_str().and_then(period_boundary).is_some());
+    matches!(a["only"].as_str(), Some("internal" | "external")) && b("activeFrom") && b("activeUntil")
         && a["domains"].as_array().is_some_and(|d| !d.is_empty() && d.iter().all(|x| x.as_str().is_some_and(valid_domain)))
 }
 
@@ -527,10 +617,13 @@ pub fn with_rules(meta: &Value, rules: &[Value]) -> Value {
 /// forwarding, rules (spam guard, active periods), then the external rules verbatim.
 /// `server_ext` is the server's sieveExtensions (spam guard, `:mailboxid`).
 pub fn generate_meta(meta: &Value, external: &str, server_ext: &[String]) -> String {
-    generate_meta_with_vacation(meta, external, server_ext, crate::vacation::VACATION_SCRIPT_NAME, false)
+    generate_meta_with_vacation(meta, external, server_ext, crate::vacation::VACATION_SCRIPT_NAME, false, false)
 }
 
-pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[String], vacation_script: &str, once: bool) -> String {
+/// `audience_idle`: the auto-reply is off, so an include that stays (the one of "managed", which
+/// also runs the server's own rules and sender lists) is written for every sender while the
+/// audience waits in the metadata (Bulwark vacationAudienceIdle).
+pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[String], vacation_script: &str, once: bool, audience_idle: bool) -> String {
     let has_ext = |e: &str| server_ext.iter().any(|x| x == e);
     let guard_ok = has_ext("spamtestplus") && has_ext("relational");
     let use_mbid = has_ext("mailboxid");
@@ -538,10 +631,13 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
     let vacation = meta.get("vacation").filter(|v| v["isEnabled"] == true);
     let include_vac = meta["includeVacation"] == true;
     let forward = meta.get("vacationForward").filter(|f| valid_forward(f)).map(|f| pick(f, &["enabled", "to", "keepCopy", "activeFrom", "activeUntil"]));
-    let audience = meta.get("vacationAudience").filter(|a| valid_audience(a)).map(|a| pick(a, &["only", "domains"]));
+    let audience = meta.get("vacationAudience").filter(|a| valid_audience(a)).map(|a| pick(a, &["only", "domains", "activeFrom", "activeUntil"]));
 
     let uses_regex = |r: &Value| r["conditions"].as_array().is_some_and(|c| c.iter().any(|c| c["comparator"] == "regex" && matches!(c["field"].as_str(), Some("from" | "to" | "cc" | "subject" | "header" | "body"))));
-    let v2 = rules.iter().any(has_period) || rules.iter().any(uses_regex) || forward.as_ref().is_some_and(|f| f["enabled"] == true) || audience.is_some();
+    let delivered_to = |r: &Value| r["conditions"].as_array().is_some_and(|c| c.iter().any(|c| c["field"] == "delivered_to"));
+    // a version that was read is never lowered (F32)
+    let v2 = meta["version"] == 2 || rules.iter().any(has_period) || rules.iter().any(uses_regex) || rules.iter().any(delivered_to)
+        || forward.as_ref().is_some_and(|f| f["enabled"] == true) || audience.is_some();
     let mut m = serde_json::Map::new();
     m.insert("version".into(), json!(if v2 { 2 } else { 1 }));
     m.insert("rules".into(), json!(rules));
@@ -581,8 +677,12 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
         rule_lines.extend(acts.iter().map(|a| format!("    {a}")));
         rule_lines.push("}".into());
     }
+    // the audience narrows the include only while the auto-reply is on, and only within its period
+    let narrow = audience.as_ref().filter(|_| include_vac && !audience_idle);
+    let narrow_period = narrow.filter(|_| has_ext("date") && has_ext("relational")).and_then(period_tests).unwrap_or_default();
     if include_vac { req.push("include"); }
-    if include_vac && audience.is_some() { req.push("envelope"); }
+    if narrow.is_some() { req.push("envelope"); }
+    if !narrow_period.is_empty() { req.extend(PERIOD_REQUIRES); }
     let forward = forward.filter(|f| f["enabled"] == true);
     let forward_period = forward.as_ref().and_then(period_tests);
     if let (Some(f), Some(p)) = (&forward, &forward_period) {
@@ -603,10 +703,17 @@ pub fn generate_meta_with_vacation(meta: &Value, external: &str, server_ext: &[S
         lines.push("# Vacation auto-reply".into());
         let once = if once { " :once" } else { "" };
         let inc = format!(r#"include :personal :optional{once} "{vacation_script}";"#);
-        match &audience {
+        match narrow {
             Some(a) => {
                 let doms = a["domains"].as_array().map(|d| d.iter().map(|x| format!("\"{}\"", esc(x.as_str().unwrap_or("")))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-                lines.push(format!("if {}envelope :domain :is \"from\" [{doms}] {{", if a["only"] == "external" { "not " } else { "" }));
+                let senders = format!("{}envelope :domain :is \"from\" [{doms}]", if a["only"] == "external" { "not " } else { "" });
+                if narrow_period.is_empty() {
+                    lines.push(format!("if {senders} {{"));
+                } else {
+                    // outside its period the audience narrows nothing (Bulwark generator.ts 497-503)
+                    let during = if narrow_period.len() == 1 { narrow_period[0].clone() } else { format!("allof({})", narrow_period.join(", ")) };
+                    lines.push(format!("if anyof({senders}, not {during}) {{"));
+                }
                 lines.push(format!("    {inc}"));
                 lines.push("}".into());
             }
@@ -892,6 +999,91 @@ mod tests {
         assert!(!again.external.contains("Vacation auto-reply"));
     }
 
+    fn meta_script(meta: serde_json::Value) -> String {
+        format!("/* @metadata:begin\n{meta}\n@metadata:end */\n")
+    }
+
+    fn one_rule(cond: serde_json::Value, act: serde_json::Value) -> serde_json::Value {
+        json!({"id": "x", "name": "X", "enabled": true, "matchType": "all", "stopProcessing": false, "conditions": [cond], "actions": [act]})
+    }
+
+    #[test]
+    fn body_comparators_are_written_as_bulwark_does() {
+        let g = |cmp: &str| {
+            let r = one_rule(json!({"field": "body", "comparator": cmp, "value": "v"}), json!({"type": "star"}));
+            super::generate(&[r], "")
+        };
+        assert!(g("starts_with").contains(r#"if body :matches "v*" {"#));
+        assert!(g("ends_with").contains(r#"if body :matches "*v" {"#));
+        assert!(g("matches").contains(r#"if body :matches "v" {"#));
+        assert!(g("not_is").contains(r#"if not body :is "v" {"#));
+        assert!(g("not_contains").contains(r#"if not body :contains "v" {"#));
+        // the editor keeps every one of them
+        for c in ["not_is", "starts_with", "ends_with", "matches"] {
+            assert!(crate::filters_x::comparators("body").contains(&c), "{c}");
+            assert!(!super::parse(&g(c)).locked);
+        }
+    }
+
+    #[test]
+    fn delivered_to_tests_the_envelope_and_is_version_2() {
+        let r = one_rule(json!({"field": "delivered_to", "comparator": "address_is", "value": "alias@example.com"}), json!({"type": "star"}));
+        let s = super::generate(&[r], "");
+        assert!(s.contains(r#"if envelope :is "to" "alias@example.com" {"#), "{s}");
+        assert!(s.contains(r#""envelope""#) && s.contains(r#"{"version":2,"#), "{s}");
+        assert!(!super::parse(&s).locked);
+        let d = one_rule(json!({"field": "delivered_to", "comparator": "domain_is", "value": "example.com"}), json!({"type": "star"}));
+        assert!(super::generate(&[d], "").contains(r#"envelope :domain :is "to" "example.com""#));
+    }
+
+    #[test]
+    fn anything_unknown_locks_the_script() {
+        let base = |r: serde_json::Value| meta_script(json!({"version": 1, "rules": [r]}));
+        let star = json!({"type": "star"});
+        assert!(!super::parse(&base(one_rule(json!({"field": "subject", "comparator": "contains", "value": "a"}), star.clone()))).locked);
+        for (cond, act) in [
+            (json!({"field": "subject", "comparator": "fuzzy", "value": "a"}), star.clone()),
+            (json!({"field": "body", "comparator": "address_is", "value": "a"}), star.clone()),
+            (json!({"field": "x-new", "comparator": "contains", "value": "a"}), star.clone()),
+            (json!({"field": "subject", "comparator": "contains", "value": "a", "caseSensitive": true}), star.clone()),
+            (json!({"field": "subject", "comparator": "contains", "value": "a"}), json!({"type": "notify"})),
+            (json!({"field": "subject", "comparator": "contains", "value": "a"}), json!({"type": "move", "value": "A", "createFolder": true})),
+        ] {
+            assert!(super::parse(&base(one_rule(cond.clone(), act.clone()))).locked, "{cond} {act}");
+        }
+        let aud = |a: serde_json::Value| meta_script(json!({"version": 2, "rules": [], "vacationAudience": a}));
+        assert!(super::parse(&aud(json!({"only": "external", "domains": ["example.com"], "activeFrom": "2026-12-20T08:00:00.000Z"}))).locked == false);
+        assert!(super::parse(&aud(json!({"only": "external", "domains": ["example.com"], "except": ["a.example.com"]}))).locked);
+        assert!(super::parse(&aud(json!({"only": "external", "domains": ["example.com"], "activeFrom": "soon"}))).locked);
+        assert!(super::parse(&meta_script(json!({"version": 1, "rules": [], "vacation": {"isEnabled": true, "subject": "", "textBody": "", "html": "x"}}))).locked);
+    }
+
+    #[test]
+    fn a_version_2_that_was_read_stays_version_2() {
+        let r = one_rule(json!({"field": "subject", "comparator": "contains", "value": "a"}), json!({"type": "star"}));
+        let p = super::parse(&meta_script(json!({"version": 2, "rules": [r]})));
+        assert!(!p.locked);
+        assert!(super::generate_meta(&p.metadata, &p.external, &[]).contains(r#"{"version":2,"#));
+    }
+
+    #[test]
+    fn the_audience_keeps_its_period_and_is_idle_while_the_reply_is_off() {
+        let ext: Vec<String> = ["include", "envelope", "date", "relational"].iter().map(|s| s.to_string()).collect();
+        let a = json!({"only": "external", "domains": ["example.com"], "activeFrom": "2026-10-05T06:00:00.000Z", "activeUntil": "2026-10-16T16:00:00.000Z"});
+        let meta = json!({"version": 2, "rules": [], "includeVacation": true, "vacationAudience": a});
+        let on = super::generate_meta_with_vacation(&meta, "", &ext, "managed", false, false);
+        assert!(on.contains(r#""activeFrom":"2026-10-05T06:00:00.000Z","activeUntil":"2026-10-16T16:00:00.000Z""#), "{on}");
+        assert!(on.contains(&format!(r#"if anyof(not envelope :domain :is "from" ["example.com"], not allof({FROM_T}, {UNTIL_T})) {{"#)), "{on}");
+        assert!(on.contains(r#""date""#) && on.contains(r#""relational""#));
+        let p = super::parse(&on);
+        assert_eq!((p.include_name.as_deref(), p.audience_idle), (Some("managed"), false));
+        let idle = super::generate_meta_with_vacation(&meta, "", &ext, "managed", false, true);
+        assert!(idle.contains("# Vacation auto-reply\ninclude :personal :optional \"managed\";") && !idle.contains("envelope :domain"), "{idle}");
+        assert!(idle.contains(r#""vacationAudience""#));
+        let p = super::parse(&idle);
+        assert_eq!((p.include_name.as_deref(), p.audience_idle), (Some("managed"), true));
+    }
+
     /// Scripts written by Bulwark's own generator (tools/bulwark-sieve/generate.mjs, run by the
     /// Upstream workflow) are read and saved back unchanged. MDMAIL_TEST_BULWARK_DIR is the
     /// generator's output folder; cases.json marks the differences mdmail is known to have.
@@ -908,7 +1100,8 @@ mod tests {
             assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "case name {name:?}");
             let original = std::fs::read_to_string(dir.join(format!("{name}.sieve"))).unwrap();
             let parsed = super::parse(&original);
-            let saved = super::generate_meta(&parsed.metadata, &parsed.external, &ext);
+            let include = parsed.include_name.as_deref().unwrap_or(crate::vacation::VACATION_SCRIPT_NAME);
+            let saved = super::generate_meta_with_vacation(&parsed.metadata, &parsed.external, &ext, include, false, parsed.audience_idle);
             let same = !parsed.locked && saved.trim_end() == original.trim_end();
             let known = case["knownFailure"].as_str();
             match (same, known) {

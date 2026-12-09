@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 pub type ClientSlot = Arc<Mutex<Option<Arc<Client>>>>;
 
-pub const FIELDS: [(&str, &str); 9] = [("from", "From"), ("to", "To"), ("cc", "Cc"), ("subject", "Subject"), ("header", "Custom header"),
-    ("size", "Size"), ("body", "Body"), ("attachment", "Attachment"), ("all", "All messages")];
+pub const FIELDS: [(&str, &str); 10] = [("from", "From"), ("to", "To"), ("cc", "Cc"), ("subject", "Subject"), ("header", "Custom header"),
+    ("delivered_to", "Delivered to"), ("size", "Size"), ("body", "Body"), ("attachment", "Attachment"), ("all", "All messages")];
 
 const CMP_LABELS: [(&str, &str); 16] = [("contains", "contains"), ("not_contains", "does not contain"), ("is", "is exactly"), ("not_is", "is not"),
     ("starts_with", "starts with"), ("ends_with", "ends with"), ("matches", "matches pattern"), ("regex", "matches regex"), ("address_is", "is the address"),
@@ -22,7 +22,9 @@ pub fn comparators(field: &str) -> Vec<&'static str> {
     match field {
         "from" | "to" | "cc" => vec!["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex", "address_is", "domain_is"],
         "subject" | "header" => vec!["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex"],
-        "body" => vec!["contains", "not_contains", "is", "regex"],
+        // every body comparator the generator writes, so editing a Bulwark rule keeps its own
+        "body" => crate::sieve::field_comparators("body").to_vec(),
+        "delivered_to" => vec!["address_is", "domain_is", "contains"],
         "size" => vec!["greater_than", "less_than"],
         "attachment" => vec!["has_any", "has_type"],
         _ => vec![],

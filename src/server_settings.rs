@@ -586,7 +586,10 @@ impl FilterScript {
         let keep_bulwark_include = !standalone_vacation(&self.scripts) && include == crate::vacation::VACATION_SCRIPT_NAME
             && self.text.lines().filter(|line| line.trim() == r#"include :personal :optional "vacation";"#).count() == 1
             && !parsed.external.contains(r#""vacation""#);
-        Ok(crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include, !keep_bulwark_include))
+        // an include written for every sender while the auto-reply is off stays so (Bulwark keeps
+        // parsed.vacationAudienceIdle on a rule save)
+        let idle = parsed.audience_idle && !standalone_vacation(&self.scripts);
+        Ok(crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include, !keep_bulwark_include, idle))
     }
 
     pub(crate) fn commit_rules(&self, c: &Client, text: &str, check: &dyn Fn(bool) -> Result<(), String>) -> Result<(), String> {
