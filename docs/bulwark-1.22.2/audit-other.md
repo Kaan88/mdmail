@@ -1,37 +1,76 @@
 # mdmail vs Bulwark 1.22.2: everything except mail (single-user view, plus Admin)
 
-Sources: mdmail main @ c1cea351, Bulwark webmail @ 489a6eb (1.22.2), Stalwart source @ e8443460.
+Sources: mdmail main @ c1cea351, Bulwark webmail @ 489a6eb (1.22.2), Stalwart upstream v1.2.4
+(`efe45e2`, 2026-12-07; cited as `stalwart/...@v1.2.4`).
+
+The first version of this audit read a Stalwart fork checkout from 2026-11-10 (before v1.1.1) and
+assumed a Community server. Every Stalwart claim below was re-checked against v1.2.4 on 2026-12-09.
+The owner's server runs Stalwart Enterprise, current release, so Enterprise-only objects are
+available to them. Community behaviour is noted only as a fallback (no licence, or an expired one).
 
 ## 1. "Masked passwords are missing": masked addresses
 
 ### What it most likely means
 Masked **addresses** (Bulwark "Masked addresses", Settings > Account security; components/settings/masked-addresses-section.tsx, shown at account-security-settings.tsx:1547). Nothing else fits:
 - Bulwark has no "masked password" feature. The only password-hiding UI is the eye toggle on the "Link the mobile app" re-auth field (account-security-settings.tsx:951, :1293-1307; locales/en/common.json:2742-2772), which pairs Bulwark's own phone app. Not relevant to mdmail.
-- App passwords are present in mdmail (catalog.rs:38, security.rs) and show whenever account security shows, so the owner would not call them missing unless the whole security page is missing (see cause 2).
+- App passwords are present in mdmail (catalog.rs:38, security.rs) and show whenever account security shows, so the owner would not call them missing unless the whole security page is missing (see cause 1).
 
-### Cause (ranked)
-1. **Stalwart gates MaskedEmail behind a licensed Enterprise edition, and both clients hide the section silently on that answer.**
-   - Stalwart: `assert_enterprise_object` returns `forbidden` with "This feature is only available in the Enterprise edition. Obtain your trial license at https://license.stalw.art/trial." for `ObjectType::MaskedEmail` unless `is_enterprise_edition()` (a non-expired licence) (stalwart/crates/jmap/src/registry/mod.rs:24-43; called from registry/query.rs:64, get.rs:65, set.rs:762; licence check crates/common/src/enterprise/mod.rs:237-241). Gated since commit a67921f1 (2026-03-19), so every 1.x release has it. The `enterprise` cargo feature being on does not help without a licence key.
-   - The capability is NOT the problem: Stalwart puts `urn:stalwart:jmap` in every account's `accountCapabilities` unconditionally for password logins (crates/jmap/src/api/session.rs:212, `Capability::Stalwart => return true`), and for OAuth tokens if they carry any of security/settings/full (session.rs:248, scope.rs:65, access_token.rs:499-501 uses `intersects`). Methods are `x:MaskedEmail/*` (jmap-proto/src/request/method.rs:252). Default user role has `sysMaskedEmail*` (crates/common/src/auth/permissions.rs:332-338). mdmail's capability list, method names and `enable`/`enabled` handling match Bulwark exactly (src/masked.rs:13, :52-56 vs lib/stalwart/management-capability.ts:3, masked-email.ts:60).
-   - The error reaches the client as method error `{type:"forbidden", description:"This feature is only available in the Enterprise edition…"}` (jmap-proto/src/error/method.rs:122, :202). mdmail classifies it as unavailable (src/masked.rs:44-47, mirroring masked-email.ts:39-50), `load_masked` sets `masked_state=3`, leaves `masked_shown=false` (src/server_settings.rs:548-551) and `rows("security")` drops the section (server_settings.rs:864-870). No text anywhere says why. Bulwark does exactly the same (masked-addresses-section.tsx:102, :134-143 `return null`), so **on an unlicensed Stalwart the owner would not see it in Bulwark either** (Bulwark CHANGELOG.md:560, 1.21.2: "Masked addresses are hidden on Stalwart Community instead of saying 'not allowed' (#1624)"; :616 "on servers that offer them, such as Stalwart Enterprise and Inbuxa"); it is not a parity bug, it is an explanation bug.
-2. **OAuth sign-in without the Stalwart scopes** (secondary, check the owner's login): mdmail asks for `urn:stalwart:oauth:scope:security` and `:settings` only if the server's `scopes_supported` lists them (src/oauth.rs:17, :71-80). Masked permissions are mapped to the SETTINGS scope (stalwart scope.rs:503-509). A session saved before mdmail asked for them, or a server not advertising them, gets no `urn:stalwart:jmap` in the session (session.rs:113-119) → `masked::context` is None → section hidden at server_settings.rs:531-534, again silently. The whole account-security block would then be missing too (security::rows returns None), which would also explain "passwords" (password change / app passwords) disappearing.
-3. **Demo mode**: `rows("security")` in the demo returns `offline_rows`, which lists Two-step, App passwords, API keys, Encryption at rest but no Masked addresses (server_settings.rs:827-838, :848). If the owner looked in the demo, it is simply absent.
+### What Stalwart v1.2.4 does (corrected)
+- **No Enterprise gate.** v1.1.1 (2026-11-16) moved masked addresses to the open-source edition (`stalwart/CHANGELOG.md:395@v1.2.4`). `assert_enterprise_object` now gates only `ArchivedItem`, `Metric` and `Trace` (`stalwart/crates/jmap/src/registry/mod.rs:24-41@v1.2.4`). The first audit's claim that MaskedEmail is gated in every 1.x release was wrong. On v1.2.4 no answer carries the "only available in the Enterprise edition" text for MaskedEmail.
+- **When the session lists `urn:stalwart:jmap`.** No permission is needed: `account_capabilities` returns `true` for `Capability::Stalwart` (`stalwart/crates/jmap/src/api/session.rs:223-226@v1.2.4`). Two filters still apply:
+  - The account must be the signed-in user's own (`is_owner`, `session.rs:65-82@v1.2.4`). Shared accounts never get it.
+  - An OAuth token must hold a scope that intersects `OAuthScopes::STALWART` = security | settings | full (`session.rs:236, :263@v1.2.4`; `stalwart/crates/common/src/auth/oauth/scope.rs:65@v1.2.4`; `allows_oauth_scopes` uses `intersects`, `stalwart/crates/common/src/auth/access_token.rs:566-569@v1.2.4`). The top-level session capability is dropped the same way (`session.rs:122-128@v1.2.4`).
+  - Password and app-password sign-ins are not scope-restricted, so they always get it on the user's own account. An app password's or API key's permission list (`Inherit`/`Disable`/`Replace`) does not change the capability (`access_token.rs:131-157@v1.2.4`). It only changes which methods succeed.
+  - A token with the `full` scope is unrestricted (`scope.rs:551-560@v1.2.4`). mdmail never asks for `full` (src/oauth.rs:15-17).
+- **What `x:MaskedEmail/query` needs.** It needs the permission `sysMaskedEmailQuery`, and `/get` needs `sysMaskedEmailGet` (`object_type.query_permission()` and `get_permission()`, `stalwart/crates/jmap/src/api/auth.rs:106-110, 310-315@v1.2.4`). Without it the answer is `forbidden`, "You are not authorized to perform this action" (`auth.rs:329-331@v1.2.4`).
+  - Default user, group and admin roles include `sysMaskedEmail*` (`stalwart/crates/common/src/auth/permissions.rs:337-349@v1.2.4`).
+  - Under OAuth they are allowed only by the `settings` scope (or `full`) (`scope.rs:504-519@v1.2.4`). The `security` scope alone shows the capability but refuses MaskedEmail.
+  - Methods are `x:MaskedEmail/*`, accepted without listing `urn:stalwart:jmap` in `using` (`stalwart/crates/jmap-proto/src/request/method.rs:258, :380@v1.2.4`; `stalwart/crates/jmap/src/api/request.rs:120@v1.2.4`).
+  - mdmail's capability list, method names and `enable` property match the schema (`MaskedEmail { enable, accountId, email, description, forDomain, createdAt, createdBy, expiresAt, url }`, `stalwart/crates/registry/src/schema/structs.rs:4454-4468@v1.2.4`; src/masked.rs:13, :52-56).
+- **`STALWART_UPDATE_ROLE_PERMISSIONS` does not apply.** That start-up switch (ROADMAP S5; introduced in v1.0.3 and repeated in the v1.1.0, v1.2.0 and v1.2.4 upgrade notes, `stalwart/CHANGELOG.md:489, :437, :269, :12@v1.2.4`) adds only permissions numbered after v1.0.0's last one, `SysWebHookQuery` = 642 (`stalwart/crates/common/src/manager/defaults.rs:580, :621-630@v1.2.4`). `sysMaskedEmail*` are 397-401 (`stalwart/crates/registry/src/schema/enums.rs:2601-2605@v1.2.4`), so the switch never adds them. Default roles created by v1.0.0 or later carry them (the 2026-11-10 fork had them in the user defaults too). A role that lacks them has to be fixed by hand, but mdmail would then show "Not allowed", not hide the section (see below). It matters for `sysMailRule*` (675-679), `sysBlockedSender*`, `sysSafeSender*` and `sysCalendarSettings*`.
+- **How mdmail reacts** (src/server_settings.rs:527-553, :864-870):
+  - No capability on the account: the section is hidden (`masked_state=3`, `masked_shown=false`).
+  - The answer is `unknownMethod`, `unknownCapability`, `notImplemented`, `unsupported`, or `forbidden` with the Enterprise text (src/masked.rs:44-47): hidden.
+  - Any other `forbidden`, such as a missing permission or a token with `security` but not `settings`: **shown**, with "Not allowed" (state 2, server_settings.rs:256).
+  - Any other failure: shown, with "Could not load" (state 4).
+  - So on v1.2.4 a missing role permission does not hide the section.
+
+### Cause (ranked, for the owner's Enterprise server on v1.2.4)
+1. **The session has no `urn:stalwart:jmap` for the account, because the browser (OAuth) sign-in holds none of the security, settings or full scopes.** `masked::context` is then None and the section is hidden (server_settings.rs:531-534). Account security is hidden too, because `security::rows` returns None. That also fits "passwords" going missing.
+   - v1.2.4 always lists `urn:stalwart:oauth:scope:security`, `:settings` and `:full` in `scopes_supported` (`stalwart/crates/common/src/auth/oauth/mod.rs:36-56@v1.2.4`). mdmail asks for the first two (src/oauth.rs:17, :71-80), so a fresh sign-in normally gets them.
+   - Ways a session ends up without them:
+     - The session was saved before mdmail asked for the scopes.
+     - The sign-in fell back to "sign in without them" after an `invalid_scope` (`REDUCED_NOTE`, src/oauth.rs:181, :202-206). For example, a fixed (non-registered) client was used whose allowed scopes leave them out; the grant is the intersection with the client's allowed scopes (`stalwart/crates/common/src/auth/oauth/client.rs:426-443@v1.2.4`).
+     - The sign-in went through an external OIDC provider, whose `scopes_supported` has no `urn:stalwart:*`, so mdmail's `pick_scope` drops them.
+2. **The server is not actually running v1.1.1 or later code** (for example a build of the 2026-11-10 fork), **and its licence is not active** (missing or expired: `is_enterprise_edition` needs a non-expired licence, `stalwart/crates/common/src/enterprise/mod.rs:251-255@v1.2.4`). Such a server still answers `forbidden` with the Enterprise text, and mdmail hides the section. Account security would then still show, which tells this cause apart from cause 1. Unlikely if the owner's "Enterprise and current" is right, but cheap to rule out.
+3. **mdmail is pointed at an account that is not the user's own** (a shared or other account as `c.account`). `is_owner` then removes the capability. Unlikely for a personal setup.
+4. **Demo mode**: `rows("security")` in the demo returns `offline_rows`, which lists Two-step, App passwords, API keys and Encryption at rest but no Masked addresses (server_settings.rs:827-838, :848). If the owner looked in the demo, the section is simply absent.
+
+Not a cause on v1.2.4: a role without `sysMaskedEmail*`, an app password whose permissions leave them out, or an OAuth token with `security` but not `settings`. All three answer `forbidden` without the Enterprise text, and mdmail then shows the section with "Not allowed".
 
 Inconsistencies that make it look broken rather than unavailable:
 - Settings search indexes "Masked addresses" and "Create masked address" under Security (src/ui/settings_page/catalog.rs:42-43), so search finds a section the page then never draws.
 - The composer From menu always shows a "Masked addresses" heading and "New masked address…" on any live session (src/ui/window/composing.rs:1582-1589) even when the server cannot make one; choosing it then says "This server does not offer masked addresses." (composing.rs:676). The settings page hides; the composer advertises.
-- Bulwark-only gap even when licensed: Bulwark 1.22.0 (CHANGELOG.md:242, #1703) lets you pick the masked address domain (`emailDomain`, masked-addresses-section.tsx:21-31, :117-119, :245-248, notice `domain_not_allowed` common.json:2588); mdmail's create sends only description/forDomain (src/masked.rs:134-139) and has no domainNotAllowed notice.
+- Bulwark-only gap on any edition: Bulwark 1.22.0 (CHANGELOG.md:242, #1703) lets you pick the masked address domain (`emailDomain`, masked-addresses-section.tsx:21-31, :117-119, :245-248, notice `domain_not_allowed` common.json:2588). mdmail's create sends only description and forDomain (src/masked.rs:134-139) and has no domainNotAllowed notice. v1.2.4 accepts `emailDomain` and answers a domain the account does not own with a `forbidden` SetError, "The specified domain is not valid for this account." (`stalwart/crates/jmap/src/registry/mapping/masked_email.rs:68-90@v1.2.4`). Without it, the server uses the account name's domain (`:99-110`).
 
 ### How to confirm on the owner's server (read-only)
-Signed in as the owner: `x:MaskedEmail/query` with `using:["urn:ietf:params:jmap:core","urn:stalwart:jmap"]`. Answer `forbidden` + "Enterprise edition" = cause 1. Session JSON lacking `urn:stalwart:jmap` under the account = cause 2.
+With the same credential mdmail uses (the stored OAuth token, or the password or app password):
+1. `GET /.well-known/jmap`. Look under `accounts.<primary mail account>.accountCapabilities` for `urn:stalwart:jmap`. If it is missing and the sign-in is OAuth, it is cause 1. If it is missing with a password or app-password sign-in on the user's own account, the server is not v1.2.4 behaving as above.
+2. `POST` to the session's `apiUrl` with `{"using":["urn:ietf:params:jmap:core","urn:stalwart:jmap"],"methodCalls":[["x:MaskedEmail/query",{"accountId":"<id>"},"0"]]}`. Read the answer:
+   - a list: the server is fine, and mdmail's hiding is the bug;
+   - `forbidden` with "only available in the Enterprise edition": cause 2;
+   - `forbidden` with "You are not authorized to perform this action": a role, app-password or scope permission is missing (mdmail should then show "Not allowed", not hide);
+   - `unknownMethod`: not a Stalwart registry.
+3. For cause 2, with the admin API key: `x:Enterprise/get` (the licence settings, `stalwart/crates/registry/src/schema/structs.rs:3458@v1.2.4`). Then check the running version in the WebUI or the start-up log.
+mdmail's own hint for cause 1 is `oauth::lacks_requested_scope` (src/oauth.rs:148), and in the UI the Password & sign-in page has no account-security rows either.
 
 ### Fix
-- S: when `load_masked` gets the enterprise answer, keep the section and show one line: "Masked addresses need Stalwart Enterprise (a licence) on your server." Distinguish it from plain unsupported (`MErr::enterprise_only()` split out of `unavailable()`); keep hiding for unknownMethod/unknownCapability. (Deliberate divergence from Bulwark, which hides; justified because a desktop user cannot see the server admin console.)
+- S: when `load_masked` gets the Enterprise answer (only from servers older than v1.1.1 without an active licence), keep the section and show one line: "This server needs Stalwart 1.1.1 or later, or an Enterprise licence, for masked addresses." Tell it apart from plain unsupported (split `MErr::enterprise_only()` out of `unavailable()`). Keep hiding for unknownMethod and unknownCapability. (A deliberate divergence from Bulwark, which hides. A desktop user cannot see the server admin console.)
 - S: gate the composer From "Masked addresses" heading/"New masked address…" on the same state (hide or disable with the same reason) instead of `Session::Live`.
 - S: drop catalog.rs:42-43 hits, or route them to the explanation row, when the section is hidden.
-- S: if the session lacks `urn:stalwart:jmap` and the login is OAuth without security/settings scopes, show "Sign in again to manage password and security settings" (needs `scopes_requested` from login_store.rs:264).
+- S (the likely fix for the owner, cause 1): if the session lacks `urn:stalwart:jmap` and the sign-in is OAuth without the security and settings scopes, show "Sign in again to manage password and security settings" (needs `scopes_requested` from login_store.rs:264). Do the same when the token has `security` but not `settings`: masked addresses then answer "Not allowed".
 - S/M: add the masked-domain picker (`emailDomain`, choices from identities' domains) and the `domainNotAllowed` notice to match 1.22.x.
-- If the owner wants the feature itself: it needs a Stalwart Enterprise (trial) licence; no client change can provide it.
+- Server side: nothing is needed on v1.1.1 or later, on any edition. (The first audit's "needs an Enterprise licence" was wrong.)
 
 ## 2. Feature table (everything except mail and admin)
 Status: present = reachable from mdmail's UI; partial; missing; wrong (does something incorrect). Value = for one person on their own Stalwart. B = Bulwark, M = mdmail.
@@ -128,16 +167,22 @@ Status: present = reachable from mdmail's UI; partial; missing; wrong (does some
 
 ### 2b. Account & security, identities, rules, vacation, quota, notifications, import/export, appearance, shortcuts, accessibility, i18n, login
 Capability gating notes:
-- **Security page (M `src/security.rs:487` `rows()` returns `None` when `st.cap` is None).** `st.cap` comes from `management_capability()` (`security.rs:22`), which reads the *account's* `urn:stalwart:jmap` capability. S `crates/jmap/src/api/session.rs:212` always advertises `Capability::Stalwart`, then filters it by OAuth scope (`session.rs:248` maps it to `OAuthScopes::STALWART`).
-  - Password sign-in: always shown.
-  - OAuth sign-in: shown only if the token holds a Stalwart scope. M asks for `urn:stalwart:oauth:scope:security` and `urn:stalwart:oauth:scope:settings` (`oauth.rs:17`). If they are not granted, the whole Security part goes and `explain()` (`security.rs:163`) says to sign in again.
+- **Security page (M `src/security.rs:487` `rows()` returns `None` when `st.cap` is None).** `st.cap` comes from `management_capability()` (`security.rs:22`), which reads the *account's* `urn:stalwart:jmap` capability. S always advertises `Capability::Stalwart` on the user's own account, with no permission check (`stalwart/crates/jmap/src/api/session.rs:223-226@v1.2.4`; shared accounts never get it, `:65-82`). It then filters it by OAuth scope (`session.rs:236, :263@v1.2.4` maps it to `OAuthScopes::STALWART` = security | settings | full, `stalwart/crates/common/src/auth/oauth/scope.rs:65@v1.2.4`).
+  - Password or app-password sign-in: always shown.
+  - OAuth sign-in: shown only if the token holds a Stalwart scope. M asks for `urn:stalwart:oauth:scope:security` and `urn:stalwart:oauth:scope:settings` (`oauth.rs:17`). If neither is granted, the whole Security part goes and `explain()` (`security.rs:163`) says to sign in again. If only `security` is granted, the capability is there, but masked addresses, public keys, account settings and encryption at rest are refused: they need `settings` (`scope.rs:504-519@v1.2.4`).
   - When nothing is left, `app.rs:692` with `settings.rs:902` (`security_or_note`) shows a note. No silent blank.
-- **Password change and two-step sign-in are hidden for OAuth sessions** (`security.rs:491` `if st.password_session`). This matches B's `withoutPassword` (`account-security-settings.tsx:1505`). S still supports both over OAuth with the security scope, so for an OAuth-only user this is a real gap on both sides.
+- **Password change and two-step sign-in are hidden for OAuth sessions** (`security.rs:491` `if st.password_session`). This matches B's `withoutPassword` (`account-security-settings.tsx:1505`). S still supports a password change over OAuth with the security scope (`sysAccountPassword*`, `scope.rs:483-484@v1.2.4`), so for an OAuth-only user this is a real gap on both sides.
 - **API keys** are shown only when the auth info says `api_keys_available` (`security.rs:518`). **Encryption at rest and public keys**: any error in the crypto load sets `crypto_available=false` and hides the section silently, with no message (`security.rs:956-963`).
-- **Stalwart Community (no enterprise licence).** S `crates/jmap/src/registry/mod.rs:24-44` gates only these objects: `MaskedEmail`, `ArchivedItem`, `Metric`, `Trace`.
-  - Everything else in this scope works on Community. User-default permissions are in `crates/common/src/auth/permissions.rs:332-345`: AccountPassword, AppPassword, ApiKey, Passkey, OAuthGrant, AccountSettings, PublicKey, SpamTrainingSample.
-  - Masked addresses: M hides the section (`masked_state`).
-  - Recover deleted items (`x:ArchivedItem`): M has no pre-check. The page shows "Could not load from the server" with S's "only available in the Enterprise edition" text (`server_settings.rs:727-735`, `:859`). It is shown, not hidden. That page is outside this scope.
+- **Enterprise gate (v1.2.4).** S gates only `ArchivedItem`, `Metric` and `Trace` (`stalwart/crates/jmap/src/registry/mod.rs:24-41@v1.2.4`). MaskedEmail left that list in v1.1.1. The owner's server is Enterprise, so all of them are available. Without a valid licence (Community, or an expired licence), those three answer `forbidden`, "only available in the Enterprise edition".
+  - User-default permissions (`stalwart/crates/common/src/auth/permissions.rs:337-357@v1.2.4`):
+    - user, group and admin: MaskedEmail, ArchivedItem, AccountSettings, CalendarSettings, PublicKey, MailRule, BlockedSender, SafeSender, and SpamTrainingSample without Create;
+    - user and admin: AccountPassword, ApiKey, AppPassword, Passkey, OAuthGrant.
+  - Masked addresses: available on any edition since v1.1.1 (section 1).
+  - Recover deleted items (`x:ArchivedItem`): available to the owner (Enterprise). M has no pre-check.
+    - No OAuth scope except `full` carries `sysArchivedItem*` (it is in none of the scope lists, `scope.rs:236-520@v1.2.4`). An mdmail browser sign-in therefore gets `forbidden`, "You are not authorized to perform this action", even on Enterprise. Only password and app-password sessions can use it.
+    - On a server without a licence the text is the Enterprise one.
+    - Either way the page shows "Could not load from the server" with S's text (`server_settings.rs:727-735`, `:859`). It is shown, not hidden. That page is outside this scope.
+    - v1.2.3 also archives deleted calendar events, contacts, files and Sieve scripts (`stalwart/CHANGELOG.md:55@v1.2.4`).
 
 Status values: present, partial, missing, wrong (present but does the wrong thing).
 
@@ -152,8 +197,8 @@ Status values: present, partial, missing, wrong (present but does the wrong thin
 | security | Public keys (S/MIME or PGP) add and delete, choose one for encryption (`:611`) | **present** (`security.rs:545-568`) | med | – |
 | security | "Mail apps" setup: IMAP, SMTP, CalDAV and CardDAV hosts, ports, security, user name (`mail-apps-setup.tsx:12,101-111`, in the Devices section `:1537`) | **missing**. No such rows. The General "mailapp" part is link handling only (`settings.rs:1485-1500`) | med | S |
 | security | Link a phone (pairing QR) (`:939` LinkDeviceSection) | n/a. B hides it in desktop builds (`:1532` `!IS_DESKTOP_BUILD`) | – | – |
-| security | Passkeys (S `sysPasskey`, user default, `permissions.rs:344`) | **missing on both sides.** B's only "Passkey" row is app lock (S-keyless-018) | low | M |
-| security | Authorised apps / OAuth grants, so a user can see and revoke tokens (S `sysOAuthGrant`, `permissions.rs:345`) | **missing on both sides.** Neither client calls `x:OAuthGrant` (grep) | med | S |
+| security | Passkeys (S `sysPasskey`, user default, `stalwart/crates/common/src/auth/permissions.rs:353@v1.2.4`; added in v1.1.0 and numbered after v1.0.0, so a role created earlier gets it only through `STALWART_UPDATE_ROLE_PERMISSIONS`) | **missing on both sides.** B's only "Passkey" row is app lock (S-keyless-018) | low | M |
+| security | Authorised apps / OAuth grants, so a user can see and revoke tokens (S `sysOAuthGrant`, `stalwart/crates/common/src/auth/permissions.rs:354@v1.2.4`; security scope, `scope.rs:500-502@v1.2.4`) | **missing on both sides.** Neither client calls `x:OAuthGrant` (grep) | med | S |
 | security | Active sessions or devices list | missing on both sides. S has nothing beyond OAuthGrant | low | – |
 | security | Spam training samples (S `sysSpamTrainingSample` get/destroy for users) | missing on both sides | low | S |
 | security | Change password or TOTP while signed in with OAuth (S allows it with the security scope) | **missing** (`security.rs:491`). Same in B | med | S |
@@ -170,7 +215,7 @@ Status values: present, partial, missing, wrong (present but does the wrong thin
 | identities | Signature details for org signatures (`signature-details-section.tsx`) | n/a (organisation feature) | – | – |
 | identities | Sub-addressing delimiter and the From helper (`sub-address-helper`) | **present** (`settings.rs:1424-1427`, `identities.rs:417`) | med | – |
 | identities | My other addresses (personal) | **present** (`ui/settings_page.rs:1018`, `other_addresses.rs`) | med | – |
-| identities | Masked addresses | done (skipped as asked; enterprise-only on S) | – | – |
+| identities | Masked addresses | done (skipped as asked). Not Enterprise-only since S v1.1.1 (section 1) | – | – |
 | identities | 1.21.3: a newly added account does not take another account's default sender (#1644) | **present**. Per-login `decode_preferred(…, owner_key)` (`server_settings.rs:205`) | med | – |
 | sieve | Rule editor: several conditions and actions, all/any, header, size, regex, reorder, enable, period (`filter-rule-modal.tsx`) | **present** (`rule_settings.rs:243-304`, `filters_x.rs:12`, `server_settings.rs:873-899`) | high | – |
 | sieve | 1.21.3: rule dialog counts and lists matching mail, then "Apply to" existing (#1691 area) | **partial**. Preview and apply cover the Inbox only (`rule_settings.rs:233-235`, `:434-452`). B scans more widely | med | S |
@@ -180,7 +225,8 @@ Status values: present, partial, missing, wrong (present but does the wrong thin
 | sieve | Reject only when the server advertises it | **present** (`sieve.rs:415` `action_offered`) | low | – |
 | sieve | Quick rules from a message: move sender, domain or list; mark read; tag; block (`quick` menu) | **present** (`ui/window/reader_actions.rs:1021-1050`, `quick_rules.rs:180`) | high | – |
 | sieve | 1.21.3: "Add <sender> to a rule", picking any rule (#1713) | **partial**. M merges automatically into a matching single-condition rule (`quick_rules.rs:178-216`). The user cannot pick a rule | low | S |
-| sieve | 1.22.0: Stalwart 1.2 "managed" vacation script works with filters (#1849) | **present** (`vacation.rs:34-48`) | high | – |
+| sieve | 1.22.0: Stalwart 1.2 "managed" vacation script works with filters (#1849) | **present** (`vacation.rs:34-48`; S's name is `managed`, `stalwart/crates/email/src/sieve/rules/mod.rs:34@v1.2.4`) | high | – |
+| sieve | S v1.2.0 server-side mail rules (`x:MailRule`, compiled with the vacation response into the read-only `managed` script; Outlook and EWS rules land there) and junk lists (`x:BlockedSender`, `x:SafeSender`) (`stalwart/CHANGELOG.md:294-298@v1.2.4`). None in Bulwark 1.22.2 (grep) | **missing on both sides.** Rules made in Outlook or by S's WebUI are invisible in M. The lists are ROADMAP S5. Their permissions (numbered after v1.0.0) need `STALWART_UPDATE_ROLE_PERMISSIONS` on an upgraded server. The OAuth `mail` scope covers them (`scope.rs:337-349@v1.2.4`) | med | S read / M edit |
 | sieve | 1.22.1: S's own rules still run while the auto-reply answers only some senders (#1862) | not verified (`sieve.rs` audience generation) | med | S |
 | vacation | Auto-reply: on/off, audience, dates, subject, text and HTML body (`vacation-settings.tsx`) | **present** (`server_settings.rs:1442-1500`, Settings > Rules & auto-reply `settings.rs:721`) | high | – |
 | vacation | Forward while away, keep in Inbox (`vacation-forward.ts`) | **present** (`server_settings.rs` vacation_rows "Forward while away") | med | – |
@@ -245,15 +291,17 @@ Stalwart-related admin change is in 1.21.3 (`CHANGELOG.md:338`): signing out of 
 admin session too.
 
 So, for domains, accounts, queue, DKIM/DNS, reports, logs, metrics and the rest, the reference is
-**Stalwart's own WebUI and registry** (`stalwart`, `crates/registry/src/schema/structs.rs`),
+**Stalwart's own WebUI and registry** (`stalwart/crates/registry/src/schema/structs.rs@v1.2.4`; below, `structs.rs:N` means that file at v1.2.4),
 which mdmail's Admin already copies (`src/admin.rs:248-249, 270-271` cite the WebUI navigation). In
 the table, the "Bulwark feature" column says "none in Bulwark" and names what the server offers.
 Admin writes (create and edit of accounts, domains, settings, queue retry and so on) were cut on
 purpose (G-080, `docs/FEATURE-CUT.md:25-26`): "changes go through Stalwart's web admin". For those
 rows the status is "missing (cut)" and the value is noted, not argued.
 
-Enterprise gating (`crates/jmap/src/registry/mod.rs:24-43`): only **MaskedEmail, ArchivedItem,
-Metric and Trace** need an Enterprise licence. Everything else below works on the community edition.
+Enterprise gating (`stalwart/crates/jmap/src/registry/mod.rs:24-41@v1.2.4`): only **ArchivedItem,
+Metric and Trace** need an Enterprise licence. MaskedEmail left the list in v1.1.1. The owner's server
+is Enterprise, so everything below is available to them. Without a valid licence (Community, or an
+expired licence), only those three are refused.
 
 ### How mdmail decides the user is an admin (and how Admin can disappear without a word)
 
@@ -265,7 +313,10 @@ Metric and Trace** need an Enterprise licence. Everything else below works on th
   rights. Bulwark instead probes the signed-in credential with `x:Tenant/query` (superuser only) or
   uses an `adminAccounts` list (`app/api/admin/auth/route.ts:35-46, 240-253`;
   `lib/admin/jmap-servers.ts:152-164`). Its own comment notes that since Stalwart 1.0.3 a webmail
-  token carries only data scopes, so the probe fails even for a superuser (#1611). A separate key
+  token carries only data scopes, so the probe fails even for a superuser (#1611). This still holds
+  on v1.2.4: a token without `full` keeps only the permissions its scopes list, and no scope lists
+  `sysTenant*` (`stalwart/crates/common/src/auth/access_token.rs:690-699@v1.2.4`,
+  `stalwart/crates/common/src/auth/oauth/scope.rs:236-520@v1.2.4`). A separate key
   is therefore the sturdier design.
 - **Ways Admin can be hidden with no message:**
   1. **No keystore.** The "Stalwart admin" heading and key row are removed from Settings
@@ -281,12 +332,24 @@ Metric and Trace** need an Enterprise licence. Everything else below works on th
 - **The opposite case.** Any non-empty key shows the tab, even one without admin rights. The pages
   then fail with "This key lacks the permission for that." (HTTP 403) or `NO_PERMISSION` ("You do
   not have permission to do that.") (`src/admin.rs:119-121`, `src/jmap.rs:3633, 3640`).
-- **The Dashboard on a community-edition server (wrong message).** Admin opens on Dashboard →
-  Overview (`src/ui/admin_page.rs:300`, `Nav::Dash(0)`). `x:Metric` is Enterprise-only. Stalwart
-  answers with a `forbidden` *method error* ("only available in the Enterprise edition",
-  `mod.rs:39-42`). mdmail maps only `unknownMethod` to its Enterprise note
-  (`src/dashboard.rs:731`), so a community server shows "You do not have permission to do that.",
-  wrongly blaming the key, on the first page you see. All 11 dashboard pages are affected.
+- **The Dashboard without a valid licence (wrong message; a fallback for the owner).** Admin opens
+  on Dashboard → Overview (`src/ui/admin_page.rs:300`, `Nav::Dash(0)`). `x:Metric` is
+  Enterprise-only.
+  - On the owner's Enterprise server it works. It needs `sysMetricGet` and `sysMetricQuery`, which
+    are in the System Administrator role only (`stalwart/crates/common/src/auth/permissions.rs:376-377@v1.2.4`,
+    the `else` branch), so an API key with a narrower list is refused with "You are not authorized to
+    perform this action". mdmail's "You do not have permission to do that." is right in that case.
+  - Without a valid licence (Community, or an Enterprise licence that has expired), Stalwart answers
+    with a `forbidden` *method error* ("only available in the Enterprise edition",
+    `stalwart/crates/jmap/src/registry/mod.rs:37-40@v1.2.4`). mdmail maps only `unknownMethod` to its
+    Enterprise note (`src/dashboard.rs:731`), so it shows "You do not have permission to do that.",
+    wrongly blaming the key, on the first page you see. All 11 dashboard pages are affected.
+  - Metric ids (ROADMAP S2): of the names in `src/dashboard.rs:473-498`, all are valid v1.2.4
+    `MetricType` names except `sieve.connection-start`. It is `manage-sieve.connection-start`
+    (`stalwart/crates/trc/src/event/enums_impl.rs:7793@v1.2.4`), used at `src/dashboard.rs:478, :535`.
+    The server drops unknown names from the filter without an error
+    (`stalwart/crates/jmap/src/registry/mapping/telemetry.rs:392-407@v1.2.4`), so the ManageSieve
+    connections line on the Network tab is always empty.
 
 Status: present = reachable in mdmail's UI; partial; missing; wrong; n/a = not applicable to a
 desktop client. Value is for a single self-hosting admin.
@@ -296,60 +359,63 @@ desktop client. Value is for a single self-hosting admin.
 | Access / gating | Admin sign-in for a Stalwart superuser via an `x:Tenant/query` probe, plus a listed `adminAccounts` (`app/api/admin/auth/route.ts:240-253`; `_pages/_admin-accounts-section.tsx:37`) | **partial**: a separate admin API key in Settings → Security (`src/settings.rs:1480-1483`); the rail shows only if a key is stored (`src/ui/window/admin_view.rs:55-61`); no probe of what the key can do; hidden with no message when there is no keystore (`src/ui/settings_page.rs:283`) | high | S |
 | Access / gating | Admin session ends with the webmail sign-out (CHANGELOG 1.21.3 `CHANGELOG.md:338`) | **present**: `admin_reset` on session or account change (`src/ui/window/admin_view.rs:78-86`); `clear_saved_key` on sign-out of a login (`src/admin.rs:81-87`) | med | - |
 | Access / gating | Admin key or permission check before showing the tab (`route.ts:240-253`) | **missing**: any key shows the tab, and errors only appear per page (`src/admin.rs:119-121`) | med | S |
-| Dashboard / metrics | none in Bulwark (its dashboard is about Bulwark: `_pages/dashboard.tsx`, `/api/admin/telemetry`); server: `x:Metric`, **Enterprise** (`mod.rs:29`) | **present** on Enterprise: 11 metric pages × 4 ranges (`src/dashboard.rs:473-499, 708-735, 740-744`; side nav `src/ui/admin_page.rs:76-82`) | med | - |
-| Dashboard / metrics | (as above) | **wrong** on community edition: `forbidden` becomes "You do not have permission to do that." instead of the Enterprise note (`src/dashboard.rs:731`, `src/jmap.rs:3640`) | high (it is the landing page) | S |
+| Dashboard / metrics | none in Bulwark (its dashboard is about Bulwark: `_pages/dashboard.tsx`, `/api/admin/telemetry`); server: `x:Metric`, **Enterprise** (`stalwart/crates/jmap/src/registry/mod.rs:27@v1.2.4`) | **present** on Enterprise (the owner's server): 11 metric pages × 4 ranges (`src/dashboard.rs:473-499, 708-735, 740-744`; side nav `src/ui/admin_page.rs:76-82`) | med | - |
+| Dashboard / metrics | (as above) | **wrong** without a valid licence (Community or expired): `forbidden` becomes "You do not have permission to do that." instead of the Enterprise note (`src/dashboard.rs:731`, `src/jmap.rs:3640`). Does not affect the owner while the licence is valid | low for the owner (fallback; it is the landing page if the licence lapses) | S |
+| Dashboard / metrics | metric id | **wrong**: `sieve.connection-start` is not a v1.2.4 metric; it is `manage-sieve.connection-start` (`src/dashboard.rs:478, :535`; `stalwart/crates/trc/src/event/enums_impl.rs:7793@v1.2.4`). The ManageSieve connections line is always empty | low | S |
 | Dashboard / overview counts | none in Bulwark; server: `x:*/query calculateTotal` | **unreachable dead code**: the overview tiles branch (`src/admin.rs:308-317`) has no nav entry (`SECTIONS` `src/admin.rs:435-438`; Nav is only Dash or Sec, `src/ui/admin_page.rs:76-79`). Dashboard Overview adds the account and domain counts instead (`src/dashboard.rs:715-721`) | low | S |
-| Accounts | none in Bulwark; server: `x:Account` User/Group (`structs.rs:12-15, 6834`) | **present (list)**: name@domain, domain, type, quota (`src/admin.rs:205-215`) | high | - |
-| Accounts: quota column | server: `quotas: VecMap<StorageQuota,u64>` (`structs.rs:6852`) | **wrong**: reads `x["quota"]`, which does not exist, so the Quota column is always empty (`src/admin.rs:215`) | med | S |
-| Accounts: detail (aliases, roles, groups, used quota, encryption at rest) | none in Bulwark; server: `aliases`, `roles`, `memberGroupIds`, `encryptionAtRest` (`structs.rs:6842-6866`) | **missing**: rows cannot be opened (`open_action` handles only actions, `src/ui/admin_page.rs:480-482`) | med | M |
+| Accounts | none in Bulwark; server: `x:Account` User/Group/Resource (`structs.rs:12-16, 7736`; Resource accounts for rooms and equipment came in v1.2.0) | **present (list)**: name@domain, domain, type, quota (`src/admin.rs:205-215`) | high | - |
+| Accounts: quota column | server: `quotas: VecMap<StorageQuota,u64>` (`structs.rs:7754`; the disk limit is the `maxDiskQuota` key, `stalwart/crates/registry/src/schema/enums.rs:3536@v1.2.4`) | **wrong** (still true on v1.2.4): reads `x["quota"]`, which does not exist, so the Quota column is always empty (`src/admin.rs:215`). Read `quotas.maxDiskQuota` | med | S |
+| Accounts: detail (aliases, roles, groups, used quota, encryption at rest) | none in Bulwark; server: `aliases`, `roles`, `memberGroupIds`, `encryptionAtRest` (`structs.rs:7744-7768`) | **missing**: rows cannot be opened (`open_action` handles only actions, `src/ui/admin_page.rs:480-482`) | med | M |
 | Accounts: create, edit, delete, reset password | none in Bulwark; server: `x:Account/set` | **missing (cut, G-080)** (`docs/FEATURE-CUT.md:26`) | med (in the WebUI) | L |
-| Aliases / catch-all | none in Bulwark; server: `Account.aliases`, `Domain.catchAllAddress`, `Domain.aliases` (`structs.rs:6853, 2967, 2995`) | **missing** (read and write) | med | S read / M write |
-| Domains | none in Bulwark; server: `x:Domain` (`structs.rs:2965`) | **present (list)**: name and description only (`src/admin.rs:217-221`) | high | - |
-| Domains: DNS records / zone file | none in Bulwark; server: `dnsZoneFile` on `x:Domain/get` by default (`crates/jmap/src/registry/get.rs:408-414`) | **missing**: mdmail already *receives* it (a `get` with no properties, `src/admin.rs:135-143`) but drops it. No view or copy | **high** (setting up and checking DNS is the main single-admin chore) | S |
-| Domains: DKIM / cert / DNS management mode, enable flag, sub-addressing, relaying | none in Bulwark; server: `dkimManagement`, `certificateManagement`, `dnsManagement`, `enable` (`structs.rs:2968-2999`) | **missing** (no detail view) | med | S read |
-| DKIM signatures | none in Bulwark; server: `x:DkimSignature` (`structs.rs:1284`) | **missing** (read and write); only "DKIM key rotation" tasks show (`src/admin.rs:338`) | med | S read |
-| TLS certificates / ACME | none in Bulwark; server: `x:Certificate` with `notValidAfter` and `issuer` (`structs.rs:945-951`), `x:AcmeProvider` (`structs.rs:40`) | **partial**: the "Reload TLS certificates" action (`src/admin.rs:407`) and AcmeRenewal tasks (`src/admin.rs:337`). No certificate list or expiry | **high** (an expired certificate breaks IMAP, SMTP and JMAP) | S |
-| Delivery queue | none in Bulwark; server: `x:QueuedMessage` (`structs.rs:4890`) | **present**: recipients, from, next retry, size (`src/admin.rs:222-228`); count on the nav (`src/ui/admin_page.rs:670`) | high | - |
-| Queue: per-recipient status and last error | server: `recipients{..}.status`, `retryCount`, `expires`, `queueName` (`structs.rs:4915-4929`) | **missing**: only recipient addresses are shown (`src/admin.rs:225`); the *reason* a mail is stuck cannot be seen | **high** | S |
+| Aliases / catch-all | none in Bulwark; server: `Account.aliases`, `Domain.catchAllAddress`, `Domain.aliases` (`structs.rs:7755, 3290, 3268`) | **missing** (read and write) | med | S read / M write |
+| Domains | none in Bulwark; server: `x:Domain` (`structs.rs:3266`) | **present (list)**: name and description only (`src/admin.rs:217-221`) | high | - |
+| Domains: DNS records / zone file | none in Bulwark; server: `dnsZoneFile` on `x:Domain/get` by default (`stalwart/crates/jmap/src/registry/get.rs:425-431@v1.2.4`) | **missing**: mdmail already *receives* it (a `get` with no properties, `src/admin.rs:135-143`) but drops it. No view or copy | **high** (setting up and checking DNS is the main single-admin chore) | S |
+| Domains: DKIM / cert / DNS management mode, enable flag, sub-addressing, relaying | none in Bulwark; server: `dkimManagement`, `certificateManagement`, `dnsManagement`, `enable` (`structs.rs:3269-3294`) | **missing** (no detail view) | med | S read |
+| DKIM signatures | none in Bulwark; server: `x:DkimSignature` (`structs.rs:1586`) | **missing** (read and write); only "DKIM key rotation" tasks show (`src/admin.rs:338`) | med | S read |
+| TLS certificates / ACME | none in Bulwark; server: `x:Certificate` with `notValidAfter` and `issuer` (`structs.rs:1226-1229`), `x:AcmeProvider` (`structs.rs:41`) | **partial**: the "Reload TLS certificates" action (`src/admin.rs:407`) and AcmeRenewal tasks (`src/admin.rs:337`). No certificate list or expiry | **high** (an expired certificate breaks IMAP, SMTP and JMAP) | S |
+| Delivery queue | none in Bulwark; server: `x:QueuedMessage` (`structs.rs:5672`) | **present**: recipients, from, next retry, size (`src/admin.rs:222-228`); count on the nav (`src/ui/admin_page.rs:670`) | high | - |
+| Queue: per-recipient status and last error | server: `recipients{..}.status`, `retryCount`, `expires`, `queueName` (`structs.rs:5683, 5697-5709`) | **missing**: only recipient addresses are shown (`src/admin.rs:225`); the *reason* a mail is stuck cannot be seen | **high** | S |
 | Queue: delete (cancel) | server: `x:QueuedMessage/set destroy` | **present**: press Delete twice (`src/ui/admin_page.rs:458-477`; `src/admin.rs:528-530`) | med | - |
 | Queue: retry now / reschedule | server: `x:QueuedMessage/set` update | **missing (cut, G-080 "queue retry")** | med | S |
 | Queue: pause / resume | server: `x:Action` PauseMtaQueue / ResumeMtaQueue | **present** (`src/admin.rs:415-416`) | med | - |
 | Server actions (reload, caches, update apps) | server: all 11 `x:Action` variants (`registry schema Action`) | **present**: all 11, each confirmed (`src/admin.rs:405-417`; `src/ui/admin_page.rs:480-512`) | med | - |
 | DMARC troubleshooting / spam classify | server: `x:Action` TroubleshootDmarc, ClassifySpam | **present**: forms with a raw message area (`src/admin.rs:441-457`; `src/ui/admin_page.rs:483-489`) | med | - |
-| Logs | none in Bulwark (`_pages/logs.tsx` is Bulwark's own audit log); server: `x:Log` (`structs.rs:3820`) | **present**: newest 200, with time, level, event and details (`src/admin.rs:230-237`) | high | - |
+| Logs | none in Bulwark (`_pages/logs.tsx` is Bulwark's own audit log); server: `x:Log` (`structs.rs:4179`) | **present**: newest 200, with time, level, event and details (`src/admin.rs:230-237`) | high | - |
 | Logs: filter by level or event, search, more than 200 | server: `x:Log/query` filters | **missing**: a fixed 200, no filter (`src/admin.rs:231`) | med | S |
-| Tracing (per-message trace) | none in Bulwark; server: `x:Trace`, **Enterprise** (`mod.rs:30`) | **missing** | low (Enterprise) | M |
-| DMARC reports received | none in Bulwark; server: `x:DmarcExternalReport` (`structs.rs:1311`) | **present (list)**: reporter, received, period, expires (`src/admin.rs:239-247`) | med | - |
+| Tracing (per-message trace) | none in Bulwark; server: `x:Trace`, **Enterprise** (`stalwart/crates/jmap/src/registry/mod.rs:27@v1.2.4`) | **missing** | low–med (available on the owner's Enterprise server) | M |
+| DMARC reports received | none in Bulwark; server: `x:DmarcExternalReport` (`structs.rs:1613`) | **present (list)**: reporter, received, period, expires (`src/admin.rs:239-247`) | med | - |
 | DMARC report detail (records: source IPs, pass or fail) | server: `report` body | **missing**: rows cannot be opened (`src/ui/admin_page.rs:480-482`); the list alone tells little | med | M |
-| TLS-RPT reports received | none in Bulwark; server: `x:TlsExternalReport` (`structs.rs:6491`) | **missing** | med | S |
-| ARF (abuse) reports received | server: `x:ArfExternalReport` (`structs.rs:467`) | **missing** | low | S |
-| Outgoing DMARC/TLS reports | server: `x:DmarcInternalReport`, `x:TlsInternalReport` (`structs.rs:1331, 6532`) | **missing** (only the report-building tasks show, `src/admin.rs:330-331, 342-343`) | low | S |
+| TLS-RPT reports received | none in Bulwark; server: `x:TlsExternalReport` (`structs.rs:7376`) | **missing** | med | S |
+| ARF (abuse) reports received | server: `x:ArfExternalReport` (`structs.rs:595`) | **missing** | low | S |
+| Outgoing DMARC/TLS reports | server: `x:DmarcInternalReport`, `x:TlsInternalReport` (`structs.rs:1633, 7417`) | **missing** (only the report-building tasks show, `src/admin.rs:330-331, 342-343`) | low | S |
 | Tasks (scheduled, failed, index queue) | none in Bulwark; server: `x:Task`, `x:IndexQueueStatus` | **present** (`src/admin.rs:185, 250-269`) | med | - |
 | Cluster nodes and roles | none in Bulwark; server: `x:ClusterNode`, `x:ClusterRole`, `x:Coordinator` | **present** (`src/admin.rs:270-300`) | low (single node) | - |
-| Blocked IPs (fail2ban-style bans) | none in Bulwark; server: `x:BlockedIp` with reason and expiry (`structs.rs:751-756`), `x:AllowedIp` (`structs.rs:304`) | **partial**: only the "Reload blocked IPs" action (`src/admin.rs:409`). No list, no unblock (that would be a write) | **high** (locking yourself out is the common self-host incident) | S read / S unblock |
-| Spam filter settings and rules | none in Bulwark; server: `x:SpamSettings`, `x:SpamRule`, `x:SpamDnsbl*` (`structs.rs:5929`) | **missing (cut, settings editor)** | low | L |
-| Spam training samples | server: `x:SpamTrainingSample` (`structs.rs:5982`) | **missing (cut, G-080 "spam training")** | low | M |
+| Blocked IPs (fail2ban-style bans) | none in Bulwark; server: `x:BlockedIp` with reason and expiry (`structs.rs:914-920`), `x:AllowedIp` (`structs.rs:433`) | **partial**: only the "Reload blocked IPs" action (`src/admin.rs:409`). No list, no unblock (that would be a write) | **high** (locking yourself out is the common self-host incident) | S read / S unblock |
+| Spam filter settings and rules | none in Bulwark; server: `x:SpamSettings`, `x:SpamRule`, `x:SpamDnsbl*` (`structs.rs:6766, 6684, 6561`) | **missing (cut, settings editor)** | low | L |
+| Spam training samples | server: `x:SpamTrainingSample` (`structs.rs:6827`) | **missing (cut, G-080 "spam training")** | low | M |
 | Server settings editor (listeners, MTA stages, stores, ...) | none in Bulwark; server: about 80 singleton or config `x:` types | **missing (cut)** | low (done in the WebUI) | L |
-| Roles and permissions | none in Bulwark; server: `x:Role` (`structs.rs:5065`) | **missing**; only cluster roles are shown | low | S |
-| Groups / mailing lists | server: `GroupAccount`, `x:MailingList` (`structs.rs:3302, 3854`) | Groups **present** as rows in Accounts (type "Group", `src/admin.rs:215`); lists **missing**. Mostly team features (archived scope) | low | - |
-| OAuth clients | Bulwark registers its own clients in Stalwart (`app/api/admin/oauth/setup/route.ts:307-320, 500-569`) | **n/a**: mdmail registers a client dynamically on each sign-in (`src/oauth.rs:160-176`); no OAuth client list for the admin (`x:OAuthClient`, `structs.rs:4572`) | low | S |
+| Roles and permissions | none in Bulwark; server: `x:Role` (`structs.rs:5894`) | **missing**; only cluster roles are shown | low | S |
+| Groups / mailing lists | server: `GroupAccount`, `x:MailingList` (`structs.rs:3653, 4402`) | Groups **present** as rows in Accounts (type "Group", `src/admin.rs:215`); lists **missing**. Mostly team features (archived scope) | low | - |
+| OAuth clients | Bulwark registers its own clients in Stalwart (`app/api/admin/oauth/setup/route.ts:307-320, 500-569`) | **n/a**: mdmail registers a client dynamically on each sign-in (`src/oauth.rs:160-176`); no OAuth client list for the admin (`x:OAuthClient`, `structs.rs:5325`) | low | S |
 | API keys / app passwords (own account) | `stores/account-security-store.ts:435-455, 807-821` | **present**: Settings → Security, "API keys" and "App passwords" (`src/security.rs:66-85`; `src/ui/settings_page.rs:3327`). Not linked to the admin key field, so there is no "create a key and use it for Admin" path | med | S |
-| Licence / Enterprise status | none in Bulwark; server: `x:Enterprise` singleton (`structs.rs:3167`) | **missing**: would also explain the empty dashboard | med | S |
+| Licence / Enterprise status | none in Bulwark; server: `x:Enterprise` singleton (`structs.rs:3458`, needs `sysEnterpriseGet`) | **missing**: would show the licence and its expiry, and explain the dashboard if the licence lapses | med | S |
 | Version / update of the server's web apps | Bulwark `version` page is about Bulwark (`_pages/version.tsx`); server: `x:Action UpdateApps` | **present** as an action (`src/admin.rs:410`); the server version is not shown | low | S |
 | Link to Stalwart web admin (where every write goes, per FEATURE-CUT) | n/a | **missing**: no "Open web admin" link anywhere (searched for "web admin", "webadmin" and "/admin": none in the UI) | **high** (the documented fallback for every cut write) | S |
-| Deleted item recovery | `lib/recovery/archived-items.ts` (`x:ArchivedItem`, **Enterprise**) | out of scope (org recovery, archived team features) | low | - |
+| Deleted item recovery | `lib/recovery/archived-items.ts` (`x:ArchivedItem`, **Enterprise**, available to the owner) | out of scope here: the admin-wide (org) recovery is an archived team feature. The user's own Recover deleted items page is in Settings (section 2b) | low | - |
 | Bulwark-deployment admin: branding, policy, org-*, plugins, themes, marketplace, telemetry, monitoring, audit logs, JMAP servers (`page.tsx:51-73`) | Bulwark only | **n/a** to a desktop client (plugins cut; org features archived) | - | - |
 
 Top admin gaps:
 1. **Show each domain's DNS records (`dnsZoneFile`).** It is already in the `x:Domain/get` answer
-   mdmail fetches (`get.rs:408-414`, `src/admin.rs:217-221`). A read-only detail view with Copy. S.
+   mdmail fetches (`stalwart/crates/jmap/src/registry/get.rs:425-431@v1.2.4`, `src/admin.rs:217-221`). A read-only detail view with Copy. S.
 2. **Show why a queued message is stuck**: per-recipient status, last error, retry count and expiry
-   (`structs.rs:4915-4929`) in the Queue table or a detail view (`src/admin.rs:222-228`). S.
-3. **Fix the community-edition dashboard**: map `forbidden` with the Enterprise text to the
+   (`structs.rs:5697-5709`) in the Queue table or a detail view (`src/admin.rs:222-228`). S.
+3. **Dashboard fallback and metric id**: map `forbidden` with the Enterprise text to the
    Enterprise note (`src/dashboard.rs:731`), or open Admin on Domains or Queue when `x:Metric` is
-   refused. Today the landing page wrongly says the key lacks permission. S.
+   refused. This only matters if the owner's licence lapses: on their Enterprise server the
+   dashboard works. Also rename `sieve.connection-start` to `manage-sieve.connection-start`
+   (`src/dashboard.rs:478, :535`). S.
 4. **Certificates and blocked IPs as read-only lists**: `x:Certificate` with its expiry date
-   (`structs.rs:945-951`) and `x:BlockedIp` with reason and expiry (`structs.rs:751-756`). Unblock
+   (`structs.rs:1226-1229`) and `x:BlockedIp` with reason and expiry (`structs.rs:914-920`). Unblock
    is the one write worth reconsidering. S each.
 5. **An "Open Stalwart web admin" link, and an admin key that explains itself**: a link in Admin
    (every write is sent there by FEATURE-CUT, but there is no link). Check the key on entry (one
@@ -365,12 +431,12 @@ DMARC and TLS report detail and the TLS-RPT list, S–M; log filters, S.
 | # | Gap | Why it ranks here | Size |
 |---|-----|-------------------|------|
 | 1 | **Sieve "Delivered-to" condition**: a Bulwark-written rule shows as From and is rewritten to `header :contains "X-Unknown"` on any mdmail save (src/sieve.rs:330-335, src/filters_x.rs:12, src/rule_settings.rs:247) | Wrong: silently breaks existing rules when both clients are used | S |
-| 2 | **Masked addresses explanation**: say "needs Stalwart Enterprise" instead of hiding; gate the composer's "New masked address…" and the search hits the same way; add the 1.22.0 domain picker (section 1) | The owner's report; looks broken today | S |
+| 2 | **Masked addresses**: find the cause on the owner's server (section 1; most likely an OAuth session without the Stalwart scopes). Never hide silently: say "sign in again" when the scopes are missing. Gate the composer's "New masked address…" and the search hits the same way. Add the 1.22.0 domain picker (section 1) | The owner's report; looks broken today | S |
 | 3 | **Answering invitations you receive** (Accept/Maybe/Decline drawn at src/ui/calendar_page.rs:3040, no-op at src/ui/window/calendar_view.rs:793) | A single user still gets invites; buttons that do nothing are worse than none. Archived group D, flagged as a clear single-user miss | M |
 | 4 | **Server-rules region** (Bulwark 1.22.0 `lib/sieve/server-rules.ts`): M only knows "External rules" (src/sieve.rs:10), moves the block after user rules and vacation | Reorders server-managed rules on save | S |
 | 5 | **TOTP setup QR code** (src/security.rs:500-503 shows only secret and link) | Setting up 2FA from a desktop app needs the phone to scan | S |
 | 6 | **Event editor fields from 1.21.3-1.22.1**: status (tentative/cancelled), meeting link, overlap warning, default length, half-hour click | Everyday calendar use | S each |
-| 7 | **Admin: community-edition dashboard says "You do not have permission"** (src/dashboard.rs:731 only matches unknownMethod; server answers forbidden + Enterprise text) and **Quota column always empty** (`quota` vs `quotas`, src/admin.rs:215) | Wrong on the first Admin page and in Accounts on the owner's likely Community server | S |
+| 7 | **Admin: Quota column always empty** (`quota` vs `quotas.maxDiskQuota`, src/admin.rs:215) and **ManageSieve metric id** (`sieve.connection-start`, src/dashboard.rs:478). Fallback only: without a valid licence the dashboard says "You do not have permission" (src/dashboard.rs:731 only matches unknownMethod; the server answers forbidden with the Enterprise text) | Wrong in Accounts on any server. The dashboard message does not affect the owner's Enterprise server while the licence is valid | S |
 | 8 | **Contact categories**: no assign/rename/delete; Settings "Categories" is an empty heading (src/contacts.rs:710,717 no caller) | Visible empty section | S |
 | 9 | **Whole-account mail backup**: `mailexport::export_account` (src/mailexport.rs:417) has no entry point | Code exists; cheap; backup matters for a self-hoster | S |
 | 10 | **Admin: domain DNS records and queue failure details** (dnsZoneFile already fetched; per-recipient status/last error) | What a self-hosting admin actually looks up | S |
@@ -384,7 +450,7 @@ Not ranked but noted: local/home-network ICS feeds always refused (B 1.22.1 has 
 
 ## 4. parity.csv rows marked done that are actually missing, unreachable or wrong
 
-Masked addresses: **G-026** (identities, done) is reachable only on a licensed Stalwart Enterprise or Inbuxa server; on Community it is hidden with no explanation, while the composer From menu still offers "New masked address…" and settings search still lists it (section 1). Keep as done but add a row for the explanation and for the 1.22.0 domain picker.
+Masked addresses: **G-026** (identities, done) is reachable on Stalwart v1.1.1 or later (any edition) and on Inbuxa. It is hidden with no explanation when the session has no `urn:stalwart:jmap`, which on v1.2.4 means an OAuth sign-in without the Stalwart scopes. Before v1.1.1 it was also hidden on a server without a licence. Meanwhile the composer From menu still offers "New masked address…" and settings search still lists it (section 1). Keep as done, but add a row for the explanation and one for the 1.22.0 domain picker.
 
 ### Calendar, contacts, files
 - **G-107** (contacts, done) claims "... duplicates and merge, directory": the directory was deleted (docs/ARCHIVE.md group R, N-002 cut). Row text is wrong; split or reword.
@@ -414,7 +480,7 @@ cut"). No row is marked `done` for anything admin-related. Two things in that fi
 - **No row tracks the admin views that were kept**: dashboard, Accounts, Domains, Queue, Logs,
   DMARC, Tasks, Cluster, Actions. G-080's note says "the read-only views and the Actions tab stay",
   but none of them has its own row. So the wrong Quota column (`src/admin.rs:215`) and the wrong
-  community-edition dashboard message (`src/dashboard.rs:731`) have no row that could catch them.
+  no-licence dashboard message (`src/dashboard.rs:731`) have no row that could catch them.
 - **GAPS.md** mentions admin only as "admin writes" in the cut list (`GAPS.md:87`). Nothing in it is
   stale for admin. **ROADMAP S2** (`ROADMAP.md:54`, check the metric ids against 1.2.x) is still
-  open. Spot check: `queue.message-queued` exists in `stalwart/crates/trc/src/event/enums_impl.rs:420`.
+  open. Checked against v1.2.4 (`MetricType::parse`, `stalwart/crates/trc/src/event/enums_impl.rs:7597@v1.2.4`; e.g. `queue.message-queued` at :7843). Every id in `src/dashboard.rs:473-498` exists except `sieve.connection-start`, which should be `manage-sieve.connection-start` (:7793). With that fixed, S2 can close.

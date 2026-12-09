@@ -8,7 +8,7 @@ Statuses below were checked in code on both sides. `spec/parity.csv` was only th
 
 **Admin (correction from the coordinator):** Bulwark's admin area configures the webmail deployment: branding, policy and plugins (`components/admin/org/sections/*`). It has no Stalwart mail-server admin (queue, spam training). mdmail's Admin area goes further than Bulwark here:
 - queued messages, DMARC reports and the "Classify a message" spam action: `src/admin.rs:223`, `:301`, `:412`.
-- Report spam / Not spam set `$junk` / `$notjunk`, which trains Stalwart: `src/mail.rs:2751`, `src/jmap.rs:1786`.
+- Report spam / Not spam set `$junk` / `$notjunk`, which trains Stalwart: `src/mail.rs:2751`, `src/jmap.rs:1786`. (Checked against Stalwart v1.2.4: adding `$junk` or `$notjunk` with `Email/set`, or removing `$junk`, trains the classifier, `stalwart/crates/jmap/src/email/set.rs:1458-1480@v1.2.4`.)
 
 Bulwark's mail-related org sections (retention, signature, templates, external-mail, team-mailboxes) are organisation or team policy. They are out of scope.
 

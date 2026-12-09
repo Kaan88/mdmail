@@ -18,19 +18,42 @@ table in wave 1.
 
 Not an Enterprise gate: Stalwart dropped MaskedEmail from its Enterprise-only objects in v1.1.1
 (2026-11-16), and the owner's server is Enterprise anyway. (The first audit read a source checkout
-from 2026-11-10 and got this wrong.)
+from 2026-11-10 and got this wrong. All Stalwart claims were re-checked against v1.2.4; see the top
+of audit-other.md.)
 
 mdmail detects them exactly as Bulwark does: the section shows only when the session lists
 `urn:stalwart:jmap` (or the Inbuxa capability) in the account's `accountCapabilities`
-(`src/masked.rs:52`, `src/server_settings.rs:531`); without it the section is hidden with no word.
-Most likely cause: a browser (OAuth) sign-in whose token lacks Stalwart's scopes, so the session
-leaves `urn:stalwart:jmap` out. To confirm (read-only): read the session's `accountCapabilities` for
-the account, and compare a fresh browser sign-in (0.9.0 asks for the scopes) with an app-password
-sign-in.
+(`src/masked.rs:52`, `src/server_settings.rs:531`). Without it the section is hidden with no word.
+
+On v1.2.4, `urn:stalwart:jmap` needs no permission or role:
+- password and app-password sessions always get it on the user's own account;
+- OAuth sessions get it only with the security, settings or full scope
+  (`stalwart/crates/jmap/src/api/session.rs:223-236@v1.2.4`).
+
+`x:MaskedEmail/query` then needs `sysMaskedEmailQuery`. That permission is in the default user role,
+and under OAuth only the `settings` scope grants it. A missing permission answers `forbidden`, and
+mdmail then *shows* the section with "Not allowed", so it cannot explain a hidden section.
+`STALWART_UPDATE_ROLE_PERMISSIONS` never touches these permissions: they predate v1.0.0.
+
+Causes, most likely first:
+1. A browser (OAuth) sign-in whose token lacks the Stalwart scopes: an old session, a sign-in that
+   fell back to "without them", or an external SSO provider. Account security would be missing too.
+2. The server does not actually run v1.1.1 or later code and has no active licence. Account security
+   would still show.
+3. The account is not the user's own.
+
+To confirm (read-only), with the same credential:
+- read `accounts.<id>.accountCapabilities` in `/.well-known/jmap`;
+- send one `x:MaskedEmail/query`. A list means the hiding is mdmail's; "Enterprise edition" means
+  cause 2; "You are not authorized" means a permission;
+- compare a fresh browser sign-in (0.9.0 asks for the scopes) with an app-password sign-in.
+
+Detail in audit-other.md section 1.
 
 Fix (S), whatever the cause: never hide silently. Say why the section is missing (no capability,
 sign in again to allow it, refused by the server), gate the composer's "New masked address…" and the
-search hits the same way, and add Bulwark 1.22.0's domain picker (#1703).
+search hits the same way, and add Bulwark 1.22.0's domain picker (#1703; v1.2.4 accepts
+`emailDomain`).
 
 ## Wave 1: things that are wrong today (S each)
 
@@ -41,10 +64,16 @@ search hits the same way, and add Bulwark 1.22.0's domain picker (#1703).
 3. **Invitation buttons do nothing.** Accept, Maybe and Decline are drawn
    (`src/ui/calendar_page.rs:3040`) and are a no-op (`src/ui/window/calendar_view.rs:793`). Hide
    them now; answering invitations is wave 2.
-4. **Admin on Stalwart Community**: the dashboard says "You do not have permission"
-   (`src/dashboard.rs:731` only knows `unknownMethod`), and the Accounts Quota column is always empty
-   (`src/admin.rs:215`). Admin also disappears without a word when no API key is stored for that
-   server.
+4. **Admin**:
+   - the Accounts Quota column is always empty (`src/admin.rs:215` reads `quota`; v1.2.4 has
+     `quotas.maxDiskQuota`);
+   - the ManageSieve metric id is wrong (`sieve.connection-start` should be
+     `manage-sieve.connection-start`, `src/dashboard.rs:478, :535`; this closes ROADMAP S2);
+   - Admin disappears without a word when no API key is stored for that server.
+
+   The dashboard's "You do not have permission" without a valid licence (`src/dashboard.rs:731` only
+   knows `unknownMethod`) does not affect the owner's Enterprise server. It moves to wave 3 as a
+   fallback.
 5. **Masked addresses**: find the cause on the owner's server, then the fix above.
 6. **Contact categories** Settings section is an empty heading (`src/contacts.rs:710,717` have no
    caller). Wire it or drop the heading.
@@ -62,6 +91,7 @@ search hits the same way, and add Bulwark 1.22.0's domain picker (#1703).
 | Saved searches (1.22.2) | M | audit-mail |
 | Whole-account mail backup (`mailexport::export_account`, no entry point) | S | audit-other |
 | Mail-apps setup panel (IMAP/SMTP/DAV hosts and ports next to App passwords) | S | audit-other |
+| Stalwart 1.2 server-side mail rules (`x:MailRule`, where Outlook and WebUI rules live) shown read-only next to Filters; junk lists are ROADMAP S5 | S | audit-other, ROADMAP S5 |
 
 ## Wave 3: small everyday gaps (S each)
 
@@ -72,8 +102,8 @@ unsubscribed folders; search filters and syntax (to, subject, before, `body:`, s
 composer shortcuts (Ctrl+S, Ctrl+Shift+Enter, Ctrl+K, `n`); create event from a message; event
 editor fields from 1.21.3 to 1.22.1 (status, meeting link, overlap warning, default length);
 export event as .ics and Files copy/paste/duplicate (code exists, no UI); reply-only addresses;
-Admin domain DNS records and queue failure details; OS high contrast and reduced motion on Linux
-and macOS.
+Admin domain DNS records and queue failure details; the Admin dashboard's message when the server
+has no valid licence (fallback); OS high contrast and reduced motion on Linux and macOS.
 
 ## Settings reorganisation
 
@@ -119,7 +149,8 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
 8. Reading › Downloads (S).
 9. Notifications in Bulwark's order (S).
 10. Accessibility homes, as Bulwark (M).
-11. Capability gating (M).
+11. Capability gating (M). Recover deleted items also needs a password or app-password session: no
+    OAuth scope except `full` (which mdmail never asks for) allows `x:ArchivedItem` on v1.2.4.
 12. Bulwark's search matcher (M).
 13. Admin layout (M, can run any time after lane 1).
 14. Clean-up and CHANGELOG (S).

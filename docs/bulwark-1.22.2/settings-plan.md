@@ -34,7 +34,7 @@ Scope: one person on their own Stalwart accounts. The team and organisation feat
 | 14 | mail | `organize` | Folders & tags ("Folders" when custom keywords are off) | always |
 | 15 | mail | `filters` | Filters | `supportsSieve()` |
 | 16 | mail | `vacation` | Out of office | `supportsVacationResponse()` |
-| 17 | mail | `recovery` | Recover deleted items | server answers the recovery probe (Enterprise) |
+| 17 | mail | `recovery` | Recover deleted items | server answers the recovery probe (`x:ArchivedItem` is Enterprise-only, still so in Stalwart v1.2.4, `stalwart/crates/jmap/src/registry/mod.rs:27@v1.2.4`; the owner's server is Enterprise) |
 | 18 | apps | `calendar` | Calendar | `supportsCalendars()` and feature on |
 | 19 | apps | `contacts` | Contacts | feature on |
 | 20 | apps | `files` | Files | `supportsFiles()` |
@@ -391,7 +391,7 @@ Nav headings: drop "Accounts / App / Maintenance". Only **Mail** and **Apps** ge
 | # | Group | id (new) | Label | Sections, in order | Gate (hide the nav row; search still finds it and explains why) |
 |---|---|---|---|---|---|
 | 1 | top | `account` | Account | Account (values, storage) · Email addresses (Your addresses editor, My other addresses, Sub-addressing) · Signed-in accounts (+ Recover drafts) · Multiple accounts (Unified mailbox, Across all accounts, Tell accounts apart, All mail view) | always |
-| 2 | top | `security` | Password & sign-in | Account security (Change password, Two-step sign-in, App passwords, API keys) · Encryption (Encryption at rest, Public keys) · Masked addresses (+ Create) · Stalwart admin (Admin API key) | Stalwart management capability. Otherwise the page shows its "not available" note and its nav row is hidden |
+| 2 | top | `security` | Password & sign-in | Account security (Change password, Two-step sign-in, App passwords, API keys) · Encryption (Encryption at rest, Public keys) · Masked addresses (+ Create) · Stalwart admin (Admin API key) | Stalwart management capability. Otherwise the page shows its "not available" note and its nav row is hidden. On Stalwart v1.2.4 the capability is missing only for an OAuth session without the security, settings or full scope (`stalwart/crates/jmap/src/api/session.rs:223-236@v1.2.4`), so the note should say "sign in again". Masked addresses, public keys and encryption at rest also need the `settings` scope (`stalwart/crates/common/src/auth/oauth/scope.rs:504-519@v1.2.4`). The Stalwart admin key is a local credential and must not be hidden with the rest |
 | 3 | top | `privacy` | Privacy & security | Images & external content (Remote content, Trusted senders, Sync with address book) · Read receipts (Ask for a read receipt, Respond to read-receipt requests) · Sender pictures (Show sender logos, Gravatar photos, Refresh, in Spam) | always |
 | 4 | top | `notifications` | Notifications | Do not disturb · New mail · Calendar notifications · Sound · On this computer (Show system notifications, Show the message in notifications) · Unread badge (in New mail, as Bulwark) | always |
 | 5 | top | `general` | General | Language, region & time → kept as "Dates & times" (date format, region, time format, first day) | always |
@@ -404,7 +404,7 @@ Nav headings: drop "Accounts / App / Maintenance". Only **Mail** and **Apps** ge
 | 12 | Mail | `organize` | Folders & tags | Your folders · Standard folder roles · Email tags | always |
 | 13 | Mail | `filters` | Filters | Email filters (list, editor) · Script (raw Sieve) | Sieve capability |
 | 14 | Mail | `vacation` | Out of office | Out of office · Message · Forward while away · Template preview | VacationResponse capability, or a Sieve vacation script |
-| 15 | Mail | `recovery` | Recover deleted items | the list | the server supports recovery (what `recover` probes today) |
+| 15 | Mail | `recovery` | Recover deleted items | the list | the server supports recovery (what `recover` probes today). On v1.2.4 that needs a valid Enterprise licence, and a password or app-password session: no OAuth scope except `full` allows `sysArchivedItem*` (`stalwart/crates/common/src/auth/oauth/scope.rs:236-520@v1.2.4`), and mdmail never asks for `full` |
 | 16 | Apps | `calendar` | Calendar | Calendar settings (Views, Working days, Birthdays & tasks) · Calendar management (Calendars) | calendars capability |
 | 17 | Apps | `contacts` | Contacts | Contact list (group, sort, import, export) · Address books | contacts capability |
 | 18 | Apps | `files` | Files | Display · Icons · Behaviour (Show hidden files) | Files capability |
@@ -549,7 +549,7 @@ Flagged only, not designed. Items marked cut or archived are noted as such.
 
 - **Account**: one account-level "Your name" (mdmail has it per identity); Account archive.
 - **Password & sign-in**:
-  - Other apps and devices (Stalwart sessions/devices)
+  - Other apps and devices (Stalwart sessions/devices; the server side is `x:OAuthGrant`, user default and the security scope in v1.2.4)
   - "Use your mail in other apps" (IMAP/SMTP/CalDAV/CardDAV setup details); a cheap S lane
   - Link the mobile app (N/A)
 - **Privacy & security**: Request delivery notifications by default (DSN); App lock (cut); usage info and crash reports (N/A).
