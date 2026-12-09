@@ -705,6 +705,15 @@ impl Editor {
         self.sel = Sel::caret(p);
     }
 
+    /// A template's blocks at the caret, whole (see `Doc::insert_whole`); one undo step.
+    pub fn insert_template_blocks(&mut self, blocks: Vec<Block>) {
+        if blocks.is_empty() { return; }
+        self.checkpoint(EditKind::Other);
+        self.delete_selection();
+        let p = self.doc.insert_whole(self.sel.focus, blocks);
+        self.sel = Sel::caret(p);
+    }
+
     pub fn insert_image(&mut self, img: ImageData) {
         self.checkpoint(EditKind::Other);
         self.delete_selection();

@@ -422,6 +422,32 @@ impl Doc {
         Pos::new(p.b + 1, 0)
     }
 
+    /// Insert whole blocks at `p` (templates): none merges into the text around the caret. An
+    /// empty block is replaced; at the start or end of a block the blocks go before or after it;
+    /// inside one it is split. Returns the caret after the inserted blocks.
+    pub fn insert_whole(&mut self, p: Pos, mut frag: Vec<Block>) -> Pos {
+        let p = self.clamp(p);
+        if frag.is_empty() { return p; }
+        if self.blocks[p.b].kind.is_cell() { return self.insert_blocks(p, frag); }
+        let tables_base = self.blocks.iter().filter_map(|b| b.kind.table()).max().map(|t| t + 1).unwrap_or(0);
+        for b in &mut frag {
+            if let Kind::Cell { table, .. } = &mut b.kind { *table += tables_base; }
+        }
+        let n = frag.len();
+        let blk = &self.blocks[p.b];
+        let at = if blk.is_empty() && !blk.kind.is_atomic() && !blk.signature {
+            self.blocks.remove(p.b);
+            p.b
+        } else if blk.kind.is_atomic() || p.o >= blk.len() { p.b + 1 }
+        else if p.o == 0 { p.b }
+        else { self.split(p).b };
+        self.blocks.splice(at..at, frag);
+        let last = at + n - 1;
+        let end = if self.blocks[last].kind.is_atomic() || self.blocks[last].kind.is_cell() { Pos::new(last + 1, 0) } else { Pos::new(last, self.blocks[last].len()) };
+        self.fix();
+        self.clamp(end)
+    }
+
     /// Insert whole blocks at `p`, splitting the block there (paste, templates, signatures).
     pub fn insert_blocks(&mut self, p: Pos, mut frag: Vec<Block>) -> Pos {
         let p = self.clamp(p);

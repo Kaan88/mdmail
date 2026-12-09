@@ -161,6 +161,8 @@ pub struct CompState {
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
     template_request: u64,
+    /// Template images being uploaded (their cids), so a retry does not start a second upload.
+    template_uploads: Vec<String>,
     /// The identities were asked for with this reply; kept until they arrive (a send before
     /// then asks again instead of letting the server pick the sender).
     pub ids_pending: Option<compose::ReplyFrom>,
@@ -1396,9 +1398,9 @@ impl Shell {
             }
             DialogAction::Insert(template, values) => {
                 k.dialog = None;
-                let content = crate::tplflow::render(&template, &values, true);
-                let fields = crate::tplflow::applied(&template, &content, k.input(Fld::Subject).trim().is_empty());
-                k.body_dirty |= k.insert_body_text(&content.body);
+                let subject_empty = k.input(Fld::Subject).trim().is_empty();
+                let content = k.insert_template_body(&template, &values);
+                let fields = crate::tplflow::applied(&template, &content, subject_empty);
                 k.track_quote();
                 k.note.clear();
                 if let Some(subject) = fields.subject { k.set_text(Fld::Subject, &subject); }
@@ -1413,16 +1415,62 @@ impl Shell {
                     self.compose_from(cx, index);
                 }
                 self.focus.focus(Fid::Comp(CPart::Body));
+                self.upload_template_images(cx);
             }
             DialogAction::Save(name) if name.is_empty() => k.dialog = Some(Dialog::save(k.input(Fld::Subject))),
             DialogAction::Save(name) => self.save_composer_template(cx, &name),
         }
     }
 
+    /// The images a template brought in are uploaded (into the draft's account) so they go out as
+    /// inline parts (Bulwark embedTemplateImages); the send waits for them. A result for a
+    /// composer that is no longer the open one is dropped: the image stays pending and is
+    /// uploaded again when that draft comes back (`resume`) or on the next send. One that fails
+    /// is taken out of the draft, with a note.
+    pub(super) fn upload_template_images(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(gen) = self.composer.as_ref().map(|k| k.gen) else { return };
+        let pending: Vec<_> = crate::rte::pending_inline_images().into_iter()
+            .filter(|(cid, ..)| !self.comp.template_uploads.contains(cid)).collect();
+        if pending.is_empty() { return; }
+        match &self.session {
+            Session::Live { client } => {
+                let (c, account) = (client.clone(), compose::draft_account());
+                for (cid, bytes, mime) in pending {
+                    self.comp.template_uploads.push(cid.clone());
+                    let (c, guard) = (c.in_account(account.as_deref()), client.clone());
+                    std::thread::spawn(move || {
+                        let result = c.upload(bytes, &mime).map(|(blob, _)| blob);
+                        post::hop(move |sh, cx| {
+                            sh.comp.template_uploads.retain(|id| *id != cid);
+                            if !sh.is_live(&guard) { return; }
+                            if sh.composer.as_ref().map(|k| k.gen) != Some(gen) { return; }
+                            match result {
+                                Ok(blob) => crate::rte::set_image_blob(&cid, &blob),
+                                Err(error) => {
+                                    crate::rte::remove_inline_image(&cid);
+                                    if let Some(k) = sh.composer.as_mut() {
+                                        k.reload_body();
+                                        k.note = format!("A template image could not be uploaded and was left out: {error}");
+                                        k.note_error = true;
+                                    }
+                                }
+                            }
+                            if let Some(k) = sh.composer.as_mut() { k.body_dirty = true; }
+                            cx.request_redraw_all();
+                        });
+                    });
+                }
+            }
+            Session::Demo { .. } => for (cid, ..) in pending { crate::rte::set_image_blob(&cid, "demo-blob"); },
+            _ => {}
+        }
+        cx.request_redraw_all();
+    }
+
     fn save_composer_template(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
-        let (fields, dropped) = crate::tplflow::draft_fields(true, k.input(Fld::Subject), name);
+        let (fields, dropped) = crate::tplflow::draft_fields(!k.rich_format_active(), k.input(Fld::Subject), name);
         let preview = crate::templates::build(None, &fields, "1970-01-01T00:00:00.000Z", || "demo-template".into());
         let entry = match preview {
             Ok(entry) => entry,
@@ -1807,6 +1855,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         if self.compose_offline() { return cx.request_redraw_all(); }
+        self.upload_template_images(cx);
         // the answered message's attachments are still being carried in from its own account
         if self.carrying_now() {
             if let Some(k) = self.composer.as_mut() { k.note = CARRYING.into(); k.note_error = true; }
