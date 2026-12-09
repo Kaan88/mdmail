@@ -11,14 +11,22 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("confirmDelete", "false"), ("confirmArchive", "false"), ("unreadCountStyle", "count"), ("doNotDisturb", "false"),
 ];
 
-/// Keys "Reset accessibility settings" puts back: the settings this page is the home of. A
-/// setting the page borrows from another ([`crate::settings::HOME`]: conversation view, the delete
-/// and archive confirmations) and Do not disturb (shared with Notifications) stay as they are.
+/// Accessibility rows whose keys are not in [`DEFAULTS`] (they are not device-local
+/// accessibility values, see `device_sync::local`): Text size, Plain text mail font and Confirm
+/// before sending, which Bulwark puts on this page too (settings-plan.md lane 10).
+const PAGE_EXTRA: &[&str] = &["fontSize", "plainTextFont", "sendConfirmation"];
+
+/// Keys "Reset accessibility settings" puts back: exactly the rows the Accessibility page shows
+/// (the reset is page-scoped since 0.7.0). Do not disturb is in [`DEFAULTS`] but lives on
+/// Notifications, so it stays as it is.
 pub fn reset_keys() -> Vec<&'static str> {
-    DEFAULTS.iter().map(|d| d.0)
-        .filter(|k| *k != "doNotDisturb" && !crate::settings::HOME.iter().any(|(home, _)| home == k))
+    DEFAULTS.iter().map(|d| d.0).chain(PAGE_EXTRA.iter().copied())
+        .filter(|k| *k != "doNotDisturb" && !crate::settings::HOME.iter().any(|(key, home)| key == k && *home != crate::settings::page::ACCESSIBILITY))
         .collect()
 }
+
+/// What the reset's confirmation says (Settings > Accessibility > Reset).
+pub const RESET_TEXT: &str = "Every setting on the Accessibility page returns to its default, including Text size and the confirmations before sending, deleting and archiving. Settings that sync go back to their defaults on your other devices too. Do not disturb is not changed.";
 
 /// Bulwark FONT_SIZE_SCALE.
 pub fn font_scale(size: &str) -> f32 {
@@ -253,7 +261,7 @@ mod tests {
         }
         let stale = A11y::from(&settings(json!({"focusRing": "thick", "largeTargets": "on", "visualAlerts": true})), System::default());
         assert_eq!(stale, A11y::from(&settings(json!({})), System::default()));
-        assert!(!reset_keys().contains(&"fontSize") && reset_keys().contains(&"underlineLinks") && !reset_keys().contains(&"doNotDisturb"));
+        assert!(reset_keys().contains(&"fontSize") && reset_keys().contains(&"underlineLinks") && !reset_keys().contains(&"doNotDisturb"));
     }
 
     #[test]

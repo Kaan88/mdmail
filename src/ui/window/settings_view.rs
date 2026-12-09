@@ -821,7 +821,7 @@ impl Shell {
         self.status = "Every setting is back to its default.".into();
     }
 
-    /// Accessibility > Reset: only the settings that page is the home of.
+    /// Accessibility > Reset: exactly the settings shown on that page ([`crate::a11y::reset_keys`]).
     pub(super) fn a11y_reset(&mut self, cx: &mut Cx<'_, Msg>) {
         let before = settings::snapshot();
         // Settings::set saves the prefs and returns before the assistant's config

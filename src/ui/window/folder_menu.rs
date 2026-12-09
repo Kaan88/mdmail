@@ -745,7 +745,7 @@ impl Shell {
             Ask::SettingsReset => ("Reset all settings?".into(),
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
             Ask::A11yReset => ("Reset accessibility settings?".into(),
-                "The settings on the Accessibility page return to their defaults. Text size, conversation view, delete and archive confirmations and Do not disturb are not changed.".into(), "Reset"),
+                crate::a11y::RESET_TEXT.into(), "Reset"),
             Ask::DeviceSyncReupload => ("Upload sync settings again?".into(),
                 "The synced file is missing from Files. This device’s settings become the new copy, and your other devices take it on their next sync.".into(), "Upload again"),
             Ask::SettingsImport => ("Import settings?".into(),
