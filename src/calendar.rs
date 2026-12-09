@@ -504,6 +504,37 @@ pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from
     expand_visible(events, people, cp, from, to, &HashSet::new())
 }
 
+/// The days a task shows on in [f, t) (the user's clock): its due date, or each occurrence's of
+/// a repeating one (Bulwark expands a series in the calendar views; overrides kept, left-out ones
+/// gone). Each: recurrence id (a series'), the day, whether it is finished, its title.
+fn task_days(e: &Value, f: NaiveDateTime, t: NaiveDateTime) -> Vec<(Option<String>, NaiveDateTime, bool, String)> {
+    let floating = e["showWithoutTime"] == true;
+    let zone = e["timeZone"].as_str();
+    let local = |d: NaiveDateTime| if floating { d } else { recurrence::zone_to_local(d, zone) };
+    let finished = |v: &Value| v["progress"] == "completed" || v["progress"] == "cancelled";
+    let title = |v: &Value| v["title"].as_str().filter(|x| !x.is_empty()).map(String::from);
+    let master_title = title(e).unwrap_or_else(|| "(untitled task)".into());
+    let in_view = |d: NaiveDateTime| { let day = local(d).date().and_hms_opt(0, 0, 0).unwrap(); (day >= f && day < t).then_some(day) };
+    if recurrence::rules(e).is_empty() {
+        let Some(due) = e["due"].as_str().and_then(parse_local) else { return vec![] };
+        return in_view(due).map(|day| (None, day, finished(e), master_title)).into_iter().collect();
+    }
+    // a series without a due date is not on the grid (Bulwark)
+    let Some(due) = e["due"].as_str().and_then(parse_local) else { return vec![] };
+    let due = Some(due);
+    let start = e["start"].as_str().and_then(parse_local);
+    let lead = match (start, due) { (Some(s), Some(d)) => (d - s).max(Duration::zero()), _ => Duration::zero() };
+    // the window on the task's own clock, a day wider, and back by the time a start leads its due
+    let (zf, zt) = if floating { (f, t) } else { (recurrence::local_to_zone(f, zone) - Duration::days(1), recurrence::local_to_zone(t, zone) + Duration::days(1)) };
+    let series_done = finished(e);
+    crate::cal_extra::task_occurrences(e, zf - lead - Duration::days(1), zt, false).into_iter().filter_map(|o| {
+        let day = in_view(o.due)?;
+        let p = o.patch.as_ref();
+        let done = series_done || p.is_some_and(finished);
+        Some((Some(o.rid), day, done, p.and_then(title).unwrap_or_else(|| master_title.clone())))
+    }).collect()
+}
+
 pub(crate) const VIEW_ROWS: usize = 12_000;
 pub(crate) const LIMITED_NOTICE: &str = "Some events are not shown. Try a shorter date range.";
 const SERIES_ROWS: usize = 4096;
@@ -535,18 +566,16 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
         if recurring && std::time::Instant::now() >= end { limited = true; break; }
         if is_task(e) {
             if !(cp.tasks && cp.tasks_on_calendar) { continue; }
-            let Some(due) = e["due"].as_str().and_then(parse_local) else { continue };
-            let due = if e["showWithoutTime"] == true { due } else { recurrence::zone_to_local(due, e["timeZone"].as_str()) };
-            let day = due.date().and_hms_opt(0, 0, 0).unwrap();
-            if day < f || day >= t { continue; }
-            let done = e["progress"] == "completed" || e["progress"] == "cancelled";
-            if rows == cap { limited = true; continue; }
-            rows += 1;
-            occ.push(Occ {
-                id: format!("task:{}", e["id"].as_str().unwrap_or("")), base: e["id"].as_str().unwrap_or("").into(), rid: None,
-                title: display_text(&format!("{} {}", if done { "\u{2713}" } else { "\u{25CB}" }, e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)"))),
-                start: day, end: day + Duration::days(1), all_day: true, calendar, location: Arc::from(""), kind: 1, done,
-            });
+            for (rid, day, done, title) in task_days(e, f, t) {
+                if rows == cap { limited = true; break; }
+                rows += 1;
+                let base: String = e["id"].as_str().unwrap_or("").into();
+                occ.push(Occ {
+                    id: match &rid { Some(r) => format!("task:{base}|{r}"), None => format!("task:{base}") }, base, rid,
+                    title: display_text(&format!("{} {}", if done { "\u{2713}" } else { "\u{25CB}" }, title)),
+                    start: day, end: day + Duration::days(1), all_day: true, calendar: calendar.clone(), location: Arc::from(""), kind: 1, done,
+                });
+            }
             continue;
         }
         let all_day = e["showWithoutTime"] == true;
@@ -811,6 +840,29 @@ mod tests {
         assert!(covers(allday, NaiveDate::from_ymd_opt(2026, 11, 6).unwrap()));
         assert!(!covers(allday, NaiveDate::from_ymd_opt(2026, 11, 7).unwrap()));
     }
+    #[test]
+    fn a_repeating_task_shows_on_every_occurrence_in_view() {
+        // daily from Monday 2026-11-02, five times: the second done, the third left out, the fourth renamed
+        let t = json!({"id": "t1", "@type": "Task", "title": "Stretch", "start": "2026-11-02T00:00:00", "due": "2026-11-02T00:00:00", "showWithoutTime": true,
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 5}], "calendarIds": {"a": true}, "progress": "needs-action",
+            "recurrenceOverrides": {"2026-11-03T00:00:00": {"progress": "completed"}, "2026-11-04T00:00:00": {"excluded": true}, "2026-11-05T00:00:00": {"title": "Stretch more"}}});
+        let cp = CalPrefs { tasks: true, tasks_on_calendar: true, ..cal_prefs() };
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        let occ = expand(&[t.clone()], &[], &cp, d(1), d(30));
+        let got: Vec<_> = occ.iter().map(|o| (o.id.clone(), o.start.date(), o.done, o.title.to_string())).collect();
+        assert_eq!(got, vec![
+            ("task:t1|2026-11-02T00:00:00".to_string(), d(2), false, "\u{25CB} Stretch".to_string()),
+            ("task:t1|2026-11-03T00:00:00".to_string(), d(3), true, "\u{2713} Stretch".to_string()),
+            ("task:t1|2026-11-05T00:00:00".to_string(), d(5), false, "\u{25CB} Stretch more".to_string()),
+            ("task:t1|2026-11-06T00:00:00".to_string(), d(6), false, "\u{25CB} Stretch".to_string()),
+        ]);
+        assert!(occ.iter().all(|o| o.kind == 1 && o.base == "t1" && o.rid.is_some()));
+        // only the range asked for
+        let part = expand(&[t], &[], &cp, d(5), d(6));
+        assert_eq!(part.len(), 1);
+        assert_eq!(part[0].rid.as_deref(), Some("2026-11-05T00:00:00"));
+    }
+
     #[test]
     fn namespaced_ids() {
         assert_eq!(ns("p", "p", "a"), "a");

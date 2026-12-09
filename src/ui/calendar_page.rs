@@ -217,6 +217,8 @@ enum Hit {
     Cal(usize), Sec(u8), TaskList(usize),
     Event(String), Slot(NaiveDateTime), Cell(NaiveDate), More1(NaiveDate), DayHead(NaiveDate),
     Row(String), TaskBox(String), TaskRow(String), TaskAdd, TaskClose,
+    /// The box of a task on the calendar grid (its occurrence id): ticks that occurrence.
+    TaskTick(String),
     DetailsEdit, DetailsMore, PreviewSplit(String), KeepOriginalSplit(String), OpenSplitSeries(String), Rsvp(usize), RsvpNote,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
@@ -1020,7 +1022,7 @@ impl Page {
     }
 
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
-    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() }
+    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.task_panel.as_ref().is_some_and(|t| t.repeat_dialog_open()) }
 
     /// Something of the page's own is open over it and has the keyboard: the editor (and its
     /// pickers and suggestions), a question, the head's More menu, the task panel's dropdown or
@@ -1464,6 +1466,8 @@ impl Page {
                 Act::Select(id)
             }
             Some(Hit::TaskRow(id)) => { let next = if self.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) }; self.select_task(next) }
+            // a task's box on the grid selects its task too (the tick is on release)
+            Some(Hit::TaskTick(id)) => { self.sel = Some(id.clone()); Act::Select(id) }
             Some(Hit::TaskBox(_)) | Some(Hit::TaskAdd) | Some(Hit::RsvpNote) => Act::Redraw,
             Some(Hit::Slot(t)) if clicks >= 2 => { self.pressed = None; self.new_at(t) }
             Some(Hit::Cell(d)) if clicks >= 2 => { self.pressed = None; let t = d.and_hms_opt(9, 0, 0).unwrap(); self.new_at(t) }
@@ -1567,6 +1571,11 @@ impl Page {
             Hit::Sec(k) => { if let Some(o) = self.sections_open.get_mut(k as usize) { *o = !*o; } Act::Redraw }
             Hit::DayHead(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
             Hit::More1(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
+            Hit::TaskTick(id) => match self.occ(&id) {
+                Some(o) if !self.writable(&o.calendar) => Act::Say("This calendar is read-only.".into()),
+                Some(o) => Act::TaskDone(o.rid.as_ref().map_or_else(|| o.base.clone(), |r| format!("{}|{r}", o.base)), !o.done),
+                None => Act::Redraw,
+            },
             Hit::TaskBox(id) => {
                 if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
                 let done = self.tasks.iter().find(|t| t.id == id).is_some_and(|t| t.done);
@@ -2078,6 +2087,7 @@ impl Page {
         self.draw_peek(p, pal, m);
         self.draw_menu(p, pal, m);
         if let Some(menu) = self.ctx.as_mut() { menu.draw_in(p, pal, win); }
+        if self.view == View::Tasks { if let Some(tp) = self.task_panel.as_mut() { tp.draw_dialog(p, pal, win, focused && self.ask.is_none()); } }
         if let Some(ed) = self.editor.as_mut() { ed.draw(p, pal, win, m, focused, self.today); }
         if let Some(g) = self.dlg.as_mut() { g.draw(p, pal, win, m, focused && self.ask.is_none()); }
         self.draw_ask(p, pal, m);
@@ -2700,6 +2710,8 @@ impl Page {
         p.text(Face::Ui, caption, x, r.cy(), &o.title, text_ink, (r.right() - x - 4.0).max(0.0));
         if ctx { super::ctxtarget::mark(p, pal, r, 4.0); }
         self.hits.push((Hit::Event(o.id.clone()), r));
+        // a task's mark (open or ticked) is its box: a press there ticks that occurrence
+        if o.kind == 1 { self.hits.push((Hit::TaskTick(o.id.clone()), Rect::new(r.x, r.y, (x + 14.0 - r.x).min(r.w), r.h))); }
     }
 
     // ---------------- month ----------------
@@ -3104,7 +3116,7 @@ impl Page {
         self.ctx_for = None;
         let target = match (forced, on_card) { (Some(h), _) => Some(h), (None, Some(id)) => Some(Hit::Event(id)), (None, None) => self.hit(x, y) };
         let (items, act): (Vec<MarkedItem<CtxAct>>, Act) = match target {
-            Some(Hit::Event(id)) | Some(Hit::Row(id)) => {
+            Some(Hit::Event(id)) | Some(Hit::Row(id)) | Some(Hit::TaskTick(id)) => {
                 self.ctx_for = Some(id.clone());
                 (self.event_menu(&id), Act::Redraw)
             }
@@ -4136,6 +4148,26 @@ mod tests {
     fn allday(id: &str, day: NaiveDate) -> Occ {
         let start = day.and_hms_opt(0, 0, 0).unwrap();
         Occ { all_day: true, end: start + Duration::days(1), ..ev(id, day, 0, 0, 0) }
+    }
+
+    #[test]
+    fn a_task_box_on_the_grid_ticks_its_occurrence() {
+        let mut p = page();
+        let day = p.today;
+        p.cals = cal_a();
+        p.view = View::Week;
+        let rid = format!("{}T09:00:00", day.format("%Y-%m-%d"));
+        let task = Occ { id: format!("task:t1|{rid}"), base: "t1".into(), rid: Some(rid.clone()), title: "\u{25CB} Water the plants".into(), kind: 1, ..allday("x", day) };
+        let done = Occ { id: "task:t2".into(), base: "t2".into(), title: "\u{2713} Done".into(), kind: 1, done: true, ..allday("y", day) };
+        p.occs = vec![task, done];
+        drawn(&mut p);
+        let tick = |p: &Page, id: &str| p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskTick(i) if i == id)).map(|(_, r)| *r).expect("a box");
+        let b = tick(&p, &format!("task:t1|{rid}"));
+        p.press(b.cx(), b.cy(), 1);
+        match p.release(b.cx(), b.cy()) { Act::TaskDone(id, true) => assert_eq!(id, format!("t1|{rid}")), a => panic!("{a:?}") }
+        let b = tick(&p, "task:t2");
+        p.press(b.cx(), b.cy(), 1);
+        assert!(matches!(p.release(b.cx(), b.cy()), Act::TaskDone(id, false) if id == "t2"));
     }
 
     #[test]

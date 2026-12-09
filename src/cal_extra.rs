@@ -367,11 +367,21 @@ pub fn series_progress_patch(master: &Value, mut patch: Map<String, Value>) -> M
     if patch.get("progress") != Some(&json!("completed")) { return patch; }
     let Some(o) = next_open_occurrence(master) else { return patch };
     patch.remove("progress");
-    let entry = override_entry(master, &o.rid, "completed");
+    patch.extend(occurrence_progress_patch(master, &o.rid, true));
+    patch
+}
+
+/// Tick (`done`) or untick occurrence `rid` of series `master`, as the calendar grid's box on
+/// that occurrence does: done completes it through its override, and the series when none is
+/// left open; undone reopens it (and the series with it).
+pub fn occurrence_progress_patch(master: &Value, rid: &str, done: bool) -> Map<String, Value> {
+    if !done { return task_reopen_patch(master, Some(rid)).unwrap_or_default(); }
+    let mut patch = Map::new();
+    let entry = override_entry(master, rid, "completed");
     let mut after = master.clone();
     if !after["recurrenceOverrides"].is_object() { after["recurrenceOverrides"] = json!({}); }
-    after["recurrenceOverrides"][&o.rid] = Value::Object(entry.clone());
-    override_patch(master, &o.rid, entry, &mut patch);
+    after["recurrenceOverrides"][rid] = Value::Object(entry.clone());
+    override_patch(master, rid, entry, &mut patch);
     if next_open_occurrence(&after).is_none() { patch.insert("progress".into(), json!("completed")); }
     patch
 }
@@ -521,8 +531,10 @@ pub struct TaskForm {
     pub priority: i32,
     /// 0 needs action, 1 in process, 2 completed, 3 cancelled
     pub progress: i32,
-    /// 0 none, 1 daily, 2 weekly, 3 monthly, 4 yearly, 5 a custom rule (kept as it is)
+    /// 0 none, 1 daily, 2 weekly, 3 monthly, 4 yearly, 5 a custom rule
     pub repeat: i32,
+    /// The custom rule (with `repeat` 5): written when it differs from the one read.
+    pub rule: Option<Rule>,
     /// index into the reminder choices (0 none), [`TASK_ALERT_CUSTOM`] one they can't show
     pub alert: i32,
     /// The alerts the task carried when read (the editor changes the first one and keeps the
@@ -569,6 +581,7 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
             Some(r) if r.is_simple() => match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 },
             Some(_) => 5,
         },
+        rule: t["recurrenceRules"].as_array().and_then(|a| a.first()).map(Rule::parse).filter(|r| !r.is_simple()),
         alert: alert.unwrap_or(0),
         alerts: t["alerts"].as_object().filter(|m| !m.is_empty()).map_or(Value::Null, |m| Value::Object(m.clone())),
         default_alerts: t["useDefaultAlerts"] == true,
@@ -596,6 +609,11 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
         b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
     }
     if new.list != old.list && !new.list.is_empty() { b.insert("calendarIds".into(), json!({ new.list.clone(): true })); }
+    // a custom rule made or changed in the dialog (Bulwark task-modal: recurrenceRules = [customRule])
+    // (a series repeats from its due date or start: without either nothing is written, Bulwark task-modal)
+    if let (5, Some(r), false) = (new.repeat, new.rule.as_ref(), new.due_date.trim().is_empty() && old.start.is_empty()) {
+        if old.repeat != 5 || old.rule.as_ref() != Some(r) { b.insert("recurrenceRules".into(), json!([r.to_json()])); }
+    }
     // Never takes the occurrences' changes off with the rule
     if b.get("recurrenceRules").is_some_and(Value::is_null) { b.insert("recurrenceOverrides".into(), Value::Null); }
     // a series repeats from its start: a task that becomes one gets its due date as start, and
@@ -1979,6 +1997,52 @@ mod tests {
         f.repeat = 0;
         let p = task_patch(&old, &f, "UTC");
         assert!(p["recurrenceRules"].is_null() && p["recurrenceOverrides"].is_null() && p.contains_key("recurrenceOverrides"));
+    }
+
+    #[test]
+    fn ticking_one_occurrence_completes_that_one_and_untick_reopens_it() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "Water", "due": "2026-12-07T09:00:00", "start": "2026-12-07T09:00:00", "timeZone": "UTC",
+            "progress": "needs-action", "calendarIds": {"c1": true}, "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 3}]});
+        // the third, not the first open one
+        let p = occurrence_progress_patch(&t, "2026-12-09T09:00:00", true);
+        assert_eq!(p, json!({"recurrenceOverrides": {"2026-12-09T09:00:00": {"progress": "completed"}}}).as_object().unwrap().clone());
+        let mut after = t.clone();
+        crate::calendar::apply_event_patch(&mut after, &p);
+        // the other two ticked: the series is done
+        let p2 = occurrence_progress_patch(&after, "2026-12-07T09:00:00", true);
+        crate::calendar::apply_event_patch(&mut after, &p2);
+        let last = occurrence_progress_patch(&after, "2026-12-08T09:00:00", true);
+        assert_eq!(last["progress"], "completed");
+        crate::calendar::apply_event_patch(&mut after, &last);
+        // unticked: that one opens, and the series with it
+        let p = occurrence_progress_patch(&after, "2026-12-09T09:00:00", false);
+        assert_eq!(p["recurrenceOverrides/2026-12-09T09:00:00"]["progress"], "needs-action");
+        assert_eq!(p["progress"], "needs-action");
+    }
+
+    #[test]
+    fn a_custom_rule_from_the_dialog_is_written_whole() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "Report", "due": "2026-12-07T09:00:00", "timeZone": "UTC", "progress": "needs-action", "calendarIds": {"c1": true}});
+        let old = task_form(Some(&t));
+        let mut f = old.clone();
+        let mut r = Rule::simple("weekly");
+        r.interval = 2;
+        r.by_day = vec![(chrono::Weekday::Mon, None), (chrono::Weekday::Thu, None)];
+        r.count = Some(4);
+        f.repeat = 5;
+        f.rule = Some(r.clone());
+        let p = task_patch(&old, &f, "UTC");
+        assert_eq!(p["recurrenceRules"], json!([r.to_json()]));
+        assert_eq!(p["start"], "2026-12-07T09:00:00", "a series repeats from its due date");
+        // read back, untouched: nothing; changed: the new rule
+        let mut t2 = t.clone();
+        crate::calendar::apply_event_patch(&mut t2, &p);
+        let read = task_form(Some(&t2));
+        assert_eq!((read.repeat, read.rule.as_ref()), (5, Some(&r)));
+        assert!(task_patch(&read, &read.clone(), "UTC").is_empty());
+        let mut g = read.clone();
+        g.rule.as_mut().unwrap().interval = 3;
+        assert_eq!(task_patch(&read, &g, "UTC")["recurrenceRules"][0]["interval"], 3);
     }
 
     #[test]
