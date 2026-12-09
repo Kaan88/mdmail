@@ -693,7 +693,7 @@ pub mod page {
     pub const APPEARANCE: &str = "appearance";
     pub const ACCESSIBILITY: &str = "accessibility";
     pub const NOTIFICATIONS: &str = "notifications";
-    pub const PRIVACY: &str = "privacy";
+    pub const SECURITY: &str = "security";
     pub const READING: &str = "reading";
     pub const COMPOSING: &str = "composing";
     pub const RULES: &str = "rules";
@@ -703,34 +703,37 @@ pub mod page {
     pub const FILES: &str = "files";
     pub const AI: &str = "ai";
     pub const ADDRESSES: &str = "addresses";
-    pub const SYNC: &str = "sync";
     pub const BACKUP: &str = "backup";
+    pub const TROUBLESHOOTING: &str = "troubleshooting";
+    pub const ABOUT: &str = "about";
     pub const MESSAGE_LIST: &str = "message_list";
     pub const RETENTION: &str = "retention";
+    // Old ids kept as aliases (settings-plan.md §6.2): `sync` was Backup & sync's id. `privacy` was
+    // Password & sign-in's id until lane 2; it opens Reading, where Remote content is, until the
+    // Privacy & security page (lane 3) takes the id.
+    pub const SYNC: &str = "sync";
+    pub const PRIVACY: &str = "privacy";
     // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Not
-    // pages yet: today `security`, `desktop`, `organize`, `filters`, `vacation` and `about` are
-    // aliases of the current pages.
-    pub const SECURITY: &str = "security";
+    // pages yet: today `desktop`, `organize`, `filters` and `vacation` are aliases of the current
+    // pages, and `recovery` is not an id at all.
     pub const DESKTOP: &str = "desktop";
     pub const ORGANIZE: &str = "organize";
     pub const FILTERS: &str = "filters";
     pub const VACATION: &str = "vacation";
     pub const RECOVERY: &str = "recovery";
-    pub const TROUBLESHOOTING: &str = "troubleshooting";
-    pub const ABOUT: &str = "about";
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
-pub const PAGES: [PageDef; 19] = [
+pub const PAGES: [PageDef; 20] = [
     PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[], earlier_names: &["Accounts", "Account & addresses"] },
     PageDef { id: page::ADDRESSES, label: "Addresses & signatures", group: "accounts", parts: &[all("addresses")], aliases: &["identities"], earlier_names: &[] },
-    PageDef { id: page::PRIVACY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &[page::SECURITY, "admin"], earlier_names: &["Security", "Privacy & security"] },
+    PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
     PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &[page::DESKTOP], earlier_names: &[] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("privacy"), all("spam")], aliases: &["spam"], earlier_names: &[] },
+    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("privacy"), all("spam")], aliases: &["spam", page::PRIVACY], earlier_names: &[] },
     PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::RETENTION, label: "Deleting & retention", group: "mail", parts: &[all("retention"), all("recover")], aliases: &["recover"], earlier_names: &[] },
     PageDef { id: page::RULES, label: "Rules & auto-reply", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &[page::VACATION, page::FILTERS], earlier_names: &["Filters & out of office"] },
@@ -739,14 +742,16 @@ pub const PAGES: [PageDef; 19] = [
     PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"], earlier_names: &[] },
     PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::SYNC, label: "Backup & sync", group: "bottom", parts: &[all("sync")], aliases: &["backup & reset"], earlier_names: &["Sync & backup", "Backup & import", "About & backup", "Backup & reset"] },
-    PageDef { id: page::BACKUP, label: "About & updates", group: "bottom", parts: &[all("backup")], aliases: &[page::ABOUT, page::TROUBLESHOOTING], earlier_names: &["About & backup", "Backup & reset"] },
+    PageDef { id: page::BACKUP, label: "Backup & sync", group: "bottom", parts: &[all("sync")], aliases: &[page::SYNC, "backup & reset"], earlier_names: &["Sync & backup", "Backup & import", "About & backup", "Backup & reset"] },
+    // the "backup" source tab holds Fix problems, Updates and About; Troubleshooting takes the first
+    PageDef { id: page::TROUBLESHOOTING, label: "Troubleshooting", group: "bottom", parts: &[Part { tab: "backup", only: &["Fix problems"], except: &[] }], aliases: &[], earlier_names: &["Backup & reset"] },
+    PageDef { id: page::ABOUT, label: "About & updates", group: "bottom", parts: &[Part { tab: "backup", only: &[], except: &["Fix problems"] }], aliases: &[], earlier_names: &["About & backup"] },
 ];
 
 /// The page `id` names, by its own id or one of the old ones it took in.
 /// Where the Stalwart admin key is entered, for messages: "Settings > <page> > Stalwart admin".
 pub fn admin_key_place() -> String {
-    format!("Settings > {} > Stalwart admin", page_def(page::PRIVACY).map_or("", |p| p.label))
+    format!("Settings > {} > Stalwart admin", page_def(page::SECURITY).map_or("", |p| p.label))
 }
 
 pub fn page_def(id: &str) -> Option<&'static PageDef> {
@@ -1501,7 +1506,7 @@ impl Settings {
                 out.push(text("button", "backup.import", "Import settings", "Adds the settings in a file you exported to yours: each one in the file replaces the same setting here, and the rest stay.", "Import"));
             }
             "backup" => {
-                out.push(row("section", "", "Fix problems", ""));
+                out.push(row("section", "", "Fix problems", "When mail, contacts or settings look wrong or out of date."));
                 // Bulwark clearCachedData (S-keyless-063)
                 out.push(text("button", "cache.refresh", "Refresh cached data", "Reload contacts, calendars and folders from the server. You stay signed in.", "Refresh"));
                 if indexing || write_failure().is_some() {
@@ -1897,7 +1902,7 @@ mod tests {
 
     #[test]
     fn refresh_cached_data_is_a_button_under_fix_problems() {
-        let rows = Settings::with_prefs(Map::new()).schema_rows("about");
+        let rows = Settings::with_prefs(Map::new()).schema_rows("about"); // the schema tab, not the page
         let i = rows.iter().position(|r| r.key == "cache.refresh").expect("row");
         assert_eq!(rows[i].label.as_str(), "Refresh cached data");
         assert_eq!(rows[i].kind.as_str(), "button");

@@ -32,7 +32,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version"),
             ("My other addresses", "personal addresses new address remove address"),
         ],
-        settings::page::PRIVACY => &[
+        settings::page::SECURITY => &[
             ("Change password", "current password new password confirm new password verification code"),
             ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key setup link copy link"),
             ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
@@ -70,7 +70,6 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
 fn contains(text: &str, q: &str) -> bool { text.to_lowercase().contains(q) }
 
 pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
-    if id == settings::page::PRIVACY && q == "privacy" { return false; }
     contains(label, q)
         || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
             page.aliases.iter().any(|alias| contains(&alias.replace('_', " "), q))
@@ -175,7 +174,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::ADDRESSES | settings::page::PRIVACY | settings::page::FOLDERS | settings::page::RULES) }
+pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::ADDRESSES | settings::page::SECURITY | settings::page::FOLDERS | settings::page::RULES) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
@@ -354,7 +353,7 @@ mod tests {
         assert_eq!(files.row(&row("trustedSenders")), Some(Scope::Synced));
         let rows = [row(crate::notify::DEVICE_KEY), row("emailNotificationsEnabled")];
         assert_eq!(inbox.page("notifications", &rows, ""), ("Mixed scope".into(), true));
-        assert_eq!(inbox.page("privacy", &[row("server.sec.app.create")], "ann@example.test"),
+        assert_eq!(inbox.page(settings::page::SECURITY, &[row("server.sec.app.create")], "ann@example.test"),
             ("Account: ann@example.test".into(), false));
     }
 

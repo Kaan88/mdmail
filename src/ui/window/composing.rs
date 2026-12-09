@@ -1623,7 +1623,7 @@ impl Shell {
             composer::FROM_MASKED_GAP => {
                 // the composer stays (its draft is kept); Security says why and offers to sign in again
                 self.open_settings(cx);
-                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::settings::page::PRIVACY); }
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::settings::page::SECURITY); }
                 self.settings_server_load();
             }
             composer::FROM_EDIT_IDS => {
