@@ -938,6 +938,10 @@ impl Shell {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
             return;
         }
+        if key == "deviceSync.reupload" {
+            if self.settings_page.as_ref().is_some_and(|page| page.store) { self.ask_open(super::folder_menu::Ask::DeviceSyncReupload); }
+            return;
+        }
         if matches!(key, "deviceSync.unlock" | "deviceSync.rotate") {
             let Some(page) = self.settings_page.as_mut().filter(|page| page.store) else { return; };
             let passphrase = page.take_sync_passphrase();
