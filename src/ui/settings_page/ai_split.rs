@@ -142,7 +142,7 @@ impl Page {
         // its Tab implementation cannot step past Name when the ring is already visible.
         self.form.key(&KeyName::Tab, Mods::default(), None);
         if let Some(connection) = self.ai_form.as_ref().and_then(|form| self.ai_view.selected(form)) {
-            if let Some(id) = self.row_by_key("ai", &ai::conn_key(&connection.id, "name")) {
+            if let Some(id) = self.row_by_key(crate::settings::page::AI, &ai::conn_key(&connection.id, "name")) {
                 if self.form.focus_row(id as u32) { return; }
             }
         }

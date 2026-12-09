@@ -100,6 +100,7 @@ pub fn commands(x: &Ctx) -> Vec<Cmd> {
             let mut c = cmd(&format!("settings:{id}"), "Settings", I_SETTINGS, &format!("Go to {label} settings"), "");
             c.keywords = vec!["settings".into()];
             if label.contains("Filters") { c.keywords.push("rules".into()); }
+            if let Some(page) = crate::settings::page_def(id) { c.keywords.extend(page.earlier_names.iter().map(|n| n.to_lowercase())); }
             v.push(c);
         }
     } else {

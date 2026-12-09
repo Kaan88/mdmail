@@ -739,11 +739,16 @@ pub const PAGES: [PageDef; 19] = [
     PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"], earlier_names: &[] },
     PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::SYNC, label: "Backup & sync", group: "bottom", parts: &[all("sync")], aliases: &["backup & reset"], earlier_names: &["Sync & backup", "About & backup", "Backup & reset"] },
+    PageDef { id: page::SYNC, label: "Backup & sync", group: "bottom", parts: &[all("sync")], aliases: &["backup & reset"], earlier_names: &["Sync & backup", "Backup & import", "About & backup", "Backup & reset"] },
     PageDef { id: page::BACKUP, label: "About & updates", group: "bottom", parts: &[all("backup")], aliases: &[page::ABOUT, page::TROUBLESHOOTING], earlier_names: &["About & backup", "Backup & reset"] },
 ];
 
 /// The page `id` names, by its own id or one of the old ones it took in.
+/// Where the Stalwart admin key is entered, for messages: "Settings > <page> > Stalwart admin".
+pub fn admin_key_place() -> String {
+    format!("Settings > {} > Stalwart admin", page_def(page::PRIVACY).map_or("", |p| p.label))
+}
+
 pub fn page_def(id: &str) -> Option<&'static PageDef> {
     PAGES.iter().find(|p| p.id == id).or_else(|| PAGES.iter().find(|p| p.aliases.contains(&id)))
 }
@@ -1257,7 +1262,7 @@ impl Settings {
         let mut last = String::new();
         for (id, label, group, icon, indent) in self.tab_list() {
             let header = if group != last {
-                let h = match group.as_str() { "mail" => "Mail", "apps" => "Apps", _ => "" };
+                let h = match group.as_str() { "mail" => "Mail", "apps" => "Apps", "bottom" => "-", _ => "" };
                 last = group.clone();
                 h.to_string()
             } else { String::new() };

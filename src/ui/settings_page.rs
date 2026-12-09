@@ -1049,7 +1049,7 @@ impl Page {
     }
 
     pub(super) fn tag_menu_pick(&mut self, login: &str, tag: &str, choice: usize) -> Act {
-        if self.tab_id() != "folders" || self.login.clone().unwrap_or_else(crate::mail::view_login) != login {
+        if self.tab_id() != settings::page::FOLDERS || self.login.clone().unwrap_or_else(crate::mail::view_login) != login {
             return Act::None;
         }
         if self.row_by_key(settings::page::FOLDERS, &format!("tag.rename:{tag}")).is_none() { return Act::None; }
@@ -1128,7 +1128,7 @@ impl Page {
         }).collect::<Vec<_>>().join("\n\n");
         let area = crate::ui::caret::style(TextArea::with_text(&transcript)).read_only(true).tab_key(TabKey::MoveFocus)
             .menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.archive-chat");
-        self.lines = Some(Lines { key: format!("chat.view.{id}"), tab: "ai".into(), label: "Chat transcript".into(), desc: String::new(),
+        self.lines = Some(Lines { key: format!("chat.view.{id}"), tab: settings::page::AI.into(), label: "Chat transcript".into(), desc: String::new(),
             area, saving: None, script_before: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None,
             original: String::new(), editable: false, login: self.login.clone(), ready: false });
         Ok(())

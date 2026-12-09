@@ -519,7 +519,7 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     // nav headings: none / Mail / Apps / none
     let tabs = Settings::with_prefs(Default::default()).tab_models();
     let heads: Vec<&str> = tabs.iter().map(|t| t.header.as_str()).filter(|h| !h.is_empty()).collect();
-    assert_eq!(heads, ["Mail", "Apps"]);
+    assert_eq!(heads, ["Mail", "Apps", "-"]);
     // search still finds pages by the names they had
     let mut p = crate::ui::settings_page::Page::new(false, acc());
     for (q, id) in [("accounts", page::ACCOUNT), ("security", page::PRIVACY), ("sync & backup", page::SYNC), ("password", page::PRIVACY)] {

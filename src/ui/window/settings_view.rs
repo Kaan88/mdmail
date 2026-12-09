@@ -490,7 +490,7 @@ impl Shell {
         self.admin_recheck();
         // the rail's Admin went with the key: say why and where the key goes back
         if had_admin && !self.admin.key && !matches!(self.session, Session::Demo { .. }) {
-            notice.get_or_insert_with(|| "Admin is hidden: no Stalwart admin key is stored for this server. Add one in Settings > Security > Stalwart admin to bring it back.".as_info());
+            notice.get_or_insert_with(|| format!("Admin is hidden: no Stalwart admin key is stored for this server. Add one in {} to bring it back.", crate::settings::admin_key_place()).as_info());
         }
         notice
     }
