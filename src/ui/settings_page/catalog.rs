@@ -139,6 +139,8 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge", BW_TASKBAR],
         crate::notify::PREVIEW_KEY => &["Previews", "Preview"],
         "spam.showClean" => &["Show for clean mail too"],
+        // Writing held these two before Proofreading was split off (Bulwark names the section Proofreading)
+        "spellCheck" | "writingLanguage" => &["Writing", "Spell check", "Spelling", "Proofreading"],
         "ai.effort" => &["Effort"],
         "senderFavicons" => &["Sender pictures from the web", "logos", "BIMI", "DNS", "favicon"],
         // short technical words that were only in the description (the matcher skips descriptions for one short word)

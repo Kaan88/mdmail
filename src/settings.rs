@@ -750,11 +750,11 @@ pub const PAGES: [PageDef; 22] = [
     PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), all("addresses"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[page::ADDRESSES, "identities"], earlier_names: &["Accounts", "Account & addresses", "Addresses & signatures", "Addresses"] },
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
     PageDef { id: page::PRIVACY, label: "Privacy & security", group: "accounts", parts: &[all("privacy")], aliases: &[], earlier_names: &["Remote content"] },
+    PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general")], aliases: &[], earlier_names: &[] },
     // always shown: the app is always the desktop app, and every row works on each platform. "General" is not an earlier name: the lane-1 test forbids an earlier name equal to a current label.
     PageDef { id: page::DESKTOP, label: "Desktop app", group: "top", parts: &[all("desktop"), all("mailapp")], aliases: &[], earlier_names: &["Default mail app", "Startup", "Link handling"] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[page::RETENTION], earlier_names: &["Deleting & retention", "Deleting & archiving", "Retention"] },
     PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading")], aliases: &["spam"], earlier_names: &[] },
@@ -809,8 +809,9 @@ const READING: [Group; 4] = [
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
     ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
 ];
-const COMPOSING: [Group; 3] = [
-    ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
+const COMPOSING: [Group; 4] = [
+    ("Writing", "", &["plainTextMode", "smartGreetingsEnabled"]),
+    ("Proofreading", "", &["spellCheck", "writingLanguage"]),
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled", "archiveAfterReply"]),
 ];
@@ -1658,6 +1659,7 @@ impl Settings {
                     let receipts = vec![
                         row("section", "", "Read receipts", ""),
                         toggle("requestReadReceiptDefault", "Ask for a read receipt", "New messages ask the recipient to confirm they read them.", self.bool("requestReadReceiptDefault", false)),
+                        toggle("requestDsnDefault", "Request delivery notifications by default", "Turn on Delivery notification for every message you write, where your mail server offers it.", self.bool("requestDsnDefault", false)),
                         sel_pref("readReceiptResponse", "Respond to read-receipt requests", "What to do when an incoming message asks for a read receipt."),
                     ];
                     let at = out.iter().position(|r| r.kind == "section" && r.label == "Sender pictures").unwrap_or(out.len());

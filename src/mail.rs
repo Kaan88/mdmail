@@ -2142,6 +2142,30 @@ pub fn complete_conversations(generation: u64, completed: Vec<(String, Vec<Value
     })
 }
 
+/// Tests: the list holds `rows` (threaded when `collapse`).
+#[cfg(test)]
+pub(crate) fn set_rows_for_test(collapse: bool, rows: Vec<Value>) {
+    LIST.with(|l| {
+        let mut l = l.borrow_mut();
+        *l = ListState::default();
+        l.collapse = collapse;
+        l.emails = rows;
+    });
+}
+
+/// The list row of the conversation message `id` belongs to, when the list shows conversations and
+/// the row holds more than one message (Bulwark `conversationInList(...).length > 1`): what
+/// "Delete conversation" in the reader acts on, as ticking that row and pressing Delete does.
+pub fn conversation_row_of(id: &str) -> Option<String> {
+    LIST.with(|l| {
+        let l = l.borrow();
+        let (i, _) = l.location(id)?;
+        let row = l.emails.get(i)?;
+        (l.collapse && crate::thread_rows::is_conversation(row) && crate::thread_rows::members(row).count() > 1)
+            .then(|| row["id"].as_str().map(String::from))?
+    })
+}
+
 pub fn action_ids(ids: &[String]) -> Vec<String> {
     LIST.with(|l| crate::thread_rows::action_ids(&l.borrow().emails, ids))
 }
@@ -3501,6 +3525,34 @@ mod tests {
         keep_listed("a");
         start_list(json!({"inMailbox": "mb2"}));
         LIST.with(|l| { assert!(l.borrow().kept.is_empty()); *l.borrow_mut() = ListState::default(); });
+    }
+
+    /// "Delete conversation" in the reader (Bulwark 1.22.1 `conversationInList(...).length > 1`) acts
+    /// on the conversation's list row: for the row's own message and for another message of it, only
+    /// while the list shows conversations and the row holds more than one message.
+    #[test]
+    fn the_reader_finds_the_conversation_row_of_its_message() {
+        let msg = |id: &str| json!({"id": id, "threadId": "t1"});
+        let mut conversation = msg("a");
+        crate::thread_rows::attach(&mut conversation, vec![msg("b"), msg("c")], "a");
+        let mut single = json!({"id": "s", "threadId": "t2"});
+        crate::thread_rows::attach(&mut single, vec![], "s");
+        let set = |collapse: bool| LIST.with(|l| {
+            let mut l = l.borrow_mut();
+            *l = ListState::default();
+            l.collapse = collapse;
+            l.emails = vec![conversation.clone(), single.clone(), json!({"id": "plain"})];
+        });
+        set(true);
+        assert_eq!(conversation_row_of("a").as_deref(), Some("a"));
+        assert_eq!(conversation_row_of("c").as_deref(), Some("a"), "a message of the conversation, not its row's own");
+        assert_eq!(conversation_row_of("s"), None, "one message is no conversation to delete");
+        assert_eq!(conversation_row_of("plain"), None);
+        assert_eq!(conversation_row_of("elsewhere"), None, "not in the list");
+        // threading off (disableThreading): Bulwark offers nothing
+        set(false);
+        assert_eq!(conversation_row_of("a"), None);
+        LIST.with(|l| *l.borrow_mut() = ListState::default());
     }
 
     /// Sign-out forgets the list's own state and bumps the generation, so a load-more, a sync or a

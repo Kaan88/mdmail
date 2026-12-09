@@ -861,7 +861,8 @@ impl Shell {
             let mut comp = Composer::new(&e.title, &e.of, &o);
             comp.recovery = e.id.clone();
             comp.priority = e.priority;
-            comp.recovered_read_receipt = e.read_receipt;
+            comp.read_receipt = e.read_receipt;
+            comp.request_dsn = e.request_dsn;
             comp.recovered_html = e.html.is_some();
             comp.recovered_keywords.clone_from(&e.keywords);
             comp.classification = e.classification;
@@ -1102,7 +1103,7 @@ impl Shell {
     /// The top of the open composer's footer row (Send and its neighbours), as last drawn.
     pub(super) fn composer_footer_top(&self) -> Option<f32> {
         let k = self.composer.as_ref()?;
-        [composer::Part::Send, composer::Part::Schedule, composer::Part::Attach, composer::Part::FromFiles, composer::Part::Priority, composer::Part::Discard]
+        [composer::Part::Send, composer::Part::Schedule, composer::Part::Attach, composer::Part::FromFiles, composer::Part::Priority, composer::Part::Options, composer::Part::Discard]
             .iter().filter_map(|p| k.rect(*p)).map(|r| r.y).reduce(f32::min)
     }
 }

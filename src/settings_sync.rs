@@ -75,7 +75,7 @@ const DENY: &[&str] = &[
     // the calendar's view (Bulwark keeps viewMode in the device's calendar-storage)
     "calendarViewMode", "protocolOpenMode", "notificationMutes",
     // sends data somewhere, or tells senders something
-    "pushRelayUrl", "phishingReportAddress", "readReceiptResponse", "requestReadReceiptDefault", "proofreading",
+    "pushRelayUrl", "phishingReportAddress", "readReceiptResponse", "requestReadReceiptDefault", "requestDsnDefault", "proofreading",
     // loads remote content
     "trustedSenders", "trustedSendersFrom", "trustedSendersAddressBook", "externalContentPolicy",
     "gravatarAvatars", "senderFavicons", "showAvatarsInJunk",
@@ -1757,7 +1757,7 @@ mod tests {
         }
         assert_eq!(v.len(), 12, "{v:?}");
         for k in ["enabledPlugins", "pluginBindings", "pluginGrants", "settingsSyncDisabled", "trustedSenders", "externalContentPolicy",
-            "pushRelayUrl", "gravatarAvatars", "senderFavicons", "doNotDisturb", "readReceiptResponse", "requestReadReceiptDefault",
+            "pushRelayUrl", "gravatarAvatars", "senderFavicons", "doNotDisturb", "readReceiptResponse", "requestReadReceiptDefault", "requestDsnDefault",
             "externalRecipientConfirm", "externalSenderLabel", "showAvatarsInJunk", "deleteAction", "permanentlyDeleteJunk",
             "sendConfirmation", "sendDelaySeconds", "confirmDelete", "confirmArchive", "confirmBulkDelete", "attachmentReminderEnabled",
             "emptySubjectWarningEnabled", "placeholderWarningEnabled", "phishingReportAddress", "debugMode", "proofreading"] {
