@@ -3340,6 +3340,8 @@ mod tests {
         assert!(crate::rte::to_text().contains("a <b> line"));
         // plain-text mode: the text of the template
         crate::settings::set_pref("plainTextMode", json!(true));
+        // (an open composer keeps its mode: this stands for one opened after the change)
+        compose::clear_recovery_mode();
         let r = c.insert_template_body(&t, &values);
         assert!(!r.html && !r.body.contains("<strong") && !r.body.contains("<li") && r.body.contains("Hi A<b>"), "{}", r.body);
     }
@@ -3535,6 +3537,8 @@ mod tests {
         let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
         assert!(f.html && f.body.contains("<h2") && f.body.contains("<em>end</em>"), "{}", f.body);
         crate::settings::set_pref("plainTextMode", json!(true));
+        assert!(c.rich_format_active(), "an open composer keeps its mode");
+        compose::clear_recovery_mode();
         assert!(!c.rich_format_active());
         let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
         assert!(!f.html && !f.body.contains('<'));
