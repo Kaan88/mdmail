@@ -1413,10 +1413,43 @@ impl Shell {
                     self.compose_from(cx, index);
                 }
                 self.focus.focus(Fid::Comp(CPart::Body));
+                self.upload_template_images(cx);
             }
             DialogAction::Save(name) if name.is_empty() => k.dialog = Some(Dialog::save(k.input(Fld::Subject))),
             DialogAction::Save(name) => self.save_composer_template(cx, &name),
         }
+    }
+
+    /// The images a template brought in are uploaded so they go out as inline parts (Bulwark
+    /// embedTemplateImages); the send waits for them, and one that fails is taken out again.
+    fn upload_template_images(&mut self, cx: &mut Cx<'_, Msg>) {
+        let pending = crate::rte::pending_inline_images();
+        if pending.is_empty() { return; }
+        match &self.session {
+            Session::Live { client, .. } => {
+                for (cid, bytes, mime) in pending {
+                    let c = client.clone();
+                    let guard = client.clone();
+                    std::thread::spawn(move || {
+                        let result = c.upload(bytes, &mime).map(|(blob, _)| blob);
+                        post::hop(move |sh, cx| {
+                            if !sh.is_live(&guard) { return; }
+                            match result {
+                                Ok(blob) => crate::rte::set_image_blob(&cid, &blob),
+                                Err(error) => {
+                                    crate::rte::remove_inline_image(&cid);
+                                    if let Some(k) = sh.composer.as_mut() { k.note = format!("A template image could not be uploaded and was left out: {error}"); k.note_error = true; }
+                                }
+                            }
+                            if let Some(k) = sh.composer.as_mut() { k.body_dirty = true; }
+                            cx.request_redraw_all();
+                        });
+                    });
+                }
+            }
+            _ => for (cid, ..) in pending { crate::rte::set_image_blob(&cid, "demo-blob"); },
+        }
+        cx.request_redraw_all();
     }
 
     fn save_composer_template(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {

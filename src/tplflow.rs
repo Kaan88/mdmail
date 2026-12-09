@@ -52,8 +52,9 @@ pub struct Applied {
 pub fn apply(t: &Value, values: &HashMap<String, String>, plain_draft: bool, subject_empty: bool) -> Applied {
     let r = render(t, values, plain_draft);
     let blocks = if r.html { rte::html::import(&r.body) } else { rte::html::import_text(&r.body) };
-    let at = rte::with(|e| e.sel.focus);
-    rte::insert_template_at(at, at, blocks);
+    let mut blocks = blocks;
+    rte::embed_template_images(&mut blocks);
+    rte::with(|e| e.insert_template_blocks(blocks));
     applied(t, &r, subject_empty)
 }
 
