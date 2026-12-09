@@ -16,16 +16,21 @@ table in wave 1.
 
 ## Masked addresses (the owner's report)
 
-They are hidden, not missing. Stalwart Community answers `x:MaskedEmail` with `forbidden` "only
-available in the Enterprise edition" (`stalwart/crates/jmap/src/registry/mod.rs:24-43`). mdmail
-reads that as unavailable and hides the section with no word (`src/masked.rs:44-47`,
-`src/server_settings.rs:548-551`). Bulwark hides it the same way (its CHANGELOG, #1624). mdmail then
-contradicts itself: Settings search still finds "Masked addresses" and the composer's From menu
-still offers "New masked address…", which fails.
+Not an Enterprise gate: Stalwart dropped MaskedEmail from its Enterprise-only objects in v1.1.1
+(2026-11-16), and the owner's server is Enterprise anyway. (The first audit read a source checkout
+from 2026-11-10 and got this wrong.)
 
-Fix (S): show "Masked addresses need Stalwart Enterprise" in place of the section; gate the
-composer entry and the search hits the same way; add Bulwark 1.22.0's domain picker (#1703). A
-browser sign-in without Stalwart's scopes also hides it; say so there.
+mdmail detects them exactly as Bulwark does: the section shows only when the session lists
+`urn:stalwart:jmap` (or the Inbuxa capability) in the account's `accountCapabilities`
+(`src/masked.rs:52`, `src/server_settings.rs:531`); without it the section is hidden with no word.
+Most likely cause: a browser (OAuth) sign-in whose token lacks Stalwart's scopes, so the session
+leaves `urn:stalwart:jmap` out. To confirm (read-only): read the session's `accountCapabilities` for
+the account, and compare a fresh browser sign-in (0.9.0 asks for the scopes) with an app-password
+sign-in.
+
+Fix (S), whatever the cause: never hide silently. Say why the section is missing (no capability,
+sign in again to allow it, refused by the server), gate the composer's "New masked address…" and the
+search hits the same way, and add Bulwark 1.22.0's domain picker (#1703).
 
 ## Wave 1: things that are wrong today (S each)
 
@@ -40,7 +45,7 @@ browser sign-in without Stalwart's scopes also hides it; say so there.
    (`src/dashboard.rs:731` only knows `unknownMethod`), and the Accounts Quota column is always empty
    (`src/admin.rs:215`). Admin also disappears without a word when no API key is stored for that
    server.
-5. **Masked addresses**, as above.
+5. **Masked addresses**: find the cause on the owner's server, then the fix above.
 6. **Contact categories** Settings section is an empty heading (`src/contacts.rs:710,717` have no
    caller). Wire it or drop the heading.
 7. **parity.csv** corrections from both audits.
@@ -51,8 +56,8 @@ browser sign-in without Stalwart's scopes also hides it; say so there.
 | --- | --- | --- |
 | Rich composer on by default (now behind `MDMAIL_RICH_COMPOSE=1`, `src/compose.rs:917`) | L | ROADMAP #1 |
 | Sender check shown: forged/unverified From warning and an SPF/DKIM/DMARC details panel (verdict already in `auth.rs`, `trust.rs`) | M | audit-mail |
-| Answer invitations you receive (archived group D; a single user still gets invites) | M | audit-other |
-| Templates, with 1.22.2's "Save as template" (archived group P, but personal; `docs/FEATURE-CUT.md` still says Keep) | M | audit-mail |
+| Answer invitations you receive: restore archived group D (owner: yes, 2026-12-09) | M | audit-other, ARCHIVE.md |
+| Templates, with 1.22.2's "Save as template": restore archived group P (owner: yes, 2026-12-09) | M | audit-mail, ARCHIVE.md |
 | Two-step sign-in setup QR code (`src/security.rs:500-503` shows only the secret) | S | audit-other |
 | Saved searches (1.22.2) | M | audit-mail |
 | Whole-account mail backup (`mailexport::export_account`, no entry point) | S | audit-other |
@@ -98,9 +103,10 @@ every page gets "earlier names" for search; saved setting keys don't change, and
 not saved across restarts, so nothing needs migrating. Risk: the ids `privacy` and `backup` change
 meaning; the places that name them and about 16 tests change in lane 2.
 
-**Owner's decision:** Bulwark puts 10 settings on Accessibility (text size, message text size, show
-messages as, plain-text font, actions button, unread counts, notification duration, the three
-confirm-before switches). Follow Bulwark, or keep their current homes? Lane 10 waits for it.
+**Owner's decision (2026-12-09):** Accessibility follows Bulwark: the 10 settings it puts there
+(text size, message text size, show messages as, plain-text font, actions button, unread counts,
+notification duration, the three confirm-before switches) move to Accessibility. No new
+Accessibility features for now.
 
 Lanes, in order (S about half a day, M one to two days; detail in settings-plan.md §7):
 
@@ -112,7 +118,7 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
 7. Message list absorbs Deleting & retention (S).
 8. Reading › Downloads (S).
 9. Notifications in Bulwark's order (S).
-10. Accessibility homes (M, waits for the owner).
+10. Accessibility homes, as Bulwark (M).
 11. Capability gating (M).
 12. Bulwark's search matcher (M).
 13. Admin layout (M, can run any time after lane 1).
