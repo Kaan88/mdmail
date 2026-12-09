@@ -1835,9 +1835,13 @@ mod careful_tests {
             let named = red_words.iter().any(|w| title.to_lowercase().contains(w) || action.to_lowercase().contains(w));
             assert_eq!(red, tone == Tone::Destructive, "{ask:?}");
             if red { assert!(named, "red without a deletion: {title} / {action}"); }
-            // Cancel left of the action, both right-aligned, one height
+            // Cancel left of the action, both right-aligned in the card, one height. Measured
+            // against the card, not a fixed x: label widths follow the platform's font (the
+            // Linux fallback is wider than Segoe UI); the footer sits 1 px inside the card's border
             let r = d.draw(&mut p, &mdshared_ui::theme::LIGHT, win, 14.0, Default::default(), 1.0, 0);
-            assert!(r[0].right() < r[1].x && r[1].x > 500.0, "{ask:?}");
+            let card = mdshared_ui::overlay::dialog_card(d.width, 0.0, win.w, win.h);
+            let pad = mdshared_ui::overlay::DIALOG_PAD;
+            assert!(r[0].right() < r[1].x && (r[1].right() - (card.right() - pad)).abs() <= 1.0 && r[0].x >= card.x + pad, "{ask:?} {r:?} {card:?}");
             assert!(r.iter().all(|r| r.h == crate::ui::tokens::BTN_H));
             // focus starts where the tone says; Enter answers it, Escape answers Cancel
             let focus = d.default_focus();
