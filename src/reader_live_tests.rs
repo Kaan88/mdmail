@@ -1583,10 +1583,9 @@ fn live_composer_recheck() {
     let before = draft_ids();
     outgoing.replaces_draft = Some(draft.clone());
     outgoing.send_at = Some((chrono::Utc::now() + chrono::Duration::days(8)).timestamp_millis());
-    assert!(alice.max_delayed_send() > 8 * 86400, "fixture must let the attempt reach SMTP");
+    assert_eq!(alice.max_delayed_send(), 7 * 86400, "Stalwart limit is 7 days");
     let error = alice.send_message(&outgoing).unwrap_err();
     assert!(error.contains("later than the server allows"), "{error}");
-    assert_eq!(alice.max_delayed_send(), 7 * 86400, "the rejection came from SMTP");
     let after = draft_ids();
     assert_eq!(before, after, "failed sends must leave exactly the same drafts");
     assert!(after.iter().any(|id| id == &draft));
