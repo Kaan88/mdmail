@@ -129,12 +129,65 @@ pub(super) fn defer_dpi_resize(timers: &mut super::timers::Timers, scale_changed
     defer
 }
 
-/// Read the native client area after placement. The host caches its size until the first resize
-/// event, which can arrive after the initial draw.
-pub(super) fn client_size(window: &winit::window::Window, fallback: (f32, f32)) -> (f32, f32) {
-    let size = window.inner_size();
-    if size.width == 0 || size.height == 0 { return fallback; }
-    logical_client_size(size.width, size.height, window.scale_factor())
+/// The window's surface around the client area the toolkit lays out. On Linux the toolkit's
+/// shadow (`host-shadow` with `client-margin`) can make winit's window larger than the client area
+/// by a margin on every side: `Cx::window`'s `inner_size` is then the surface, while `Cx::size` is
+/// the client area. The margin is not told; it is learnt as the difference while the two are
+/// read together (the start, every resize and change of scale, where the margin can change: a
+/// maximize or tile on Wayland). Elsewhere it stays 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Surface {
+    /// How much wider and higher the surface is than the client area, device px.
+    extra: (u32, u32),
+}
+
+impl Surface {
+    /// Learns the margin from the window's surface and the host's client `size` (logical px) at
+    /// `scale`, read at the same moment.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub(super) fn learn(&mut self, window: &winit::window::Window, size: (f32, f32), scale: f32) {
+        #[cfg(target_os = "linux")]
+        {
+            let s = window.inner_size();
+            if s.width == 0 || s.height == 0 { return; }
+            self.extra = surface_extra((s.width, s.height), size, scale);
+        }
+    }
+
+    /// The native client area after placement, logical px: the surface less the margin. Read
+    /// from the window because the host keeps its size until the first resize event, which can
+    /// come after the first draw (a restored size).
+    pub(super) fn client_size(&self, window: &winit::window::Window, fallback: (f32, f32)) -> (f32, f32) {
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 { return fallback; }
+        let w = size.width.saturating_sub(self.extra.0).max(1);
+        let h = size.height.saturating_sub(self.extra.1).max(1);
+        logical_client_size(w, h, window.scale_factor())
+    }
+
+    /// The client area inside a surface at `origin` (screen) of `size`, device px: moved in and
+    /// made smaller by the margin.
+    pub(super) fn client_rect(&self, origin: (i32, i32), size: (u32, u32)) -> ((i32, i32), (u32, u32)) {
+        let (mx, my) = (self.extra.0 / 2, self.extra.1 / 2);
+        ((origin.0.saturating_add(mx as i32), origin.1.saturating_add(my as i32)),
+            (size.0.saturating_sub(self.extra.0), size.1.saturating_sub(self.extra.1)))
+    }
+
+    /// A client-area size (logical px) as the surface size winit's `request_inner_size` takes.
+    pub(super) fn surface_size(&self, w: f64, h: f64, scale: f64) -> (f64, f64) {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        (w + f64::from(self.extra.0) / scale, h + f64::from(self.extra.1) / scale)
+    }
+}
+
+/// How much larger (device px) a `surface` is than a client area of `size` logical px at `scale`;
+/// never negative, and 0 for a difference of rounding only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn surface_extra(surface: (u32, u32), size: (f32, f32), scale: f32) -> (u32, u32) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let device = |l: f32| (l * scale).round().max(0.0) as u32;
+    let d = |s: u32, l: f32| { let e = s.saturating_sub(device(l)); if e <= 1 { 0 } else { e } };
+    (d(surface.0, size.0), d(surface.1, size.1))
 }
 
 fn logical_client_size(w: u32, h: u32, scale: f64) -> (f32, f32) {
@@ -397,6 +450,26 @@ mod tests {
     use super::*;
 
     const M: Metrics = Metrics::DEFAULT;
+
+    #[test]
+    fn the_shadow_margin_is_learnt_from_the_surface_and_the_client_area() {
+        // Linux's client-drawn shadow: 36 px on every side at scale 1, 54 at 1.5
+        assert_eq!(surface_extra((1280, 800), (1208.0, 728.0), 1.0), (72, 72));
+        assert_eq!(surface_extra((1920, 1200), (1172.0, 728.0), 1.5), (162, 108));
+        // no margin, or one of rounding only (a client size that is not whole at 1.25)
+        assert_eq!(surface_extra((1280, 800), (1280.0, 800.0), 1.0), (0, 0));
+        assert_eq!(surface_extra((1001, 751), (800.4, 600.4), 1.25), (0, 0));
+        // a surface read smaller than the client area (a size still on its way) is no margin
+        assert_eq!(surface_extra((1000, 700), (1208.0, 728.0), 1.0), (0, 0));
+        // a scale that is not one counts as 1
+        assert_eq!(surface_extra((1280, 800), (1208.0, 728.0), f32::NAN), (72, 72));
+        let s = Surface { extra: (72, 72) };
+        assert_eq!(s.surface_size(1208.0, 728.0, 1.0), (1280.0, 800.0));
+        assert_eq!(s.surface_size(800.0, 600.0, 2.0), (836.0, 636.0));
+        assert_eq!(Surface::default().surface_size(800.0, 600.0, 1.5), (800.0, 600.0));
+        assert_eq!(s.client_rect((60, 50), (1280, 800)), ((96, 86), (1208, 728)));
+        assert_eq!(Surface::default().client_rect((60, 50), (1280, 800)), ((60, 50), (1280, 800)));
+    }
 
     #[test]
     fn responsive_breakpoints_keep_manual_list_focus() {

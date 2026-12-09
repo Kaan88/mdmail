@@ -316,29 +316,39 @@ pub fn shell_html() -> String {
     let shell_js = SHELL_JS.replacen("card=false", "card=true", 1);
     #[cfg(not(target_os = "macos"))]
     let shell_js = SHELL_JS;
-    shell_page(&shell_js)
+    shell_page(&shell_js, crate::ui::body_menu::JS)
 }
+
+/// How the shell's scripts post to the app; [`gtk_shell_html`] stamps it in each of them.
+#[cfg(any(test, all(target_os = "linux", feature = "linux-web")))]
+const PLAIN_POST: &str = "function post(m){try{window.ipc.postMessage(m)}catch(e){}}";
 
 #[cfg(all(target_os = "linux", feature = "linux-web"))]
 pub(crate) fn gtk_shell_html(nonce: &str) -> String {
-    // WebKitGTK's wry IPC callback reports the top-level URL even for senders
-    // in a frame. Keep an unguessable token inside the shell's private closure.
-    // The script removes its source before creating an untrusted srcdoc.
-    let js = SHELL_JS.replacen("card=false", "card=true", 1).replacen(
-        "function post(m){try{window.ipc.postMessage(m)}catch(e){}}",
-        &format!("document.currentScript.remove();function post(m){{try{{window.ipc.postMessage({}+m)}}catch(e){{}}}}", serde_json::json!(nonce)),
-        1,
-    );
-    shell_page(&js)
+    let js = SHELL_JS.replacen("card=false", "card=true", 1);
+    shell_page(&stamp_post(&js, nonce), &stamp_post(crate::ui::body_menu::JS, nonce))
 }
 
-fn shell_page(shell_js: &str) -> String {
+/// WebKitGTK's wry IPC callback reports the top-level URL even for senders in a frame, so the
+/// app reads only messages that start with an unguessable token, kept inside each script's
+/// private closure; the script removes its source before any untrusted srcdoc exists. Both
+/// scripts post: the shell's and the body menu's (`ctx:`, the right-click menu). Without the
+/// token in the menu's, every right-click in a message was dropped (L1).
+#[cfg(any(test, all(target_os = "linux", feature = "linux-web")))]
+fn stamp_post(js: &str, nonce: &str) -> String {
+    js.replacen(
+        PLAIN_POST,
+        &format!("document.currentScript.remove();function post(m){{try{{window.ipc.postMessage({}+m)}}catch(e){{}}}}", serde_json::json!(nonce)),
+        1,
+    )
+}
+
+fn shell_page(shell_js: &str, menu_js: &str) -> String {
     let bg = reader_bg();
     format!(
         "<!doctype html><html style=\"background:{bg}\"><head><meta charset=utf-8>{NO_DNS_PREFETCH}\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' *; font-src * data:; img-src * data:; script-src 'unsafe-inline'; base-uri 'none'; frame-src 'self' about:; object-src 'none'; form-action 'none'\">\
-<style>html,body{{margin:0;padding:0;height:100%;overflow:hidden}}</style></head><body><script>{shell_js}</script><script>{}</script></body></html>",
-        crate::ui::body_menu::JS
+<style>html,body{{margin:0;padding:0;height:100%;overflow:hidden}}</style></head><body><script>{shell_js}</script><script>{menu_js}</script></body></html>"
     )
 }
 
@@ -1361,5 +1371,22 @@ mod blocked_image_tests {
         assert!(o.contains("<img data-blocked=\"1\" data-blocked-src=\"http://e.x/a.png\" role=\"img\""), "the label sits where alt was: {o}");
         // a name without a value and an alt-less picture
         assert!(blocked_images("<img src=http://e.x/a.png>").contains("data-blocked-src=http://e.x/a.png"));
+    }
+}
+
+#[cfg(test)]
+mod gtk_post_tests {
+    use super::{stamp_post, PLAIN_POST, SHELL_JS};
+
+    #[test]
+    fn both_shell_scripts_post_with_the_token_on_linux() {
+        // the shell's and the body menu's scripts each post once through the same plain function,
+        // and both are stamped: the menu's unstamped `ctx:` was dropped by the Linux IPC check (L1)
+        for js in [SHELL_JS, crate::ui::body_menu::JS] {
+            assert_eq!(js.matches(PLAIN_POST).count(), 1);
+            let stamped = stamp_post(js, "n0nce");
+            assert!(!stamped.contains(PLAIN_POST));
+            assert!(stamped.contains("document.currentScript.remove();function post(m){try{window.ipc.postMessage(\"n0nce\"+m)}catch(e){}}"));
+        }
     }
 }

@@ -237,6 +237,7 @@ impl MailWeb {
             WebViewExt::settings(&widget).ok_or("WebKitGTK settings are unavailable.")?;
         settings.set_enable_dns_prefetching(false);
         settings.set_enable_hyperlink_auditing(false);
+        settings.set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
         if pdf && !widget.can_show_mime_type("application/pdf") {
             return Err("This WebKitGTK installation cannot display PDF files inline.".into());
         }
