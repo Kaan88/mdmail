@@ -305,6 +305,10 @@ pub struct Composer {
     pub(crate) writing_enabled: bool,
     writing_base: Option<StepId>,
     writing_edits: Vec<RichSnapshot>,
+    /// A formatted template went into the text area's document: the draft goes out as HTML (unless
+    /// "Plain text only" is on). Not derived from the document: with the rich editor off, a
+    /// document's own formatting (a signature's, say) is sent as text, the flag-off contract.
+    template_html: bool,
     body_doc_step: Option<StepId>,
     body_step_before: Option<RichSnapshot>,
     quote_folds: Vec<QuoteFoldStep>,
@@ -470,6 +474,7 @@ impl Composer {
             writing_enabled: !crate::automation::enabled() && !crate::ui::demo::enabled()
                 && !crate::ai::Config::load_local().hidden,
             writing_edits: Vec::new(),
+            template_html: false,
             writing_base: None,
             body_doc_step: None,
             body_step_before: None,
@@ -714,6 +719,72 @@ impl Composer {
             self.body.select_range(range.clone());
             if let Some(rich) = &mut self.rich_body { rich.select(range.clone()); }
         }
+    }
+
+    /// Whether the draft goes out with formatting ("Plain text only" is off): templates then keep
+    /// theirs, on every surface (Bulwark: isHTML = !plainTextMode).
+    pub(super) fn rich_format_active(&self) -> bool { !crate::settings::bool_pref("plainTextMode", false) }
+
+    /// Put a template's body in at the caret (replacing the selection). With formatting on, its
+    /// blocks go in whole: into the opt-in rich editor, else into the document the text area
+    /// shows (signature and quoted original stay) as one undoable step. Plain-text mode inserts
+    /// its text.
+    pub(super) fn insert_template_body(&mut self, template: &serde_json::Value, values: &std::collections::HashMap<String, String>) -> crate::tplflow::Rendered {
+        let rich = self.rich_format_active();
+        let content = crate::tplflow::render(template, values, !rich);
+        if !rich {
+            self.body_dirty |= self.insert_body_text(&content.body);
+            return content;
+        }
+        let mut blocks = if content.html { crate::rte::html::import(&content.body) } else { crate::rte::html::import_text(&content.body) };
+        crate::rte::embed_template_images(&mut blocks);
+        if blocks.is_empty() { return content; }
+        if let Some(rich_body) = &self.rich_body {
+            let shown = crate::rte::template_doc(&rich_body.editor.doc, crate::rte::model::Pos::new(0, 0), crate::rte::model::Pos::new(0, 0), blocks.clone());
+            if shown.as_ref().is_some_and(RichBody::supported) {
+                self.format_edit(|e| e.insert_template_blocks(blocks));
+                return content;
+            }
+            // blocks the opt-in editor cannot show (tables, images, rules, code) go out all the
+            // same: the text area takes over, with the caret and selection where they were
+            let sel = self.body.selection();
+            self.body_dirty = true;
+            self.sync_body();
+            self.reload_body();
+            let len = self.body.text().len();
+            let (a, b) = (sel.start.min(len), sel.end.min(len));
+            if self.body.text().is_char_boundary(a) && self.body.text().is_char_boundary(b) { self.body.select_range(a..b); }
+        }
+        self.insert_template_in_text_area(blocks, &content);
+        content
+    }
+
+    fn insert_template_in_text_area(&mut self, blocks: Vec<crate::rte::model::Block>, content: &crate::tplflow::Rendered) {
+        use crate::rte::model::Kind;
+        self.sync_body();
+        let (body, sel) = (self.body.text().to_string(), self.body.selection());
+        let before = crate::rte::doc();
+        let projected = self.writing_projection(&before, &body);
+        let doc = crate::rte::projected_pos(&before, &projected, &body, sel.start)
+            .zip(crate::rte::projected_pos(&before, &projected, &body, sel.end))
+            .and_then(|(a, b)| crate::rte::template_doc(&before, a, b, blocks.clone()));
+        self.discard_armed = None;
+        let Some(doc) = doc else {
+            // the caret is somewhere the document has no text (an image, the folded quote): its text
+            let text = if content.html { crate::rte::html::html_text(&content.body) } else { content.body.clone() };
+            self.body_dirty |= self.insert_body_text(&text);
+            return;
+        };
+        self.template_html = true;
+        let simple = blocks.iter().all(|b| matches!(b.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote));
+        if simple && self.commit_doc_edit(before, doc.clone(), &body, sel.clone()) { return; }
+        // images and the like need their markers: the text area is rebuilt (its undo history restarts)
+        compose::commit_rich_document(doc);
+        self.reload_body();
+        let grown = (self.body.text().len() + (sel.end - sel.start)).saturating_sub(body.len());
+        let mut at = (sel.start + grown).min(self.body.text().len());
+        while !self.body.text().is_char_boundary(at) { at -= 1; }
+        self.body.set_caret(at);
     }
 
     /// At an image boundary, printable input starts its own paragraph. The text area's
@@ -1126,11 +1197,12 @@ impl Composer {
             } else {
                 !inline_images && self.quote.is_none()
                     && !self.rich_body.as_ref().is_some_and(|b| has_draft_formatting(&b.editor.doc))
+                    && !self.template_html
             }
         } else {
             let required = inline_images || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
             !required && (crate::settings::bool_pref("plainTextMode", false)
-                || (self.quote.is_none() && !self.authored_formatting()))
+                || (self.quote.is_none() && !self.authored_formatting() && !self.template_html))
         };
         Fields {
             to: self.recip[0].clone(),
@@ -1460,6 +1532,11 @@ impl Composer {
         let mut signature = None;
         if let Some(old) = self.rich_body_text.take() {
             let body = self.body.text();
+            if body == old {
+                self.rich_body_text = Some(old);
+                self.body_dirty = false;
+                return;
+            }
             let (start, end, after) = crate::rte::quote::edit_region(&old, body);
             let before = crate::rte::doc();
             let projected = self.writing_projection(&before, &old);
@@ -1647,7 +1724,7 @@ impl Composer {
     }
 
     pub(crate) fn apply_writing(&mut self, target: &super::composer_writing::Target, text: &str) -> bool {
-        use crate::rte::quote::{clean, QuoteView};
+        use crate::rte::quote::clean;
         if target.blocked.is_some() || self.body.text() != target.original || text.trim().is_empty() { return false; }
         if self.rich_body.is_some() {
             let text = clean(text);
@@ -1667,14 +1744,21 @@ impl Composer {
             text.push_str("\n\n");
         }
         let Some(doc) = crate::rte::replace_projected(&before, &projected, &target.original, target.range.clone(), &text) else { return false };
-        let (new, quote) = QuoteView::lift(&self.writing_projection(&doc, &target.original));
-        if new == target.original { return true; }
-        let prefix = &target.original[..target.range.start];
-        let suffix = &target.original[target.range.end..];
+        self.commit_doc_edit(before, doc, &target.original, target.range.clone())
+    }
+
+    /// Put an edited document into the text area as one undoable step: `doc` is `before` changed
+    /// over `range` of `original` (the text now in the area).
+    fn commit_doc_edit(&mut self, before: crate::rte::model::Doc, doc: crate::rte::model::Doc, original: &str, range: std::ops::Range<usize>) -> bool {
+        use crate::rte::quote::QuoteView;
+        let (new, quote) = QuoteView::lift(&self.writing_projection(&doc, original));
+        if new == original { return true; }
+        let prefix = &original[..range.start];
+        let suffix = &original[range.end..];
         let (range, preview) = match new.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) {
-            Some(preview) => (target.range.clone(), preview),
+            Some(preview) => (range.clone(), preview),
             // A rich block can change its plain projection, such as list numbering.
-            None => (0..target.original.len(), new.as_str()),
+            None => (0..original.len(), new.as_str()),
         };
         let old_id = self.writing_state();
         let old_bytes = (!self.writing_edits.iter().any(|(id, ..)| *id == old_id))
@@ -3202,6 +3286,241 @@ mod tests {
         c.sync_body();
         assert!(!c.quote.as_ref().unwrap().open);
         assert_eq!(compose::outgoing(&c.saved_form()).text.matches("Updated quote").count(), 1);
+    }
+
+    fn formatted_draft_composer() -> Composer {
+        use crate::rte::{html, model::Doc};
+        let doc = Doc { blocks: html::import("<h2>Draft</h2><p>Body <em>end</em></p>") };
+        let draft = serde_json::json!({"id": "d", "keywords": {"$draft": true},
+            "htmlBody": [{"partId": "h", "type": "text/html"}], "bodyValues": {"h": {"value": html::export(&doc)}}});
+        let (opening, _) = compose::start_draft(&draft);
+        let c = Composer::new_with_editor("Draft", "", &opening, true);
+        assert!(c.rich_body_active());
+        c
+    }
+
+    #[test]
+    fn template_insert_keeps_formatting_in_the_rich_editor_and_text_in_plain_mode() {
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        compose::reset();
+        let t = json!({"subject": "", "isHTML": true, "body": "<p>Hi <strong>{{name}}</strong></p><ul><li>one</li></ul>"});
+        let values: std::collections::HashMap<String, String> = [("name".to_string(), "A<b>".to_string())].into();
+        let mut c = formatted_draft_composer();
+        c.rich_body.as_mut().unwrap().select(0..0);
+        let r = c.insert_template_body(&t, &values);
+        assert!(r.html);
+        c.sync_body();
+        let html = crate::rte::to_html();
+        assert!(html.contains("<strong>A&lt;b&gt;</strong>") && html.contains("<ul") && html.contains("<li") && html.contains("<em>end</em>"), "{html}");
+        // a text template goes in as paragraphs, not markup
+        let mut c = formatted_draft_composer();
+        c.rich_body.as_mut().unwrap().select(0..0);
+        c.insert_template_body(&json!({"subject": "", "isHTML": false, "body": "a <b> line"}), &Default::default());
+        c.sync_body();
+        assert!(crate::rte::to_text().contains("a <b> line"));
+        // plain-text mode: the text of the template
+        crate::settings::set_pref("plainTextMode", json!(true));
+        let r = c.insert_template_body(&t, &values);
+        assert!(!r.html && !r.body.contains("<strong") && !r.body.contains("<li") && r.body.contains("Hi A<b>"), "{}", r.body);
+    }
+
+    fn reply_with_signature_composer(rich_mode: bool) -> Composer {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        let mut sig = rte::html::import("<p><b>Robin</b></p>").remove(0);
+        sig.signature = true;
+        rte::set_doc(Doc { blocks: vec![Block::para("My reply"),
+            Block::new(Kind::Quoted { html: "<p>Original quote</p>".into(), text: "Original quote".into(), open: false, cite: true }), sig] });
+        let _ = rich_mode;
+        Composer::new("Reply", "", &compose::Opening::default())
+    }
+
+    #[test]
+    fn template_insert_on_the_standard_surface_keeps_formatting_signature_and_quote() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let t = json!({"subject": "", "isHTML": true, "body": "<p>Hi <strong>{{name}}</strong></p><ul><li>one</li></ul>"});
+        let values: std::collections::HashMap<String, String> = [("name".to_string(), "Ann".to_string())].into();
+        for rich in [false, true] {
+            let _mode = compose::RichEditorScope::for_mode(rich);
+            compose::reset();
+            let mut c = reply_with_signature_composer(rich);
+            assert!(!c.rich_body_active());
+            c.body.set_caret(0);
+            let r = c.insert_template_body(&t, &values);
+            assert!(r.html);
+            c.sync_body();
+            let html = crate::rte::to_html();
+            assert!(html.contains("<strong>Ann</strong>") && html.contains("<li"), "{rich} {html}");
+            assert_eq!(html.matches("Robin").count(), 1, "{rich} {html}");
+            assert_eq!(html.matches("Original quote").count(), 1, "{rich} {html}");
+            assert!(html.find("Ann").unwrap() < html.find("My reply").unwrap(), "{html}");
+            let doc = crate::rte::doc();
+            assert!(doc.blocks.iter().any(|b| b.signature) && doc.blocks.iter().any(|b| matches!(b.kind, crate::rte::model::Kind::Quoted { .. })));
+            // caret at the end of the reply text: after "My reply", whole blocks, not merged into it
+            let mut c = reply_with_signature_composer(rich);
+            let end = "My reply".len();
+            c.body.set_caret(end);
+            c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<p>Regards</p>"}), &Default::default());
+            c.sync_body();
+            let doc = crate::rte::doc();
+            let texts: Vec<String> = doc.blocks.iter().map(|b| b.text()).collect();
+            assert_eq!(&texts[..2], ["My reply", "Regards"], "{rich} {texts:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_message_with_a_formatted_template_is_sent_and_saved_as_html() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let t = json!({"subject": "", "isHTML": true, "body": "<p>Hi <strong>Ann</strong></p>"});
+        for rich in [false, true] {
+            let _mode = compose::RichEditorScope::for_mode(rich);
+            compose::reset();
+            crate::rte::set_doc(crate::rte::model::Doc::default());
+            let mut c = Composer::new("New", "", &compose::Opening::default());
+            c.insert_template_body(&t, &Default::default());
+            c.sync_body();
+            for form in [c.saved_form(), c.form()] {
+                let out = compose::outgoing(&form);
+                assert!(out.html.as_deref().is_some_and(|h| h.contains("<strong>Ann</strong>")), "{rich} {:?}", out.html);
+            }
+            // "Plain text only" wins, in both branches
+            crate::settings::set_pref("plainTextMode", json!(true));
+            let form = c.form();
+            assert!(form.plain && compose::outgoing(&form).html.is_none(), "{rich}");
+            crate::settings::set_pref("plainTextMode", json!(false));
+        }
+    }
+
+    #[test]
+    fn template_inserts_keep_the_signature_and_can_be_undone() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let t = json!({"subject": "", "isHTML": true, "body": "<p>Hi <em>Ann</em></p>"});
+        for rich in [false, true] {
+            let _mode = compose::RichEditorScope::for_mode(rich);
+            compose::reset();
+            let mut c = reply_with_signature_composer(rich);
+            let before = c.body.text().to_string();
+            c.body.set_caret(0);
+            c.insert_template_body(&t, &Default::default());
+            c.body.set_caret(0);
+            c.insert_template_body(&t, &Default::default());
+            c.sync_body();
+            let html = compose::outgoing(&c.saved_form()).html.unwrap_or_default();
+            assert!(html.contains("<strong>Robin</strong>") && html.matches("<em>Ann</em>").count() == 2, "{rich} {html}");
+            assert_eq!(html.matches("Original quote").count(), 1, "{rich} {html}");
+            // each insert is one undo step
+            assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
+            c.body_dirty = true;
+            c.sync_body();
+            assert_eq!(crate::rte::to_html().matches("<em>Ann</em>").count(), 1, "{rich}");
+            assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Undo));
+            c.body_dirty = true;
+            c.sync_body();
+            assert_eq!(c.body.text(), before, "{rich}");
+            assert!(!crate::rte::to_html().contains("Ann"), "{rich}");
+        }
+    }
+
+    #[test]
+    fn template_data_images_go_out_as_cid_parts() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let t = json!({"subject": "", "isHTML": true, "body": format!("<p>Logo</p><p><img src=\"data:image/png;base64,{png}\"></p>")});
+        for rich in [false, true] {
+            let _mode = compose::RichEditorScope::for_mode(rich);
+            compose::reset();
+            crate::rte::set_doc(crate::rte::model::Doc::default());
+            let mut c = Composer::new("New", "", &compose::Opening::default());
+            c.insert_template_body(&t, &Default::default());
+            c.sync_body();
+            let pending = crate::rte::pending_inline_images();
+            assert_eq!(pending.len(), 1, "{rich}");
+            crate::rte::set_image_blob(&pending[0].0, "blob-1");
+            let out = compose::outgoing(&c.saved_form());
+            let html = out.html.unwrap_or_default();
+            assert!(!html.contains("data:") && html.contains("cid:"), "{rich} {html}");
+            assert_eq!(out.inline.len(), 1, "{rich}");
+        }
+    }
+
+    #[test]
+    fn template_blocks_go_in_whole_at_the_caret() {
+        use crate::rte::model::{Block, Doc, Pos};
+        use crate::rte::html::import;
+        // caret at the start of a heading: the heading keeps its text and kind
+        let mut d = Doc { blocks: import("<h2>Title</h2><p>Body</p>") };
+        d.insert_whole(Pos::new(0, 0), import("<p>Hello Ann,</p><p>Regards</p>"));
+        let t: Vec<String> = d.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(t, ["Hello Ann,", "Regards", "Title", "Body"]);
+        assert!(matches!(d.blocks[2].kind, crate::rte::model::Kind::Heading(2)));
+        // inside a block it is split; one block keeps its kind
+        let mut d = Doc { blocks: vec![Block::para("abcd")] };
+        d.insert_whole(Pos::new(0, 2), import("<h2>X</h2>"));
+        let t: Vec<String> = d.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(t, ["ab", "X", "cd"]);
+        assert!(matches!(d.blocks[1].kind, crate::rte::model::Kind::Heading(2)));
+        // an empty block is replaced
+        let mut d = Doc { blocks: vec![Block::para("")] };
+        d.insert_whole(Pos::new(0, 0), import("<p>One</p><p>Two</p>"));
+        assert_eq!(d.blocks.iter().map(|b| b.text()).collect::<Vec<_>>(), ["One", "Two"]);
+    }
+
+    #[test]
+    fn rich_editor_template_at_caret_zero_keeps_the_draft_and_unsupported_blocks_fall_back() {
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        compose::reset();
+        let mut c = formatted_draft_composer();
+        c.rich_body.as_mut().unwrap().select(0..0);
+        c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<p>Hello</p><p>Regards</p>"}), &Default::default());
+        let texts: Vec<String> = c.rich_body.as_ref().unwrap().editor.doc.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(texts[..3], ["Hello", "Regards", "Draft"], "{texts:?}");
+        assert!(c.rich_body_active());
+        // a table is not shown by the opt-in editor: the text area takes over, the table is kept
+        c.rich_body.as_mut().unwrap().select(0..0);
+        c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<table><tr><td>cell</td></tr></table>"}), &Default::default());
+        assert!(!c.rich_body_active());
+        assert!(crate::rte::to_html().contains("cell"));
+    }
+
+    #[test]
+    fn quick_save_drops_a_reply_quote_but_keeps_a_forwarded_original() {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        let q = |cite| Block::new(Kind::Quoted { html: "<p>Orig</p>".into(), text: "Orig".into(), open: false, cite });
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(true)] });
+        assert!(!crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(false)] });
+        assert!(crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
+    }
+
+    #[test]
+    fn composer_quick_save_stores_html_when_the_draft_is_rich() {
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        compose::reset();
+        let mut c = formatted_draft_composer();
+        c.sync_body();
+        assert!(c.rich_format_active());
+        let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
+        assert!(f.html && f.body.contains("<h2") && f.body.contains("<em>end</em>"), "{}", f.body);
+        crate::settings::set_pref("plainTextMode", json!(true));
+        assert!(!c.rich_format_active());
+        let (f, _) = crate::tplflow::draft_fields(!c.rich_format_active(), "S", "n");
+        assert!(!f.html && !f.body.contains('<'));
     }
 
     #[test]

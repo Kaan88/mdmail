@@ -229,7 +229,7 @@ The repository is public, and every later phase builds on these.
   - Bcc;
   - rich signatures with a sanitiser;
   - identity order (`preferredIdentityIds`).
-- **Templates (S/M):** editing, rich body, filling placeholders, saving a draft as a template. Done 2026-12-09 (wave2/templates): group P restored, plus 1.22.2's "Save as template…" on a message.
+- **Templates (S/M):** editing, rich body, filling placeholders, saving a draft as a template. Done 2026-12-09 (wave2/templates): group P restored, plus 1.22.2's "Save as template…" on a message; formatting kept on insert and quick save in the rich composer (fix/template-rich).
 - **Vacation (S/M):**
   - choosing who gets the reply;
   - forwarding while away;

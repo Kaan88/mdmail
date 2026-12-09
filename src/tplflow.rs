@@ -52,7 +52,9 @@ pub struct Applied {
 pub fn apply(t: &Value, values: &HashMap<String, String>, plain_draft: bool, subject_empty: bool) -> Applied {
     let r = render(t, values, plain_draft);
     let blocks = if r.html { rte::html::import(&r.body) } else { rte::html::import_text(&r.body) };
-    rte::insert_blocks(blocks);
+    let mut blocks = blocks;
+    rte::embed_template_images(&mut blocks);
+    rte::with(|e| e.insert_template_blocks(blocks));
     applied(t, &r, subject_empty)
 }
 
@@ -93,6 +95,8 @@ pub fn fill_values(t: &Value, sender_name: &str) -> (Vec<String>, HashMap<String
 pub fn draft_fields(plain: bool, subject: &str, name: &str) -> (templates::Fields, bool) {
     let html = !plain;
     let mut d = rte::doc();
+    // the quoted original of a reply is not part of what the user wrote; a forward's original is
+    d.blocks.retain(|b| !matches!(b.kind, rte::model::Kind::Quoted { cite: true, .. }));
     let before = d.blocks.len();
     d.blocks.retain(|b| !matches!(&b.kind, rte::model::Kind::Image(i) if i.cid.is_some()));
     let dropped = d.blocks.len() != before;
@@ -294,6 +298,15 @@ mod tests {
     use serde_json::json;
 
     fn vals(p: &[(&str, &str)]) -> HashMap<String, String> { p.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() }
+
+    #[test]
+    fn rich_draft_quick_save_keeps_formatting_plain_keeps_text() {
+        crate::rte::set_doc(rte::model::Doc { blocks: rte::html::import("<p>Hi <strong>Ann</strong></p><ul><li>one</li></ul>") });
+        let (f, dropped) = draft_fields(false, "S", "n");
+        assert!(f.html && !dropped && f.body.contains("<strong>Ann</strong>") && f.body.contains("<li"), "{}", f.body);
+        let (f, _) = draft_fields(true, "S", "n");
+        assert!(!f.html && !f.body.contains('<') && f.body.contains("Hi Ann"), "{}", f.body);
+    }
 
     #[test]
     fn renders_text_and_html_templates() {
