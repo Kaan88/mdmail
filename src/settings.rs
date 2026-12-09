@@ -1443,17 +1443,27 @@ impl Settings {
                 {
                     let logins = if indexing { vec![] } else { crate::device_sync::account_choices() };
                     let selected = self.str(crate::device_sync::ACCOUNT, "");
-                    let index = logins.iter().position(|(key, _)| *key == selected).unwrap_or(0) as i32;
+                    let found = logins.iter().position(|(key, _)| *key == selected);
                     let mut labels: Vec<_> = logins.iter().map(|(_, label)| label.as_str()).collect();
+                    // no pinned account among the logins: a placeholder, so picking any login
+                    // (even the only one) is a change that pins it (M2)
+                    let index = match found {
+                        Some(i) => i as i32,
+                        None if !labels.is_empty() => { labels.insert(0, "Choose an account"); 0 }
+                        None => 0,
+                    };
                     if labels.is_empty() { labels.push("No account available"); }
                     out.push(select(crate::device_sync::ACCOUNT, "Sync account", "The file lives in this account’s personal Files.", &labels, index));
                     if indexing || crate::device_sync::document_missing() {
                         out.push(text("button", "deviceSync.reupload", "Upload again", "The synced file is gone from Files. Recreate it from this device’s settings.", "Upload again"));
                     }
                     out.push(text("button", "deviceSync.refresh", "Sync now", "Check for changes in the selected account’s Files.", "Sync now"));
-                    out.push(text("password", "deviceSync.passphrase", "Sync passphrase", "Enter your current passphrase, or use at least 12 characters to create one.", ""));
-                    out.push(text("button", "deviceSync.unlock", "Set or enter passphrase", "Remember the passphrase in this device’s OS secret store.", "Set or unlock"));
-                    out.push(text("button", "deviceSync.rotate", "Change passphrase", "Unlock with your current passphrase first, then enter the new one above.", "Change"));
+                    // the keys' "this device only" override refuses a passphrase: no buttons then (M1)
+                    if indexing || !self.bool("deviceSync.only.keys", false) {
+                        out.push(text("password", "deviceSync.passphrase", "Sync passphrase", "Enter your current passphrase, or use at least 12 characters to create one.", ""));
+                        out.push(text("button", "deviceSync.unlock", "Set or enter passphrase", "Remember the passphrase in this device’s OS secret store.", "Set or unlock"));
+                        out.push(text("button", "deviceSync.rotate", "Change passphrase", "Unlock with your current passphrase first, then enter the new one above.", "Change"));
+                    }
                     out.push(row("section", "", "Devices", "Last sync reported by each installation."));
                     for (label, last_sync) in status.devices {
                         let time = chrono::DateTime::from_timestamp_millis(last_sync).map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
@@ -1462,7 +1472,8 @@ impl Settings {
                     out.push(row("section", "", "This device only", "Pause sending and receiving for selected sections on this device."));
                     for (section, label) in crate::device_sync::SECTIONS {
                         let key = format!("deviceSync.only.{section}");
-                        out.push(toggle(&key, label, "", self.bool(&key, false)));
+                        let desc = if *section == "history" { "Only recent chats sync (about 1 MiB); older chats stay on each device." } else { "" };
+                        out.push(toggle(&key, label, desc, self.bool(&key, false)));
                     }
                 }
                 out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));

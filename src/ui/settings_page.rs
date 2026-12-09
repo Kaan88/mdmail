@@ -1405,14 +1405,23 @@ impl Page {
         }
         // turning sync on pins the account shown in the dropdown, so a later login change
         // cannot move sync to another account (F21)
-        if r.key == crate::device_sync::ENABLED && v == FormValue::Bool(true) && settings::str_pref(crate::device_sync::ACCOUNT, "").is_empty() {
-            if let Some((key, _)) = crate::device_sync::account_choices().into_iter().next() {
-                Settings::put(crate::device_sync::ACCOUNT, Some(json!(key)));
+        if r.key == crate::device_sync::ENABLED && v == FormValue::Bool(true) {
+            let stored = settings::str_pref(crate::device_sync::ACCOUNT, "");
+            let choices = crate::device_sync::account_choices();
+            if !choices.iter().any(|(key, _)| *key == stored) {
+                if let Some((key, _)) = choices.into_iter().next() {
+                    Settings::put(crate::device_sync::ACCOUNT, Some(json!(key)));
+                }
             }
         }
         if r.key == crate::device_sync::ACCOUNT {
             if let FormValue::Choice(index) = v {
-                if let Some((key, _)) = crate::device_sync::account_choices().get(index as usize) {
+                let stored = settings::str_pref(crate::device_sync::ACCOUNT, "");
+                let choices = crate::device_sync::account_choices();
+                // the "Choose an account" placeholder comes first when nothing listed is pinned
+                let placeholder = !choices.iter().any(|(key, _)| *key == stored);
+                let index = if placeholder { (index as usize).checked_sub(1) } else { Some(index as usize) };
+                if let Some((key, _)) = index.and_then(|i| choices.get(i)) {
                     Settings::put(&r.key, Some(json!(key)));
                     self.reset_form();
                     self.load();

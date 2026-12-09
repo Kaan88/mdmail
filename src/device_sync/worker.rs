@@ -28,6 +28,9 @@ static ACTIVE: Mutex<Option<Arc<Client>>> = Mutex::new(None);
 /// The last sync found its previously synced document gone (F21); Settings offers a re-upload.
 static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const MISSING_NOTE: &str = "The previously synced Files document is missing. Use “Upload again” to recreate it from this device’s settings.";
+const KEYS_OVERRIDE: &str =
+    "Turn off the AI API keys ‘this device only’ override before entering a passphrase.";
+const SIGN_IN_FIRST: &str = "Enable sync and sign in to the sync account first.";
 const CHAT_NOTE: &str = "Only recent AI chats sync (about 1 MiB); older chats stay on each device.";
 static STATUS: Mutex<Status> = Mutex::new(Status {
     note: String::new(),
@@ -137,6 +140,12 @@ pub(crate) fn refresh() {
 pub(crate) fn forget_login(login: &str) {
     secrets::delete(&format!("device-sync-passphrase/{login}"));
     secrets::delete(&format!("device-sync-key-fingerprints/{login}"));
+    // signing out of the pinned account turns sync off rather than letting it fall back to
+    // another login; turning it on again pins the account then shown (M2)
+    if settings::str_pref(ACCOUNT, "") == login {
+        Settings::put(ACCOUNT, None);
+        Settings::put(ENABLED, Some(json!(false)));
+    }
 }
 
 pub(crate) fn active(client: Option<Arc<Client>>) {
@@ -306,7 +315,8 @@ fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
     let mut background = None;
     let mut deadline = None::<Instant>;
     // a passphrase whose sync failed is retried on the next sync, not lost (H6)
-    let mut held: Option<Passphrase> = None;
+    // with the sync account it was entered for: a switch drops it (L11)
+    let mut held: Option<(Passphrase, Option<String>)> = None;
     loop {
         let request = if let Some(at) = deadline {
             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -326,19 +336,32 @@ fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
         }
         deadline = None;
         if let Some(Request::Passphrase(operation)) = &request {
-            held = Some(operation.clone());
+            held = Some((operation.clone(), None));
         }
-        let passphrase = held.as_ref();
         let reupload = matches!(request, Some(Request::Reupload));
-        let result = connection(&mut background).and_then(|client| match client {
-            Some(client) => sync(&client, passphrase, reupload).map(Some),
-            None if passphrase.is_some() => {
-                Err("Enable sync and sign in to the sync account first.".into())
+        let client = connection(&mut background);
+        if let (Ok(Some(client)), Some((_, owner))) = (&client, &mut held) {
+            match owner {
+                Some(key) if key != client.login_key() => held = None,
+                Some(_) => {}
+                None => *owner = Some(client.login_key().to_string()),
             }
+        }
+        let passphrase = held.as_ref().map(|(pass, _)| pass);
+        let result = client.and_then(|client| match client {
+            Some(client) => sync(&client, passphrase, reupload).map(Some),
+            None if passphrase.is_some() => Err(SIGN_IN_FIRST.into()),
             None => Ok(None),
         });
-        if result.is_ok() {
+        // keep a passphrase only across failures that can pass on their own (M1)
+        if result
+            .as_ref()
+            .map_or_else(|note| note == SIGN_IN_FIRST || note == KEYS_OVERRIDE, |_| true)
+        {
             held = None;
+        }
+        if !matches!(&result, Err(note) if note == MISSING_NOTE) {
+            MISSING.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         let (status, changes) = match result {
             Ok(Some(value)) => value,
@@ -839,10 +862,7 @@ fn sync_inner(
         .fold(stamp.0, i64::max);
     write_checkpoint(&path, &checkpoint)?;
     if !keys_allowed && operation.is_some() {
-        return Err(
-            "Turn off the AI API keys ‘this device only’ override before entering a passphrase."
-                .into(),
-        );
+        return Err(KEYS_OVERRIDE.into());
     }
     let pass_slot = format!("device-sync-passphrase/{}", client.login_key());
     let stored = keys_allowed
