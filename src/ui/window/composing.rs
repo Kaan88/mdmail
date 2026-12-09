@@ -2712,7 +2712,8 @@ impl Shell {
 const RESEND_FAILED: &str = "Could not send another copy:";
 
 fn resend_error(error: String) -> String {
-    if error.starts_with("The earlier version was sent.") || error == crate::mail_operations::SEND_UNCONFIRMED {
+    if error.starts_with("The earlier version was sent.") || error == crate::mail_operations::SEND_UNCONFIRMED
+        || error == crate::jmap::SEND_RECHECK_FAILED {
         error
     } else {
         format!("{RESEND_FAILED} {error} Earlier delivery remains unconfirmed.")
@@ -2721,7 +2722,7 @@ fn resend_error(error: String) -> String {
 
 fn send_error_note(error: String) -> String {
     if error.starts_with("The earlier version was sent.") || error.starts_with(RESEND_FAILED)
-        || error == crate::mail_operations::SEND_UNCONFIRMED {
+        || error == crate::mail_operations::SEND_UNCONFIRMED || error == crate::jmap::SEND_RECHECK_FAILED {
         error
     } else {
         format!("Not sent: {error}")
@@ -2735,6 +2736,8 @@ mod tests {
         use crate::mail_operations::SEND_UNCONFIRMED;
         assert_eq!(super::send_error_note(SEND_UNCONFIRMED.into()), SEND_UNCONFIRMED);
         assert_eq!(super::send_error_note(super::resend_error(SEND_UNCONFIRMED.into())), SEND_UNCONFIRMED);
+        use crate::jmap::SEND_RECHECK_FAILED;
+        assert_eq!(super::send_error_note(super::resend_error(SEND_RECHECK_FAILED.into())), SEND_RECHECK_FAILED);
         let refused = super::send_error_note(super::resend_error("The server refused this request.".into()));
         assert!(refused.starts_with("Could not send another copy:"));
         assert!(refused.ends_with("Earlier delivery remains unconfirmed."));
