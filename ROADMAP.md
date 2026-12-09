@@ -59,6 +59,12 @@ mdmail already runs on Stalwart 1.x (x: objects, managed vacation script, photo 
 - **S7.** Resume large blob downloads with HTTP `Range`/`ETag` (v1.2.2) (S).
 - **S8 (maybe).** Working hours from `x:CalendarSettings` (M); server mail rules `x:MailRule` instead of mdmail's own Sieve (L, design choice). Passkeys skipped.
 
+**Bulwark 1.22.2 audit and Settings reorganisation (owner, 2026-12-09)**
+
+Todo: see [docs/bulwark-1.22.2/PLAN.md](docs/bulwark-1.22.2/PLAN.md). Wave 1 fixes what is wrong
+today (rules losing Delivered-to, masked addresses hidden without a word on Stalwart Community,
+invitation buttons that do nothing, Admin on Community); then the Settings lanes in Bulwark's order.
+
 **macOS and Linux reader bugs (owner, 2026-12-08)**
 
 Todo:
