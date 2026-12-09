@@ -142,7 +142,7 @@ jobs:
       - name: Build the tests
         id: build
         run: cargo test --locked --bin mdmail --no-run
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         id: scripts
         with:
           name: bulwark-scripts
@@ -217,7 +217,7 @@ jobs:
       - name: Build the tests
         id: build
         run: cargo test --locked --bin mdmail --no-run
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         id: scripts
         with:
           name: bulwark-scripts
@@ -270,7 +270,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         continue-on-error: true
         with:
           pattern: results-*
