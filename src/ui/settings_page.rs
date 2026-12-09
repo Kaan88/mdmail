@@ -136,6 +136,9 @@ pub enum Act {
 /// Said when a server row is changed before the page has read the server.
 pub const SERVER_WAIT: &str = "Still reading this page from the server: try again in a moment.";
 
+/// Said instead of [`SERVER_WAIT`] when the read failed: nothing is being read any more.
+pub const SERVER_FAILED: &str = "This page could not be read from the server: use Retry on the page.";
+
 /// The parts of pages whose rows come from the server, in part or whole (`server_settings::rows`),
 /// each read by `server_settings::load` under its own name.
 pub const SERVER_PARTS: [&str; 9] = ["account", "addresses", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
@@ -1430,7 +1433,7 @@ impl Page {
         let key = if r.kind == "rule" { format!("server.rule.toggle:{}", r.key) } else { r.key.clone() };
         if key.starts_with("server.") && self.waits_for_key(&key) {
             self.load();
-            return Act::Say(SERVER_WAIT.into());
+            return Act::Say(self.wait_text().into());
         }
         if key.starts_with("server.") { return Act::Server(key, json_of(&v)); }
         if r.key == ai::TAB && self.tab_id() == crate::settings::page::AI {
@@ -1593,6 +1596,12 @@ impl Page {
     /// A live page whose server data has not been read since it was shown.
     pub fn waits_for_server(&self) -> bool { self.srv.is_some() && !self.server_ready }
 
+    /// What a change made before the server data is here answers: still reading, or the read failed.
+    pub fn wait_text(&self) -> &'static str {
+        let failed = !self.server_loading && self.srv.as_ref().is_some_and(|c| !c.lock().unwrap_or_else(|e| e.into_inner()).error.is_empty());
+        if failed { SERVER_FAILED } else { SERVER_WAIT }
+    }
+
     pub fn waits_for_key(&self, key: &str) -> bool {
         if !self.waits_for_server() { return false; }
         if key.starts_with("server.rule.") || key == "server.sieve.text" {
@@ -1622,7 +1631,7 @@ impl Page {
     pub fn close_lines(&mut self, keep: bool) -> Act {
         if self.lines.as_ref().is_some_and(|l| l.saving.is_some()) { return Act::None; }
         if keep && self.lines.as_ref().is_some_and(|l| l.key == "server.sieve.text") {
-            if self.waits_for_server() { return Act::Say(SERVER_WAIT.into()); }
+            if self.waits_for_server() { return Act::Say(self.wait_text().into()); }
             let l = self.lines.as_mut().unwrap();
             l.saving = Some(std::sync::Arc::new(()));
             return Act::Server(l.key.clone(), json!(l.area.text()));

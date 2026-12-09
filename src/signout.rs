@@ -25,7 +25,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, "memory.txt", "avatars"];
+const PROFILE_FILES: &[&str] = &["search-history.json", "files.json", crate::reminders::STATE_FILE, crate::reminders::STATE_BACKUP, "memory.txt", "avatars"];
 
 /// The folders one profile writes account data to.
 #[derive(Clone, Debug)]
@@ -157,7 +157,7 @@ pub fn wipe_with(r: &Roots, who: &Who, remove: &dyn Fn(&Path) -> io::Result<()>,
             continue;
         }
         // calendar.json goes while no reminder runner or webcal refresh writes it (`reminders::update_state`)
-        let _state = (p.file_name().is_some_and(|n| n == crate::reminders::STATE_FILE)).then(crate::reminders::state_guard);
+        let _state = (p.file_name().is_some_and(|n| n == crate::reminders::STATE_FILE || n == crate::reminders::STATE_BACKUP)).then(crate::reminders::state_guard);
         let mut done = false;
         for i in 0..attempts.max(1) {
             if remove(&p).is_ok() || gone(&p) { done = true; break; }
@@ -240,7 +240,17 @@ fn forget_owner(file: &Path, owner: &str) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut v: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text)?;
+    let backup = file.with_file_name(crate::reminders::STATE_BACKUP);
+    let mut v: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            // a torn file: the backup could bring the owner back, so it goes too
+            if let Err(r) = std::fs::remove_file(&backup).or_else(|r| if r.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(r) }) {
+                eprintln!("The calendar state backup could not be removed: {r}");
+            }
+            return Err(e.into());
+        }
+    };
     let mut changed = false;
     for k in ["acked", "lastCheck"] {
         if let Some(o) = v.get_mut(k).and_then(|x| x.as_object_mut()) { changed |= o.remove(owner).is_some(); }
@@ -250,7 +260,13 @@ fn forget_owner(file: &Path, owner: &str) -> io::Result<()> {
         subs.retain(|s| s["owner"] != owner);
         changed |= subs.len() != before;
     }
-    if changed { crate::settings::write_file(file, &v)?; }
+    if changed {
+        crate::settings::write_file(file, &v)?;
+        // the backup still has the owner; the next state write makes a new one
+        if let Err(r) = std::fs::remove_file(&backup) {
+            if r.kind() != io::ErrorKind::NotFound { eprintln!("The calendar state backup could not be removed: {r}"); }
+        }
+    }
     Ok(())
 }
 
