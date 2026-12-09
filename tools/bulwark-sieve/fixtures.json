@@ -104,11 +104,48 @@
     },
     {
       "name": "delivered-to",
-      "knownFailure": "mdmail writes a Delivered to condition back as header \"X-Unknown\" (src/sieve.rs header_name) and keeps version 1",
       "rules": [
         {"id": "d1", "name": "Sent to my alias", "enabled": true, "matchType": "all", "stopProcessing": false,
          "conditions": [{"field": "delivered_to", "comparator": "address_is", "value": "alias@example.com"}],
-         "actions": [{"type": "add_label", "value": "alias"}]}
+         "actions": [{"type": "add_label", "value": "alias"}]},
+        {"id": "d2", "name": "Sent to my domain", "enabled": true, "matchType": "any", "stopProcessing": false,
+         "conditions": [{"field": "delivered_to", "comparator": "domain_is", "value": "example.com"},
+           {"field": "delivered_to", "comparator": "contains", "value": "list"}],
+         "actions": [{"type": "star"}]}
+      ]
+    },
+    {
+      "name": "body-comparators",
+      "rules": [
+        {"id": "b1", "name": "Body tests", "enabled": true, "matchType": "any", "stopProcessing": false,
+         "conditions": [
+           {"field": "body", "comparator": "is", "value": "exact"},
+           {"field": "body", "comparator": "not_is", "value": "other"},
+           {"field": "body", "comparator": "starts_with", "value": "Dear"},
+           {"field": "body", "comparator": "ends_with", "value": "Regards"},
+           {"field": "body", "comparator": "matches", "value": "*order ?*"},
+           {"field": "body", "comparator": "regex", "value": "^[0-9]+$"}],
+         "actions": [{"type": "add_label", "value": "body"}]}
+      ]
+    },
+    {
+      "name": "vacation-audience-period",
+      "options": {"includeVacation": true, "vacationScriptName": "managed",
+        "vacationAudience": {"only": "external", "domains": ["example.com"], "activeFrom": "2026-12-20T08:00:00.000Z", "activeUntil": "2027-01-04T17:00:00.000Z"}},
+      "rules": [
+        {"id": "u1", "name": "Rule beside the audience", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "u1"}],
+         "actions": [{"type": "mark_read"}]}
+      ]
+    },
+    {
+      "name": "vacation-audience-idle",
+      "options": {"includeVacation": true, "vacationScriptName": "managed", "vacationAudienceIdle": true,
+        "vacationAudience": {"only": "internal", "domains": ["example.com"]}},
+      "rules": [
+        {"id": "i1", "name": "Rule while the reply is off", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "i1"}],
+         "actions": [{"type": "star"}]}
       ]
     }
   ]
