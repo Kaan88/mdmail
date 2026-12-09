@@ -9,27 +9,43 @@ on pushes or pull requests, and it does not touch the CI or Release workflows.
 - **watch** opens an issue labelled `upstream` for every Stalwart or Bulwark release newer than
   the recorded one, titled like "Stalwart v1.2.5 released (checked: v1.2.4)". The issue holds the
   release notes and the CHANGELOG sections since the recorded version, shown as text in a code
-  block, so mentions and issue numbers in them do not notify or link anyone. When an open issue
-  for that release already exists, nothing is added.
+  block, so mentions and issue numbers in them do not notify or link anyone. Each issue carries a
+  hidden marker (`<!-- upstream:stalwart:v1.2.5 -->`), and no second issue is opened for a release
+  that already has one, open or closed. **Closing a release issue means "seen"**, even when
+  `spec/upstream.toml` is not bumped.
 - **stalwart-live** starts the official `stalwartlabs/stalwart` Docker image for the recorded
   version and for the latest release, once if they are the same. It runs the live tests listed in
   `tools/stalwart-live-tests.txt` one at a time against each version. A failure fails that leg.
-  The step summary has a table of the results, and the logs are kept as an artifact for 14 days.
-- **bulwark** runs the Sieve generator from Bulwark's latest release
+  The step summary has a table of the results. The logs, and Stalwart's container log when the
+  fixture or a test fails, are kept as an artifact for 14 days.
+- **bulwark-generate** runs the Sieve generator of the recorded and of the latest Bulwark release
   (`lib/sieve/generator.ts`, through Node's type stripping, with nothing installed) on the rule
-  sets in `tools/bulwark-sieve/fixtures.json`. It then checks that mdmail reads each script and
-  saves it back unchanged (`sieve::tests::bulwark_generated_scripts_round_trip`). Each case
+  sets in `tools/bulwark-sieve/fixtures.json`. This is Bulwark's code, so the job has no token
+  and can only read. It keeps only `*.sieve` files and `cases.json`, checking their names and
+  sizes, in the `bulwark-scripts` artifact. The other jobs never run Node.
+- **bulwark** checks that mdmail reads each script of the latest Bulwark and saves it back
+  unchanged (`sieve::tests::bulwark_generated_scripts_round_trip`, which must report "1 passed").
+  The settings live test uses the recorded Bulwark's `settings-review.sieve`. Each case
   prints PASS, KNOWN FAILURE (a difference mdmail is known to have, with its reason) or FAIL. A
   FAIL, or a known failure that now passes ("FIXED", remove its `knownFailure` mark), fails the job.
-- **report** runs only on the daily run. For each failed leg it opens an issue such as "Live
-  tests fail against Stalwart v1.2.5", or comments on the one already open.
+- **report** runs only on the daily run. For each failure it opens an issue, such as "Live
+  tests fail against Stalwart v1.2.5". A failed build or setup is one issue for all legs, and a
+  failed plan or generator job has its own. It comments on an open issue only when the failures
+  differ from its last report (a hash in a hidden marker). Once that check passes again, it
+  comments and closes the issue. It trusts nothing in the result artifacts: only the folder names
+  `live-<version>` and `bulwark` are read, titles are built from them, the status must be one
+  known word, and summaries are shown as capped text in code blocks.
 
 Run it by hand from the Actions tab: Upstream, then Run workflow. You can enter a Stalwart version
 (for example `v1.2.5`), which is then tested instead of the latest release, next to the recorded
 version.
 
 The workflow only uses `GITHUB_TOKEN`. watch and report can write issues; every other job can
-only read. The `upstream` label is created the first time it is needed.
+only read. Checkouts do not keep the token, and only plan looks releases up, so no step that runs
+third-party code has it. The `upstream` label is created the first time it is needed.
+
+GitHub turns off scheduled workflows in a repository with no activity for 60 days. When that
+happens, the Actions tab shows it; turn the workflow back on there (Upstream, Enable workflow).
 
 ## Running the live tests locally
 
@@ -82,7 +98,8 @@ MDMAIL_TEST_BULWARK_DIR=/tmp/bulwark-out cargo test --bin mdmail -- --ignored --
 
 ## Marking a release as checked
 
-1. Read the release issue: the notes and the CHANGELOG sections.
+1. Read the release issue: the notes and the CHANGELOG sections. (Closing the issue alone also
+   stops it from being opened again.)
 2. Run the Upstream workflow by hand with that Stalwart version, or wait for the next daily run
    once it is the latest release. stalwart-live and bulwark should pass, or their failures should
    be understood and recorded (a ROADMAP item, a `knownFailure` mark).

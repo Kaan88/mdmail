@@ -889,6 +889,8 @@ mod tests {
         let (mut failed, mut fixed) = (vec![], vec![]);
         for case in cases["cases"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
+            // cases.json comes out of the run of Bulwark's code: a name must stay inside `dir`
+            assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "case name {name:?}");
             let original = std::fs::read_to_string(dir.join(format!("{name}.sieve"))).unwrap();
             let parsed = super::parse(&original);
             let saved = super::generate_meta(&parsed.metadata, &parsed.external, &ext);

@@ -1,10 +1,12 @@
 # Check mdmail against new upstream releases (docs/UPSTREAM.md). Not on push or pull requests.
-#   watch          an issue for each Stalwart or Bulwark release newer than spec/upstream.toml
-#   stalwart-live  the live tests against a disposable Stalwart in Docker, for the recorded
-#                  version and the latest release (or the version asked for by hand)
-#   bulwark        Bulwark's own Sieve generator (latest release) on tools/bulwark-sieve, read and
-#                  written back by mdmail unchanged
-#   report         on the daily run, an issue (or a comment on the open one) for each failure
+#   plan              the Stalwart versions to test and the Bulwark tags (the only release lookups)
+#   watch             an issue for each Stalwart or Bulwark release newer than spec/upstream.toml
+#   bulwark-generate  Bulwark's own Sieve generator (third-party code) for the recorded and the
+#                     latest Bulwark; no token, read-only, uploads only *.sieve and cases.json
+#   stalwart-live     the live tests against a disposable Stalwart in Docker, for the recorded
+#                     version and the latest release (or the version asked for by hand)
+#   bulwark           the generated scripts, read and written back by mdmail unchanged
+#   report            on the daily run, an issue for each failure (closed again once it passes)
 name: Upstream
 on:
   schedule:
@@ -32,8 +34,12 @@ jobs:
       contents: read
     outputs:
       versions: ${{ steps.plan.outputs.versions }}
+      recorded_bulwark: ${{ steps.plan.outputs.recorded_bulwark }}
+      latest_bulwark: ${{ steps.plan.outputs.latest_bulwark }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -47,12 +53,65 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - env:
           GH_TOKEN: ${{ github.token }}
         run: python3 tools/upstream_watch.py watch
 
-  stalwart-live:
+  # Runs Bulwark's code. No token reaches it, its job can only read, and nothing it writes is used
+  # except the checked *.sieve and cases.json files in the bulwark-scripts artifact.
+  bulwark-generate:
     needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Run Bulwark's generator
+        env:
+          RECORDED: ${{ needs.plan.outputs.recorded_bulwark }}
+          LATEST: ${{ needs.plan.outputs.latest_bulwark }}
+        run: |
+          for which in recorded latest; do
+            if [ "$which" = recorded ]; then tag=$RECORDED; else tag=$LATEST; fi
+            git clone -q --depth 1 --branch "$tag" https://github.com/bulwarkmail/webmail "$RUNNER_TEMP/bulwark-$which"
+            node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tools/bulwark-sieve/generate.mjs \
+              "$RUNNER_TEMP/bulwark-$which" "$RUNNER_TEMP/out/$which"
+          done
+      - name: Keep only the scripts and cases.json
+        run: |
+          set -eu
+          stage="$RUNNER_TEMP/bulwark-scripts"
+          rm -rf "$stage"
+          for which in recorded latest; do
+            mkdir -p "$stage/$which"
+            for f in "$RUNNER_TEMP/out/$which"/*; do
+              n=$(basename "$f")
+              if ! printf '%s' "$n" | grep -Eqx '[a-z0-9][a-z0-9-]{0,63}\.sieve|cases\.json'; then
+                echo "unexpected file from the generator: $n" >&2; exit 1
+              fi
+              [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -c %s "$f")" -le 1048576 ] \
+                || { echo "not a plain file of at most 1 MiB: $n" >&2; exit 1; }
+              cp -- "$f" "$stage/$which/$n"
+            done
+            [ -f "$stage/$which/cases.json" ] && [ -f "$stage/$which/settings-review.sieve" ] \
+              || { echo "the generator wrote no cases.json or settings-review.sieve for $which" >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bulwark-scripts
+          path: ${{ runner.temp }}/bulwark-scripts
+          retention-days: 14
+
+  stalwart-live:
+    needs: [plan, bulwark-generate]
     runs-on: ubuntu-22.04
     timeout-minutes: 150
     permissions:
@@ -66,45 +125,58 @@ jobs:
       RESULTS: ${{ github.workspace }}/upstream-results/live-${{ matrix.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: upstream-debug
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - name: Build dependencies
+        id: deps
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev
       - name: Build the tests
+        id: build
         run: cargo test --locked --bin mdmail --no-run
+      - uses: actions/download-artifact@v4
+        id: scripts
+        with:
+          name: bulwark-scripts
+          path: ${{ runner.temp }}/bulwark-scripts
       - name: Bulwark script for the settings test (recorded Bulwark)
-        env:
-          GH_TOKEN: ${{ github.token }}
+        id: script
         run: |
-          tag=$(python3 tools/upstream_watch.py recorded bulwark)
-          git clone -q --depth 1 --branch "$tag" https://github.com/bulwarkmail/webmail "$RUNNER_TEMP/bulwark"
-          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tools/bulwark-sieve/generate.mjs "$RUNNER_TEMP/bulwark" "$RUNNER_TEMP/bulwark-out"
-          echo "MDMAIL_TEST_BULWARK_SCRIPT=$RUNNER_TEMP/bulwark-out/settings-review.sieve" >> "$GITHUB_ENV"
+          f="$RUNNER_TEMP/bulwark-scripts/recorded/settings-review.sieve"
+          [ -f "$f" ] && [ ! -L "$f" ] || { echo "no settings-review.sieve in bulwark-scripts" >&2; exit 1; }
+          echo "MDMAIL_TEST_BULWARK_SCRIPT=$f" >> "$GITHUB_ENV"
       - name: Start Stalwart
         id: fixture
         run: tools/stalwart-fixture.sh up "$STALWART_VERSION"
       - name: Live tests
         id: live
         run: tools/stalwart-live-run.sh "$RESULTS"
+      # status is one word for report: pass, build (build or setup failed), fixture or live
       - name: Record the result
         if: always()
         env:
+          DEPS: ${{ steps.deps.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          SCRIPTS: ${{ steps.scripts.outcome }}
+          SCRIPT: ${{ steps.script.outcome }}
           FIXTURE: ${{ steps.fixture.outcome }}
           LIVE: ${{ steps.live.outcome }}
         run: |
           mkdir -p "$RESULTS"
-          echo "Live tests fail against Stalwart $STALWART_VERSION" > "$RESULTS/title"
-          if [ "$LIVE" = success ]; then echo pass
-          elif [ "$FIXTURE" != success ]; then echo "the Stalwart $STALWART_VERSION fixture did not start ($FIXTURE)"
-          else echo "live tests: $LIVE"; fi > "$RESULTS/status"
-          [ "$FIXTURE" = success ] || docker logs "mdmail-stalwart-18090" > "$RESULTS/stalwart.log" 2>&1 || true
+          if [ "$LIVE" = success ]; then status=pass
+          elif [ "$DEPS" != success ] || [ "$BUILD" != success ] || [ "$SCRIPTS" != success ] || [ "$SCRIPT" != success ]; then status=build
+          elif [ "$FIXTURE" != success ]; then status=fixture
+          else status=live; fi
+          echo "$status" > "$RESULTS/status"
+          echo "status: $status (dependencies $DEPS, build $BUILD, Bulwark script $SCRIPTS/$SCRIPT, fixture $FIXTURE, live tests $LIVE)"
+          if [ "$status" = fixture ] || [ "$status" = live ]; then
+            docker logs "mdmail-stalwart-18090" > "$RESULTS/stalwart.log" 2>&1 || true
+          fi
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -117,57 +189,62 @@ jobs:
         run: tools/stalwart-fixture.sh down
 
   bulwark:
+    needs: [plan, bulwark-generate]
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     permissions:
       contents: read
     env:
       RESULTS: ${{ github.workspace }}/upstream-results/bulwark
+      BULWARK_TAG: ${{ needs.plan.outputs.latest_bulwark }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: upstream-debug
           save-if: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
       - name: Build dependencies
+        id: deps
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev
-      - name: Scripts from Bulwark's latest release
-        id: generate
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag=$(python3 tools/upstream_watch.py latest bulwark)
-          echo "BULWARK_TAG=$tag" >> "$GITHUB_ENV"
-          git clone -q --depth 1 --branch "$tag" https://github.com/bulwarkmail/webmail "$RUNNER_TEMP/bulwark"
-          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tools/bulwark-sieve/generate.mjs "$RUNNER_TEMP/bulwark" "$RUNNER_TEMP/bulwark-out"
-      - name: mdmail reads and writes them back
+      - name: Build the tests
+        id: build
+        run: cargo test --locked --bin mdmail --no-run
+      - uses: actions/download-artifact@v4
+        id: scripts
+        with:
+          name: bulwark-scripts
+          path: ${{ runner.temp }}/bulwark-scripts
+      - name: mdmail reads and writes them back (latest Bulwark)
         id: roundtrip
         env:
-          MDMAIL_TEST_BULWARK_DIR: ${{ runner.temp }}/bulwark-out
+          MDMAIL_TEST_BULWARK_DIR: ${{ runner.temp }}/bulwark-scripts/latest
         run: |
           mkdir -p "$RESULTS"
           set -o pipefail
           cargo test --locked --bin mdmail -- --ignored --exact sieve::tests::bulwark_generated_scripts_round_trip --nocapture 2>&1 | tee "$RESULTS/roundtrip.log"
+          grep -q "test result: ok. 1 passed" "$RESULTS/roundtrip.log" || { echo "the round trip test did not run" >&2; exit 1; }
+      # status is one word for report: pass, build (build or setup failed) or roundtrip
       - name: Summary and result
         if: always()
         env:
-          GENERATE: ${{ steps.generate.outcome }}
+          DEPS: ${{ steps.deps.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          SCRIPTS: ${{ steps.scripts.outcome }}
           ROUNDTRIP: ${{ steps.roundtrip.outcome }}
         run: |
           mkdir -p "$RESULTS"
-          echo "Bulwark ${BULWARK_TAG:-latest} scripts change in an mdmail round trip" > "$RESULTS/title"
-          if [ "$ROUNDTRIP" = success ]; then echo pass
-          elif [ "$GENERATE" != success ]; then echo "Bulwark's generator did not run ($GENERATE)"
-          else echo "round trip: $ROUNDTRIP"; fi > "$RESULTS/status"
-          { echo "Bulwark ${BULWARK_TAG:-?} Sieve round trip"; echo; echo '```'
-            grep -E '^(PASS|FAIL|FIXED|KNOWN FAILURE) ' "$RESULTS/roundtrip.log" || true; echo '```'; } > "$RESULTS/summary.md"
-          grep -E '^(FAIL|FIXED) ' "$RESULTS/roundtrip.log" > "$RESULTS/failures.txt" || true
+          if [ "$ROUNDTRIP" = success ]; then status=pass
+          elif [ "$DEPS" != success ] || [ "$BUILD" != success ] || [ "$SCRIPTS" != success ]; then status=build
+          else status=roundtrip; fi
+          echo "$status" > "$RESULTS/status"
+          { echo "Bulwark $BULWARK_TAG Sieve round trip: $status"; echo; echo '```'
+            grep -E '^(PASS|FAIL|FIXED|KNOWN FAILURE) ' "$RESULTS/roundtrip.log" 2>/dev/null || true; echo '```'; } > "$RESULTS/summary.md"
+          grep -E '^(FAIL|FIXED) ' "$RESULTS/roundtrip.log" > "$RESULTS/failures.txt" 2>/dev/null || true
           cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the logs
         if: always()
@@ -177,8 +254,10 @@ jobs:
           path: upstream-results
           retention-days: 14
 
+  # Trusts nothing in the artifacts: folder names are checked, titles come from them, status must
+  # be one known word, and summaries are shown as capped text.
   report:
-    needs: [stalwart-live, bulwark]
+    needs: [plan, bulwark-generate, stalwart-live, bulwark]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     permissions:
@@ -186,13 +265,17 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: results-*
           path: downloaded
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          [ -d downloaded ] || { echo "no results (the test jobs did not start)"; exit 1; }
-          python3 tools/upstream_watch.py report-live downloaded
+          PLAN_RESULT: ${{ needs.plan.result }}
+          GENERATE_RESULT: ${{ needs.bulwark-generate.result }}
+          BULWARK_TAG: ${{ needs.plan.outputs.latest_bulwark }}
+        run: python3 tools/upstream_watch.py report-live downloaded
