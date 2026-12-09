@@ -493,7 +493,7 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     use settings::page;
     use crate::ui::settings_page::{subtitle, tab_icon};
     let current = [page::ACCOUNT, page::ADDRESSES, page::SECURITY, page::GENERAL, page::APPEARANCE, page::NOTIFICATIONS,
-        page::ACCESSIBILITY, page::MESSAGE_LIST, page::READING, page::COMPOSING, page::RETENTION, page::RULES, page::FOLDERS,
+        page::ACCESSIBILITY, page::MESSAGE_LIST, page::PRIVACY, page::READING, page::COMPOSING, page::RETENTION, page::RULES, page::FOLDERS,
         page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::BACKUP, page::TROUBLESHOOTING, page::ABOUT];
     let ids: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
     assert_eq!(ids.len(), current.len());
@@ -537,7 +537,7 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     // `admin` still open their page, and a keyed `privacy/<key>` link routes by the key
     for (old, new) in [("message_list", "message_list"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
         ("recover", "retention"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("spam", "reading"),
-        ("security", "security"), ("admin", "security"), ("privacy", "reading"), ("sync", "backup"), ("backup", "backup"),
+        ("security", "security"), ("admin", "security"), ("privacy", "privacy"), ("sync", "backup"), ("backup", "backup"),
         ("about", "about"), ("troubleshooting", "troubleshooting")] {
         assert_eq!(settings::page_def(old).map(|d| d.id), Some(new), "{old}");
     }
@@ -857,4 +857,30 @@ fn a_reset_reports_every_key_it_changed_and_an_import_only_those_it_moved() {
     let mut s = Settings::with_prefs(mid.as_ref().clone());
     s.import_backup_for(&serde_json::json!({"app": "mdmail", "version": 1, "settings": {"fontSize": "large"}}), None).unwrap();
     assert!(settings::changed_keys(&mid, &settings::snapshot()).is_empty());
+}
+
+/// Lane 3 of the reorganisation: the privacy rows are on their own page, off Reading and Composing.
+#[test]
+fn privacy_rows_live_on_the_privacy_page_only() {
+    use settings::page;
+    let mut p = crate::ui::settings_page::Page::new(false, acc());
+    let keys = |p: &crate::ui::settings_page::Page| p.rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+    let moved = ["externalContentPolicy", "requestReadReceiptDefault", "readReceiptResponse", "senderFavicons", "gravatarAvatars"];
+    assert!(p.open_id(page::PRIVACY));
+    assert_eq!(p.tab_id(), page::PRIVACY);
+    let privacy = keys(&p);
+    for key in moved { assert!(privacy.iter().any(|k| k == key), "{key} is on Privacy & security"); }
+    assert!(p.rows.iter().any(|r| r.label == "Trusted senders"));
+    for other in [page::READING, page::COMPOSING] {
+        assert!(p.open_id(other));
+        let rows = keys(&p);
+        for key in moved { assert!(!rows.iter().any(|k| k == key), "{key} left {other}"); }
+        assert!(!p.rows.iter().any(|r| r.label == "Trusted senders"));
+    }
+    // keyed links for the moved rows open the new page
+    for (link, key) in [("reading/externalContentPolicy", "externalContentPolicy"), ("composing/requestReadReceiptDefault", "requestReadReceiptDefault"), ("reading/senderFavicons", "senderFavicons")] {
+        assert!(p.open_id(link), "{link}");
+        assert_eq!(p.tab_id(), page::PRIVACY, "{link}");
+        assert!(p.rows.iter().any(|r| r.key == key));
+    }
 }

@@ -1,6 +1,6 @@
 mock = "mail-senders"
 theme = "light"
-steps = ["settings open", "settings tab privacy", "settings set externalContentPolicy 2", "settings set senderFavicons on", "settings set gravatarAvatars on", "settings set spam.showClean on", "settings close", "open 3", "sleep 1.2"]
+steps = ["settings open", "settings tab privacy", "settings set externalContentPolicy 2", "settings set senderFavicons on", "settings set gravatarAvatars on", "settings tab reading", "settings set spam.showClean on", "settings close", "open 3", "sleep 1.2"]
 
 [[probe]]
 id = "sender.contact-photo"

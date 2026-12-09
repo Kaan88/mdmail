@@ -774,7 +774,7 @@ impl Shell {
                 let mut acts = Vec::new();
                 if o.load_once { acts.push(("show".to_string(), "Show images".to_string(), true)); }
                 if o.trust { acts.push(("trust".to_string(), "Always from this sender".to_string(), true)); }
-                let message = if acts.is_empty() { "Your privacy settings block remote content (Settings > Reading > Remote content)." } else { "Pictures from the web are not loaded, so the sender cannot tell that you opened this message." };
+                let message = if acts.is_empty() { "Your privacy settings block remote content (Settings > Privacy & security > Remote content)." } else { "Pictures from the web are not loaded, so the sender cannot tell that you opened this message." };
                 v.push(BannerView { key: "images".into(), severity: Severity::Warning, title: "Remote images are blocked".into(), message: message.into(), actions: acts, closable: true });
             }
         }
