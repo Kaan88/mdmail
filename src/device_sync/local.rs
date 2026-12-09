@@ -1111,9 +1111,17 @@ impl Snapshot {
             let section = if desktop { "preferences" } else { "assistant" };
             if field == "connections" {
                 // `value` is the list as applied, by id (see `config::connections_by_id`). The
-                // whole-list baseline is kept too, for an older build of this profile.
+                // whole-list baseline is kept too, for an older build of this profile (and the
+                // carry after it): the saved list in its own order, which is what an older build
+                // compares, unless a connection kept here differs from what was applied.
+                let saved = config::sync_settings()?["connections"].take();
+                let whole = if split(&Shape::Set, &saved) == split(&Shape::Set, &value) {
+                    &saved
+                } else {
+                    &value
+                };
+                applied.insert(CONNECTIONS.into(), hashes(&Shape::Value, whole));
                 applied.insert(CONNECTION_ITEMS.into(), hashes(&Shape::Set, &value));
-                applied.insert(CONNECTIONS.into(), hashes(&Shape::Value, &value));
                 continue;
             }
             applied.insert(format!("{section}/{field}"), hashes(&Shape::Value, &value));
