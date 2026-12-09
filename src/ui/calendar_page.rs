@@ -165,6 +165,8 @@ pub enum Act {
     /// Several, in order.
     Seq(Vec<Act>),
     NewTask(String),
+    /// Make a subtask of a task (its id) with this title.
+    NewSubtask(String, String),
     /// A task's calendar list id was picked (Tasks view's New task).
     NewTaskButton,
     /// Answer an invitation: the occurrence, the participationStatus, and the note to the
@@ -362,6 +364,8 @@ pub struct Page {
     pub occs: Vec<Occ>,
     pub agenda: Vec<AgendaRow>,
     pub tasks: Vec<TaskItem>,
+    /// Every loaded task's parent link (hidden lists and filters too), for "Subtask of".
+    pub task_links: Vec<crate::cal_extra::TaskLink>,
     pub task_counts: Vec<i32>,
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
@@ -408,6 +412,8 @@ pub struct Page {
     menu: Option<MenuState>,
     sections_open: [bool; 4],
     pub task_field: FramedField,
+    /// Subtasks to make (parent id, title): titles the panel kept when it was left.
+    new_subtasks: Vec<(String, String)>,
     pub task_focus: bool,
     pub tasks_enabled: bool,
     /// The title row's search: only the events (and tasks) that match are shown.
@@ -613,7 +619,7 @@ impl Page {
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, note_retry: false, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
@@ -921,7 +927,22 @@ impl Page {
                 else { tp.set_notes_base(&draft.text); }
             }
             self.task_panel = Some(tp);
+            self.refresh_task_parents();
         }
+    }
+
+    /// The open panel's "Subtask of" choices and parent title, from all loaded tasks.
+    pub fn refresh_task_parents(&mut self) {
+        let Some(tp) = self.task_panel.as_mut() else { return };
+        let me = self.task_links.iter().find(|l| l.id == tp.id).cloned().unwrap_or_default();
+        tp.set_parents(crate::cal_extra::parent_choices(&self.task_links, &tp.id), crate::cal_extra::linked_title(&self.task_links, &me.list, &me.parent));
+    }
+
+    /// The subtask titles the panel kept when it was left, to be made.
+    pub fn take_new_subtasks(&mut self) -> Vec<(String, String)> {
+        let mut out = std::mem::take(&mut self.new_subtasks);
+        if let Some(t) = self.task_panel.as_mut().and_then(TaskPanel::take_subtask) { out.push(t); }
+        out
     }
 
     /// Keep the submitted note available even when Tasks hides or replaces its panel.
@@ -947,6 +968,8 @@ impl Page {
 
     /// What the task panel asked for.
     fn panel_act(&mut self, a: TAct) -> Act {
+        // a subtask title left in the field is made, also when the panel goes
+        if let Some(t) = self.task_panel.as_mut().and_then(TaskPanel::take_subtask) { self.new_subtasks.push(t); }
         match a {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
@@ -960,6 +983,7 @@ impl Page {
                 Act::Redraw
             }
             TAct::Patch(id, m) => Act::TaskPatch(id, m),
+            TAct::NewSubtask(id, title) => Act::NewSubtask(id, title),
         }
     }
 
@@ -2932,8 +2956,11 @@ impl Page {
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
         let tone_of = |t: &TaskItem| if t.finished { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
+        // a subtask is listed right under its parent (Bulwark nestTasks) when both are in one group
+        let placed = crate::cal_extra::task_groups(&self.tasks, tone_of);
+        let sections: Vec<usize> = placed.iter().map(|g| g.0).collect();
         let titles = ["Overdue", "Today", "Later", "Done"];
-        let groups = (0..titles.len()).filter(|&i| self.tasks.iter().any(|t| tone_of(t) == i)).count();
+        let groups = (0..titles.len()).filter(|&i| sections.contains(&i)).count();
         self.scroll_area = list;
         self.scroll_height = groups as f32 * 32.0 + self.tasks.len() as f32 * 46.0;
         self.scroll = self.scroll.clamp(0.0, (self.scroll_height - list.h).max(0.0));
@@ -2941,7 +2968,7 @@ impl Page {
         let clip = p.clip(list);
         let mut any = false;
         for (s, title) in titles.iter().enumerate() {
-            let items: Vec<TaskItem> = self.tasks.iter().filter(|t| tone_of(t) == s).cloned().collect();
+            let items: Vec<TaskItem> = self.tasks.iter().zip(&placed).filter(|(_, g)| g.0 == s).map(|(t, g)| TaskItem { depth: g.1, ..t.clone() }).collect();
             if items.is_empty() { continue; }
             any = true;
             let h = Rect::new(list.x + 16.0, y, list.w - 32.0, 32.0);
@@ -2953,10 +2980,12 @@ impl Page {
                 if row.bottom() < list.y || row.y > list.bottom() { continue; }
                 let hit = Hit::TaskRow(t.id.clone());
                 kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
-                let rad = Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0);
+                // a subtask starts further in, one step per level, up to four (Bulwark DEPTH_INDENT)
+                let indent = t.depth.clamp(0, 4) as f32 * 24.0;
+                let rad = Rect::new(row.x + 12.0 + indent, row.cy() - 8.0, 16.0, 16.0);
                 let edge = if t.done { pal.accent } else { mix(pal.line, pal.text, 0.35) };
                 if t.done { p.rbox(rad, tk::RADIUS_POPUP, pal.accent); p.icon(icons::CHECK, 11.0, rad.cx(), rad.cy(), pal.on_accent); } else { p.frame(rad, tk::RADIUS_POPUP, pal.field, edge); }
-                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0, row.h)));
+                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0 + indent, row.h)));
                 let tx = rad.right() + 12.0;
                 let mut right = row.right() - 12.0;
                 if !t.due.is_empty() {

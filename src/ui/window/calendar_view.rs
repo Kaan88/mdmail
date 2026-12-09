@@ -69,6 +69,7 @@ struct TaskRows {
     tasks: Vec<cal_extra::TaskItem>,
     counts: Vec<i32>,
     lists: Vec<(String, String, [u8; 3], i32)>,
+    links: Vec<cal_extra::TaskLink>,
 }
 
 struct CalRows {
@@ -110,7 +111,7 @@ impl CalExpansion {
                 let id = c["id"].as_str().unwrap_or_default();
                 (id.to_owned(), cal_editor::calendar_label(c), cp::color_of(&self.cals, id), open.get(id).copied().unwrap_or(0))
             }).collect();
-            TaskRows { tasks, counts, lists }
+            TaskRows { tasks, counts, lists, links: cal_extra::task_links(&self.events) }
         });
         CalRows { occs, limited, month_days, agenda, split_masters, ev_colors, tasks }
     }
@@ -137,6 +138,8 @@ enum Op {
     /// Reopen occurrence (recurrence id) of a repeating task: the Undo of its tick.
     TaskReopen(String, String),
     NewTask(String, String),
+    /// A subtask of a task (its id), with this title, in the task's list.
+    NewSubtask(String, String),
     /// Changes to a task: its id and the update.
     TaskPatch(String, serde_json::Map<String, Value>),
     /// An answer to an invitation: the event, the user's participant id, the status, the note.
@@ -583,11 +586,14 @@ impl Shell {
         page.agenda = result.agenda;
         page.split_masters = result.split_masters;
         page.ev_colors = result.ev_colors;
-        if let Some(TaskRows { tasks, counts, lists }) = result.tasks {
+        if let Some(TaskRows { tasks, counts, lists, links }) = result.tasks {
             page.task_lists = lists;
             if page.task_list.as_ref().is_some_and(|l| page.task_lists.iter().all(|x| &x.0 != l)) { page.task_list = None; }
-            page.tasks = match page.task_list.as_ref() { Some(l) => tasks.into_iter().filter(|t| &t.form.list == l).collect(), None => tasks };
+            // nested again: a parent in another list is not shown with one list picked
+            page.tasks = match page.task_list.as_ref() { Some(l) => cal_extra::nest_tasks(tasks.into_iter().filter(|t| &t.form.list == l).collect()), None => tasks };
             page.task_counts = counts;
+            page.task_links = links;
+            page.refresh_task_parents();
         }
         // the selection and its details go when what they name went, and follow its changes
         if let Some(id) = page.sel.clone() { if page.occs.iter().all(|o| o.id != id) { page.sel = None; page.details = None; } }
@@ -723,8 +729,16 @@ impl Shell {
     }
 
     /// What the page asked for.
+    /// Subtask titles the task panel kept when it was left (closed, another task picked, Tab
+    /// out): made as Enter would.
+    fn cal_new_subtasks(&mut self) {
+        let queued = self.cal.page.as_mut().map(Page::take_new_subtasks).unwrap_or_default();
+        for (id, title) in queued { self.cal_write(Op::NewSubtask(id, title), "Subtask added.".into()); }
+    }
+
     pub(super) fn cal_act(&mut self, cx: &mut Cx<'_, Msg>, act: Act) {
         use super::folder_menu::EditorKind;
+        self.cal_new_subtasks();
         if self.cal.page.as_ref().is_none_or(|page| !page.has_ask() && page.editor.as_ref().is_none_or(|editor| !editor.busy)) {
             self.editor_save_done(cx, EditorKind::Calendar, false);
         }
@@ -817,7 +831,7 @@ impl Shell {
                 let said = if self.cal_tells_guests(&id) { "Event changed. Guests are told." } else { "Event changed." };
                 self.cal_write(Op::Resize { id, start, end, scope }, said.into())
             }
-            Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewTaskButton
+            Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewSubtask(..) | Act::NewTaskButton
                 if !self.cal.page.as_ref().is_some_and(|p| p.tasks_enabled) => {}
             Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),
             Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(Op::TaskPatch(id, patch), String::new()),
@@ -827,6 +841,8 @@ impl Shell {
                 let today = self.cal.page.as_ref().map_or_else(|| Local::now().date_naive(), |p| p.today);
                 match cal_extra::quick_task(&text, today) { Some((t, d)) => self.cal_write(Op::NewTask(t, d), "Task added.".into()), None => {} }
             }
+            // the panel of a task in a read-only list offers no Add subtask
+            Act::NewSubtask(id, title) => self.cal_write(Op::NewSubtask(id, title), "Subtask added.".into()),
             Act::NewTaskButton => {
                 self.focus.focus(Fid::Calendar);
                 if let Some(pending) = self.cal.page.as_mut().map(Page::begin_task) { self.cal_act(cx, pending); }
@@ -995,7 +1011,7 @@ impl Shell {
         // only the editor's own save closes the editor (an answer, a colour or a move landing
         // while it is open leaves it alone)
         let save = matches!(op, Op::Save(..));
-        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::Rsvp { .. } | Op::EventPatch(..) = op {
+        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::EventPatch(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
         let me = self.cal_me();
@@ -1133,6 +1149,11 @@ impl Shell {
                 let list = calendar::default_task_list(cals, subs).ok_or("There is no calendar to put the task in.")?;
                 let t = calendar::new_task(&title, &due).ok_or("The task has no title.")?;
                 let _ = today;
+                calendar::create_in(c, &list, t)
+            }
+            Op::NewSubtask(id, title) => {
+                let parent = find(&id).ok_or("That task is gone.")?;
+                let (list, t) = cal_extra::new_subtask(&parent, &title)?;
                 calendar::create_in(c, &list, t)
             }
             Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
@@ -1579,6 +1600,15 @@ impl Shell {
                 Arc::make_mut(&mut self.cal.events).push(t);
                 Ok(0)
             }
+            Op::NewSubtask(id, title) => {
+                let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
+                let (list, mut t) = cal_extra::new_subtask(&self.cal.events[at], &title)?;
+                self.cal.demo_seq += 1;
+                t["id"] = json!(format!("demo-task-{}", self.cal.demo_seq));
+                t["calendarIds"] = json!({ list: true });
+                Arc::make_mut(&mut self.cal.events).push(t);
+                Ok(0)
+            }
             // the loaded copy has the answer already (Act::Rsvp)
             Op::Rsvp { id, pid, status, note } => { calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &id, &pid, &status, note.as_deref()); Ok(0) }
             Op::EventPatch(id, patch) => {
@@ -1740,6 +1770,7 @@ impl Shell {
             }
             _ => return false,
         };
+        self.cal_new_subtasks();
         if matches!(act, Act::Unused) { return self.cal.modal(); }
         let continue_tab = matches!(act, Act::TaskPatchAndTab(..));
         self.cal_act(cx, act);
