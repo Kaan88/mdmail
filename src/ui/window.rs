@@ -1580,7 +1580,7 @@ impl Shell {
         self.admin_recheck();
         // a key kept for another server or account hides Admin: say so once per session
         if matches!(self.session, Session::Live { .. }) && !self.admin.key && crate::admin::status() == crate::admin::KeyStatus::OtherServer {
-            self.status = "Admin is hidden: the Stalwart admin key stored here was entered for a different server or account. Enter the key for this one in Settings > Security > Stalwart admin.".as_info();
+            self.status = format!("Admin is hidden: the Stalwart admin key stored here was entered for a different server or account. Enter the key for this one in {}.", crate::settings::admin_key_place()).as_info();
         }
         self.storage = None;
         self.storage_at = None;

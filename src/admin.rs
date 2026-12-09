@@ -238,7 +238,7 @@ pub fn pick_sub(section: &str, current: &str) -> String {
 /// Fetch an admin section (accounts, domains, queue, logs, reports, tasks, cluster, actions; anything
 /// else gives the overview tiles) with its sub-page (see `pick_sub`). Blocking: call off the UI thread.
 pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Result<AdminPage, String> {
-    let a = Admin::new(c).ok_or_else(|| "Add a Stalwart admin API key in Settings → Security → Stalwart admin.".to_string())?;
+    let a = Admin::new(c).ok_or_else(|| format!("Add a Stalwart admin API key in {}.", crate::settings::admin_key_place()))?;
     let mut note = String::new();
     let mut raw: Option<Vec<Value>> = None;
     let res: Result<(Vec<String>, Vec<AdminRow>, Vec<(String, String)>), String> = (|| {

@@ -222,7 +222,7 @@ impl Shell {
         if let Some(tab) = tab { page.open_id(tab); }
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
-            page.tabs.retain(|tab| tab.id == "account");
+            page.tabs.retain(|tab| tab.id == crate::settings::page::ACCOUNT);
             page.search("");
             page.open_id(crate::settings::page::ACCOUNT);
         }
@@ -490,7 +490,7 @@ impl Shell {
         self.admin_recheck();
         // the rail's Admin went with the key: say why and where the key goes back
         if had_admin && !self.admin.key && !matches!(self.session, Session::Demo { .. }) {
-            notice.get_or_insert_with(|| "Admin is hidden: no Stalwart admin key is stored for this server. Add one in Settings > Security > Stalwart admin to bring it back.".as_info());
+            notice.get_or_insert_with(|| format!("Admin is hidden: no Stalwart admin key is stored for this server. Add one in {} to bring it back.", crate::settings::admin_key_place()).as_info());
         }
         notice
     }
@@ -545,13 +545,13 @@ impl Shell {
     pub(super) fn settings_filters_refresh(&mut self) {
         if self.view != RailItem::Settings { return; }
         let Session::Live { client, .. } = &self.session else { return };
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && p.server_ready) else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES && p.server_ready) else { return };
         // not under typed text, an open editor, or more often than once a minute
         if page.busy_typing() || page.refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
         let Some(srv) = page.srv.clone() else { return };
         if srv.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some() { return; }
         page.refreshed = Some(std::time::Instant::now());
-        let (c, parts) = (client.clone(), sp::server_parts("rules"));
+        let (c, parts) = (client.clone(), sp::server_parts(crate::settings::page::RULES));
         server_queue(Box::new(move || {
             let was = srv.lock().unwrap_or_else(|e| e.into_inner()).filters_loaded;
             let ok = load_parts(&parts, &c, &srv);
@@ -564,7 +564,7 @@ impl Shell {
             }
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && !p.busy_typing()) { p.load(); }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES && !p.busy_typing()) { p.load(); }
                 cx.request_redraw_all();
             });
         }));
@@ -903,9 +903,9 @@ impl Shell {
     }
 
     fn settings_tag_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == "folders") else { return };
+        let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == crate::settings::page::FOLDERS) else { return };
         let key = format!("tag.rename:{id}");
-        let Some(index) = page.row_by_key("folders", &key) else { return };
+        let Some(index) = page.row_by_key(crate::settings::page::FOLDERS, &key) else { return };
         let row = &page.rows[index];
         let anchor = page.form_rows_ref().iter().position(|r| r.id() == Some(index as u32))
             .map(|i| page.row_rect(i)).unwrap_or_default();
@@ -1725,7 +1725,7 @@ impl Shell {
                     _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
                     _ => r.text.clone(),
                 }, r.label)).collect::<Vec<_>>().join(" | "),
-            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
+            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key(crate::settings::page::AI, arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
