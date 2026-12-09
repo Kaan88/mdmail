@@ -93,6 +93,8 @@ pub struct Details {
     /// (name, status label, tone: 1 accepted, 2 waiting, 0 other)
     pub guests: Vec<(String, String, i32)>,
     pub guests_line: String,
+    /// Shown under the guest line: why the user's own "waiting" has no buttons (answering is by email for now).
+    pub guests_note: String,
     pub notes: String,
     pub editable: bool,
     /// The user's answer when they are a guest of the event ("needs-action", "accepted",
@@ -163,6 +165,8 @@ pub enum Act {
     /// Several, in order.
     Seq(Vec<Act>),
     NewTask(String),
+    /// Make a subtask of a task (its id) with this title.
+    NewSubtask(String, String),
     /// A task's calendar list id was picked (Tasks view's New task).
     NewTaskButton,
     /// Answer an invitation: the occurrence, the participationStatus, and the note to the
@@ -170,6 +174,8 @@ pub enum Act {
     Rsvp(String, String, Option<String>),
     /// Open the editor on a copy of an occurrence.
     Duplicate(String),
+    /// Save the event of an occurrence as an .ics file (Bulwark "Export as .ics").
+    ExportIcs(String),
     /// Move an event to another calendar (the occurrence, the calendar id).
     SetCalendar(String, String),
     /// Give an event a colour of its own (`None`: its calendar's again).
@@ -194,6 +200,7 @@ pub enum CtxAct {
     Open(String),
     Edit(String),
     Duplicate(String),
+    ExportIcs(String),
     Delete(String),
     Rsvp(String, &'static str),
     /// The calendars the event can move to (a second menu in the same place).
@@ -215,6 +222,8 @@ enum Hit {
     Cal(usize), Sec(u8), TaskList(usize),
     Event(String), Slot(NaiveDateTime), Cell(NaiveDate), More1(NaiveDate), DayHead(NaiveDate),
     Row(String), TaskBox(String), TaskRow(String), TaskAdd, TaskClose,
+    /// The box of a task on the calendar grid (its occurrence id): ticks that occurrence.
+    TaskTick(String),
     DetailsEdit, DetailsMore, PreviewSplit(String), KeepOriginalSplit(String), OpenSplitSeries(String), Rsvp(usize), RsvpNote,
     ScopeOpt(i32), ScopeCancel, ConfirmYes, ConfirmNo,
     Menu(usize),
@@ -358,6 +367,8 @@ pub struct Page {
     pub occs: Vec<Occ>,
     pub agenda: Vec<AgendaRow>,
     pub tasks: Vec<TaskItem>,
+    /// Every loaded task's parent link (hidden lists and filters too), for "Subtask of".
+    pub task_links: Vec<crate::cal_extra::TaskLink>,
     pub task_counts: Vec<i32>,
     /// Shown instead of the content: loading, a failed load, nothing to show.
     pub note: Option<String>,
@@ -404,6 +415,8 @@ pub struct Page {
     menu: Option<MenuState>,
     sections_open: [bool; 4],
     pub task_field: FramedField,
+    /// Subtasks to make (parent id, title): titles the panel kept when it was left.
+    new_subtasks: Vec<(String, String)>,
     pub task_focus: bool,
     pub tasks_enabled: bool,
     /// The title row's search: only the events (and tasks) that match are shown.
@@ -476,6 +489,8 @@ pub struct Page {
     agenda_row_scale: f32,
     /// Event hover preview: the delay in ms, 0 at once, -1 off.
     pub hover_delay: i32,
+    /// Settings > Calendar > Default event length, in minutes.
+    pub event_len: i64,
     /// The event the pointer rests on while the delay runs; the event previewed; whether the
     /// window has a timer to arm for the delay.
     peek_wait: Option<String>,
@@ -609,12 +624,12 @@ impl Page {
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, note_retry: false, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, editor: None, dlg: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
-            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
+            task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
             fmt: DateFmt::default(), rsvp_of: HashMap::new(), ev_colors: HashMap::new(), ctx: None, toolbar_hidden: Vec::new(), ctx_for: None,
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_extending: false, agenda_row_scale: 1.0,
-            hover_delay: 500, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
+            hover_delay: 500, event_len: 60, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
         }
     }
 
@@ -642,6 +657,7 @@ impl Page {
             self.agenda_days = crate::calendar::AGENDA_DAYS;
         }
         self.hover_delay = cp.hover_delay;
+        self.event_len = cp.event_length;
         if self.hover_delay < 0 { self.unpeek(); }
         if self.tasks_enabled && !cp.tasks {
             pending = self.select_task(None);
@@ -917,7 +933,22 @@ impl Page {
                 else { tp.set_notes_base(&draft.text); }
             }
             self.task_panel = Some(tp);
+            self.refresh_task_parents();
         }
+    }
+
+    /// The open panel's "Subtask of" choices and parent title, from all loaded tasks.
+    pub fn refresh_task_parents(&mut self) {
+        let Some(tp) = self.task_panel.as_mut() else { return };
+        let me = self.task_links.iter().find(|l| l.id == tp.id).cloned().unwrap_or_default();
+        tp.set_parents(crate::cal_extra::parent_choices(&self.task_links, &tp.id), crate::cal_extra::linked_title(&self.task_links, &me.list, &me.parent));
+    }
+
+    /// The subtask titles the panel kept when it was left, to be made.
+    pub fn take_new_subtasks(&mut self) -> Vec<(String, String)> {
+        let mut out = std::mem::take(&mut self.new_subtasks);
+        if let Some(t) = self.task_panel.as_mut().and_then(TaskPanel::take_subtask) { out.push(t); }
+        out
     }
 
     /// Keep the submitted note available even when Tasks hides or replaces its panel.
@@ -943,6 +974,8 @@ impl Page {
 
     /// What the task panel asked for.
     fn panel_act(&mut self, a: TAct) -> Act {
+        // a subtask title left in the field is made, also when the panel goes
+        if let Some(t) = self.task_panel.as_mut().and_then(TaskPanel::take_subtask) { self.new_subtasks.push(t); }
         match a {
             TAct::None => Act::None,
             TAct::Redraw => Act::Redraw,
@@ -956,6 +989,7 @@ impl Page {
                 Act::Redraw
             }
             TAct::Patch(id, m) => Act::TaskPatch(id, m),
+            TAct::NewSubtask(id, title) => Act::NewSubtask(id, title),
         }
     }
 
@@ -1018,7 +1052,7 @@ impl Page {
     }
 
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
-    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() }
+    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.task_panel.as_ref().is_some_and(|t| t.repeat_dialog_open()) }
 
     /// Something of the page's own is open over it and has the keyboard: the editor (and its
     /// pickers and suggestions), a question, the head's More menu, the task panel's dropdown or
@@ -1462,6 +1496,8 @@ impl Page {
                 Act::Select(id)
             }
             Some(Hit::TaskRow(id)) => { let next = if self.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) }; self.select_task(next) }
+            // a task's box on the grid selects its task too (the tick is on release)
+            Some(Hit::TaskTick(id)) => { self.sel = Some(id.clone()); Act::Select(id) }
             Some(Hit::TaskBox(_)) | Some(Hit::TaskAdd) | Some(Hit::RsvpNote) => Act::Redraw,
             Some(Hit::Slot(t)) if clicks >= 2 => { self.pressed = None; self.new_at(t) }
             Some(Hit::Cell(d)) if clicks >= 2 => { self.pressed = None; let t = d.and_hms_opt(9, 0, 0).unwrap(); self.new_at(t) }
@@ -1474,8 +1510,11 @@ impl Page {
     /// A new event at `t`, on the hour; a day cell starts at 09:00.
     fn new_at(&self, t: NaiveDateTime) -> Act {
         let all_day = matches!(self.view, View::Month) && false;
-        Act::New(t, t + Duration::hours(1), all_day)
+        Act::New(t, t + self.length(), all_day)
     }
+
+    /// How long a new event lasts (Settings > Calendar > Default event length).
+    fn length(&self) -> Duration { Duration::minutes(if self.event_len > 0 { self.event_len } else { 60 }) }
 
     /// The top of an occurrence's block as last drawn (to take a drag at the right place).
     fn event_top(&self, o: &Occ) -> Option<f32> {
@@ -1529,7 +1568,7 @@ impl Page {
             Hit::New if self.view == View::Tasks => Act::NewTaskButton,
             Hit::New => {
                 let t = if self.anchor == self.today { (self.now + Duration::hours(1)).date().and_hms_opt((self.now.hour() + 1).min(23), 0, 0).unwrap_or(self.now) } else { self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap() };
-                Act::New(t, t + Duration::hours(1), false)
+                Act::New(t, t + self.length(), false)
             }
             Hit::Today => self.nav("today"),
             Hit::Prev => self.nav("prev"),
@@ -1565,6 +1604,11 @@ impl Page {
             Hit::Sec(k) => { if let Some(o) = self.sections_open.get_mut(k as usize) { *o = !*o; } Act::Redraw }
             Hit::DayHead(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
             Hit::More1(d) => { self.goto(d); self.set_view(View::Day); Act::Range }
+            Hit::TaskTick(id) => match self.occ(&id) {
+                Some(o) if !self.writable(&o.calendar) => Act::Say("This calendar is read-only.".into()),
+                Some(o) => Act::TaskDone(o.rid.as_ref().map_or_else(|| o.base.clone(), |r| format!("{}|{r}", o.base)), !o.done),
+                None => Act::Redraw,
+            },
             Hit::TaskBox(id) => {
                 if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
                 let done = self.tasks.iter().find(|t| t.id == id).is_some_and(|t| t.done);
@@ -1830,7 +1874,7 @@ impl Page {
     pub fn new_event(&self) -> Act {
         // a day the view shows (the Week view may hide the anchor's)
         let start = self.shown_day(self.anchor).and_hms_opt(9, 0, 0).unwrap();
-        Act::New(start, start + Duration::hours(1), false)
+        Act::New(start, start + self.length(), false)
     }
 
     /// A key for the open import or subscription dialog (`repeat`: held, never a second Import
@@ -2076,6 +2120,7 @@ impl Page {
         self.draw_peek(p, pal, m);
         self.draw_menu(p, pal, m);
         if let Some(menu) = self.ctx.as_mut() { menu.draw_in(p, pal, win); }
+        if self.view == View::Tasks { if let Some(tp) = self.task_panel.as_mut() { tp.draw_dialog(p, pal, win, focused && self.ask.is_none()); } }
         if let Some(ed) = self.editor.as_mut() { ed.draw(p, pal, win, m, focused, self.today); }
         if let Some(g) = self.dlg.as_mut() { g.draw(p, pal, win, m, focused && self.ask.is_none()); }
         self.draw_ask(p, pal, m);
@@ -2156,7 +2201,7 @@ impl Page {
             let tt = self.tasks_title();
             let tx = head.x + 16.0;
             let tw = p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
-            let open = self.tasks.iter().filter(|t| !t.done).count();
+            let open = self.tasks.iter().filter(|t| !t.finished).count();
             p.text(Face::Ui, m.text_small, tx + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, (end - tx - tw - 20.0).max(0.0));
         } else {
             // Keep date navigation and a readable heading before the view selector.
@@ -2222,7 +2267,7 @@ impl Page {
             Ask::Scope(ScopeFor::Resize(..)) => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
-            Ask::Delete(_) => ("Delete this event?", "The event is removed from the calendar.", vec![]),
+            Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
             Ask::Unsubscribe(_) => ("Unsubscribe from this calendar?", "The calendar and its events leave mdmail.\nThe web calendar itself is not changed.", vec![]),
             Ask::FinishSplit { summary, .. } => ("Finish this split?", summary, vec![]),
         };
@@ -2698,6 +2743,8 @@ impl Page {
         p.text(Face::Ui, caption, x, r.cy(), &o.title, text_ink, (r.right() - x - 4.0).max(0.0));
         if ctx { super::ctxtarget::mark(p, pal, r, 4.0); }
         self.hits.push((Hit::Event(o.id.clone()), r));
+        // a task's mark (open or ticked) is its box: a press there ticks that occurrence
+        if o.kind == 1 { self.hits.push((Hit::TaskTick(o.id.clone()), Rect::new(r.x, r.y, (x + 14.0 - r.x).min(r.w), r.h))); }
     }
 
     // ---------------- month ----------------
@@ -2917,9 +2964,12 @@ impl Page {
         crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, crate::ui::caret::on(self.task_focus && focused, fr));
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
-        let tone_of = |t: &TaskItem| if t.done { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
+        let tone_of = |t: &TaskItem| if t.finished { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
+        // a subtask is listed right under its parent (Bulwark nestTasks) when both are in one group
+        let placed = crate::cal_extra::task_groups(&self.tasks, tone_of);
+        let sections: Vec<usize> = placed.iter().map(|g| g.0).collect();
         let titles = ["Overdue", "Today", "Later", "Done"];
-        let groups = (0..titles.len()).filter(|&i| self.tasks.iter().any(|t| tone_of(t) == i)).count();
+        let groups = (0..titles.len()).filter(|&i| sections.contains(&i)).count();
         self.scroll_area = list;
         self.scroll_height = groups as f32 * 32.0 + self.tasks.len() as f32 * 46.0;
         self.scroll = self.scroll.clamp(0.0, (self.scroll_height - list.h).max(0.0));
@@ -2927,7 +2977,7 @@ impl Page {
         let clip = p.clip(list);
         let mut any = false;
         for (s, title) in titles.iter().enumerate() {
-            let items: Vec<TaskItem> = self.tasks.iter().filter(|t| tone_of(t) == s).cloned().collect();
+            let items: Vec<TaskItem> = self.tasks.iter().zip(&placed).filter(|(_, g)| g.0 == s).map(|(t, g)| TaskItem { depth: g.1, ..t.clone() }).collect();
             if items.is_empty() { continue; }
             any = true;
             let h = Rect::new(list.x + 16.0, y, list.w - 32.0, 32.0);
@@ -2939,10 +2989,12 @@ impl Page {
                 if row.bottom() < list.y || row.y > list.bottom() { continue; }
                 let hit = Hit::TaskRow(t.id.clone());
                 kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
-                let rad = Rect::new(row.x + 12.0, row.cy() - 8.0, 16.0, 16.0);
+                // a subtask starts further in, one step per level, up to four (Bulwark DEPTH_INDENT)
+                let indent = t.depth.clamp(0, 4) as f32 * 24.0;
+                let rad = Rect::new(row.x + 12.0 + indent, row.cy() - 8.0, 16.0, 16.0);
                 let edge = if t.done { pal.accent } else { mix(pal.line, pal.text, 0.35) };
                 if t.done { p.rbox(rad, tk::RADIUS_POPUP, pal.accent); p.icon(icons::CHECK, 11.0, rad.cx(), rad.cy(), pal.on_accent); } else { p.frame(rad, tk::RADIUS_POPUP, pal.field, edge); }
-                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0, row.h)));
+                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0 + indent, row.h)));
                 let tx = rad.right() + 12.0;
                 let mut right = row.right() - 12.0;
                 if !t.due.is_empty() {
@@ -3012,6 +3064,11 @@ impl Page {
             y += 20.0;
             p.text(Face::Ui, m.text_small, r.x + 16.0, y + 8.0, &d.guests_line, pal.muted, r.w - 32.0);
             y += 24.0;
+            if !d.guests_note.is_empty() {
+                let h = p.paragraph_height(Face::Ui, m.text_small, r.w - 32.0, &d.guests_note);
+                p.paragraph(Face::Ui, m.text_small, r.x + 16.0, y, r.w - 32.0, &d.guests_note, pal.muted);
+                y += h + 8.0;
+            }
             for (name, status, tone) in &d.guests {
                 if y + 24.0 > r.bottom() { break; }
                 let person = name.strip_suffix(" (you)").or_else(|| name.strip_suffix(" (organiser)")).unwrap_or(name);
@@ -3097,7 +3154,7 @@ impl Page {
         self.ctx_for = None;
         let target = match (forced, on_card) { (Some(h), _) => Some(h), (None, Some(id)) => Some(Hit::Event(id)), (None, None) => self.hit(x, y) };
         let (items, act): (Vec<MarkedItem<CtxAct>>, Act) = match target {
-            Some(Hit::Event(id)) | Some(Hit::Row(id)) => {
+            Some(Hit::Event(id)) | Some(Hit::Row(id)) | Some(Hit::TaskTick(id)) => {
                 self.ctx_for = Some(id.clone());
                 (self.event_menu(&id), Act::Redraw)
             }
@@ -3130,6 +3187,7 @@ impl Page {
         if !event { return v; }
         if mine { v.push(Item::new(CtxAct::Edit(id.clone()), "&Edit\u{2026}").icon(icons::EDIT).hint("Enter").into()); }
         v.push(Item::new(CtxAct::Duplicate(id.clone()), "D&uplicate\u{2026}").icon(icons::PLUS).into());
+        v.push(Item::new(CtxAct::ExportIcs(id.clone()), "E&xport as .ics").icon(icons::DOWNLOAD).into());
         if let Some(st) = self.rsvp_of.get(&o.base) {
             for (k, (label, status)) in ANSWERS.iter().enumerate() {
                 let mut it = Item::new(CtxAct::Rsvp(id.clone(), status), *label);
@@ -3164,11 +3222,12 @@ impl Page {
             }
             CtxAct::Edit(id) => Act::Edit(id),
             CtxAct::Duplicate(id) => Act::Duplicate(id),
+            CtxAct::ExportIcs(id) => Act::ExportIcs(id),
             CtxAct::Delete(id) => self.ask_delete(id),
             CtxAct::Rsvp(id, st) => Act::Rsvp(id, st.to_string(), None),
             CtxAct::MoveTo(id, cal) => Act::SetCalendar(id, cal),
             CtxAct::Color(id, c) => Act::SetColor(id, c),
-            CtxAct::New(t, all_day) => Act::New(t, t + Duration::hours(1), all_day),
+            CtxAct::New(t, all_day) => Act::New(t, t + self.length(), all_day),
             CtxAct::SubRefresh(id) => Act::SubRefresh(id),
             CtxAct::SubEdit(id) => Act::SubEdit(id),
             CtxAct::SubRemove(id) => { self.confirm_focus = super::confirm::Choice::Cancel; self.ask = Some(Ask::Unsubscribe(id)); Act::Redraw }
@@ -3705,19 +3764,19 @@ mod tests {
         let p = with_event(Some("tentative"));
         let menu = Menu::new_marked(p.event_menu("e"), 0.0, 0.0, false);
         let labels: Vec<String> = menu.items.iter().map(|i| i.label.replace('&', "")).collect();
-        assert_eq!(labels, ["Open", "Edit\u{2026}", "Duplicate\u{2026}", "Accept", "Maybe", "Decline", "Move to calendar\u{2026}", "Colour\u{2026}", "Delete\u{2026}"]);
-        assert!(menu.is_radio(4) && menu.items[4].checked && !menu.items[3].checked, "the answer given is marked");
+        assert_eq!(labels, ["Open", "Edit\u{2026}", "Duplicate\u{2026}", "Export as .ics", "Accept", "Maybe", "Decline", "Move to calendar\u{2026}", "Colour\u{2026}", "Delete\u{2026}"]);
+        assert!(menu.is_radio(5) && menu.items[5].checked && !menu.items[4].checked, "the answer given is marked");
         // no two rows share an access key
         let keys: Vec<char> = menu.items.iter().filter_map(|i| mdshared_ui::menu::access_key_of(&i.label)).map(|c| c.to_ascii_lowercase()).collect();
         assert!(keys.iter().enumerate().all(|(i, k)| !keys[..i].contains(k)), "{keys:?}");
         // only the other writable calendars of the event's own account
         let to: Vec<&str> = p.move_targets("a").iter().map(|c| c.id.as_str()).collect();
         assert_eq!(to, ["b"]);
-        // a read-only calendar's event: open and copy only; no answers without an invitation
+        // a read-only calendar's event: open, copy and export only; no answers without an invitation
         let mut q = with_event(None);
         q.occs[0].calendar = "s".into();
         let labels: Vec<String> = Menu::new_marked(q.event_menu("e"), 0.0, 0.0, false).items.iter().map(|i| i.label.replace('&', "")).collect();
-        assert_eq!(labels, ["Open", "Duplicate\u{2026}"]);
+        assert_eq!(labels, ["Open", "Duplicate\u{2026}", "Export as .ics"]);
     }
 
 
@@ -3905,10 +3964,21 @@ mod tests {
         Occ { id: id.into(), base: id.into(), rid: None, title: id.into(), start, end: start + Duration::minutes(mins), all_day: false, calendar: "a".into(), location: "".into(), kind: 0, done: false }
     }
 
+    #[test]
+    fn a_new_event_lasts_the_default_event_length() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 16).unwrap();
+        let mut p = Page::new(today, today.and_hms_opt(10, 0, 0).unwrap());
+        assert!(matches!(p.new_event(), Act::New(s, e, false) if e - s == Duration::hours(1)));
+        p.apply_prefs(&CalPrefs { event_length: 30, ..prefs() }, false);
+        assert!(matches!(p.new_event(), Act::New(s, e, false) if e - s == Duration::minutes(30)));
+        assert_eq!(crate::calendar::event_length_of(Some(&serde_json::json!(90))), 90);
+        assert_eq!(crate::calendar::event_length_of(Some(&serde_json::json!(20))), 60, "a length the setting doesn't offer is an hour");
+    }
+
     fn prefs() -> CalPrefs {
         CalPrefs { first_dow: 1, week_numbers: false, hour_from: 0, hour_to: 24, day_start: 8, hide_non_working: false, working: vec![1, 2, 3, 4, 5],
             time_in_month: false, tinted: true, h12: false, month_timed: 0, free_scroll: true, hover_delay: 500, narrow_all_days: false,
-            tasks: true, tasks_on_calendar: true, birthdays: false, view_mode: String::new() }
+            tasks: true, tasks_on_calendar: true, birthdays: false, view_mode: String::new(), event_length: 60 }
     }
 
     /// Draws the page as the window would (1200 x 800, a 260 px sidebar): its hits are current.
@@ -4129,6 +4199,26 @@ mod tests {
     fn allday(id: &str, day: NaiveDate) -> Occ {
         let start = day.and_hms_opt(0, 0, 0).unwrap();
         Occ { all_day: true, end: start + Duration::days(1), ..ev(id, day, 0, 0, 0) }
+    }
+
+    #[test]
+    fn a_task_box_on_the_grid_ticks_its_occurrence() {
+        let mut p = page();
+        let day = p.today;
+        p.cals = cal_a();
+        p.view = View::Week;
+        let rid = format!("{}T09:00:00", day.format("%Y-%m-%d"));
+        let task = Occ { id: format!("task:t1|{rid}"), base: "t1".into(), rid: Some(rid.clone()), title: "\u{25CB} Water the plants".into(), kind: 1, ..allday("x", day) };
+        let done = Occ { id: "task:t2".into(), base: "t2".into(), title: "\u{2713} Done".into(), kind: 1, done: true, ..allday("y", day) };
+        p.occs = vec![task, done];
+        drawn(&mut p);
+        let tick = |p: &Page, id: &str| p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskTick(i) if i == id)).map(|(_, r)| *r).expect("a box");
+        let b = tick(&p, &format!("task:t1|{rid}"));
+        p.press(b.cx(), b.cy(), 1);
+        match p.release(b.cx(), b.cy()) { Act::TaskDone(id, true) => assert_eq!(id, format!("t1|{rid}")), a => panic!("{a:?}") }
+        let b = tick(&p, "task:t2");
+        p.press(b.cx(), b.cy(), 1);
+        assert!(matches!(p.release(b.cx(), b.cy()), Act::TaskDone(id, false) if id == "t2"));
     }
 
     #[test]

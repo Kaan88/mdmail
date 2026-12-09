@@ -113,7 +113,7 @@ fn prefixed_reply_line(line: &str) -> String {
 }
 
 /// Both the rich preview and the plain MIME alternative keep the last line.
-pub(super) fn reply_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn reply_lines(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split('\n').map(prefixed_reply_line)
 }
 
@@ -197,6 +197,12 @@ fn quote_blocks(blocks: &[Block]) -> Option<(usize, usize)> {
         if qi > 1 && para(qi - 2) && blocks[qi - 2].text().starts_with("----------") { lead -= 1; }
     }
     Some((lead, qi))
+}
+
+/// Where a reply's or forward's original starts (its lead paragraphs, then the quote): the rich
+/// composer edits the blocks before it and keeps this part as it is.
+pub(crate) fn island_start(doc: &Doc) -> Option<usize> {
+    quote_blocks(&doc.blocks).map(|(lead, _)| lead)
 }
 
 pub(crate) fn unformatted_reply_prefix(doc: &Doc) -> Option<usize> {

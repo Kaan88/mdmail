@@ -76,6 +76,7 @@ impl Shell {
         if self.rx.tag_new.is_some() { return self.tag_new_ime(cx); }
         if let Some(s) = self.ov.sheet.as_mut() { return textin::ime_rect(s, scale); }
         if let Some(p) = self.sx.panel.as_mut() { return p.ime_rect(); }
+        if self.tpl.is_some() { return self.tpl_ime(); }
         let focused = self.focus.focused();
         if self.view == RailItem::Mail {
             if let Some(p) = self.files.picker.as_mut() { return textin::ime_rect(p, scale); }
@@ -116,7 +117,7 @@ impl Shell {
                 if matches!(rows[i], mdshared_ui::settings::Row::Text { secret: true, .. }) { return None; }
                 Some(page.form.control_rect(i)).filter(|r| r.w > 0.0 && r.h > 0.0)
             }
-            _ if self.admin_view() && (focused == Some(Fid::Admin) || self.admin_modal()) => {
+            _ if self.admin_view() && (matches!(focused, Some(Fid::Admin | Fid::AdminSide)) || self.admin_modal()) => {
                 let page = self.admin.page.as_mut()?;
                 if let Some((ta, r, true)) = page.message_area() {
                     return textin::area_ime(cx, ta, Area::new(r, Face::Ui, tk::TEXT, scale));

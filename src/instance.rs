@@ -100,7 +100,7 @@ pub(crate) fn forward_to_primary(request: Request) -> bool {
 /// instance does not listen: a guessable token would let any local program inject links).
 fn random_hex() -> Option<String> {
     let mut b = [0u8; 16];
-    getrandom::getrandom(&mut b).ok()?;
+    getrandom::fill(&mut b).ok()?;
     Some(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 

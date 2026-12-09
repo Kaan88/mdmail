@@ -513,7 +513,7 @@ fn paint_layout(p: &mut Painted, l: &Layout<u32>, full: &str, runs: &[Run], ox: 
             if s >= e || e > full.len() { continue; }
             let text: String = full[s..e].trim_end_matches(['\n', '\r']).to_string();
             if text.is_empty() { continue; }
-            let m = gr.run().metrics();
+            let m = gr.run().font_metrics();
             let size = gr.run().font_size();
             let base_line = oy + gr.baseline();
             let top = base_line - m.ascent - m.leading / 2.0;

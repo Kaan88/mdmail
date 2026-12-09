@@ -475,7 +475,7 @@ fn metrics(tab: usize) -> Vec<&'static str> {
         0 => vec!["queue.message-queued", "queue.authenticated-message-queued", "queue.dsn-queued", "queue.report-queued", "queue.count",
                   "server.memory", "message-ingest.ham", "message-ingest.spam", "security.ip-blocked", "auth.failed",
                   "smtp.mailbox-does-not-exist", "smtp.relay-not-allowed", "smtp.rate-limit-exceeded"],
-        1 => vec!["smtp.connection-start", "imap.connection-start", "pop3.connection-start", "http.connection-start", "sieve.connection-start",
+        1 => vec!["smtp.connection-start", "imap.connection-start", "pop3.connection-start", "http.connection-start", "manage-sieve.connection-start",
                   "smtp.active-connections", "imap.active-connections", "pop3.active-connections", "http.active-connections", "sieve.active-connections"],
         2 => vec!["queue.count", "delivery.active-connections", "smtp.request-time", "delivery.total-time", "queue.message-queued",
                   "queue.authenticated-message-queued", "delivery.delivered", "queue.dsn-queued", "queue.report-queued", "queue.back-pressure"],
@@ -532,7 +532,7 @@ fn layout(tab: usize, x: &Ctx) -> Vec<DashRow> {
                 x.card("POP3 connections", "\u{E896}", "Open POP3 sessions", &["pop3.active-connections"], Count, Neutral, 2),
             ]),
             row(vec![(1.0, vec![x.chart("New connections", &[("smtp", &["smtp.connection-start"]), ("imap", &["imap.connection-start"]),
-                ("http", &["http.connection-start"]), ("pop3", &["pop3.connection-start"]), ("sieve", &["sieve.connection-start"])], Count, 0, 300)])]),
+                ("http", &["http.connection-start"]), ("pop3", &["pop3.connection-start"]), ("sieve", &["manage-sieve.connection-start"])], Count, 0, 300)])]),
             row(vec![(1.0, vec![x.chart("Active connections", &[("smtp", &["smtp.active-connections"]), ("imap", &["imap.active-connections"]),
                 ("http", &["http.active-connections"]), ("pop3", &["pop3.active-connections"]), ("sieve", &["sieve.active-connections"])], Count, 2, 260)])]),
         ],
@@ -707,7 +707,7 @@ fn fetch(a: &Admin, names: &[&str], from: i64, to: i64) -> Result<Vec<Sample>, S
 /// status says why. Blocking: call off the UI thread.
 pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) -> (Vec<DashRow>, String) {
     let res = (|| -> Result<Data, String> {
-        let a = Admin::new(c).ok_or("Add a Stalwart admin API key in Settings → Security → Stalwart admin.")?;
+        let a = Admin::new(c).ok_or_else(crate::admin::missing_key)?;
         let to = chrono::Utc::now().timestamp();
         let (span, buckets) = match range { 0 => (3600, 60), 2 => (7 * 86400, 56), 3 => (30 * 86400, 60), _ => (86400, 48) };
         let from = to - span;
@@ -728,17 +728,32 @@ pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) ->
             (rows, if d.samples.is_empty() { "No metrics recorded for this period.".into() } else { String::new() })
         }
         Err(e) => {
-            let msg = if e.contains("unknownMethod") || e.contains("Unknown method") { "Metrics are not available on this server (Enterprise feature).".to_string() } else { e };
+            let msg = metrics_error(e);
             let d = Data { from: 0, to: 1, buckets: 2, samples: vec![], extra: HashMap::new() };
             (layout(tab, &Ctx { d: &d, range, h12 }), msg)
         }
     }
 }
 
-/// The dashboard's pages (tab index order of [`load_tab`]): label and the shell icon's name.
+/// What the dashboard says when its metrics can't be read: a server without metrics at all, or
+/// one without a valid Enterprise licence (Stalwart refuses `x:Metric` then), and otherwise the
+/// error itself.
+pub fn metrics_error(e: String) -> String {
+    if e.contains("unknownMethod") || e.contains("Unknown method") {
+        "Metrics are not available on this server (Enterprise feature).".into()
+    } else if e == crate::admin::LICENCE_REFUSED {
+        "Metrics need a Stalwart Enterprise licence, and this server has no valid one. Add or renew it in Stalwart's Enterprise settings.".into()
+    } else { e }
+}
+
+/// The dashboard's pages (tab index order of [`load_tab`]). The first is the admin's Dashboard
+/// page, "Overview" as Bulwark names it (sidebar id "dashboard"); the others are the sub-pages of Monitoring, Bulwark's name for them.
 /// "Task manager" is the WebUI's "Tasks" metrics, named apart from the Tasks list beside it.
 pub const TABS: [&str; 11] = ["Overview", "Network", "Delivery", "Security", "Message authentication", "Encryption",
     "Performance", "Storage", "Search index", "Task manager", "Cache"];
+
+/// The sidebar name of the metric pages (`TABS[1..]`), Bulwark's.
+pub const MONITORING: &str = "Monitoring";
 
 /// The time ranges of [`load_tab`], in its order.
 pub const RANGES: [&str; 4] = ["Last hour", "Last 24 hours", "Last 7 days", "Last 30 days"];
@@ -777,6 +792,25 @@ pub fn demo_tab(tab: usize, range: usize, h12: bool, to: i64) -> Vec<DashRow> {
     let extra: HashMap<String, f64> = [("dir.accounts".to_string(), 128.0), ("dir.domains".to_string(), 4.0)].into_iter().collect();
     let d = Data { from, to, buckets, samples, extra };
     layout(tab, &Ctx { d: &d, range, h12 })
+}
+
+#[cfg(test)]
+mod licence_tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_server_without_a_valid_licence_says_so() {
+        // Stalwart 1.2.4 assert_enterprise_object, word for word
+        let refused = json!({"type": "forbidden", "description": "This feature is only available in the Enterprise edition. Obtain your trial license at https://license.stalw.art/trial."});
+        let e = crate::admin::admin_error(&refused);
+        assert_eq!(e, crate::admin::LICENCE_REFUSED);
+        assert!(super::metrics_error(e).contains("Enterprise licence"));
+        // other refusals keep their own words
+        let plain = crate::admin::admin_error(&json!({"type": "forbidden"}));
+        assert_eq!(plain, crate::jmap::NO_PERMISSION);
+        assert_eq!(super::metrics_error(plain.clone()), plain);
+        assert!(super::metrics_error("unknownMethod".into()).contains("not available"));
+    }
 }
 
 #[cfg(test)]

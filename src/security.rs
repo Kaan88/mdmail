@@ -336,7 +336,7 @@ pub struct Totp { pub secret: Vec<u8>, pub uri: String }
 impl Totp {
     pub fn generate(label: &str, issuer: &str) -> Result<Totp, String> {
         let mut secret = vec![0u8; 20];
-        getrandom::getrandom(&mut secret).map_err(|_| "Could not get random numbers for the secret.".to_string())?;
+        getrandom::fill(&mut secret).map_err(|_| "Could not get random numbers for the secret.".to_string())?;
         let uri = Self::uri(&secret, label, issuer);
         Ok(Totp { secret, uri })
     }
@@ -362,13 +362,15 @@ pub enum FormEntry {
     Nothing,
 }
 
-/// Persist a successful password sign-in when Remember is selected and it works without a code.
-pub fn form_sign_in_entry(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> FormEntry {
-    if !remember || !totp.trim().is_empty() || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
+/// Persist a successful password sign-in when Remember is selected and the password works on its
+/// own (not one with a code stuck to its end).
+pub fn form_sign_in_entry(server: &str, user: &str, pass: &str, remember: bool) -> FormEntry {
+    if !remember || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
     FormEntry::Remember(json!({"kind": "password", "server": server, "user": user, "pass": pass}))
 }
 
-/// Whether `pass` ends in `$` and a 6 to 8 digit code (how a code is sent with the password).
+/// Whether `pass` ends in `$` and a 6 to 8 digit code (a code pasted onto a password: Stalwart does
+/// not split it, so such a password is never remembered).
 pub fn ends_with_code(pass: &str) -> bool {
     pass.rsplit_once('$').is_some_and(|(_, code)| (6..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -376,6 +378,17 @@ pub fn ends_with_code(pass: &str) -> bool {
 /// What the authenticator app lists the entry under (Bulwark totp-issuer.ts: a stock install names
 /// the account's server).
 pub const TOTP_ISSUER: &str = "Stalwart";
+
+/// The settings row that opens the two-step setup QR code (its text is the otpauth link).
+pub const QR_KEY: &str = "server.sec.totp.qr";
+
+/// The modules of a QR code for `text`, row by row (`true` is dark), and its side in modules.
+/// `None` when the text is too long for a code.
+pub fn qr_modules(text: &str) -> Option<(usize, Vec<bool>)> {
+    let code = qrcode::QrCode::new(text.as_bytes()).ok()?;
+    let n = code.width();
+    Some((n, code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect()))
+}
 
 // ---------------------------------------------------------------- page state
 
@@ -405,6 +418,9 @@ pub struct State {
     pub public_keys: Vec<PublicKey>,
     pub crypto_available: bool,
     pub status: String,
+    /// The server's names for other mail apps (`mail_apps`), once read; `None` until then or when it has none.
+    pub mail_apps: Option<crate::mail_apps::MailApps>,
+    pub mail_apps_read: bool,
     pub pw_cur: String, pub pw_new: String, pub pw_confirm: String, pub pw_otp: String,
     pub totp: Option<Totp>,
     pub totp_pw: String, pub totp_code: String,
@@ -499,6 +515,7 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
         out.push(row("section", "", "Two-step sign-in", "Add an extra layer of security with a time-based one-time password.", "", false));
         if let Some(t) = &st.totp {
             out.push(row("textarea", "server.sec.totp.secret", "Secret key", "Type this into your authenticator app (Google Authenticator, Authy, ...), or copy the link below into it.", &t.grouped(), false));
+            out.push(row("details", QR_KEY, "QR code", "Scan it with your authenticator app instead of typing the secret.", &t.uri, false));
             out.push(row("textarea", "server.sec.totp.uri", "Setup link", "", &t.uri, false));
             out.push(row("button", "server.sec.totp.copy", "", "", "Copy link", false));
             out.push(row("password", "server.sec.totp.pw", "Current password", "", &st.totp_pw, false));
@@ -515,6 +532,7 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
             out.push(row("button", "server.sec.totp.start", "", "", "Set up two-step sign-in", false));
         }
     }
+    out.extend(crate::mail_apps::rows(&st.mail_apps, &st.account, !st.mail_apps_read));
     credential_rows(&mut out, st, Kind::AppPassword);
     // Bulwark keeps these two behind "Show advanced settings"; mdmail has no advanced mode (every
     // setting is on its page), so they show whenever the server offers them
@@ -656,6 +674,12 @@ fn run(st: &mut State, work: impl FnOnce(&Client) -> Result<Update, String> + Se
     }))
 }
 
+/// The key of a Settings button that signs the account out and opens the sign-in form again (the
+/// saved browser login is forgotten, the server and user stay filled in), for a page that needs a
+/// password or app-password sign-in. The window handles it (`Window::sign_in_again`); any page
+/// may use it as `row("button", SIGN_IN_AGAIN_KEY, ...)`.
+pub const SIGN_IN_AGAIN_KEY: &str = "server.sign-in-again";
+
 /// How the app signs out on the event loop (set by main): the password change ended this session,
 /// and the user is asked to sign in again with the message shown on the sign-in page. The hook is
 /// given the `state_key` of the account whose session ended and the message.
@@ -691,14 +715,14 @@ impl Drop for BusyGuard<'_> {
 fn owns(st: &State, epoch: u64, owner: &str, key: &str) -> bool { st.epoch == epoch && !owner.is_empty() && st.owner == owner && owner == key }
 
 /// What to do with the running session after the password changed (`header_pass` is the password
-/// the session signs in with: the typed one, `typed$code` for a session started with a two-step
-/// code, or something else, such as an app password).
+/// the session signs in with: the typed one, `typed$code` (an old session from before the code field
+/// was removed), or something else, such as an app password or a browser token).
 #[derive(Debug, PartialEq)]
 pub enum Followup { Switch, EndSession, Keep }
 
 pub fn classify_session(header_pass: &str, typed_current: &str, otp_on: bool) -> Followup {
     if header_pass == typed_current { return if otp_on { Followup::EndSession } else { Followup::Switch }; }
-    // a session signed in with "password$code": there is no code to send with the new password
+    // an old session signed in with "password$code": there is no code to send with the new password
     if header_pass.strip_prefix(typed_current).is_some_and(|rest| rest.starts_with('$')) { return Followup::EndSession; }
     Followup::Keep
 }
@@ -787,11 +811,11 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             run(st, move |c| {
                 let r = send(c, enable_totp_calls(&c.account, &pw, &url, &code))?;
                 check_singleton_set(&r, "x:AccountPassword/set", "Failed to enable 2FA")?;
-                // a remembered password has no code: every start would fail and count as a bad login
+                // a remembered password cannot sign in once 2FA is on (402): every start would fail and count as a bad login
                 let forgot = clear_remembered_password(c, &pw);
                 Ok(Box::new(move |s: &mut State| {
                     s.totp = None; s.totp_pw.clear(); s.totp_code.clear(); s.otp_enabled = true;
-                    s.status = if forgot { "Two-step sign-in is on. Your remembered password was cleared: next time, sign in with your password and a code.".into() }
+                    s.status = if forgot { "Two-step sign-in is on. Your remembered password was cleared: next time, sign in with single sign-on in your browser or with an app password.".into() }
                         else { "Two-step sign-in is on.".into() };
                 }) as Update)
             })
@@ -838,6 +862,17 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             }))
         }
         "secret.done" => { st.shown = None; noop() }
+        w if w.starts_with("mailapp.copy:") => {
+            let n: usize = w["mailapp.copy:".len()..].parse().ok()?;
+            let (label, _, text) = crate::mail_apps::copy_list(&st.mail_apps, &st.account).into_iter().nth(n)?;
+            let what = label.split(':').next().unwrap_or("Text").to_string();
+            Some(Box::new(move |_, k: &Shared| {
+                let ok = crate::platform::copy_text(&text);
+                let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
+                if g.sec.epoch == epoch { g.sec.status = if ok { format!("{what} copied.") } else { "Could not copy.".into() }; }
+                Ok(())
+            }))
+        }
         w if w.starts_with("revoke.app:") || w.starts_with("revoke.key:") => {
             if !confirmed { arm(st); return noop(); }
             let kind = if w.starts_with("revoke.app:") { Kind::AppPassword } else { Kind::ApiKey };
@@ -920,6 +955,15 @@ pub fn load(c: &Client, cache: &Shared) -> Result<(), String> {
     load_page(c, cache).map_err(|e| explain(e, c.tokens().as_ref()))
 }
 
+/// Keeps what the server said about other mail apps (`None`: nothing) and marks it read, unless
+/// the page was reset since the load began.
+fn store_mail_apps(cache: &Shared, epoch: u64, apps: Option<crate::mail_apps::MailApps>) {
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.sec.epoch != epoch { return; }
+    g.sec.mail_apps = apps;
+    g.sec.mail_apps_read = true;
+}
+
 fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     let cap = management_capability(&c.session, &c.account);
     let password_session = c.tokens().is_none();
@@ -935,8 +979,19 @@ fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
         g.sec.owner = key;
         g.sec.epoch
     };
-    let Some(cap) = cap else { return Ok(()) };
+    let Some(cap) = cap else {
+        store_mail_apps(cache, epoch, None);
+        return Ok(());
+    };
     let u = using(cap);
+    // the server's names for other mail apps: a courtesy, never an error of the page
+    let address = if c.username.contains('@') { c.username.clone() } else {
+        c.identities().ok().and_then(|l| l.iter().find_map(|i| i["email"].as_str().map(String::from))).unwrap_or_default() };
+    // read beside the security data, never in front of it: a slow endpoint delays nothing, and
+    // the panel's line stops saying "Reading" whatever happens to the rest of the load
+    let base = c.base.clone();
+    let shared = cache.clone();
+    std::thread::spawn(move || store_mail_apps(&shared, epoch, crate::mail_apps::fetch(&base, &address)));
     let r = c.request_using(&u, auth_info_calls(&c.account))?;
     let info = parse_auth_info(&r)?;
     let mut apps = vec![];
@@ -1199,12 +1254,11 @@ mod tests {
     fn a_form_password_is_only_stored_when_remembered_and_reusable() {
         let base = "https://mail.example.test";
         let user = "ann@example.test";
-        assert_eq!(form_sign_in_entry(base, user, "pw", "", true),
+        assert_eq!(form_sign_in_entry(base, user, "pw", true),
             FormEntry::Remember(json!({"kind": "password", "server": base, "user": user, "pass": "pw"})));
-        assert_eq!(form_sign_in_entry(base, user, "pw", "", false), FormEntry::Nothing);
-        assert_eq!(form_sign_in_entry(base, user, "pw", "123456", true), FormEntry::Nothing);
+        assert_eq!(form_sign_in_entry(base, user, "pw", false), FormEntry::Nothing);
         for p in ["pw$123456", "pw$1234567", "pw$12345678"] {
-            assert_eq!(form_sign_in_entry(base, user, p, "", true), FormEntry::Nothing);
+            assert_eq!(form_sign_in_entry(base, user, p, true), FormEntry::Nothing);
         }
     }
 
@@ -1303,6 +1357,58 @@ mod tests {
 
     fn page() -> State {
         State { cap: Some("urn:stalwart:jmap"), password_session: true, api_keys_available: true, crypto_available: true, ..Default::default() }
+    }
+
+    #[test]
+    fn the_setup_shows_a_qr_code_of_the_link_besides_the_secret() {
+        let mut st = page();
+        st.totp = Some(Totp::generate("ann@example.test", TOTP_ISSUER).unwrap());
+        let uri = st.totp.as_ref().unwrap().uri.clone();
+        let r = rows(&st).unwrap();
+        let qr = r.iter().find(|x| x.key == QR_KEY).expect("the QR row");
+        assert_eq!((qr.kind.as_str(), qr.text.as_str()), ("details", uri.as_str()));
+        assert!(r.iter().any(|x| x.key == "server.sec.totp.secret"), "the secret stays for typing in");
+        // the modules are a square, with the three finder squares in the corners
+        let (n, m) = qr_modules(&uri).unwrap();
+        assert_eq!(m.len(), n * n);
+        assert!(n >= 21 && (n - 21) % 4 == 0);
+        for (x, y) in [(0, 0), (n - 7, 0), (0, n - 7)] {
+            assert!(m[y * n + x] && m[(y + 6) * n + x + 6] && !m[(y + 1) * n + x + 1] && m[(y + 3) * n + x + 3]);
+        }
+        assert!(qr_modules(&"x".repeat(8000)).is_none());
+        st.totp = None;
+        assert!(!rows(&st).unwrap().iter().any(|x| x.key == QR_KEY));
+    }
+
+    #[test]
+    fn the_mail_apps_line_stops_reading_whatever_happens_to_the_rest_of_the_load() {
+        let cache: Shared = Default::default();
+        let epoch = cache.lock().unwrap().sec.epoch;
+        assert!(!cache.lock().unwrap().sec.mail_apps_read);
+        store_mail_apps(&cache, epoch, None);
+        assert!(cache.lock().unwrap().sec.mail_apps_read);
+        // a load that began before a reset does not write into the new page
+        cache.lock().unwrap().sec.reset();
+        store_mail_apps(&cache, epoch, None);
+        assert!(!cache.lock().unwrap().sec.mail_apps_read);
+    }
+
+    #[test]
+    fn the_mail_apps_panel_sits_before_app_passwords_and_copies_by_number() {
+        let mut st = page();
+        st.account = "ann@example.test".into();
+        let at = |r: &[SettingRow], key: &str| r.iter().position(|x| x.key == key || x.label == key).unwrap();
+        st.mail_apps_read = true;
+        let r = rows(&st).unwrap();
+        assert!(at(&r, "Use your mail in other apps") < at(&r, "App passwords"));
+        assert!(r.iter().any(|x| x.label.contains("didn't share")), "no document: the line says so");
+        st.mail_apps = crate::mail_apps::parse("<clientConfig><emailProvider><incomingServer type=\"imap\"><hostname>mail.example.test</hostname><port>993</port><socketType>SSL</socketType></incomingServer></emailProvider></clientConfig>", "ann@example.test");
+        st.mail_apps_read = true;
+        let r = rows(&st).unwrap();
+        let imap = r.iter().find(|x| x.key == "server.sec.mailapp.copy:1").expect("the IMAP copy button");
+        assert_eq!((imap.label.as_str(), imap.desc.as_str()), ("Incoming mail (IMAP): mail.example.test", "Port 993, SSL/TLS"));
+        assert!(button(&mut st, "mailapp.copy:1").is_some());
+        assert!(button(&mut st, "mailapp.copy:9").is_none());
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //! attachment cards (open, save, thumbnails), the conversation's cards (`window/thread_web.rs`), the still of the page under
 //! a popup or in a screenshot, and the automation channel's reader probes.
 //!
-//! In the demo nothing leaves the process: a link, an unsubscribe, a receipt or "open attachment" say what they would do (and the probes record it), so a test run
+//! In the demo nothing leaves the process: a link, an unsubscribe, a receipt, an invitation
+//! answer or "open attachment" say what they would do (and the probes record it), so a test run
 //! starts no browser and no other program.
 use crate::ui::tokens as tk;
 use super::*;
@@ -36,6 +37,8 @@ pub enum Pick {
     Centre(super::centre::CAct),
     /// An entry of a sidebar menu (a folder, a tag).
     Folder(String, super::folder_menu::FCmd),
+    /// The composer's File in folder menu: a folder ("" for Don't file); None is its title row.
+    FileIn(Option<String>),
     /// An entry of the message body's menu (`window/body_ctx.rs`).
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
@@ -75,8 +78,14 @@ pub enum Cmd {
     BlockSender,
     AddSender,
     DownloadAll,
-    /// Save the open message as .eml, then what Settings > Files > After export says.
+    /// Save the open message as .eml, then what Settings > Reading > Downloads > After export says.
     SaveEml,
+    /// Save the open message as one of the user's templates.
+    SaveTemplate,
+    /// A sent message as a new one (Bulwark 1.22.2 "Edit as new").
+    EditAsNew,
+    /// "Create event…": a new calendar event filled in from the open message.
+    CreateEvent,
     OpenAtt(usize),
     SaveAtt(usize),
     /// The list's Select all (the list head's menu).
@@ -253,7 +262,7 @@ impl Shell {
         if self.page_event_in_switch(cx, &ev) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
-        if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..))
+        if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..))
             && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
         if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         match ev {
@@ -291,6 +300,7 @@ impl Shell {
                 self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
+            WebEvent::RiskyLink(url, text) => self.follow_checked_link(cx, &url, &text, crate::mailview::links_off()),
             WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
             WebEvent::CopyCode(n, text, why) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
@@ -345,6 +355,19 @@ impl Shell {
                 if off { self.status = "The links of this message are turned off.".as_warning(); }
             }
         }
+        cx.request_redraw_all();
+    }
+
+    /// A web link the page found worth a question: one that could deceive (`link_warning`) asks
+    /// "Open anyway?" first, naming its real host; any other goes as a click does.
+    pub(super) fn follow_checked_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str, text: &str, off: bool) {
+        let warning = if off { None } else { webview::link_warning(url, text) };
+        let Some((host, why)) = warning else { return self.follow_link_with(cx, url, off) };
+        self.rx.links.push(format!("asked {url}"));
+        self.rx.last = format!("asked: link {host}");
+        let msg = self.reader.guard.current().unwrap_or("").to_string();
+        self.rx.risky = Some(RiskyAsk { msg, index: 0, name: host, at: cx.now(), on_open: false, link: Some((url.to_string(), why)) });
+        self.timers.arm(Timer::Risky, cx.now());
         cx.request_redraw_all();
     }
 
@@ -680,7 +703,7 @@ impl Shell {
                 let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt);
                 self.followup(f);
             }
-            None => crate::reader::loaded_offline(&m, id),
+            None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
         }
         // the conversation as cards in date order (`window/thread_web.rs`); first, so the page
         // takes the card's colour
@@ -691,8 +714,14 @@ impl Shell {
         self.want_thumbs();
     }
 
-    /// The background work a shown message starts (an automatic receipt).
+    /// The background work a shown message starts (an invitation to read, an automatic receipt).
     fn followup(&mut self, f: crate::reader::Followup) {
+        if let Some(job) = f.invite {
+            std::thread::spawn(move || {
+                let r = crate::reader::load_invite(job);
+                post::hop(move |sh, cx| { if crate::reader::invite_loaded(r) { sh.refresh_banners(); cx.request_redraw_all(); } });
+            });
+        }
         if let Some((c, m)) = f.auto_receipt {
             let id = m["id"].as_str().unwrap_or("").to_string();
             crate::mdn::mark_sent(&c, &id);
@@ -724,7 +753,7 @@ impl Shell {
     // ---------------- banners ----------------
 
     /// The open message's banners: the spam verdict, remote images blocked, then the reader's
-    /// (phishing, long message, read receipt, mailing list).
+    /// (phishing, long message, invitation, read receipt, mailing list).
     pub(crate) fn refresh_banners(&mut self) {
         let mut v: Vec<BannerView> = Vec::new();
         self.reader.show_clean_spam = crate::ai::Config::load_local().show_clean_spam;
@@ -753,7 +782,7 @@ impl Shell {
                 let mut acts = Vec::new();
                 if o.load_once { acts.push(("show".to_string(), "Show images".to_string(), true)); }
                 if o.trust { acts.push(("trust".to_string(), "Always from this sender".to_string(), true)); }
-                let message = if acts.is_empty() { "Your privacy settings block remote content (Settings > Reading > Remote content)." } else { "Pictures from the web are not loaded, so the sender cannot tell that you opened this message." };
+                let message = if acts.is_empty() { "Your privacy settings block remote content (Settings > Privacy & security > Images & external content)." } else { "Pictures from the web are not loaded, so the sender cannot tell that you opened this message." };
                 v.push(BannerView { key: "images".into(), severity: Severity::Warning, title: "Remote images are blocked".into(), message: message.into(), actions: acts, closable: true });
             }
         }
@@ -802,9 +831,46 @@ impl Shell {
             ("unsub", "confirm") => self.unsubscribe(cx, &id),
             ("mdn", "send") => self.on_server(&id, Banner::Receipt, "Read receipt sent.", |login, owner, m| crate::mdn::send(login, owner, m, false)),
             ("mdn", "ignore") => crate::reader::ignore_receipt(),
+            ("invite", st @ ("accepted" | "tentative" | "declined")) => {
+                let st = st.to_string();
+                let input = crate::reader::invite_answer_input();
+                let label = match st.as_str() { "accepted" => "accept", "tentative" => "maybe", _ => "decline" };
+                let said = format!("You answered: {label}.");
+                self.on_server(&id, Banner::Invite, &said, move |c, _, _| {
+                    let (ev, mine) = input.ok_or("The invitation is not read yet.")?;
+                    crate::invite::answer(c, &ev, &mine, &st).map(|_| ())
+                });
+            }
+            // a cancellation: asked in the banner first (G-002), then planned again on the
+            // calendar as it is now and removed, telling nobody (Bulwark handleRemoveCancelled)
+            ("invite", "remove") => step(Banner::Invite, Step::Confirm),
+            ("invite", "keep") => step(Banner::Invite, Step::Idle),
+            // the second press of a double click on "Remove from calendar" is not a confirmation
+            ("invite", "confirm-remove") if !crate::reader::invite_confirm_ready(std::time::Instant::now(), mdshared_ui::platform::double_click_time()) => {
+                self.rx.last.push_str(" (inside a double click: ignored)");
+            }
+            ("invite", "confirm-remove") => {
+                let input = crate::reader::invite_change_input();
+                self.on_server(&id, Banner::Invite, "Removed from your calendar.", move |c, _, _| {
+                    let (ev, sender, _) = input.ok_or("The cancellation is not read yet.")?;
+                    crate::invite::remove_cancelled(c, &ev, sender.as_deref()).map(|_| ())
+                });
+            }
+            // a counter proposal to an event the user organises (G-001, Bulwark handleApplyProposal):
+            // the stored event read again, changed, and the attendees told by the server
+            ("invite", "apply") => {
+                let input = crate::reader::invite_change_input();
+                self.on_server(&id, Banner::Invite, "Proposed changes applied.", move |c, _, _| {
+                    let (ev, sender, mine) = input.ok_or("The proposal is not read yet.")?;
+                    let zone = iana_time_zone::get_timezone().unwrap_or_default();
+                    crate::invite::apply_proposal(c, &ev, sender.as_deref(), &mine, &zone).map(|_| ())
+                });
+            }
             ("source", "copy") => { self.status = if crate::platform::copy_text(&crate::reader::source_text()) { "Source copied.".into() } else { "Could not copy source.".as_error() }; }
             ("source", "save") => self.save_eml(cx),
             ("source", "close") => { self.close_reader_source(cx); }
+            ("sender", "details") => crate::reader::toggle_sender_checks(true),
+            ("sender", "hide") => crate::reader::toggle_sender_checks(false),
             ("trunc", "full") => self.load_full(cx, &id),
             ("scheduled", a) => { let a = a.to_string(); self.scheduled_action(cx, &a); }
             _ => self.status = format!("{label}: not available here.").as_warning(),
@@ -815,7 +881,8 @@ impl Shell {
 
     /// A banner action that writes to the server: busy, then done or failed (the demo says what
     /// it would have done and sends nothing).
-    /// `work` gets the open message's own login (what sends a receipt or an unsubscribe mail) and the client of the account the
+    /// `work` gets the open message's own login (what sends: a receipt, an unsubscribe mail, an
+    /// invitation's answer from that login's own calendar) and the client of the account the
     /// message is in (that login scoped to a shared account; what a flag on the message goes
     /// through). Never the account on screen for another login's message: a receipt for it would
     /// go out from this login and flag the message here with the same id. When that login is not
@@ -845,6 +912,9 @@ impl Shell {
                 if ok && matches!(b, Banner::Unsubscribe) { sh.status = done.clone().into(); }
                 let s = match res { Ok(()) => Step::Done(done), Err(e) => Step::Failed(e) };
                 let open = crate::reader::set_banner_step(&id, b, s);
+                // an answer, a removal or an applied proposal changed the calendar: the open
+                // calendar and the reminders read it again
+                if ok && matches!(b, Banner::Invite) { sh.calendar_changed(cx); }
                 if open { sh.refresh_banners(); cx.request_redraw_all(); }
             });
         });
@@ -1018,6 +1088,12 @@ impl Shell {
         None
     }
 
+    /// The Archive slot's action and label for `ids` in `folder` ([`mail::archive_slot`]).
+    pub(super) fn archive_slot(&self, ids: &[String], folder: &str) -> Option<(String, &'static str)> {
+        let own = super::reader_actions::by_source(ids).iter().all(|(source, _)| source.is_empty());
+        mail::archive_slot(&mail::acting_role(folder, ids), own, ids)
+    }
+
     pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
         let id = self.command_reader_id()?;
         if !crate::shared_mail::is_shared(id) { return None; }
@@ -1036,6 +1112,11 @@ impl Shell {
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool, expand: bool) -> bool {
         if ids.is_empty() { return false; }
+        // "slot": the controls labelled by [`Self::archive_slot`] (reader toolbar, message menus,
+        // selection bar): Move to Inbox in Archive, Restore in Trash, else Archive. Every other
+        // control says Archive and sends "archive", which stays Archive.
+        let slot = (action == SLOT).then(|| self.archive_slot(&ids, folder)).flatten();
+        let action = if action == SLOT { slot.as_ref().map_or("archive", |(a, _)| a.as_str()) } else { action };
         let from_rows = expand && !confirmed;
         if from_rows {
             let (selection, command, view) = (ids.clone(), action.to_string(), folder.to_string());
@@ -1267,7 +1348,12 @@ impl Shell {
             }
             t => match actions::tool_action(t, flagged, unread, junk) {
                 Some(Do::Compose(k)) => self.compose(cx, k, false),
-                Some(Do::Mail(a)) => { let ids = self.targets(false); self.act(cx, ids, &a, false); }
+                Some(Do::Mail(a)) => {
+                    let ids = self.targets(false);
+                    // the toolbar's Archive is labelled by the folder (`reader_pane::set_archive_as`)
+                    let a = if t == Tool::Archive { SLOT.to_string() } else { a };
+                    self.act(cx, ids, &a, false);
+                }
                 None => {}
             },
         }
@@ -1372,9 +1458,20 @@ impl Shell {
             items.push(Item::new(d(Cmd::Compose(Kind::Reply)), "&Reply").icon(icons::REPLY).hint("R").into());
             items.push(Item::new(d(Cmd::Compose(Kind::ReplyAll)), "Reply &all").icon(icons::REPLY_ALL).hint("Shift+R").into());
             items.push(Item::new(d(Cmd::Compose(Kind::Forward)), "&Forward").icon(icons::FWD).hint("F").into());
+            // Sent mail: send it again, changed (Bulwark 1.22.2 #1781)
+            if self.draft_is_ours(&ids[0]) && edit_as_new_offered(&mail::acting_role(self.open.as_deref().unwrap_or(mail::CONV), ids), &first) {
+                items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());
+            }
         }
         let folder = self.open.as_deref().unwrap_or(mail::CONV);
         let enabled = |action| self.shared_action_error(ids, action, folder).is_none();
+        // Archive in Archive is Move to Inbox; in Trash, Restore comes first after answering
+        let slot = self.archive_slot(ids, folder).map(|(_, label)| label);
+        if slot == Some("Restore") {
+            let mut restore = Item::new(d(Cmd::Mail(SLOT.into())), "Rest&ore").icon(icons::RECENT).enabled(enabled("move"));
+            if !items.is_empty() { restore = restore.sep(); }
+            items.push(restore.into());
+        }
         let mark_sep = !items.is_empty();
         let mut mark = Item::new(d(Cmd::Mail(if unread { "read!" } else { "unread!" }.into())), if unread { "Mark as r&ead" } else { "Mark as &unread" }).icon(icons::UNREAD).hint(if unread { "Shift+I" } else { "U" }).enabled(enabled("read"));
         if mark_sep { mark = mark.sep(); }
@@ -1391,7 +1488,11 @@ impl Shell {
         items.push(move_item.clone().into());
         let tag_row = items.len();
         items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")).into());
-        items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into());
+        match slot {
+            Some("Restore") => {}
+            Some(_) => items.push(Item::new(d(Cmd::Mail(SLOT.into())), "Move to &Inbox").icon(icons::INBOX).hint("E").enabled(enabled("move")).into()),
+            None => items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into()),
+        }
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").enabled(enabled(if junk { "notspam" } else { "spam" })).into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").enabled(enabled("delete")).danger());
         // "Find emails from <sender>": the search box with from:
@@ -1403,7 +1504,7 @@ impl Shell {
         let copies = self.copy_rows(ids);
         let copy_row = items.len();
         if !copies.is_empty() {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         let tags = if enabled("tag") { self.tag_rows(ids, from_list) } else { vec![] };
         Some(items.into_iter().enumerate().map(|(i, it)| {
@@ -1458,10 +1559,23 @@ impl Shell {
         if reachable && self.rx.msg.as_ref().is_some_and(|m| m["blobId"].is_string() || self.demo) {
             items.push(Item::new(d(Cmd::Source), if crate::reader::source_raw().is_some() { "Back to message" } else { "View source" }).icon(icons::MORE).sep().into());
             items.push(Item::new(d(Cmd::ForwardAttachment), "Forward as attachment").icon(icons::FWD).into());
+            if ids.first().is_some_and(|id| self.draft_is_ours(id)) && message.as_ref().is_some_and(|m| edit_as_new_offered(&mail::acting_role(folder, &ids), m)) {
+                items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());
+            }
             items.push(Item::new(d(Cmd::SaveEml), "Save as .e&ml\u{2026}").icon(mdshared_ui::glyph::DOWNLOAD).into());
+            if self.can_save_template() {
+                items.push(Item::new(d(Cmd::SaveTemplate), "Save as &template\u{2026}").icon(icons::MORE).into());
+            }
             if self.can_reader_files() {
                 items.push(Item::new(d(Cmd::Files(None)), "Save to Files…").icon(icons::FOLDER).into());
             }
+        }
+        // Bulwark 1.22.0 "Create event…": where there is a calendar to put it in
+        let has_calendar = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has(crate::calendar::CAL));
+        // only for the open message: the menu also serves a list row's More and selections
+        let open_one = ids.len() == 1 && self.rx.msg.is_some() && self.rx.shown_row.as_deref() == Some(ids[0].as_str());
+        if has_calendar && open_one {
+            items.push(Item::new(d(Cmd::CreateEvent), "Create event\u{2026}").icon(icons::CALENDAR).into());
         }
         let can_rules = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"));
         if can_rules && ids.first().is_some_and(|id| self.draft_is_ours(id))
@@ -1487,7 +1601,7 @@ impl Shell {
         let copies = self.copy_rows(&ids);
         let copy_row = items.len();
         if !copies.is_empty() {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         // Tag opens the tags beside it (a cascade under the button, at its right edge)
         let tags = if enabled("tag") { self.tag_rows(&ids, false) } else { vec![] };
@@ -1678,6 +1792,9 @@ impl Shell {
             Cmd::AddSender => self.add_message_sender(cx, reader_id),
             Cmd::DownloadAll => self.download_all(cx),
             Cmd::SaveEml => self.save_eml(cx),
+            Cmd::SaveTemplate => self.save_message_as_template(cx),
+            Cmd::EditAsNew => if live.is_some() { self.edit_as_new(cx, reader_id) },
+            Cmd::CreateEvent => { self.create_event_from_message(); cx.request_redraw_all(); }
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),
@@ -1863,7 +1980,7 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        let dlg = risky_dialog(panel.w);
+        let dlg = if q.link.is_some() { risky_link_dialog(panel.w) } else { risky_dialog(panel.w) };
         let hot = |r: Rect| r.contains(self.pointer.0, self.pointer.1);
         let (cancel, open) = self.rx.risky_rects.get().unwrap_or_default();
         let look = Look { disabled: 0,
@@ -1875,6 +1992,12 @@ impl Shell {
         self.rx.risky_rects.set(Some((fr.buttons[0], fr.buttons[1])));
         dlg.finish(p, &pal, &fr);
         let c = fr.content;
+        if let Some((_, why)) = &q.link {
+            p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &format!("It goes to {}", crate::ui::body_menu::host_hint(&q.name, 48)), pal.text, c.w);
+            p.text(Face::Ui, m.text, c.x, c.y + 32.0, why, pal.text, c.w);
+            p.text(Face::Ui, m.text_small, c.x, c.y + 54.0, "Open it only when you trust where it goes.", pal.muted, c.w);
+            return;
+        }
         p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &q.name, pal.text, c.w);
         p.text(Face::Ui, m.text, c.x, c.y + 32.0, "This kind of file can run a program on this computer.", pal.text, c.w);
         p.text(Face::Ui, m.text_small, c.x, c.y + 54.0, "Open it only when you know the sender and expected the file.", pal.muted, c.w);
@@ -1894,7 +2017,8 @@ impl Shell {
             RiskyPress::Expired => self.risky_close(),
             RiskyPress::Open => {
                 self.risky_close();
-                if self.reader.guard.is_open(&q.msg) { self.open_att_confirmed(cx, q.index); }
+                if let Some((url, _)) = &q.link { self.follow_link_with(cx, url, false); }
+                else if self.reader.guard.is_open(&q.msg) { self.open_att_confirmed(cx, q.index); }
             }
         }
         cx.request_redraw_all();
@@ -2053,7 +2177,7 @@ impl Shell {
         if !crate::platform::risky_attachment(&name) { return self.open_att_confirmed(cx, i); }
         self.rx.last = format!("asked: open {name}");
         let msg = self.reader.guard.current().unwrap_or("").to_string();
-        self.rx.risky = Some(RiskyAsk { msg, index: i, name, at: cx.now(), on_open: false });
+        self.rx.risky = Some(RiskyAsk { msg, index: i, name, at: cx.now(), on_open: false, link: None });
         self.timers.arm(Timer::Risky, cx.now());
         cx.request_redraw_all();
     }
@@ -2126,7 +2250,7 @@ impl Shell {
     }
 
     /// Saves the open message as .eml where the user says (Bulwark useEmailExport: the name by
-    /// the file name settings), then archives or deletes it as Settings > Files > After export
+    /// the file name settings), then archives or deletes it as Settings > Reading > Downloads > After export
     /// says (`dlnames::post_export`); a failed or cancelled save does neither.
     pub(super) fn save_eml(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some((m, id)) = self.rx.eml_export_source() else { return };
@@ -2482,6 +2606,13 @@ impl Shell {
                     None => format!("no banner {key} with action {act}"),
                 }
             }
+            // the demo's invitation as a cancellation or a counter proposal (its banner's buttons)
+            "invite-demo" => {
+                if !crate::reader::demo_invite(rest.trim()) { return Some("usage: invite-demo cancel|counter (the demo's open invitation)".into()); }
+                self.refresh_banners();
+                cx.request_redraw_all();
+                "ok".into()
+            }
             // Copy code's preview: `code-preview "json string"` (or plain text) opens it as a button
             // click would; `code-preview copy|cancel|key K`
             "code-preview" => {
@@ -2572,6 +2703,11 @@ fn update_reader_seen_row(items: &mut [Item<Pick>], seen: bool) {
 
 /// "Open this attachment?" as a dialog of the builder: a program may run, so Cancel is the accent
 /// and the default and Open anyway is a plain button.
+pub(super) fn risky_link_dialog(w: f32) -> crate::ui::dialog::Dialog {
+    use crate::ui::dialog::{Dialog, Role};
+    Dialog::new("Open this link?", "").width(w).content(70.0).button(Role::SafeDefault, "Cancel").button(Role::Secondary, "Open anyway")
+}
+
 pub(super) fn risky_dialog(w: f32) -> crate::ui::dialog::Dialog {
     use crate::ui::dialog::{Dialog, Role};
     Dialog::new("Open this attachment?", "").width(w).content(70.0).button(Role::SafeDefault, "Cancel").button(Role::Secondary, "Open anyway")
@@ -2747,6 +2883,14 @@ fn load_full_completion_cannot_install_into_a_same_id_row_in_another_account() {
     assert!(!full_body_owner(&a, "same-id", &b, "same-id"));
     assert!(!full_body_owner(&a, "same-id", &other, "same-id"));
 }
+/// "Edit as new" is offered on a message in Sent that is not a draft (Bulwark message-actions).
+/// The action of the controls labelled Restore / Move to Inbox / Archive by the folder.
+pub(super) const SLOT: &str = "archive-slot";
+
+pub(super) fn edit_as_new_offered(role: &str, m: &Value) -> bool {
+    role == "sent" && m["keywords"]["$draft"] != true
+}
+
 pub(super) fn folder_picker(rows: impl IntoIterator<Item = FolderRow<Pick>>, current: Option<&Pick>) -> FolderPicker<Pick> {
     FolderPicker::new(rows, current, "Find a folder").fold_diacritics(true)
 }
@@ -2756,6 +2900,7 @@ fn picker_destination(pick: &Pick) -> Option<&str> {
         Pick::Do(Cmd::MoveTo { mailbox, .. }) => Some(mailbox),
         Pick::Do(Cmd::CopyTo(dest)) => Some(&dest.mailbox),
         Pick::RuleFolder { folder, .. } => folder.as_deref(),
+        Pick::FileIn(folder) => folder.as_deref(),
         Pick::FileMove { to, .. } => Some(to),
         Pick::Folder(_, super::folder_menu::FCmd::MoveTo(_, dest)) => Some(dest),
         _ => None,
@@ -2770,7 +2915,7 @@ pub(super) fn switch_gate(active: bool, ev: &WebEvent) -> SwitchGate {
     if !active { return SwitchGate::Pass; }
     match ev {
         WebEvent::Key { name: KeyName::Escape, repeat: false, .. } => SwitchGate::Cancel,
-        WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::CopyCode(..) | WebEvent::Wheel(_) => SwitchGate::Drop,
+        WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..) | WebEvent::Wheel(_) => SwitchGate::Drop,
         _ => SwitchGate::Pass,
     }
 }

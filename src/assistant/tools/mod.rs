@@ -677,7 +677,11 @@ fn run_registered(tool: &Tool, mut args: Value, ctx: &Ctx) -> Result<Outcome, St
         };
         let opts = Approve {
             always: risk == Risk::Confirm || ctx.settings.actions != Actions::Auto
-                || (tool.name == "copy_messages" && args["_crossAccount"] == true),
+                || (tool.name == "copy_messages" && args["_crossAccount"] == true)
+                // Trash, Junk and a replaced address list ask even in Automatic mode
+                || (matches!(tool.name, "move_messages" | "copy_messages") && args["_toTrashJunk"] == true)
+                || (tool.name == "mark_messages" && args["junk"] == true)
+                || (tool.name == "update_contact" && (args.get("emails").is_some() || args.get("phones").is_some())),
             name: tool.name,
             details: tool.details.and_then(|f| f(&args)),
             report_after: matches!(tool.name, "archive_messages" | "move_messages" | "copy_messages")

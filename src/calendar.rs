@@ -175,6 +175,21 @@ pub struct CalPrefs {
     pub birthdays: bool,
     /// Calendar opens in (Bulwark's persisted viewMode): "month", "week", "day" or "agenda".
     pub view_mode: String,
+    /// defaultEventLength: how long a new event lasts, in minutes (one of [`EVENT_LENGTHS`]).
+    pub event_length: i64,
+}
+
+/// The lengths "Default event length" offers, in minutes (Bulwark EVENT_LENGTHS).
+pub const EVENT_LENGTHS: [i64; 6] = [15, 30, 45, 60, 90, 120];
+
+/// A length the setting offers, else an hour (Bulwark eventLengthMs).
+pub fn event_length_of(v: Option<&serde_json::Value>) -> i64 {
+    v.and_then(|v| v.as_i64()).filter(|m| EVENT_LENGTHS.contains(m)).unwrap_or(60)
+}
+
+/// The setting's choice as Bulwark words it ("30 minutes", "1 hour", "1.5 hours").
+pub fn event_length_label(m: i64) -> &'static str {
+    match m { 15 => "15 minutes", 30 => "30 minutes", 45 => "45 minutes", 90 => "1.5 hours", 120 => "2 hours", _ => "1 hour" }
 }
 
 impl CalPrefs {
@@ -246,6 +261,7 @@ pub fn cal_prefs_of(p: &crate::settings::Settings) -> CalPrefs {
         tasks_on_calendar: p.bool("showTasksOnCalendar", true),
         birthdays: p.bool("showBirthdayCalendar", false),
         view_mode: view_mode(&p.str(VIEW_MODE_KEY, "month")).to_string(),
+        event_length: event_length_of(p.prefs.get("defaultEventLength")),
     }
 }
 
@@ -504,6 +520,37 @@ pub fn expand_with_limit(events: &[Value], people: &[Value], cp: &CalPrefs, from
     expand_visible(events, people, cp, from, to, &HashSet::new())
 }
 
+/// The days a task shows on in [f, t) (the user's clock): its due date, or each occurrence's of
+/// a repeating one (Bulwark expands a series in the calendar views; overrides kept, left-out ones
+/// gone). Each: recurrence id (a series'), the day, whether it is finished, its title.
+fn task_days(e: &Value, f: NaiveDateTime, t: NaiveDateTime) -> Vec<(Option<String>, NaiveDateTime, bool, String)> {
+    let floating = e["showWithoutTime"] == true;
+    let zone = e["timeZone"].as_str();
+    let local = |d: NaiveDateTime| if floating { d } else { recurrence::zone_to_local(d, zone) };
+    let finished = |v: &Value| v["progress"] == "completed" || v["progress"] == "cancelled";
+    let title = |v: &Value| v["title"].as_str().filter(|x| !x.is_empty()).map(String::from);
+    let master_title = title(e).unwrap_or_else(|| "(untitled task)".into());
+    let in_view = |d: NaiveDateTime| { let day = local(d).date().and_hms_opt(0, 0, 0).unwrap(); (day >= f && day < t).then_some(day) };
+    if recurrence::rules(e).is_empty() {
+        let Some(due) = e["due"].as_str().and_then(parse_local) else { return vec![] };
+        return in_view(due).map(|day| (None, day, finished(e), master_title)).into_iter().collect();
+    }
+    // a series without a due date is not on the grid (Bulwark)
+    let Some(due) = e["due"].as_str().and_then(parse_local) else { return vec![] };
+    let due = Some(due);
+    let start = e["start"].as_str().and_then(parse_local);
+    let lead = match (start, due) { (Some(s), Some(d)) => (d - s).max(Duration::zero()), _ => Duration::zero() };
+    // the window on the task's own clock, a day wider, and back by the time a start leads its due
+    let (zf, zt) = if floating { (f, t) } else { (recurrence::local_to_zone(f, zone) - Duration::days(1), recurrence::local_to_zone(t, zone) + Duration::days(1)) };
+    let series_done = finished(e);
+    crate::cal_extra::task_occurrences(e, zf - lead - Duration::days(1), zt, false).into_iter().filter_map(|o| {
+        let day = in_view(o.due)?;
+        let p = o.patch.as_ref();
+        let done = series_done || p.is_some_and(finished);
+        Some((Some(o.rid), day, done, p.and_then(title).unwrap_or_else(|| master_title.clone())))
+    }).collect()
+}
+
 pub(crate) const VIEW_ROWS: usize = 12_000;
 pub(crate) const LIMITED_NOTICE: &str = "Some events are not shown. Try a shorter date range.";
 const SERIES_ROWS: usize = 4096;
@@ -535,18 +582,16 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
         if recurring && std::time::Instant::now() >= end { limited = true; break; }
         if is_task(e) {
             if !(cp.tasks && cp.tasks_on_calendar) { continue; }
-            let Some(due) = e["due"].as_str().and_then(parse_local) else { continue };
-            let due = if e["showWithoutTime"] == true { due } else { recurrence::zone_to_local(due, e["timeZone"].as_str()) };
-            let day = due.date().and_hms_opt(0, 0, 0).unwrap();
-            if day < f || day >= t { continue; }
-            let done = e["progress"] == "completed";
-            if rows == cap { limited = true; continue; }
-            rows += 1;
-            occ.push(Occ {
-                id: format!("task:{}", e["id"].as_str().unwrap_or("")), base: e["id"].as_str().unwrap_or("").into(), rid: None,
-                title: display_text(&format!("{} {}", if done { "\u{2713}" } else { "\u{25CB}" }, e["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)"))),
-                start: day, end: day + Duration::days(1), all_day: true, calendar, location: Arc::from(""), kind: 1, done,
-            });
+            for (rid, day, done, title) in task_days(e, f, t) {
+                if rows == cap { limited = true; break; }
+                rows += 1;
+                let base: String = e["id"].as_str().unwrap_or("").into();
+                occ.push(Occ {
+                    id: match &rid { Some(r) => format!("task:{base}|{r}"), None => format!("task:{base}") }, base, rid,
+                    title: display_text(&format!("{} {}", if done { "\u{2713}" } else { "\u{25CB}" }, title)),
+                    start: day, end: day + Duration::days(1), all_day: true, calendar: calendar.clone(), location: Arc::from(""), kind: 1, done,
+                });
+            }
             continue;
         }
         let all_day = e["showWithoutTime"] == true;
@@ -812,6 +857,29 @@ mod tests {
         assert!(!covers(allday, NaiveDate::from_ymd_opt(2026, 11, 7).unwrap()));
     }
     #[test]
+    fn a_repeating_task_shows_on_every_occurrence_in_view() {
+        // daily from Monday 2026-11-02, five times: the second done, the third left out, the fourth renamed
+        let t = json!({"id": "t1", "@type": "Task", "title": "Stretch", "start": "2026-11-02T00:00:00", "due": "2026-11-02T00:00:00", "showWithoutTime": true,
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily", "count": 5}], "calendarIds": {"a": true}, "progress": "needs-action",
+            "recurrenceOverrides": {"2026-11-03T00:00:00": {"progress": "completed"}, "2026-11-04T00:00:00": {"excluded": true}, "2026-11-05T00:00:00": {"title": "Stretch more"}}});
+        let cp = CalPrefs { tasks: true, tasks_on_calendar: true, ..cal_prefs() };
+        let d = |n| NaiveDate::from_ymd_opt(2026, 11, n).unwrap();
+        let occ = expand(&[t.clone()], &[], &cp, d(1), d(30));
+        let got: Vec<_> = occ.iter().map(|o| (o.id.clone(), o.start.date(), o.done, o.title.to_string())).collect();
+        assert_eq!(got, vec![
+            ("task:t1|2026-11-02T00:00:00".to_string(), d(2), false, "\u{25CB} Stretch".to_string()),
+            ("task:t1|2026-11-03T00:00:00".to_string(), d(3), true, "\u{2713} Stretch".to_string()),
+            ("task:t1|2026-11-05T00:00:00".to_string(), d(5), false, "\u{25CB} Stretch more".to_string()),
+            ("task:t1|2026-11-06T00:00:00".to_string(), d(6), false, "\u{25CB} Stretch".to_string()),
+        ]);
+        assert!(occ.iter().all(|o| o.kind == 1 && o.base == "t1" && o.rid.is_some()));
+        // only the range asked for
+        let part = expand(&[t], &[], &cp, d(5), d(6));
+        assert_eq!(part.len(), 1);
+        assert_eq!(part[0].rid.as_deref(), Some("2026-11-05T00:00:00"));
+    }
+
+    #[test]
     fn namespaced_ids() {
         assert_eq!(ns("p", "p", "a"), "a");
         assert_eq!(ns("p", "x", "a"), "x~a");
@@ -1016,7 +1084,7 @@ pub fn task_overdue(due: &str, done: bool, today: &str) -> bool { !done && !due.
 
 pub fn new_uid() -> String {
     let mut b = [0u8; 16];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
@@ -1130,6 +1198,66 @@ pub fn apply_event_patch(target: &mut Value, patch: &serde_json::Map<String, Val
     }
 }
 
+/// Answer an invitation in the loaded copy of the events (`events`, the view's raw events), so
+/// the answer shows at once; then send it with [`rsvp`]. False when the event is not loaded.
+pub fn rsvp_local(events: &mut [Value], id: &str, pid: &str, status: &str, comment: Option<&str>) -> bool {
+    let id = base_id(id);
+    match events.iter_mut().find(|e| e["id"] == id) {
+        Some(e) => {
+            let p = &mut e["participants"][pid];
+            p["participationStatus"] = json!(status);
+            match comment.map(str::trim) {
+                Some("") => { if let Some(o) = p.as_object_mut() { o.remove("participationComment"); } }
+                Some(c) => p["participationComment"] = json!(c),
+                None => {}
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// The update that answers as participant `pid`: its participationStatus, and its note to the
+/// organizer (`Some("")` takes an old note away, `None` leaves it as it is).
+pub fn rsvp_update(pid: &str, status: &str, comment: Option<&str>) -> Value {
+    let mut p = crate::invite::rsvp_patch(pid, status);
+    if let (Some(c), Some(o)) = (comment.map(str::trim), p.as_object_mut()) {
+        let esc = pid.replace('~', "~0").replace('/', "~1");
+        o.insert(format!("participants/{esc}/participationComment"), if c.is_empty() { Value::Null } else { json!(c) });
+    }
+    p
+}
+
+/// Whether the user may answer invitations in calendar `cal`: not a webcal subscription (a
+/// refresh would undo it, and nobody is told), and the calendar grants `mayRSVP` or writing.
+/// An unknown calendar may not.
+pub fn may_rsvp(cal: Option<&Value>, subscription: bool) -> bool {
+    !subscription && cal.is_some_and(|c| c["myRights"]["mayRSVP"] == true || crate::cal_editor::writable(c, false))
+}
+
+/// The user's answer to an invitation in `e`, when they may give one there ([`may_rsvp`] of the
+/// event's calendar, `subs` the subscription calendars' ids): (participant id, status, note).
+pub fn rsvp_in(e: &Value, cals: &[Value], subs: &[String], mine: &[String]) -> Option<(String, String, String)> {
+    let cal = first_calendar(e);
+    if !may_rsvp(cals.iter().find(|c| c["id"] == cal.as_str()), subs.contains(&cal)) { return None; }
+    my_rsvp(e, mine)
+}
+
+/// The user's answer to an invitation as the event holds it: (participant id, status, note).
+/// None when the user is not a guest of it (or only organizes it).
+pub fn my_rsvp(e: &Value, mine: &[String]) -> Option<(String, String, String)> {
+    let (pid, st) = participation_in(e, mine)?;
+    let note = e["participants"][&pid]["participationComment"].as_str().unwrap_or("").to_string();
+    Some((pid, st, note))
+}
+
+/// Answer an invitation: patch the participant's participationStatus and let the server send the
+/// iTIP REPLY (blocking). The loaded copy is patched first with [`rsvp_local`].
+pub fn rsvp(c: &Client, id: &str, pid: &str, status: &str, comment: Option<&str>) -> Result<(), String> {
+    let id = base_id(id).to_string();
+    set_call(c, "CalendarEvent/set", json!({"update": {id: rsvp_update(pid, status, comment)}, "sendSchedulingMessages": true}))
+}
+
 fn ics_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
 }
@@ -1178,7 +1306,11 @@ pub fn event_ics(e: &Value) -> (String, String) {
     if let Some(d) = e["description"].as_str().filter(|d| !d.is_empty()) { l.push(format!("DESCRIPTION:{}", ics_escape(d))); }
     if let Some(loc) = e["locations"].as_object().and_then(|o| o.values().next()).and_then(|x| x["name"].as_str()) { l.push(format!("LOCATION:{}", ics_escape(loc))); }
     if let Some(s) = e["status"].as_str() { l.push(format!("STATUS:{}", s.to_uppercase())); }
-    if let Some(rules) = e["recurrenceRules"].as_array() {
+    // the meeting link (Bulwark calendar-ics-export: URL)
+    if let Some(u) = e["virtualLocations"].as_object().and_then(|o| o.values().find_map(|v| v["uri"].as_str().filter(|u| !u.is_empty()))) { l.push(format!("URL:{u}")); }
+    // Stalwart writes one `recurrenceRule`, JSCalendar 2.0 a `recurrenceRules` list
+    let rules = recurrence::rules(e);
+    {
         for r in rules {
             let mut parts = vec![format!("FREQ={}", r["frequency"].as_str().unwrap_or("daily").to_uppercase())];
             if let Some(i) = r["interval"].as_u64().filter(|i| *i > 1) { parts.push(format!("INTERVAL={i}")); }
@@ -1191,6 +1323,18 @@ pub fn event_ics(e: &Value) -> (String, String) {
             if let Some(md) = r["byMonthDay"].as_array() { parts.push(format!("BYMONTHDAY={}", md.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))); }
             if let Some(m) = r["byMonth"].as_array() { parts.push(format!("BYMONTH={}", m.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","))); }
             l.push(format!("RRULE:{}", parts.join(";")));
+        }
+        // removed occurrences, in DTSTART's own form
+        if !rules.is_empty() {
+            if let Some(o) = e["recurrenceOverrides"].as_object() {
+                for (rid, v) in o.iter().filter(|(_, v)| v["excluded"] == true) {
+                    let x = ics_local(rid);
+                    l.push(if all_day { format!("EXDATE;VALUE=DATE:{}", x.chars().take(8).collect::<String>()) } else {
+                        match tz { Some("Etc/UTC") | Some("UTC") => format!("EXDATE:{x}Z"), Some(tz) => format!("EXDATE;TZID={tz}:{x}"), None => format!("EXDATE:{x}") }
+                    });
+                    let _ = v;
+                }
+            }
         }
     }
     if let Some(ps) = e["participants"].as_object() {
@@ -1208,7 +1352,33 @@ pub fn event_ics(e: &Value) -> (String, String) {
     }
     l.extend(["END:VEVENT".into(), "END:VCALENDAR".into()]);
     let title = e["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("event");
-    (format!("{}.ics", crate::sanitize_name(title)), l.iter().map(|x| ics_fold(x)).collect())
+    // a raw value (UID, TZID, a name, a rule part) carries no line break or other control into
+    // the file: it cannot add lines of its own (Z52); text values are already escaped
+    (format!("{}.ics", crate::sanitize_name(title)), l.iter().map(|x| ics_fold(&x.chars().filter(|c| !c.is_control()).collect::<String>())).collect())
+}
+
+#[cfg(test)]
+#[test]
+fn a_stalwart_repeating_event_exports_its_rule_removed_dates_and_link() {
+    let e = serde_json::json!({"id": "e", "uid": "u", "title": "Standup", "start": "2026-11-02T09:00:00", "duration": "PT15M", "timeZone": "Europe/Berlin",
+        "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "weekly", "byDay": [{"day": "mo"}]},
+        "recurrenceOverrides": {"2026-11-09T09:00:00": {"excluded": true}, "2026-11-16T09:00:00": {"title": "Moved"}},
+        "virtualLocations": {"v": {"uri": "https://meet.example.com/x"}}});
+    let (_, t) = event_ics(&e);
+    assert!(t.contains("RRULE:FREQ=WEEKLY;BYDAY=MO\r\n"), "{t}");
+    assert!(t.contains("EXDATE;TZID=Europe/Berlin:20261109T090000\r\n"), "{t}");
+    assert!(!t.contains("20261116T090000"));
+    assert!(t.contains("URL:https://meet.example.com/x\r\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn an_exported_event_value_cannot_add_lines() {
+    let e = serde_json::json!({"id": "e1", "uid": "u1\r\nATTACH:http://x.example/", "title": "T", "start": "2026-01-01T10:00:00",
+        "timeZone": "Europe/Berlin\nX-INJ:1", "participants": {"p": {"email": "a@b.example", "name": "A\r\nX-CN:1", "roles": {"attendee": true}}}});
+    let (_, text) = event_ics(&e);
+    for bad in ["\r\nATTACH:", "\r\nX-INJ:", "\nX-INJ", "\r\nX-CN:"] { assert!(!text.contains(bad), "{bad}"); }
+    assert!(text.contains("UID:u1ATTACH:http://x.example/"));
 }
 
 // ---------------- mail glance (summary tiles, sender panel) ----------------
@@ -1310,7 +1480,7 @@ mod glance_tests {
     use super::*;
 
     #[test]
-    fn no_tile_without_calendars_or_outside_the_range() {
+    fn no_tile_without_calendars_or_outside_the_range_and_rsvp_shows_at_once() {
         let now = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap().and_hms_opt(9, 0, 0).unwrap();
         let wk = (NaiveDate::from_ymd_opt(2026, 11, 16).unwrap(), NaiveDate::from_ymd_opt(2026, 11, 23).unwrap());
         let hidden = HashSet::new();
@@ -1319,6 +1489,10 @@ mod glance_tests {
         assert_eq!(glance_today(&[], &hidden, wk, true, now, false), Some((0, String::new())));
         assert_eq!(glance_tasks(&[], false), None);
         assert_eq!(glance_tasks(&[], true), Some((0, String::new())));
+        let mut evs = vec![json!({"id": "e1", "participants": {"p1": {"participationStatus": "needs-action"}}})];
+        assert!(rsvp_local(&mut evs, "e1|2026-11-20", "p1", "accepted", None));
+        assert_eq!(evs[0]["participants"]["p1"]["participationStatus"], "accepted");
+        assert!(!rsvp_local(&mut evs, "e2", "p1", "accepted", None));
     }
 
     fn occ(h: u32, m: u32, mins: i64) -> Occ {
@@ -1359,4 +1533,43 @@ mod glance_tests {
         assert_eq!(lanes(&[occ(9, 0, 10), occ(9, 30, 10)]), [(0, 1, 1), (0, 1, 1)]);
     }
 
+    #[test]
+    fn an_answer_carries_its_note_and_a_cleared_note_goes() {
+        let u = rsvp_update("p/1", "tentative", Some(" Late by 10 "));
+        assert_eq!(u["participants/p~11/participationStatus"], "tentative");
+        assert_eq!(u["participants/p~11/participationComment"], "Late by 10");
+        assert!(rsvp_update("p1", "accepted", Some("")).as_object().unwrap()["participants/p1/participationComment"].is_null());
+        assert!(rsvp_update("p1", "accepted", None).get("participants/p1/participationComment").is_none());
+        let mine = vec!["me@x.org".to_string()];
+        let mut evs = vec![json!({"id": "e1", "participants": {
+            "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}, "participationStatus": "accepted"},
+            "m": {"calendarAddress": "mailto:Me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}}})];
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "needs-action".into(), String::new())));
+        assert!(rsvp_local(&mut evs, "e1", "m", "declined", Some("Away")));
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "declined".into(), "Away".into())));
+        assert!(rsvp_local(&mut evs, "e1", "m", "accepted", Some("")));
+        assert_eq!(my_rsvp(&evs[0], &mine), Some(("m".into(), "accepted".into(), String::new())));
+        // the organizer has no answer to give
+        assert_eq!(my_rsvp(&evs[0], &["org@x.org".to_string()]), None);
+    }
+
+    #[test]
+    fn no_answers_in_subscriptions_or_calendars_without_the_right() {
+        let mine = vec!["me@x.org".to_string()];
+        let cals = vec![
+            json!({"id": "own", "myRights": {"mayWriteAll": true}}),
+            json!({"id": "B~ro", "myRights": {"mayReadItems": true}}),
+            json!({"id": "B~rsvp", "myRights": {"mayReadItems": true, "mayRSVP": true}}),
+            json!({"id": "sub", "myRights": {"mayWriteAll": true}}),
+        ];
+        let subs = vec!["sub".to_string()];
+        let ev = |cal: &str| json!({"id": "e", "calendarIds": {cal: true}, "participants": {
+            "o": {"calendarAddress": "mailto:org@x.org", "roles": {"owner": true}},
+            "m": {"calendarAddress": "mailto:me@x.org", "roles": {"attendee": true}, "participationStatus": "needs-action"}}});
+        assert!(rsvp_in(&ev("own"), &cals, &subs, &mine).is_some());
+        assert!(rsvp_in(&ev("B~rsvp"), &cals, &subs, &mine).is_some(), "mayRSVP is enough");
+        assert!(rsvp_in(&ev("B~ro"), &cals, &subs, &mine).is_none(), "read-only");
+        assert!(rsvp_in(&ev("sub"), &cals, &subs, &mine).is_none(), "a webcal subscription");
+        assert!(rsvp_in(&ev("gone"), &cals, &subs, &mine).is_none(), "an unknown calendar");
+    }
 }

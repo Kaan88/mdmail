@@ -207,7 +207,7 @@ pub const SESSION_EXPIRED: &str = "Session expired; sign in again.";
 /// A sign-in the server turned down (wrong or revoked credentials), as opposed to a network
 /// or server error that may pass: only the first kind is final and never retried.
 pub fn auth_rejected(e: &str) -> bool {
-    e.starts_with("The server did not accept the sign-in token") || e.starts_with("Wrong username, password")
+    e.starts_with("The server did not accept the sign-in token") || e.starts_with("Wrong username or password") || e.starts_with(MFA_REQUIRED)
         || e.starts_with("Session expired")
         || (e.starts_with("Token request failed (4") && ["invalid_grant", "invalid_client", "unauthorized_client"].iter().any(|k| e.contains(k)))
 }
@@ -345,7 +345,14 @@ pub fn cleared_password_rejection(v: &Value) -> Option<String> {
 /// `auth_rejected` treats it as one), then says the server was not asked and what to do. It does
 /// not name a cause: turning two-step sign-in on and a password change that ended the session
 /// both clear the saved password.
-pub const CLEARED_PASSWORD: &str = "Wrong username, password or 2FA code: the saved password for this account was cleared because it can no longer sign in on its own, so it was not sent to the server. Sign in with your password (and a verification code if two-step sign-in is on), or with an app password.";
+/// What the server's 402 "MFA code required" says: the password was right, but it cannot sign in
+/// on its own (Stalwart does not take `password$code`). Final, like a rejection: nothing to retry.
+pub const MFA_REQUIRED: &str = "This account uses two-step sign-in (2FA): sign in with single sign-on in your browser, or with an app password.";
+
+/// What a rejected password sign-in says: also the way out for an account with 2FA.
+pub const PASSWORD_REJECTED: &str = "Wrong username or password. If this account uses two-step sign-in (2FA), a password alone cannot sign in here: use Sign in with single sign-on to sign in in your browser, or sign in with an app password.";
+
+pub const CLEARED_PASSWORD: &str = "Wrong username or password: the saved password for this account was cleared because it can no longer sign in on its own, so it was not sent to the server. Sign in with your password, in your browser (single sign-on) or with an app password; an account with two-step sign-in (2FA) needs the browser or an app password.";
 
 /// A 401 for a request sent with `sent` is worth one more try when the session's header has changed
 /// since (a password change switched it while the request was in flight).
@@ -356,6 +363,18 @@ fn basic_credentials(header: &str) -> Option<(String, String)> {
     let raw = base64::engine::general_purpose::STANDARD.decode(header.strip_prefix("Basic ")?).ok()?;
     let (u, p) = String::from_utf8(raw).ok()?.split_once(':').map(|(u, p)| (u.to_string(), p.to_string()))?;
     Some((u, p))
+}
+
+const STALWART_CAP: &str = "urn:stalwart:jmap";
+
+/// Whether a session resource shows Stalwart's own capability anywhere: session level, any
+/// account's `accountCapabilities` or `primaryAccounts`. Note: an OAuth token without Stalwart's
+/// scopes gets the capability removed everywhere (session.rs capability_scopes), so such a
+/// session reads as not Stalwart.
+pub fn session_is_stalwart(session: &Value) -> bool {
+    session["capabilities"].get(STALWART_CAP).is_some()
+        || session["primaryAccounts"].get(STALWART_CAP).is_some()
+        || session["accounts"].as_object().is_some_and(|a| a.values().any(|r| r["accountCapabilities"].get(STALWART_CAP).is_some()))
 }
 
 /// Account-level grants, with the primary mapping for servers that omit accountCapabilities.
@@ -394,16 +413,16 @@ fn account_stores_separate_login_ids_and_preserve_them_for_shared_accounts() {
 #[cfg(test)]
 fn fake_login_id(base: &str, account: &str) -> String {
     use sha2::{Digest, Sha256};
-    let hex = format!("{:x}", Sha256::digest(format!("{base}\n{account}")));
+    let hex = crate::hex_lower(Sha256::digest(format!("{base}\n{account}")));
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 pub(crate) const DEFAULT_MAX_UPLOAD: usize = 50_000_000;
 
 impl Client {
-    /// Password (or app password) sign-in. `totp` is appended Stalwart-style as `password$code`.
-    pub fn connect(server: &str, user: &str, pass: &str, totp: &str) -> R<Client> {
-        let pass = if totp.trim().is_empty() { pass.to_string() } else { format!("{pass}${}", totp.trim()) };
+    /// Password (or app password) sign-in. There is no code argument: Stalwart does not split
+    /// `password$code`, so an account with 2FA signs in through the browser or an app password.
+    pub fn connect(server: &str, user: &str, pass: &str) -> R<Client> {
         let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
         Self::open(&normalize_base(server), auth, None, user)
     }
@@ -425,8 +444,9 @@ impl Client {
         let http = http_client(Some(std::time::Duration::from_secs(30)))?;
         let (status, s) = fetch_session(&http, base, &auth)?;
         if status == 401 {
-            return Err(if oauth.is_some() { "The server did not accept the sign-in token.".into() } else { "Wrong username, password or 2FA code".into() });
+            return Err(if oauth.is_some() { "The server did not accept the sign-in token.".into() } else { PASSWORD_REJECTED.into() });
         }
+        if status == 402 && oauth.is_none() { return Err(MFA_REQUIRED.into()); }
         if s.is_null() {
             return Err(format!("Server returned {status}"));
         }
@@ -700,18 +720,6 @@ impl Client {
     }
 
     fn post_transport(&self, using: &Value, calls: &Value, status: &mut Option<u16>, attempted: &mut bool) -> R<Value> {
-        let mut local_events;
-        let calls = if calls.as_array().is_some_and(|list| list.iter().any(|call| call[0] == "CalendarEvent/set")) {
-            local_events = calls.clone();
-            for call in local_events.as_array_mut().into_iter().flatten().filter(|call| call[0] == "CalendarEvent/set") {
-                if let Some(args) = call.get_mut(1).and_then(Value::as_object_mut) {
-                    args.insert("sendSchedulingMessages".into(), Value::Bool(false));
-                }
-            }
-            &local_events
-        } else {
-            calls
-        };
         let body = serde_json::to_vec(&json!({ "using": using, "methodCalls": calls })).map_err(e)?;
         let max = self.limit("maxSizeRequest", 10_000_000);
         if body.len() > max {
@@ -895,8 +903,13 @@ impl Client {
         Some(url)
     }
 
-    /// Whether the server is Stalwart (its `urn:stalwart:jmap` capability).
-    pub fn is_stalwart(&self) -> bool { self.has("urn:stalwart:jmap") }
+    /// Whether the server is Stalwart (its `urn:stalwart:jmap` capability). Stalwart 1.2.4 lists it
+    /// only per account (`accountCapabilities` and `primaryAccounts`, jmap/src/api/session.rs), never
+    /// in the session-level `capabilities`, so the current session's accounts are read first; the
+    /// session-level list stays as a fallback for servers that put it there.
+    pub fn is_stalwart(&self) -> bool {
+        self.has(STALWART_CAP) || session_is_stalwart(&self.live.read().unwrap_or_else(|e| e.into_inner()))
+    }
 
     /// Who owns cached sync states: server, user and account. Account ids alone repeat across
     /// servers (Stalwart's are short sequential ids), and a state must never cross accounts.
@@ -2677,7 +2690,7 @@ impl Client {
                     let previously_reported = op.unconfirmed;
                     let scope = o.operation_scope.as_deref();
                     let resend = previously_reported && scope.is_some() && approved == Some(op.message_id.as_str());
-                    // Stalwart ignores `ifInState` on EmailSubmission/set: before sending another
+                    // Stalwart checks `ifInState` on EmailSubmission/set only from 1.2.0 and an answer can be lost: before sending another
                     // copy, make sure the first submit did not land late
                     let late = if !resend { Ok(None) } else {
                         self.settle_unconfirmed_submission(&sub_acc, &email, &op.message_id, op.missing_since)
@@ -2685,9 +2698,9 @@ impl Client {
                     if let Ok(Some(found)) = late {
                         self.finish_submission_backup(&op, &email, scope);
                         return match found {
-                            LateSend::Submission(id) => self.finish_confirmed_send(op, o, id, true),
+                            LateSend::Submission(id) => self.finish_confirmed_send(op, o, id, true, adopted),
                             // no submission to undo: the copy already went out
-                            LateSend::Delivered(copy) => self.finish_confirmed_send(op, o, copy, false),
+                            LateSend::Delivered(copy) => self.finish_confirmed_send(op, o, copy, false, adopted),
                         };
                     }
                     *adopted = self.unconfirmed_submission(&mut op, &email, scope)?;
@@ -2708,7 +2721,7 @@ impl Client {
             },
             _ => None,
         };
-        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid, true); }
+        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid, true, adopted); }
         if let Some(Phase::Saved(id)) = op.phase.clone() {
             let explicit_original = o.replaces_draft.as_deref();
             if explicit_original != Some(id.as_str()) && (explicit_original.is_some() || o.operation_scope.is_none()) {
@@ -2808,9 +2821,10 @@ impl Client {
             }
         };
         // On servers that check it, the state precondition also stops a delayed request from
-        // being accepted after a reconciliation read saw a later submission state. Stalwart does
-        // not check `ifInState` on EmailSubmission/set (crates/jmap/src/submission/set.rs), so
-        // an approved re-send first looks for a late submission (`settle_unconfirmed_submission`).
+        // being accepted after a reconciliation read saw a later submission state. Stalwart checks
+        // `ifInState` on EmailSubmission/set since 1.2.0 (crates/jmap/src/submission/set.rs), but older
+        // servers do not and an answer can be lost, so an approved re-send first looks for a late
+        // submission (`settle_unconfirmed_submission`).
         op.begin(Phase::Submit(draft_copy.clone()), Some(sub_state.clone()))?;
         let submit = |sender: &str| -> R<Option<Value>> {
             let replies = self.operation_request(json!([["EmailSubmission/set", {
@@ -2842,6 +2856,7 @@ impl Client {
             op.missing_since = Some(chrono::Utc::now().timestamp());
             let _ = op.record(Phase::Submit(draft_copy.clone()));
         }
+        let created_reply = response.as_ref().ok().and_then(Option::as_ref).map(|r| r["created"]["s"].clone());
         let submission = match response {
             Ok(None) => match self.resolve_submission(&mut op, &sub_acc, &draft_copy, o.operation_scope.as_deref()) {
                 Ok(Some(id)) => {
@@ -2870,19 +2885,71 @@ impl Client {
                 return Err(error);
             }
         };
+        // Stalwart refuses recipients at RCPT yet still creates a final submission whose
+        // deliveryStatus says `delivered: "no"` (F11): read it rather than report a plain send.
+        self.check_refused(&mut op, o, &sub_acc, &sid, Some(&draft_copy), created_reply.as_ref().unwrap_or(&Value::Null), adopted)?;
         self.retire_journaled_draft(&op, &draft_copy);
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
         else { op.clear(); }
+        SENT_EMAIL.with(|w| *w.borrow_mut() = Some(draft_copy.clone()));
         if let Some(orig) = &o.answering {
-            let kw = if o.forwarding { "$forwarded" } else { "$answered" };
-            let _ = self.call(json!([["Email/set", {"accountId": self.account, "update": { orig: { format!("keywords/{kw}"): true } }}, "a"]]));
+            let _ = self.call(json!([["Email/set", {"accountId": self.account, "update": { orig: answered_patch(o.forwarding, mark_read_on_reply()) }}, "a"]]));
         }
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
 
+    /// After an accepted submit `sid`: when every recipient was refused at RCPT, nothing went
+    /// out, so the copy `email` (if known) goes back to Drafts, the record is destroyed once it
+    /// is back, and the send is an error naming them; when some were, a warning
+    /// ([`take_send_warning`]).
+    #[allow(clippy::too_many_arguments)]
+    fn check_refused(&self, op: &mut Operation, o: &Outgoing, sub_acc: &str, sid: &str, email: Option<&str>,
+        created: &Value, adopted: &mut Option<String>) -> R<()>
+    {
+        match self.refused_recipients(sub_acc, sid, created) {
+            Some((list, true)) => {
+                let refused = format!("the server refused every recipient: {}.", refused_list(&list));
+                let Some(email) = email else {
+                    op.clear();
+                    return Err(format!("{refused} The message is in Sent."));
+                };
+                if self.restore_draft_in(&self.account, email) {
+                    let _ = self.call(json!([["EmailSubmission/set", {"accountId": sub_acc, "destroy": [sid]}, "d"]]));
+                }
+                *adopted = self.refused_send_copy(op, email, o)?;
+                Err(refused)
+            }
+            Some((list, false)) => {
+                SEND_WARNING.with(|w| *w.borrow_mut() = Some(format!("Not delivered to {}.", refused_list(&list))));
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The recipients a submission's `deliveryStatus` marks `delivered: "no"` (refused at RCPT),
+    /// each with the server's SMTP reply, and whether that is every recipient. Reads the status
+    /// from the create answer `created`, else from EmailSubmission/get; `None` when nothing was
+    /// refused or the status cannot be read.
+    fn refused_recipients(&self, acc: &str, sid: &str, created: &Value) -> Option<(Vec<(String, String)>, bool)> {
+        let status = if created["deliveryStatus"].is_object() { created["deliveryStatus"].clone() } else {
+            let r = self.call(json!([["EmailSubmission/get", {"accountId": acc, "ids": [sid],
+                "properties": ["id", "deliveryStatus"]}, "ds"]])).ok()?;
+            r[0][1]["list"].as_array()?.iter().find(|s| s["id"] == sid)?["deliveryStatus"].clone()
+        };
+        refused_in(&status)
+    }
+
     /// The journaled submit `sid` turned out to be accepted: the send is done. `undo`: `sid` is a
     /// submission that a held send can still cancel.
-    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String, undo: bool) -> R<Option<String>> {
+    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String, undo: bool,
+        adopted: &mut Option<String>) -> R<Option<String>>
+    {
+        if undo {
+            let email = match &op.phase { Some(Phase::Submit(email)) => Some(email.clone()), _ => None };
+            let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
+            self.check_refused(&mut op, o, &sub_acc, &sid, email.as_deref(), &Value::Null, adopted)?;
+        }
         if let Some(Phase::Submit(email)) = &op.phase { self.retire_journaled_draft(&op, email); }
         if !op.same_content { return Err("The earlier version was sent. Review your changes before sending again.".into()); }
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
@@ -2894,8 +2961,8 @@ impl Client {
     /// went out after all. Its copies are the journaled send copy `email` and every message with
     /// its `message_id` (a message to yourself also lands in Inbox): one that is no longer a
     /// draft went out ([`LateSend::Delivered`]); else a held or sent submission of any of them
-    /// ([`LateSend::Submission`]). Stalwart does not check `ifInState` on EmailSubmission/set,
-    /// so a create it was still working on can land after a look that found nothing: this looks,
+    /// ([`LateSend::Submission`]). Stalwart checks `ifInState` on EmailSubmission/set since 1.2.0, but
+    /// older servers do not and an answer can be lost, so a create it was still working on can land after a look that found nothing: this looks,
     /// waits (`recheck_delay`: `RESEND_RECHECK_WAIT`, or until `SUBMIT_IN_FLIGHT` has passed
     /// since `dispatched`, Unix seconds), and looks again. Err when a look fails: then nothing
     /// may be sent again.
@@ -2965,11 +3032,28 @@ impl Client {
         let from = if from.is_empty() { self.username.clone() } else { from };
         let roles = self.role_ids()?;
         let sent = roles.get("sent").cloned();
-        let c = self.call(json!([["EmailSubmission/set", {"accountId": acc, "update": { id: {"undoStatus": "canceled"} }}, "c"]]))?;
-        if let Some(err) = c[0][1]["notUpdated"].get(id) { return Err(set_error(err)); }
-        // every create below names the state after the cancel, so at most one of them can land
-        // where the server checks it (Stalwart does not: see `settle_lost_submission`)
-        let after_cancel = c[0][1]["newState"].as_str().map(String::from);
+        let after_cancel = match self.call(json!([["EmailSubmission/set", {"accountId": acc, "update": { id: {"undoStatus": "canceled"} }}, "c"]])) {
+            Ok(c) => {
+                if let Some(err) = c[0][1]["notUpdated"].get(id) { return Err(set_error(err)); }
+                // every create below names the state after the cancel, so at most one of them can land
+                // where the server checks it (Stalwart does since 1.2.0, older ones do not, and a lost answer is not covered: see `settle_lost_submission`)
+                c[0][1]["newState"].as_str().map(String::from)
+            }
+            // the answer may have been lost after the server applied the cancel: read the
+            // submission again before deciding, or the message would sit cancelled in Sent
+            Err(e) => {
+                let Ok(r) = self.call(json!([["EmailSubmission/get", {"accountId": acc, "ids": [id], "properties": ["undoStatus"]}, "r"]])) else {
+                    return Err(CANCEL_UNKNOWN.into());
+                };
+                match r[0][1]["list"][0]["undoStatus"].as_str() {
+                    // the state the read was made at: the creates name it, as after a cancel that was answered
+                    Some("canceled") => r[0][1]["state"].as_str().map(String::from),
+                    Some("pending") => return Err(format!("Nothing was changed: {e}. The message is still scheduled.")),
+                    Some("final") => return Err("This message was already sent.".into()),
+                    _ => return Err("This message is no longer scheduled.".into()),
+                }
+            }
+        };
         let create = |until: Option<i64>| -> Resubmit {
             let mut mail_from = json!({"email": from});
             if let Some(t) = until {
@@ -2994,6 +3078,7 @@ impl Client {
                 made => made,
             }
         };
+        let mut keep_record = false;
         let res = match create(Some(at_ms)) {
             Resubmit::Made(n) | Resubmit::Found(n, _) => Ok(n),
             // it may be scheduled at the new time: a fallback could send it twice
@@ -3020,6 +3105,10 @@ impl Client {
                             // the message lives in the submission's account (RFC 8621 §7)
                             if self.restore_draft_in(&acc, &email_id) {
                                 out = Err(format!("Reschedule failed: {e}. The message is back in Drafts."));
+                            } else {
+                                // cancelled, in Sent, not moved back: the record stays for Retry
+                                keep_record = true;
+                                out = Err(DRAFTS_RESTORE_FAILED.into());
                             }
                         }
                     }
@@ -3028,12 +3117,12 @@ impl Client {
             }
         };
         // the canceled record is housekeeping only (counts against the submission limit)
-        let _ = self.call(json!([["EmailSubmission/set", {"accountId": acc, "destroy": [id]}, "d"]]));
+        if !keep_record { let _ = self.call(json!([["EmailSubmission/set", {"accountId": acc, "destroy": [id]}, "d"]])); }
         res
     }
 
-    /// A reschedule create whose answer was lost: whether the server made it. Stalwart ignores
-    /// `ifInState` on EmailSubmission/set, so a create it is still working on could land after
+    /// A reschedule create whose answer was lost: whether the server made it. Stalwart honours
+    /// `ifInState` on EmailSubmission/set only from 1.2.0 on (and the answer can be lost), so a create it is still working on could land after
     /// one look; when the first finds none it looks again after `wait`. Made, Refused (none
     /// there either time) or Lost (it could not be checked).
     fn settle_lost_submission(&self, acc: &str, email: &str, except: &str, wait: std::time::Duration) -> Resubmit {
@@ -3046,6 +3135,13 @@ impl Client {
             }
         }
         Resubmit::Refused("the server did not confirm it".into())
+    }
+
+    /// The server's `undoStatus` of submission `id` (None when it is gone): after [`CANCEL_UNKNOWN`].
+    pub fn submission_undo_status(&self, id: &str) -> R<Option<String>> {
+        let acc = self.account_for("urn:ietf:params:jmap:submission");
+        let r = self.call(json!([["EmailSubmission/get", {"accountId": acc, "ids": [id], "properties": ["undoStatus"]}, "u"]]))?;
+        Ok(r[0][1]["list"][0]["undoStatus"].as_str().map(String::from))
     }
 
     /// Whether the server has a held or sent submission of scheduled message `email` other than
@@ -3695,6 +3791,52 @@ pub fn set_error(err: &Value) -> String {
     }
 }
 
+thread_local! {
+    static SEND_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The warning the last send on this thread left (some recipients refused), taken once.
+pub(crate) fn take_send_warning() -> Option<String> { SEND_WARNING.with(|w| w.borrow_mut().take()) }
+
+thread_local! {
+    static SENT_EMAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The sent copy (its Email id) the last send on this thread made, taken once: "File in folder"
+/// files it with the message it answers.
+pub(crate) fn take_sent_email() -> Option<String> { SENT_EMAIL.with(|w| w.borrow_mut().take()) }
+
+/// Settings > Reading > "Mark as read after replying or forwarding" (Bulwark 1.22.2
+/// `markReadOnReply`, on by default).
+pub(crate) const MARK_READ_ON_REPLY: &str = "markReadOnReply";
+
+pub(crate) fn mark_read_on_reply() -> bool { crate::settings::bool_pref(MARK_READ_ON_REPLY, true) }
+
+/// The patch a sent reply or forward makes on the message it answers: `$answered` or
+/// `$forwarded`, and `$seen` with `read` (Bulwark markEmailKeyword: one Email/set).
+pub(crate) fn answered_patch(forwarding: bool, read: bool) -> Value {
+    let kw = if forwarding { "$forwarded" } else { "$answered" };
+    let mut patch = json!({ format!("keywords/{kw}"): true });
+    if read { patch["keywords/$seen"] = json!(true); }
+    patch
+}
+
+/// Refused recipients in a `deliveryStatus` map, and whether every recipient was refused.
+fn refused_in(status: &Value) -> Option<(Vec<(String, String)>, bool)> {
+    let map = status.as_object().filter(|m| !m.is_empty())?;
+    let mut refused: Vec<(String, String)> = map.iter().filter(|(_, d)| d["delivered"] == "no")
+        .map(|(a, d)| (a.clone(), d["smtpReply"].as_str().unwrap_or("").trim().to_string())).collect();
+    if refused.is_empty() { return None; }
+    refused.sort();
+    let all = refused.len() == map.len();
+    Some((refused, all))
+}
+
+fn refused_list(list: &[(String, String)]) -> String {
+    list.iter().map(|(a, reply)| if reply.is_empty() { a.clone() } else { format!("{a} ({reply})") })
+        .collect::<Vec<_>>().join(", ")
+}
+
 pub(crate) fn created_id(resp: &Value, key: &str) -> R<String> {
     if let Some(id) = resp["created"][key]["id"].as_str() { return Ok(id.to_string()); }
     match resp["notCreated"].get(key) {
@@ -3818,6 +3960,7 @@ pub fn restore_retry_settled(error: &str) -> bool {
 }
 
 /// A reschedule whose new submission may or may not exist: nothing more was changed.
+pub const CANCEL_UNKNOWN: &str = "The server did not answer, and mdmail could not check whether the send was cancelled. Nothing else was changed. Refresh to check.";
 pub const RESCHEDULE_UNKNOWN: &str = "The server did not answer, and mdmail could not check whether the message is still scheduled. Nothing else was changed. Refresh to check before you try again.";
 
 /// How long a reschedule waits before it looks again for a create whose answer was lost.
@@ -4187,8 +4330,176 @@ mod tests {
                 {"id": "drafts", "role": "drafts"}, {"id": "sent", "role": "sent"}
             ]}, tag])),
             "Identity/get" => Some(json!([method, {"list": [{"id": "identity", "email": "ann@example.test"}]}, tag])),
+            // the delivery status read after a create (F11): nothing refused
+            "EmailSubmission/get" if tag == "ds" => Some(json!([method, {"state": "initial", "list": []}, tag])),
             _ => None,
         }
+    }
+
+    /// A Stalwart 1.2.4 session resource: `urn:stalwart:jmap` only per account and in
+    /// primaryAccounts, never at session level (jmap/src/api/session.rs).
+    fn stalwart_session() -> Value {
+        json!({
+            "capabilities": {"urn:ietf:params:jmap:core": {"maxSizeUpload": 50000000}, "urn:ietf:params:jmap:mail": {},
+                "urn:ietf:params:jmap:submission": {}, "urn:ietf:params:jmap:websocket": {"url": "wss://mx.test/jmap/ws"}},
+            "accounts": {"d": {"name": "ann@example.test", "isPersonal": true, "isReadOnly": false, "accountCapabilities": {
+                "urn:ietf:params:jmap:mail": {"maxMailboxesPerEmail": null},
+                "urn:ietf:params:jmap:submission": {"maxDelayedSend": 2592000, "submissionExtensions": {"FUTURERELEASE": [], "SIZE": []}},
+                "urn:stalwart:jmap": {}}}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "d", "urn:ietf:params:jmap:submission": "d", "urn:stalwart:jmap": "d"},
+            "username": "ann@example.test", "apiUrl": "https://mx.test/jmap/", "state": "s0"})
+    }
+
+    fn not_stalwart(mut s: Value) -> Value {
+        s["accounts"]["d"]["accountCapabilities"].as_object_mut().unwrap().remove("urn:stalwart:jmap");
+        s["primaryAccounts"].as_object_mut().unwrap().remove("urn:stalwart:jmap");
+        s
+    }
+
+    fn client_with(session: Value, answer: impl Fn(&Value) -> R<Vec<Value>> + Send + Sync + 'static) -> Client {
+        let caps: Vec<String> = session["capabilities"].as_object().unwrap().keys().cloned().collect();
+        let caps: Vec<&str> = caps.iter().map(String::as_str).collect();
+        let c = Client::fake("https://mx.test", "d", &caps, answer);
+        *c.live.write().unwrap() = session;
+        c
+    }
+
+    #[test]
+    fn is_stalwart_reads_account_capabilities() {
+        assert!(client_with(stalwart_session(), |_| Ok(vec![])).is_stalwart());
+        assert!(!client_with(not_stalwart(stalwart_session()), |_| Ok(vec![])).is_stalwart());
+        let mut s = not_stalwart(stalwart_session());
+        s["primaryAccounts"]["urn:stalwart:jmap"] = json!("d");
+        assert!(session_is_stalwart(&s));
+        assert!(session_is_stalwart(&json!({"capabilities": {"urn:stalwart:jmap": {}}, "accounts": {}})));
+    }
+
+    #[test]
+    fn stalwart_delayed_send_is_seven_days() {
+        // Stalwart advertises 30 days; its futureRelease default is 7d (registry default, smtp/inbound/mail.rs).
+        assert_eq!(client_with(stalwart_session(), |_| Ok(vec![])).max_delayed_send(), 7 * 86400);
+        assert_eq!(client_with(not_stalwart(stalwart_session()), |_| Ok(vec![])).max_delayed_send(), 30 * 86400);
+    }
+
+    #[test]
+    fn stalwart_changes_rejects_a_state_that_went_back() {
+        let answer = |_: &Value| Ok(vec![json!(["Mailbox/changes", {"accountId": "d", "oldState": stalwart_state(500),
+            "newState": stalwart_state(20), "hasMoreChanges": false, "created": [], "updated": [], "destroyed": []}, "c"])]);
+        let since = stalwart_state(500);
+        assert!(client_with(stalwart_session(), answer).changes("Mailbox", "d", &since, None).unwrap().is_none());
+        assert!(client_with(not_stalwart(stalwart_session()), answer).changes("Mailbox", "d", &since, None).unwrap().is_some());
+    }
+
+    fn thread_answer(seen: Arc<std::sync::Mutex<Vec<String>>>, scoped: bool) -> impl Fn(&Value) -> R<Vec<Value>> + Send + Sync + 'static {
+        move |calls: &Value| {
+            let mut out = vec![];
+            for call in calls.as_array().unwrap() {
+                let m = call[0].as_str().unwrap().to_string();
+                seen.lock().unwrap().push(m.clone());
+                out.push(match m.as_str() {
+                    "Email/query" => {
+                        assert_eq!(call[1]["filter"].to_string().contains(r#"{"inThread":"T1"}"#), scoped, "{call}");
+                        json!(["Email/query", {"ids": ["m1"], "total": 1, "queryState": "q"}, call[2]])
+                    }
+                    "Thread/get" => json!(["Thread/get", {"list": [{"id": "T1", "emailIds": ["m1", "m2"]}]}, call[2]]),
+                    "Email/get" => json!(["Email/get", {"list": call[1]["ids"].as_array().unwrap().iter()
+                        .map(|id| json!({"id": id, "threadId": "T1"})).collect::<Vec<_>>()}, call[2]]),
+                    _ => json!(["error", {"type": "unknownMethod"}, call[2]]),
+                });
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn stalwart_complete_conversation_scopes_search_to_the_thread() {
+        let filter = json!({"text": "invoice"});
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rows = client_with(stalwart_session(), thread_answer(seen.clone(), true)).complete_conversation(&filter, "T1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(seen.lock().unwrap().first().map(String::as_str), Some("Email/query"));
+        assert!(!seen.lock().unwrap().iter().any(|m| m == "Thread/get"));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let _ = client_with(not_stalwart(stalwart_session()), thread_answer(seen.clone(), false)).complete_conversation(&filter, "T1");
+        assert_eq!(seen.lock().unwrap().first().map(String::as_str), Some("Thread/get"));
+    }
+
+    #[test]
+    fn refused_in_reads_rcpt_refusals_from_delivery_status() {
+        assert_eq!(refused_in(&json!({})), None);
+        assert_eq!(refused_in(&json!({"a@x.test": {"delivered": "unknown"}})), None);
+        let (list, all) = refused_in(&json!({
+            "a@x.test": {"delivered": "unknown", "smtpReply": "250 2.1.5 OK"},
+            "b@x.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"}})).unwrap();
+        assert!(!all);
+        assert_eq!(refused_list(&list), "b@x.test (550 5.1.1 Mailbox does not exist)");
+        assert!(refused_in(&json!({"b@x.test": {"delivered": "no"}})).unwrap().1);
+    }
+
+    /// F11: Stalwart creates a final submission even when RCPT refuses everyone.
+    fn send_with_delivery(status: Value, in_create: bool, hold: u64) -> (R<Option<String>>, Option<String>, Vec<Value>) {
+        let calls_seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls_seen.clone();
+        let refused = status.as_object().map_or(0, |m| m.values().filter(|d| d["delivered"] == "no").count());
+        let account = format!("f11-{in_create}-{hold}-{refused}");
+        let c = Client::fake("https://rcpt-refused.example.test", &account, &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            seen.lock().unwrap().push(calls[0].clone());
+            Ok(vec![match method {
+                "Email/set" if args["create"].is_object() => json!([method, {"created":{"d":{"id":"send-copy"}}}, tag]),
+                "Email/set" if args["update"].is_object() => json!([method, {"updated": {"send-copy": null}}, tag]),
+                "Email/set" => json!([method, {"destroyed": args["destroy"]}, tag]),
+                "Email/get" if tag != "state" => json!([method, {"state":"fresh","list":[
+                    {"id":"send-copy","mailboxIds":{"drafts":true},"keywords":{"$draft":true}}
+                ]}, tag]),
+                "EmailSubmission/set" if args["create"].is_object() => {
+                    let mut created = json!({"id": "submitted", "undoStatus": "final"});
+                    if in_create { created["deliveryStatus"] = status.clone(); }
+                    json!([method, {"created":{"s": created}}, tag])
+                }
+                "EmailSubmission/set" => json!([method, {"destroyed": args["destroy"]}, tag]),
+                "EmailSubmission/get" if tag == "ds" => json!([method, {"list":[{"id":"submitted","deliveryStatus": status}]}, tag]),
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        let o = Outgoing { to: "typo@example.test, bob@example.test".into(), hold_seconds: hold, ..Default::default() };
+        let _ = take_send_warning();
+        let result = c.send_message(&o);
+        let calls = calls_seen.lock().unwrap().clone();
+        (result, take_send_warning(), calls)
+    }
+
+    #[test]
+    fn a_send_refused_for_every_recipient_is_not_reported_sent_and_goes_back_to_drafts() {
+        let status = json!({
+            "typo@example.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"},
+            "bob@example.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"}});
+        for in_create in [true, false] {
+            for hold in [0, 10] {
+                let (result, warning, calls) = send_with_delivery(status.clone(), in_create, hold);
+                let error = result.unwrap_err();
+                assert!(error.contains("refused every recipient") && error.contains("typo@example.test (550 5.1.1"), "{error}");
+                assert_eq!(warning, None);
+                assert!(calls.iter().any(|c| c[0] == "Email/set" && c[1]["update"]["send-copy"]["mailboxIds/drafts"] == true
+                    && c[1]["update"]["send-copy"]["keywords/$draft"] == true), "the copy goes back to Drafts");
+                assert!(calls.iter().any(|c| c[0] == "EmailSubmission/set" && c[1]["destroy"] == json!(["submitted"])));
+                assert_eq!(calls.iter().any(|c| c[0] == "EmailSubmission/get" && c[2] == "ds"), !in_create);
+            }
+        }
+    }
+
+    #[test]
+    fn a_send_refused_for_some_recipients_warns_with_their_names() {
+        let status = json!({
+            "typo@example.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"},
+            "bob@example.test": {"delivered": "queued", "smtpReply": "250 2.1.5 Queued"}});
+        let (result, warning, calls) = send_with_delivery(status, true, 0);
+        assert_eq!(result.unwrap(), None, "the send itself succeeds");
+        assert_eq!(warning.unwrap(), "Not delivered to typo@example.test (550 5.1.1 Mailbox does not exist).");
+        assert!(!calls.iter().any(|c| c[0] == "EmailSubmission/set" && c[1]["destroy"].is_array()));
+        let (result, warning, _) = send_with_delivery(json!({"bob@example.test": {"delivered": "yes"}}), false, 0);
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(warning, None);
     }
 
     fn submitted_email(o: &Outgoing) -> Value {
@@ -5408,7 +5719,7 @@ mod tests {
     fn a_cleared_password_is_rejected_without_a_request() {
         let e = cleared_password_rejection(&json!({"kind": "password", "user": "a", "pass": ""})).unwrap();
         assert!(auth_rejected(&e));
-        assert!(e.starts_with("Wrong username, password or 2FA code"), "{e}");
+        assert!(e.starts_with("Wrong username or password"), "{e}");
         assert!(e.contains("can no longer sign in on its own") && e.contains("app password"), "{e}");
         assert!(!e.contains("when two-step sign-in was turned on"), "the cause is not named: {e}");
         assert!(cleared_password_rejection(&json!({"kind": "password", "pass": "x"})).is_none());
@@ -5520,7 +5831,17 @@ mod tests {
     /// Reschedules held submission `sub` of email `mail` (held for two hours) to five hours
     /// ahead against a fake server; the result and the calls made, by kind.
     fn reschedule_against(creates: &[CreateAnswer], checks: &[CheckAnswer]) -> (R<String>, Vec<String>) {
+        reschedule_world(creates, checks, CancelAnswer::Applied, true)
+    }
+
+    /// How the fake server answers the cancel: applied; reply lost after it applied (re-reads
+    /// as canceled); reply lost without applying (re-reads as pending); reply lost and the re-read fails.
+    #[derive(Clone, Copy)]
+    enum CancelAnswer { Applied, LostApplied, LostNotApplied, LostUnreadable }
+
+    fn reschedule_world(creates: &[CreateAnswer], checks: &[CheckAnswer], cancel: CancelAnswer, restore_ok: bool) -> (R<String>, Vec<String>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        let cancel_done = AtomicUsize::new(0);
         let calls_seen = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = calls_seen.clone();
         let (creates, checks) = (creates.to_vec(), checks.to_vec());
@@ -5542,12 +5863,17 @@ mod tests {
             seen.lock().unwrap().push(kind.into());
             fn nth<T: Copy>(list: &[T], n: usize) -> T { list[n.min(list.len() - 1)] }
             Ok(vec![match kind {
+                "get" if cancel_done.load(Ordering::Relaxed) == 2 && matches!(cancel, CancelAnswer::LostUnreadable) => return Err("Connection lost.".into()),
+                "get" if cancel_done.load(Ordering::Relaxed) == 2 => json!([method, {"state": "reread", "list": [{"id": "sub", "emailId": "mail",
+                    "undoStatus": if matches!(cancel, CancelAnswer::LostApplied) { "canceled" } else { "pending" }}]}, tag]),
                 "get" => json!([method, {"list": [{"id": "sub", "emailId": "mail", "identityId": "identity",
                     "undoStatus": "pending", "sendAt": (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
                     "envelope": {"mailFrom": {"email": "ann@example.test"}, "rcptTo": [{"email": "bob@example.test"}]}}]}, tag]),
+                "cancel" if !matches!(cancel, CancelAnswer::Applied) => { cancel_done.store(2, Ordering::Relaxed); return Err("The request timed out.".into()) }
                 "cancel" => json!([method, {"updated": {"sub": null}, "newState": "after-cancel"}, tag]),
                 "create" => {
-                    assert_eq!(args["ifInState"], "after-cancel", "every create names the state after the cancel");
+                    let state_ok = cancel_done.load(Ordering::Relaxed) == 2;
+                    assert_eq!(args["ifInState"], if state_ok { "reread" } else { "after-cancel" }, "every create names the state after the cancel");
                     match nth(&creates, made.fetch_add(1, Ordering::Relaxed)) {
                         CreateAnswer::Made => json!([method, {"created": {"n": {"id": "again"}}}, tag]),
                         CreateAnswer::Lost => return Err("The request timed out.".into()),
@@ -5577,6 +5903,7 @@ mod tests {
                     json!([method, {"list": list}, tag])
                 }
                 "destroy" => json!([method, {"destroyed": ["sub"]}, tag]),
+                _ if !restore_ok => json!([method, {"notUpdated": {"mail": {"type": "forbidden"}}}, tag]),
                 _ => json!([method, {"updated": {"mail": null}}, tag]),
             }])
         });
@@ -5590,6 +5917,47 @@ mod tests {
 
     use CreateAnswer as Create;
     use CheckAnswer as Check;
+
+    #[test]
+    fn a_lost_cancel_reply_is_re_read_before_anything_else() {
+        // applied: carry on and reschedule
+        let (res, calls) = reschedule_world(&[Create::Made], &[Check::None], CancelAnswer::LostApplied, true);
+        assert_eq!(res.unwrap(), "again");
+        assert_eq!(calls, ["get", "cancel", "get", "create", "destroy"]);
+        // not applied: still scheduled, nothing created or moved
+        let (res, calls) = reschedule_world(&[Create::Made], &[Check::None], CancelAnswer::LostNotApplied, true);
+        assert!(res.unwrap_err().ends_with("The message is still scheduled."));
+        assert_eq!(calls, ["get", "cancel", "get"]);
+        // cannot be read: unknown, nothing else changed
+        let (res, calls) = reschedule_world(&[Create::Made], &[Check::None], CancelAnswer::LostUnreadable, true);
+        assert_eq!(res.unwrap_err(), CANCEL_UNKNOWN);
+        assert_eq!(calls, ["get", "cancel", "get"]);
+        // applied, then refused and Drafts works: never stranded
+        let (res, calls) = reschedule_world(&[Create::Refused], &[Check::None], CancelAnswer::LostApplied, true);
+        assert!(res.unwrap_err().ends_with("back in Drafts."));
+        assert!(calls.contains(&"restore".to_string()));
+    }
+
+    #[test]
+    fn the_check_after_an_unanswered_cancel_reports_the_old_sends_status() {
+        for (answer, want) in [(json!([{"id": "sub", "undoStatus": "pending"}]), Some("pending")),
+                               (json!([{"id": "sub", "undoStatus": "canceled"}]), Some("canceled")),
+                               (json!([{"id": "sub", "undoStatus": "final"}]), Some("final")),
+                               (json!([]), None)] {
+            let c = Client::fake("https://cancelcheck.example.test", "a", &[], move |calls| {
+                assert_eq!(calls[0][1]["ids"], json!(["sub"]));
+                Ok(vec![json!([calls[0][0], {"list": answer}, calls[0][2]])])
+            });
+            assert_eq!(c.submission_undo_status("sub").unwrap().as_deref(), want);
+        }
+    }
+
+    #[test]
+    fn a_reschedule_whose_every_fallback_failed_keeps_the_canceled_record_for_retry() {
+        let (res, calls) = reschedule_world(&[Create::Refused], &[Check::None], CancelAnswer::Applied, false);
+        assert_eq!(res.unwrap_err(), DRAFTS_RESTORE_FAILED);
+        assert!(!calls.contains(&"destroy".to_string()), "{calls:?}");
+    }
 
     #[test]
     fn a_lost_reschedule_reply_that_the_server_made_counts_as_done() {
@@ -5977,7 +6345,7 @@ mod tests {
     fn rejection_messages_are_final() {
         assert!(auth_rejected("Session expired; sign in again."));
         assert!(auth_rejected("Session expired; sign in again. (Token request failed (400 Bad Request): invalid_grant )"));
-        assert!(auth_rejected("Wrong username, password or 2FA code"));
+        assert!(auth_rejected(PASSWORD_REJECTED) && auth_rejected("Wrong username or password"));
         assert!(auth_rejected("The server did not accept the sign-in token."));
         assert!(auth_rejected("Token request failed (401 Unauthorized): invalid_client "));
         // trouble that may pass is not final
@@ -6014,7 +6382,7 @@ mod tests {
                 let _ = sock.write_all(reply.as_bytes());
             }
         });
-        let c = Client::connect(&format!("http://127.0.0.1:{port}"), "u@example.test", "pw", "").unwrap();
+        let c = Client::connect(&format!("http://127.0.0.1:{port}"), "u@example.test", "pw").unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 2, "the session came through the redirect");
         assert!(!c.is_rejected());
         let e1 = c.request(json!([["Core/echo", {}, "0"]])).unwrap_err();
@@ -6078,4 +6446,17 @@ mod tests {
         assert_eq!(tokens.load(Ordering::SeqCst), 1, "renewed once");
         assert_eq!(gets.load(Ordering::SeqCst), 3, "sign-in, the 401, the retry");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_reply_marks_its_original_answered_and_read_unless_turned_off() {
+    assert_eq!(answered_patch(false, true), json!({"keywords/$answered": true, "keywords/$seen": true}));
+    assert_eq!(answered_patch(true, true), json!({"keywords/$forwarded": true, "keywords/$seen": true}));
+    assert_eq!(answered_patch(false, false), json!({"keywords/$answered": true}));
+    let _prefs = crate::settings::CacheScope::new();
+    assert!(mark_read_on_reply(), "Bulwark's default is on");
+    assert!(crate::settings::default_bool(MARK_READ_ON_REPLY));
+    crate::settings::set_pref(MARK_READ_ON_REPLY, json!(false));
+    assert!(!mark_read_on_reply());
 }

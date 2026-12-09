@@ -42,11 +42,27 @@ pub fn active_vacation_script(scripts: &[Value]) -> Option<&str> {
     scripts.iter().find(|s| is_vacation_script(s) && s["isActive"] == true)?.get("name")?.as_str()
 }
 
+fn is_managed_name(name: &str) -> bool { name.eq_ignore_ascii_case(MANAGED_SCRIPT_NAME) }
+
+/// The server keeps Stalwart 1.2's "managed" script (Bulwark findServerVacationScript).
+pub fn has_managed(scripts: &[Value]) -> bool {
+    scripts.iter().any(|s| s["name"].as_str().is_some_and(is_managed_name))
+}
+
+/// The vacation script the filters script includes when it is written (Bulwark
+/// vacationScriptToInclude): the active one it takes over from; else the one it includes now, so
+/// a save leaves the auto-reply as it is; else "managed" where the server keeps one.
 pub fn vacation_include(scripts: &[Value], target_text: Option<&str>) -> &'static str {
-    if active_vacation_script(scripts) == Some(MANAGED_SCRIPT_NAME)
-        || target_text.is_some_and(|text| text.lines().any(|line| matches!(line.trim(),
-            r#"include :personal :optional "managed";"# | r#"include :personal :optional :once "managed";"#)))
-    { MANAGED_SCRIPT_NAME } else { VACATION_SCRIPT_NAME }
+    let named = |n: &str| if is_managed_name(n) { MANAGED_SCRIPT_NAME } else { VACATION_SCRIPT_NAME };
+    if let Some(active) = active_vacation_script(scripts) { return named(active); }
+    if let Some(text) = target_text {
+        let p = sieve::parse(text);
+        if let Some(n) = p.include_name.as_deref().filter(|_| !p.locked) { return named(n); }
+        // any include of "managed", whatever its tags (Z44)
+        if text.lines().any(|l| { let t = l.trim(); t.starts_with("include") && t.ends_with(r#""managed";"#) }) { return MANAGED_SCRIPT_NAME; }
+        if p.metadata["includeVacation"] == true { return VACATION_SCRIPT_NAME; }
+    }
+    if has_managed(scripts) { MANAGED_SCRIPT_NAME } else { VACATION_SCRIPT_NAME }
 }
 /// Stalwart refuses a subject of 512 bytes or more and a body of 2048 or more (vacation-settings.tsx).
 pub const SUBJECT_MAX: usize = 511;
@@ -92,6 +108,16 @@ pub fn with_period(forward: &Value, from: Option<&str>, until: Option<&str>) -> 
     Value::Object(m)
 }
 
+/// An audience with the vacation's period (vacation-audience.ts withAudiencePeriod).
+pub fn audience_with_period(a: &Value, from: Option<&str>, until: Option<&str>) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("only".into(), a["only"].clone());
+    m.insert("domains".into(), a["domains"].clone());
+    if let Some(f) = from.filter(|s| !s.is_empty()) { m.insert("activeFrom".into(), json!(f)); }
+    if let Some(u) = until.filter(|s| !s.is_empty()) { m.insert("activeUntil".into(), json!(u)); }
+    Value::Object(m)
+}
+
 fn same_moment(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -111,7 +137,12 @@ fn same_forward(a: Option<&Value>, b: Option<&Value>) -> bool {
 
 fn same_audience(a: Option<&Value>, b: Option<&Value>) -> bool {
     let n = |v: &Value| json!({"only": v["only"], "domains": v["domains"]});
-    match (a, b) { (Some(a), Some(b)) => n(a) == n(b), (None, None) => true, _ => false }
+    match (a, b) {
+        (Some(a), Some(b)) => n(a) == n(b) && same_moment(a["activeFrom"].as_str(), b["activeFrom"].as_str())
+            && same_moment(a["activeUntil"].as_str(), b["activeUntil"].as_str()),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -204,7 +235,11 @@ pub fn plan_sync(req: &SyncRequest, scripts: &[Value], target_text: Option<&str>
     let stored_audience = meta.get("vacationAudience").filter(|a| sieve::valid_audience(a)).cloned();
     let requested = match &req.forward { None => stored_forward.clone(), Some(f) => f.clone() };
     let next_forward = requested.map(|f| with_period(&f, req.from, req.until));
-    let next_audience = match &req.audience { None => stored_audience.clone(), Some(a) => a.clone() };
+    let managed = has_managed(scripts);
+    // around "managed" the audience keeps to the vacation's period: outside it that script answers
+    // nobody and runs for every sender (Bulwark withAudiencePeriod)
+    let next_audience = match &req.audience { None => stored_audience.clone(), Some(a) => a.clone() }
+        .map(|a| if managed { audience_with_period(&a, req.from, req.until) } else { a });
     let changed = !same_forward(stored_forward.as_ref(), next_forward.as_ref()) || !same_audience(stored_audience.as_ref(), next_audience.as_ref());
     if changed {
         if opaque { return Err("The filters script was edited by hand, so forwarding and reply recipients cannot be changed here.".into()); }
@@ -217,23 +252,49 @@ pub fn plan_sync(req: &SyncRequest, scripts: &[Value], target_text: Option<&str>
     let has_rules = meta["rules"].as_array().is_some_and(|r| !r.is_empty()) || readable.is_some_and(|p| !p.external.trim().is_empty());
     let forwarding = next_forward.as_ref().is_some_and(|f| f["enabled"] == true);
     let target_active = target.is_some_and(|t| t["isActive"] == true);
+    // the script as it stands has its include inside the test for the stored audience, or outside
+    // it, where it runs for every sender
+    let includes = meta["includeVacation"] == true;
+    let idle_now = readable.is_some_and(|p| p.audience_idle);
+    let narrowed = includes && stored_audience.is_some() && !idle_now;
+    let waiting = includes && stored_audience.is_some() && idle_now;
+    let mut include = req.enabled;
+    let mut audience_idle = false;
+    // "managed" is the active script although the auto-reply is off, over filters with something to run
+    let mut managed_took_over = false;
     if req.enabled {
         let vacation_active = active_vacation_script(scripts).is_some();
         let took_over = vacation_active && !target_active;
         let needs_filters = has_rules || forwarding || next_audience.is_some();
-        if !changed && !(took_over && needs_filters) { return Ok(Plan::Nothing); }
+        // an include written for every sender while the auto-reply was off is narrowed again
+        if !changed && !(took_over && needs_filters) && !waiting { return Ok(Plan::Nothing); }
     } else {
+        // Bulwark stores/filter-store.ts 686-724: "managed" also runs the server's own mail rules
+        // and sender lists, and answers nobody while the auto-reply is off, so an include of it
+        // stays (H3, F31). Where it is still the active script something in it runs: the filters
+        // take over with one.
+        let managed_active = scripts.iter().any(|s| s["isActive"] == true && s["name"].as_str().is_some_and(is_managed_name));
+        managed_took_over = can_include && managed_active && !target_active && (has_rules || forwarding);
+        let includes_managed = includes && readable.and_then(|p| p.include_name.as_deref()).is_some_and(is_managed_name);
+        include = managed_took_over || (can_include && managed && includes_managed);
         let forwarding_idle = forwarding && !target_active;
-        if !changed && meta["includeVacation"] != true && !forwarding_idle { return Ok(Plan::Nothing); }
+        let drops_include = includes && !include;
+        // an include that stays runs for every sender while the auto-reply is off: inside the
+        // audience test it would keep the server's rules to those senders as well. `enabled` false
+        // is the server's word here: the caller saves after VacationResponse/set turned it off.
+        let widens = include && narrowed;
+        if !changed && !drops_include && !managed_took_over && !forwarding_idle && !widens { return Ok(Plan::Nothing); }
+        audience_idle = include && next_audience.is_some();
     }
 
     let mut m = meta;
-    m["includeVacation"] = json!(req.enabled);
+    if include { m["includeVacation"] = json!(true); } else { m.as_object_mut().map(|o| o.remove("includeVacation")); }
     match &next_forward { Some(f) => m["vacationForward"] = f.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationForward")); } }
     match &next_audience { Some(a) => m["vacationAudience"] = a.clone(), None => { m.as_object_mut().map(|o| o.remove("vacationAudience")); } }
     let external = readable.map(|p| p.external.clone()).unwrap_or_default();
-    let content = sieve::generate_meta_with_vacation(&m, &external, ext, vacation_include(scripts, target_text), true);
-    Ok(Plan::Write { target: target.and_then(|t| t["id"].as_str().map(String::from)), content, activate: req.enabled || forwarding || target_active })
+    let content = sieve::generate_meta_with_vacation(&m, &external, ext, vacation_include(scripts, target_text), true, audience_idle);
+    Ok(Plan::Write { target: target.and_then(|t| t["id"].as_str().map(String::from)), content,
+        activate: req.enabled || forwarding || managed_took_over || target_active })
 }
 
 /// The account's Sieve scripts, extensions and redirect limit; `None` when the account has no Sieve.
@@ -744,6 +805,51 @@ mod tests {
         let off = SyncRequest { enabled: false, ..on };
         let Plan::Write { content, activate, .. } = plan_sync(&off, &scripts, Some(&content), &ext()).unwrap() else { panic!() };
         assert!(activate && !content.contains(r#"include :personal"#) && content.contains("# Rule: News"));
+    }
+
+    #[test]
+    fn turning_the_reply_off_keeps_the_managed_include_for_every_sender() {
+        // H3 / F31: "managed" also runs the server's own rules and sender lists
+        let rule = sieve::rule("News", "from", "contains", "n@", "move", "N", false);
+        let aud = audience_for(2, &doms(&["example.test"])).unwrap();
+        let meta = json!({"version": 2, "rules": [rule], "includeVacation": true, "vacationAudience": aud});
+        let on = sieve::generate_meta_with_vacation(&meta, "", &ext(), "managed", true, false);
+        assert!(on.contains(r#"if not envelope :domain :is "from" ["example.test"] {"#));
+        let scripts = vec![script("1", "managed", false), script("2", "filters", true)];
+        let off = SyncRequest { enabled: false, forward: None, audience: None, from: None, until: None };
+        let Plan::Write { content, activate, .. } = plan_sync(&off, &scripts, Some(&on), &ext()).unwrap() else { panic!("expected a write") };
+        assert!(activate);
+        assert!(content.contains("# Vacation auto-reply\ninclude :personal :optional :once \"managed\";"), "{content}");
+        assert!(!content.contains("envelope :domain") && content.contains(r#""includeVacation":true"#) && content.contains(r#""vacationAudience""#), "{content}");
+        // already written that way: nothing more to do
+        assert_eq!(plan_sync(&off, &scripts, Some(&content), &ext()).unwrap(), Plan::Nothing);
+        // on again: the include is narrowed to the audience again
+        let on_req = SyncRequest { enabled: true, ..off };
+        let Plan::Write { content, .. } = plan_sync(&on_req, &scripts, Some(&content), &ext()).unwrap() else { panic!("expected a write") };
+        assert!(content.contains(r#"if not envelope :domain :is "from" ["example.test"] {"#), "{content}");
+    }
+
+    #[test]
+    fn filters_take_over_from_an_active_managed_script_with_its_include() {
+        let rule = sieve::rule("News", "from", "contains", "n@", "move", "N", false);
+        let base = sieve::generate_meta(&json!({"version": 1, "rules": [rule]}), "", &ext());
+        let scripts = vec![script("1", "managed", true), script("2", "filters", false)];
+        let off = SyncRequest { enabled: false, forward: None, audience: None, from: None, until: None };
+        let Plan::Write { target, content, activate } = plan_sync(&off, &scripts, Some(&base), &ext()).unwrap() else { panic!("expected a write") };
+        assert_eq!(target.as_deref(), Some("2"));
+        assert!(activate && content.contains(r#"include :personal :optional :once "managed";"#), "{content}");
+    }
+
+    #[test]
+    fn the_audience_takes_the_vacation_period_around_managed() {
+        let scripts = vec![script("1", "managed", true)];
+        let req = SyncRequest { enabled: true, forward: None, audience: Some(audience_for(1, &doms(&["example.test"]))),
+            from: Some("2026-10-05T06:00:00.000Z"), until: None };
+        let Plan::Write { content, .. } = plan_sync(&req, &scripts, None, &ext()).unwrap() else { panic!("expected a write") };
+        assert!(content.contains(r#""vacationAudience":{"only":"internal","domains":["example.test"],"activeFrom":"2026-10-05T06:00:00.000Z"}"#), "{content}");
+        assert!(content.contains(r#"if anyof(envelope :domain :is "from" ["example.test"], not anyof("#), "{content}");
+        let f = read_filters(&[script("1", "managed", false), script("2", "filters", true)], Some(&content), &ext(), None);
+        assert_eq!(f.audience.unwrap()["activeFrom"], "2026-10-05T06:00:00.000Z");
     }
 
     #[test]

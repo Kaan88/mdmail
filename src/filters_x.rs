@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 pub type ClientSlot = Arc<Mutex<Option<Arc<Client>>>>;
 
-pub const FIELDS: [(&str, &str); 9] = [("from", "From"), ("to", "To"), ("cc", "Cc"), ("subject", "Subject"), ("header", "Custom header"),
-    ("size", "Size"), ("body", "Body"), ("attachment", "Attachment"), ("all", "All messages")];
+pub const FIELDS: [(&str, &str); 10] = [("from", "From"), ("to", "To"), ("cc", "Cc"), ("subject", "Subject"), ("header", "Custom header"),
+    ("delivered_to", "Delivered to"), ("size", "Size"), ("body", "Body"), ("attachment", "Attachment"), ("all", "All messages")];
 
 const CMP_LABELS: [(&str, &str); 16] = [("contains", "contains"), ("not_contains", "does not contain"), ("is", "is exactly"), ("not_is", "is not"),
     ("starts_with", "starts with"), ("ends_with", "ends with"), ("matches", "matches pattern"), ("regex", "matches regex"), ("address_is", "is the address"),
@@ -22,7 +22,9 @@ pub fn comparators(field: &str) -> Vec<&'static str> {
     match field {
         "from" | "to" | "cc" => vec!["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex", "address_is", "domain_is"],
         "subject" | "header" => vec!["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex"],
-        "body" => vec!["contains", "is", "regex"],
+        // every body comparator the generator writes, so editing a Bulwark rule keeps its own
+        "body" => crate::sieve::field_comparators("body").to_vec(),
+        "delivered_to" => vec!["address_is", "domain_is", "contains"],
         "size" => vec!["greater_than", "less_than"],
         "attachment" => vec!["has_any", "has_type"],
         _ => vec![],
@@ -152,7 +154,7 @@ pub fn build_rule(base: &Value, id: Option<&str>, name: &str, any: bool, conds: 
     let mut r = if base.is_object() { base.clone() } else { json!({}) };
     let id = id.map(String::from).or_else(|| base["id"].as_str().map(String::from)).unwrap_or_else(|| {
         let mut b = [0u8; 6];
-        let _ = getrandom::getrandom(&mut b);
+        let _ = getrandom::fill(&mut b);
         format!("bw-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
     });
     r["id"] = json!(id);
@@ -508,10 +510,17 @@ pub type Steps = Vec<(String, Vec<String>, String)>;
 
 pub fn scan_inbox(c: &Client, rule: &Value) -> Result<(Steps, String), String> {
     if let Some(why) = retro_unsupported(rule) { return Err(why.into()); }
-    let st = c.call(json!([["Email/get", {"accountId": c.account, "ids": []}, "s"]]))?;
-    let state = st[0][1]["state"].as_str().filter(|s| !s.is_empty()).ok_or("Could not read the Inbox state.")?.to_string();
     let inbox = c.role_ids()?.get("inbox").cloned().ok_or("No Inbox")?;
-    let ids = c.query_all("Email/query", &c.account, json!({"filter": query_filter(rule, &inbox)}))?;
+    scan_folder(c, rule, &inbox)
+}
+
+/// Looks through `folder` for what a rule would change (a folder's "Rules" menu, Bulwark 1.22.2
+/// runRuleOnFolder). Returns the plan and the Email state before looking. Blocking.
+pub fn scan_folder(c: &Client, rule: &Value, folder: &str) -> Result<(Steps, String), String> {
+    if let Some(why) = retro_unsupported(rule) { return Err(why.into()); }
+    let st = c.call(json!([["Email/get", {"accountId": c.account, "ids": []}, "s"]]))?;
+    let state = st[0][1]["state"].as_str().filter(|s| !s.is_empty()).ok_or("Could not read the mail state.")?.to_string();
+    let ids = c.query_all("Email/query", &c.account, json!({"filter": query_filter(rule, folder)}))?;
     let props = json!(retro_properties(rule).into_iter().chain(["id".to_string()]).collect::<Vec<_>>());
     let recs = c.get_all("Email/get", &c.account, &ids, Some(&props))?;
     let msgs: Vec<Value> = recs.iter().map(retro_message).collect();
@@ -525,6 +534,26 @@ pub fn scan_text(steps: &[(String, Vec<String>, String)]) -> String {
     format!("{n} message{} in your Inbox match{} and would be changed as the filter says. Forward, reject and discard never run on old mail.", if n == 1 { "" } else { "s" }, if n == 1 { "es" } else { "" })
 }
 
+/// The toast after a rule ran over a folder (Bulwark notifications.rule_applied); None when it
+/// did not finish ([`applied_text`] says why).
+pub fn folder_run_text(r: &Applied) -> Option<String> {
+    match r {
+        Applied::Done(0) => Some("No messages needed changes".into()),
+        Applied::Done(1) => Some("Rule applied to 1 message".into()),
+        Applied::Done(n) => Some(format!("Rule applied to {n} messages")),
+        _ => None,
+    }
+}
+
+/// The rules of a parsed filter script a folder's Rules menu lists: (id, name, whether it can run
+/// on mail already there). Err when the script was edited by hand (Bulwark rules.opaque_hint).
+pub fn folder_rules(p: &crate::sieve::Parsed) -> Result<Vec<(String, String, bool)>, String> {
+    if p.locked { return Err("Your filters were edited by hand. Open Filters settings".into()); }
+    Ok(p.metadata["rules"].as_array().into_iter().flatten().filter_map(|r| {
+        Some((r["id"].as_str()?.to_string(), r["name"].as_str().unwrap_or("").to_string(), retro_unsupported(r).is_none()))
+    }).collect())
+}
+
 /// Applies a scanned plan on the server. Blocking.
 pub fn apply_plan(c: &Client, state: String, steps: &[(String, Vec<String>, String)]) -> Applied {
     let acc = c.account.clone();
@@ -536,6 +565,30 @@ mod tests {
     use super::*;
 
     fn folders() -> Vec<(String, String)> { vec![("i".into(), "INBOX".into()), ("n".into(), "News/Letters".into())] }
+
+    /// A folder's Rules menu (Bulwark 1.22.2 FolderRulesContent): every rule, those that can
+    /// only act on new mail marked so; a hand-edited script lists none.
+    #[test]
+    fn folder_rules_list_each_rule_and_whether_it_runs_on_old_mail() {
+        let runs = json!({"id": "r1", "name": "News", "conditions": [{"field": "from", "comparator": "contains", "value": "news"}],
+            "actions": [{"type": "move", "mailboxId": "n", "value": "News"}]});
+        let forward = json!({"id": "r2", "name": "Fwd", "conditions": [{"field": "from", "comparator": "contains", "value": "x"}],
+            "actions": [{"type": "forward", "value": "a@b.c"}]});
+        let p = crate::sieve::Parsed { metadata: json!({"rules": [runs, forward]}), ..crate::sieve::parse("") };
+        assert_eq!(folder_rules(&p).unwrap(), vec![("r1".to_string(), "News".to_string(), true), ("r2".to_string(), "Fwd".to_string(), false)]);
+        let locked = crate::sieve::Parsed { locked: true, ..crate::sieve::parse("") };
+        assert!(folder_rules(&locked).is_err());
+        assert_eq!(folder_run_text(&Applied::Done(0)).as_deref(), Some("No messages needed changes"));
+        assert_eq!(folder_run_text(&Applied::Done(1)).as_deref(), Some("Rule applied to 1 message"));
+        assert_eq!(folder_run_text(&Applied::Done(4)).as_deref(), Some("Rule applied to 4 messages"));
+        assert_eq!(folder_run_text(&Applied::Stale(0)), None);
+        // the folder's own mail is what is looked through
+        assert_eq!(query_filter(&runs_rule(), "fold")["inMailbox"], "fold");
+    }
+
+    fn runs_rule() -> Value {
+        json!({"id": "r1", "name": "News", "conditions": [{"field": "subject", "comparator": "contains", "value": "news"}], "actions": [{"type": "star"}]})
+    }
 
     #[test]
     fn builds_multi_condition_rule_and_round_trips() {

@@ -169,7 +169,7 @@ pub(super) fn not_connected(login: &str) -> String {
 
 /// Why a move to a folder of another account is refused (the sidebar and the picker of the
 /// account on screen hold its own folders only).
-pub(super) const OTHER_ACCOUNT_FOLDER: &str = "Messages can only be moved to folders of their own account. Use Copy to account to put a copy in another account.";
+pub(super) const OTHER_ACCOUNT_FOLDER: &str = "Messages can only be moved to folders of their own account. Use Copy to and pick the other account to put a copy there.";
 
 /// A move to folder `folder` of source `source` ([`write_source`]; "" the account on screen),
 /// as an action: what the picker built for that account's folders gives `act_in`.

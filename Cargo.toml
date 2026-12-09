@@ -17,21 +17,21 @@ serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
 chrono-tz = "0.10"
 base64 = "0.22"
-sha2 = "0.10"
+sha2 = "0.11"
 crc32fast = "1"
-getrandom = "0.2"
+getrandom = "0.4"
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 ring = "0.17"
 zeroize = "1"
 # the TOTP code of the account security page (src/security.rs); already in the tree through other crates
 sha1 = "0.10"
 png = "0.17"
+# the two-step sign-in setup QR code (src/security.rs, Settings): modules only, no image output
+qrcode = { version = "0.14", default-features = false }
 iana-time-zone = "0.1"
 # app, tray and badge icons drawn from ui/mdmail.svg
 resvg = { version = "0.48", default-features = false }
-parley = "=0.11.1"
-# Matches the layout type accepted by mdshared-ui::gfx::Painter::rich_text.
-parley-panel = { package = "parley", version = "=0.12.0" }
+parley = "=0.12.0"
 idna = "1.1"
 # the BIMI verified badge (src/bimi.rs): the mark certificate chain, against pinned roots; the
 # same versions reqwest's rustls already builds

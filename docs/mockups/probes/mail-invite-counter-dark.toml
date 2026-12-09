@@ -1,0 +1,26 @@
+# Reader: a counter proposal to the user's event, Apply proposed changes. (v31-calhook)
+mock = "mail-invite-counter"
+demo = "mockups-banners"
+theme = "dark"
+steps = ["settings open", "settings tab reading", "settings set disableThreading off", "settings close", "open 0", "sleep 1.5", "invite-demo counter", "sleep 0.6"]
+
+[[probe]]
+id = "A2.banner-x"
+pkg = "A2"
+kind = "edge"
+axis = "x"
+line = 230
+from = 670
+to = 800
+expect = 742
+tol = 2
+
+# G-001 / G-002: the invitation's banner, in the warning colours, below the images banner
+[[probe]]
+id = "INV.banner"
+pkg = "INV"
+kind = "present"
+rect = [760, 400, 1240, 470]
+token = "--warning-fill"
+ctol = 6
+min = 4000

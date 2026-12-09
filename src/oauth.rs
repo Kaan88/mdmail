@@ -131,7 +131,7 @@ fn urlencode(s: &str) -> String {
 
 fn random(n: usize) -> String {
     let mut buf = vec![0u8; n];
-    getrandom::getrandom(&mut buf).expect("rng");
+    getrandom::fill(&mut buf).expect("rng");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 

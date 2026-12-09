@@ -21,7 +21,7 @@ pub(crate) const SECTIONS: &[(&str, &str)] = &[
     ("mail", "Mail and Files preferences"),
     ("calendar", "Calendar preferences"),
     ("assistant", "Assistant providers and preferences"),
-    ("history", "Assistant chat and memory"),
+    ("history", "Assistant memory and recent chats"),
     ("search", "Search history"),
     ("compose", "Compose style"),
     ("mcp", "MCP server list"),
@@ -50,6 +50,7 @@ const SCOPED: &[&str] = &[
     "notificationMutes",
     "trustedSendersFrom",
     crate::shared_mail::ALL_FOLDERS,
+    crate::identities::KEY_REPLY_ONLY,
 ];
 const EXTRA_PREFS: &[&str] = &[
     "spellingDictionary",
@@ -284,7 +285,8 @@ fn pref_shape(key: &str) -> Shape {
         | "trustedSendersFrom"
         | "notificationMutes"
         | "preferredIdentityIds"
-        | crate::shared_mail::ALL_FOLDERS => Shape::Map,
+        | crate::shared_mail::ALL_FOLDERS
+        | crate::identities::KEY_REPLY_ONLY => Shape::Map,
         _ => Shape::Value,
     }
 }
@@ -370,7 +372,7 @@ fn scoped_read(prefs: &Map<String, Value>, key: &str, login: &LoginId) -> Value 
                     let scope = local_scope(local, account);
                     let v = if matches!(
                         key,
-                        "preferredIdentityIds" | crate::shared_mail::ALL_FOLDERS
+                        "preferredIdentityIds" | crate::shared_mail::ALL_FOLDERS | crate::identities::KEY_REPLY_ONLY
                     ) {
                         value?.get(scope)
                     } else {
@@ -455,7 +457,8 @@ fn scoped_write(prefs: &mut Map<String, Value>, key: &str, login: &LoginId, valu
                 }
                 Value::Object(all)
             }
-            crate::shared_mail::ALL_FOLDERS => {
+            // both a list of ids per account
+            crate::shared_mail::ALL_FOLDERS | crate::identities::KEY_REPLY_ONLY => {
                 let mut all = old.and_then(Value::as_object).cloned().unwrap_or_default();
                 for account in &login.accounts {
                     let scope = local_scope(local, account);
@@ -502,15 +505,67 @@ fn read_file(path: &Path) -> Result<Value, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(error) => return Err(error.to_string()),
     };
+    let limit = if is_chat(path) { CHAT_READ_BYTES } else { MAX_BYTES };
     let mut bytes = Vec::new();
     (&mut file)
-        .take(MAX_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BYTES {
-        return Err("A local sync file exceeds 4 MiB.".into());
+    if bytes.len() > limit {
+        return Err(format!("{} is larger than {} MiB, so it cannot sync.", file_label(path), limit >> 20));
     }
-    serde_json::from_slice(&bytes).map_err(|_| "A local sync file contains invalid JSON.".into())
+    serde_json::from_slice(&bytes)
+        .map_err(|_| format!("{} contains invalid JSON, so it cannot sync.", file_label(path)))
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name().map_or_else(|| "A local sync file".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Chat history: device sync uploads only the newest conversations up to this size (F20). Older
+/// ones stay in each device's own `chat.json`; they are left out of the document, never removed.
+pub(super) const CHAT_SYNC_BYTES: usize = 1024 * 1024;
+/// A local chat history is read up to this size; it is never trimmed on disk.
+const CHAT_READ_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_chat(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "chat.json")
+}
+
+fn is_chat_block(name: &str) -> bool {
+    name == "history/chat.json" || name.starts_with("history/chat.json/")
+}
+
+/// Leaves only the newest chat conversations (by `updated`) within [`CHAT_SYNC_BYTES`] in each
+/// chat block. Dropped records simply leave the document: no tombstone, so no device deletes
+/// them (`resolved` keeps local conversations the document has no record of). Returns how many
+/// were left out.
+pub(super) fn cap_chat(items: &mut Blocks<Record>) -> usize {
+    let size = |r: &Record| serde_json::to_vec(r).map_or(0, |b| b.len() + 1);
+    let mut dropped = 0;
+    for (_, records) in items.iter_mut().filter(|(name, _)| is_chat_block(name)) {
+        let mut total: usize = records.values().map(size).sum();
+        if total <= CHAT_SYNC_BYTES {
+            continue;
+        }
+        let mut live: Vec<(i64, String)> = records
+            .iter()
+            .filter_map(|(id, r)| {
+                Some((r.value.as_ref()?["updated"].as_i64().unwrap_or_default(), id.clone()))
+            })
+            .collect();
+        live.sort();
+        for (_, id) in live {
+            if total <= CHAT_SYNC_BYTES {
+                break;
+            }
+            if let Some(record) = records.remove(&id) {
+                total -= size(&record);
+                dropped += 1;
+            }
+        }
+    }
+    dropped
 }
 
 fn public_mcp_url(value: &Value) -> Option<reqwest::Url> {
@@ -828,6 +883,7 @@ impl Snapshot {
                 ("search", "search-history.json", Shape::Search),
                 ("compose", "compose-style.json", Shape::Tree),
                 ("mail", "files.json", Shape::Set),
+                ("mail", crate::saved_searches::FILE, Shape::Set),
                 ("history", "chat.json", Shape::Set),
             ] {
                 if blocked(&prefs, section) {
@@ -1321,7 +1377,17 @@ fn resolved(name: &str, block: &Block, items: &Blocks<Record>) -> Value {
     let Some(records) = items.get(name).filter(|items| !items.is_empty()) else {
         return block.value.clone();
     };
-    let candidate = assemble(&block.shape, records, &block.value);
+    let mut candidate = assemble(&block.shape, records, &block.value);
+    // chat conversations the document left out (see `cap_chat`) stay on this device
+    if matches!(&block.source, Source::File(path) if is_chat(path)) {
+        if let Some(list) = candidate.as_array_mut() {
+            let kept: Vec<Value> = block.value.as_array().into_iter().flatten()
+                .filter(|item| !records.contains_key(&item_id(&block.shape, item)))
+                .cloned()
+                .collect();
+            list.extend(kept);
+        }
+    }
     if matches!(block.source, Source::Mcp(_)) {
         return mcp_list(&json!({"mcpServers": candidate}));
     }
@@ -1613,6 +1679,30 @@ fn mail_preferences_survive_different_local_login_ids() {
         folders::appearance_map(remote.get("folderIcons"), &scope_b),
         Some(&json!({"in": "Star"}))
     );
+}
+
+#[test]
+fn reply_only_addresses_travel_per_account_across_local_login_ids() {
+    let login = |id| {
+        LoginId::from_entry(
+            &json!({"loginId": id, "user": "alice@example.test", "server": "https://mail.example.test", "accountIds": ["b"], "kind": "password"}),
+        )
+    };
+    let a = login("11111111-1111-4111-8111-111111111111");
+    let b = login("22222222-2222-4222-8222-222222222222");
+    let key = crate::identities::KEY_REPLY_ONLY;
+    assert!(SCOPED.contains(&key));
+    let (scope_a, scope_b) = (local_scope(&a.key, "b"), local_scope(&b.key, "b"));
+    let prefs = Map::from_iter([(key.to_string(), json!({ (scope_a.clone()): ["team"], "account:other
+x": ["y"] }))]);
+    let portable = scoped_read(&prefs, key, &a);
+    assert_eq!(portable, json!({"b": ["team"]}), "no local login id, no other login");
+    let mut remote = Map::from_iter([(key.to_string(), json!({"account:other
+x": ["keep"]}))]);
+    scoped_write(&mut remote, key, &b, portable);
+    assert_eq!(crate::identities::reply_only_ids(remote.get(key), &scope_b), ["team"]);
+    assert_eq!(remote[key]["account:other
+x"], json!(["keep"]), "another login's entry stays");
 }
 
 #[test]
@@ -1978,5 +2068,62 @@ mod connection_merge_tests {
         assert!(revived_connections(Some(&live), Some(&tombstone), &removed).is_empty());
         assert_eq!(key_connection("ai-ca-key"), Some(id));
         assert_eq!(key_connection("device-sync-passphrase/x"), None);
+    }
+}
+
+#[test]
+fn chat_upload_keeps_the_newest_and_local_history_stays_whole() {
+    let big = "x".repeat(CHAT_SYNC_BYTES / 3);
+    let chat = |i: i64| json!({"id": format!("c{i}"), "updated": i, "messages": [big]});
+    let name = "history/chat.json/s";
+    let record = |i: i64| Record { stamp: Stamp(i, "d".into()), value: Some(chat(i)) };
+    let mut items = Blocks::from([(
+        name.to_string(),
+        (0..5).map(|i| (item_id(&Shape::Set, &chat(i)), record(i))).collect::<Items>(),
+    )]);
+    let dropped = cap_chat(&mut items);
+    assert!(dropped >= 3, "{dropped}");
+    assert!(items[name].contains_key(&item_id(&Shape::Set, &chat(4))));
+    assert!(!items[name].contains_key(&item_id(&Shape::Set, &chat(0))));
+    assert!(items[name].values().all(|r| r.value.is_some()), "no tombstones");
+    // this device's older conversations, absent from the document, are kept on apply
+    let block = Block {
+        source: Source::File(PathBuf::from("login/chat.json")),
+        shape: Shape::Set,
+        value: Value::Array((0..5).map(chat).collect()),
+    };
+    let next = resolved(name, &block, &items);
+    let mut ids: Vec<_> = next.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 5);
+    // a real removal (a tombstone) still removes
+    items.get_mut(name).unwrap().insert(item_id(&Shape::Set, &chat(0)), Record { stamp: Stamp(9, "d".into()), value: None });
+    let next = resolved(name, &block, &items);
+    assert!(next.as_array().unwrap().iter().all(|c| c["id"] != "c0"));
+}
+
+#[cfg(test)]
+mod saved_search_tests {
+    use super::*;
+
+    fn saved(id: &str, name: &str) -> Value {
+        json!({"id": id, "name": name, "query": "from:ann"})
+    }
+
+    #[test]
+    fn saved_searches_replicate_per_id_with_rename_and_delete() {
+        let local = json!([saved("a", "Invoices"), saved("b", "Bills")]);
+        let mut items: Items = split(&Shape::Set, &local)
+            .into_iter()
+            .map(|(k, v)| (k, Record { stamp: Stamp(1, "x".into()), value: Some(v) }))
+            .collect();
+        // the record id comes from the saved search id, so a rename keeps its record
+        let id_a = item_id(&Shape::Set, &saved("a", ""));
+        items.get_mut(&id_a).unwrap().value = Some(saved("a", "Renamed"));
+        let id_b = item_id(&Shape::Set, &saved("b", ""));
+        items.get_mut(&id_b).unwrap().value = None;
+        let out = assemble(&Shape::Set, &items, &local);
+        assert_eq!(out, json!([saved("a", "Renamed")]));
     }
 }

@@ -404,6 +404,7 @@ impl Shell {
         self.rx.draft = None; self.rx.draft_press.cancel();
         self.load_recipients();
         self.load_inline_previews();
+        self.upload_template_images(cx);
         // parked before its identities came (or recovered): read them again; a From the user
         // picked stays (`identities_loaded` keeps a chosen one)
         if matches!(self.session, Session::Live { .. } | Session::Demo { .. }) && compose::from_list().is_empty() {
@@ -1119,13 +1120,13 @@ fn toast_bottom(h: f32, dock_top: Option<f32>, footer_top: Option<f32>, least: f
 mod tests {
     use super::*;
 
-    /// A shell in Settings whose Reading page has a typed, unsaved Trusted senders editor.
+    /// A shell in Settings whose Privacy & security page has a typed, unsaved Trusted senders editor.
     fn shell_with_settings_draft() -> Shell {
         let mut shell = Shell::new(true);
         shell.session = Session::Demo { account: 0 };
         let mut page = crate::ui::settings_page::Page::new(false, crate::settings::Account::default());
         page.login = Some(shell.rec_account());
-        assert!(page.open_id(crate::settings::page::READING));
+        assert!(page.open_id(crate::settings::page::PRIVACY));
         let i = page.rows.iter().position(|r| r.kind == "textarea").expect("an editor row");
         page.open_lines(i);
         page.lines.as_mut().unwrap().area = mdshared_ui::textarea::TextArea::with_text("typed@example.test");
@@ -1176,11 +1177,11 @@ mod tests {
     #[test]
     fn an_account_switch_asks_about_settings_drafts_and_drops_them_on_change() {
         let mut shell = shell_with_settings_draft();
-        let ask = shell.editor_change_prompt(AccountChange::Switch { login: "b@example.test".into(), message: None, settings_tab: Some("reading".into()) });
+        let ask = shell.editor_change_prompt(AccountChange::Switch { login: "b@example.test".into(), message: None, settings_tab: Some("privacy".into()) });
         assert!(matches!(ask, Ok(Some(Ask::SaveEditor(EditorKind::Settings)))));
         assert!(shell.dock.editor_change.as_ref().is_some_and(|c| c.editor == EditorKind::Settings));
         assert!(matches!(&shell.dock.editor_change.as_ref().unwrap().change,
-            AccountChange::Switch { settings_tab: Some(tab), .. } if tab == "reading"));
+            AccountChange::Switch { settings_tab: Some(tab), .. } if tab == "privacy"));
         // the change itself (after Discard, or any route that changes accounts) drops them
         shell.drop_settings_drafts();
         assert!(!shell.settings_page.as_ref().unwrap().has_unsaved());

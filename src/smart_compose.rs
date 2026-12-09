@@ -1448,16 +1448,23 @@ mod composer_tests {
         c.ghost_refresh(on, &[], &Style::default());
     }
 
+    /// Typing at the end of the rich body (the default composer).
+    fn typed_rich(c: &mut Composer, text: &str) {
+        c.type_in_rich_body(text);
+        c.ghost_refresh(true, &[], &Style::default());
+    }
+
     #[test]
     fn tab_takes_the_greeting_as_one_undo_step() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let mut c = composer("Anna Smith <anna@example.com>");
-        typed(&mut c, "Hi ", true);
+        typed_rich(&mut c, "Hi ");
         assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("Anna,"));
         assert!(c.ghost_take());
         assert_eq!(c.body.text(), "Hi Anna,");
         assert_eq!(c.body.caret().0, "Hi Anna,".len());
         assert!(c.body_dirty && c.ghost.is_none());
-        assert!(c.body.undo());
+        assert!(c.undo_body());
         assert_eq!(c.body.text(), "Hi ");
         // nothing left to take: Tab is not the suggestion's
         assert!(!c.ghost_take());
@@ -1483,21 +1490,23 @@ mod composer_tests {
 
     #[test]
     fn taken_then_undone_is_not_offered_again_there() {
+        let _rich = crate::compose::RichEditorScope::enabled();
         let mut c = composer("Anna Smith <anna@example.com>");
-        typed(&mut c, "Hi ", true);
+        typed_rich(&mut c, "Hi ");
         assert!(c.ghost_take());
-        assert!(c.body.undo());
+        assert!(c.undo_body());
         assert_eq!(c.body.text(), "Hi ");
         c.ghost_refresh(true, &[], &Style::default());
         assert!(c.ghost.is_none(), "the same suggestion at the same place");
         assert_eq!(key_act(c.ghost_shown().is_some(), Key::Tab, false), KeyAct::Pass, "Tab moves on");
         // elsewhere it is offered as usual
-        typed(&mut c, "Hi Anna,\n\nok\n\nKi", true);
+        typed_rich(&mut c, "Anna,\n\nok\n\nKi");
         assert!(c.ghost.is_some());
     }
 
     #[test]
     fn a_reply_written_under_the_quote() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::model::{Block, Doc, Kind as BKind};
         let mut d = Doc { blocks: vec![Block::para(""), Block::para("On Mon 2 Mar 2026, 09:00, Anna <anna@example.com> wrote:"),
             Block::new(BKind::Quoted { html: "<p>Lunch at one?</p>".into(), text: "Lunch at one?".into(), open: true, cite: true })] };

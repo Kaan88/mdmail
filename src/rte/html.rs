@@ -1164,14 +1164,18 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let src = "<h2>Title</h2><div>Plain <strong>bold</strong> and <em>it</em></div><ul><li>a</li><li>b<ol><li>c</li></ol></li></ul><table><tr><td>x</td><td>y</td></tr></table><blockquote><div>quote</div></blockquote>";
-        let d1 = Doc { blocks: import(src) };
-        let html = export(&d1);
-        let d2 = Doc { blocks: import(&html) };
-        assert_eq!(d1.blocks.iter().map(|b| (&b.kind, b.indent, b.text())).collect::<Vec<_>>(),
-                   d2.blocks.iter().map(|b| (&b.kind, b.indent, b.text())).collect::<Vec<_>>());
-        assert!(html.contains("<strong>bold</strong> and <em>"));
-        assert!(html.contains("<ol"));
+        // both editors: the rich one (the default) and the plain one ("Plain text only")
+        for rich in [true, false] {
+            let _mode = crate::compose::RichEditorScope::for_mode(rich);
+            let src = "<h2>Title</h2><div>Plain <strong>bold</strong> and <em>it</em></div><ul><li>a</li><li>b<ol><li>c</li></ol></li></ul><table><tr><td>x</td><td>y</td></tr></table><blockquote><div>quote</div></blockquote>";
+            let d1 = Doc { blocks: import(src) };
+            let html = export(&d1);
+            let d2 = Doc { blocks: import(&html) };
+            assert_eq!(d1.blocks.iter().map(|b| (&b.kind, b.indent, b.text(), b.runs.iter().map(|r| r.marks.clone()).collect::<Vec<_>>())).collect::<Vec<_>>(),
+                       d2.blocks.iter().map(|b| (&b.kind, b.indent, b.text(), b.runs.iter().map(|r| r.marks.clone()).collect::<Vec<_>>())).collect::<Vec<_>>(), "rich {rich}: {html}");
+            assert!(html.contains("<strong>bold</strong>") && html.contains("<em>it</em>"), "rich {rich}: {html}");
+            assert!(html.contains("<ol"));
+        }
     }
 
     #[test]
@@ -1661,7 +1665,7 @@ fn quote_text_nested(h: &str, preserve_empty_tail: bool) -> String {
 /// A fresh random token (32 hex digits).
 fn fresh_token() -> String {
     let mut b = [0u8; 16];
-    if getrandom::getrandom(&mut b).is_err() {
+    if getrandom::fill(&mut b).is_err() {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         b = t.to_le_bytes();
     }

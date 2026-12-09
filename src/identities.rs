@@ -106,6 +106,34 @@ pub fn encode_preferred(v: Option<&Value>, account: &str, id: &str) -> Value {
     Value::Object(o)
 }
 
+/// Addresses kept out of From for new mail (Bulwark replyOnlyIdentities, #1673): per account
+/// (`account_scope`, as `preferredIdentityIds`), the identity ids. They still answer mail sent
+/// to them: a reply or forward picks and lists them as before.
+pub const KEY_REPLY_ONLY: &str = "replyOnlyIdentities";
+
+/// The reply-only identity ids of `account`.
+pub fn reply_only_ids(v: Option<&Value>, account: &str) -> Vec<String> {
+    v.and_then(Value::as_object).and_then(|o| o.get(account)).and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// The map with identity `id` of `account` marked reply-only, or offered for new mail again.
+pub fn set_reply_only(v: Option<&Value>, account: &str, id: &str, reply_only: bool) -> Value {
+    let mut o: Map<String, Value> = v.and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut ids = reply_only_ids(v, account);
+    ids.retain(|x| x != id);
+    if reply_only { ids.push(id.to_string()); }
+    if ids.is_empty() { o.remove(account); } else { o.insert(account.into(), json!(ids)); }
+    Value::Object(o)
+}
+
+/// The identities offered for new mail: the reply-only ones left out (all of them stay when
+/// nothing else would be left to send from).
+pub fn offered_for_new_mail(ids: Vec<Value>, reply_only: &[String]) -> Vec<Value> {
+    let kept: Vec<Value> = ids.iter().filter(|i| !reply_only.iter().any(|r| i["id"].as_str() == Some(r.as_str()))).cloned().collect();
+    if kept.is_empty() { ids } else { kept }
+}
+
 pub fn ordered_for_client(ids: &[Value], c: &crate::jmap::Client) -> Vec<Value> {
     let prefs = crate::settings::Settings::load();
     ordered(ids, &c.username, decode_preferred(prefs.prefs.get(KEY_PREFERRED), &c.account_scope()).as_deref())
@@ -524,6 +552,23 @@ mod tests {
     use super::*;
 
     fn ident(id: &str, email: &str, may_delete: bool) -> Value { json!({"id": id, "email": email, "name": "", "mayDelete": may_delete}) }
+
+    #[test]
+    fn reply_only_addresses_are_kept_per_account_and_left_out_of_new_mail() {
+        let v = set_reply_only(None, "ann@host", "team", true);
+        let v = set_reply_only(Some(&v), "bob@host", "x", true);
+        assert_eq!(reply_only_ids(Some(&v), "ann@host"), ["team"]);
+        assert_eq!(reply_only_ids(Some(&v), "carl@host"), Vec::<String>::new());
+        let v = set_reply_only(Some(&v), "ann@host", "team", false);
+        assert!(v.get("ann@host").is_none(), "an empty list goes");
+        assert_eq!(reply_only_ids(Some(&v), "bob@host"), ["x"]);
+        let ids = vec![ident("me", "me@x.test", false), ident("team", "team@x.test", false)];
+        let offered = offered_for_new_mail(ids.clone(), &["team".into()]);
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0]["id"], "me");
+        // nothing left to send from: every address stays
+        assert_eq!(offered_for_new_mail(ids.clone(), &["me".into(), "team".into()]).len(), 2);
+    }
 
     #[test]
     fn the_login_comes_first_then_the_server_order() {

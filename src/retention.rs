@@ -1,4 +1,4 @@
-//! Trash and Junk retention (Settings > Reading > Deleting & archiving: "Trash retention (days)"
+//! Trash and Junk retention (Settings > Message list > Deleting & archiving: "Trash retention (days)"
 //! and "Junk retention (days)"; Bulwark shows them as the folder's retention notice).
 //!
 //! Stalwart empties Trash and Junk itself only by a server-wide admin setting

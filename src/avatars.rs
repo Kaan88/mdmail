@@ -123,7 +123,7 @@ impl ContactPhoto {
         // A blob id is immutable on its account; an inline photo's own data versions it.
         hash.update(media["uri"].as_str().filter(|uri| crate::vcard::parse_data_uri(uri).is_some())
             .or(media["blobId"].as_str()).unwrap_or(""));
-        Self { key: format!("contact:{:x}", hash.finalize()), media: Arc::new(media.clone()) }
+        Self { key: format!("contact:{}", crate::hex_lower(hash.finalize())), media: Arc::new(media.clone()) }
     }
 
     pub(crate) fn bytes(&self, client: Option<&crate::jmap::Client>) -> Option<Vec<u8>> {
@@ -371,7 +371,7 @@ fn scoped(scope: &str, key: &str) -> String {
 }
 
 fn trace(scope: &str, client: Arc<crate::jmap::Client>, account: String, id: &str) -> Option<crate::auth::SenderAuth> {
-    let key = format!("{scope}/trace:{:x}", Sha256::digest(format!("{account}\n{id}").as_bytes()));
+    let key = format!("{scope}/trace:{}", crate::hex_lower(Sha256::digest(format!("{account}\n{id}").as_bytes())));
     let known = SLOTS.with(|s| match s.borrow().get(&key) {
         Some(Slot::Trace(auth, until)) if *until > Instant::now() => Some(auth.clone()),
         _ => None,

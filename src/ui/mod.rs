@@ -43,6 +43,7 @@ mod calendar_dropdown;
 pub mod cal_dialogs;
 pub mod demo_cal;
 pub mod task_panel;
+pub mod repeat_dialog;
 pub mod demo;
 pub mod demo_admin;
 pub mod demo_mock;

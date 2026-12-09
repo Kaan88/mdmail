@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use local::{ACCOUNT, ENABLED, SECTIONS, preference_section};
 pub(crate) use worker::{
-    account_choices, active, change_passphrase, changed, flush, forget_login, init, is_selected,
-    keys_ready, push, refresh, status, submit_passphrase,
+    account_choices, active, change_passphrase, changed, document_missing, flush, forget_login, init, is_selected,
+    keys_ready, push, refresh, reupload, status, submit_passphrase,
 };
 pub(crate) const FILE_NAME: &str = remote::NAME;
 const MAX_BYTES: usize = 4 * 1024 * 1024;

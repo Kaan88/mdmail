@@ -10,6 +10,9 @@ use std::cell::RefCell;
 #[derive(Default, Clone)]
 struct State {
     recovery_mode: Option<bool>,
+    /// "Plain text only" as it was when this composer opened: changing the setting applies to
+    /// the next composer, never to a half-written one.
+    plain_text_at_open: Option<bool>,
     attachments: Vec<Attachment>,
     /// Prefix already in the opened or last confirmed draft. Only additions after it can
     /// satisfy a missing part, including when a draft has several files of the same name.
@@ -24,8 +27,8 @@ struct State {
     identities: Vec<String>,
     identity_ids: Vec<String>,
     identity_names: Vec<String>,
-    /// The selected identity survives a refresh of the identity list.
-    picked_identity: Option<String>,
+    /// The identity a template chose; it survives the identity list being fetched again.
+    template_identity: Option<String>,
     /// (text, html) signature per identity.
     signatures: Vec<(String, String)>,
     kind_new: bool,
@@ -200,7 +203,7 @@ fn text_quote_html(text: &str) -> String {
 }
 
 /// The quoted original of `m` as HTML (cleaned) and text.
-fn quoted_of(m: &Value) -> (String, String) {
+pub(crate) fn quoted_of(m: &Value) -> (String, String) {
     let (_, text) = crate::body_text(m);
     // an HTML-only message lists its HTML part as the text body too (RFC 8621 4.1.4): that
     // is markup, not text to quote
@@ -295,7 +298,7 @@ fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ComposeKind { New, Reply, ReplyAll, Forward }
 
-fn text_of(m: &Value) -> String {
+pub(crate) fn text_of(m: &Value) -> String {
     let (html, text) = crate::body_text(m);
     if text.trim().is_empty() { crate::html_to_text(&html) } else { text }
 }
@@ -475,6 +478,11 @@ pub struct ReplyFrom {
 }
 
 impl ReplyFrom {
+    /// A new message: no original to answer or forward and no draft's own sender. Reply-only
+    /// addresses are not offered for it.
+    pub(crate) fn is_new_mail(&self) -> bool {
+        self.self_sent.is_none() && self.recipients.is_empty() && self.delivered.is_empty() && !self.forward && self.draft_from.is_none()
+    }
     pub(crate) fn draft_sender(&self) -> Option<&str> {
         self.draft_from.as_ref().map(|(_, address)| address.as_str())
     }
@@ -560,7 +568,7 @@ pub fn set_ordered_identities(ids: &[Value], reply: &ReplyFrom) -> (usize, Optio
     let p = crate::settings::Settings::load();
     let resolved = resolve_reply_identity(ids, reply, p.bool("autoSelectReplyIdentity", false), &p.str("replyIdentityMatch", "domain"));
     let idx = resolved.as_ref().map(|r| r.0).unwrap_or(0);
-    let idx = ST.with(|s| s.borrow().picked_identity.clone()).and_then(|id| identity_position(&id)).unwrap_or(idx);
+    let idx = ST.with(|s| s.borrow().template_identity.clone()).and_then(|t| identity_position(&t)).unwrap_or(idx);
     // Bulwark: the catch-all rewrite (or a draft's own sender) turns From into a
     // name and an address to edit, sent through the anchor identity
     (idx, resolved.and_then(|r| r.1))
@@ -754,7 +762,8 @@ pub fn start_for_login(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[S
 fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
-    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); });
+    pin_editor_mode(configured_editor_mode());
+    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
     let mut o = Opening::default();
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
@@ -913,8 +922,14 @@ pub(crate) fn rich_editor_enabled() -> bool {
 /// The preference for a new composer or a reader, outside an active recovery.
 pub(crate) fn configured_editor_mode() -> bool {
     if let Some(value) = EDITOR_MODE.with(|flag| flag.get()) { return value; }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1"))
+    rich_by_default(std::env::var("MDMAIL_RICH_COMPOSE").ok().as_deref(),
+        crate::settings::bool_pref("plainTextMode", false))
+}
+
+/// The rich editor is the default, as in Bulwark (isHTML = !plainTextMode): "Plain text only"
+/// turns it off. `MDMAIL_RICH_COMPOSE=0` (or `1`) still forces the mode for testing.
+pub(crate) fn rich_by_default(env: Option<&str>, plain_text_mode: bool) -> bool {
+    match env { Some("1") => true, Some("0") => false, _ => !plain_text_mode }
 }
 
 thread_local! {
@@ -1079,7 +1094,7 @@ pub fn draft_priority(m: &Value) -> i8 {
 pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     reset();
     let rich_attachments = crate::jmap::rich_draft_attachments(m);
-    if rich_attachments.is_some() { set_recovery_mode(true); }
+    pin_editor_mode(rich_attachments.is_some() || configured_editor_mode());
     let _mode = rich_attachments.as_ref().map(|_| RichEditorScope::for_mode(true));
     ST.with(|s| s.borrow_mut().sig_done = true);
     let from = &m["from"][0];
@@ -1132,6 +1147,26 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     });
     commit_rich_document(doc);
     (o, fetch)
+}
+
+/// "Edit as new" on a sent message (Bulwark 1.22.2 composerDataForEditAsNew, #1781): a new
+/// message filled in as `m` went out (From, recipients, subject, body, attachments). It is neither
+/// the sent message, which must stay as it is (no draft id), nor a reply to it (no In-Reply-To or
+/// References). Its attachments are still the sent message's parts (same account: no copy).
+pub fn start_as_new(m: &Value) -> Opening {
+    let (o, _) = start_draft(m);
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.draft_id = None;
+        s.reopened = false;
+        s.saved_attachment_count = 0;
+        s.in_reply_to.clear();
+        s.references.clear();
+        s.answering = None;
+        s.forwarding = false;
+        s.kind_new = true;
+    });
+    o
 }
 
 /// The composer opened a saved or recovered draft.
@@ -1414,6 +1449,9 @@ pub fn put_carried(atts: Vec<Attachment>, inline: Vec<(String, Attachment)>) {
 /// The answered message is another account's (a unified row of another login or a shared
 /// account): sending marks nothing here as answered or forwarded (its id here is another message).
 pub fn not_answering() { ST.with(|s| s.borrow_mut().answering = None); }
+
+/// The message the open composer answers (a reply or forward), if any.
+pub fn answering() -> Option<String> { ST.with(|s| s.borrow().answering.clone()) }
 
 /// The composer's attachments as (name, size as shown, type badge).
 pub fn attachment_rows() -> Vec<(String, String, String)> {
@@ -1773,6 +1811,26 @@ pub(crate) fn set_draft_location(draft: &crate::jmap::DraftLocation, gen: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_rich_editor_is_the_default_and_plain_text_only_turns_it_off() {
+        use super::*;
+        assert!(rich_by_default(None, false));
+        assert!(!rich_by_default(None, true));
+        assert!(rich_by_default(Some("1"), true));
+        assert!(!rich_by_default(Some("0"), false));
+        assert!(rich_by_default(Some(""), false));
+        if std::env::var_os("MDMAIL_RICH_COMPOSE").is_none() {
+            let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let _prefs = crate::settings::CacheScope::new();
+            crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+            assert!(configured_editor_mode());
+            crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+            assert!(!configured_editor_mode(), "the setting applies without a restart");
+            let _rich = RichEditorScope::for_mode(true);
+            assert!(configured_editor_mode(), "an open composer keeps its own mode");
+        }
+    }
+
     #[test]
     fn attachment_upload_names_each_failure_and_keeps_later_files_with_duplicate_basenames() {
         use super::*;
@@ -2544,8 +2602,21 @@ pub(crate) fn set_recovery_mode(rich: bool) {
     RECOVERY_MODE.with(|mode| mode.set(Some(rich)));
 }
 
+/// An opening composer keeps the editor and "Plain text only" it opened with until it closes.
+fn pin_editor_mode(rich: bool) {
+    set_recovery_mode(rich);
+    let plain = crate::settings::bool_pref("plainTextMode", false);
+    ST.with(|state| state.borrow_mut().plain_text_at_open = Some(plain));
+}
+
+/// "Plain text only" for the open composer (the live setting when none is open).
+pub(crate) fn plain_text_only() -> bool {
+    ST.with(|state| state.borrow().plain_text_at_open)
+        .unwrap_or_else(|| crate::settings::bool_pref("plainTextMode", false))
+}
+
 pub(crate) fn clear_recovery_mode() {
-    ST.with(|state| state.borrow_mut().recovery_mode = None);
+    ST.with(|state| { let mut state = state.borrow_mut(); state.recovery_mode = None; state.plain_text_at_open = None; });
     RECOVERY_MODE.with(|mode| mode.set(None));
 }
 
@@ -2571,9 +2642,11 @@ pub fn sender_name(f: &Fields) -> String {
     ST.with(|s| s.borrow().identity_names.get(f.from_index.max(0) as usize).cloned()).unwrap_or_default().trim().to_string()
 }
 
-/// Select an identity through the draft opening flow, even before the From list is loaded.
+/// A template picked this identity: kept when the identities are fetched again. Returns its
+/// From position when the identities are known already.
 pub fn choose_identity(id: &str) -> Option<usize> {
-    ST.with(|s| s.borrow_mut().picked_identity = Some(id.to_string()));
+    // remembered even when the identities are not fetched yet: set_identities applies it then
+    ST.with(|s| s.borrow_mut().template_identity = Some(id.to_string()));
     identity_position(id)
 }
 

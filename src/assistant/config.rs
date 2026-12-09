@@ -660,7 +660,7 @@ impl Settings {
     fn new_id(&self, _kind: Kind) -> String {
         loop {
             let mut bytes = [0u8; 4];
-            getrandom::getrandom(&mut bytes).expect("random bytes");
+            getrandom::fill(&mut bytes).expect("random bytes");
             let id = format!("c{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
             if self.conn(&id).is_none() { return id; }
         }
@@ -896,7 +896,17 @@ impl Settings {
                 .filter(|c| base.conn(&c.id).is_none() && self.conn(&c.id).is_none()).cloned().collect();
             let hidden: Vec<String> = settings.hidden_models.iter()
                 .filter(|m| unseen.iter().any(|c| m.starts_with(&format!("{}:", c.id)))).cloned().collect();
+            // a key the form did not change is the file's current one: a stale form (read before
+            // a sync brought or changed the key) must not save its old or blank key over it
+            let fresh: Vec<Connection> = settings.connections.clone();
             settings.clone_from(self);
+            for c in &mut settings.connections {
+                let untouched = base.conn(&c.id).is_some_and(|b| b.key == c.key);
+                if let Some(f) = fresh.iter().find(|f| f.id == c.id).filter(|_| untouched) {
+                    c.key = f.key.clone();
+                    c.binding = f.binding.clone();
+                }
+            }
             settings.connections.extend(unseen);
             settings.hidden_models.extend(hidden);
             if settings.conn(&settings.default_connection).is_none() {
@@ -2681,6 +2691,41 @@ mod tests {
         assert_eq!(after.instructions, "Edited.");
         assert_eq!(form, after, "the form now shows it");
         crate::secrets::delete(&secret_name("c3"));
+        clean_store();
+    }
+
+    #[test]
+    fn a_stale_form_does_not_clobber_a_key_sync_brought_or_changed() {
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        clean_store();
+        let mut first = s(Slots { openai_base_url: "https://one.example.test/v1".into(), openai_model: "m".into(), ..Slots::default() });
+        first.add_named("c2", Kind::OpenAi, "groq");
+        first.add_named("c4", Kind::OpenAi, "groq");
+        first.set_key("c4", "sk-stored-c4-old");
+        first.save().unwrap();
+        // the form is opened: c2 has no key yet, c4 the old one
+        let base = Settings::load();
+        let mut form = base.clone();
+        // sync brings c2's key and changes c4's behind the form's back
+        let mut synced = Settings::load();
+        synced.set_key("c2", "sk-stored-synced-c2");
+        synced.set_key("c4", "sk-stored-synced-c4");
+        synced.save().unwrap();
+        // the user edits something else and saves the stale form
+        form.instructions = "Edited.".into();
+        form.save_since(&base).unwrap();
+        let after = Settings::load();
+        assert_eq!(after.conn("c2").unwrap().key, "sk-stored-synced-c2", "a blank stale key is not saved");
+        assert_eq!(after.conn("c4").unwrap().key, "sk-stored-synced-c4", "an old stale key is not saved");
+        assert_eq!(after.instructions, "Edited.");
+        // a key the user clears in the form is still removed
+        let base = Settings::load();
+        let mut form = base.clone();
+        form.set_key("c4", "");
+        form.save_since(&base).unwrap();
+        assert_eq!(crate::secrets::get(&secret_name("c4")), None, "an explicit clear deletes the key");
+        assert_eq!(Settings::load().conn("c2").unwrap().key, "sk-stored-synced-c2");
+        crate::secrets::delete(&secret_name("c2"));
         clean_store();
     }
 

@@ -39,7 +39,7 @@ trash (Files toolbar and palette, with the usual "Delete for good" question) and
 (palette). Each of the rest has code and tests but no entry point; wire one when its feature is
 planned, or delete it:
 
-- Startup crash guard and safe mode (`crashguard.rs`; only the avatar and favicon checks read it).
+- Startup crash guard and safe mode (`crashguard.rs`; nothing starts it, and only the avatar and favicon checks read it: review F56).
 - Sign-out leftover sweep, mailto registration repair, whole-account mail export, export an event
   as .ics, Files cut/copy/paste and Duplicate, Contacts category rename and delete, rename an
   attachment, at-a-glance tiles, system notices.
@@ -72,7 +72,7 @@ planned, or delete it:
   sharing, meeting invitations and RSVP, server change notices, contact groups and mailing lists,
   organisation classification labels, the External sender chip and external-recipient warnings,
   outbound phishing reports, composer @mentions, calendar out-of-office blocks, the push relay URL,
-  fine text spacing, the colour-blind palette and contrast, printing leftovers, email templates and
+  fine text spacing, the colour-blind palette and contrast, printing leftovers and
   contact activity: [docs/ARCHIVE.md](docs/ARCHIVE.md) lists one group each (A-Q) with its parity
   rows and the revert commit.
 - **Kept from those groups.** A message marked `$phishing` keeps its warning and blocked links

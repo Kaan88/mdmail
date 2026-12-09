@@ -22,11 +22,11 @@ Remove listing and editing `shareWith`, share destinations and badges from `src/
 
 Parity rows: `G-014-C`, `G-043-C`. Restore with `git revert 79c01f3` and reconcile later edits in the affected files.
 
-### D. Meeting invitations
+### D. Meeting invitations (restored 2026-12-09)
 
-Remove the reader’s invitation actions, editor guest controls, RSVP and scheduling mail. Drop `src/invite.rs`. CalendarEvent writes suppress scheduling mail at the JMAP transport. Edits to imported or existing events preserve participants.
+Restored on the owner's request with `git revert 9246149`, reconciled with later edits (branch `wave2/invitations`). The reader's invitation banner, Accept, Maybe and Decline in the calendar, the editor's guests and `src/invite.rs` are back, and the `calendarInvitationParsingEnabled` switch is in Settings > Calendar again. The JMAP transport no longer forces `sendSchedulingMessages: false`; Stalwart treats a missing value as false, so only answers, saves by an organizer with guests and series splits send scheduling mail. Events with a foreign organizer keep their organizer and participants on save and move. The phishing parts of the old reader code belong to group I and stay archived.
 
-Parity rows: `G-001`, `G-002`, `G-098`, `G-099-D`, `S-calendarInvitationParsingEnabled`, `S-keyless-050`. Restore with `git revert 9246149` and reconcile later edits in the affected files.
+Parity rows: `G-001`, `G-002`, `G-098`, `G-099-D`, `S-calendarInvitationParsingEnabled`, `S-keyless-050`.
 
 ### E. Server change notices
 
@@ -99,6 +99,8 @@ Parity rows: `G-008`, `G-010`, `G-065-O`, `G-074`. Restore with `git revert 6dcf
 Remove template create, edit, insert, fill and save-from-draft in `src/server_settings.rs`, `src/ui/composer_dialog.rs` and `src/ui/window/composing.rs`. Delete `src/templates.rs` and `src/tplflow.rs`. Preserve server metadata, signature HTML cleaning and the general placeholder warning.
 
 Parity rows: `G-032`, `G-033`, `G-034`, `G-035`. Restore with `git revert 92cd68b` and reconcile later edits in the affected files.
+
+**Restored 2026-12-09** (branch `wave2/templates`, owner: yes). The revert needed hand reconciliation in `composer_dialog.rs` (the dialog is now the builder's, so the template pages are kinds of the same `Dialog`), `settings_sync.rs` and `identities.rs` (kept main's versions, the signature cleaning no longer depends on `templates.rs`), `server_settings.rs` and `reader_live_tests.rs`. Bulwark 1.22.2's "Save as template" on a message was added on top (`G-111`). Follow-up 2026-12-09 (`fix/template-rich`): in the rich composer a template's HTML body goes in at the caret as formatted blocks (placeholder values HTML-escaped, cleaned through `clean_html`), and the quick save from the composer stores the HTML body (quoted original left out); in plain-text mode both stay plain text.
 
 ### Q. Contact activity and related people
 

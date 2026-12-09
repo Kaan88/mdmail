@@ -128,6 +128,8 @@ fn compatibility_edges(rows: &mut Vec<Value>) {
 
 #[test]
 fn flag_off_matches_dfca648_outgoing() {
+    // the legacy plain composer; the rich editor is the default now
+    let _legacy = crate::compose::RichEditorScope::for_mode(false);
     use compose::ComposeKind::{Forward, New, Reply};
     assert_ne!(std::env::var("MDMAIL_RICH_COMPOSE").as_deref(), Ok("1"));
     // Tests that install the live settings singleton can otherwise redirect

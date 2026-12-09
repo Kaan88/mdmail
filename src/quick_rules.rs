@@ -97,7 +97,7 @@ fn move_action(f: &Folder) -> Value { json!({"type": "move", "value": f.path, "m
 
 pub fn new_id() -> String {
     let mut b = [0u8; 6];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     format!("bw-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 
@@ -216,7 +216,7 @@ pub fn apply(rules: &[Value], candidate: &Value) -> Outcome {
 /// never rewritten), Ok(Err(toast)) when nothing needs saving, else the new rules and the toast.
 #[allow(clippy::type_complexity)]
 pub fn plan(p: &crate::sieve::Parsed, candidate: &Value) -> Result<Result<(Vec<Value>, String), String>, String> {
-    if p.locked { return Err("Your filters were edited by hand. Change them in Settings › Rules & auto-reply.".into()); }
+    if p.locked { return Err("Your filters were edited by hand. Change them in Settings › Filters.".into()); }
     let rules = p.metadata["rules"].as_array().cloned().unwrap_or_default();
     Ok(match apply(&rules, candidate) {
         Outcome::Covered(n) => Err(format!("Already covered by \"{n}\"")),

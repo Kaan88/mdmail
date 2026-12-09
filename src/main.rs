@@ -18,6 +18,7 @@ mod bimi;
 mod quota;
 mod crashguard;
 mod tags;
+mod mail_apps;
 mod mailexport;
 mod mailimport;
 mod tnef;
@@ -58,6 +59,7 @@ mod dlnames;
 mod glance;
 mod identities;
 mod masked;
+mod server_rules;
 mod subaddr;
 mod jmap;
 #[cfg(test)]
@@ -70,6 +72,7 @@ mod msgload;
 mod rte;
 mod mail;
 mod undo;
+mod trash_origin;
 mod unified;
 mod shared_mail;
 mod oauth;
@@ -92,6 +95,8 @@ mod settings_wiring_tests;
 #[cfg(test)]
 mod dead_entries_tests;
 mod sieve;
+mod templates;
+mod tplflow;
 mod spam;
 // composer extras (p2-composer)
 mod autosave;
@@ -104,6 +109,7 @@ mod protocol_links;
 mod recipients;
 mod schedule;
 mod dark_mail;
+mod invite;
 mod mdn;
 mod quick_rules;
 mod reader;
@@ -112,6 +118,7 @@ mod writeq;
 mod shortcuts;
 mod gsearch;
 mod palette;
+mod saved_searches;
 mod search_history;
 mod signout;
 mod smart_compose;
@@ -505,11 +512,17 @@ pub fn identity_addresses() -> Vec<String> {
 }
 
 /// Whether the remote content of message `m` loads when it opens: policy `allow`, or a trusted
-/// sender (Bulwark email-viewer.tsx:3129).
+/// sender (Bulwark email-viewer.tsx:3129). A trusted From vouches only for a message that is not
+/// forged (its auth results do not tie it to the From domain) and not in Junk (F38): a spoofed
+/// "trusted" sender must not get its tracking pixels loaded. Policy `allow` still loads.
 pub fn allow_remote(m: &Value) -> bool {
     let prefs = settings::snapshot();
     let from = m["from"][0]["email"].as_str().unwrap_or("");
-    trust::loads_on_open(trust::policy(&prefs), trustbook::is_trusted(&prefs, from))
+    let policy = trust::policy(&prefs);
+    if policy == trust::ContentPolicy::Allow { return true; }
+    let trusted = trustbook::is_trusted(&prefs, from)
+        && !mail::in_junk(m) && !trust::forged(&reader::open_trust(m), from);
+    trust::loads_on_open(policy, trusted)
 }
 
 /// What the "remote images blocked" banner offers for the open message.
@@ -1206,4 +1219,10 @@ mod draft_marks_tests {
         let h = p.html.unwrap();
         assert!(!h.contains("bb-") && h.contains("<p>a</p>") && h.contains("<p>b</p>"), "{h}");
     }
+}
+
+/// Lowercase hex of a digest (sha2 0.11 digests no longer implement `LowerHex`).
+pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    bytes.as_ref().iter().fold(String::new(), |mut s, b| { let _ = write!(s, "{b:02x}"); s })
 }

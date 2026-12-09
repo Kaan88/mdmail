@@ -90,6 +90,8 @@ pub(super) struct Frame {
     pub(super) caret: Rect,
     pub(super) line: Rect,
     pub(super) candidate: Option<Rect>,
+    /// Where a reply's "•••" pill goes: under the text (folded quote) or under the open quote.
+    pub(super) pill_y: f32,
 }
 
 impl Frame {
@@ -155,6 +157,8 @@ impl SelectionUnit {
     }
 }
 
+const QUOTE_INSET: f32 = 12.0;
+
 pub(super) struct RichBody {
     pub(super) editor: Editor,
     projected: Projection,
@@ -177,10 +181,60 @@ impl RichBody {
     // The current stable composer handles atomic images, reply/forward islands, and signature
     // boundaries. Enable this surface only where every displayed block has direct RTE offsets.
     pub(super) fn supported(doc: &Doc) -> bool {
-        crate::rte::model::rich_compose_supported(doc)
+        // a reply's or forward's original is one atomic block of the document: drawn as its
+        // text in quote ink, removed whole by Backspace or a selection, kept verbatim otherwise
+        let quotes = doc.blocks.iter().filter(|b| matches!(b.kind, Kind::Quoted { .. })).count();
+        if quotes == 0 { return crate::rte::model::rich_surface_supported(doc); }
+        quotes == 1 && doc.blocks.iter().filter(|b| !matches!(b.kind, Kind::Quoted { .. })).all(|b| {
+            crate::rte::model::rich_surface_supported(&Doc { blocks: vec![b.clone()] })
+        })
     }
 
     pub(super) fn new(doc: Doc) -> Self {
+        Self::editable(doc)
+    }
+
+    /// The whole document.
+    pub(super) fn full_doc(&self) -> Doc { self.editor.doc.clone() }
+
+    fn quote_index(&self) -> Option<usize> {
+        self.editor.doc.blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }))
+    }
+
+    /// The quote: whether it is open, whether it is a reply's (foldable).
+    pub(super) fn quote_state(&self) -> Option<(bool, bool)> {
+        self.quote_index().and_then(|i| match &self.editor.doc.blocks[i].kind {
+            Kind::Quoted { open, cite, .. } => Some((*open || !*cite, *cite)),
+            _ => None,
+        })
+    }
+
+    /// The quote's place in `text()`: from the line break before its lead to its end.
+    pub(super) fn quote_span(&self) -> Option<(usize, usize)> {
+        let q = self.quote_index()?;
+        let lead = crate::rte::quote::island_start(&self.editor.doc).unwrap_or(q);
+        Some((self.projected.starts[lead].saturating_sub(1), self.projected.range(q).end))
+    }
+
+    /// Fold or open the quote. Not an edit of the text: not an undo step.
+    pub(super) fn set_quote_open(&mut self, want: bool) -> bool {
+        let Some(q) = self.quote_index() else { return false; };
+        let Kind::Quoted { open, cite: true, .. } = &mut self.editor.doc.blocks[q].kind else { return false; };
+        if *open == want { return false; }
+        *open = want;
+        self.changed();
+        self.heights.iter_mut().take(q + 1).for_each(|h| *h = None);
+        true
+    }
+
+    /// "Remove quoted text": the lead and the quote go, as one undo step.
+    pub(super) fn remove_quote(&mut self) -> bool {
+        let Some(q) = self.quote_index() else { return false; };
+        let lead = crate::rte::quote::island_start(&self.editor.doc).unwrap_or(q);
+        self.apply_format(|e| e.edit_text(Sel { anchor: Pos::new(lead, 0), focus: Pos::new(q + 1, 0) }, "", EditKind::Other))
+    }
+
+    fn editable(doc: Doc) -> Self {
         let editor = Editor::new(doc).with_history_budget(mdshared_ui::textarea::MAX_UNDO_BYTES);
         let projected = Projection::new(&editor.doc);
         Self {
@@ -416,6 +470,37 @@ impl RichBody {
         (layout, range)
     }
 
+    /// The quote's own text, drawn in its row: the open quote as `> ` lines (a forward's as
+    /// it is), the folded one as an empty line for the pill. The row itself has no text, so
+    /// the caret and edits treat the quote as one block.
+    fn quote_layout(&mut self, gfx: &mut Gfx, style: Style, index: usize, ink: Rgb) -> Option<Rc<RichBlock>> {
+        const SHOWN: usize = 256 * 1024;
+        let Kind::Quoted { text, open, cite, .. } = &self.editor.doc.blocks[index].kind else { return None; };
+        let mut shown = if *cite && *open {
+            crate::rte::quote::reply_lines(&clean(text)).collect::<Vec<_>>().join("\n")
+        } else if *cite { String::new() } else { clean(text) };
+        if shown.len() > SHOWN {
+            let mut at = SHOWN;
+            while !shown.is_char_boundary(at) { at -= 1; }
+            shown.truncate(at);
+            shown.push_str("\n…");
+        }
+        let base = BlockStyle::new(style.area.size, ink, style.link).line_height(super::composer::BODY_LINE);
+        let width = (style.area.rect.w - 8.0 - QUOTE_INSET).max(1.0);
+        let mut stamp = DefaultHasher::new();
+        (self.projected.revisions[index], ink).hash(&mut stamp);
+        let text = BlockText::new(&shown, base);
+        Some(self.layouts.layout(gfx, (1 << 40) + index as u64, stamp.finish(), width, style.area.scale, &text))
+    }
+
+    fn row_height(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> f32 {
+        let ink = style.colors.placeholder;
+        match self.quote_layout(gfx, style, index, ink) {
+            Some(quote) => quote.height(),
+            None => self.layout_row(gfx, style, index).0.height(),
+        }
+    }
+
     fn height(&self, style: Style, i: usize) -> f32 {
         self.heights[i].unwrap_or_else(|| {
             let text = &self.projected.text[self.projected.range(i)];
@@ -487,7 +572,7 @@ impl RichBody {
         let (index, caret) = self.caret();
         let caret_layout = self.layout_row(gfx, style, index).0;
         if composition.is_none() {
-            self.heights[index] = Some(caret_layout.height());
+            self.heights[index] = Some(self.row_height(gfx, style, index));
         }
         self.update_tops(style, composition);
         let line = caret_layout.caret_line_box(caret);
@@ -506,7 +591,7 @@ impl RichBody {
                 Some((start, _, h)) if i == start => y += h,
                 Some((start, end, _)) if i > start && i <= end => {}
                 _ => {
-                    let h = self.layout_row(gfx, style, i).0.height();
+                    let h = self.row_height(gfx, style, i);
                     self.heights[i] = Some(h);
                     y += h;
                 }
@@ -601,14 +686,31 @@ impl RichBody {
                     view.w,
                 );
             }
+            if let Some(quote) = self.quote_layout(p.gfx, style, i, palette.muted) {
+                let all = self.editor.sel.start() <= Pos::new(i, 0) && self.editor.sel.end() >= Pos::new(i + 1, 0);
+                if all && !self.editor.sel.is_collapsed() {
+                    p.fill(Rect::new(view.x, y, view.w - 8.0, quote.height()), palette.hover);
+                }
+                if quote.text_len() > 0 {
+                    p.fill(Rect::new(view.x + 2.0, y, 2.0, quote.height()), palette.line);
+                    block::draw(p, &quote, view.x + QUOTE_INSET, y, &colors, &[], None);
+                }
+            }
             block::draw(p, &layout, x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
             rows.push(Row { range, x, y, layout });
         }
+        let pill_y = match self.quote_index() {
+            Some(q) => {
+                let top = view.y + self.tops[q] - self.scroll;
+                if matches!(self.editor.doc.blocks[q].kind, Kind::Quoted { open: false, .. }) { top } else { view.y + self.tops[q + 1] - self.scroll }
+            }
+            None => view.y + self.content_height() - self.scroll,
+        };
         if let Some((track, thumb)) = self.bars(view) {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
         }
         p.restore(clip);
-        Frame { rows, caret: rect, line, candidate }
+        Frame { rows, caret: rect, line, candidate, pill_y }
     }
 
     fn bars(&self, view: Rect) -> Option<(Rect, Rect)> {
@@ -637,7 +739,7 @@ impl RichBody {
     }
 
     fn move_to(&mut self, index: usize, at: Caret, extend: bool, goal: Option<f32>) {
-        let pos = Pos::new(index, at.offset);
+        let pos = Pos::new(index, at.offset.min(self.editor.doc.blocks[index].len()));
         let anchor = if extend { self.editor.sel.anchor } else { pos };
         self.editor.select(anchor, pos);
         self.editor.goal_x = goal;

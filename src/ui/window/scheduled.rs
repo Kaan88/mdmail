@@ -21,6 +21,8 @@ pub struct SchedUi {
     unsure: Option<(String, String)>,
     /// The client of that reschedule, for the check once the list was read again.
     unsure_client: Option<Arc<jmap::Client>>,
+    /// The unsure one is a cancel that was not answered (the old send may still be held).
+    unsure_cancel: bool,
     /// A cancelled send whose message did not go back to Drafts: the client and submission
     /// its Retry moves it with.
     restore: Option<(Arc<jmap::Client>, String)>,
@@ -238,6 +240,7 @@ impl Shell {
     /// the message, and when it has none, Move to Drafts is offered.
     pub(super) fn sched_list_read(&mut self) {
         let Some((row, old)) = self.sched.unsure.clone() else { return };
+        if self.sched.unsure_cancel { return self.sched_cancel_check(row, old); }
         let listed = mail::email(&row).map(|m| m["submissionId"].as_str().map(String::from));
         match unsure_read(self.open.as_deref() == Some("__scheduled"), listed, &old) {
             UnsureRead::Wait => {}
@@ -271,6 +274,45 @@ impl Shell {
         }
     }
 
+    /// After an unanswered cancel inside a reschedule: once the Scheduled list is read, one
+    /// look at the old send says whether it is still held, cancelled or sent.
+    fn sched_cancel_check(&mut self, row: String, old: String) {
+        if self.open.as_deref() != Some("__scheduled") { return; }
+        self.sched.unsure = None;
+        let Some(client) = self.sched.unsure_client.take() else { return };
+        if !self.is_live(&client) { return; }
+        let c = client.clone();
+        std::thread::spawn(move || {
+            let res = c.submission_undo_status(&old);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&client) { return; }
+                match res {
+                    Ok(Some(s)) if s == "canceled" => {
+                        sh.sched.unsure_cancel = false;
+                        sh.sched.restore = Some((client, old.clone()));
+                        sh.status = unscheduled_status(old);
+                        sh.reload_list();
+                    }
+                    Ok(other) => {
+                        sh.sched.unsure_cancel = false;
+                        sh.status = match other.as_deref() {
+                            Some("pending") => Status::success("Checked: the message is still scheduled, nothing was changed."),
+                            Some("final") => "The message was already sent.".as_warning(),
+                            _ => "This message is no longer scheduled.".as_warning(),
+                        };
+                        sh.reload_list();
+                    }
+                    Err(e) => {
+                        sh.sched.unsure = Some((row, old));
+                        sh.sched.unsure_client = Some(client);
+                        sh.status = format!("Could not check the cancelled send: {e} Refresh to check again.").as_error();
+                    }
+                }
+                cx.request_redraw_all();
+            });
+        });
+    }
+
     /// The row left the Scheduled view (cancelled): the reader closes and the lists are read again.
     fn sched_gone(&mut self, cx: &mut Cx<'_, Msg>, row: &str) {
         if self.reader.guard.current() == Some(row) { self.close_reader(cx); }
@@ -297,8 +339,13 @@ impl Shell {
             post::hop(move |sh, cx| {
                 sh.sched.busy = false;
                 if !sh.is_live(&client) { sh.refresh_banners(); return cx.request_redraw_all(); }
-                let unknown = res.as_ref().is_err_and(|e| e == jmap::RESCHEDULE_UNKNOWN);
+                let cancel_unknown = res.as_ref().is_err_and(|e| e == jmap::CANCEL_UNKNOWN);
+                let unknown = cancel_unknown || res.as_ref().is_err_and(|e| e == jmap::RESCHEDULE_UNKNOWN);
+                sh.sched.unsure_cancel = cancel_unknown;
+                let stranded = res.as_ref().is_err_and(|e| e == jmap::DRAFTS_RESTORE_FAILED);
                 sh.status = match res { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
+                // cancelled, in Sent, not back in Drafts: the same Retry as after a cancel
+                if stranded { sh.sched_not_restored(client.clone(), submission.clone()); }
                 if unknown {
                     // nothing more was changed: the row stays, its buttons off until the list says
                     sh.sched.unsure = Some((row, submission));
@@ -328,6 +375,7 @@ impl Shell {
             DialogAction::SendAt(at) => {
                 if let Some((_, row, submission)) = self.sched.dialog.take() { self.sched_reschedule(row, submission, at); }
             }
+            DialogAction::PickTemplate(_) | DialogAction::Insert(..) | DialogAction::Save(_) => {}
         }
         cx.request_redraw_all();
         true

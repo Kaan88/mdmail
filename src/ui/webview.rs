@@ -105,6 +105,9 @@ pub enum WebEvent {
     Key { name: KeyName, mods: Mods, repeat: bool },
     /// A link was clicked (or a navigation was refused and wants the browser).
     Link(String),
+    /// A web link click the page found worth a question (`mailview` riskLink): its address and
+    /// its visible text. [`link_warning`] decides; with no warning it goes as a [`WebEvent::Link`].
+    RiskyLink(String, String),
     /// The page's own picture (`CapturePreview`), for request `n`: PNG bytes.
     Preview(u64, Result<Vec<u8>, String>),
     /// A right-click (or Shift+F10, the Menu key) in the message: what is under it, validated
@@ -122,11 +125,11 @@ pub enum WebEvent {
 
 impl WebEvent {
     pub(super) fn is_user_input(&self) -> bool {
-        matches!(self, Self::Input | Self::Key { .. } | Self::Body(_) | Self::Link(_) | Self::CopyCode(..))
+        matches!(self, Self::Input | Self::Key { .. } | Self::Body(_) | Self::Link(_) | Self::RiskyLink(..) | Self::CopyCode(..))
     }
 
     pub(super) fn blocked_by_code_preview(&self, preview_open: bool) -> bool {
-        preview_open && matches!(self, Self::Key { .. } | Self::Wheel(_) | Self::Body(_) | Self::Link(_) | Self::CopyCode(..))
+        preview_open && matches!(self, Self::Key { .. } | Self::Wheel(_) | Self::Body(_) | Self::Link(_) | Self::RiskyLink(..) | Self::CopyCode(..))
     }
 }
 
@@ -166,6 +169,90 @@ pub fn link_action(url: &str, links_off: bool) -> LinkAct {
     if crate::mailto::parse(u).is_some() { return LinkAct::Compose(u.to_string()); }
     if crate::protocol_links::feed(u).is_some() { return LinkAct::Calendar(u.into()); }
     LinkAct::Refuse
+}
+
+/// A `riskylink:` payload: `[url, text]`, both bounded.
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web"), test))]
+fn risky_link(json: &str) -> Option<WebEvent> {
+    if json.len() > 64 * 1024 { return None; }
+    let v: Vec<String> = serde_json::from_str(json).ok()?;
+    let [url, text] = <[String; 2]>::try_from(v).ok()?;
+    (url.len() <= 32 * 1024).then(|| WebEvent::RiskyLink(url, text.chars().take(300).collect()))
+}
+
+/// Why a web link deserves a question before it opens (Z31/F39), or None. `text` is the link's
+/// visible text. Asked when the address has a user name (`https://paypal.com@evil.example`),
+/// a punycode label (`xn--`, look-alike letters), or when the text is itself an address whose
+/// registered name differs from the link's. Gives the real host and the reason.
+pub fn link_warning(url: &str, text: &str) -> Option<(String, &'static str)> {
+    let u = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") { return None; }
+    let host = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    if !u.username().is_empty() || u.password().is_some() {
+        return Some((host, "Its address starts with a user name that can look like a site's name."));
+    }
+    if host.split('.').any(|l| l.starts_with("xn--")) {
+        return Some((host, "Its address uses letters that can look like familiar ones (xn--)."));
+    }
+    let shown = shown_host(text)?;
+    (registrable(&shown) != registrable(&host)).then_some((host, "The link's text shows a different address."))
+}
+
+/// The registered name of a host (`mail.example.co.uk` gives `example.co.uk`); an IP stays whole.
+fn registrable(host: &str) -> String {
+    let host = host.trim_end_matches('.');
+    if host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') { return host.to_string(); }
+    let labels: Vec<&str> = host.split('.').collect();
+    let keep = crate::ui::body_menu::registrable_labels(&labels);
+    labels[labels.len() - keep..].join(".")
+}
+
+/// The host a link's visible text names, when the text is an address: a scheme, `www.`, or a
+/// bare name ending in a common or two-letter country suffix (so "report.pdf" is not one).
+fn shown_host(text: &str) -> Option<String> {
+    const COMMON: &[&str] = &["com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "io", "app", "dev", "online", "site", "shop", "store", "xyz", "top", "club", "bank", "link", "live", "cloud", "tech", "email"];
+    let t = text.trim().trim_start_matches('<').trim_end_matches(['>', '.', ',', ')']).to_lowercase();
+    if t.is_empty() || t.chars().any(char::is_whitespace) { return None; }
+    let (schemed, rest) = match t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")) {
+        Some(r) => (true, r),
+        None => (false, t.as_str()),
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // text with a user name, or a mail address, is not read as a site
+    if authority.contains('@') { return None; }
+    let host = authority.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(authority, |(h, _)| h);
+    let host = idna::domain_to_ascii(host).ok()?.trim_end_matches('.').to_string();
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|l| l.is_empty()) { return None; }
+    if host.parse::<std::net::IpAddr>().is_ok() { return Some(host); }
+    let tld = labels[labels.len() - 1];
+    let named = tld.chars().all(|c| c.is_ascii_alphabetic()) || tld.starts_with("xn--");
+    let site = schemed || host.starts_with("www.") || (named && (tld.len() == 2 || COMMON.contains(&tld)));
+    (named && site).then_some(host)
+}
+
+#[cfg(test)]
+#[test]
+fn deceptive_links_are_asked_about() {
+    let w = |u, t| link_warning(u, t).map(|(h, _)| h);
+    // text naming another site
+    assert_eq!(w("https://evil.example.ru/login", "https://www.paypal.com/signin"), Some("evil.example.ru".into()));
+    assert_eq!(w("https://evil.example.ru/login", "paypal.com"), Some("evil.example.ru".into()));
+    assert_eq!(w("https://paypal.com.evil.ru/", "www.paypal.com"), Some("paypal.com.evil.ru".into()));
+    // the same registered name (another subdomain) is fine
+    assert_eq!(w("https://click.mail.paypal.com/x?y", "www.paypal.com"), None);
+    assert_eq!(w("https://shop.example.co.uk/", "example.co.uk"), None);
+    // a user name, look-alike letters
+    assert_eq!(w("https://www.paypal.com@evil.example/", "Sign in"), Some("evil.example".into()));
+    assert_eq!(w("https://xn--pypal-4ve.com/", "PayPal"), Some("xn--pypal-4ve.com".into()));
+    // plain text, a file name, a mail address: no question
+    assert_eq!(w("https://evil.example/", "Click here"), None);
+    assert_eq!(w("https://evil.example/", "report.pdf"), None);
+    assert_eq!(w("https://evil.example/", "help@paypal.com"), None);
+    assert_eq!(w("mailto:a@b.example", "paypal.com"), None);
+    // the payload is read whole or not at all
+    assert_eq!(risky_link(r#"["https://a.example/","t"]"#), Some(WebEvent::RiskyLink("https://a.example/".into(), "t".into())));
+    assert_eq!(risky_link(r#"["https://a.example/"]"#), None);
 }
 
 /// A top-level navigation of the view: whether it may load, and the link it hands the window
@@ -367,6 +454,14 @@ fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) 
         else if let (true, Some(u)) = (stamped_links || (tag != 0 && tag & FILES_TAG == 0), b.strip_prefix("link:")) {
             if let Some((show, url)) = page_input(u) {
                 send_input(tag, show, WebEvent::Link(url.into()));
+            }
+            None
+        }
+        else if let Some(r) = b.strip_prefix("riskylink:") {
+            if let Some((show, ev)) = page_input(r).and_then(|(show, j)| risky_link(j).map(|ev| (show, ev))) {
+                // a file preview has no question: its link goes the plain way
+                let ev = match ev { WebEvent::RiskyLink(u, _) if tag & FILES_TAG != 0 => WebEvent::Link(u), ev => ev };
+                send_input(tag, show, ev);
             }
             None
         }

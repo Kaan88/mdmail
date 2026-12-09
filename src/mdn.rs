@@ -71,7 +71,7 @@ pub fn base64_body(text: &str) -> String {
 
 pub fn random_token() -> String {
     let mut b = [0u8; 8];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     let rnd: String = b.iter().map(|x| format!("{x:02x}")).collect();
     format!("{:x}.{rnd}", chrono::Utc::now().timestamp_millis())
 }

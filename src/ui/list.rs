@@ -491,6 +491,13 @@ impl MessageList {
 
     pub fn index_of(&self, id: &str) -> Option<usize> { self.rows.iter().position(|r| r.id == id) }
 
+    /// The first unread row below the cursor (Bulwark's `n`, as in Thunderbird): from the top
+    /// when nothing is selected.
+    pub fn next_unread(&self) -> Option<usize> {
+        let from = self.sel.cursor().map_or(0, |r| r + 1);
+        (from..self.rows.len()).find(|&r| self.rows[r].unread)
+    }
+
     /// Selects the row of message `id` alone and shows it.
     pub fn select_id(&mut self, id: &str) -> bool {
         let Some(r) = self.index_of(id) else { return false };

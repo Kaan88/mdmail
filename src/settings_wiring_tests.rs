@@ -463,15 +463,67 @@ fn every_setting_has_one_page() {
     for key in ["fontSize", "plainTextFont", "sendConfirmation", "confirmDelete", "confirmArchive", "mailViewMode", "spellCheck"] {
         assert!(seen.contains_key(key), "{key} has no page");
     }
+    // Bulwark's Accessibility homes (settings-plan.md lane 10)
+    for key in ["fontSize", "mailTextScale", "mailViewMode", "plainTextFont", "showRowActionButton", "unreadCountStyle",
+        "toastDuration", "sendConfirmation", "confirmDelete", "confirmArchive"] {
+        assert_eq!(seen.get(key).map(String::as_str), Some(settings::page::ACCESSIBILITY), "{key}");
+    }
+}
+
+#[test]
+fn accessibility_and_appearance_sections_follow_bulwark() {
+    let s = Settings::with_prefs(Map::new());
+    let heads = |id: &str| -> Vec<String> { page_rows(&s, id).into_iter().filter(|r| r.kind == "section").map(|r| r.label).collect() };
+    assert_eq!(heads(settings::page::APPEARANCE), ["Light or dark", "Colour", "Text & motion", "Layout", "Sidebar", "Shape"]);
+    assert_eq!(heads(settings::page::ACCESSIBILITY), ["Text and reading", "Colour and contrast", "Motion", "Keyboard and focus",
+        "Pointer and touch", "Mail", "Timing and mistakes", "Alerts and distractions", "Reset"]);
+    assert!(!heads(settings::page::NOTIFICATIONS).iter().any(|h| h == "In-app notices"));
+    let section_of = |id: &str, key: &str| -> String {
+        let mut cur = String::new();
+        for r in page_rows(&s, id) {
+            if r.kind == "section" { cur = r.label; } else if r.key == key { return cur; }
+        }
+        panic!("{key} not on {id}")
+    };
+    for (key, head) in [("fontSize", "Text and reading"), ("plainTextFont", "Text and reading"), ("showRowActionButton", "Pointer and touch"),
+        ("mailViewMode", "Mail"), ("mailTextScale", "Mail"), ("toastDuration", "Timing and mistakes"), ("sendConfirmation", "Timing and mistakes"),
+        ("confirmDelete", "Timing and mistakes"), ("confirmArchive", "Timing and mistakes"), ("unreadCountStyle", "Alerts and distractions")] {
+        assert_eq!(section_of(settings::page::ACCESSIBILITY, key), head, "{key}");
+    }
+}
+
+/// After every move (lanes 1-13): no page ends on a heading or shows two headings in a row unless the
+/// heading carries its own line (a note), and the Accessibility schema keeps no keyless "info" row that
+/// only points to another page.
+#[test]
+fn no_page_has_an_empty_heading_and_accessibility_has_no_pointer_rows() {
+    let s = Settings::with_prefs(Map::new());
+    for (id, ..) in s.tab_list() {
+        let rows = page_rows(&s, &id);
+        for (i, r) in rows.iter().enumerate() {
+            if r.kind == "section" && r.desc.is_empty() {
+                assert!(rows.get(i + 1).is_some_and(|n| n.kind != "section"), "{id}: heading {:?} has no rows", r.label);
+            }
+        }
+    }
+    let schema = settings::schema_value();
+    let tab = schema["tabs"].as_array().unwrap().iter().find(|t| t["id"] == "accessibility").unwrap();
+    let pointers: Vec<&str> = tab["rows"].as_array().unwrap().iter()
+        .filter(|r| r["kind"] == "info" && r["key"].as_str().unwrap_or("").is_empty() && r["label"] != "Keyboard shortcuts")
+        .filter_map(|r| r["label"].as_str()).collect();
+    assert!(pointers.is_empty(), "pointer rows left: {pointers:?}");
 }
 
 #[test]
 fn the_pages_are_few_and_none_is_empty() {
-    assert!(settings::PAGES.len() <= 19);
+    // the target structure has 22 pages here (settings-plan.md §3; lane 6 added Desktop app, lane 7 merged Deleting & retention into Message list)
+    assert!(settings::PAGES.len() <= 22);
     let mut p = crate::ui::settings_page::Page::new(false, acc());
     let ids: Vec<String> = p.tabs.iter().map(|t| t.id.clone()).collect();
     // the demo's list: no keystore pages
     assert!(!ids.iter().any(|i| i == "ai"));
+    // the demo has no session capabilities: it keeps every page (L11)
+    assert_eq!(p.shown().len(), ids.len());
     for id in &ids {
         assert!(p.open_id(id), "{id}");
         let settings = p.rows.iter().filter(|r| r.kind != "section").count();
@@ -485,10 +537,93 @@ fn the_pages_are_few_and_none_is_empty() {
     assert!(!p.rows.iter().any(|r| r.key == "admin.key"));
 }
 
+/// Lane 1 of the reorganisation (settings-plan.md §7, F67): every page and every id the later
+/// lanes move pages to is a `settings::page` constant, so a rename changes one place.
+#[test]
+fn page_ids_are_constants_and_labels_follow_bulwark() {
+    use settings::page;
+    use crate::ui::settings_page::{subtitle, tab_icon};
+    let current = [page::ACCOUNT, page::SECURITY, page::GENERAL, page::DESKTOP, page::APPEARANCE, page::NOTIFICATIONS,
+        page::ACCESSIBILITY, page::MESSAGE_LIST, page::PRIVACY, page::READING, page::COMPOSING, page::FILTERS, page::VACATION, page::RECOVERY, page::FOLDERS,
+        page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::BACKUP, page::TROUBLESHOOTING, page::ABOUT];
+    let ids: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
+    assert_eq!(ids.len(), current.len());
+    for id in current { assert!(ids.contains(&id), "{id} is a page"); }
+    for id in &ids {
+        assert!(!subtitle(id).is_empty(), "{id} has a subtitle");
+        assert!(*id == page::GENERAL || tab_icon(id) != crate::ui::icons::GEAR, "{id} has its own icon");
+    }
+    // the target ids that are not pages yet still open their page as aliases
+    for (future, today) in [(page::ORGANIZE, Some(page::FOLDERS))] {
+        assert!(!ids.contains(&future), "{future} is not a page yet");
+        assert_eq!(settings::page_def(future).map(|p| p.id), today, "{future}");
+    }
+    // lane 4: Account took in Addresses & signatures; the old id still opens it
+    assert!(!ids.contains(&page::ADDRESSES));
+    assert_eq!(settings::page_def(page::ADDRESSES).map(|p| p.id), Some(page::ACCOUNT));
+    assert_eq!(settings::page_def("identities").map(|p| p.id), Some(page::ACCOUNT));
+    // lane 7: Message list took in Deleting & retention; its old id and name still find it
+    assert!(!ids.contains(&page::RETENTION));
+    assert_eq!(settings::page_def(page::RETENTION).map(|p| p.id), Some(page::MESSAGE_LIST));
+    assert!(settings::page_def(page::MESSAGE_LIST).unwrap().earlier_names.contains(&"Deleting & retention"));
+    let mut ml = crate::ui::settings_page::Page::new(false, acc());
+    assert!(ml.open_id(page::RETENTION));
+    assert_eq!(ml.tab_id(), page::MESSAGE_LIST);
+    let section_of = |ml: &crate::ui::settings_page::Page, key: &str| {
+        let at = ml.rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key} is on Message list"));
+        ml.rows[..at].iter().rev().find(|r| r.kind == "section").map(|r| r.label.to_string()).unwrap_or_default()
+    };
+    for key in ["deleteAction", "archiveMode", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"] {
+        assert_eq!(section_of(&ml, key), "Deleting & archiving", "{key}");
+    }
+    for key in ["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"] {
+        assert_eq!(section_of(&ml, key), "Loading & search", "{key}");
+    }
+    assert_eq!(section_of(&ml, "disableThreading"), "Display");
+    // lane 8: Reading took in Downloads and the spam score; Files keeps its own rows
+    let mut rd = crate::ui::settings_page::Page::new(false, acc());
+    assert!(rd.open_id(page::READING));
+    for key in ["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"] {
+        assert_eq!(section_of(&rd, key), "Downloads", "{key}");
+    }
+    assert_eq!(section_of(&rd, "spam.showClean"), "Message display");
+    assert_eq!(settings::page_def("spam").map(|p| p.id), Some(page::READING));
+    let mut files = crate::ui::settings_page::Page::new(false, acc());
+    assert!(files.open_id(page::FILES));
+    assert!(!files.rows.is_empty());
+    assert!(files.rows.iter().all(|r| r.key != "postExportAction" && !(r.kind == "section" && r.label == "Downloads")));
+    let label = |id| settings::page_def(id).unwrap().label;
+    assert_eq!(label(page::ACCOUNT), "Account");
+    assert_eq!(label(page::SECURITY), "Password & sign-in");
+    assert_eq!(label(page::BACKUP), "Backup & sync");
+    assert_eq!(label(page::TROUBLESHOOTING), "Troubleshooting");
+    assert_eq!(label(page::ABOUT), "About & updates");
+    // no earlier name is a current label
+    for p in &settings::PAGES {
+        for name in p.earlier_names { assert!(!settings::PAGES.iter().any(|q| q.label == *name), "{name}"); }
+    }
+    // nav headings: none / Mail / Apps / none
+    let tabs = Settings::with_prefs(Default::default()).tab_models();
+    let heads: Vec<&str> = tabs.iter().map(|t| t.header.as_str()).filter(|h| !h.is_empty()).collect();
+    assert_eq!(heads, ["Mail", "Apps", "-"]);
+    // search still finds pages by the names they had
+    let mut p = crate::ui::settings_page::Page::new(false, acc());
+    for (q, id) in [("accounts", page::ACCOUNT), ("security", page::SECURITY), ("sync & backup", page::BACKUP), ("password", page::SECURITY),
+        ("backup & reset", page::TROUBLESHOOTING), ("about & backup", page::ABOUT),
+        ("addresses & signatures", page::ACCOUNT)] {
+        p.search(q);
+        assert!(p.shown().iter().any(|&i| p.tabs[i].id == id), "{q} finds {id}");
+    }
+}
+
 #[test]
 fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
-    for (old, new) in [("message_list", "message_list"), ("security", "privacy"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
-        ("recover", "retention"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("about", "backup"), ("spam", "reading")] {
+    // lane 2 (settings-plan.md §6.2): `privacy` and `backup` changed meaning; the old `sync` and
+    // `admin` still open their page, and a keyed `privacy/<key>` link routes by the key
+    for (old, new) in [("message_list", "message_list"), ("vacation", "vacation"), ("filters", "filters"), ("rules", "filters"), ("organize", "folders"),
+        ("recover", "recovery"), ("recovery", "recovery"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "desktop"), ("spam", "reading"),
+        ("security", "security"), ("admin", "security"), ("privacy", "privacy"), ("sync", "backup"), ("backup", "backup"),
+        ("about", "about"), ("troubleshooting", "troubleshooting")] {
         assert_eq!(settings::page_def(old).map(|d| d.id), Some(new), "{old}");
     }
     let mut p = crate::ui::settings_page::Page::new(false, acc());
@@ -499,11 +634,18 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     assert_eq!(p.tab_id(), "composing");
     assert!(p.rows.iter().any(|r| r.key == "sendDelaySeconds"));
     p.search("trash retention");
-    assert!(shown(&p).contains(&"retention".to_string()));
+    assert!(shown(&p).contains(&settings::page::MESSAGE_LIST.to_string()));
     p.search("out of office");
-    assert!(shown(&p).contains(&"rules".to_string()));
+    assert!(shown(&p).contains(&"vacation".to_string()));
+    p.search("refresh cached data");
+    assert_eq!(shown(&p), ["troubleshooting"]);
+    p.search("check for updates");
+    assert!(shown(&p).contains(&"about".to_string()));
+    // lane 12: Bulwark's word-prefix rule finds the words in any order within one row, so a
+    // Composing row whose description has "start", "when", "you" and "signature" matches too
     p.search("start when you sign in");
-    assert_eq!(shown(&p), ["general"]);
+    assert_eq!(shown(&p).first().map(String::as_str), Some(settings::page::DESKTOP));
+    assert!(p.rows.iter().any(|r| r.key == "desktop.startAtLogin"));
     p.search("");
     assert_eq!(p.shown().len(), p.tabs.len());
 }
@@ -549,6 +691,8 @@ enum CalDo {
     Wheel(f32, f32),
     /// Nothing, and the page is left in the view its settings open it in (Calendar opens in).
     Opened,
+    /// The page's New event: the editor it asks for opens on these times (Default event length).
+    NewEvent,
 }
 
 /// The calendar page with the mockups' demo calendars, given settings `s` the way the window
@@ -596,9 +740,12 @@ fn cal_picture(s: &Settings, view: crate::ui::calendar_page::View, act: CalDo) -
             if page.take_peek_arm().is_some() && wait { page.peek_fire(); }
         }
         CalDo::Wheel(dx, dy) => { page.wheel(dx, dy); }
+        CalDo::NewEvent => {}
     }
     expand(&mut page);
-    let px = draw(&mut page);
+    let mut px = draw(&mut page);
+    // the new event's length is what the page hands the editor: it counts as what the page shows
+    if let (CalDo::NewEvent, cp::Act::New(start, end, _)) = (act, page.new_event()) { px.extend((end - start).num_minutes().to_le_bytes()); }
     (px, page.state_json())
 }
 
@@ -631,6 +778,7 @@ fn every_calendar_view_row_changes_the_calendar_page() {
         ("calendarFreeScroll", json!(false), vec![], View::Week, CalDo::Wheel(48.0, 0.0)),
         ("calendarHoverPreview", json!("off"), vec![], View::Week, CalDo::Hover { wait: true }),
         ("calendarHoverPreview", json!("instant"), vec![], View::Week, CalDo::Hover { wait: false }),
+        ("defaultEventLength", json!(30), vec![], View::Week, CalDo::NewEvent),
     ];
     let _scope = settings::CacheScope::new();
     let mut cfg = crate::ai::Config::default();
@@ -642,7 +790,7 @@ fn every_calendar_view_row_changes_the_calendar_page() {
         if r.kind == "section" { group = r.label.clone(); continue; }
         if (group == "Views" || group == "Working days") && !r.key.is_empty() { rows.push(r); }
     }
-    for want in ["calendarLimitHours", "calendarDayStartHour", "calendarDayEndHour", "calendarHideNonWorkingDays", "calendarTintedEvents", "calendarMonthTimedEvents", "calendarFreeScroll", "calendarHoverPreview", "workday:1"] {
+    for want in ["defaultEventLength", "calendarLimitHours", "calendarDayStartHour", "calendarDayEndHour", "calendarHideNonWorkingDays", "calendarTintedEvents", "calendarMonthTimedEvents", "calendarFreeScroll", "calendarHoverPreview", "workday:1"] {
         assert!(rows.iter().any(|r| r.key == want), "{want} is not shown under Calendar > Views / Working days");
     }
     let mut dead = vec![];
@@ -763,14 +911,17 @@ fn a_backup_that_holds_removed_settings_imports_without_them() {
 }
 
 #[test]
-fn accessibility_reset_touches_only_what_its_page_is_home_of() {
+fn accessibility_reset_puts_back_exactly_its_page_rows() {
     let _scope = settings::CacheScope::new();
     let mut s = Settings::with_prefs(Map::new());
     let page_keys: Vec<String> = page_rows(&s, "accessibility").into_iter().map(|r| r.key).collect();
-    for k in crate::a11y::reset_keys() { assert!(page_keys.iter().any(|p| p == k), "{k} is reset but not on the Accessibility page"); }
-    for k in ["fontSize", "plainTextFont", "mailViewMode", "mailTextScale", "toastDuration", "showRowActionButton", "unreadCountStyle", "confirmDelete", "confirmArchive", "doNotDisturb"] {
-        assert!(!crate::a11y::reset_keys().contains(&k), "{k} belongs to another page");
-    }
+    // exactly the page's rows, no more, no less
+    let mut shown: Vec<&str> = page_keys.iter().map(String::as_str).filter(|k| !k.is_empty() && *k != "a11y.reset").collect();
+    let mut reset = crate::a11y::reset_keys();
+    shown.sort_unstable();
+    reset.sort_unstable();
+    assert_eq!(reset, shown);
+    assert!(!crate::a11y::reset_keys().contains(&"doNotDisturb"), "Do not disturb belongs to Notifications");
     let before = serde_json::json!({
         "underlineLinks": true, "mailTextScale": 2, "fontSize": "huge", "plainTextFont": "mono",
         "mailViewMode": "plain", "confirmDelete": true, "doNotDisturb": true, "theme": "light",
@@ -779,9 +930,9 @@ fn accessibility_reset_touches_only_what_its_page_is_home_of() {
     let start = s.prefs.clone();
     s.set("a11y.reset", serde_json::Value::Null, &mut crate::ai::Config::default());
     let changed = settings::changed_keys(&start, &settings::snapshot());
-    assert_eq!(changed, ["underlineLinks"]);
+    assert_eq!(changed, ["confirmDelete", "fontSize", "mailTextScale", "mailViewMode", "plainTextFont", "underlineLinks"]);
     let after = settings::snapshot();
-    for k in ["fontSize", "plainTextFont", "mailViewMode", "confirmDelete", "doNotDisturb", "theme"] { assert_eq!(after.get(k), start.get(k), "{k}"); }
+    for k in ["doNotDisturb", "theme"] { assert_eq!(after.get(k), start.get(k), "{k}"); }
 }
 
 #[test]
@@ -803,4 +954,50 @@ fn a_reset_reports_every_key_it_changed_and_an_import_only_those_it_moved() {
     let mut s = Settings::with_prefs(mid.as_ref().clone());
     s.import_backup_for(&serde_json::json!({"app": "mdmail", "version": 1, "settings": {"fontSize": "large"}}), None).unwrap();
     assert!(settings::changed_keys(&mid, &settings::snapshot()).is_empty());
+}
+
+/// Lane 3 of the reorganisation: the privacy rows are on their own page, off Reading and Composing.
+#[test]
+fn privacy_rows_live_on_the_privacy_page_only() {
+    use settings::page;
+    let mut p = crate::ui::settings_page::Page::new(false, acc());
+    let keys = |p: &crate::ui::settings_page::Page| p.rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+    let moved = ["externalContentPolicy", "requestReadReceiptDefault", "readReceiptResponse", "senderFavicons", "gravatarAvatars"];
+    assert!(p.open_id(page::PRIVACY));
+    assert_eq!(p.tab_id(), page::PRIVACY);
+    let privacy = keys(&p);
+    for key in moved { assert!(privacy.iter().any(|k| k == key), "{key} is on Privacy & security"); }
+    assert!(p.rows.iter().any(|r| r.label == "Trusted senders"));
+    // the sections follow the plan: Images & external content, Read receipts, Sender pictures
+    let heads: Vec<&str> = p.rows.iter().filter(|r| r.kind == "section").map(|r| r.label.as_str()).collect();
+    let at = |name: &str| heads.iter().position(|h| *h == name).unwrap_or_else(|| panic!("{name} in {heads:?}"));
+    assert!(at("Images & external content") < at("Read receipts") && at("Read receipts") < at("Sender pictures"), "{heads:?}");
+    let keys_in_order: Vec<&str> = p.rows.iter().map(|r| r.key.as_str()).collect();
+    let key_at = |k: &str| keys_in_order.iter().position(|x| *x == k).unwrap();
+    assert!(key_at("requestReadReceiptDefault") < key_at("senderFavicons") && key_at("readReceiptResponse") < key_at("senderFavicons"));
+    for other in [page::READING, page::COMPOSING] {
+        assert!(p.open_id(other));
+        let rows = keys(&p);
+        for key in moved { assert!(!rows.iter().any(|k| k == key), "{key} left {other}"); }
+        assert!(!p.rows.iter().any(|r| r.label == "Trusted senders"));
+    }
+    // keyed links for the moved rows open the new page
+    for (link, key) in [("reading/externalContentPolicy", "externalContentPolicy"), ("composing/requestReadReceiptDefault", "requestReadReceiptDefault"), ("reading/senderFavicons", "senderFavicons")] {
+        assert!(p.open_id(link), "{link}");
+        assert_eq!(p.tab_id(), page::PRIVACY, "{link}");
+        assert!(p.rows.iter().any(|r| r.key == key));
+    }
+}
+#[test]
+fn the_accessibility_reset_says_what_it_resets_and_text_size_reads_old_values() {
+    let t = crate::a11y::RESET_TEXT;
+    for (key, words) in [("fontSize", "Text size"), ("sendConfirmation", "sending"), ("confirmDelete", "deleting"), ("confirmArchive", "archiving")] {
+        assert!(crate::a11y::reset_keys().contains(&key) && t.contains(words), "{key}");
+    }
+    assert!(t.contains("Do not disturb is not changed") && !crate::a11y::reset_keys().contains(&"doNotDisturb"));
+    for (stored, shown) in [("extra-large", "Larger (125%)"), ("bogus", "Normal (100%)"), ("huge", "Maximum (200%)")] {
+        let s = Settings::with_prefs(serde_json::json!({"fontSize": stored}).as_object().unwrap().clone());
+        let r = page_rows(&s, settings::page::ACCESSIBILITY).into_iter().find(|r| r.key == "fontSize").unwrap();
+        assert_eq!(r.options[r.index as usize], shown, "{stored}");
+    }
 }

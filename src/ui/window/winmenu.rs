@@ -414,7 +414,7 @@ mod tests {
         let place = crate::copymsg::Place { login: "work".into(), account: "other".into() };
         let account = Pick::Do(Cmd::CopyFolders(place.clone()));
         let inbox = Pick::Do(Cmd::CopyTo(crate::copymsg::Dest { place, mailbox: "inbox".into() }));
-        let nodes = vec![MarkedNode::submenu(Item::new(copy, "Copy to account"), vec![
+        let nodes = vec![MarkedNode::submenu(Item::new(copy, "Copy to"), vec![
             MarkedNode::lazy(Item::new(account.clone(), "Work"), "Loading…"),
         ])];
         let mut menu = WinMenu::tree(nodes, (10.0, 10.0), 240.0, false);

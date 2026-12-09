@@ -68,6 +68,69 @@ pub fn insert_blocks(blocks: Vec<Block>) {
     with(|e| e.insert_blocks(blocks));
 }
 
+/// A template's `data:` images become inline (cid) images with their bytes, as Bulwark's
+/// embedTemplateImages does, and are registered for drawing; one that cannot be decoded is dropped.
+pub fn embed_template_images(blocks: &mut Vec<Block>) {
+    blocks.retain_mut(|b| {
+        let Kind::Image(img) = &mut b.kind else { return true };
+        if img.cid.is_none() && img.src.starts_with("data:") {
+            let Some((raster, w, h)) = img.bytes.as_deref().and_then(|bytes| decode_image(bytes)) else { return false };
+            img.cid = Some(new_cid());
+            img.src.clear();
+            img.size = img.bytes.as_ref().map_or(0, |b| b.len());
+            if img.name.is_empty() { img.name = "image".into(); }
+            IMAGES.with(|m| m.borrow_mut().insert(image_key(img), (raster, w, h)));
+        } else {
+            register_image(img);
+        }
+        true
+    });
+}
+
+/// The document with a template's blocks inserted whole over `from..to` (the composer's selection
+/// mapped into it). `None` when the range spans an image, the quote or a table.
+pub(crate) fn template_doc(doc: &Doc, from: Pos, to: Pos, blocks: Vec<Block>) -> Option<Doc> {
+    let (a, b) = (from.min(to), from.max(to));
+    if a.b != b.b && doc.blocks[a.b..=b.b].iter().any(|k| k.kind.is_atomic() || k.kind.is_cell()) { return None; }
+    let mut editor = Editor::new(doc.clone());
+    editor.select(a, b);
+    editor.insert_template_blocks(blocks);
+    Some(editor.doc)
+}
+
+/// The document position of byte `point` of the composer's text `body`, which shows `projected`
+/// (the document with inline images as markers). `None` where the text is not editable text
+/// (an image, the folded quote, a table cell).
+pub(crate) fn projected_pos(doc: &Doc, projected: &Doc, body: &str, point: usize) -> Option<Pos> {
+    if crate::compose::rich_editor_enabled() {
+        for (index, span) in quote::visible_blocks(projected, body) {
+            let block = &doc.blocks[index];
+            if !(span.start..=span.end).contains(&point) || block.kind.is_atomic() || block.kind.is_cell() { continue; }
+            let (byte, _) = html::projected_offset(projected, index, point - span.start)?;
+            return block.text().is_char_boundary(byte).then(|| Pos::new(index, byte));
+        }
+        return None;
+    }
+    let mut offset = 0;
+    for (index, part) in html::text_parts(projected) {
+        let part = quote::clean(&part);
+        let block = &doc.blocks[index];
+        let last = offset + part.len();
+        if body.get(offset..last) != Some(part.as_str()) { return None; }
+        if (offset..=last).contains(&point) {
+            if block.kind.is_atomic() || block.kind.is_cell() { return None; }
+            let raw = block.text();
+            let from = point - offset;
+            if from == 0 { return Some(Pos::new(index, 0)); }
+            if from == part.len() { return Some(Pos::new(index, raw.len())); }
+            let byte = from.checked_sub(part.strip_suffix(&raw)?.len())?;
+            return raw.is_char_boundary(byte).then(|| Pos::new(index, byte));
+        }
+        offset = last + 1;
+    }
+    None
+}
+
 /// Text for the AI: the selection if any, else the editable body (without the quote).
 pub fn ai_source() -> (String, bool) {
     with(|e| {
@@ -219,6 +282,19 @@ pub fn set_image_blob(cid: &str, blob: &str) {
     });
 }
 
+/// Inline images still without an uploaded blob: (cid, bytes, mime).
+pub fn pending_inline_images() -> Vec<(String, Vec<u8>, String)> {
+    with(|e| e.doc.blocks.iter().filter_map(|b| match &b.kind {
+        Kind::Image(i) if i.blob_id.is_none() && i.cid.is_some() => Some((i.cid.clone()?, i.bytes.as_ref()?.to_vec(), i.mime.clone())),
+        _ => None,
+    }).collect())
+}
+
+/// Take an inline image out of the document (its upload failed).
+pub fn remove_inline_image(cid: &str) {
+    with(|e| { e.doc.blocks.retain(|b| !matches!(&b.kind, Kind::Image(i) if i.cid.as_deref() == Some(cid))); e.doc.fix(); e.version += 1; });
+}
+
 /// Fill in the attachment data of an inline image of a re-opened draft.
 pub fn set_image_info(cid: &str, blob: &str, mime: &str, name: &str) {
     with(|e| {
@@ -255,7 +331,7 @@ pub fn set_image_bytes(cid: &str, bytes: Vec<u8>) {
 
 fn new_cid() -> String {
     let mut r = [0u8; 8];
-    let _ = getrandom::getrandom(&mut r);
+    let _ = getrandom::fill(&mut r);
     format!("img{}@mdmail", r.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 

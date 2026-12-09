@@ -23,42 +23,43 @@ fn index() -> &'static [PageEntry] {
 // or an open editor. Keep the field aliases here so search can route before any of them are drawn.
 fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
     match page {
-        "account" => &[
-            ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts"),
+        settings::page::ACCOUNT => &[
+            ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts log out logout log off sign off"),
             ("Account", "storage usage quota"),
             ("All mail", "All mail view All mail folder selection Show Hide Include Exclude Use defaults"),
-        ],
-        "addresses" => &[
             ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version"),
             ("My other addresses", "personal addresses new address remove address"),
         ],
-        "privacy" => &[
-            ("Change password", "current password new password confirm new password verification code"),
-            ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key setup link copy link"),
+        settings::page::SECURITY => &[
+            ("Change password", "current password new password confirm new password verification code change password"),
+            ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key QR code scan setup link copy link two-step MFA OTP one-time code"),
+            ("Use your mail in other apps", "mail apps IMAP SMTP CalDAV CardDAV WebDAV server host hostname port user name username incoming outgoing Thunderbird Apple Mail Outlook phone mail app setup copy"),
             ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
             ("API keys", "key name expires allowed IPs create API key revoke"),
             ("Encryption at rest", "encryption algorithm encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
-            ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption"),
-            ("Masked addresses", "edit copy enable disable delete masked address description save description"),
-            ("Create masked address", "new masked address website (optional) description (optional) refresh"),
+            ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption smime OpenPGP certificate"),
+            ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again"),
+            ("Create masked address", "new masked address website (optional) domain description (optional) refresh"),
         ],
-        "rules" => &[
-            ("Out of office", "vacation automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
+        settings::page::VACATION => &[
+            ("Out of office", "vacation autoreply away holiday auto-reply automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
             ("Message", "subject message HTML unsaved message save message discard edits"),
             ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
+        ],
+        settings::page::FILTERS => &[
             ("Filters", "rules new filter add filter edit filter reload retry apply filter to matching messages cancel preview add condition remove condition add action remove action move up move down check inbox delete filter"),
             ("Script", "Sieve active script edit the mail filter script"),
             ("Filter options", "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter"),
         ],
-        "folders" => &[
+        settings::page::FOLDERS => &[
             ("Email tags", "new tag tag name rename tag colour color delete tag"),
             ("Your folders", "new folder create rename delete folder folder subscription counter folder message count folder icon"),
             ("Standard folder roles", "inbox drafts sent trash archive spam junk"),
         ],
-        "retention" => &[("Recover deleted items", "restore recoverable messages deleted mail")],
-        "calendar" => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
-        "contacts" => &[("Address books", "new address book create address book name default address book set as default delete address book")],
-        "ai" => &[
+        settings::page::RECOVERY => &[("Recover deleted items", "restore recoverable messages deleted mail load more sign in again")],
+        settings::page::CALENDAR => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
+        settings::page::CONTACTS => &[("Address books", "new address book create address book name default address book set as default delete address book")],
+        settings::page::AI => &[
             ("Connections", "show save API key test connection base URL endpoint local Claude connections menu"),
             ("Assistant memory", "memory & history saved note delete note"),
             ("Chat history", "view transcript saved chat"),
@@ -67,52 +68,153 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-fn contains(text: &str, q: &str) -> bool { text.to_lowercase().contains(q) }
+// Bulwark 1.22.2 `lib/settings-search.ts`: `searchWords`, `matchesAllWords`, `matchesSubResult`.
 
+/// Scripts written without spaces between words (Han, Hiragana, Katakana, Thai): a query word
+/// there can only be found inside the text, not at the start of a word.
+fn no_word_breaks(word: &str) -> bool {
+    word.chars().any(|c| matches!(c as u32, 0x0E00..=0x0E7F | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F))
+}
+
+/// The words of a text or query: letters and digits, lower case.
+pub(crate) fn search_words(text: &str) -> Vec<String> {
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// Every word of the query starts a word of the text, in any order ("lock" finds "App lock",
+/// not "Clock" or "Block"). In Chinese, Japanese and Thai a query word may sit anywhere.
+pub(crate) fn matches_all_words(text: &str, q: &str) -> bool {
+    let words = search_words(q);
+    if words.is_empty() { return false; }
+    let haystack = search_words(text);
+    let flat = text.to_lowercase();
+    words.iter().all(|word| if no_word_breaks(word) { flat.contains(word.as_str()) } else { haystack.iter().any(|w| w.starts_with(word.as_str())) })
+}
+
+/// Shortest one-word query that is looked for in a row's description too (Bulwark
+/// `DESCRIPTION_MIN_WORD`): a short word on its own starts a word in many descriptions.
+const DESCRIPTION_MIN_WORD: usize = 6;
+
+/// One row matches when every word of the query starts a word of its name, description or
+/// synonyms; a single word of up to five letters only in its name and synonyms. Words spread
+/// over several rows don't count.
+fn row_matches(name: &str, desc: &str, keywords: &str, q: &str) -> bool {
+    let words = search_words(q);
+    match words.as_slice() {
+        [] => false,
+        [only] if only.chars().count() < DESCRIPTION_MIN_WORD && !no_word_breaks(only) => matches_all_words(&format!("{name} {keywords}"), q),
+        _ => matches_all_words(&format!("{name} {desc} {keywords}"), q),
+    }
+}
+
+/// A page matches by its name, its id, its aliases and earlier names (Bulwark: label, id and
+/// `tabKeywords` as one text).
 pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
-    if id == "privacy" && q == "privacy" { return false; }
-    contains(label, q)
-        || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
-            page.aliases.iter().any(|alias| contains(&alias.replace('_', " "), q))
-        }))
-        || (q.len() > 1 && match id {
-            "account" => contains("Account & addresses", q),
-            "privacy" => contains("Privacy & security; Password & sign-in", q),
-            "rules" => contains("Filters & out of office", q),
-            "sync" | "backup" => contains("About & backup; Backup & reset", q),
-            _ => false,
-        })
+    let mut text = format!("{label} {}", id.replace('_', " "));
+    if let Some(page) = settings::page_def(id) {
+        for alias in page.aliases { text.push(' '); text.push_str(&alias.replace('_', " ")); }
+        for name in page.earlier_names { text.push(' '); text.push_str(name); }
+    }
+    matches_all_words(&text, q)
 }
 
 pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
-    [&row.label, &row.desc].into_iter().chain(&row.options)
-        .chain(matches!(row.kind.as_str(), "button" | "value").then_some(&row.text))
-        .any(|text| contains(text, q))
-        || row_aliases(&row.key).iter().any(|alias| contains(alias, q))
+    // mdmail also names a row by its choices and its button text; they count as its name.
+    let mut name = row.label.clone();
+    for text in row.options.iter().chain(matches!(row.kind.as_str(), "button" | "value").then_some(&row.text)) {
+        name.push(' '); name.push_str(text);
+    }
+    // An account row keeps its email and server in `desc`; they name the account.
+    if row.key.starts_with("accounts.remove.") { name.push(' '); name.push_str(&row.desc); }
+    row_matches(&name, &row.desc, &row_aliases(&row.key).join(" "), q)
 }
 
 fn row_aliases(key: &str) -> &'static [&'static str] {
     match key {
-        "theme" => &["Light or dark"],
-        crate::trust::POLICY_KEY => &["Privacy", "Privacy & security"],
+        "theme" => &["Light or dark", "Theme", "Theme and colour mode", "Colour mode", BW_DARK_MODE],
         "hoverActionsMode" => &["Hover and swipe actions", "Message row hover actions"],
-        "notificationSoundChoice" => &["Tone"],
+        "notificationSoundChoice" => &["Tone", "Sounds"],
         "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
         "filenameSpaceReplacement" => &["Spaces"],
+        "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge", BW_TASKBAR],
+        crate::notify::PREVIEW_KEY => &["Previews", "Preview"],
+        "spam.showClean" => &["Show for clean mail too"],
         "ai.effort" => &["Effort"],
-        "senderFavicons" => &["Sender pictures from the web"],
+        "senderFavicons" => &["Sender pictures from the web", "logos", "BIMI", "DNS", "favicon"],
+        // short technical words that were only in the description (the matcher skips descriptions for one short word)
+        "contacts.import" => &["vCard", "VCF", "CSV"],
+        "contacts.export" => &["vCard", "VCF"],
+        "emailNotificationSound" | "calendarNotificationSound" => &["Audio", "Beep", "Chime", "Sounds"],
+        "signatureSeparatorEnabled" => &["RFC", "dashes", "separator"],
+        "placeholderWarningEnabled" => &["TODO", "TBD", WARNINGS],
+        "singleKeyShortcuts" => &["Ctrl", "Alt", "hotkeys"],
+        "sendDelaySeconds" => &["Undo", WARNINGS],
+        "attachmentReminderEnabled" | "emptySubjectWarningEnabled" => &[WARNINGS],
+        "emailAlwaysLightMode" => &["Light background for messages"],
+        "calendarHoverPreview" => &["Event previews in the calendar"],
+        "showPreview" => &["Conversations and preview lines", "Preview lines"],
+        "markAsReadDelay" => &["Marking mail as read"],
+        "confirmBulkDelete" => &["Asking before deleting several messages"],
         "showAvatarsInJunk" => &["Show avatars in Spam"],
         "tintListRowsByTag" => &["Tint list rows by tag color"],
         "calendarTintedEvents" => &["Light event colors"],
         "calendarDayEndHour" => &["Visible hours"],
+        "defaultEventLength" => &["Event duration", "Meeting length"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
+        "backup.mail.eml" | "backup.mail.mbox" => &["Mail files", "Export all mail", "Download all mail", "Mail backup", "mbox eml export mail"],
+        // lane 10 moved these to Accessibility; the words of their old places still find them
+        "fontSize" => &["Text & layout", "Font size", "Fonts", BW_TEXT_SIZE],
+        "plainTextFont" => &["Font for plain text mail", "Fonts"],
+        "plainTextMode" => &["Rich text editor", "HTML compose", "Formatting"],
+        "toastDuration" => &["In-app notices", "Toast duration", "Undo"],
+        "showRowActionButton" => &["Row action button"],
+        "unreadCountStyle" => &["Unread count style"],
         key if super::ai::key_test(key).is_some() => &["Test connection"],
         key if matches!(super::ai::conn_field(key), Some((_, "base"))) => &["Base URL", "Endpoint"],
         key if key.starts_with("folder.subscribe:") => &["Subscription"],
+        key if key.starts_with("server.ident.offer:") => &["Reply-only addresses", "Replies only", "New mail"],
+        "hideUnsubscribedFolders" => &["Hide from sidebar", "Unsubscribed folders", "Subscriptions"],
         key if key.starts_with("folder.counter:") => &["Counter"],
+        // Bulwark's synonyms (`tabSearchEntries` `synonyms`, en locale), on the matching mdmail rows
+        "desktop.closeToTray" | "desktop.startMinimized" => &[BW_TRAY],
+        "desktop.startAtLogin" => &[BW_AUTOSTART],
+        "mailapp.register" => &[BW_DEFAULT_APP],
+        "desktop.autoUpdate" => &[BW_UPDATES, BW_VERSION],
+        "doNotDisturb" => &[BW_QUIET_HOURS, BW_DO_NOT_DISTURB],
+        "disableThreading" => &[BW_THREADS],
+        crate::trust::POLICY_KEY => &["Privacy", "Privacy & security", BW_REMOTE_CONTENT, BW_BLOCK_IMAGES],
+        "mailLayout" => &[BW_READING_PANE],
+        "firstDayOfWeek" => &[BW_WEEK_START],
+        "deleteAction" => &[BW_EMPTY_TRASH],
+        "signatureNewMailEnabled" => &[BW_SIGNATURE],
+        // wave 3: Bulwark's own words for these rows, so a search with either finds them
+        "markReadOnReply" => &["Mark read after reply", "Read after forwarding"],
+        "archiveAfterReply" => &["Archive after reply", "Archive when replied", "Auto archive"],
         _ => &[],
     }
 }
+
+const WARNINGS: &str = "Warnings before sending";
+
+// Bulwark 1.22.2 `locales/en/common.json` `uxs_structure.search` and `uxp2_settings.search`.
+// The sign-out, password, two-factor, encryption and vacation synonyms are in `extra` terms.
+const BW_SIGNATURE: &str = "signature email signature sign-off footer";
+const BW_TEXT_SIZE: &str = "font size bigger text larger text zoom";
+const BW_REMOTE_CONTENT: &str = "remote images external content tracking pixels trusted senders";
+const BW_VERSION: &str = "version update about source code GitHub license";
+const BW_TRAY: &str = "tray system tray notification area background close to tray minimize to tray";
+const BW_AUTOSTART: &str = "autostart startup start with Windows launch at login open at login run at startup";
+const BW_DEFAULT_APP: &str = "default mail app default email program mailto email links";
+const BW_UPDATES: &str = "updates update new version beta channel";
+const BW_TASKBAR: &str = "taskbar flash blink Dock bounce attention";
+const BW_QUIET_HOURS: &str = "quiet hours do not disturb silent mute night";
+const BW_THREADS: &str = "threads thread conversation view conversations";
+const BW_BLOCK_IMAGES: &str = "block images remote images load images external images";
+const BW_DARK_MODE: &str = "dark mode light mode night mode dark theme";
+const BW_READING_PANE: &str = "reading pane preview pane split view";
+const BW_WEEK_START: &str = "week start start of week Monday Sunday";
+const BW_EMPTY_TRASH: &str = "empty trash trash bin deleted items";
+const BW_DO_NOT_DISTURB: &str = "quiet hours mute silence";
 
 pub(super) fn page_has_rows(id: &str, q: &str, store: bool) -> bool {
     sections(id, q).next().is_some() || index().iter().find(|page| page.id == id).is_some_and(|page| page.rows.iter().any(|row| {
@@ -122,13 +224,13 @@ pub(super) fn page_has_rows(id: &str, q: &str, store: bool) -> bool {
 }
 
 pub(super) fn sections<'a>(id: &str, q: &'a str) -> impl Iterator<Item = &'static str> + 'a {
-    extra(id).iter().filter(move |(heading, terms)| contains(heading, q) || contains(terms, q))
+    extra(id).iter().filter(move |(heading, terms)| row_matches(heading, "", terms, q))
         .map(|&(heading, _)| heading)
 }
 
 // The reason doubles as enabled help, so switching a parent does not change row height.
 pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
-    use crate::notify::{DEVICE_KEY, PREVIEW_KEY, TONE_KEY};
+    use crate::notify::{DEVICE_KEY, PREVIEW_KEY};
     Some(match key {
         "desktop.startMinimized" => ("desktop.startAtLogin", "Available when the app starts at sign-in."),
         "calendarDayEndHour" => ("calendarLimitHours", "Available when Limit visible hours is on."),
@@ -141,7 +243,7 @@ pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
         "unreadBadgeAllAccounts" => ("faviconUnreadBadge", "Available when the taskbar unread count is on."),
         "emailNotificationSound" | "pushNotifyInboxOnly" => ("emailNotificationsEnabled", "Available when mail notifications are on."),
         "calendarNotificationSound" => ("calendarNotificationsEnabled", "Available when event notifications are on."),
-        TONE_KEY | PREVIEW_KEY => (DEVICE_KEY, "Available when system notifications are on."),
+        PREVIEW_KEY => (DEVICE_KEY, "Available when system notifications are on."),
         "mvUnreadSectionSize" => ("mvInboxType", "Available when Inbox type is Unread first."),
         "hoverActionsCorner" => ("hoverActionsMode", "Available when actions float in a corner."),
         "accentCustom" => ("accent", "Available when you choose a custom accent colour."),
@@ -166,10 +268,10 @@ pub(super) fn parent_off(rows: &[SettingRow], parent: &str) -> bool {
 
 pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     let fixed = match key {
-        "all-mail:all:" => Some(("account", "All mail view")),
-        "externalContentPolicy" => Some(("reading", "Remote content")),
-        "trustedSenders" | "trustedSendersText" => Some(("reading", "Trusted senders")),
-        "recover-deleted-items" => Some(("retention", "Recover deleted items")),
+        "all-mail:all:" => Some((settings::page::ACCOUNT, "All mail view")),
+        super::YOUR_ADDRESSES => Some((settings::page::ACCOUNT, "Your addresses")),
+        "externalContentPolicy" => Some((settings::page::PRIVACY, "Remote content")),
+        "trustedSenders" | "trustedSendersText" => Some((settings::page::PRIVACY, "Trusted senders")),
         _ => None,
     };
     if let Some((page, label)) = fixed { return Some((page, label.into())); }
@@ -179,7 +281,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn account_page(id: &str) -> bool { matches!(id, "addresses" | "privacy" | "folders" | "rules") }
+pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::FILTERS | settings::page::VACATION | settings::page::RECOVERY) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
@@ -287,6 +389,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_technical_words_and_account_details_still_find_their_rows() {
+        let row = |key: &str, label: &str, desc: &str| SettingRow { kind: "button".into(), key: key.into(), label: label.into(), desc: desc.into(), ..Default::default() };
+        for (key, label, q) in [("contacts.import", "Import contacts", "vcf"), ("contacts.export", "Export contacts", "vcard"),
+            ("senderFavicons", "Show sender logos", "bimi"), ("senderFavicons", "Show sender logos", "dns"),
+            ("plainTextFont", "Plain text mail font", "fonts"), ("emailNotificationSound", "Sound for new mail", "audio")] {
+            assert!(row_hit(&row(key, label, "x"), q), "{q} should find {label}");
+        }
+        let account = row("accounts.remove.0", "Work", "Current account · me@gmail.com · mail.example.org");
+        assert!(row_hit(&account, "gmail") && row_hit(&account, "mail.ex"));
+        for (key, q) in [("placeholderWarningEnabled", "warnings before sending"), ("emptySubjectWarningEnabled", "warnings"), ("theme", "colour mode"),
+            ("theme", "theme and colour mode"), ("emailAlwaysLightMode", "light background"), ("calendarHoverPreview", "event previews"),
+            ("showPreview", "preview lines"), ("markAsReadDelay", "marking mail as read"), ("confirmBulkDelete", "asking before deleting"),
+            ("emailNotificationSound", "sounds"), ("calendarNotificationSound", "sounds"), ("notificationSoundChoice", "sounds")] {
+            assert!(row_hit(&row(key, "Label", ""), q), "{q} should find {key}");
+        }
+        assert!(!row_hit(&row("accounts.add", "Add another account", "me@gmail.com"), "gmail"));
+    }
+
+    #[test]
+    fn search_follows_bulwarks_word_prefix_rule_within_one_row() {
+        // lane 12: Bulwark 1.22.2 lib/settings-search.ts matchesAllWords / matchesSubResult
+        assert!(matches_all_words("Email notifications", "notif email"));
+        assert!(!matches_all_words("Email notifications", "ail"));
+        assert!(!matches_all_words("Block clock", "lock"));
+        assert!(matches_all_words("设置 邮件", "邮"));
+        assert!(search_words("").is_empty() && !matches_all_words("anything", " "));
+        // a single word under six letters looks at the name and synonyms only, not the description
+        assert!(!row_matches("Name", "Shown in the tray", "", "tray"));
+        assert!(row_matches("Name", "Shown in the tray", "", "shown tray"));
+        assert!(row_matches("Name", "Reading the address", "", "address"));
+        // words spread over two rows do not count
+        let page = |id: &str| index().iter().find(|p| p.id == id).unwrap();
+        assert!(page_has_rows("composing", "undo send", true));
+        assert!(!page_has_rows("composing", "undo spellcheck zzz", true));
+        // Bulwark synonyms
+        for (q, id, key) in [("dark mode", "appearance", "theme"), ("autostart", "desktop", "desktop.startAtLogin"),
+            ("reading pane", "appearance", "mailLayout"), ("threads", "message_list", "disableThreading"),
+            ("block images", "privacy", crate::trust::POLICY_KEY), ("quiet hours", "notifications", "doNotDisturb"),
+            ("empty trash", "message_list", "deleteAction"), ("zoom", "accessibility", "fontSize")] {
+            assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
+        }
+        // wave 3: Bulwark's rows, on Bulwark's pages
+        for (q, id, key) in [("mark read after reply", "reading", "markReadOnReply"), ("read after forwarding", "reading", "markReadOnReply"),
+            ("archive after replying", "composing", "archiveAfterReply"), ("auto archive", "composing", "archiveAfterReply")] {
+            assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
+        }
+        for (q, id) in [("2fa", "security"), ("logout", "account"), ("autoreply", "vacation"), ("openpgp", "security")] {
+            assert!(sections(id, q).next().is_some(), "{q}");
+        }
+        assert!(page_hit("security", "Password & sign-in", "security"));
+        assert!(!page_hit("security", "Password & sign-in", "ign"));
+    }
+
+    #[test]
     fn preference_scopes_follow_the_sync_engine_for_every_indexed_key() {
         for &(paused, _) in crate::device_sync::SECTIONS {
             let mut prefs = Settings::with_prefs(Default::default());
@@ -358,7 +514,7 @@ mod tests {
         assert_eq!(files.row(&row("trustedSenders")), Some(Scope::Synced));
         let rows = [row(crate::notify::DEVICE_KEY), row("emailNotificationsEnabled")];
         assert_eq!(inbox.page("notifications", &rows, ""), ("Mixed scope".into(), true));
-        assert_eq!(inbox.page("privacy", &[row("server.sec.app.create")], "ann@example.test"),
+        assert_eq!(inbox.page(settings::page::SECURITY, &[row("server.sec.app.create")], "ann@example.test"),
             ("Account: ann@example.test".into(), false));
     }
 

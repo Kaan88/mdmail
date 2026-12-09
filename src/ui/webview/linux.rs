@@ -157,7 +157,7 @@ impl MailWeb {
             .as_raw();
         let pdf = file_kind == Some(true);
         let mut nonce = [0; 16];
-        getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
         let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
         let shell = crate::mailview::gtk_shell_html(&nonce);
         let file: Option<FileResource> = file_kind.map(|_| Arc::new(Mutex::new(None)));
@@ -222,7 +222,7 @@ impl MailWeb {
                     }
                     None => return,
                 };
-                if let Some((show, _)) = message.strip_prefix("link:").and_then(super::page_input) {
+                if let Some((show, _)) = message.strip_prefix("link:").or_else(|| message.strip_prefix("riskylink:")).and_then(super::page_input) {
                     if show == 0 || show != input.revealed.get() {
                         return;
                     }

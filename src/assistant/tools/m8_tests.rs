@@ -54,6 +54,20 @@ fn books_search_vcard_and_contact_patches_use_jscontact() {
 }
 
 #[test]
+fn replacing_a_contacts_lists_asks_even_in_automatic_mode() {
+    for (args, asks) in [
+        (json!({"id": "l1/a/c1", "emails": ["x@example.test"]}), true),
+        (json!({"id": "l1/a/c1", "phones": ["555-0100"]}), true),
+        (json!({"id": "l1/a/c1", "note": "Hello"}), false),
+    ] {
+        let s = store();
+        let (c, h) = context(&s, Actions::Auto, true);
+        call(&c, "update_contact", args);
+        assert_eq!(h.asked()[0].always, asks);
+    }
+}
+
+#[test]
 fn skipped_contact_actions_issue_no_set() {
     for mode in [Actions::Off, Actions::Ask, Actions::Auto] {
         let s = store();

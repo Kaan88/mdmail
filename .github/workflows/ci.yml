@@ -8,6 +8,9 @@ on:
     tags-ignore: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -23,7 +26,7 @@ jobs:
         os: [windows-latest, ubuntu-22.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -88,7 +91,7 @@ jobs:
         run: echo "sha=${GITHUB_SHA:0:8}" >> "$GITHUB_OUTPUT"
       - name: Upload the macOS DMG
         if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mdmail-macos-aarch64-dmg-${{ steps.test_build.outputs.sha }}
           path: target/ci-dist/mdmail-*-macos-aarch64.dmg
@@ -98,7 +101,7 @@ jobs:
           compression-level: 0
       - name: Upload the macOS app ZIP
         if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mdmail-macos-aarch64-app-zip-${{ steps.test_build.outputs.sha }}
           path: target/ci-dist/mdmail-*-macos-aarch64.zip
@@ -108,7 +111,7 @@ jobs:
           compression-level: 0
       - name: Upload the Linux AppImage
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mdmail-linux-x86_64-appimage-${{ steps.test_build.outputs.sha }}
           path: target/ci-dist/mdmail-*-linux-x86_64.AppImage

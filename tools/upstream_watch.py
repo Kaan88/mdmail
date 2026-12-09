@@ -11,7 +11,10 @@
                          in any state (a closed one means "seen"); found by a hidden marker
   report-live <dir>      report the run: <dir>/live-<version>/ and <dir>/bulwark/ hold status
                          (one known word), summary.md and failures.txt; PLAN_RESULT and
-                         GENERATE_RESULT are the results of the plan and bulwark-generate jobs.
+                         GENERATE_RESULT are the results of the plan and bulwark-generate jobs;
+                         LIVE_RESULT and BULWARK_RESULT those of the stalwart-live and bulwark
+                         jobs, and VERSIONS the planned Stalwart versions (JSON), so a leg that
+                         left no folder is reported too.
                          Opens an issue per failure, comments when the failure changes, and
                          comments and closes it once it passes
 
@@ -262,9 +265,32 @@ def report_live(folder):
 
     folders = result_folders(folder)
     builds = [d.name for _, _, status, d in folders if status == "build"]
+    missing = []
+    if plan_result == "success" and generate_result == "success":
+        # Every leg the plan asked for must have left a folder: a lost runner, a timeout before the
+        # upload or a failed download leaves none, and that is a failure, not a pass.
+        try:
+            versions = json.loads(os.environ.get("VERSIONS") or "[]")
+        except ValueError:
+            versions = []
+        if not isinstance(versions, list):
+            versions = []
+        seen = {d.name for _, _, _, d in folders}
+        legs = os.environ.get("LIVE_RESULT", "")[:20]
+        for v in versions:
+            name = f"live-{v}"
+            if isinstance(v, str) and LIVE_DIR.fullmatch(name) and name not in seen:
+                missing.append(name)
+                failed[f"Live tests fail against Stalwart {v}"] = (
+                    f"no result from this leg (stalwart-live ended with: {legs!r})", "", [])
+        if "bulwark" not in seen:
+            missing.append("bulwark")
+            failed[BULWARK_TITLE] = (
+                f"no result (the bulwark job ended with: {os.environ.get('BULWARK_RESULT', '')[:20]!r})",
+                "", [])
     if builds:
         failed[BUILD_TITLE] = ("build or setup failed in: " + ", ".join(builds), "", [])
-    elif folders:
+    elif folders and not missing:
         passed.add(BUILD_TITLE)
     for title, kind, status, d in folders:
         if status == "pass":

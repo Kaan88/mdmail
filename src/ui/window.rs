@@ -25,6 +25,7 @@ mod overlays;
 mod reading;
 mod page_scroll;
 mod scheduled;
+mod msgtemplate;
 mod body_ctx;
 mod searching;
 mod settings_view;
@@ -425,6 +426,7 @@ pub struct Shell {
     fm: folder_menu::FolderUi,
     /// The Reschedule picker of a scheduled send and its write (`window/scheduled.rs`).
     sched: scheduled::SchedUi,
+    tpl: Option<msgtemplate::TplUi>,
     /// The demo's outbox (nothing goes out).
     demo_out: composing::DemoOut,
     /// What the composer keeps between composers (suggestion sources, quitting, the Undo link).
@@ -632,6 +634,7 @@ impl Shell {
             undo_stack: Default::default(),
             fm: Default::default(),
             sched: Default::default(),
+            tpl: None,
             demo_out: composing::DemoOut::default(),
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
@@ -782,7 +785,7 @@ impl Shell {
     fn install_sender_identities(&mut self, cx: &mut Cx<'_, Msg>, client: &jmap::Client, ids: &[Value]) {
         crate::set_identities(client, ids);
         self.compose_identities_changed(ids);
-        if let Some(page) = self.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES)) { page.load(); }
+        if let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::ACCOUNT) { page.load(); }
         cx.request_redraw_all();
     }
 
@@ -1257,6 +1260,8 @@ impl Shell {
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         crate::smart_compose::forget_session();
+        self.sx.stale();
+        self.sx.panel = None;
         self.conn.reset();
         app::LINK_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ai.reset();
@@ -1368,7 +1373,14 @@ impl Shell {
 
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
-    fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) { self.sign_out_saying(cx, None); }
+
+    /// Sign out as the menu does (the saved login is forgotten) and open the sign-in form with the
+    /// server and user filled in, `why` added to its line. For a page that needs a password or
+    /// app-password sign-in while this session is a browser one.
+    pub(super) fn sign_in_again(&mut self, cx: &mut Cx<'_, Msg>, why: &str) { self.sign_out_saying(cx, Some(why.to_string())); }
+
+    fn sign_out_saying(&mut self, cx: &mut Cx<'_, Msg>, why: Option<String>) {
         if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }
         self.drop_settings_drafts();
@@ -1388,7 +1400,7 @@ impl Shell {
                         sh.signing_out = false;
                         match out {
                             Some(status) if sh.shared.lock().unwrap_or_else(|e| e.into_inner()).is_some() => sh.status = status.as_warning(),
-                            Some(status) => sh.sign_in_needed(cx, status),
+                            Some(status) => sh.sign_in_needed(cx, match why { Some(w) => format!("{status} {w}"), None => status }),
                             None => sh.status = "The sign-out did not apply: the session changed meanwhile.".as_warning(),
                         }
                         cx.request_redraw_all();
@@ -1444,7 +1456,7 @@ impl Shell {
             self.finish_account_transition();
             let res = match &a {
                 Attempt::Form { pass, .. } if pass == "demo" => Ok(()),
-                Attempt::Form { .. } => Err("Wrong username, password or 2FA code (the demo's password is \"demo\").".to_string()),
+                Attempt::Form { .. } => Err("Wrong username or password (the demo's password is \"demo\").".to_string()),
                 Attempt::Sso { .. } => Err("Single sign-on is not available in the demo.".to_string()),
             };
             let ok = res.is_ok();
@@ -1472,8 +1484,8 @@ impl Shell {
                 });
             };
             let (server, user, res) = match a {
-                Attempt::Form { server, user, pass, totp, remember } => {
-                    let r = app::sign_in_form(&server, &user, &pass, &totp, remember);
+                Attempt::Form { server, user, pass, remember } => {
+                    let r = app::sign_in_form(&server, &user, &pass, remember);
                     (server, user, r)
                 }
                 Attempt::Sso { server, user, remember } => { let note = move |m: &str| {
@@ -1571,6 +1583,10 @@ impl Shell {
         }
         // the rail's Admin: an admin key kept for this server and account
         self.admin_recheck();
+        // a key kept for another server or account hides Admin: say so once per session
+        if matches!(self.session, Session::Live { .. }) && !self.admin.key && crate::admin::status() == crate::admin::KeyStatus::OtherServer {
+            self.status = format!("Admin is hidden: the Stalwart admin key stored here was entered for a different server or account. Enter the key for this one in {}.", crate::settings::admin_key_place()).as_info();
+        }
         self.storage = None;
         self.storage_at = None;
         self.refresh_storage();
@@ -1620,11 +1636,12 @@ impl Shell {
     /// The folders were (re)loaded: the tree, the counts, the title.
     fn folders_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.show_head = crate::settings::Settings::load().bool(HEAD_KEY, false);
-        let rows = mail::folder_rows();
+        let rows = mail::sidebar_folder_rows();
         let inbox = rows.iter().find(|f| mail::mailbox_role(&f.id) == "inbox");
         let inbox_id = inbox.map(|f| f.id.clone());
         let inbox = inbox.map_or(0, |f| f.unread as i64);
         let tags = mail::tag_rows();
+        self.tree.set_favourites(mail::favourite_ids());
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
         // An aggregate folder can disappear after a settings change.
         if self.open.as_ref().is_some_and(|id| self.tree.folder(id).is_none()
@@ -1665,9 +1682,11 @@ impl Shell {
         // runs it again in the folder opened (the same folder, or an emptied search, still clears)
         let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
             && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
-        self.tree.select_folder(id);
+        // opened from its Favourites row: that row keeps the selection, the tree is not unfolded
+        let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
+        if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
-        self.reveal_selection(cx);
+        if !from_favourite { self.reveal_selection(cx); }
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
             let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
@@ -2984,6 +3003,7 @@ impl Shell {
             Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
             Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
+            Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
         }
         self.finish_tree_press(cx);
@@ -3043,6 +3063,10 @@ impl Shell {
                 return;
             }
             Pick::FileSelection(t, selection) => return self.files_selection_tool(cx, t, &selection),
+            Pick::FileIn(folder) => {
+                if let Some(folder) = folder { self.file_in_chosen(cx, &folder); }
+                return;
+            }
             Pick::Contact(i) => return self.contacts_menu_chose(cx, i),
             Pick::Centre(a) => return self.centre_act(cx, a),
             Pick::Folder(login, c) => return self.folder_cmd(cx, &login, c),
@@ -3242,7 +3266,7 @@ impl Shell {
             KeyName::F(2) => { self.tree_f2(cx); return; }
             KeyName::Enter | KeyName::Space => {
                 match self.tree.outline.selected().cloned() {
-                    Some(Key::Folder(id)) => self.open_folder(cx, &id),
+                    Some(Key::Folder(id) | Key::Favourite(id)) => self.open_folder(cx, &id),
                     Some(k @ (Key::Section(_) | Key::TagGroup(_))) => { self.tree.outline.toggle(&k); }
                     _ => {}
                 }
@@ -3255,7 +3279,8 @@ impl Shell {
             self.reveal_selection(cx);
             // moving the selection opens the folder, as Bulwark's sidebar does on a click
             if self.tree.outline.selected() != before.as_ref() {
-                if let Some(id) = self.tree.selected_folder().map(String::from) { self.open_folder(cx, &id); }
+                let id = match self.tree.outline.selected() { Some(Key::Folder(id) | Key::Favourite(id)) => Some(id.clone()), _ => None };
+                if let Some(id) = id { self.open_folder(cx, &id); }
             }
         }
     }
@@ -3294,6 +3319,8 @@ impl Shell {
             // Bulwark's j and k move the cursor, o opens (single keys: off with singleKeyShortcuts)
             KeyName::Char('j') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Down,
             KeyName::Char('k') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => Nav::Up,
+            // Bulwark's n: the next unread message below the current one opens
+            KeyName::Char('n') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => return self.next_unread(cx),
             KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) && self.list_only() => return self.open_full(cx),
             KeyName::Enter | KeyName::Space if self.list_only() => return self.open_full(cx),
             KeyName::Char('o') if mods == Mods::default() && settings::bool_pref("singleKeyShortcuts", true) => {
@@ -3317,6 +3344,25 @@ impl Shell {
             self.timers.arm(Timer::Open, cx.now());
             self.more_if_near_end(cx);
         }
+    }
+
+    /// `n`: the next unread message below the current one is selected and opened (Bulwark
+    /// onNextUnread); nothing happens when there is none.
+    fn next_unread(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(r) = self.mlist.next_unread() else {
+            self.status = "No more unread messages".as_info();
+            return cx.request_redraw_all();
+        };
+        let Some(id) = self.mlist.rows.get(r).map(|m| m.id.clone()) else { return };
+        // in check mode the ticks stay: only the cursor moves (as the arrows there)
+        if self.mlist.checks() {
+            self.mlist.sel.set_cursor(r);
+            self.mlist.reveal(r);
+            return cx.request_redraw_all();
+        }
+        self.mlist.select_id(&id);
+        self.open_message(cx, &id);
+        self.more_if_near_end(cx);
     }
 
     /// `x` / Space in the list: the cursor's row checked or unchecked (check mode).
@@ -3373,6 +3419,8 @@ impl Shell {
             match name {
                 KeyName::Char('j') => return self.step_message(cx, true),
                 KeyName::Char('k') => return self.step_message(cx, false),
+                // a conversation's own n (the next message) came first, in `conv_key`
+                KeyName::Char('n') => return self.next_unread(cx),
                 _ => {}
             }
         }
@@ -3401,11 +3449,6 @@ impl Shell {
             Part::Field(f) => { self.focus.focus(Fid::Sign(Part::Field(f))); }
             Part::ShowPassword => self.signin.toggle_password(),
             Part::Remember => self.signin.remember = !self.signin.remember,
-            Part::CodeLink => {
-                self.signin.show_code = !self.signin.show_code;
-                let to = if self.signin.show_code { Part::Field(signin::Field::Code) } else { Part::Field(signin::Field::Password) };
-                self.focus.focus(Fid::Sign(to));
-            }
             Part::SignIn => self.submit_signin(cx, signin::Method::Password),
             Part::Sso => self.submit_signin(cx, signin::Method::Sso),
         }
@@ -3475,11 +3518,11 @@ impl Shell {
     }
 
     fn modal_beside_ask(&self) -> bool {
-        self.ov.modal() || self.admin_modal() || self.sched_modal()
+        self.ov.modal() || self.admin_modal() || self.sched_modal() || self.tpl_modal()
             || self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner) == Some(winmenu::PickerOwner::Other)
     }
 
-    fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() || self.sched_modal() }
+    fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() || self.sched_modal() || self.tpl_modal() }
 
     /// The composer's send warnings dialog is up: it takes every key and press first
     /// (`warn_event`), and the title row's search, the menus, the list, the reader, the sidebar
@@ -4061,7 +4104,7 @@ impl Shell {
                     "close": rect(self.reader.part_rect(rp::Part::BannerClose(i as u8))),
                 })
             }).collect::<Vec<_>>(),
-            "signin": self.signed_out().then(|| json!({"busy": self.signin.busy, "status": self.signin.status, "error": self.signin.error, "code": self.signin.show_code})),
+            "signin": self.signed_out().then(|| json!({"busy": self.signin.busy, "status": self.signin.status, "error": self.signin.error })),
         });
         if let (Some(a), Value::Object(b)) = (v.as_object_mut(), more) { a.extend(b); }
         v
@@ -4114,7 +4157,7 @@ impl Shell {
                 if fld == signin::Field::Password { v.push(signin::Part::ShowPassword); }
             }
             if self.signin.retry { v.insert(0, signin::Part::Retry); }
-            v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }, signin::Part::CodeLink]);
+            v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }]);
             if self.signin.manage_accounts && !self.signin.busy { v.push(signin::Part::Manage); }
             v
         } else { Vec::new() };
@@ -4414,7 +4457,9 @@ impl Shell {
             let Some(row) = visible.get(i) else { continue };
             let Some(r) = self.tree.outline.rect(area, m.row_pitch, self.tree_scroll, i) else { continue };
             let b = row_box(r, &m);
-            let selected = self.tree.outline.selected() == Some(&row.id);
+            // a favourite's row is lit with its folder's
+            let selected = self.tree.outline.selected() == Some(&row.id)
+                || matches!(&row.id, Key::Favourite(id) if self.open.as_deref() == Some(id.as_str()) && self.searching.is_none());
             let hot = self.hover == Some(Target::TreeRow(i));
             let rk = kit::key(("tree-row", format!("{:?}", row.id)));
             if matches!(row.id, Key::Section(_)) {
@@ -4466,7 +4511,7 @@ impl Shell {
                     p.rbox(Rect::new(icon_cx - 4.0, b.cy() - 4.0, 8.0, 8.0), tk::RADIUS_SM, c);
                     p.text(Face::Ui, m.text, text_x, b.cy() - 1.0, &self.tree.label(&row.id), pal.text, b.right() - text_x - 6.0);
                 }
-                Key::Folder(fid) => {
+                Key::Folder(fid) | Key::Favourite(fid) => {
                     let folder = self.tree.folder(fid).cloned().unwrap_or_default();
                     // muted, the selected row's in the text colour (the kit's .row > .ic, .row.on > .ic)
                     p.icon(folder_icon(&folder.icon), m.icon, icon_cx, b.cy(), if folder.muted { pal.faint } else if selected { pal.text } else { pal.muted });
@@ -4553,7 +4598,7 @@ impl Shell {
                     let inbox = mail::mailbox_role(id) == "inbox";
                     self.small_badge(p, r, self.tree.unread(k), inbox, true);
                 }
-                Key::Section(_) => {}
+                Key::Section(_) | Key::Favourite(_) => {}
                 Key::TagGroup(_) => {}
             }
         }
@@ -4650,6 +4695,9 @@ impl Shell {
                 idle: self.reader_idle(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
+            // the Archive button is Move to Inbox in Archive and Restore in Trash
+            let open_ids: Vec<String> = self.command_reader_id().map(String::from).into_iter().collect();
+            rp::set_archive_as(self.archive_slot(&open_ids, self.open.as_deref().unwrap_or_default()).map(|(_, label)| label));
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
@@ -4945,7 +4993,7 @@ impl App for Shell {
             crate::settings_sync::init(&prefs.prefs, Box::new(|| {
                 post::hop(|shell, cx| {
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::SYNC | crate::settings::page::BACKUP)) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::BACKUP | crate::settings::page::TROUBLESHOOTING | crate::settings::page::ABOUT)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));
@@ -4957,7 +5005,7 @@ impl App for Shell {
                     }
                     shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::SYNC || page.tab_id() == crate::settings::page::AI) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || page.tab_id() == crate::settings::page::AI) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));
@@ -5127,7 +5175,7 @@ impl App for Shell {
         if self.writing_event(cx, &event) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
-        if self.sched_event(cx, &event) { self.after(cx); return; }
+        if self.sched_event(cx, &event) || self.tpl_event(cx, &event) { self.after(cx); return; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
         if self.files_overlay_event(cx, &event) { self.after(cx); return; }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
@@ -5861,6 +5909,7 @@ impl App for Shell {
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_sched(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
+        self.draw_tpl(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
         if self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
         self.draw_text_menus(p, w, h);
         let faded_popup = self.motion_end(cx, p, &f);

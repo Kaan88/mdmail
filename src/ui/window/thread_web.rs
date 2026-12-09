@@ -50,7 +50,7 @@ impl CardPreview {
 
 fn card_input_current(event: &WebEvent, input_show: u64, live_show: Option<u64>) -> bool {
     let show = match event {
-        WebEvent::Link(_) | WebEvent::Key { .. } => input_show,
+        WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::Key { .. } => input_show,
         WebEvent::Body(hit) => hit.seq,
         _ => return true,
     };
@@ -553,7 +553,7 @@ impl Shell {
         }).collect();
         if !copies.is_empty() {
             nodes.push(mdshared_ui::submenu::MarkedNode::submenu(
-                Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep(), copies,
+                Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep(), copies,
             ));
         }
         self.set_menu_targets(vec![id], false);
@@ -952,7 +952,7 @@ impl Shell {
         if self.page_event_in_switch(cx, &ev) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
-        if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..)) {
+        if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..)) {
             let owner = self.rx.cards.webs.iter().find(|w| w.tag == tag).and_then(|w| w.owner.as_ref());
             if self.rx.covered || self.popups().any() || owner.is_none_or(|id| {
                 self.body_page_slot(&crate::ui::body_menu::BodyPage::Card(id.clone())).is_none()
@@ -988,6 +988,7 @@ impl Shell {
             }
             // a card page's link follows that message's own state (reported as phishing: off)
             WebEvent::Link(url) => { let off = w.web.links_off(); self.follow_link_with(cx, &url, off); }
+            WebEvent::RiskyLink(url, text) => { let off = w.web.links_off(); self.follow_checked_link(cx, &url, &text, off); }
             // a right-click in the card's page: the body's menu for that card's message
             WebEvent::Body(hit) => {
                 if let Some(id) = w.owner.clone() { self.body_hit(cx, crate::ui::body_menu::BodyPage::Card(id), hit); }

@@ -13,7 +13,7 @@ signs in with OAuth (mdmail requests `security` + `settings`, never `full`) or w
 
 | # | Kind | Rank | Size | Item |
 |---|------|------|------|------|
-| H1 | FIX | High | S | Recover deleted items lists events/contacts/files/scripts as "(no subject)" mail rows, and only the **oldest** 500 |
+| H1 | FIX | High | S | Recover deleted items lists events/contacts/files/scripts as "(no subject)" mail rows, and draws only the newest 300 (`take(300)`) |
 | H2 | FIX | High | S | Under OAuth, `x:ArchivedItem` is refused (no OAuth scope grants it); the page shows a bare "no permission" |
 | H3 | FIX | High | S–M | Any write to the server's managed script (WebUI rules, Outlook/EWS rules, junk lists, S5) activates `managed` and silently switches mdmail's filter script off, and vice versa |
 | H4 | CHANGE | High | S | send-guard premise is false since v1.2.0: `EmailSubmission/set` checks `ifInState` and returns `stateMismatch`; the live test asserts the opposite and the comments/PLAN are wrong |
@@ -153,7 +153,7 @@ signs in with OAuth (mdmail requests `security` + `settings`, never `full`) or w
   (`scope.rs@v1.2.4:514-518`).
 - It isn't Enterprise-gated (not in `assert_enterprise_object`, `registry/mod.rs@v1.2.4:24-31`; CHANGELOG 1.1.1).
 - Stale in mdmail:
-  - `src/masked.rs:7-8` ("Stalwart Community among them, have none").
+  - `src/masked.rs:7-8` and two other comments ("Stalwart Community among them, have none"): reworded 2026-12-09 (comments only).
   - The Enterprise-message branch in `MErr::unavailable` (`src/masked.rs:44-47`) is now dead.
 - Create also accepts `emailPrefix` (1–64 `[a-z0-9_]`, not starting with `_`), `emailDomain` (one of the account's domains), `url` and `expiresAt`
   (`stalwart/crates/jmap/src/registry/mapping/masked_email.rs@v1.2.4:55-131`; `structs.rs@v1.2.4:4454-4470`). mdmail sends only
@@ -205,12 +205,12 @@ signs in with OAuth (mdmail requests `security` + `settings`, never `full`) or w
 ## 3. High and Medium items in detail
 
 **H1 (FIX, High, S): Recover deleted items mislabels and truncates.**
-- `src/server_settings.rs:730` queries `limit 500` with the default sort (id ascending, oldest first), then sorts by `archivedAt` on the client (`:742`).
-  Past 500 archived items, the newest deletions, which are the ones a user wants back, aren't shown.
+- `src/server_settings.rs:730` queries `limit 500` with the default sort (id descending, so the newest 500; ids are time-ordered), then sorts by `archivedAt` on the client (`:742`).
+  The cut is `take(300)` where the rows are drawn (`:904`): past 300 archived items, the older deletions aren't shown. (An earlier version of this note said the query returned the oldest 500; the external review of 2026-12-09 corrected that.)
 - Since 1.2.3 the list also holds `CalendarEvent`, `ContactCard`, `FileNode` and `SieveScript` items. They render as "(no subject)" with an empty sender (`src/server_settings.rs:904-909`).
 - The empty-state text says "messages" (`:902`).
 - Fix:
-  - Query `sort:[{property:"id",isAscending:false}]` and page, or keep 500 newest.
+  - Page the list, or raise the `take(300)` cut. A sort on the query changes nothing.
   - Render per `@type` (title/name/startTime), group or filter by type, and say what restoring each does.
   - This **is** S3. Restore itself already works for every type (`requestRestore`, `:1430`).
 

@@ -50,7 +50,7 @@ const PAD: f32 = 16.0;
 
 /// A toolbar button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Tool { Upload, EmptyTrash, New, NewFolder, NewFile, Download, Zip, Rename, Move, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize }
+pub enum Tool { Upload, EmptyTrash, New, NewFolder, NewFile, Download, Zip, Rename, Move, Cut, Copy, Paste, Duplicate, Delete, Trash, Restore, Refresh, Attach, Cancel, Open, Star, More, ToolbarMore, SelectionMore, Sort, SortName, SortModified, SortSize }
 
 impl Tool {
     pub fn label(self) -> &'static str {
@@ -64,6 +64,10 @@ impl Tool {
             Tool::Download => "Download",
             Tool::Rename => "Rename",
             Tool::Move => "Move",
+            Tool::Cut => "Cut",
+            Tool::Copy => "Copy",
+            Tool::Paste => "Paste",
+            Tool::Duplicate => "Duplicate",
             Tool::Delete => "Delete",
             Tool::Trash => "Trash",
             Tool::Restore => "Restore",
@@ -80,7 +84,7 @@ impl Tool {
         }
     }
     pub fn parse(s: &str) -> Option<Tool> {
-        [Tool::Upload, Tool::EmptyTrash, Tool::New, Tool::NewFolder, Tool::NewFile, Tool::Download, Tool::Zip, Tool::Rename, Tool::Move, Tool::Delete, Tool::Trash, Tool::Restore, Tool::Refresh, Tool::Attach, Tool::Cancel, Tool::Open, Tool::Star, Tool::More, Tool::Sort, Tool::SortName, Tool::SortModified, Tool::SortSize]
+        [Tool::Upload, Tool::EmptyTrash, Tool::New, Tool::NewFolder, Tool::NewFile, Tool::Download, Tool::Zip, Tool::Rename, Tool::Move, Tool::Cut, Tool::Copy, Tool::Paste, Tool::Duplicate, Tool::Delete, Tool::Trash, Tool::Restore, Tool::Refresh, Tool::Attach, Tool::Cancel, Tool::Open, Tool::Star, Tool::More, Tool::Sort, Tool::SortName, Tool::SortModified, Tool::SortSize]
             .into_iter().find(|t| t.label().eq_ignore_ascii_case(s) || format!("{t:?}").eq_ignore_ascii_case(s))
     }
 }
@@ -116,6 +120,10 @@ pub enum Act {
     Cancel,
     /// A line for the status.
     Say(String),
+    /// Paste what Cut or Copy took into the folder on screen (`files::paste_op`).
+    Paste,
+    /// Copy a file next to itself as "name (copy).ext" (`files::duplicate_op`).
+    Duplicate(String),
     /// A menu of tools under a rect (the details' More, the sort button, a right click).
     Menu(Rect, Vec<MenuEntry>),
     SelectionMenu(Rect, Vec<MenuEntry>, MenuSelection),
@@ -484,6 +492,15 @@ impl Page {
             (Tool::Download, Some((k, _, false))) => Act::Download(k),
             (Tool::Download | Tool::Zip, _) if !keys.is_empty() => Act::Zip(keys),
             (Tool::Rename, Some((k, name, _))) => { self.start_edit(Some(k), false, &name); Act::Redraw }
+            // Bulwark 1.22.2 file-browser: Cut, Copy and Paste (Mod+X, C, V), Duplicate on a file
+            (Tool::Cut | Tool::Copy, _) if !keys.is_empty() && !self.in_trash() => {
+                let keys = files::top_level_selection(&keys);
+                files::set_clipboard_keys(keys, t == Tool::Cut);
+                Act::Redraw
+            }
+            (Tool::Paste, _) if files::has_clipboard() && !self.in_trash() && !self.in_list() => Act::Paste,
+            (Tool::Paste, _) if files::has_clipboard() => Act::Say("Open a folder to paste into.".into()),
+            (Tool::Duplicate, Some((k, _, false))) if !self.in_trash() => Act::Duplicate(k),
             (Tool::Move, _) if !keys.is_empty() && !self.in_trash() => {
                 let keys = files::top_level_selection(&keys);
                 let targets = files::common_move_targets(&keys);
@@ -516,6 +533,8 @@ impl Page {
             if !self.in_trash() {
                 items.push(MenuEntry::new(Tool::Zip, "Download ZIP"));
                 items.push(MenuEntry::new(Tool::Move, "Move to…"));
+                items.push(MenuEntry::new(Tool::Cut, "Cut"));
+                items.push(MenuEntry::new(Tool::Copy, "Copy"));
             }
             items.push(MenuEntry { danger: true, ..MenuEntry::new(Tool::Delete, if self.in_trash() { "Delete for good" } else { "Delete" }) });
             return items;
@@ -531,7 +550,10 @@ impl Page {
         if !r.folder { v.push(MenuEntry::new(Tool::Download, "Download")); }
         v.push(MenuEntry::new(Tool::Zip, "Download ZIP"));
         v.push(MenuEntry { sep: true, ..MenuEntry::new(Tool::Rename, "Rename") });
+        if !r.folder { v.push(MenuEntry::new(Tool::Duplicate, "Duplicate")); }
         v.push(MenuEntry::new(Tool::Move, "Move to\u{2026}"));
+        v.push(MenuEntry::new(Tool::Cut, "Cut"));
+        v.push(MenuEntry::new(Tool::Copy, "Copy"));
         v.push(MenuEntry::new(Tool::Star, if files::is_starred(&r.id) { "Unstar" } else { "Star" }));
         v.push(MenuEntry { danger: true, sep: true, ..MenuEntry::new(Tool::Delete, "Delete") });
         v
@@ -832,6 +854,9 @@ impl Page {
         self.ctx = None;
         match self.hit(x, y) {
             Some(Hit::Row(i) | Hit::Check(i)) => self.row_context(i, Rect::new(x, y, 0.0, 0.0)),
+            // the folder's empty space: Paste, while Cut or Copy holds something (Bulwark)
+            _ if self.list_area.contains(x, y) && files::has_clipboard() && !self.in_trash() && !self.in_list() =>
+                Act::Menu(Rect::new(x, y, 0.0, 0.0), vec![MenuEntry::new(Tool::Paste, "Paste")]),
             _ => Act::None,
         }
     }
@@ -906,6 +931,10 @@ impl Page {
                 KeyName::Escape => { self.edit = None; return Act::Redraw; }
                 _ => return match e.field.key_pass(name, mods, typed) { field::Outcome::Unused => Act::None, _ => Act::Redraw },
             }
+        }
+        if !self.pick && mods.ctrl && !mods.shift && !mods.alt {
+            let t = match name { KeyName::Char('c' | 'C') => Some(Tool::Copy), KeyName::Char('x' | 'X') => Some(Tool::Cut), KeyName::Char('v' | 'V') => Some(Tool::Paste), _ => None };
+            if let Some(t) = t { return self.tool(t); }
         }
         if !self.pick && mods.ctrl && matches!(name, KeyName::Char('a' | 'A')) {
             self.selected_keys = self.rows.iter().map(|r| r.id.clone()).collect();
@@ -2177,6 +2206,39 @@ mod tests {
     }
 
     #[test]
+    fn cut_copy_paste_and_duplicate_follow_bulwark() {
+        load();
+        let mut p = Page::new(false);
+        p.refresh();
+        assert!(matches!(p.tool(Tool::Paste), Act::None), "nothing to paste yet");
+        let file = p.rows.iter().position(|r| !r.folder).expect("a file");
+        p.select(file, Mods::default(), false);
+        let k = p.rows[file].id.clone();
+        assert!(matches!(p.tool(Tool::Duplicate), Act::Duplicate(ref d) if *d == k));
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        assert!(matches!(p.key(&KeyName::Char('c'), ctrl, Some("c")), Act::Redraw));
+        assert!(files::has_clipboard());
+        assert!(matches!(p.key(&KeyName::Char('v'), ctrl, Some("v")), Act::Paste));
+        // a folder is not duplicated (Bulwark offers Duplicate on files only)
+        if let Some(dir) = p.rows.iter().position(|r| r.folder) {
+            p.select(dir, Mods::default(), false);
+            assert!(!p.row_menu().iter().any(|e| e.tool == Tool::Duplicate));
+            assert!(matches!(p.tool(Tool::Duplicate), Act::None));
+        }
+        // Paste in the folder's empty space
+        p.selected_keys.clear();
+        files::set_clipboard_keys(vec![k], true);
+        let mut bmp = mdshared_text::Bitmap::new(900, 600);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        p.draw(&mut painter, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 200.0, 600.0), Rect::new(200.0, 0.0, 700.0, 600.0), &Metrics::DEFAULT, false);
+        let a = p.list_area;
+        let Act::Menu(_, items) = p.context(a.x + 4.0, a.bottom() - 2.0) else { panic!("no menu in the empty space") };
+        assert_eq!(items.iter().map(|i| i.tool).collect::<Vec<_>>(), [Tool::Paste]);
+        files::set_clipboard_keys(vec![], false);
+    }
+
+    #[test]
     fn the_row_menu_and_the_type_words() {
         load();
         let mut p = Page::new(false);
@@ -2184,7 +2246,7 @@ mod tests {
         assert!(p.row_menu().is_empty());
         p.select(1, Mods::default(), false);
         let tools: Vec<Tool> = p.row_menu().iter().map(|e| e.tool).collect();
-        assert_eq!(tools, [Tool::Open, Tool::Download, Tool::Zip, Tool::Rename, Tool::Move, Tool::Star, Tool::Delete]);
+        assert_eq!(tools, [Tool::Open, Tool::Download, Tool::Zip, Tool::Rename, Tool::Duplicate, Tool::Move, Tool::Cut, Tool::Copy, Tool::Star, Tool::Delete]);
         assert_eq!(type_label("a.JPG", false, false), "JPEG image");
         assert_eq!(type_label("a.pdf", false, true), "PDF document");
         assert_eq!(type_label("x", true, false), "Folder");

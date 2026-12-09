@@ -69,12 +69,11 @@ pub fn initials(s: &str) -> String {
 // ---------------- sign-in ----------------
 
 /// A sign-in from the form (blocking: run it off the UI thread). Returns the connection and what
-/// to remember of it; a 2FA code is single-use, so only the password itself can be remembered, and
-/// a saved sign-in whose password was cleared gets back one that worked on its own.
-pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
+/// to remember of it; a saved sign-in whose password was cleared gets back one that worked on its own.
+pub fn sign_in_form(server: &str, user: &str, pass: &str, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
     restore::check_login(server, user)?;
-    let client = jmap::Client::connect(server, user, pass, totp)?;
-    let entry = security::form_sign_in_entry(server, user, pass, totp, remember);
+    let client = jmap::Client::connect(server, user, pass)?;
+    let entry = security::form_sign_in_entry(server, user, pass, remember);
     Ok((client, entry))
 }
 
@@ -674,12 +673,30 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             let at = rows.iter().position(|r| r.label == "Mail server").unwrap_or(rows.len());
             rows.splice(at..at, meters);
             rows.extend(rest);
-        } else if matches!(tab, "composing" | "addresses") { rows.splice(0..0, extra); }
+        } else if tab == "composing" || tab == "addresses" {
+            // addresses: the identities stand above Sub-addressing, at the part's top
+            let mut at = 0;
+            if tab == "composing" {
+                // the server's template manager has its own heading and stands where the
+                // schema's empty one was (between Signatures and Proofreading)
+                if let Some(i) = rows.iter().position(|r| r.kind == "section" && r.label == "Email templates") {
+                    rows.remove(i);
+                    at = i;
+                }
+            }
+            rows.splice(at..at, extra);
+        }
         else if tab == "organize" {
             // the server describes the folders; the tags are mdmail's own rows (Bulwark's Email
             // tags section, which holds Show tags as a tree) and stand at the page's top, where
             // they are found above a long folder list
             let mut keep = own_rows(tab, rows);
+            // Hide unsubscribed folders stands under the server's Your folders heading (Bulwark folder-settings)
+            let mut extra = extra;
+            if let (Some(t), Some(at)) = (keep.iter().position(|r| r.key == crate::folders::KEY_HIDE_UNSUBSCRIBED),
+                                          extra.iter().position(|r| r.kind == "section" && r.label == "Your folders")) {
+                extra.insert(at + 1, keep.remove(t));
+            }
             keep.extend(extra);
             rows = keep;
         }
@@ -712,7 +729,7 @@ pub fn with_offline_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> V
 fn own_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
     if tab == "addresses" { return rows; }
     if tab != "organize" { return vec![]; }
-    rows.into_iter().filter(|r| r.key == "nestedTags" || (r.kind == "section" && r.label == "Email tags")).collect()
+    rows.into_iter().filter(|r| r.key == "nestedTags" || r.key == crate::folders::KEY_HIDE_UNSUBSCRIBED || (r.kind == "section" && r.label == "Email tags")).collect()
 }
 
 /// Load a server-backed settings page for the signed-in account (blocking); then rebuild it with
@@ -754,7 +771,8 @@ mod tests {
 
         let complete = r#"{"apiUrl":"/api","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"},"username":"mail"}"#;
         for (status, body, expected_error) in [
-            ("401 Unauthorized", "{}", Some("Wrong username, password or 2FA code")),
+            ("401 Unauthorized", "{}", Some(jmap::PASSWORD_REJECTED)),
+            ("402 Payment Required", "{}", Some(jmap::MFA_REQUIRED)),
             ("200 OK", r#"{"apiUrl":"/api","username":"mail"}"#, Some("Account has no mail capability")),
             ("200 OK", r#"{"apiUrl":"","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"}}"#, Some("The server's API address is not valid.")),
             ("200 OK", complete, None),
@@ -769,7 +787,7 @@ mod tests {
                 assert!(request.take_while(|l| !l.is_empty()).any(|l| l.eq_ignore_ascii_case("authorization: Basic bWFpbDpmaXh0dXJl")));
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             });
-            let result = sign_in_form(&base, "mail", "fixture", "", true);
+            let result = sign_in_form(&base, "mail", "fixture", true);
             server.join().unwrap();
             match (result, expected_error) {
                 (Err(actual), Some(expected)) => assert_eq!(actual, expected),

@@ -25,7 +25,8 @@ pub struct Dest { pub place: Place, pub mailbox: String }
 /// How a message gets from `src` to `dst`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// Already in that account: nothing to copy.
+    /// Already in that account: the message is put in the folder too (Bulwark copyToFolder,
+    /// addEmailToMailbox: one message in two folders, no second copy).
     Same,
     /// One login reaches both accounts: Email/copy.
     Server,
@@ -49,16 +50,11 @@ pub struct Group { pub from: Place, pub route: Route, pub ids: Vec<String> }
 #[derive(Debug, PartialEq, Default)]
 pub struct Plan { pub groups: Vec<Group>, pub skipped: Vec<(String, String)> }
 
-/// Group `items` (server id, place) by source place; those already in the destination account
-/// are skipped with a reason (Bulwark: "The messages are already in that account").
+/// Group `items` (server id, place) by source place.
 pub fn plan(items: &[(String, Place)], dest: &Place) -> Plan {
     let mut p = Plan::default();
     for (id, place) in items {
         let r = route(place, dest);
-        if r == Route::Same {
-            p.skipped.push((id.clone(), "The message is already in that account".to_string()));
-            continue;
-        }
         match p.groups.iter_mut().find(|g| g.from == *place) {
             Some(g) => g.ids.push(id.clone()),
             None => p.groups.push(Group { from: place.clone(), route: r, ids: vec![id.clone()] }),
@@ -70,6 +66,11 @@ pub fn plan(items: &[(String, Place)], dest: &Place) -> Plan {
 /// The Email/get that reads what a copy carries over.
 pub fn read_request(account: &str, id: &str) -> Value {
     json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["keywords", "blobId", "receivedAt"]}, "0"]])
+}
+
+/// Put message `id` in `mailbox` of its own account as well (Bulwark addEmailToMailbox).
+pub fn add_request(account: &str, mailbox: &str, id: &str) -> Value {
+    json!([["Email/set", {"accountId": account, "update": { id: { crate::jmap::mailbox_path(mailbox): true } }}, "0"]])
 }
 
 /// Email/copy of one message into `mailbox` of another account of the same login. `keywords` is
@@ -141,7 +142,14 @@ impl Side for Client {
 /// Copy one message; returns the new message's id. Nothing is removed from the source unless
 /// `keep_original` is off, and then only once the copy exists.
 pub fn copy_one(src: &dyn Side, dst: &dyn Side, route: Route, from: &Place, to: &Dest, id: &str, keep_original: bool) -> Result<String, String> {
-    if route == Route::Same { return Err("The message is already in that account".into()); }
+    if route == Route::Same {
+        let r = src.call(add_request(&from.account, &to.mailbox, id))?;
+        let body = r.first().map(|x| &x[1]).ok_or("The server sent no answer.")?;
+        if r[0][0] == "error" { return Err(err_text(body, "The server refused the copy.")); }
+        if let Some(e) = body["notUpdated"].get(id) { return Err(err_text(e, "The server could not put the message in that folder.")); }
+        if body["updated"].get(id).is_none() { return Err("The server did not confirm the copy.".into()); }
+        return Ok(id.to_string());
+    }
     let r = src.call(read_request(&from.account, id))?;
     let m = r.first().map(|x| &x[1]["list"][0]).filter(|m| m.is_object()).ok_or("The message is gone.")?;
     src.observed_message(from, id, m);
@@ -321,17 +329,33 @@ mod tests {
     }
 
     #[test]
-    fn plan_groups_by_source_and_skips_messages_already_there() {
+    fn plan_groups_by_source_and_files_messages_already_there_in_the_folder() {
         let items = vec![
             ("1".to_string(), place("a@x", "A")), ("2".to_string(), place("b@y", "B")),
             ("3".to_string(), place("a@x", "A")), ("4".to_string(), place("b@y", "B2")),
         ];
         let p = plan(&items, &place("b@y", "B"));
-        assert_eq!(p.skipped.len(), 1);
-        assert_eq!(p.skipped[0].0, "2");
-        assert_eq!(p.groups.len(), 2);
+        assert!(p.skipped.is_empty());
+        assert_eq!(p.groups.len(), 3);
         assert_eq!((p.groups[0].route, p.groups[0].ids.clone()), (Route::Blob, vec!["1".to_string(), "3".to_string()]));
-        assert_eq!((p.groups[1].route, p.groups[1].ids.clone()), (Route::Server, vec!["4".to_string()]));
+        assert_eq!((p.groups[1].route, p.groups[1].ids.clone()), (Route::Same, vec!["2".to_string()]));
+        assert_eq!((p.groups[2].route, p.groups[2].ids.clone()), (Route::Server, vec!["4".to_string()]));
+    }
+
+    /// Copy to a folder of the message's own account (Bulwark 1.22.2 "Copy to", own account
+    /// first): the message is added to the folder, nothing is downloaded or created.
+    #[test]
+    fn same_account_copy_adds_the_folder() {
+        let (s, d) = (Fake::new(), Fake::new());
+        let to = Dest { place: place("a@x", "A"), mailbox: "m/2".into() };
+        assert_eq!(add_request("A", "m/2", "e1"), json!([["Email/set", {"accountId": "A", "update": {"e1": {"mailboxIds/m~12": true}}}, "0"]]));
+        let id = copy_one(&s, &d, Route::Same, &place("a@x", "A"), &to, "e1", true).unwrap();
+        assert_eq!(id, "e1");
+        assert_eq!(*s.log.borrow(), vec!["Email/set A"]);
+        assert!(d.log.borrow().is_empty());
+        let mut refused = Fake::new();
+        refused.fail_add = true;
+        assert!(copy_one(&refused, &d, Route::Same, &place("a@x", "A"), &to, "e1", true).unwrap_err().contains("forbidden"));
     }
 
     #[test]
@@ -363,8 +387,8 @@ mod tests {
     }
 
     /// A fake server: logs every call and answers by method.
-    struct Fake { log: RefCell<Vec<String>>, fail_copy: bool, fail_destroy: bool, gone: Vec<String> }
-    impl Fake { fn new() -> Fake { Fake { log: RefCell::new(vec![]), fail_copy: false, fail_destroy: false, gone: vec![] } } }
+    struct Fake { log: RefCell<Vec<String>>, fail_copy: bool, fail_destroy: bool, fail_add: bool, gone: Vec<String> }
+    impl Fake { fn new() -> Fake { Fake { log: RefCell::new(vec![]), fail_copy: false, fail_destroy: false, fail_add: false, gone: vec![] } } }
     impl Side for Fake {
         fn call(&self, calls: Value) -> Result<Vec<Value>, String> {
             let (m, a) = (calls[0][0].as_str().unwrap().to_string(), &calls[0][1]);
@@ -377,6 +401,8 @@ mod tests {
                 }
                 "Email/copy" | "Email/import" if self.fail_copy => json!([m, {"notCreated": {"c": {"type": "overQuota"}}}, "0"]),
                 "Email/copy" | "Email/import" => json!([m, {"created": {"c": {"id": "new"}}}, "0"]),
+                "Email/set" if a["update"].is_object() && self.fail_add => json!([m, {"notUpdated": {"e1": {"type": "forbidden"}}}, "0"]),
+                "Email/set" if a["update"].is_object() => json!([m, {"updated": {"e1": null}}, "0"]),
                 "Email/set" if self.fail_destroy => json!([m, {"notDestroyed": {"x": {}}}, "0"]),
                 _ => json!([m, {"destroyed": a["destroy"].clone()}, "0"]),
             }])
@@ -449,16 +475,15 @@ mod tests {
         let mut s = Fake::new();
         s.gone = vec!["e2".into()];
         let d = Fake::new();
-        let items = vec![("e1".to_string(), place("a@x", "A")), ("e2".to_string(), place("a@x", "A")), ("e3".to_string(), place("c@z", "C")), ("e4".to_string(), place("b@y", "B"))];
+        let items = vec![("e1".to_string(), place("a@x", "A")), ("e2".to_string(), place("a@x", "A")), ("e3".to_string(), place("c@z", "C"))];
         let p = plan(&items, &dest().place);
         let side = |l: &str| -> Option<&dyn Side> { if l == "a@x" { Some(&s) } else { None } };
         let rep = run(&p, &dest(), &d, &side, true);
         assert_eq!(rep.copied, vec!["e1".to_string()]);
-        assert_eq!(rep.failed.len(), 3);
+        assert_eq!(rep.failed.len(), 2);
         assert!(rep.failed.iter().any(|f| f.0 == "e2" && f.1 == "The message is gone."));
         assert!(rep.failed.iter().any(|f| f.0 == "e3" && f.1.contains("not connected")));
-        assert!(rep.failed.iter().any(|f| f.0 == "e4" && f.1.contains("already")));
-        assert_eq!(summary(&rep, true), "1 of 4 messages copied; 3 failed, first error: The message is already in that account");
+        assert_eq!(summary(&rep, true), "1 of 3 messages copied; 2 failed, first error: The message is gone.");
     }
 
     #[test]

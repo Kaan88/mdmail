@@ -122,12 +122,11 @@ fn combine_policy(a: Option<bool>, b: Option<bool>) -> Option<bool> {
 enum LinkDecision { Open, Confirm, Flagged, Unavailable }
 
 impl LinkSources {
-    fn disposition(&self, href: &str, check_failed: bool, confirmed: bool) -> LinkDecision {
+    fn disposition(&self, _href: &str, check_failed: bool, confirmed: bool) -> LinkDecision {
         if self.blocked() { return LinkDecision::Flagged; }
         if check_failed { return LinkDecision::Unavailable; }
-        if !confirmed && self.urls.contains(&tools::mail_observer::url_key(href)) {
-            return LinkDecision::Confirm;
-        }
+        // A URL the model wrote can carry looked-up data in its query, so none opens on one click.
+        if !confirmed { return LinkDecision::Confirm; }
         LinkDecision::Open
     }
     fn track(&mut self, identity: MessageId) {

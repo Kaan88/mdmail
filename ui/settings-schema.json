@@ -674,12 +674,6 @@
      "default": "full"
     },
     {
-     "kind": "info",
-     "label": "Density and toolbar labels",
-     "desc": "How close together list rows are, and whether toolbar buttons show their names, is set on the Appearance page.",
-     "key": ""
-    },
-    {
      "kind": "section",
      "label": "Colour and contrast",
      "desc": ""
@@ -690,18 +684,6 @@
      "desc": "Underlines links in the app and in messages, so they don't depend on colour.",
      "key": "underlineLinks",
      "default": false
-    },
-    {
-     "kind": "info",
-     "label": "Theme and colour mode",
-     "desc": "Light, dark and the themes are on the Appearance page.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Light background for messages",
-     "desc": "Showing messages on a light background in dark mode is set on the Reading page.",
-     "key": ""
     },
     {
      "kind": "section",
@@ -758,18 +740,6 @@
      "desc": "Shows a button on each row that opens the message's actions, so you don't need to hover or right-click.",
      "key": "showRowActionButton",
      "default": false
-    },
-    {
-     "kind": "info",
-     "label": "Hover and swipe actions",
-     "desc": "Which actions appear on message rows.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Event previews in the calendar",
-     "desc": "Whether pointing at an event shows its details is set on the Calendar page.",
-     "key": ""
     },
     {
      "kind": "section",
@@ -838,18 +808,6 @@
      "default": false
     },
     {
-     "kind": "info",
-     "label": "Conversations and preview lines",
-     "desc": "Grouping by conversation and the preview line under each message are set on the Message list page.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Marking mail as read",
-     "desc": "When a message counts as read, and where you go after deleting or moving it, is set on the Reading page.",
-     "key": ""
-    },
-    {
      "kind": "section",
      "label": "Timing and mistakes",
      "desc": ""
@@ -884,18 +842,6 @@
      "default": false
     },
     {
-     "kind": "info",
-     "label": "Warnings before sending",
-     "desc": "Undo send, and the warnings about a missing subject, a forgotten attachment or placeholder text.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Asking before deleting several messages",
-     "desc": "This is set on the Message list page.",
-     "key": ""
-    },
-    {
      "kind": "section",
      "label": "Alerts and distractions",
      "desc": ""
@@ -920,18 +866,6 @@
       ]
      ],
      "default": "count"
-    },
-    {
-     "kind": "info",
-     "label": "Do not disturb",
-     "desc": "Pause notifications and set quiet hours on the Notifications page.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Sounds and the unread badge",
-     "desc": "Notification sounds and the unread count on the taskbar icon are set on the Notifications page.",
-     "key": ""
     },
     {
      "kind": "section",
@@ -1228,6 +1162,13 @@
     },
     {
      "kind": "toggle",
+     "label": "Mark as read after replying or forwarding",
+     "desc": "A message you reply to or forward is marked as read, also when messages are never marked as read on opening.",
+     "key": "markReadOnReply",
+     "default": true
+    },
+    {
+     "kind": "toggle",
      "label": "Return to list after delete, archive, move or mark unread",
      "desc": "After deleting, archiving, moving, reporting as spam or marking the open message unread, go back to the message list instead of opening the next message.",
      "key": "returnToListAfterAction",
@@ -1457,14 +1398,26 @@
     {
      "kind": "toggle",
      "label": "Placeholder warning",
-     "desc": "Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], or unfinished text like TODO or TBD.",
+     "desc": "Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], template fields left empty, or unfinished text like TODO or TBD.",
      "key": "placeholderWarningEnabled",
      "default": true
+    },
+    {
+     "kind": "toggle",
+     "label": "Archive after replying",
+     "desc": "When you reply to or forward a message in your Inbox, archive it once your message is sent.",
+     "key": "archiveAfterReply",
+     "default": false
     },
     {
      "kind": "section",
      "label": "Signatures",
      "desc": "Added at the end of the messages you write. Each address has its own."
+    },
+    {
+     "kind": "section",
+     "label": "Email templates",
+     "desc": "Create reusable email templates with placeholder variables"
     },
     {
      "kind": "section",
@@ -1502,6 +1455,12 @@
      "kind": "section",
      "label": "Your folders",
      "desc": "Click a folder icon to customise it"
+    },
+    {
+     "kind": "toggle",
+     "label": "Hide unsubscribed folders",
+     "desc": "Folders you unsubscribe from here or in another app, such as Thunderbird, leave the sidebar. Their mail stays on the server.",
+     "key": "hideUnsubscribedFolders"
     },
     {
      "kind": "section",
@@ -1671,6 +1630,33 @@
        "Agenda"
       ]
      ]
+    },
+    {
+     "kind": "select",
+     "label": "Default event length",
+     "desc": "How long a new event is when you click a time in the calendar or create one.",
+     "key": "defaultEventLength",
+     "options": [],
+     "default": 60
+    },
+    {
+     "kind": "select",
+     "label": "Organise invitations as",
+     "desc": "The calendar address used as organiser when you invite people to events.",
+     "key": "",
+     "options": [
+      [
+       "i.id",
+       "i.name && i.name !== address ? `${i.name"
+      ]
+     ]
+    },
+    {
+     "kind": "toggle",
+     "label": "Show invitations from mail",
+     "desc": "Detect calendar invitations in email attachments and show calendar actions",
+     "key": "calendarInvitationParsingEnabled",
+     "default": true
     },
     {
      "kind": "toggle",
@@ -1847,11 +1833,6 @@
      "kind": "section",
      "label": "Address books",
      "desc": "Rename or delete your address books"
-    },
-    {
-     "kind": "section",
-     "label": "Categories",
-     "desc": "Rename or delete contact categories"
     }
    ]
   },

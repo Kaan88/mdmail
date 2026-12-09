@@ -104,7 +104,7 @@ fn journal_key(key: &str) -> bool { is_synced(key) || retired_pending(key) }
 fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
 /// carries only it (Bulwark PER_ACCOUNT_MAP_KEYS).
-const PER_ACCOUNT: &[&str] = &["preferredIdentityIds"];
+const PER_ACCOUNT: &[&str] = &["preferredIdentityIds", crate::identities::KEY_REPLY_ONLY];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static str]), Days, Retention, Delimiter, Obj, Arr }
@@ -123,7 +123,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("accent", "oneof"), ("accentCustom", "text"), ("menuShadow", "oneof"),
     ("emailKeywords", "arr"), (crate::other_addresses::KEY, "arr"), ("sharedCalendarColors", "obj"),
     ("folderIcons", "obj"), ("folderCountModes", "obj"),
-    ("preferredIdentityIds", "obj"),
+    ("preferredIdentityIds", "obj"), (crate::identities::KEY_REPLY_ONLY, "obj"),
     // Settings > Files (src/files_view.rs normalises what it reads)
     ("filesSettings", "obj"),
 ];
@@ -203,8 +203,8 @@ fn fits(k: &Kind, v: &Value) -> bool {
         Kind::Days => v.as_array().is_some_and(|a| a.len() <= 7 && a.iter().all(|x| x.as_i64().is_some_and(|d| (0..7).contains(&d)))),
         Kind::Retention => v.as_i64().is_some_and(|n| (0..=crate::settings::RETENTION_MAX).contains(&n)),
         Kind::Delimiter => v.as_str().is_some_and(crate::identities::valid_delimiter),
-        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
-        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Obj => v.as_object().is_some_and(|o| o.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
+        Kind::Arr => v.as_array().is_some_and(|a| a.len() <= MAX_ITEMS) && crate::templates::value_bytes(v) <= MAX_VALUE_BYTES,
     }
 }
 
@@ -860,7 +860,7 @@ pub fn fetch(c: &Client) -> Result<Fetched, String> {
 
 fn new_gen() -> String {
     let mut b = [0u8; 4];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -1579,6 +1579,18 @@ mod tests {
     }
 
     #[test]
+    fn the_invitation_switch_syncs_as_a_setting_not_as_a_retired_value() {
+        assert!(!crate::settings::retired_key("calendarInvitationParsingEnabled"));
+        assert!(is_synced("calendarInvitationParsingEnabled"));
+        let mut s = Map::new();
+        s.insert("calendarInvitationParsingEnabled".into(), json!(false));
+        let (parts, manifest) = encode(&s, "2026-12-09T10:00:00.000Z", "0a1c").unwrap();
+        let Remote::Blob { settings, opaque, .. } = decode(&meta_of(&parts, &manifest)) else { panic!() };
+        assert_eq!(settings.get("calendarInvitationParsingEnabled"), Some(&json!(false)));
+        assert!(!opaque.contains_key("calendarInvitationParsingEnabled"), "not carried as opaque");
+    }
+
+    #[test]
     fn a_legacy_blob_with_string_parts_still_decodes() {
         let expected = blob(json!({"theme":"light"}), "2026-11-25T10:00:00.000Z");
         let text = r#"{"format":1,"settings":{"theme":"light"}}"#;
@@ -1693,7 +1705,7 @@ mod tests {
         let mut ok = Map::new();
         ok.insert("x".into(), json!("y".repeat(MAX_BLOB_BYTES - 200)));
         let (parts, _) = encode(&ok, "2026-11-25T10:00:00.000Z", "aa").unwrap();
-        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
+        assert!(parts.len() <= MAX_PARTS && parts.iter().map(|p| crate::templates::value_bytes(&p.1)).sum::<usize>() <= MAX_BLOB_BYTES);
         let d = describe(None, Some("Your settings are too big to sync (25000 of 20480 bytes)."));
         assert!(d.contains("Sign-ins") && d.ends_with("Last sync failed: Your settings are too big to sync (25000 of 20480 bytes)."), "{d}");
         assert!(describe(Some(UNSUPPORTED), None).starts_with("Not available"));

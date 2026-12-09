@@ -15,11 +15,11 @@ use std::collections::{HashMap, HashSet};
 
 /// A section heading in the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Section { Folders, Tags }
+pub enum Section { Favourites, Folders, Tags }
 
 impl Section {
     pub fn label(self) -> &'static str {
-        match self { Section::Folders => "Folders", Section::Tags => "Tags" }
+        match self { Section::Favourites => "Favourites", Section::Folders => "Folders", Section::Tags => "Tags" }
     }
 }
 
@@ -27,6 +27,8 @@ impl Section {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Folder(String),
+    /// A favourite folder's row under Favourites (Bulwark 1.22.2): the folder stays in the tree too.
+    Favourite(String),
     Tag(String),
     /// A level of the tag tree with no tag of its own (nestedTags): a heading, not a tag.
     TagGroup(String),
@@ -37,6 +39,8 @@ pub enum Key {
 pub struct FolderTree {
     pub outline: Outline<Key>,
     folders: HashMap<String, Folder>,
+    /// The favourite folders' ids, in order (`set_favourites`); listed at the top.
+    favourites: Vec<String>,
     tags: HashMap<String, Tag>,
     /// The tag rows are a tree (nestedTags and a tag under another, or a group): every tag row
     /// then takes the folder rows' chevron gutter.
@@ -60,6 +64,15 @@ impl FolderTree {
     pub fn set_ctx(&mut self, key: Option<Key>) -> bool { let ch = self.ctx != key; self.ctx = key; ch }
     pub fn ctx(&self) -> Option<&Key> { self.ctx.as_ref() }
 
+    /// The favourite folders (ids, in order) the next `sync` lists under Favourites.
+    pub fn set_favourites(&mut self, ids: Vec<String>) { self.favourites = ids; }
+
+    /// The favourites listed now (a favourite whose folder is not in the tree is left out).
+    pub fn favourites(&self) -> Vec<String> {
+        self.outline.children(Some(&Key::Section(Section::Favourites))).iter()
+            .filter_map(|k| match k { Key::Favourite(id) => Some(id.clone()), _ => None }).collect()
+    }
+
     /// Takes the folder rows (`mail::folder_rows`, every folder listed, depth first) and the tag
     /// rows (`mail::tag_rows`: the tree with nestedTags, a flat list of roots without). `system`
     /// says which top-level folders sit at the top rather than in "Folders".
@@ -82,6 +95,13 @@ impl FolderTree {
             }
             stack.push(f.id.clone());
             order.push(key);
+        }
+        // the favourites: a section of their own at the top, in the order the user put them
+        let favs: Vec<Key> = self.favourites.iter().filter(|id| rows.iter().any(|f| f.id == **id))
+            .map(|id| Key::Favourite(id.clone())).collect();
+        if !favs.is_empty() {
+            roots.insert(0, Key::Section(Section::Favourites));
+            kids.insert(Some(Key::Section(Section::Favourites)), favs);
         }
         if !user.is_empty() {
             roots.push(Key::Section(Section::Folders));
@@ -239,6 +259,7 @@ impl FolderTree {
         let mut out = Vec::new();
         for k in self.outline.children(None) {
             match k {
+                Key::Section(Section::Favourites) => {}
                 Key::Section(_) => for c in self.outline.children(Some(k)) {
                     match c {
                         Key::Tag(_) => { out.push(c.clone()); under(self, c, &mut out); }
@@ -260,6 +281,7 @@ impl FolderTree {
         let mut groups = Vec::new();
         for (g, k) in self.outline.children(None).iter().enumerate() {
             match k {
+                Key::Section(Section::Favourites) => {}
                 Key::Section(_) => groups.extend(self.outline.children(Some(k)).iter().map(|_| g + 1)),
                 _ => groups.push(0),
             }
@@ -270,6 +292,7 @@ impl FolderTree {
     /// The unread count shown for a node (folders only; a folded parent adds its subtree's, as
     /// Bulwark's sidebar does for a collapsed folder).
     pub fn unread(&self, k: &Key) -> i64 {
+        if let Key::Favourite(id) = k { return self.folders.get(id).map(|f| f.unread as i64).unwrap_or(0); }
         let Key::Folder(id) = k else { return 0 };
         let own = self.folders.get(id).map(|f| f.unread as i64).unwrap_or(0);
         if self.outline.is_expanded(k) || !self.outline.has_children(k) { return own; }
@@ -285,7 +308,7 @@ impl FolderTree {
     /// A node's label.
     pub fn label(&self, k: &Key) -> String {
         match k {
-            Key::Folder(id) => self.folders.get(id).map(|f| f.name.clone()).unwrap_or_default(),
+            Key::Folder(id) | Key::Favourite(id) => self.folders.get(id).map(|f| f.name.clone()).unwrap_or_default(),
             Key::Tag(id) | Key::TagGroup(id) => self.tags.get(id).map(|t| t.name.clone()).unwrap_or_default(),
             Key::Section(s) => s.label().to_string(),
         }
@@ -304,7 +327,7 @@ mod tests {
     fn system(x: &Folder) -> bool { ["inbox", "sent", "trash", "__scheduled"].contains(&x.id.as_str()) }
 
     fn ids(t: &FolderTree) -> Vec<(String, usize)> {
-        t.outline.visible().iter().map(|r| (match &r.id { Key::Folder(s) | Key::Tag(s) | Key::TagGroup(s) => s.clone(), Key::Section(s) => s.label().into() }, r.depth)).collect()
+        t.outline.visible().iter().map(|r| (match &r.id { Key::Folder(s) | Key::Tag(s) | Key::TagGroup(s) => s.clone(), Key::Favourite(s) => format!("*{s}"), Key::Section(s) => s.label().into() }, r.depth)).collect()
     }
 
     fn rows() -> Vec<Folder> {
@@ -353,6 +376,25 @@ mod tests {
             s("Folders", 0), s("projects", 1), s("q3", 2), s("offsite", 2), s("venue", 3), s("receipts", 1)]);
         assert_eq!(t.label(&Key::Folder("q3".into())), "Q3");
         assert!(t.outline.wanted().is_empty(), "every listing is known: nothing is asked for late");
+    }
+
+    #[test]
+    fn favourites_are_listed_again_at_the_top_in_their_order() {
+        let mut t = FolderTree::new();
+        t.set_favourites(vec!["venue".into(), "gone".into(), "inbox".into()]);
+        t.sync(&rows(), &[], system);
+        let v = ids(&t);
+        let s = |x: &str, d| (x.to_string(), d);
+        assert_eq!(&v[..3], &[s("Favourites", 0), s("*venue", 1), s("*inbox", 1)]);
+        assert!(v.contains(&s("venue", 3)), "the folder stays in the tree");
+        assert_eq!(t.label(&Key::Favourite("venue".into())), "VENUE");
+        assert_eq!(t.unread(&Key::Favourite("venue".into())), 1);
+        assert_eq!(t.favourites(), vec!["venue".to_string(), "inbox".to_string()]);
+        assert!(!t.strip().iter().any(|k| matches!(k, Key::Favourite(_))), "the folded strip lists the folders once");
+        // none left: the section goes
+        t.set_favourites(vec![]);
+        t.sync(&rows(), &[], system);
+        assert!(!t.outline.contains(&Key::Section(Section::Favourites)));
     }
 
     #[test]

@@ -46,6 +46,8 @@ const CARD_PAD_Y: f32 = 12.0;
 const ROW_H: f32 = 28.0;
 const ROW_PITCH: f32 = 30.0;
 const NAV_HEAD_H: f32 = 40.0;
+/// The page header's description line.
+const DESC_H: f32 = 22.0;
 const EXP_H: f32 = 32.0;
 const GUTTER: f32 = 44.0;
 /// A ranked bar's row (six fit the Overview's 182 px card, as the Slint version's 21 px did).
@@ -67,6 +69,22 @@ pub fn series(dark: bool, i: usize) -> Rgb {
     tk::chart_series(dark)[i % 5]
 }
 
+/// The chips' rows: ranges of chips whose widths (one chip's bar each) fit `room` together; a
+/// chip wider than the room has a row of its own.
+pub fn chip_rows(widths: &[f32], room: f32) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let (mut start, mut w) = (0, 0.0);
+    for (i, cw) in widths.iter().enumerate() {
+        if i > start && w + cw > room { out.push((start, i)); start = i; w = 0.0; }
+        w += cw;
+    }
+    if start < widths.len() { out.push((start, widths.len())); }
+    out
+}
+
+/// The sidebar's search box, as a [`textin::Fields`] key (the action form's fields are 0..).
+pub const SEARCH: usize = usize::MAX;
+
 /// What the sidebar picks: a dashboard page (index of `dashboard::TABS`) or a management page
 /// (index of `admin::SECTIONS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +100,25 @@ impl Nav {
         match self { Nav::Dash(i) => dashboard::TABS[i.min(10)], Nav::Sec(i) => admin::SECTIONS[i.min(7)].1 }
     }
 
+    /// The sidebar page it is on (an id of `admin::GROUPS`): a metric page is Monitoring's.
+    pub fn side_id(self) -> &'static str {
+        match self { Nav::Dash(0) => "dashboard", Nav::Dash(_) => "monitoring", Nav::Sec(_) => self.section() }
+    }
+
+    /// The page header's title: the sidebar page's name (a metric page's is "Monitoring").
+    pub fn title(self) -> &'static str {
+        match self { Nav::Dash(i) if i > 0 => dashboard::MONITORING, _ => self.label() }
+    }
+
+    /// The page a sidebar id opens ("monitoring": its first metric page).
+    pub fn of_side(id: &str) -> Option<Nav> {
+        match id {
+            "dashboard" => Some(Nav::Dash(0)),
+            "monitoring" => Some(Nav::Dash(1)),
+            _ => admin::SECTIONS.iter().position(|(k, _)| *k == id).map(Nav::Sec),
+        }
+    }
+
     /// The section id (`admin::fetch_section`); "" for a dashboard page.
     pub fn section(self) -> &'static str { match self { Nav::Dash(_) => "", Nav::Sec(i) => admin::SECTIONS[i.min(7)].0 } }
 
@@ -92,7 +129,10 @@ impl Nav {
 
     pub fn parse(s: &str) -> Option<Nav> {
         let s = s.trim().to_lowercase();
-        (0..Nav::ALL).map(Nav::at).find(|n| n.id() == s || n.label().eq_ignore_ascii_case(&s) || (s == "dashboard" && *n == Nav::Dash(0)))
+        // "dashboard" is the sidebar id of Overview
+        if s == "dashboard" { return Some(Nav::Dash(0)); }
+        if s == "monitoring" { return Some(Nav::Dash(1)); }
+        (0..Nav::ALL).map(Nav::at).find(|n| n.id() == s || n.label().eq_ignore_ascii_case(&s))
     }
 
     pub fn icon(self) -> &'static str {
@@ -102,6 +142,44 @@ impl Nav {
             Nav::Sec(i) => [i::PEOPLE, i::GLOBE, i::CLOCK, i::DOC, i::LIST, i::RECENT, i::BUILDING, i::PLAY][i.min(7)],
         }
     }
+}
+
+/// A row of the admin sidebar: a group's heading or a page (an id of `admin::GROUPS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideRow { Head(&'static str), Page(&'static str) }
+
+/// The sidebar's name of a page id.
+pub fn side_label(id: &str) -> &'static str { Nav::of_side(id).map_or("", |n| n.title()) }
+
+/// The sidebar's icon of a page id.
+fn side_icon(id: &str) -> &'static str {
+    match id { "monitoring" => icons::MONITOR, _ => Nav::of_side(id).map_or(icons::INFO, |n| n.icon()) }
+}
+
+/// A sidebar page matches the search when every word starts a word of its name, its group's,
+/// or its keywords (`admin::page_info`; Monitoring's name its metric pages), the settings
+/// search's matcher (Bulwark's `matchesAllWords`).
+pub fn side_hit(id: &str, group: &str, q: &str) -> bool {
+    super::settings_page::matches_all_words(&format!("{} {group} {id} {}", side_label(id), admin::page_info(id).1), q)
+}
+
+/// The sidebar's rows for a search (every row for none): Bulwark's groups, a heading only over
+/// a page the search keeps.
+pub fn side_rows(q: &str) -> Vec<SideRow> {
+    let q = q.trim();
+    let mut out = vec![];
+    for (group, ids) in admin::GROUPS {
+        let shown: Vec<&str> = ids.iter().copied().filter(|id| q.is_empty() || side_hit(id, group, q)).collect();
+        if shown.is_empty() { continue; }
+        if !group.is_empty() { out.push(SideRow::Head(group)); }
+        out.extend(shown.into_iter().map(SideRow::Page));
+    }
+    out
+}
+
+/// The sidebar's pages for a search, in order (the keyboard's rows).
+pub fn side_pages(q: &str) -> Vec<&'static str> {
+    side_rows(q).into_iter().filter_map(|r| match r { SideRow::Page(id) => Some(id), SideRow::Head(_) => None }).collect()
 }
 
 /// The shell icon for a dashboard panel's Segoe MDL2 glyph (the data layer names Slint's icons).
@@ -134,8 +212,10 @@ fn panel_icon(glyph: &str) -> &'static str {
 /// Where a press or the pointer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
-    /// An expander head of the sidebar: true the dashboard's, false the management's.
-    Group(bool),
+    /// The sidebar's search box.
+    Search,
+    /// "Admin key": the key's one home, Settings > Password & sign-in > Stalwart admin.
+    KeyLink,
     Nav(Nav),
     Range,
     Refresh,
@@ -153,6 +233,8 @@ pub enum Hit {
     Bar(usize, usize),
     DlgOk,
     DlgCancel,
+    /// A details dialog's Copy.
+    DlgCopy,
     Field(usize),
     Tls,
     Message,
@@ -187,6 +269,8 @@ const FORM_SETTLE: Duration = super::dialog::SETTLE;
 fn builder(d: &Dialog) -> Option<super::dialog::Dialog> {
     let label = admin::ACTIONS.iter().find(|(k, _, _)| *k == d.id()).map_or("", |a| a.1);
     match d {
+        Dialog::Result { id, res: Ok(_) } if is_details(id) => Some(details_dialog(admin::details_title(id), 0.0)),
+        Dialog::Result { id, .. } if is_details(id) => Some(result_dialog(admin::details_title(id), 0.0)),
         Dialog::Confirm { .. } => Some(run_dialog(false, 0.0)),
         Dialog::Result { .. } => Some(result_dialog(label, 0.0)),
         Dialog::Form { .. } | Dialog::Running { .. } => None,
@@ -204,6 +288,36 @@ pub(super) fn run_dialog(running: bool, desc_h: f32) -> super::dialog::Dialog {
 /// The action's form: the checks only read (nothing on the server changes), an ordinary question.
 pub(super) fn form_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
     super::confirm::dialog(label, "", "Run", super::confirm::Tone::Plain).width(FORM_W).content(content_h)
+}
+
+/// A row's details (DNS records, why a queued message failed): Copy, then Done.
+pub(super) fn details_dialog(label: &str, content_h: f32) -> super::dialog::Dialog {
+    super::dialog::Dialog::new(label, "").width(DETAILS_W).content(content_h)
+        .button(super::dialog::Role::Secondary, "Copy").button(super::dialog::Role::Primary, "Done")
+}
+
+/// The dialog shows a row's details, not an action (`admin::details_id`).
+fn is_details(id: &str) -> bool { !admin::details_title(id).is_empty() }
+
+/// The most text lines the details dialog shows (Copy takes them all), and its width.
+const DETAILS_LINES: usize = 24;
+const DETAILS_W: f32 = 720.0;
+const DETAILS_PITCH: f32 = 18.0;
+
+/// The details as drawn: each label on a line of its own (muted), its value wrapped under it
+/// into lines of `chars`, at most [`DETAILS_LINES`] in all (the last then says how many more).
+pub fn details_lines(lines: &[(String, String)], chars: usize) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = vec![];
+    for (k, v) in lines {
+        if !k.is_empty() { out.push((true, admin::clean_cell(k))); }
+        out.extend(admin::wrap_value(v, chars).into_iter().map(|l| (false, l)));
+    }
+    if out.len() > DETAILS_LINES {
+        let more = out.len() - (DETAILS_LINES - 1);
+        out.truncate(DETAILS_LINES - 1);
+        out.push((true, format!("{more} more lines: Copy takes them all")));
+    }
+    out
 }
 
 /// What an action answered: Done alone.
@@ -228,6 +342,12 @@ pub enum Act {
     Say(String),
     /// The range menu under this rect.
     RangeMenu(Rect),
+    /// Open Settings at the Stalwart admin key (Password & sign-in).
+    KeySettings,
+    /// Read a row's details (`admin::fetch_details`) under this id.
+    Details(String),
+    /// Put this text on the clipboard.
+    Copy(String),
 }
 
 /// A panel as laid out in the last frame (for the hover).
@@ -253,9 +373,15 @@ pub struct Page {
     pub host: String,
     /// The queue's length when known (the sidebar's count).
     pub queue_n: Option<usize>,
-    pub dash_open: bool,
-    pub mgmt_open: bool,
-    /// The keyboard is on the sidebar, and the row it is on.
+    /// The sidebar's search box (Bulwark's admin sidebar search), its input, whether it has the
+    /// keyboard and where it was drawn.
+    pub search: FramedField,
+    pub search_in: FieldInput,
+    pub search_focus: bool,
+    pub search_rect: Rect,
+    /// The metric page Monitoring opens on (the last one shown).
+    mon_tab: usize,
+    /// The keyboard is on the sidebar, and the page it is on (index of `side_pages`).
     pub side_on: bool,
     nav_at: usize,
     scroll: f32,
@@ -298,19 +424,60 @@ impl Page {
     pub fn new() -> Page {
         Page {
             nav: Nav::Dash(0), sub: String::new(), range: 1, dash: vec![], table: AdminPage::default(), error: None, info: String::new(),
-            loading: false, skel: None, host: String::new(), queue_n: None, dash_open: true, mgmt_open: true, side_on: false, nav_at: 0,
+            loading: false, skel: None, host: String::new(), queue_n: None, search: Page::search_field(), search_in: textin::input("mdmail.field.admin-search"), search_focus: false, search_rect: Rect::default(), mon_tab: 1, side_on: false, nav_at: 0,
             scroll: 0.0, bar: crate::ui::kit::scroll::Scroll::new("admin-bar"), content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
             hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], dlg_focus: 0, dlg_opened: None, tip_rect: None, tip_key: None, tbl: Table::new(vec![]), tbl_for: String::new(),
         }
     }
 
+    fn search_field() -> FramedField {
+        let mut f = FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search admin").with_quiet_edge();
+        f.set_escape_clears(true);
+        f
+    }
+
+    /// The search's words.
+    pub fn query(&self) -> String { self.search.text().trim().to_string() }
+
     /// Go to a page: what it shows goes, its sub-page is the first (or the one asked for).
     pub fn go(&mut self, nav: Nav, sub: &str) {
         if nav != self.nav { self.scroll = 0.0; self.sel = None; }
         self.nav = nav;
+        if let Nav::Dash(i) = nav { if i > 0 { self.mon_tab = i; } }
         self.sub = admin::pick_sub(nav.section(), sub);
         self.confirm = None;
-        self.nav_at = nav.index();
+        self.nav_at = side_pages(&self.query()).iter().position(|id| *id == nav.side_id()).unwrap_or(0);
+    }
+
+    /// The page a sidebar row opens: Monitoring's metric page the search names, else the last one shown.
+    pub fn side_target(&self, id: &str) -> Nav {
+        if id == "monitoring" {
+            let q = self.query();
+            let named = (!q.is_empty()).then(|| (1..dashboard::TABS.len()).find(|&i| super::settings_page::matches_all_words(dashboard::TABS[i], &q))).flatten();
+            return Nav::Dash(named.unwrap_or(self.mon_tab));
+        }
+        Nav::of_side(id).unwrap_or(Nav::Dash(0))
+    }
+
+    /// The search's text changed: the keyboard's row goes back to the page shown, or the first.
+    pub fn search_changed(&mut self) {
+        self.nav_at = side_pages(&self.query()).iter().position(|id| *id == self.nav.side_id()).unwrap_or(0);
+    }
+
+    /// The sub-pages shown as chips under the header: a table's (`admin::subs`) or Monitoring's metric pages.
+    fn chips(&self) -> Vec<&'static str> {
+        match self.nav {
+            Nav::Dash(i) if i > 0 => dashboard::TABS[1..].to_vec(),
+            _ => admin::subs(self.nav.section()).iter().map(|(_, l)| *l).collect(),
+        }
+    }
+
+    /// The chip that is on.
+    fn chip_on(&self) -> Option<usize> {
+        match self.nav {
+            Nav::Dash(i) if i > 0 => Some(i - 1),
+            _ => admin::subs(self.nav.section()).iter().position(|(k, _)| *k == self.sub),
+        }
     }
 
     /// A load is starting: the skeleton stands where the page's rows go.
@@ -338,6 +505,11 @@ impl Page {
         self.error = None;
         self.dash = rows;
         self.info = info;
+    }
+
+    /// The server refused the admin key: the page offers the key's place in Settings.
+    pub fn key_refused(&self) -> bool {
+        self.error.as_deref().is_some_and(admin::key_error)
     }
 
     pub fn set_error(&mut self, e: String) {
@@ -381,6 +553,8 @@ impl Page {
         self.pressed = h;
         // a delete asked about is confirmed only by the very next press on it
         if !matches!(h, Some(Hit::Delete(_))) { self.confirm = None; }
+        // a press anywhere but the search box takes the keyboard from it
+        if self.dialog.is_none() && h != Some(Hit::Search) { self.search_focus = false; }
         let Some(h) = h else { return Act::Redraw };
         // a button answers on release over the one the press was on (the further clicks of a double click arm nothing)
         if Self::is_button(h) {
@@ -392,15 +566,19 @@ impl Page {
 
     /// The hits that are buttons: they act on release; the rest (rows, fields, charts) on press.
     fn is_button(h: Hit) -> bool {
-        matches!(h, Hit::Group(_) | Hit::Nav(_) | Hit::Range | Hit::Refresh | Hit::Sub(_) | Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls)
+        matches!(h, Hit::KeyLink | Hit::Nav(_) | Hit::Range | Hit::Refresh | Hit::Sub(_) | Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::DlgCopy | Hit::Tls)
     }
 
     fn activate(&mut self, h: Hit, clicks: u8) -> Act {
         match h {
-            Hit::Group(dash) => { if dash { self.dash_open = !self.dash_open; } else { self.mgmt_open = !self.mgmt_open; } Act::Redraw }
+            Hit::Search => { self.search_focus = true; Act::Redraw }
+            Hit::KeyLink => Act::KeySettings,
             Hit::Nav(n) => { self.side_on = false; self.go(n, ""); Act::Load }
             Hit::Range => Act::RangeMenu(self.rect_of(Hit::Range).unwrap_or_default()),
             Hit::Refresh => Act::Load,
+            Hit::Sub(i) if matches!(self.nav, Nav::Dash(t) if t > 0) => {
+                if i + 1 < dashboard::TABS.len() && Nav::Dash(i + 1) != self.nav { self.go(Nav::Dash(i + 1), ""); Act::Load } else { Act::None }
+            }
             Hit::Sub(i) => {
                 let subs = admin::subs(self.nav.section());
                 match subs.get(i) { Some((k, _)) if *k != self.sub => { self.sub = k.to_string(); self.sel = None; self.scroll = 0.0; Act::Load } _ => Act::None }
@@ -408,16 +586,18 @@ impl Page {
             Hit::Row(i) => {
                 self.sel = Some(i);
                 if clicks >= 2 && self.nav.section() == "actions" { return self.open_action(i); }
+                if clicks == 2 { return self.open_details(i); }
                 Act::Redraw
             }
             // the further clicks of a double or triple click are not presses of their own: they
             // never confirm a delete, run an action or answer the dialog the first click opened
-            Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls if clicks > 1 => Act::None,
+            Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::DlgCopy | Hit::Tls if clicks > 1 => Act::None,
             Hit::Run(i) => { self.sel = Some(i); self.open_action(i) }
             Hit::Delete(i) => { self.sel = Some(i); self.delete_selected() }
             Hit::Plot(_) | Hit::Info(_) | Hit::Bar(..) | Hit::Spark(_) => Act::None,
             Hit::DlgOk => self.dialog_ok(),
             Hit::DlgCancel => self.dialog_cancel(),
+            Hit::DlgCopy => self.details_copy(),
             // the field's own input places the caret and holds its clear button (`ui::textin`)
             Hit::Field(i) => {
                 if let Some(Dialog::Form { focus, .. }) = self.dialog.as_mut() { *focus = i; }
@@ -476,6 +656,25 @@ impl Page {
         Act::Say(format!("Delete the message to {to} for good? Press Delete again to confirm."))
     }
 
+    /// A row's details on Domains (the DNS records Stalwart wants) or Queue (why a message is
+    /// waiting or failed): the dialog, read from the server (`Act::Details`).
+    pub fn open_details(&mut self, i: usize) -> Act {
+        let Some(id) = self.table.rows.get(i).and_then(|r| admin::details_id(self.nav.section(), &r.id)) else { return Act::None };
+        self.dialog = Some(Dialog::Running { id: id.clone() });
+        self.hover = None;
+        self.dlg_focus = 0;
+        self.dlg_opened = Some(Instant::now());
+        Act::Details(id)
+    }
+
+    /// Copy on a details dialog: all of its lines.
+    fn details_copy(&self) -> Act {
+        match &self.dialog {
+            Some(Dialog::Result { id, res: Ok(l) }) if is_details(id) => Act::Copy(admin::details_text(l)),
+            _ => Act::None,
+        }
+    }
+
     /// Run… on an action: the confirm dialog, or its form.
     pub fn open_action(&mut self, i: usize) -> Act {
         if self.nav.section() != "actions" { return Act::None; }
@@ -518,7 +717,11 @@ impl Page {
 
     /// What an action answered.
     pub fn action_done(&mut self, id: &str, res: Result<Vec<(String, String)>, String>) {
-        if self.dialog.as_ref().is_some_and(|d| d.id() == id) { self.dialog = Some(Dialog::Result { id: id.into(), res }); self.dlg_focus = 0; }
+        if self.dialog.as_ref().is_some_and(|d| d.id() == id) {
+            // a details dialog starts on Done (Copy is the first of its two buttons)
+            self.dlg_focus = usize::from(is_details(id) && res.is_ok());
+            self.dialog = Some(Dialog::Result { id: id.into(), res });
+        }
     }
 
     /// The form's message area (the window gives it its events first).
@@ -551,6 +754,7 @@ impl Page {
             if *name == KeyName::Escape { return self.dialog_cancel(); }
             return match d.on_key(self.dlg_focus.min(d.buttons.len().saturating_sub(1)), name, mods.shift, false) {
                 Some(super::dialog::Key::Move(i)) => { self.dlg_focus = i; Act::Redraw }
+                Some(super::dialog::Key::Answer(0)) if d.buttons.len() == 2 && matches!(self.dialog, Some(Dialog::Result { .. })) => self.details_copy(),
                 Some(super::dialog::Key::Answer(i)) if matches!(self.dialog, Some(Dialog::Result { .. })) || i == 1 => self.dialog_ok(),
                 Some(super::dialog::Key::Answer(_)) => self.dialog_cancel(),
                 None => Act::None,
@@ -588,7 +792,7 @@ impl Page {
             }
             KeyName::Home if table && n > 0 => { self.sel = Some(0); self.reveal(0); Act::Redraw }
             KeyName::End if table && n > 0 => { self.sel = Some(n - 1); self.reveal(n - 1); Act::Redraw }
-            KeyName::Enter if table => match self.sel { Some(i) => self.open_action(i), None => Act::None },
+            KeyName::Enter if table => match self.sel { Some(i) if self.nav.section() == "actions" => self.open_action(i), Some(i) => self.open_details(i), None => Act::None },
             KeyName::Delete => self.delete_selected(),
             KeyName::F(5) => Act::Load,
             KeyName::PageDown => { self.wheel(self.body.h * 0.9); Act::Redraw }
@@ -597,15 +801,37 @@ impl Page {
         }
     }
 
-    /// A key for the sidebar: Up and Down move, Enter opens.
+    /// A key for the sidebar: Up and Down move over the pages the search shows, Enter opens.
+    /// Up from the first page goes to the search box.
     pub fn side_key(&mut self, name: &KeyName) -> Act {
-        let visible: Vec<usize> = (0..Nav::ALL).filter(|&i| if i < dashboard::TABS.len() { self.dash_open } else { self.mgmt_open }).collect();
-        if visible.is_empty() { return Act::Unused; }
-        let at = visible.iter().position(|&i| i == self.nav_at).unwrap_or(0);
+        let visible = side_pages(&self.query());
+        if visible.is_empty() {
+            return if *name == KeyName::Up { self.search_focus = true; Act::Redraw } else { Act::Unused };
+        }
+        let at = self.nav_at.min(visible.len() - 1);
         match name {
-            KeyName::Down => { self.nav_at = visible[(at + 1).min(visible.len() - 1)]; Act::Redraw }
-            KeyName::Up => { self.nav_at = visible[at.saturating_sub(1)]; Act::Redraw }
-            KeyName::Enter | KeyName::Space => { self.go(Nav::at(self.nav_at), ""); Act::Load }
+            KeyName::Down => { self.nav_at = (at + 1).min(visible.len() - 1); Act::Redraw }
+            KeyName::Up if at == 0 => { self.search_focus = true; Act::Redraw }
+            KeyName::Up => { self.nav_at = at - 1; Act::Redraw }
+            KeyName::Home => { self.nav_at = 0; Act::Redraw }
+            KeyName::End => { self.nav_at = visible.len() - 1; Act::Redraw }
+            KeyName::Enter | KeyName::Space => { let n = self.side_target(visible[at]); self.go(n, ""); Act::Load }
+            _ => Act::Unused,
+        }
+    }
+
+    /// A key the search box does not use: Down, Tab or Enter go to the first page it shows (Enter
+    /// opens it), Escape leaves the box. `Unused` for the others.
+    pub fn search_key(&mut self, name: &KeyName, mods: Mods) -> Act {
+        match name {
+            KeyName::Down | KeyName::Tab if !mods.shift => { self.search_focus = false; self.side_on = true; self.nav_at = 0; Act::Redraw }
+            KeyName::Enter => {
+                self.search_focus = false;
+                self.side_on = true;
+                self.nav_at = 0;
+                match side_pages(&self.query()).first() { Some(id) => { let n = self.side_target(id); self.go(n, ""); Act::Load } None => Act::Redraw }
+            }
+            KeyName::Escape => { self.search_focus = false; Act::Redraw }
             _ => Act::Unused,
         }
     }
@@ -620,21 +846,24 @@ impl Page {
 
     // ---------------------------------------------------------------- drawing
 
-    /// Draws the sidebar in `side` (empty: folded) and the page in `r`.
+    /// The sidebar does not have the window's keyboard: no row mark, and the search box lets go.
+    pub fn side_left(&mut self) { self.side_on = false; self.search_focus = false; }
+
+    /// Draws the sidebar in `side` (empty: folded) and the page in `r`; `focused`: the sidebar has
+    /// the window's keyboard (the search box's caret).
     pub fn draw(&mut self, p: &mut Painter, cols: &Colours, side: Rect, r: Rect, m: &Metrics, focused: bool) {
         let pal = cols.pal;
         self.hits.clear();
         self.geo.clear();
-        if side.w > 0.0 { self.draw_side(p, &pal, side, m); }
+        if side.w > 0.0 { self.draw_side(p, &pal, side, m, focused); }
         p.fill(r, pal.page);
         match self.nav {
             Nav::Dash(_) => self.draw_dash(p, cols, r, m),
             _ => self.draw_table(p, cols, r, m),
         }
-        let _ = focused;
     }
 
-    fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+    fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics, focused: bool) {
         // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
         if side.w <= 0.0 {  return; }
         // the kit's .sidebar: padding 2 / 8 / 10 / 4, inside the 1 px split line
@@ -645,34 +874,45 @@ impl Page {
         p.text(Face::Semibold, tk::TEXT_HEAD, head.x + 10.0, head.cy(), "Server", pal.text, w - 20.0);
         let host = if self.host.is_empty() { "Stalwart" } else { self.host.as_str() };
         p.text(Face::Ui, m.text_small, head.x + 10.0 + tw + 6.0, head.cy(), host, pal.muted, (w - 26.0 - tw).max(0.0));
-        let area = Rect::new(x, head.bottom() + 2.0, w, (side.bottom() - 10.0 - head.bottom() - 2.0).max(0.0));
+        // the search box (Bulwark's admin sidebar search)
+        let fr = Rect::new(x + 2.0, head.bottom() + 2.0, (w - 4.0).max(0.0), 28.0);
+        self.search_rect = fr;
+        let look = field::Look { focused: self.search_focus, ..field::Look::default() };
+        crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.search, look, super::caret::on(focused && self.search_focus, fr));
+        self.hits.push((Hit::Search, fr));
+        let area = Rect::new(x, fr.bottom() + 6.0, w, (side.bottom() - 10.0 - fr.bottom() - 6.0).max(0.0));
         let clip = p.clip(area);
         let mut y = area.y;
-        for (dash, label) in [(true, "Dashboard"), (false, "Management")] {
-            if !dash { y += 6.0; }
-            let b = Rect::new(area.x, y, area.w, EXP_H);
-            let open = if dash { self.dash_open } else { self.mgmt_open };
-            kit::fill(p, control_key(Hit::Group(dash)), b, tk::RADIUS_CARD, pal.hover, pal.press, self.ix(Hit::Group(dash)));
-            mdshared_ui::glyph::draw_disclosure(p, b.x + 16.0, b.cy(), 12.0, if open { 1.0 } else { 0.0 }, pal.muted);
-            p.text(Face::Semibold, tk::TEXT_SECONDARY, b.x + 30.0, b.cy() - 1.0, label, pal.muted, b.w - 40.0);
-            self.hits.push((Hit::Group(dash), b));
-            y += EXP_H;
-            if !open { continue; }
-            let range = if dash { 0..dashboard::TABS.len() } else { dashboard::TABS.len()..Nav::ALL };
-            for i in range {
-                let n = Nav::at(i);
-                let b = Rect::new(area.x, y, area.w, m.row_h);
-                y += m.row_pitch;
-                let selected = n == self.nav;
-                kit::row_fill(p, pal, control_key(Hit::Nav(n)), b, selected, self.ix(Hit::Nav(n)));
-                if self.side_on && self.nav_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
-                p.icon(n.icon(), m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
-                let count = if n.section() == "queue" { self.queue_n.filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default() } else { String::new() };
-                let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 8.0 };
-                p.text(Face::Ui, m.text, b.x + 36.0, b.cy() - 1.0, n.label(), pal.text, (b.right() - b.x - 36.0 - cw - 6.0).max(0.0));
-                if !count.is_empty() { p.text_right(Face::Ui, m.text_small, b.right() - 10.0, b.cy() - 1.0, &count, pal.muted); }
-                self.hits.push((Hit::Nav(n), b));
-            }
+        let q = self.query();
+        let rows = side_rows(&q);
+        if rows.is_empty() {
+            p.text(Face::Ui, m.text_small, area.x + 10.0, y + 14.0, "No admin page matches.", pal.muted, area.w - 20.0);
+        }
+        let mut at = 0;
+        for row in rows {
+            let id = match row {
+                SideRow::Head(label) => {
+                    // a group's heading (Bulwark's group label): quiet, above its pages
+                    y += 8.0;
+                    p.text(Face::Semibold, tk::TEXT_SECONDARY, area.x + 10.0, y + EXP_H / 2.0 - 1.0, label, pal.muted, area.w - 20.0);
+                    y += EXP_H;
+                    continue;
+                }
+                SideRow::Page(id) => id,
+            };
+            let n = self.side_target(id);
+            let b = Rect::new(area.x, y, area.w, m.row_h);
+            y += m.row_pitch;
+            let selected = id == self.nav.side_id();
+            kit::row_fill(p, pal, control_key(Hit::Nav(n)), b, selected, self.ix(Hit::Nav(n)));
+            if self.side_on && self.nav_at == at { p.outline(b.inset(1.0), 5.0, pal.accent); }
+            at += 1;
+            p.icon(side_icon(id), m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
+            let count = if id == "queue" { self.queue_n.filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default() } else { String::new() };
+            let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 8.0 };
+            p.text(Face::Ui, m.text, b.x + 36.0, b.cy() - 1.0, side_label(id), pal.text, (b.right() - b.x - 36.0 - cw - 6.0).max(0.0));
+            if !count.is_empty() { p.text_right(Face::Ui, m.text_small, b.right() - 10.0, b.cy() - 1.0, &count, pal.muted); }
+            self.hits.push((Hit::Nav(n), b));
         }
         p.restore(clip);
     }
@@ -682,13 +922,13 @@ impl Page {
     fn draw_head(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) -> Rect {
         let head = Rect::new(r.x, r.y, r.w, HEAD_H);
         let cy = head.cy();
-        let title = self.nav.label();
+        let title = self.nav.title();
         let tw = p.measure(Face::Semibold, tk::TEXT_PAGE_TITLE, title).min(head.w * 0.4);
         p.text(Face::Semibold, tk::TEXT_PAGE_TITLE, head.x + PAD, cy - 1.0, title, pal.text, tw + 2.0);
         let mut lx = head.x + PAD + tw + 8.0;
         let dash = matches!(self.nav, Nav::Dash(_));
-        let subs = admin::subs(self.nav.section());
-        if !dash && subs.is_empty() && !self.loading && self.error.is_none() {
+        let chips = self.chips();
+        if !dash && chips.is_empty() && !self.loading && self.error.is_none() {
             // the kit's .badge.quiet: the row count
             let t = self.table.rows.len().to_string();
             let bw = (p.measure(Face::Semibold, tk::TEXT_LABEL, &t) + 10.0).max(18.0);
@@ -696,15 +936,6 @@ impl Page {
             p.rbox(b, tk::RADIUS_TILE, pal.hover);
             p.text_center(Face::Semibold, tk::TEXT_LABEL, b, &t, pal.muted);
             lx = b.right() + 8.0;
-        }
-        if !subs.is_empty() {
-            let labels: Vec<&str> = subs.iter().map(|(_, l)| *l).collect();
-            let sw = segments::bar_width(p, &labels);
-            let sr = Rect::new(lx, cy - 14.0, sw, 28.0);
-            let sel = subs.iter().position(|(k, _)| *k == self.sub);
-            let hov = match self.hover { Some(Hit::Sub(i)) => Some(i), _ => None };
-            for (i, rr) in kit::segments(p, pal, kit::key(("admin-subnav", self.nav.section())), sr, &labels, sel, hov).into_iter().enumerate() { self.hits.push((Hit::Sub(i), rr)); }
-            lx = sr.right() + 8.0;
         }
         // the right side, from the end: padding 12, gap 8
         let mut x = head.right() - 12.0;
@@ -731,6 +962,14 @@ impl Page {
             self.hits.push((Hit::Refresh, rf));
             x = rf.x - 12.0;
         }
+        if self.key_refused() {
+            let label = "Admin key";
+            let bw = button::width_with_icon(p, label, button::Kind::Subtle).min(130.0);
+            let kl = Rect::new(x - bw, cy - 16.0, bw, 32.0);
+            kit::button(p, pal, control_key(Hit::KeyLink), kl, Some(icons::KEY), label, kit::Role::Subtle, self.ix(Hit::KeyLink));
+            self.hits.push((Hit::KeyLink, kl));
+            x = kl.x - 8.0;
+        }
         // the note, the error or the line about what was read, right-aligned before the buttons
         let (note, c) = if let Some(e) = &self.error { (e.clone(), pal.danger) }
             else if !self.info.is_empty() { (self.info.clone(), pal.muted) }
@@ -741,7 +980,33 @@ impl Page {
             let t = p.elide(Face::Ui, m.text_small, &note, room);
             p.text_right(Face::Ui, m.text_small, x, cy - 1.0, &t, if self.error.is_some() && pal.dark { tk::danger_ink(pal) } else { c });
         }
-        head
+        // the description line (Bulwark's `AdminPageHeader`), then the sub-pages' chips (its `SectionNav`)
+        let mut bottom = head.bottom();
+        let desc = admin::page_info(self.nav.side_id()).0;
+        if !desc.is_empty() {
+            p.text(Face::Ui, m.text_small, head.x + PAD, bottom - 6.0 + DESC_H / 2.0, desc, pal.muted, (head.w - 2.0 * PAD).max(0.0));
+            bottom += DESC_H - 6.0;
+        }
+        if !chips.is_empty() {
+            // the chips wrap to further rows rather than squeeze: every one stays whole and reachable
+            let room = (head.w - 2.0 * PAD).max(0.0);
+            let widths: Vec<f32> = chips.iter().map(|c| segments::bar_width(p, &[*c])).collect();
+            let hov = match self.hover { Some(Hit::Sub(i)) => Some(i), _ => None };
+            let on = self.chip_on();
+            let mut y = bottom + 4.0;
+            for (row, (start, end)) in chip_rows(&widths, room).into_iter().enumerate() {
+                let labels = &chips[start..end];
+                let sw = segments::bar_width(p, labels).min(room.max(1.0));
+                let sr = Rect::new(head.x + PAD, y, sw, 28.0);
+                let key = kit::key(("admin-subnav", self.nav.side_id(), row));
+                let sel = on.filter(|i| (start..end).contains(i)).map(|i| i - start);
+                let hv = hov.filter(|i| (start..end).contains(i)).map(|i| i - start);
+                for (i, rr) in kit::segments(p, pal, key, sr, labels, sel, hv).into_iter().enumerate() { self.hits.push((Hit::Sub(start + i), rr)); }
+                y = sr.bottom() + 4.0;
+            }
+            bottom = y + 4.0;
+        }
+        Rect::new(head.x, head.y, head.w, bottom - head.y)
     }
 
     // ---------------------------------------------------------------- the dashboard
@@ -1210,7 +1475,8 @@ impl Page {
         let Some(d) = self.dialog.as_mut() else { return };
         let win = Rect::new(0.0, 0.0, w, h);
         let id = d.id().to_string();
-        let (_, label, desc) = admin::ACTIONS.iter().find(|(k, _, _)| *k == id).copied().unwrap_or(("", "", ""));
+        let (_, label, desc) = admin::ACTIONS.iter().find(|(k, _, _)| *k == id).copied().unwrap_or(("", admin::details_title(&id), ""));
+        let details = is_details(&id);
         let mut hits = vec![];
         let hover = self.hover;
         let key = super::kit::key("admin-dialog");
@@ -1221,7 +1487,7 @@ impl Page {
                 let running = matches!(d, Dialog::Running { .. });
                 let tw = DIALOG_W - 2.0 * overlay::DIALOG_PAD;
                 let desc_h = p.paragraph_height(Face::Ui, m.text, tw, desc).max(20.0);
-                let dlg = run_dialog(running, desc_h);
+                let dlg = if details { dialog::Dialog::new("Loading\u{2026}", "").width(DIALOG_W).content(26.0 + desc_h) } else { run_dialog(running, desc_h) };
                 let look = dialog::Look { disabled: 0, hover: at(Hit::DlgCancel, Hit::DlgOk), pressed: None, focus: (!running).then_some(self.dlg_focus) };
                 let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
                 let c = fr.content;
@@ -1279,10 +1545,16 @@ impl Page {
             }
             Dialog::Result { res, .. } => {
                 let lines: Vec<(String, String)> = match res { Ok(l) => l.clone(), Err(_) => vec![] };
-                let shown = lines.len().min(14);
-                let box_h = if shown == 0 { 0.0 } else { 20.0 + shown as f32 * 20.0 };
-                let dlg = result_dialog(label, 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 });
-                let look = dialog::Look { disabled: 0, hover: (hover == Some(Hit::DlgOk)).then_some(0), pressed: None, focus: Some(self.dlg_focus) };
+                // the details: label over value, wrapped (about 7.5 px a character)
+                let chars = ((DETAILS_W - 2.0 * overlay::DIALOG_PAD - 24.0) / 7.5) as usize;
+                let dl = if details { details_lines(&lines, chars) } else { vec![] };
+                let shown = if details { dl.len() } else { lines.len().min(14) };
+                let box_h = if shown == 0 { 0.0 } else if details { 20.0 + shown as f32 * DETAILS_PITCH } else { 20.0 + shown as f32 * 20.0 };
+                let content = 20.0 + if box_h > 0.0 { 14.0 + box_h } else { 0.0 };
+                let two = details && res.is_ok();
+                let dlg = if two { details_dialog(label, content) } else { result_dialog(label, content) };
+                let hov = if two { at(Hit::DlgCopy, Hit::DlgOk) } else { (hover == Some(Hit::DlgOk)).then_some(0) };
+                let look = dialog::Look { disabled: 0, hover: hov, pressed: None, focus: Some(self.dlg_focus) };
                 let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, key);
                 let tw = fr.content.w;
                 let x0 = fr.content.x;
@@ -1291,12 +1563,14 @@ impl Page {
                     Ok(l) => {
                         let sc = severity_colors(Severity::Success, pal);
                         p.icon(icons::CHECK_CIRCLE, 16.0, x0 + 8.0, y + 9.0, sc.ink);
-                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, if l.is_empty() { "The action completed." } else { "The action completed:" }, pal.text, tw - 22.0);
+                        let head = if details { if id.starts_with("dns:") { "Add these records at your DNS provider:" } else { "Each recipient's delivery:" } } else if l.is_empty() { "The action completed." } else { "The action completed:" };
+                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, head, pal.text, tw - 22.0);
                     }
                     Err(e) => {
                         let sc = severity_colors(Severity::Error, pal);
                         p.icon(icons::WARN, 16.0, x0 + 8.0, y + 9.0, sc.ink);
-                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, &format!("The action failed: {e}"), pal.text, tw - 22.0);
+                        let t = if details { format!("Could not read the details: {e}") } else { format!("The action failed: {e}") };
+                        p.text(Face::Ui, m.text, x0 + 22.0, y + 9.0, &t, pal.text, tw - 22.0);
                     }
                 }
                 y += 20.0;
@@ -1304,14 +1578,19 @@ impl Page {
                     y += 14.0;
                     let b = Rect::new(x0, y, tw, box_h);
                     p.frame(b, tk::RADIUS_POPUP, pal.pane, pal.line);
-                    for (k, (key, v)) in lines.iter().take(shown).enumerate() {
+                    for (k, (muted, t)) in dl.iter().enumerate() {
+                        let ly = b.y + 10.0 + k as f32 * DETAILS_PITCH + 9.0;
+                        let x = if *muted { b.x + 12.0 } else { b.x + 24.0 };
+                        p.text(Face::Ui, m.text, x, ly, t, if *muted { pal.muted } else { pal.text }, b.w - (x - b.x) - 12.0);
+                    }
+                    for (k, (key, v)) in lines.iter().take(if details { 0 } else { shown }).enumerate() {
                         let ly = b.y + 10.0 + k as f32 * 20.0 + 10.0;
                         p.text(Face::Ui, m.text, b.x + 12.0, ly, key, pal.muted, 150.0);
                         p.text(Face::Ui, m.text, b.x + 12.0 + 150.0 + 12.0, ly, v, pal.text, b.w - 186.0);
                     }
                 }
                 dlg.finish(p, pal, &fr);
-                hits = vec![(Hit::DlgOk, fr.buttons[0])];
+                hits = if two { vec![(Hit::DlgCopy, fr.buttons[0]), (Hit::DlgOk, fr.buttons[1])] } else { vec![(Hit::DlgOk, fr.buttons[0])] };
             }
         }
         self.dlg_hits = hits;
@@ -1436,10 +1715,11 @@ pub fn scaled(d: &str, r: Rect) -> Path {
 }
 
 impl textin::Fields for Page {
-    /// The action form's field, by its index.
+    /// The action form's field, by its index; [`SEARCH`] the sidebar's search box.
     type Key = usize;
 
     fn text_at(&self, x: f32, y: f32) -> Option<usize> {
+        if self.dialog.is_none() { return self.search_rect.contains(x, y).then_some(SEARCH); }
         if !matches!(self.dialog, Some(Dialog::Form { .. })) { return None; }
         match self.dlg_hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h) {
             Some(Hit::Field(i)) => Some(i),
@@ -1448,10 +1728,18 @@ impl textin::Fields for Page {
     }
 
     fn text_focus(&self) -> Option<usize> {
-        match &self.dialog { Some(Dialog::Form { fields, focus, .. }) if *focus < fields.len() => Some(*focus), _ => None }
+        match &self.dialog {
+            Some(Dialog::Form { fields, focus, .. }) if *focus < fields.len() => Some(*focus),
+            None if self.search_focus => Some(SEARCH),
+            _ => None,
+        }
     }
 
     fn text_slots(&mut self) -> Vec<Slot<'_, usize>> {
+        if self.dialog.is_none() {
+            let r = self.search_rect;
+            return vec![Slot { key: SEARCH, field: Field::Framed(&mut self.search), input: &mut self.search_in, r }];
+        }
         let hits = &self.dlg_hits;
         let Some(Dialog::Form { fields, inputs, .. }) = self.dialog.as_mut() else { return vec![] };
         fields.iter_mut().zip(inputs.iter_mut()).enumerate().map(|(i, ((_, _, f), input))| {
@@ -1460,10 +1748,10 @@ impl textin::Fields for Page {
         }).collect()
     }
 
-    fn text_edited(&mut self, _: usize) {}
+    fn text_edited(&mut self, k: usize) { if k == SEARCH { self.search_changed(); } }
 
     fn text_menu_open(&self) -> bool {
-        matches!(&self.dialog, Some(Dialog::Form { inputs, message, .. }) if inputs.iter().any(|i| i.menu_open()) || message.menu_open())
+        self.search_in.menu_open() || matches!(&self.dialog, Some(Dialog::Form { inputs, message, .. }) if inputs.iter().any(|i| i.menu_open()) || message.menu_open())
     }
 }
 
@@ -1481,6 +1769,123 @@ mod tests {
         assert_eq!(Nav::parse("queue"), Some(Nav::Sec(2)));
         assert_eq!(Nav::parse("dashboard"), Some(Nav::Dash(0)));
         assert_eq!(Nav::parse("message-authentication"), Some(Nav::Dash(4)));
+        // the ids from before the Bulwark layout still open the same pages
+        assert_eq!(Nav::parse("overview"), Some(Nav::Dash(0)));
+        assert_eq!(Nav::parse("network"), Some(Nav::Dash(1)));
+        assert_eq!(Nav::parse("cache"), Some(Nav::Dash(10)));
+        assert_eq!(Nav::parse("monitoring"), Some(Nav::Dash(1)));
+        for (id, _) in admin::SECTIONS { assert_eq!(Nav::parse(id).map(|n| n.section()), Some(id)); }
+    }
+
+    /// The sidebar is Bulwark's admin groups: Dashboard on top, then Server, Operations, System.
+    #[test]
+    fn the_sidebar_has_bulwarks_groups_in_order() {
+        use SideRow::{Head, Page as P};
+        assert_eq!(side_rows(""), vec![
+            P("dashboard"),
+            Head("Server"), P("accounts"), P("domains"), P("queue"), P("reports"), P("cluster"),
+            Head("Operations"), P("tasks"), P("actions"),
+            Head("System"), P("monitoring"), P("logs"),
+        ]);
+        // every management page has exactly one place, and every metric page is Monitoring's
+        for (id, _) in admin::SECTIONS {
+            assert_eq!(admin::GROUPS.iter().flat_map(|g| g.1.iter()).filter(|x| **x == id).count(), 1, "{id}");
+        }
+        for t in 1..dashboard::TABS.len() {
+            assert_eq!(Nav::Dash(t).side_id(), "monitoring");
+            assert_eq!(Nav::Dash(t).title(), "Monitoring");
+        }
+        assert_eq!(Nav::Dash(0).title(), "Overview", "Bulwark's label");
+        assert_eq!(side_label("queue"), "Delivery queue");
+        // every page has a description line
+        for (_, ids) in admin::GROUPS { for id in ids { assert!(!admin::page_info(id).0.is_empty(), "{id}"); } }
+    }
+
+    #[test]
+    fn the_admin_search_keeps_matching_pages_under_their_headings() {
+        use SideRow::{Head, Page as P};
+        assert_eq!(side_rows("dmarc"), vec![Head("Server"), P("reports")]);
+        assert_eq!(side_rows("logs"), vec![Head("System"), P("logs")]);
+        // a metric page's name finds Monitoring, which opens on that page
+        assert_eq!(side_rows("encryption"), vec![Head("System"), P("monitoring")]);
+        let mut p = Page::new();
+        p.search.field_mut().set_text("message auth");
+        assert_eq!(p.side_target("monitoring"), Nav::Dash(4));
+        // word starts only (the settings matcher): "ount" is not "accounts"
+        assert!(side_rows("ount").is_empty());
+        assert_eq!(side_rows("users"), vec![Head("Server"), P("accounts")]);
+        assert!(side_rows("").len() > side_rows("queue").len());
+    }
+
+    #[test]
+    fn the_search_box_and_sidebar_keys_move_between_each_other() {
+        let mut p = Page::new();
+        p.search_focus = true;
+        p.search.field_mut().set_text("domain");
+        p.search_changed();
+        assert_eq!(p.search_key(&KeyName::Enter, Mods::default()), Act::Load);
+        assert_eq!(p.nav, Nav::Sec(1));
+        assert!(!p.search_focus && p.side_on);
+        assert_eq!(p.side_key(&KeyName::Up), Act::Redraw);
+        assert!(p.search_focus, "Up from the first page goes back to the box");
+        p.search.field_mut().set_text("");
+        p.search_changed();
+        p.search_focus = false;
+        assert_eq!(p.side_key(&KeyName::End), Act::Redraw);
+        assert_eq!(p.side_key(&KeyName::Enter), Act::Load);
+        assert_eq!(p.nav, Nav::Sec(4), "the last page is Logs");
+    }
+
+    #[test]
+    fn monitoring_chips_switch_metric_pages_and_are_remembered() {
+        let mut p = Page::new();
+        p.go(Nav::Dash(1), "");
+        assert_eq!(p.chips().len(), dashboard::TABS.len() - 1);
+        assert_eq!(p.chip_on(), Some(0));
+        assert_eq!(p.activate(Hit::Sub(2), 1), Act::Load);
+        assert_eq!(p.nav, Nav::Dash(3));
+        p.go(Nav::Sec(0), "");
+        assert!(p.chips().is_empty(), "Accounts has no sub-pages");
+        assert_eq!(p.side_target("monitoring"), Nav::Dash(3), "Monitoring opens on the last metric page");
+        p.go(Nav::Sec(5), "");
+        assert_eq!(p.chips(), vec!["Scheduled", "Failed", "Index queue"]);
+    }
+
+    #[test]
+    fn a_refused_key_offers_its_place_in_settings() {
+        let mut p = Page::new();
+        for e in [admin::KEY_REJECTED.to_string(), admin::KEY_NO_PERMISSION.to_string(), crate::jmap::NO_PERMISSION.to_string(), admin::missing_key()] {
+            p.set_error(e.clone());
+            assert!(p.key_refused(), "{e}");
+        }
+        assert_eq!(p.activate(Hit::KeyLink, 1), Act::KeySettings);
+        for e in ["connection reset", "Admin request failed (401).", "HTTP 403 Forbidden"] {
+            p.set_error(e.into());
+            assert!(!p.key_refused(), "{e}");
+        }
+    }
+
+    /// Monitoring's ten chips wrap instead of squeezing: each keeps its width, none is lost.
+    #[test]
+    fn chips_wrap_so_every_one_is_reachable() {
+        let w = [80.0; 10];
+        assert_eq!(chip_rows(&w, 2000.0), vec![(0, 10)]);
+        assert_eq!(chip_rows(&w, 400.0), vec![(0, 5), (5, 10)]);
+        assert_eq!(chip_rows(&w, 50.0).len(), 10, "a chip wider than the room has its own row");
+        assert!(chip_rows(&[], 100.0).is_empty());
+    }
+
+    /// The sidebar losing the keyboard (F6, Shift+Tab, the rail) takes it from the search box,
+    /// so letters and Enter go to the page again.
+    #[test]
+    fn the_search_box_lets_go_when_the_sidebar_loses_the_keyboard() {
+        let mut p = Page::new();
+        p.search_focus = true;
+        p.side_on = true;
+        p.side_left();
+        assert!(!p.search_focus && !p.side_on);
+        use crate::ui::textin::Fields;
+        assert_eq!(p.text_focus(), None);
     }
 
     fn queue_page() -> Page {
@@ -1545,6 +1950,50 @@ mod tests {
         q.sel = Some(0);
         assert_eq!(q.delete_selected(), Act::None);
         assert_eq!(q.delete_selected(), Act::None);
+    }
+
+    #[test]
+    fn enter_on_a_queued_message_or_domain_shows_its_details_and_copy_takes_them() {
+        let mut p = queue_page();
+        p.sel = Some(0);
+        let id = format!("queue:{}", p.table.rows[0].id);
+        assert_eq!(p.key(&KeyName::Enter, Mods::default()), Act::Details(id.clone()));
+        assert_eq!(p.dialog.as_ref().map(Dialog::stage), Some("running"));
+        let res = crate::ui::demo_admin::details(&id);
+        p.action_done(&id, res.clone());
+        assert_eq!(p.dialog.as_ref().map(Dialog::stage), Some("result"));
+        assert!(res.as_ref().unwrap().iter().any(|(_, v)| v.contains("Greylisted")));
+        // Copy (the first button), then Done closes it
+        assert_eq!(p.details_copy(), Act::Copy(admin::details_text(&res.unwrap())));
+        let d = builder(p.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(d.buttons.len(), 2);
+        assert_eq!(p.dlg_focus, 1);
+        // long values wrap; nothing is cut but the lines past the most shown
+        let dl = details_lines(&[("bob@example.org".into(), format!("Temporary failure · 451 4.7.1 · {}", "x".repeat(300)))], 80);
+        assert_eq!(dl[0], (true, "bob@example.org".to_string()));
+        assert!(dl.len() >= 5 && dl[1..].iter().all(|(m, l)| !m && l.chars().count() <= 80));
+        assert!(dl[1].1.starts_with("Temporary failure · 451 4.7.1"));
+        let many: Vec<(String, String)> = (0..40).map(|i| (format!("k{i}"), "v".into())).collect();
+        let dl = details_lines(&many, 80);
+        assert_eq!(dl.len(), DETAILS_LINES);
+        assert_eq!(dl.last().unwrap().1, "57 more lines: Copy takes them all");
+        assert_eq!(p.dialog_key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
+        assert!(p.dialog.is_none());
+        // Domains: the DNS records
+        let mut q = Page::new();
+        q.go(Nav::of_side("domains").unwrap(), "");
+        q.set_table(crate::ui::demo_admin::section("domains", ""));
+        q.sel = Some(0);
+        assert!(matches!(q.key(&KeyName::Enter, Mods::default()), Act::Details(i) if i.starts_with("dns:")));
+        // a failed read has Done alone
+        q.action_done(&format!("dns:{}", q.table.rows[0].id), Err("No".into()));
+        assert_eq!(builder(q.dialog.as_ref().unwrap()).unwrap().buttons.len(), 1);
+        // Accounts has no details
+        let mut a = Page::new();
+        a.go(Nav::of_side("accounts").unwrap(), "");
+        a.set_table(crate::ui::demo_admin::section("accounts", ""));
+        a.sel = Some(0);
+        assert_eq!(a.key(&KeyName::Enter, Mods::default()), Act::None);
     }
 
     #[test]

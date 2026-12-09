@@ -4,8 +4,9 @@
 //!
 //! Every call names the signed-in account and checks the answer is for it; a record that names
 //! another owner, a list that changes while it is read, or an answer that does not say a change
-//! was made is an error, not a success. The section stays hidden until the server answers with
-//! anything but "not supported" (most servers, Stalwart Community among them, have none).
+//! was made is an error, not a success. The section is never hidden without a word: when it is
+//! missing the page says why (no capability, sign in again, refused by the server). Stalwart
+//! v1.2.4 has them and does not gate them to Enterprise.
 use crate::jmap::Client;
 use serde_json::{json, Value};
 
@@ -40,12 +41,40 @@ impl MErr {
     pub fn http(status: Option<u16>, desc: &str) -> MErr {
         match status { Some(403) => MErr::new("forbidden", desc), Some(401) => MErr::new("unauthorized", desc), _ => MErr::new("transport", desc) }
     }
-    /// maskedEmailUnavailable: not supported, or Stalwart Community's enterprise-only answer.
+    /// maskedEmailUnavailable: not supported. The `forbidden` + "only available in the enterprise edition"
+    /// arm is for servers before v1.1.1, which gated MaskedEmail to Enterprise; it is dead on v1.2.4,
+    /// where only ArchivedItem, Metric and Trace are Enterprise-gated.
     pub fn unavailable(&self) -> bool {
         matches!(self.kind.as_str(), "unknownMethod" | "unknownCapability" | "notImplemented" | "unsupported")
             || (self.kind == "forbidden" && self.desc.to_lowercase().contains("only available in the enterprise edition"))
     }
     pub fn forbidden(&self) -> bool { self.kind == "forbidden" && !self.unavailable() }
+}
+
+/// Domains of the account's own addresses, as its identities list them (Bulwark
+/// maskedAddressDomains): Stalwart only accepts a domain the account has an address on.
+pub fn address_domains<'a>(emails: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = emails.into_iter().filter_map(|e| {
+        let at = e.rfind('@').filter(|&i| i > 0)?;
+        let d = e[at + 1..].trim().to_lowercase();
+        let ok = d.contains('.') && d.split('.').all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+        ok.then_some(d)
+    }).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What the page tells when it cannot show masked addresses (never a silent hide): the line and
+/// whether signing in again can cure it. `oauth`: a browser sign-in that lacks a scope it asked for (`oauth::lacks_requested_scope`); `forbidden`: the server
+/// refused the list.
+pub fn why_missing(oauth: bool, forbidden: bool) -> (&'static str, &'static str, bool) {
+    match (forbidden, oauth) {
+        (true, true) => ("Not allowed with this sign-in", "The server refused the list of masked addresses. A browser sign-in that did not include the account settings permission is refused. Sign in again to allow it. If this stays the same, your server or sign-in provider does not allow it.", true),
+        (true, false) => ("Not allowed", "Your current session is not allowed to list masked addresses.", false),
+        (false, true) => ("Not available with this sign-in", "Your browser sign-in does not include the permission masked addresses need, or the server does not offer them. Sign in again to allow it. If this stays the same, your server or sign-in provider does not offer them.", true),
+        (false, false) => ("Not available", "This account or server does not offer masked addresses.", false),
+    }
 }
 
 /// The capability of the signed-in account, never a server-wide one or another account's.
@@ -79,7 +108,7 @@ pub fn verify_record(raw: &Value, account: &str, prop: &str) -> Result<Masked, M
 /// Reads the account's masked addresses through `send` (one request in, its method responses
 /// out): x:MaskedEmail/query pages filtered by the account, then /get in batches. Stops only at
 /// a verified complete result; an empty first page is confirmed with an empty /get, so a query
-/// that works where the objects do not (Stalwart Community) does not show an empty list.
+/// that works where the objects do not does not show an empty list.
 pub fn list_with(account: &str, prop: &str, max_get: usize, mut send: impl FnMut(Value) -> Result<Vec<Value>, MErr>) -> Result<Vec<Masked>, MErr> {
     let props = json!(["id", "accountId", "email", "forDomain", "description", prop]);
     let batch = max_get.clamp(1, 50);
@@ -132,16 +161,29 @@ pub fn list_with(account: &str, prop: &str, max_get: usize, mut send: impl FnMut
 
 /// The create object: no description or website is null (Stalwart refuses an empty string).
 pub fn create_args(account: &str, prop: &str, description: &str, website: &str) -> Value {
+    create_args_in(account, prop, description, website, "")
+}
+
+/// As [`create_args`], with the domain of the new address (Bulwark 1.22.0, #1703). Empty leaves
+/// it out, so the server uses the domain of the account name.
+pub fn create_args_in(account: &str, prop: &str, description: &str, website: &str, email_domain: &str) -> Value {
     let or_null = |s: &str| if s.trim().is_empty() { Value::Null } else { json!(s.trim()) };
     let mut o = json!({"description": or_null(description), "forDomain": or_null(website)});
     o[prop] = json!(true);
+    if !email_domain.trim().is_empty() { o["emailDomain"] = json!(email_domain.trim()); }
     json!({"accountId": account, "create": {"new": o}})
 }
 
 /// The answer to a create: the new id.
 pub fn created(resp: &[Value], account: &str) -> Result<String, MErr> {
     let r = result(resp, "x:MaskedEmail/set", account)?;
-    if let Some(e) = r["notCreated"].get("new") { return Err(MErr::set_error(e)); }
+    if let Some(e) = r["notCreated"].get("new") {
+        // a refused domain is about this one choice, not a missing permission
+        if e["type"] == "forbidden" && e["properties"].as_array().is_some_and(|p| p.iter().any(|x| x == "emailDomain")) {
+            return Err(MErr { set: true, ..MErr::new("domainNotAllowed", e["description"].as_str().unwrap_or("")) });
+        }
+        return Err(MErr::set_error(e));
+    }
     r["created"]["new"]["id"].as_str().map(String::from).ok_or_else(|| MErr::new("invalidResponse", ""))
 }
 
@@ -196,8 +238,12 @@ pub fn list(c: &Client) -> Result<Vec<Masked>, MErr> {
 }
 
 pub fn create(c: &Client, description: &str, website: &str) -> Result<String, MErr> {
+    create_in(c, description, website, "")
+}
+
+pub fn create_in(c: &Client, description: &str, website: &str, email_domain: &str) -> Result<String, MErr> {
     let (acc, cap) = context(c).ok_or_else(|| MErr::new("unsupported", ""))?;
-    let r = send(c, cap, json!([["x:MaskedEmail/set", create_args(&acc, enabled_prop(cap), description, website), "masked"]]))?;
+    let r = send(c, cap, json!([["x:MaskedEmail/set", create_args_in(&acc, enabled_prop(cap), description, website, email_domain), "masked"]]))?;
     created(&r, &acc)
 }
 
@@ -237,6 +283,7 @@ pub fn notice(kind: &str, e: &MErr) -> &'static str {
             else { "The address was not deleted. Refresh the list before trying again." };
     }
     match (e.kind.as_str(), kind) {
+        ("domainNotAllowed", _) => "The server does not allow masked addresses on that domain. Pick another domain or the default.",
         ("forbidden", "create") => "The server did not allow creating a masked address with this session.",
         ("forbidden", _) => "The server did not allow editing masked addresses with this session. You can still copy addresses.",
         ("overQuota", _) => "The server's masked address quota has been reached. Disabled addresses may still count towards the limit.",
@@ -324,7 +371,7 @@ mod tests {
         assert!(ent.unavailable() && !ent.forbidden());
         let perm = MErr::new("forbidden", "no");
         assert!(perm.forbidden() && !perm.unavailable());
-        // Community: the query works, the get does not
+        // a server where the query works but the get does not
         let r = list_with(ACC, "enable", 50, |c: Value| {
             if c[0][0] == "x:MaskedEmail/query" { Ok(vec![json!(["x:MaskedEmail/query", {"accountId": ACC, "ids": [], "total": 0}, "masked"])]) }
             else { Ok(vec![json!(["error", {"type": "forbidden", "description": "only available in the enterprise edition"}, "masked"])]) }
@@ -334,6 +381,11 @@ mod tests {
 
     #[test]
     fn request_shapes() {
+        assert_eq!(create_args_in(ACC, "enable", "", "", " mask.example "), json!({"accountId": ACC, "create": {"new": {"description": null, "forDomain": null, "enable": true, "emailDomain": "mask.example"}}}));
+        assert_eq!(address_domains(["a@B.example", "c@b.example", "bad", "x@y", "@z.example"]), vec!["b.example".to_string()]);
+        let refused = json!(["x:MaskedEmail/set", {"accountId": ACC, "notCreated": {"new": {"type": "forbidden", "properties": ["emailDomain"], "description": "no"}}}, "m"]);
+        assert_eq!(created(&[refused], ACC).unwrap_err().kind, "domainNotAllowed");
+        assert!(why_missing(true, false).2 && why_missing(true, true).2 && !why_missing(false, false).2);
         assert_eq!(create_args(ACC, "enable", "", " shop.example "), json!({"accountId": ACC, "create": {"new": {"description": null, "forDomain": "shop.example", "enable": true}}}));
         assert_eq!(update_args(ACC, "enabled", "m1", Some(""), Some(false)).unwrap(), json!({"accountId": ACC, "update": {"m1": {"description": null, "enabled": false}}}));
         assert_eq!(update_args(ACC, "enable", "m1", None, None).unwrap_err().kind, "invalidProperties");

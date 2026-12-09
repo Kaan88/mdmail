@@ -263,6 +263,9 @@ impl Shell {
     pub(super) fn sel_label(&self, a: SelAct, ids: &[String]) -> &'static str {
         let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
         let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        if a == SelAct::Archive {
+            if let Some((_, label)) = self.archive_slot(ids, self.open.as_deref().unwrap_or("")) { return label; }
+        }
         a.label_for(unread, junk)
     }
 
@@ -270,7 +273,7 @@ impl Shell {
     fn sel_cmd(&self, a: SelAct, ids: &[String]) -> reading::Cmd {
         use reading::Cmd;
         match a {
-            SelAct::Archive => Cmd::Mail("archive".into()),
+            SelAct::Archive => Cmd::Mail(reading::SLOT.into()),
             SelAct::Delete => Cmd::Mail("delete".into()),
             SelAct::Read => {
                 let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);

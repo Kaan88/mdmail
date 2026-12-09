@@ -60,7 +60,7 @@ fn test_root() -> &'static PathBuf {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         let mut nonce = [0; 8];
-        getrandom::getrandom(&mut nonce).expect("generate test directory suffix");
+        getrandom::fill(&mut nonce).expect("generate test directory suffix");
         let suffix = u64::from_ne_bytes(nonce);
         std::env::temp_dir().join(format!("mdmail-test-{}-{suffix:016x}", std::process::id()))
     })
@@ -206,13 +206,21 @@ const RISKY_EXTENSIONS: &[&str] = &[
     "iso", "img", "vhd", "vhdx", "one", "xll", "appref-ms", "settingcontent-ms", "chm", "cab", "py", "pyw",
 ];
 
+/// macOS and Linux file types that run code or point at something that does (F27). Checked on
+/// every OS: a Windows user asked about one loses nothing.
+const UNIX_RISKY_EXTENSIONS: &[&str] = &[
+    "desktop", "appimage", "sh", "bash", "zsh", "csh", "ksh", "fish", "run", "bin", "command", "tool", "terminal",
+    "inetloc", "fileloc", "webloc", "pkg", "mpkg", "dmg", "app", "workflow", "scpt", "scptd", "applescript",
+    "osax", "prefpane", "kext", "jnlp", "deb", "rpm", "flatpakref", "snap", "pl", "rb",
+];
+
 /// Whether opening an attachment called `name` could run a program: the denylist (the last
 /// extension, so `invoice.pdf.exe` and a name with trailing dots or spaces, which Windows drops,
 /// count), or on Windows the shell's own verdict for the extension (`AssocIsDangerous`).
 pub fn risky_attachment(name: &str) -> bool {
     let n = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
     let Some(ext) = n.rsplit_once('.').map(|(_, e)| e) else { return false };
-    if RISKY_EXTENSIONS.contains(&ext) { return true; }
+    if RISKY_EXTENSIONS.contains(&ext) || UNIX_RISKY_EXTENSIONS.contains(&ext) { return true; }
     #[cfg(windows)]
     {
         let w: Vec<u16> = format!(".{ext}").encode_utf16().chain(std::iter::once(0)).collect();
@@ -253,7 +261,21 @@ ZoneId=3
 ")
 }
 
-#[cfg(not(windows))]
+/// macOS: the `com.apple.quarantine` attribute, so Gatekeeper asks before the file (or what it
+/// unpacks to) runs. Set with the system's `xattr` tool to keep this free of FFI. Not built or
+/// run yet (F27): only the Windows build is tested here.
+#[cfg(target_os = "macos")]
+pub fn mark_from_internet(path: &Path) -> std::io::Result<()> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let ok = std::process::Command::new("/usr/bin/xattr")
+        .arg("-w").arg("com.apple.quarantine").arg(format!("0083;{secs:x};mdmail;")).arg(path)
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status()?.success();
+    if ok { Ok(()) } else { Err(std::io::Error::other("xattr failed")) }
+}
+
+/// Linux has no common "from the internet" mark: the risky-type question covers it.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn mark_from_internet(_path: &Path) -> std::io::Result<()> { Ok(()) }
 
 /// Writes a file the user saved from mail and marks it as downloaded ([`mark_from_internet`]).
@@ -721,7 +743,8 @@ mod tests {
     #[test]
     fn risky_attachments() {
         for n in ["a.exe", "A.SCR", "x.pdf.exe", "setup.msi", "m.docm", "run.ps1", "x.js", "link.lnk", "web.url", "a.exe.", "a.exe ", "r.reg", "t.jar", "q.HTA", "weird name.vbs",
-            "a.iso", "a.img", "a.vhd", "a.vhdx", "a.one", "a.xll", "a.appref-ms", "a.settingcontent-ms", "a.chm", "a.cab", "a.py", "a.PYW", "invoice.pdf.hta"] {
+            "a.iso", "a.img", "a.vhd", "a.vhdx", "a.one", "a.xll", "a.appref-ms", "a.settingcontent-ms", "a.chm", "a.cab", "a.py", "a.PYW", "invoice.pdf.hta",
+            "x.desktop", "x.AppImage", "x.sh", "x.command", "x.terminal", "x.inetloc", "x.pkg", "x.dmg", "x.app", "x.webloc"] {
             assert!(risky_attachment(n), "{n}");
         }
         for n in ["notes.txt", "photo.jpg", "a.pdf", "noextension", "exe", "report.docx", ".hidden"] {

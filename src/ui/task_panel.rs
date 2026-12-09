@@ -1,5 +1,5 @@
 //! The Tasks view's side panel (mockup `cal-tasks.html`, Bulwark task-modal.tsx): the title, done,
-//! due date and time, priority, list, repeat, the steps (a checklist) and the notes of one task.
+//! due date and time, priority, list, repeat, reminder, status, the steps (a checklist) and the notes of one task.
 //! It edits a [`TaskForm`]; what goes to the server is [`cal_extra::task_patch`] of the form
 //! against the last one written, so only what changed is sent. Choices write at once; text
 //! (title, a step, notes) writes when it is left (Enter, another place pressed, the panel closed).
@@ -8,6 +8,8 @@ use crate::ui::textin::UndoPass;
 use super::icons;
 use super::metrics::Metrics;
 use crate::cal_extra::{self, TaskForm, TaskItem};
+use crate::recurrence::Rule;
+use super::repeat_dialog::{RepeatDialog, RepeatOut, RText};
 use chrono::{Datelike, NaiveDate};
 use mdshared_ui::controls::checkbox::{self, State};
 use mdshared_ui::controls::field::{self, FramedField};
@@ -31,6 +33,9 @@ const TIME_W_24H: f32 = 76.0;
 const TIME_W_12H: f32 = 96.0;
 const NOTES_H: f32 = 84.0;
 const REPEATS: [&str; 5] = ["Never", "Daily", "Weekly", "Monthly", "Yearly"];
+/// The task's progress, by [`TaskForm::progress`] (Bulwark task-modal's Progress).
+const STATUSES: [&str; 4] = ["Not started", "In progress", "Completed", "Cancelled"];
+const CUSTOM_REMINDER: &str = "Custom reminder";
 
 /// What the panel asks of the page.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,16 +50,18 @@ pub enum TAct {
     Delete(String),
     /// Write these changes to the task.
     Patch(String, Map<String, Value>),
+    /// Make a subtask of the task (its id) with this title (Bulwark "Add subtask…", #1048).
+    NewSubtask(String, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PFoc { None, Title, Due, DueTime, Step, Notes, RetryNotes }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Step(usize), StepRemove(usize), AddStep, StepField, Notes, RetryNotes }
+enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, AddSubtask, Parent, StepField, Notes, RetryNotes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { List, Repeat }
+enum DropKind { List, Repeat, Reminder, Status, Parent }
 
 pub struct TaskPanel {
     pub id: String,
@@ -69,8 +76,22 @@ pub struct TaskPanel {
     list: String,
     repeat: i32,
     repeat_text: String,
+    /// The custom rule (with `repeat` 5).
+    rule: Option<Rule>,
+    /// The custom repeat dialog (shared with the event editor), open over the window.
+    cust: Option<Box<RepeatDialog>>,
     steps: Vec<(String, bool)>,
     adding: bool,
+    /// The step field takes a subtask's title instead of a step (Enter makes the subtask).
+    sub_mode: bool,
+    /// The uid of the task this one is a subtask of (empty: none), and the tasks it may be one
+    /// of (uid, title: its own list, no loop; set by the page).
+    parent: String,
+    parents: Vec<(String, String)>,
+    /// The parent's title when it is not one of `parents` (another list, hidden).
+    parent_title: String,
+    /// A subtask title typed and left (the field lost the keyboard): made by the page.
+    pending_sub: Option<String>,
     step_field: FramedField,
     /// The pointer's editing of the title and the step being added (`ui::textin`).
     title_in: FieldInput,
@@ -121,7 +142,7 @@ impl TaskPanel {
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
@@ -132,6 +153,18 @@ impl TaskPanel {
     /// The state last written.
     pub fn written(&self) -> &TaskForm { &self.base }
     pub fn set_locked(&mut self, on: bool) { self.locked = on; }
+    /// The tasks the "Subtask of" list offers (uid, title).
+    pub fn set_parents(&mut self, v: Vec<(String, String)>, parent_title: String) { self.parents = v; self.parent_title = parent_title; }
+    /// A subtask title left in the field, to be made (the task's id and the title).
+    pub fn take_subtask(&mut self) -> Option<(String, String)> { self.pending_sub.take().map(|t| (self.id.clone(), t)) }
+    /// Make the task a subtask of `uid` (empty: none); only a task the list offers.
+    pub fn set_parent(&mut self, uid: &str) { if uid.is_empty() || self.parents.iter().any(|p| p.0 == uid) { self.parent = uid.to_string(); } }
+    /// Ask for a subtask titled `title` (the automation channel and the tests).
+    pub fn add_subtask(&mut self, title: &str) -> TAct {
+        let t = title.trim();
+        if self.locked || t.is_empty() { return TAct::None; }
+        TAct::NewSubtask(self.id.clone(), t.to_string())
+    }
     pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
         super::kit::scroll::Extent::vertical(self.body, self.content_h, self.scroll)
     }
@@ -139,9 +172,9 @@ impl TaskPanel {
     pub fn scroll_pos(&self) -> f32 { self.scroll }
     pub fn set_scroll(&mut self, s: f32) { self.scroll = s; }
     /// The panel has the keyboard or a popup open: keys are its.
-    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.is_some() || self.due.is_open() }
+    pub fn captures(&self) -> bool { self.focus != PFoc::None || self.drop.is_some() || self.due.is_open() || self.cust.is_some() }
     /// A press is held on one of its buttons.
-    pub fn pressing(&self) -> bool { self.pressed.is_some() || self.due.is_open() }
+    pub fn pressing(&self) -> bool { self.pressed.is_some() || self.due.is_open() || self.cust.is_some() }
     /// Something else was pressed: popups close, text in the fields is written.
     pub fn blur(&mut self) -> TAct {
         self.drop = None;
@@ -154,10 +187,12 @@ impl TaskPanel {
     }
 
     /// Whether typed text goes to the panel.
-    pub fn wants_text(&self) -> bool { matches!(self.focus, PFoc::Title | PFoc::Step | PFoc::Notes | PFoc::Due | PFoc::DueTime) }
+    pub fn wants_text(&self) -> bool { self.cust.is_some() || matches!(self.focus, PFoc::Title | PFoc::Step | PFoc::Notes | PFoc::Due | PFoc::DueTime) }
     pub fn notes_focused(&self) -> bool { self.focus == PFoc::Notes }
     /// A list or the calendar is open over the notes.
-    pub fn overlay_open(&self) -> bool { self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() }
+    pub fn overlay_open(&self) -> bool { self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() || self.cust.is_some() }
+    /// The custom repeat dialog is open.
+    pub fn repeat_dialog_open(&self) -> bool { self.cust.is_some() }
     pub fn focus_notes(&mut self) { self.focus = PFoc::Notes; self.drop = None; }
     pub fn has_focus(&self) -> bool { self.focus != PFoc::None }
 
@@ -170,7 +205,9 @@ impl TaskPanel {
             due_date: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             has_time: time.is_some(), due_time: time.map(|t| format!("{:02}:{:02}", t.hour(), t.minute())).unwrap_or_else(|| "09:00".into()),
             priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
+            rule: self.rule.clone().filter(|_| self.repeat == 5), alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts, start: self.base.start.clone(), due_raw: self.base.due_raw.clone(),
             steps: self.steps.clone(), list: self.list.clone(),
+            uid: self.base.uid.clone(), parent: self.parent.clone(), related: self.base.related.clone(),
         }
     }
 
@@ -178,7 +215,7 @@ impl TaskPanel {
     pub fn summary(&self) -> Value {
         let f = self.form();
         serde_json::json!({"id": self.id, "title": f.title, "done": self.done, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
-            "list": f.list, "repeat": f.repeat, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
+            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": f.progress, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
     }
 
     // ---- the automation channel and tests set the fields as hands would ----
@@ -186,7 +223,44 @@ impl TaskPanel {
     pub fn set_notes(&mut self, t: &str) { self.notes.set_text(t); }
     pub fn set_priority(&mut self, level: i32) { self.priority = level.clamp(0, 3); }
     pub fn set_done(&mut self, on: bool) { self.done = on; }
-    pub fn set_repeat(&mut self, n: i32) { if (0..=4).contains(&n) { self.repeat = n; self.repeat_text.clear(); } }
+    /// A reminder choice ([`cal_extra::TASK_ALERTS`]).
+    pub fn set_alert(&mut self, n: i32) { if (0..cal_extra::TASK_ALERTS.len() as i32).contains(&n) { self.alert = n; } }
+    /// A status ([`STATUSES`]): Completed is the done box.
+    pub fn set_progress(&mut self, n: i32) { if (0..=3).contains(&n) { self.progress = n; self.done = n == 2; } }
+    pub fn set_repeat(&mut self, n: i32) { if (0..=4).contains(&n) { self.repeat = n; self.repeat_text.clear(); self.rule = None; } }
+    /// A rule from the custom repeat dialog: a plain one is its preset.
+    pub fn set_custom_rule(&mut self, r: Rule) {
+        if r.is_simple() {
+            self.set_repeat(match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 });
+        } else {
+            self.repeat = 5;
+            self.repeat_text = r.summary();
+            self.rule = Some(r);
+        }
+    }
+
+    /// Opens the custom repeat dialog on the task's rule, repeating from its due date (its start,
+    /// or today, without one), as Bulwark's task modal does.
+    pub fn open_custom_repeat(&mut self) {
+        if self.locked { return; }
+        let due = self.due.date().map(naive).map(|d| d.and_time(self.due.time().and_then(|t| chrono::NaiveTime::from_hms_opt(t.hour() as u32, t.minute() as u32, 0)).unwrap_or_default()));
+        let start = due.or_else(|| crate::recurrence::parse_local(&self.base.start)).unwrap_or_else(|| self.today.and_hms_opt(9, 0, 0).unwrap());
+        self.cust = Some(Box::new(RepeatDialog::new(self.rule.as_ref().filter(|_| self.repeat == 5), start, self.first_weekday)));
+        self.drop = None;
+        self.focus = PFoc::None;
+    }
+
+    /// The custom rule the open dialog gives (the automation channel and the tests).
+    pub fn custom_rule(&self) -> Option<Rule> { self.cust.as_ref().map(|c| c.rule()) }
+
+    /// The dialog's answer: Done writes the rule.
+    fn cust_out(&mut self, o: RepeatOut) -> TAct {
+        match o {
+            RepeatOut::Open => TAct::Redraw,
+            RepeatOut::Cancel => { self.cust = None; TAct::Redraw }
+            RepeatOut::Done(r) => { self.cust = None; self.set_custom_rule(r); self.flush_idle() }
+        }
+    }
     pub fn set_due(&mut self, d: Option<NaiveDate>, time: Option<(u8, u8)>) {
         self.due.set_date(d.map(date_of));
         self.due.set_time(time.and_then(|(h, m)| Time::new(h, m)));
@@ -223,6 +297,10 @@ impl TaskPanel {
         let patch = cal_extra::task_patch(&self.base, &cur, &crate::platform::local_tz());
         if patch.is_empty() { return TAct::None; }
         self.base = TaskForm { title: if cur.title.trim().is_empty() { self.base.title.clone() } else { cur.title.clone() }, ..cur };
+        // what the server now holds, so a start keeps following the due date
+        if let Some(s) = patch.get("start") { self.base.start = s.as_str().unwrap_or("").into(); }
+        if let Some(d) = patch.get("due") { self.base.due_raw = d.as_str().unwrap_or("").into(); }
+        if let Some(rel) = patch.get("relatedTo") { self.base.related = rel.clone(); }
         TAct::Patch(self.id.clone(), patch)
     }
 
@@ -236,6 +314,7 @@ impl TaskPanel {
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.ptr = (x, y);
+        if let Some(c) = self.cust.as_mut() { return c.pointer_move(x, y); }
         let h = self.hit_at(x, y);
         let listed = self.due.time_list_pointer(x, y);
         let changed = h != self.hover || self.due.is_open() || listed;
@@ -252,10 +331,11 @@ impl TaskPanel {
         }
     }
 
-    pub fn contains(&self, x: f32, y: f32) -> bool { self.rect.contains(x, y) || self.due.is_open() || self.drop.as_ref().is_some_and(Drop::is_open) }
+    pub fn contains(&self, x: f32, y: f32) -> bool { self.cust.is_some() || self.rect.contains(x, y) || self.due.is_open() || self.drop.as_ref().is_some_and(Drop::is_open) }
 
     pub fn press(&mut self, x: f32, y: f32) -> TAct {
         self.ptr = (x, y);
+        if let Some(c) = self.cust.as_mut() { c.press(x, y); return TAct::Redraw; }
         let today = date_of(self.today);
         let labels = self.labels();
         if self.due.is_open() {
@@ -289,6 +369,7 @@ impl TaskPanel {
 
     pub fn release(&mut self, x: f32, y: f32) -> TAct {
         self.ptr = (x, y);
+        if let Some(c) = self.cust.as_mut() { let o = c.release(x, y); return self.cust_out(o); }
         let o = self.due.release(self.due_r, x, y);
         if o == Outcome::Changed { return self.flush_idle(); }
         let Some(p) = self.pressed.take() else { return TAct::Redraw };
@@ -306,13 +387,15 @@ impl TaskPanel {
             PHit::Prio(i) => { let level = [3, 2, 1][i.min(2)]; self.priority = if self.priority == level { 0 } else { level }; }
             PHit::Step(i) => self.toggle_step(i),
             PHit::StepRemove(i) => self.remove_step(i),
-            PHit::AddStep => { self.adding = true; self.focus = PFoc::Step; return TAct::Redraw; }
+            PHit::AddStep => { self.start_adding(false); return TAct::Redraw; }
+            PHit::AddSubtask => { if !self.locked { self.start_adding(true); } return TAct::Redraw; }
             _ => return TAct::Redraw,
         }
         self.flush_idle()
     }
 
     pub fn wheel(&mut self, dy: f32) -> bool {
+        if self.cust.is_some() { return false; }
         if self.due.time_list_open() {
             return self.due.time_list_wheel(self.ptr.0, self.ptr.1, dy);
         }
@@ -323,6 +406,15 @@ impl TaskPanel {
         changed
     }
 
+    /// Opens the field under the steps for a step, or for a subtask's title.
+    fn start_adding(&mut self, sub: bool) {
+        if self.sub_mode != sub { self.step_field.field_mut().set_text(""); }
+        self.sub_mode = sub;
+        self.step_field.set_placeholder(if sub { "Subtask title, then Enter" } else { "Add a step" });
+        self.adding = true;
+        self.focus = PFoc::Step;
+    }
+
     fn labels(&self) -> Labels {
         let mut l = Labels::english();
         l.first_weekday = self.first_weekday;
@@ -331,7 +423,10 @@ impl TaskPanel {
     }
 
     fn drop_kind(hit: &PHit) -> Option<DropKind> {
-        match hit { PHit::List => Some(DropKind::List), PHit::Repeat => Some(DropKind::Repeat), _ => None }
+        match hit {
+            PHit::List => Some(DropKind::List), PHit::Repeat => Some(DropKind::Repeat),
+            PHit::Reminder => Some(DropKind::Reminder), PHit::Status => Some(DropKind::Status), PHit::Parent => Some(DropKind::Parent), _ => None,
+        }
     }
 
     fn dropdown_for(&self, kind: DropKind, anchor: Rect) -> Drop<DropKind> {
@@ -339,18 +434,48 @@ impl TaskPanel {
             DropKind::List => (self.lists.iter().map(|l| (l.1.clone(), Some(l.2))).collect(), self.lists.iter().position(|l| l.0 == self.list).unwrap_or(0)),
             DropKind::Repeat => {
                 let mut items: Vec<_> = REPEATS.iter().map(|s| (s.to_string(), None)).collect();
+                // a series repeats from its due date or start: without either, no custom rule (Bulwark task-modal)
                 if self.repeat == 5 { items.push((format!("Custom: {}", self.repeat_text), None)); }
+                else if self.can_repeat_custom() { items.push(("Custom\u{2026}".into(), None)); }
                 (items, self.repeat as usize)
             }
+            DropKind::Reminder => {
+                let mut items: Vec<_> = cal_extra::TASK_ALERTS.iter().map(|s| (s.to_string(), None)).collect();
+                if self.alert == cal_extra::TASK_ALERT_CUSTOM { items.push((CUSTOM_REMINDER.to_string(), None)); }
+                (items, self.alert.max(0) as usize)
+            }
+            DropKind::Status => (STATUSES.iter().map(|s| (s.to_string(), None)).collect(), self.status() as usize),
+            DropKind::Parent => {
+                let mut items = vec![("None".to_string(), None)];
+                items.extend(self.parents.iter().map(|p| (if p.1.is_empty() { "(untitled task)".to_string() } else { p.1.clone() }, None)));
+                (items, self.parents.iter().position(|p| p.0 == self.parent).map_or(0, |i| i + 1))
+            }
         };
-        Drop::new(kind, anchor, items, selected)
+        let drop = Drop::new(kind, anchor, items, selected);
+        // choosing the selected "Custom: ..." again opens the dialog on that rule
+        if kind == DropKind::Repeat { drop.reselect() } else { drop }
+    }
+
+    /// The "Subtask of" row: it has a parent, or a task of its list could be one.
+    fn shows_parent(&self) -> bool { !self.parent.is_empty() || (!self.locked && !self.parents.is_empty()) }
+
+    /// A custom rule can be made: the panel writes, and the task has a due date or a start.
+    fn can_repeat_custom(&self) -> bool { !self.locked && (self.due.date().is_some() || !self.base.start.is_empty()) }
+
+    /// A choice from the Repeat list: a preset, or the custom dialog (its last row).
+    fn choose_repeat(&mut self, i: usize) -> TAct {
+        if i < REPEATS.len() { self.set_repeat(i as i32); return self.flush_idle(); }
+        if self.repeat == 5 || self.can_repeat_custom() { self.open_custom_repeat(); }
+        TAct::Redraw
     }
 
     pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        if let Some(c) = self.cust.as_mut() { c.observe_dropdown(event); return; }
         Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
     }
 
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> Option<TAct> {
+        if let Some(c) = self.cust.as_mut() { return c.dropdown_event(cx, keyed, event).then_some(TAct::Redraw); }
         if self.due.is_open() { return None; }
         if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
             self.drop = None;
@@ -379,7 +504,10 @@ impl TaskPanel {
             InputOutcome::Chosen(i) => {
                 match kind {
                     DropKind::List => { if let Some(list) = self.lists.get(i) { self.list.clone_from(&list.0); } }
-                    DropKind::Repeat => { if i < REPEATS.len() { self.repeat = i as i32; } }
+                    DropKind::Repeat => return Some(self.choose_repeat(i)),
+                    DropKind::Reminder => self.set_alert(i as i32),
+                    DropKind::Status => self.set_progress(i as i32),
+                    DropKind::Parent => { let uid = if i == 0 { String::new() } else { self.parents.get(i - 1).map(|p| p.0.clone()).unwrap_or_default() }; self.set_parent(&uid); }
                 }
                 Some(self.flush_idle())
             }
@@ -388,7 +516,21 @@ impl TaskPanel {
         }
     }
 
+    /// The status the panel shows: the done box decides Completed.
+    fn status(&self) -> i32 { if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress } }
+
     fn commit_step_text(&mut self) {
+        // a subtask's title left in the field is made (never a step); the field closes
+        if self.sub_mode {
+            let t = self.step_field.text().trim().to_string();
+            if !t.is_empty() && !self.locked { self.pending_sub = Some(t); }
+            if self.focus != PFoc::Step {
+                self.step_field.field_mut().set_text("");
+                self.sub_mode = false;
+                self.adding = false;
+            }
+            return;
+        }
         let t = self.step_field.text().trim().to_string();
         if self.adding && !t.is_empty() { self.steps.push((t, false)); self.step_field.field_mut().set_text(""); }
     }
@@ -402,6 +544,9 @@ impl TaskPanel {
         let mut order = vec![(Field(PFoc::Title), PHit::Title), (Field(PFoc::Due), PHit::Due)];
         if self.due.time().is_some() { order.push((Field(PFoc::DueTime), PHit::Due)); }
         order.extend([(Dropdown(DropKind::List), PHit::List), (Dropdown(DropKind::Repeat), PHit::Repeat)]);
+        if self.due.date().is_some() { order.push((Dropdown(DropKind::Reminder), PHit::Reminder)); }
+        order.push((Dropdown(DropKind::Status), PHit::Status));
+        if self.shows_parent() { order.push((Dropdown(DropKind::Parent), PHit::Parent)); }
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
         if self.notes_failed && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
@@ -437,6 +582,8 @@ impl TaskPanel {
     }
 
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>) -> TAct {
+        let today = self.today;
+        if let Some(c) = self.cust.as_mut() { let o = c.key(name, mods, typed, today); return self.cust_out(o); }
         let labels = self.labels();
         let td = date_of(self.today);
         let (r, area) = (self.due_r, self.rect);
@@ -448,8 +595,13 @@ impl TaskPanel {
                 _ => { let _ = self.title.key_pass(name, mods, typed); }
             },
             PFoc::Step => match name {
+                KeyName::Enter if self.sub_mode => {
+                    let t = self.step_field.text().to_string();
+                    self.step_field.field_mut().set_text("");
+                    return match self.add_subtask(&t) { TAct::None => TAct::Redraw, a => a };
+                }
                 KeyName::Enter => { self.adding = true; self.commit_step_text(); return match self.flush() { TAct::None => TAct::Redraw, a => a }; }
-                KeyName::Escape => { self.adding = false; self.step_field.field_mut().set_text(""); self.focus = PFoc::None; }
+                KeyName::Escape => { self.adding = false; self.sub_mode = false; self.step_field.field_mut().set_text(""); self.focus = PFoc::None; }
                 _ => { let _ = self.step_field.key_pass(name, mods, typed); }
             },
             PFoc::Due => { let o = self.due.key(name, mods, r, area, td, &labels); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
@@ -554,7 +706,27 @@ impl TaskPanel {
         p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Repeat", pal.muted, LABEL_W);
         let rep = if self.repeat == 5 { self.repeat_text.clone() } else { REPEATS[(self.repeat as usize).min(4)].to_string() };
         self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), &rep, PHit::Repeat, None);
-        y += ROW + 16.0;
+        y += ROW + 8.0;
+        // reminder: relative to the due date, so only with one
+        if self.due.date().is_some() {
+            p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Reminder", pal.muted, LABEL_W);
+            let rem = cal_extra::TASK_ALERTS.get(self.alert.max(0) as usize).copied().unwrap_or(CUSTOM_REMINDER);
+            self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), rem, PHit::Reminder, None);
+            y += ROW + 8.0;
+        }
+        // status
+        p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Status", pal.muted, LABEL_W);
+        let st = STATUSES[self.status().clamp(0, 3) as usize];
+        self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), st, PHit::Status, None);
+        y += ROW + 8.0;
+        // subtask of (Bulwark "Subtask of {title}", #1048): a task of the same list
+        if self.shows_parent() {
+            p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Subtask of", pal.muted, LABEL_W);
+            let cur = self.parents.iter().find(|q| q.0 == self.parent).map(|q| q.1.clone()).unwrap_or_else(|| if self.parent.is_empty() { "None".into() } else if self.parent_title.is_empty() { "A task not loaded".into() } else { self.parent_title.clone() });
+            self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), &cur, PHit::Parent, None);
+            y += ROW + 8.0;
+        }
+        y += 8.0;
         // steps
         let done_n = self.steps.iter().filter(|s| s.1).count();
         let head = if self.steps.is_empty() { "Steps".to_string() } else { format!("Steps  \u{b7}  {done_n} of {}", self.steps.len()) };
@@ -587,6 +759,13 @@ impl TaskPanel {
             p.icon(icons::PLUS, 12.0, lr.x + 8.0, lr.cy(), if hot { pal.text } else { pal.accent });
             p.text(Face::Ui, m.text_small, lr.x + 22.0, lr.cy(), "Add a step", if hot { pal.text } else { pal.accent }, 100.0);
             self.hits.push((PHit::AddStep, lr));
+            if !self.locked {
+                let sr = Rect::new(lr.right() + 8.0, y, 140.0, 26.0);
+                let hot = self.hover == Some(PHit::AddSubtask);
+                p.icon(icons::PLUS, 12.0, sr.x + 8.0, sr.cy(), if hot { pal.text } else { pal.accent });
+                p.text(Face::Ui, m.text_small, sr.x + 22.0, sr.cy(), "Add subtask\u{2026}", if hot { pal.text } else { pal.accent }, 110.0);
+                self.hits.push((PHit::AddSubtask, sr));
+            }
             y += 30.0;
         }
         y += 8.0;
@@ -623,16 +802,25 @@ impl TaskPanel {
         datepicker::draw_time_list(p, pal, &mut self.due, self.rect);
         if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, r); }
     }
+
+    /// The custom repeat dialog over the window `win` (drawn after the rest of the page).
+    pub fn draw_dialog(&mut self, p: &mut Painter, pal: &Palette, win: Rect, focused: bool) {
+        let today = self.today;
+        if let Some(c) = self.cust.as_mut() { c.draw(p, pal, win, focused, today); }
+    }
 }
 
 /// The panel's single-line fields, for the pointer's editing (`ui::textin`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextKey { Title, Step }
+pub enum TextKey { Title, Step, N, Count }
+
+fn text_key(k: RText) -> TextKey { match k { RText::N => TextKey::N, RText::Count => TextKey::Count } }
 
 impl textin::Fields for TaskPanel {
     type Key = TextKey;
 
     fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
+        if let Some(c) = self.cust.as_ref() { return c.text_at(x, y).map(text_key); }
         // an open list or calendar takes the press first
         if self.drop.as_ref().is_some_and(Drop::is_open) || self.due.is_open() { return None; }
         match self.hit_at(x, y) {
@@ -643,21 +831,27 @@ impl textin::Fields for TaskPanel {
     }
 
     fn text_focus(&self) -> Option<TextKey> {
+        if let Some(c) = self.cust.as_ref() { return c.text_focus().map(text_key); }
         match self.focus { PFoc::Title => Some(TextKey::Title), PFoc::Step => Some(TextKey::Step), _ => None }
     }
 
     fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
         let at = |h: PHit| self.hits.iter().find(|(k, _)| *k == h).map(|(_, r)| *r).unwrap_or_default();
         let (tr, sr) = (at(PHit::Title), at(PHit::StepField));
-        vec![
+        let mut v = vec![
             Slot { key: TextKey::Title, field: Field::Framed(&mut self.title), input: &mut self.title_in, r: tr },
             Slot { key: TextKey::Step, field: Field::Framed(&mut self.step_field), input: &mut self.step_in, r: sr },
-        ]
+        ];
+        if let Some(c) = self.cust.as_deref_mut() { v.extend(c.text_slots(text_key)); }
+        v
     }
 
-    fn text_edited(&mut self, _: TextKey) {}
+    fn text_edited(&mut self, k: TextKey) {
+        let r = match k { TextKey::N => RText::N, TextKey::Count => RText::Count, _ => return };
+        if let Some(c) = self.cust.as_deref_mut() { c.text_edited(r); }
+    }
 
-    fn text_menu_open(&self) -> bool { self.title_in.menu_open() || self.step_in.menu_open() }
+    fn text_menu_open(&self) -> bool { self.title_in.menu_open() || self.step_in.menu_open() || self.cust.as_ref().is_some_and(|c| c.text_menu_open()) }
 }
 
 #[cfg(test)]
@@ -747,6 +941,41 @@ mod tests {
     }
 
     #[test]
+    fn a_start_set_by_repeating_follows_later_due_moves() {
+        let mut p = panel();
+        p.set_repeat(2);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["start"], "2026-11-25T17:00:00");
+        p.set_due(NaiveDate::from_ymd_opt(2026, 11, 27), Some((17, 0)));
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["start"], patch["due"]);
+    }
+
+    #[test]
+    fn reminder_and_status_go_through() {
+        let mut p = panel();
+        p.set_alert(5);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch.keys().collect::<Vec<_>>(), ["alerts"]);
+        assert_eq!(patch["alerts"]["alert1"]["trigger"]["offset"], "-PT60M");
+        p.set_progress(1);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["progress"], "in-process");
+        assert!(!p.done);
+        p.set_progress(2);
+        assert!(p.done, "Completed ticks the box");
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["progress"], "completed");
+        p.set_progress(3);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["progress"], "cancelled");
+        p.set_alert(0);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert!(patch["alerts"].is_null());
+        assert_eq!(p.dropdown_for(DropKind::Reminder, Rect::default()).kind, DropKind::Reminder);
+    }
+
+    #[test]
     fn due_repeat_list_and_notes_go_through() {
         let mut p = panel();
         p.set_due(NaiveDate::from_ymd_opt(2026, 12, 1), None);
@@ -765,6 +994,62 @@ mod tests {
     }
 
     #[test]
+    fn custom_in_the_repeat_list_opens_the_shared_dialog_and_done_writes_the_rule() {
+        let mut p = panel();
+        let items = p.dropdown_for(DropKind::Repeat, Rect::default());
+        assert_eq!(items.kind, DropKind::Repeat);
+        p.open_custom_repeat();
+        assert!(p.repeat_dialog_open() && p.captures() && p.contains(-1.0, -1.0));
+        // weekly on the due date's weekday (Wednesday 2026-11-25), every 2 weeks
+        let r = p.custom_rule().unwrap();
+        assert_eq!((r.freq.as_str(), r.by_day.clone()), ("weekly", vec![(chrono::Weekday::Wed, None)]));
+        p.key(&KeyName::Backspace, Mods::default(), None);
+        p.key(&KeyName::Char('2'), Mods::default(), Some("2"));
+        let TAct::Patch(_, patch) = p.key(&KeyName::Enter, Mods::default(), None) else { panic!("a patch") };
+        assert!(!p.repeat_dialog_open());
+        assert_eq!(patch["recurrenceRules"][0]["interval"], 2);
+        assert_eq!(patch["recurrenceRules"][0]["byDay"][0]["day"], "we");
+        assert_eq!(patch["start"], "2026-11-25T17:00:00");
+        assert_eq!(p.summary()["repeat"], 5);
+        // reopened: the rule; Escape changes nothing
+        p.open_custom_repeat();
+        assert_eq!(p.custom_rule().unwrap().interval, 2);
+        assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), TAct::Redraw);
+        assert_eq!(p.flush(), TAct::None);
+        // back to every week (still on Wednesday: a custom rule)
+        p.open_custom_repeat();
+        p.key(&KeyName::Backspace, Mods::default(), None);
+        p.key(&KeyName::Char('1'), Mods::default(), Some("1"));
+        let TAct::Patch(_, patch) = p.key(&KeyName::Enter, Mods::default(), None) else { panic!("a patch") };
+        assert_eq!((p.form().repeat, p.form().rule.unwrap().interval), (5, 1));
+        assert_eq!(patch["recurrenceRules"][0]["interval"], 1);
+    }
+
+    #[test]
+    fn the_selected_custom_row_reopens_its_rule_and_a_dateless_task_has_none() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "Report", "due": "2026-11-25T17:00:00", "start": "2026-11-25T17:00:00", "timeZone": "UTC", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "interval": 2}]});
+        let it = TaskItem { id: "t1".into(), form: cal_extra::task_form(Some(&t)), repeat_text: cal_extra::task_repeat_text(&t), ..Default::default() };
+        let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
+        let d = p.dropdown_for(DropKind::Repeat, Rect::default());
+        assert_eq!(d.kind, DropKind::Repeat);
+        // the selected row chosen again (the list reselects)
+        assert_eq!(p.choose_repeat(5), TAct::Redraw);
+        assert_eq!(p.custom_rule().unwrap().interval, 2);
+        p.key(&KeyName::Escape, Mods::default(), None);
+        // locked: no dialog
+        p.set_locked(true);
+        p.choose_repeat(5);
+        assert!(!p.repeat_dialog_open());
+        // no due date and no start: no Custom row, no dialog
+        let mut q = panel();
+        q.set_due(None, None);
+        assert!(!q.can_repeat_custom());
+        q.choose_repeat(5);
+        assert!(!q.repeat_dialog_open());
+    }
+
+    #[test]
     fn a_title_waits_for_enter_and_an_empty_one_is_not_written() {
         let mut p = panel();
         p.focus = PFoc::Title;
@@ -774,5 +1059,89 @@ mod tests {
         assert_eq!(patch["title"], "Book the cabin");
         p.set_title("   ");
         assert_eq!(p.flush(), TAct::None);
+    }
+
+    #[test]
+    fn the_panel_sets_and_clears_the_parent_and_asks_for_subtasks() {
+        let t = serde_json::json!({"@type": "Task", "id": "t1", "uid": "uid-t1", "title": "Child", "calendarIds": {"c1": true}});
+        let it = TaskItem { id: "t1".into(), title: "Child".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
+        let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
+        p.set_parents(vec![("uid-p".into(), "Parent".into())], String::new());
+        // only an offered task
+        p.set_parent("uid-nope");
+        assert_eq!(p.flush(), TAct::None);
+        p.set_parent("uid-p");
+        let TAct::Patch(id, patch) = p.flush() else { panic!("no write") };
+        assert_eq!(id, "t1");
+        assert_eq!(patch["relatedTo"], serde_json::json!({"uid-p": {"@type": "Relation", "relation": {"parent": true}}}));
+        assert!(p.is_clean());
+        p.set_parent("");
+        let TAct::Patch(_, patch) = p.flush() else { panic!("no write") };
+        assert_eq!(patch["relatedTo"], Value::Null);
+        assert_eq!(p.add_subtask("  Book the van "), TAct::NewSubtask("t1".into(), "Book the van".into()));
+        assert_eq!(p.add_subtask("  "), TAct::None);
+        p.set_locked(true);
+        assert_eq!(p.add_subtask("x"), TAct::None);
+    }
+
+    fn sub_panel() -> TaskPanel {
+        let t = serde_json::json!({"@type": "Task", "id": "t1", "uid": "uid-t1", "title": "Parent", "calendarIds": {"c1": true}});
+        let it = TaskItem { id: "t1".into(), title: "Parent".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
+        TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1)
+    }
+
+    #[test]
+    fn enter_in_subtask_mode_makes_a_subtask_never_a_step() {
+        let mut p = sub_panel();
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Book the van");
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), TAct::NewSubtask("t1".into(), "Book the van".into()));
+        assert!(p.steps.is_empty() && p.step_field.text().is_empty());
+        assert_eq!(p.take_subtask(), None);
+    }
+
+    #[test]
+    fn leaving_a_typed_subtask_title_makes_it() {
+        // blur (a press elsewhere, another task picked, the panel closed)
+        let mut p = sub_panel();
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Pack");
+        p.blur();
+        assert!(p.steps.is_empty() && !p.sub_mode && !p.adding);
+        assert_eq!(p.take_subtask(), Some(("t1".into(), "Pack".into())));
+        assert_eq!(p.take_subtask(), None);
+        // Tab out of the field
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Label boxes");
+        p.key(&KeyName::Tab, Mods::default(), None);
+        assert!(p.steps.is_empty() && !p.sub_mode);
+        assert_eq!(p.take_subtask(), Some(("t1".into(), "Label boxes".into())));
+        // Escape drops it
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Nope");
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert_eq!(p.take_subtask(), None);
+        // a read-only list makes none
+        p.set_locked(true);
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Nope");
+        p.blur();
+        assert_eq!(p.take_subtask(), None);
+    }
+
+    #[test]
+    fn switching_between_step_and_subtask_clears_the_field() {
+        let mut p = sub_panel();
+        p.start_adding(false);
+        p.step_field.field_mut().set_text("a step");
+        p.start_adding(true);
+        assert!(p.step_field.text().is_empty() && p.sub_mode);
+        p.step_field.field_mut().set_text("a subtask");
+        p.start_adding(false);
+        assert!(p.step_field.text().is_empty() && !p.sub_mode);
+        p.step_field.field_mut().set_text("a step");
+        p.key(&KeyName::Enter, Mods::default(), None);
+        assert_eq!(p.steps, vec![("a step".to_string(), false)]);
+        assert_eq!(p.take_subtask(), None);
     }
 }

@@ -184,6 +184,7 @@ fn check_folded(name: &str, m: &Value) -> (bool, bool, bool) {
 
 #[test]
 fn every_clients_reply_keeps_its_quote_intact_and_threads() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
     let mut table = vec![];
     for (name, _) in FIXTURES {
         let (fold, nest, headers) = check_folded(name, &fixture(name));
@@ -194,6 +195,7 @@ fn every_clients_reply_keeps_its_quote_intact_and_threads() {
 
 #[test]
 fn an_edited_or_deleted_quote_still_has_one_outer_quote_and_no_leaks() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
     for (name, _) in FIXTURES {
         let m = fixture(name);
         let out = reply_to(&m, "Mine.", How::Edit);
@@ -211,6 +213,7 @@ fn an_edited_or_deleted_quote_still_has_one_outer_quote_and_no_leaks() {
 
 #[test]
 fn the_quotes_cid_images_follow_the_quote() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
     let mut m = fixture("gmail-chain3");
     m["bodyValues"]["p3"] = json!({"value": m["bodyValues"]["p3"]["value"]});
     m["attachments"] = json!([{"cid": "<logo@example.org>", "blobId": "BLOGO", "type": "image/png", "name": "logo.png", "size": 3, "disposition": "inline"}]);
@@ -344,12 +347,14 @@ fn chain(order: &[&str], first: &str, via_draft: bool) {
 
 #[test]
 fn six_rounds_with_gmail_nest_one_level_per_round() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
     chain(&["gmail"; 6], "gmail", false);
     chain(&["gmail"; 6], "gmail", true);
 }
 
 #[test]
 fn mixed_chains_keep_every_clients_markup_nested_and_nothing_lost() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
     chain(&["outlook", "gmail", "yahoo", "apple", "thunderbird", "proton", "fastmail", "gmail"], "outlook", false);
     chain(&["gmail", "outlook", "gmail", "yahoo", "gmail", "fastmail"], "gmail-chain3", false);
     chain(&["proton", "thunderbird", "apple"], "gmail-plain", false);
@@ -358,6 +363,7 @@ fn mixed_chains_keep_every_clients_markup_nested_and_nothing_lost() {
 
 #[test]
 fn the_fold_takes_the_whole_older_history_behind_one_pill() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
     let m = fixture("gmail-chain3");
     let o = compose::start(ComposeKind::Reply, Some(&m), "robin@example.com", &[]);
     let c = Composer::new("Reply", "m1", &o);
@@ -509,6 +515,7 @@ fn opening_the_pill_keeps_the_original_html_whatever_control_characters_it_had()
 
 #[test]
 fn toggling_the_pill_keeps_the_undo_history_and_undo_follows_the_fold() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
     let m = fixture("gmail");
     let o = compose::start(ComposeKind::Reply, Some(&m), "robin@example.com", &[]);
     let mut c = Composer::new("Reply", "m1", &o);

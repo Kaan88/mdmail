@@ -11,10 +11,22 @@ use mdshared_ui::{
     textfield::{FieldInput, FieldOutcome},
     theme::Palette,
 };
+use serde_json::Value;
+use std::collections::HashMap;
 
 use super::{caret, fieldstyle, icons, textin};
 
+const FILL_PAGE: usize = 4;
+const PICK_PAGE: usize = 6;
 const MONDAY: u8 = 0;
+
+/// What the dialog asks. Only `Schedule` uses the picker; the others carry a stand-in one.
+enum Kind {
+    Schedule,
+    Templates(Option<Result<Vec<Value>, String>>),
+    Fill(Value),
+    Save,
+}
 
 struct Schedule {
     calendar: Calendar,
@@ -44,7 +56,11 @@ impl Input {
 enum Control {
     Cancel,
     Confirm,
+    AsWritten,
+    Save,
     Field(usize),
+    Template(usize),
+    Page(bool),
     Preset(usize),
     Custom,
     Calendar,
@@ -56,12 +72,18 @@ pub enum Action {
     Stay,
     Cancel,
     SendAt(i64),
+    PickTemplate(Value),
+    Insert(Value, HashMap<String, String>),
+    /// Save the draft as a template with this name (an empty name asks for one first).
+    Save(String),
 }
 
 pub struct Dialog {
+    kind: Kind,
     schedule: Schedule,
     fields: Vec<Input>,
     error: String,
+    page: usize,
     focus: Control,
     keyboard: bool,
     pressed: Option<Control>,
@@ -96,7 +118,7 @@ impl Dialog {
 
     fn new(schedule: Schedule, fields: Vec<Input>, focus: Control) -> Self {
         Self {
-            schedule, fields, error: String::new(), focus, keyboard: false,
+            kind: Kind::Schedule, schedule, fields, error: String::new(), page: 0, focus, keyboard: false,
             pressed: None, hover: None, parts: Vec::new(), stops: Vec::new(),
             picker_rect: Rect::default(), window: Rect::default(), pointer: (0.0, 0.0),
             title: "Schedule send",
@@ -127,10 +149,48 @@ impl Dialog {
         d
     }
 
+    fn other(kind: Kind, title: &'static str, fields: Vec<Input>, focus: Control) -> Self {
+        let mut d = Self::schedule_from(None, Local::now(), 0);
+        d.kind = kind;
+        d.title = title;
+        d.fields = fields;
+        d.focus = focus;
+        d
+    }
+
+    pub fn templates() -> Self { Self::other(Kind::Templates(None), "Templates", Vec::new(), Control::Cancel) }
+
+    pub fn templates_loaded(&mut self, result: Result<Vec<Value>, String>) {
+        if let Kind::Templates(list) = &mut self.kind { *list = Some(result); }
+    }
+
+    pub fn fill(template: Value, names: Vec<String>, values: HashMap<String, String>) -> Self {
+        let fields = names.into_iter().enumerate().map(|(i, name)| {
+            let timer = ["mdmail.field.template-value-1", "mdmail.field.template-value-2",
+                "mdmail.field.template-value-3", "mdmail.field.template-value-4"][i % FILL_PAGE];
+            Input::new(&name, values.get(&name).map_or("", String::as_str), timer)
+        }).collect();
+        Self::other(Kind::Fill(template), "Fill in template", fields, Control::Field(0))
+    }
+
+    pub fn save(subject: &str) -> Self {
+        let name: String = subject.trim().chars().take(60).collect();
+        Self::other(Kind::Save, "Save as template",
+            vec![Input::new("Template name", &name, "mdmail.field.template-name")], Control::Field(0))
+    }
+
+    pub fn failed(&mut self, error: String) { self.error = error; }
+
     pub fn title(&self) -> &'static str { self.title }
 
+    fn is_schedule(&self) -> bool { matches!(self.kind, Kind::Schedule) }
+
+    fn values(&self) -> HashMap<String, String> {
+        self.fields.iter().map(|f| (f.label.clone(), f.field.text().to_string())).collect()
+    }
+
     pub fn time_list_open(&self) -> bool {
-        self.schedule.clock.time_list_open()
+        self.is_schedule() && self.schedule.clock.time_list_open()
     }
 
     pub fn custom_time(&self) -> Option<String> {
@@ -151,6 +211,23 @@ impl Dialog {
     fn act(&mut self, control: Control) -> Action {
         match control {
             Control::Cancel => Action::Cancel,
+            Control::Save => Action::Save(String::new()),
+            Control::Template(i) => match &self.kind {
+                Kind::Templates(Some(Ok(rows))) if i < rows.len() => Action::PickTemplate(rows[i].clone()),
+                _ => Action::Stay,
+            },
+            Control::Page(forward) => {
+                self.page = if forward { self.page + 1 } else { self.page.saturating_sub(1) };
+                self.focus = match &self.kind {
+                    Kind::Fill(_) => Control::Field(self.page * FILL_PAGE),
+                    _ => Control::Template(self.page * PICK_PAGE),
+                };
+                Action::Stay
+            }
+            Control::AsWritten => match &self.kind {
+                Kind::Fill(t) => Action::Insert(t.clone(), HashMap::new()),
+                _ => Action::Stay,
+            },
             Control::Preset(i) => {
                 self.schedule.selected = Some(i);
                 self.error.clear();
@@ -167,6 +244,15 @@ impl Dialog {
                 self.focus = Control::Calendar;
                 Action::Stay
             }
+            Control::Confirm if !self.is_schedule() => match &self.kind {
+                Kind::Fill(t) => Action::Insert(t.clone(), self.values()),
+                Kind::Save => {
+                    let name = self.fields[0].field.text().trim();
+                    if let Some(error) = crate::templates::validate_name(name) { self.error = error.into(); Action::Stay }
+                    else { Action::Save(name.to_string()) }
+                }
+                _ => Action::Stay,
+            },
             Control::Confirm => {
                 let preset = self.schedule.selected.and_then(|i| self.schedule.presets.get(i).map(|p| p.2));
                 let time = self.custom_time().unwrap_or_default();
@@ -180,6 +266,7 @@ impl Dialog {
     }
 
     fn time_event(&mut self, event: &Event) -> bool {
+        if !self.is_schedule() { return false; }
         let Schedule { clock, today, selected, .. } = &mut self.schedule;
         let open = clock.time_list_open();
         let time_rect = clock.parts(self.picker_rect).1.unwrap_or_default();
@@ -223,10 +310,12 @@ impl Dialog {
                 FieldOutcome::Focus => { self.focus = Control::Field(i); self.keyboard = false; return Action::Stay; }
                 FieldOutcome::Edited => {
                     self.error.clear();
-                    self.schedule.selected = None;
-                    if let Some(date) = crate::schedule::parse_date(f.field.text()) {
-                        if let Some(date) = Date::new(date.year(), date.month() as u8, date.day() as u8) {
-                            self.schedule.calendar.click(CalendarHit::Day(date));
+                    if matches!(self.kind, Kind::Schedule) {
+                        self.schedule.selected = None;
+                        if let Some(date) = crate::schedule::parse_date(f.field.text()) {
+                            if let Some(date) = Date::new(date.year(), date.month() as u8, date.day() as u8) {
+                                self.schedule.calendar.click(CalendarHit::Day(date));
+                            }
                         }
                     }
                     return Action::Stay;
@@ -257,7 +346,7 @@ impl Dialog {
                     self.focus = self.stops[(i + if key.mods.shift { count - 1 } else { 1 }) % count];
                     return Action::Stay;
                 }
-                if self.focus == Control::Calendar {
+                if self.focus == Control::Calendar && self.is_schedule() {
                     if key.repeat && matches!(k, KeyName::Enter | KeyName::Space) { return Action::Stay; }
                     if let CalendarOutcome::Picked(date) = self.schedule.calendar.key(k, key.mods, MONDAY) { self.select_date(date); }
                     return Action::Stay;
@@ -273,8 +362,8 @@ impl Dialog {
 
     pub fn draw(&mut self, p: &mut Painter, pal: &Palette, window: Rect, hc: bool) {
         self.window = window;
-        let dlg = schedule_dialog(self.title(), window.w);
-        let at = |c: Option<Control>| match c { Some(Control::Cancel) => Some(0), Some(Control::Confirm) => Some(1), _ => None };
+        let (dlg, controls) = self.builder(window.w);
+        let at = |c: Option<Control>| c.and_then(|c| controls.iter().position(|k| *k == c));
         let look = super::dialog::Look { disabled: 0, hover: at(self.hover), pressed: at(self.pressed), focus: at(self.keyboard.then_some(self.focus)) };
         let (frame, _) = dlg.frame(p, pal, window, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("schedule-dialog"));
         let foot = frame.foot;
@@ -284,6 +373,85 @@ impl Dialog {
         self.parts.clear();
         self.stops.clear();
         for f in &mut self.fields { f.rect = Rect::default(); }
+        match &self.kind {
+            Kind::Schedule => self.draw_schedule(p, pal, x, y, w, hc),
+            Kind::Templates(list) => {
+                match list {
+                    None => { p.text(Face::Ui, tk::TEXT, x, y + 16.0, "Loading templates…", pal.muted, w); }
+                    Some(Err(error)) => { p.paragraph(Face::Ui, tk::TEXT, x, y + 8.0, w, error, pal.danger); }
+                    Some(Ok(rows)) => {
+                        let start = self.page * PICK_PAGE;
+                        let total = rows.len();
+                        let rows: Vec<_> = rows.iter().skip(start).take(PICK_PAGE).map(|r| (
+                            r["name"].as_str().unwrap_or("Template").to_string(),
+                            r["subject"].as_str().unwrap_or("").to_string(),
+                        )).collect();
+                        if rows.is_empty() { p.text(Face::Ui, tk::TEXT, x, y + 16.0, "No saved templates", pal.muted, w); }
+                        for (i, (name, subject)) in rows.iter().enumerate() {
+                            let r = Rect::new(x, y + i as f32 * 33.0, w, 32.0);
+                            self.row(p, pal, r, Control::Template(start + i), name, subject, false);
+                        }
+                        self.page_buttons(p, pal, x, y + 207.0, total, PICK_PAGE);
+                    }
+                }
+            }
+            Kind::Fill(template) => {
+                let preview = crate::tplflow::preview(template, &self.values());
+                let start = self.page * FILL_PAGE;
+                for (line, i) in (start..self.fields.len().min(start + FILL_PAGE)).enumerate() {
+                    self.draw_field(p, pal, i, Rect::new(x, y + 17.0 + line as f32 * 53.0, w, 32.0), hc);
+                }
+                let (rows, navigation) = self.fill_height();
+                self.page_buttons(p, pal, x, y + rows + 4.0, self.fields.len(), FILL_PAGE);
+                let preview_y = y + rows + navigation + 14.0;
+                p.text(Face::Ui, tk::TEXT_SMALL, x, preview_y, "Preview", pal.muted, w);
+                let clip = p.clip(Rect::new(x, preview_y + 12.0, w, 36.0));
+                p.paragraph(Face::Ui, tk::TEXT, x, preview_y + 12.0, w,
+                    &preview.split_whitespace().collect::<Vec<_>>().join(" "), pal.text);
+                p.restore(clip);
+            }
+            Kind::Save => self.draw_field(p, pal, 0, Rect::new(x, y + 17.0, w, 32.0), hc),
+        }
+        if !self.error.is_empty() {
+            p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y - 13.0, &self.error, pal.danger, w);
+        }
+        for (control, r) in controls.iter().zip(&frame.buttons).rev() { self.register(*control, *r, true); }
+        dlg.finish(p, pal, &frame);
+        for f in self.fields.iter_mut().filter(|f| f.rect.w > 0.0) {
+            f.input.draw_menu(p, pal, window);
+        }
+        if self.is_schedule() { datepicker::draw_time_list(p, pal, &mut self.schedule.clock, window); }
+    }
+
+    /// The dialog's chrome and the control each of its buttons answers, left to right.
+    fn builder(&self, window_w: f32) -> (super::dialog::Dialog, Vec<Control>) {
+        use super::dialog::Role;
+        let head = 56.0 + 20.0 + overlay::DIALOG_FOOTER;
+        let (content, buttons): (f32, Vec<(Role, &str, Control)>) = match &self.kind {
+            Kind::Schedule => return (schedule_dialog(self.title(), window_w), vec![Control::Cancel, Control::Confirm]),
+            Kind::Templates(list) => (360.0 - head, if matches!(list, Some(Ok(_))) {
+                vec![(Role::Cancel, "Cancel", Control::Cancel), (Role::Secondary, "Save as template…", Control::Save)]
+            } else { vec![(Role::Cancel, "Cancel", Control::Cancel)] }),
+            Kind::Fill(_) => {
+                let (rows, navigation) = self.fill_height();
+                (60.0 + rows + navigation + 84.0 + overlay::DIALOG_FOOTER - head, vec![
+                    (Role::Cancel, "Cancel", Control::Cancel), (Role::Secondary, "Insert as written", Control::AsWritten),
+                    (Role::Primary, "Insert", Control::Confirm)])
+            }
+            Kind::Save => (190.0 - head, vec![(Role::Cancel, "Cancel", Control::Cancel), (Role::Primary, "Save", Control::Confirm)]),
+        };
+        let mut dlg = super::dialog::Dialog::new(self.title(), "").width(560.0f32.min(window_w - 20.0)).content(content.max(40.0));
+        for (role, label, _) in &buttons { dlg = dlg.button(*role, *label); }
+        (dlg, buttons.into_iter().map(|b| b.2).collect())
+    }
+
+    fn fill_height(&self) -> (f32, f32) {
+        let rows = self.fields.len().min(FILL_PAGE) as f32 * 53.0;
+        let navigation = if self.fields.len() > FILL_PAGE { 42.0 } else { 0.0 };
+        (rows, navigation)
+    }
+
+    fn draw_schedule(&mut self, p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, hc: bool) {
         let Schedule { calendar, today, presets, selected, .. } = &self.schedule;
         let (calendar, today, presets, selected) = (*calendar, *today, presets.clone(), *selected);
         let left_w = (w - 22.0) * 0.537;
@@ -305,16 +473,23 @@ impl Dialog {
         self.schedule_fields(p, pal, Rect::new(cx, y + 284.0, right_w, 32.0), hc);
         let zone = if cfg!(windows) { "Windows" } else { "system" };
         p.text(Face::Ui, tk::TEXT_LABEL, cx, y + 329.0, &format!("In the {zone} time zone"), pal.muted, right_w);
-        if !self.error.is_empty() {
-            p.text(Face::Ui, tk::TEXT_SMALL, x, foot.y - 13.0, &self.error, pal.danger, w);
-        }
-        self.register(Control::Confirm, frame.buttons[1], true);
-        self.register(Control::Cancel, frame.buttons[0], true);
-        dlg.finish(p, pal, &frame);
-        for f in self.fields.iter_mut().filter(|f| f.rect.w > 0.0) {
-            f.input.draw_menu(p, pal, window);
-        }
-        datepicker::draw_time_list(p, pal, &mut self.schedule.clock, window);
+    }
+
+    fn page_buttons(&mut self, p: &mut Painter, pal: &Palette, x: f32, y: f32, count: usize, size: usize) {
+        if count <= size { return; }
+        let mut right = x + 200.0;
+        if (self.page + 1) * size < count { self.small_button(p, pal, &mut right, y, Control::Page(true), "Next"); }
+        if self.page > 0 { self.small_button(p, pal, &mut right, y, Control::Page(false), "Previous"); }
+    }
+
+    fn small_button(&mut self, p: &mut Painter, pal: &Palette, right: &mut f32, y: f32, c: Control, label: &str) {
+        let w = overlay::dialog_button_w(p, label);
+        let r = Rect::new(*right - w, y, w, tk::BTN_H);
+        let ix = super::kit::Ix::of(self.hover == Some(c), self.pressed == Some(c));
+        super::kit::button(p, pal, super::kit::key(("template-page", label)), r, None, label, super::kit::Role::Secondary, ix);
+        self.ring(p, pal, c, r);
+        self.register(c, r, true);
+        *right -= w + 8.0;
     }
 
     fn schedule_fields(&mut self, p: &mut Painter, pal: &Palette, r: Rect, hc: bool) {
@@ -413,6 +588,24 @@ mod tests {
 
     fn key(dialog: &mut Dialog, name: KeyName, repeat: bool) -> bool {
         dialog.time_event(&Event::Key(KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat }))
+    }
+
+    #[test]
+    fn the_save_dialog_starts_from_the_subject_and_asks_for_a_name() {
+        let mut d = Dialog::save("  Weekly report  ");
+        assert_eq!(d.title(), "Save as template");
+        assert!(!d.time_list_open());
+        assert!(matches!(d.act(Control::Confirm), Action::Save(n) if n == "Weekly report"));
+        d.fields[0].field.field_mut().set_text("   ");
+        assert!(matches!(d.act(Control::Confirm), Action::Stay) && !d.error.is_empty());
+        assert!(matches!(d.act(Control::Cancel), Action::Cancel));
+        // the templates list hands a picked row back; the fill dialog inserts it as written
+        let t = serde_json::json!({"name": "A", "subject": "s", "body": "b"});
+        let mut list = Dialog::templates();
+        list.templates_loaded(Ok(vec![t.clone()]));
+        assert!(matches!(list.act(Control::Template(0)), Action::PickTemplate(v) if v == t));
+        let mut fill = Dialog::fill(t, vec!["name".into()], HashMap::new());
+        assert!(matches!(fill.act(Control::AsWritten), Action::Insert(_, v) if v.is_empty()));
     }
 
     #[test]

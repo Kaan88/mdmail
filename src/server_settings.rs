@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 pub struct Cache {
     /// The demo's pages: no server behind them (the parts that need one say so, `offline_note`).
     pub demo: bool,
+    /// Composing > Email templates: the New template form is open (it is closed until asked for).
+    pub tpl_open: bool,
     /// The account the pages are for (`Client::state_key`), set as the signed-in account changes
     /// (see [`set_account`]).
     pub account: String,
@@ -69,11 +71,46 @@ pub struct Cache {
     pub confirm_delete: String,
     pub error: String,
     pub archived: Vec<Value>,
+    /// How many ids the server has handed out so far (the next page starts there, less the items
+    /// restored since), and whether the last page was full (there may be more).
+    pub archived_pos: usize,
+    pub archived_more: bool,
+    /// The server refused the archive to a browser (OAuth) sign-in: it only allows the `full` scope.
+    pub archived_oauth: bool,
+    /// The account (`account` key) whose server answered that the archive needs an Enterprise
+    /// licence it does not have: Recover deleted items leaves the list for that account (L11).
+    pub archive_unlicensed: Option<String>,
+    pub templates: Vec<Value>,
+    pub tpl_name: String,
+    pub tpl_subject: String,
+    pub tpl_body: String,
+    /// Id of the template the form edits ("" while it makes a new one).
+    pub tpl_edit: String,
+    pub tpl_category: String,
+    pub tpl_to: String,
+    pub tpl_cc: String,
+    pub tpl_bcc: String,
+    pub tpl_html: bool,
+    pub tpl_fav: bool,
+    pub tpl_error: String,
+    /// Whether the server keeps metadata: 0 not known yet (not loaded, or the load failed),
+    /// 1 it does, 2 it does not.
+    pub tpl_state: u8,
+    /// Bumped whenever the form is cleared, switched to another template or typed in, so a save
+    /// that finishes later clears only the form it was started from.
+    pub tpl_gen: u64,
+    /// The template the form edits, as it was loaded (its `updatedAt` is what a save checks).
+    pub tpl_old: Option<Value>,
     pub rules: Vec<Value>,
     pub rules_locked: bool,
     pub filters_loaded: bool,
     pub filter_state: String,
     pub rule_editor: Option<crate::rule_settings::Editor>,
+    /// Stalwart's server-side mail rules (`x:MailRule`, read-only; src/server_rules.rs).
+    pub srules: Vec<crate::server_rules::Rule>,
+    /// 0 loading, 1 ready, 2 forbidden, 3 unavailable, 4 the load failed.
+    pub srules_state: u8,
+    pub srules_oauth: bool,
     pub sieve_ext: Vec<String>,
     pub calendars: Vec<Value>,
     pub books: Vec<Value>,
@@ -108,6 +145,11 @@ pub struct Cache {
     pub masked_desc: String,
     pub masked_new_desc: String,
     pub masked_new_site: String,
+    /// The domain picked for the next new address ("" the server's default), the domains the
+    /// account has addresses on, and whether the session is a browser sign-in (a new one can cure a missing capability).
+    pub masked_domain: String,
+    pub masked_domains: Vec<String>,
+    pub masked_oauth: bool, // browser sign-in that signing in again can cure
     pub masked_notice: String,
     pub masked_busy: bool,
     pub masked_no_create: bool,
@@ -144,6 +186,7 @@ pub fn demo_identities() -> Shared {
         let mut k = c.lock().unwrap_or_else(|e| e.into_inner());
         (k.owner, k.owner_user, k.owner_key, k.ids_loaded) = ("demo".into(), "robin@example.com".into(), "robin@example.com@demo".into(), true);
         k.demo = true;
+        k.tpl_state = 1;
         k.identities = vec![
             json!({"id": "i1", "email": "robin@example.com", "name": "Robin Ashgrove", "mayDelete": false,
                 "textSignature": "Robin Ashgrove
@@ -172,6 +215,7 @@ fn reset_masked(k: &mut Cache) {
     (k.masked_state, k.masked_shown, k.masked_page, k.masked_busy) = (0, false, 0, false);
     (k.masked_no_create, k.masked_no_update, k.masked_no_delete, k.masked_needs_refresh) = (false, false, false, false);
     k.masked_open.clear(); k.masked_desc.clear(); k.masked_new_desc.clear(); k.masked_new_site.clear(); k.masked_notice.clear();
+    k.masked_domain.clear(); k.masked_domains.clear(); k.masked_oauth = false;
 }
 
 /// Make `c`'s account the one the page holds; another account's identities, form and masked
@@ -248,13 +292,29 @@ fn identity_form_rows(k: &Cache, out: &mut Vec<SettingRow>) {
 }
 
 /// The masked addresses section of the Password & sign-in page, once the server has them.
+/// Account security without the server's management capability: the reason, and for a browser
+/// sign-in the button that signs in again asking for the Stalwart scopes (Z58, F74, F75).
+pub(crate) fn security_missing_rows(oauth: bool) -> Vec<SettingRow> {
+    let mut out = vec![row("section", "", "Account security", "Two-step sign-in, app passwords, API keys and encryption at rest.", "", false)];
+    if oauth {
+        out.push(row("value", "", "Not available with this sign-in", "Your browser sign-in does not include the permission account security needs, or the server does not offer it. Sign in again to allow it. If this stays the same, your server or sign-in provider does not offer it.", "", false));
+        out.push(row("button", "server.signin.again.security", "", "Opens your browser to sign in with the account settings permission.", "Sign in again", false));
+    } else {
+        out.push(row("value", "", "Not available", "This account or server does not offer account security here.", "", false));
+    }
+    out
+}
+
 fn masked_rows(k: &Cache) -> Vec<SettingRow> {
     use crate::masked::PAGE_SIZE;
     let mut out = vec![row("section", "", "Masked addresses", "Receive mail without sharing your main address. Disabling an address rejects new mail to it. These addresses cannot be used to send mail.", "", false)];
     match k.masked_state {
         0 => out.push(row("value", "", "Loading masked addresses…", "", "", false)),
-        2 => out.push(row("value", "", "Not allowed", "Your current session is not allowed to list masked addresses.", "", false)),
-        3 => out.push(row("value", "", "Not available", "Masked addresses aren't available for this account or server.", "", false)),
+        2 | 3 => {
+            let (label, why, again) = crate::masked::why_missing(k.masked_oauth, k.masked_state == 2);
+            out.push(row("value", "", label, why, "", false));
+            if again { out.push(row("button", "server.signin.again.masked", "", "Opens your browser to sign in with the account settings permission.", "Sign in again", false)); }
+        }
         4 => out.push(row("value", "", "Could not load", "Could not load the complete address list. Refresh to try again.", "", false)),
         _ => {
             let n = k.masked.len();
@@ -297,6 +357,12 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
             } else {
                 out.push(row("text", "server.masked.newsite", "Website (optional)", "The site you will give the address to.", &k.masked_new_site, false));
                 out.push(row("text", "server.masked.newdesc", "Description (optional)", "", &k.masked_new_desc, false));
+                // one domain leaves nothing to choose; the server picks it
+                if k.masked_domains.len() > 1 {
+                    let opts: Vec<&str> = std::iter::once("Server default").chain(k.masked_domains.iter().map(String::as_str)).collect();
+                    let at = k.masked_domains.iter().position(|d| *d == k.masked_domain).map_or(0, |i| i + 1);
+                    out.push(sel("server.masked.newdomain", "Domain", &opts, at as i32));
+                }
                 let confirm = k.confirm_delete == "masked:create";
                 out.push(row("button", "server.masked.create", "", if confirm { "Mail sent to this new address will be delivered to your account." } else { "" },
                     if confirm { "Confirm masked address creation" } else { "Create masked address" }, false));
@@ -358,6 +424,21 @@ pub const CAL_COLORS: [(&str, &str); 14] = [
     ("#3b82f6", "Blue"), ("#ef4444", "Red"), ("#22c55e", "Green"), ("#f59e0b", "Amber"), ("#8b5cf6", "Violet"), ("#ec4899", "Pink"), ("#14b8a6", "Teal"),
     ("#f97316", "Orange"), ("#06b6d4", "Cyan"), ("#84cc16", "Lime"), ("#6366f1", "Indigo"), ("#a855f7", "Purple"), ("#e11d48", "Rose"), ("#0ea5e9", "Sky"),
 ];
+
+fn form_fields(k: &Cache) -> crate::templates::Fields {
+    crate::templates::Fields {
+        name: k.tpl_name.clone(), subject: k.tpl_subject.clone(), body: k.tpl_body.clone(), html: k.tpl_html, category: k.tpl_category.clone(),
+        to: crate::templates::split_addrs(&k.tpl_to), cc: crate::templates::split_addrs(&k.tpl_cc), bcc: crate::templates::split_addrs(&k.tpl_bcc), favorite: k.tpl_fav,
+    }
+}
+
+fn clear_tpl_form(k: &mut Cache) {
+    k.tpl_open = false;
+    k.tpl_old = None;
+    k.tpl_gen += 1;
+    k.tpl_edit.clear(); k.tpl_name.clear(); k.tpl_subject.clear(); k.tpl_body.clear(); k.tpl_category.clear();
+    k.tpl_to.clear(); k.tpl_cc.clear(); k.tpl_bcc.clear(); k.tpl_html = false; k.tpl_fav = false; k.tpl_error.clear();
+}
 
 /// Calendars as the management page lists them: by sortOrder, then name.
 pub fn sorted_calendars(list: &[Value]) -> Vec<Value> {
@@ -489,9 +570,15 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.filter_state.clear();
     k.rule_editor = None;
     k.rules.clear();
+    k.srules.clear();
+    k.srules_state = 0;
     k.scripts.clear();
     k.script_text.clear();
     k.rules_locked = false;
+    clear_tpl_form(&mut k);
+    (k.templates, k.tpl_state) = (vec![], 0);
+    (k.archived, k.archived_pos, k.archived_more, k.archived_oauth) = (vec![], 0, false, false);
+    k.archive_unlicensed = None;
     clear_vacation(&mut k);
 }
 
@@ -522,21 +609,39 @@ pub(crate) fn vac_current(k: &Cache) -> bool { k.vacation.is_some() && !k.vac_ac
 
 fn vac_dirty(k: &Cache) -> bool { k.vac_reply_dirty || k.vac_forward_dirty || k.vac_audience_dirty.is_some() || k.vac_sync_dirty }
 
-/// Settings > Password & sign-in's masked addresses (Bulwark masked-email-settings.tsx): hidden
-/// on an account without them. Its result is dropped when the page changed account or was reset.
+/// Stalwart keeps deleted items behind the OAuth `full` scope, which mdmail's browser sign-in does
+/// not ask for (Z55, H2): a refusal on a browser sign-in says what works instead of a bare
+/// "no permission". Signing in again cannot cure it, so no button.
+fn archive_hint(err: String, oauth: bool) -> String {
+    if oauth && err == crate::jmap::NO_PERMISSION {
+        format!("{err} Recovering deleted items needs more access than a browser sign-in gives mdmail. Sign in with your password or an app password to use it.")
+    } else { err }
+}
+
+/// Settings > Password & sign-in's masked addresses (Bulwark masked-email-settings.tsx). On an
+/// account without them the section says why (never hidden without a word). Its result is
+/// dropped when the page changed account or was reset.
 fn load_masked(c: &Client, cache: &Shared) {
     let owner = claim_client(cache, c);
     let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
-    // no management capability on this account: no section (Bulwark returns null)
+    // only a browser sign-in that lacks a scope it asked for can be cured by signing in again
+    let oauth = c.tokens().is_some_and(|t| crate::oauth::lacks_requested_scope(&t));
+    // no management capability on this account: Bulwark hides the section; mdmail says why
+    // (a browser sign-in without the Stalwart scopes is the usual cause on v1.2.4)
     if crate::masked::context(c).is_none() {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.owner == owner && k.sec.epoch == epoch { k.masked_shown = false; k.masked_state = 3; }
+        if k.owner == owner && k.sec.epoch == epoch { (k.masked_shown, k.masked_state, k.masked_oauth) = (true, 3, oauth); }
         return;
     }
     let r = crate::masked::list(c);
+    // the domains the new address may use: those of the account's own addresses (a courtesy)
+    let domains = c.identities().map(|ids| crate::masked::address_domains(ids.iter().filter_map(|i| i["email"].as_str()))).unwrap_or_default();
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     // another account, or the page was reset (signed out, Settings closed) while it ran
     if k.owner != owner || k.sec.epoch != epoch { return; }
+    k.masked_oauth = oauth;
+    if !domains.contains(&k.masked_domain) { k.masked_domain.clear(); }
+    k.masked_domains = domains;
     match r {
         Ok(list) => {
             let pages = list.len().div_ceil(crate::masked::PAGE_SIZE).max(1);
@@ -548,8 +653,48 @@ fn load_masked(c: &Client, cache: &Shared) {
         Err(e) => {
             k.masked.clear();
             k.masked_state = if e.unavailable() { 3 } else if e.forbidden() { 2 } else { 4 };
-            if !e.unavailable() { k.masked_shown = true; }
+            // "not supported" shows too, with its reason (never a silent hide)
+            k.masked_shown = true;
         }
+    }
+}
+
+/// Filters' read-only Server rules (Stalwart's `x:MailRule`): on an account or server without
+/// them the section says why. Folder ids are shown by name.
+fn load_server_rules(c: &Client, cache: &Shared, key: &str) {
+    let oauth = c.tokens().is_some_and(|t| crate::oauth::lacks_requested_scope(&t));
+    // no capability: say so without reading the folders for names
+    if crate::masked::context(c).is_none() {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.account == key { (k.srules_oauth, k.srules_state) = (oauth, 3); k.srules.clear(); }
+        return;
+    }
+    let names: std::collections::HashMap<String, String> = c.mailboxes().unwrap_or_default().iter()
+        .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["name"].as_str()?.to_string()))).collect();
+    let folder = |id: &str| names.get(id).cloned().unwrap_or_else(|| "a folder".into());
+    let r = crate::server_rules::list(c, &folder);
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if k.account != key { return; }
+    k.srules_oauth = oauth;
+    match r {
+        None => { k.srules.clear(); k.srules_state = 3; }
+        Some(Ok(l)) => { k.srules = l; k.srules_state = 1; }
+        Some(Err(e)) => { k.srules.clear(); k.srules_state = if e.unavailable() { 3 } else if e.forbidden() { 2 } else { 4 }; }
+    }
+}
+
+/// The Server rules section of Filters (read-only).
+pub(crate) fn server_rules_rows(k: &Cache, out: &mut Vec<SettingRow>) {
+    out.push(row("section", "", "Server rules", "Rules kept on the server, such as those made in Outlook or Stalwart's web admin. They can only be changed where they were made.", "", false));
+    if let Some((label, why)) = crate::server_rules::why_missing(k.srules_state, k.srules_oauth) {
+        out.push(row("value", "", label, why, "", false));
+        return;
+    }
+    if k.srules_state == 0 && !k.demo { out.push(row("value", "", "Loading server rules…", "", "", false)); return; }
+    if k.srules.is_empty() { out.push(row("value", "", "No server rules", "", "", false)); }
+    for r in &k.srules {
+        let label = if r.enabled { r.name.clone() } else { format!("{} (off)", r.name) };
+        out.push(row("value", "", &label, &format!("When {}. Then {}.", r.when, r.then), "", false));
     }
 }
 
@@ -586,7 +731,10 @@ impl FilterScript {
         let keep_bulwark_include = !standalone_vacation(&self.scripts) && include == crate::vacation::VACATION_SCRIPT_NAME
             && self.text.lines().filter(|line| line.trim() == r#"include :personal :optional "vacation";"#).count() == 1
             && !parsed.external.contains(r#""vacation""#);
-        Ok(crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include, !keep_bulwark_include))
+        // an include written for every sender while the auto-reply is off stays so (Bulwark keeps
+        // parsed.vacationAudienceIdle on a rule save)
+        let idle = parsed.audience_idle && !standalone_vacation(&self.scripts);
+        Ok(crate::sieve::generate_meta_with_vacation(&metadata, &parsed.external, &self.extensions, include, !keep_bulwark_include, idle))
     }
 
     pub(crate) fn commit_rules(&self, c: &Client, text: &str, check: &dyn Fn(bool) -> Result<(), String>) -> Result<(), String> {
@@ -707,6 +855,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 Ok(())
             })?,
             "filters" => {
+                load_server_rules(c, cache, &key);
                 let FilterScript { scripts, state, text, extensions } = read_filter_script(c)?;
                 let p = crate::sieve::parse(&text);
                 // The rule editor needs mailbox paths. A failed load must not leave it using
@@ -726,21 +875,37 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
             "organize" => store_mailboxes(cache, &c.state_key(), c.mailboxes()?),
             "recover" => {
                 // Stalwart's deleted-item archive (x:ArchivedItem), as Bulwark's Recover deleted items
-                let acc = c.account.clone();
-                let mut q = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/query", {"accountId": acc, "filter": {"accountId": acc}, "limit": 500}, "q"]]))?;
-                if q[0][0] == "error" && q[0][1]["type"] == "unsupportedFilter" {
-                    q = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/query", {"accountId": acc, "limit": 500}, "q"]]))?;
+                // a reload (after a restore or a Load more) keeps how deep the list was read
+                let depth = { let k = cache.lock().unwrap_or_else(|e| e.into_inner()); if k.account == key { k.archived_pos.max(ARCHIVE_PAGE) } else { ARCHIVE_PAGE } };
+                let mut all = ArchivePage { items: vec![], ids: 0, more: false };
+                loop {
+                    let page = match fetch_archived(c, all.ids) {
+                        Ok(p) => p,
+                        // Stalwart only lets the `full` OAuth scope reach the archive; mdmail never asks for it
+                        Err(e) if all.ids == 0 && e == crate::jmap::NO_PERMISSION && c.tokens().is_some() => {
+                            let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if k.account == key { k.archived = vec![]; k.archived_pos = 0; k.archived_more = false; k.archived_oauth = true; }
+                            return Ok(());
+                        }
+                        Err(e) if all.ids == 0 && e == UNLICENSED => {
+                            let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                            if k.account == key { k.archived = vec![]; k.archived_pos = 0; k.archived_more = false; k.archive_unlicensed = Some(key.clone()); }
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    all.ids += page.ids;
+                    all.more = page.more;
+                    all.items.extend(page.items);
+                    if !all.more || all.ids >= depth { break; }
                 }
-                if q[0][0] == "error" { return Err(crate::jmap::method_error(&q[0][1])); }
-                let ids: Vec<Value> = q[0][1]["ids"].as_array().cloned().unwrap_or_default();
-                let mut items = vec![];
-                for chunk in ids.chunks(c.max_get()) {
-                    let g = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/get", {"accountId": acc, "ids": chunk}, "g"]]))?;
-                    if g[0][0] == "error" { return Err(crate::jmap::method_error(&g[0][1])); }
-                    items.extend(g[0][1]["list"].as_array().cloned().unwrap_or_default());
-                }
-                items.sort_by(|a, b| b["archivedAt"].as_str().unwrap_or("").cmp(a["archivedAt"].as_str().unwrap_or("")));
-                cache.lock().unwrap_or_else(|e| e.into_inner()).archived = items;
+                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if k.account != key { return Ok(()); }
+                k.archived_oauth = false;
+                // the archive answered: a licence was added since, Recover is listed again
+                k.archive_unlicensed = None;
+                (k.archived, k.archived_pos) = (vec![], 0);
+                absorb_archived(&mut k, all);
             }
             "calendars" => {
                 let acc = c.personal_account_for(crate::calendar::CAL).ok_or("This login has no personal calendar account.")?;
@@ -758,15 +923,14 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
             }
             "account" => {
                 let owner = claim_client(cache, c);
-                // the storage line is a courtesy: a server without quotas, or one that refuses, keeps the page
+                // the storage line is a courtesy: a server without quotas, or one that refuses,
+                // keeps the page. The identities are the `addresses` part's (on the same page since
+                // lane 4), so their failure never blanks the storage line, nor this the identities.
                 let quota = c.quotas().unwrap_or_default();
-                let ids = c.identities()?;
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                 // another account's load started since: this one is out of date
                 if k.owner != owner { return Ok(()); }
                 k.quota = quota;
-                k.identities = ids;
-                k.ids_loaded = true;
             }
             "addresses" => {
                 let owner = claim_client(cache, c);
@@ -775,6 +939,16 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 if k.owner != owner { return Ok(()); }
                 k.identities = ids;
                 k.ids_loaded = true;
+            }
+            "composing" => {
+                let owner = claim_client(cache, c);
+                // a failed load is an error on the page, not an empty list
+                let tpls = crate::templates::list(c)?;
+                let supported = crate::templates::supported(c);
+                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if k.owner != owner { return Ok(()); }
+                k.templates = tpls;
+                k.tpl_state = if supported { 1 } else { 2 };
             }
             "security" => {
                 // the masked addresses load even when the account security part fails
@@ -792,7 +966,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
     if k.account != key { return; }
     if matches!(tab, "account" | "addresses" | "composing" | "security") && k.owner != key { return; }
     if tab == "filters" && res.is_err() { k.filters_loaded = false; }
-    k.error = res.err().unwrap_or_default();
+    k.error = res.err().map(|e| if tab == "recover" { archive_hint(e, c.tokens().is_some()) } else { e }).unwrap_or_default();
 }
 
 /// Password & sign-in has nothing of the server's to show, and the server has said so: the
@@ -802,6 +976,87 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
 pub fn security_answered_empty(cache: &Shared) -> bool {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     k.sec.checked && k.masked_state != 0 && k.sec.cap.is_none() && !k.masked_shown
+}
+
+const ARCHIVE_PAGE: usize = 100;
+
+/// The archive's answer without an Enterprise licence (Stalwart v1.2.4
+/// `jmap/src/registry/mod.rs` assert_enterprise_object: forbidden, "only available in the
+/// Enterprise edition").
+pub const UNLICENSED: &str = "Recovering deleted items needs a Stalwart Enterprise licence, and this server has none.";
+
+fn unlicensed(err: &Value) -> bool {
+    err["type"] == "forbidden" && ["description", "detail", "details"].iter()
+        .any(|f| err[*f].as_str().is_some_and(|d| d.contains("Enterprise edition")))
+}
+
+/// Why a page left the list for this session (settings-plan.md §3, L11), shown at the top of
+/// the page when a search or a link opens it anyway.
+pub fn unavailable_note(reason: &str) -> SettingRow {
+    row("section", "", "Not available on this server", reason, "", false)
+}
+
+/// One page of the archive, newest first: the ids from `position` (Stalwart sorts by id only, and
+/// ids are time-ordered, so id descending is newest first), then their items.
+struct ArchivePage { items: Vec<Value>, ids: usize, more: bool }
+
+fn fetch_archived(c: &Client, position: usize) -> Result<ArchivePage, String> {
+    let acc = c.account.clone();
+    let query = |filter: bool, sort: bool| {
+        let mut a = json!({"accountId": acc, "limit": ARCHIVE_PAGE + 1, "position": position});
+        if filter { a["filter"] = json!({"accountId": acc}); }
+        if sort { a["sort"] = json!([{"property": "id", "isAscending": false}]); }
+        c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/query", a, "q"]]))
+    };
+    let (mut filter, mut sort) = (true, true);
+    let mut q = query(filter, sort)?;
+    for _ in 0..2 {
+        match q[0][1]["type"].as_str() {
+            Some("unsupportedFilter") if q[0][0] == "error" && filter => filter = false,
+            Some("unsupportedSort") if q[0][0] == "error" && sort => sort = false,
+            _ => break,
+        }
+        q = query(filter, sort)?;
+    }
+    if q[0][0] == "error" {
+        if unlicensed(&q[0][1]) { return Err(UNLICENSED.into()); }
+        return Err(crate::jmap::method_error(&q[0][1]));
+    }
+    let mut ids: Vec<Value> = q[0][1]["ids"].as_array().cloned().unwrap_or_default();
+    // one more than a page asked for tells whether there is a next page
+    let more = ids.len() > ARCHIVE_PAGE;
+    ids.truncate(ARCHIVE_PAGE);
+    let mut items = vec![];
+    for chunk in ids.chunks(c.max_get()) {
+        let g = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/get", {"accountId": acc, "ids": chunk}, "g"]]))?;
+        if g[0][0] == "error" { return Err(crate::jmap::method_error(&g[0][1])); }
+        items.extend(g[0][1]["list"].as_array().cloned().unwrap_or_default());
+    }
+    Ok(ArchivePage { more, ids: ids.len(), items })
+}
+
+/// Add a page to the list: nothing twice, newest deletion first.
+fn absorb_archived(k: &mut Cache, page: ArchivePage) {
+    k.archived_pos += page.ids;
+    k.archived_more = page.more;
+    for it in page.items {
+        if k.archived.iter().any(|x| x["id"] == it["id"]) { continue; }
+        k.archived.push(it);
+    }
+    k.archived.sort_by(|a, b| b["archivedAt"].as_str().unwrap_or("").cmp(a["archivedAt"].as_str().unwrap_or("")));
+}
+
+/// What an archived item is called, what it is, and a detail line: by its real type, since the
+/// archive also holds events, contacts, files and filter scripts.
+fn archived_parts(it: &Value) -> (String, &'static str, String) {
+    let text = |k: &str| it[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+    match it["@type"].as_str().unwrap_or("Email") {
+        "CalendarEvent" => (text("title").unwrap_or_else(|| "(no title)".into()), "Event", crate::mail::parse_time(&it["startTime"]).map(|t| format!("starts {}", crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false))).unwrap_or_default()),
+        "ContactCard" => (text("name").unwrap_or_else(|| "(no name)".into()), "Contact", String::new()),
+        "FileNode" => (text("name").unwrap_or_else(|| "(no name)".into()), "File", String::new()),
+        "SieveScript" => (text("name").unwrap_or_else(|| "(no name)".into()), "Filter script", String::new()),
+        _ => (text("subject").unwrap_or_else(|| "(no subject)".into()), "Message", text("from").unwrap_or_default()),
+    }
 }
 
 /// What a part that lives on the server shows without one (the demo, signed out): a heading with
@@ -841,7 +1096,6 @@ pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if tab == "vacation" && k.rule_editor.is_some() { return Some(vec![]); }
     // The demo shows read-only snapshots of empty Rules and Recovery.
     if k.demo {
         match tab {
@@ -856,7 +1110,17 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
     }
     let mut out = vec![];
-    if !k.error.is_empty() { out.push(row("value", "", "Could not load from the server", &k.error, "", false)); }
+    // the account part cannot fail (its storage line is a courtesy): an error on Account is the
+    // addresses part's, said once, there
+    if !k.error.is_empty() && tab != "account" {
+        // nothing loaded yet: the error stands under the identities' own heading
+        if tab == "addresses" && !k.ids_loaded && k.identities.is_empty() {
+            out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
+        }
+        out.push(row("value", "", "Could not load from the server", &k.error, "", false));
+        // Filters has its own Retry below; every other server page reads again from here
+        if tab != "filters" { out.push(row("button", "server.rule.reload", "This page", "Read this page from the server again.", "Retry", false)); }
+    }
     let quota = if tab == "account" { quota_rows(&k.quota) } else { vec![] };
     match tab {
         "security" => {
@@ -865,7 +1129,13 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             let sec = crate::security::rows(&k.sec);
             let masked = k.masked_shown.then(|| masked_rows(&k));
             if sec.is_none() && masked.is_none() { return None; }
-            out.extend(sec.unwrap_or_default());
+            match sec {
+                Some(rows) => out.extend(rows),
+                // the server answered and the account has no management capability: say so
+                // (a browser sign-in without the Stalwart scopes is the usual cause on v1.2.4)
+                None if k.sec.checked && k.masked_state != 0 => out.extend(security_missing_rows(k.masked_oauth)),
+                None => {}
+            }
             out.extend(masked.unwrap_or_default());
             return Some(out);
         }
@@ -883,6 +1153,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", "server.rule.reload", "Filters and folders", "Read the filters and available folders again.", "Retry", false));
             }
             if k.rule_editor.is_some() { return Some(out); }
+            server_rules_rows(&k, &mut out);
             out.push(row("section", "", "Script", "The mail filter script your server runs (advanced).", "", false));
             if let Some(script) = crate::vacation::target_script(&k.scripts) {
                 let label = if script["isActive"] == true { "Active script" } else { "Filters script" };
@@ -896,17 +1167,25 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             }
         }
         "recover" => {
-            let empty = k.error.is_empty() && k.archived.is_empty();
+            let empty = k.error.is_empty() && k.archived.is_empty() && !k.archived_oauth;
             out.push(row("section", "", "Recover deleted items", "", "", false));
-            if empty {
-                out.push(row("empty", "", "Nothing to recover", "There are no recoverable messages in the server’s archive.", "archive", false));
+            if k.archived_oauth {
+                out.push(row("value", "", "Not available with this sign-in", "Your server only lets a password or app-password sign-in see its archive of deleted items. You signed in with your browser. Sign in again with your password or an app password to recover items.", "", false));
+                out.push(row("button", crate::security::SIGN_IN_AGAIN_KEY, "Sign in again", "Signs you out here, then sign in with a password or an app password.", "Sign in again", false));
             }
-            for it in k.archived.iter().take(300) {
+            if empty {
+                out.push(row("empty", "", "Nothing to recover", "There are no recoverable items in the server’s archive.", "archive", false));
+            }
+            for it in k.archived.iter() {
                 let id = it["id"].as_str().unwrap_or("");
                 let when = crate::mail::parse_time(&it["archivedAt"])
                     .map(|t| crate::cal_fmt::DateFmt::current().stamp(t.naive_local(), true, false)).unwrap_or_default();
-                let subj = it["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)");
-                out.push(row("button", &format!("server.restore:{id}"), subj, &format!("{}  ·  deleted {when}", it["from"].as_str().unwrap_or("")), "Restore", false));
+                let (title, kind, detail) = archived_parts(it);
+                let desc = if detail.is_empty() { format!("{kind}  ·  deleted {when}") } else { format!("{kind}  ·  {detail}  ·  deleted {when}") };
+                out.push(row("button", &format!("server.restore:{id}"), &title, &desc, "Restore", false));
+            }
+            if k.archived_more {
+                out.push(row("button", "server.recover.more", "Older items", "There are more deleted items on the server.", "Load more", false));
             }
         }
         "calendars" => {
@@ -982,7 +1261,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("button", &format!("folder.counter:{id}"), "Folder message count", "", count, false));
             }
         }
-        "account" | "addresses" if !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded => {
+        "account" | "addresses" | "composing" if tab == "composing" || !k.identities.is_empty() || !quota.is_empty() || k.ids_loaded || (tab == "addresses" && !k.error.is_empty()) => {
             if tab == "account" { out.extend(quota); }
             let list = ordered_identities(&k);
             let edit_label = |id: &str| -> &str {
@@ -994,6 +1273,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 // Bulwark's identity manager: the first is the primary (default) sender
                 out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
                 if list.is_empty() { out.push(row("value", "", "No addresses yet", "", "", false)); }
+                let reply_only = crate::identities::reply_only_ids(crate::settings::Settings::load().prefs.get(crate::identities::KEY_REPLY_ONLY), &k.owner_key);
                 for (n, i) in list.iter().enumerate() {
                     let id = i["id"].as_str().unwrap_or("");
                     let title = i["name"].as_str().map(str::trim).filter(|x| !x.is_empty()).unwrap_or("(no name)");
@@ -1011,12 +1291,59 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                     let mut r = row("identity", &format!("server.ident.edit:{id}"), title, &crate::identities::hint(i), edit_label(id), false);
                     r.options = flags;
                     out.push(r);
+                    // Bulwark's "Offer for new mail" (#1673): not for the default address, which new mail starts from
+                    if n > 0 && !k.owner_key.is_empty() {
+                        let offered = !reply_only.iter().any(|x| x == id);
+                        out.push(row("toggle", &format!("server.ident.offer:{id}"), "Offer for new mail",
+                            "Off: only used to reply to mail sent to this address.", "", offered));
+                    }
                 }
                 if k.id_busy && k.id_form.is_none() { out.push(row("value", "", "Deleting…", "", "", false)); }
                 if k.id_form.is_none() && !k.id_busy { out.push(row("button", "server.ident.new", "", "", "Add address", false)); }
                 identity_form_rows(&k, &mut out);
             }
-            // the signatures are edited with their address on Account & addresses (Composing links there)
+            // the signatures are edited with their address on Account > Email addresses (Composing links there)
+            if tab == "composing" {
+                out.push(row("section", "", "Email templates", "Reusable messages, shared with Bulwark (kept in your Inbox's metadata). Insert them from the composer.", "", false));
+                if k.tpl_state == 2 {
+                    out.push(row("value", "", "This server keeps no metadata", "Templates need it (Stalwart 1.0 or later has it), so none can be stored or shown here.", "", false));
+                }
+                for t in &k.templates {
+                    let id = t["id"].as_str().unwrap_or("");
+                    let mut desc = t["subject"].as_str().unwrap_or("").to_string();
+                    if let Some(c) = t["category"].as_str().filter(|c| !c.is_empty()) { desc = if desc.is_empty() { c.into() } else { format!("{c} · {desc}") }; }
+                    if t["isHTML"] == true { desc = if desc.is_empty() { "Rich text".into() } else { format!("{desc} · rich text") }; }
+                    out.push(row("button", &format!("server.tpl.edit:{id}"), t["name"].as_str().unwrap_or("(unnamed)"), &desc, if k.tpl_edit == id { "Editing" } else if k.confirm_delete == format!("edit:{id}") { "Click again to discard what you typed" } else { "Edit" }, false));
+                    out.push(row("button", &format!("server.tpl.delete:{id}"), "", "", "Delete", false));
+                }
+                let editing = !k.tpl_edit.is_empty();
+                // the form only when asked for (or holding something typed): ten fields always open
+                // under the list was most of the page
+                let typed = format!("{:?}", form_fields(&k)) != format!("{:?}", crate::templates::Fields::default());
+                if !editing && !k.tpl_open && !typed {
+                    if k.tpl_state != 2 {
+                        if k.templates.is_empty() {
+                            if let Some(h) = out.iter_mut().rev().find(|r| r.kind == "section" && r.label == "Email templates") { h.desc = format!("No templates yet. {}", h.desc); }
+                        }
+                        out.push(row("button", "server.tpl.new", "", "", "New template", false));
+                    }
+                    return Some(out);
+                }
+                out.push(row("section", "", if editing { "Edit template" } else { "New template" }, "", "", false));
+                out.push(row("text", "server.tpl.name", "Name", "", &k.tpl_name, false));
+                out.push(row("text", "server.tpl.category", "Category", "Optional", &k.tpl_category, false));
+                out.push(row("text", "server.tpl.subject", "Subject", "", &k.tpl_subject, false));
+                out.push(row("toggle", "server.tpl.html", "Rich text (HTML) body", "Off: plain text. On: the body below is HTML; scripts and the like are removed when it is saved.", "", k.tpl_html));
+                out.push(row("textarea", "server.tpl.body", if k.tpl_html { "Body (HTML)" } else { "Body" },
+                    "Placeholders: {{recipient_name}}, {{company}}, {{date}}, {{short_date}}, {{day}}, {{month}}, {{year}}, {{day_of_week}}, {{sender_name}}, or your own; {{name:default}} gives a default.", &k.tpl_body, false));
+                out.push(row("text", "server.tpl.to", "To", "Comma separated; put in new messages", &k.tpl_to, false));
+                out.push(row("text", "server.tpl.cc", "Cc", "", &k.tpl_cc, false));
+                out.push(row("text", "server.tpl.bcc", "Bcc", "", &k.tpl_bcc, false));
+                out.push(row("toggle", "server.tpl.fav", "Favourite", "", "", k.tpl_fav));
+                if !k.tpl_error.is_empty() { out.push(row("value", "", "Not saved", &k.tpl_error, "", false)); }
+                out.push(row("button", "server.tpl.create", "", "", if editing { "Save changes" } else { "Save template" }, false));
+                out.push(row("button", "server.tpl.cancel", "", "", "Cancel", false));
+            }
             return Some(out);
         }
         _ => return None,
@@ -1027,6 +1354,14 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
 /// Apply an edit locally (instant) and return a server write to run in the background.
 pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&Client) -> Result<(), String> + Send>> {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    // Offer for new mail: kept on this machine (and settings sync) per account, as the default sender
+    if let Some(id) = key.strip_prefix("server.ident.offer:") {
+        if k.owner_key.is_empty() || !k.identities.iter().any(|i| i["id"] == id) { return None; }
+        let (account, reply_only) = (k.owner_key.clone(), !value.as_bool().unwrap_or(true));
+        drop(k);
+        crate::settings::update_pref(crate::identities::KEY_REPLY_ONLY, |v| crate::identities::set_reply_only(v, &account, id, reply_only));
+        return None;
+    }
     if let Some(field) = key.strip_prefix("server.sec.") {
         crate::security::edit(&mut k.sec, field, value);
         return None;
@@ -1053,6 +1388,27 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
         }
         if let Some(editor) = &mut k.rule_editor { crate::rule_settings::edit(editor, field, value); }
         return None;
+    }
+    if key.starts_with("server.tpl.") { k.tpl_gen += 1; }
+    match key {
+        "server.tpl.name" => { k.tpl_name = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.subject" => { k.tpl_subject = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.body" => { k.tpl_body = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.category" => { k.tpl_category = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.to" => { k.tpl_to = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.cc" => { k.tpl_cc = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.bcc" => { k.tpl_bcc = value.as_str().unwrap_or("").into(); return None; }
+        "server.tpl.html" => {
+            // the body changes format with the switch (Bulwark template-form.tsx toggleHTML)
+            let on = value.as_bool().unwrap_or(false);
+            if on != k.tpl_html {
+                k.tpl_body = if on { crate::rte::html::export(&crate::rte::model::Doc { blocks: crate::rte::html::import_text(&k.tpl_body) }) } else { crate::rte::html::html_text(&k.tpl_body) };
+            }
+            k.tpl_html = on;
+            return None;
+        }
+        "server.tpl.fav" => { k.tpl_fav = value.as_bool().unwrap_or(false); return None; }
+        _ => {}
     }
     if key == "server.cal.newname" { k.new_cal = value.as_str().unwrap_or("").to_string(); return None; }
     if key == "server.book.newname" { k.new_book = value.as_str().unwrap_or("").to_string(); return None; }
@@ -1105,6 +1461,11 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
     }
     match key {
         "server.masked.desc" => { k.masked_desc = value.as_str().unwrap_or("").into(); }
+        "server.masked.newdomain" => {
+            let i = value.as_u64().unwrap_or(0) as usize;
+            k.masked_domain = i.checked_sub(1).and_then(|i| k.masked_domains.get(i)).cloned().unwrap_or_default();
+            if k.confirm_delete == "masked:create" { k.confirm_delete.clear(); }
+        }
         "server.masked.newdesc" | "server.masked.newsite" => {
             let text = value.as_str().unwrap_or("");
             let field = if key.ends_with("newdesc") { &mut k.masked_new_desc } else { &mut k.masked_new_site };
@@ -1217,6 +1578,8 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
             // per account, as Bulwark keys it (JMAP identity ids are the account's own)
             let account = c.account_scope();
             crate::settings::update_pref(ids::KEY_PREFERRED, |v| ids::encode_preferred(v, &account, &id));
+            // the default sender is offered for new mail (Bulwark drops its reply-only mark)
+            crate::settings::update_pref(ids::KEY_REPLY_ONLY, |v| ids::set_reply_only(v, &account, &id, false));
             Ok(())
         })));
     }
@@ -1251,7 +1614,7 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         return Some(noop());
     }
     if key == "server.masked.create" {
-        let (desc, site) = {
+        let (desc, site, domain) = {
             let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
             if k.masked_no_create || k.masked_busy { return Some(None); }
             if k.confirm_delete != "masked:create" {
@@ -1259,9 +1622,9 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
                 return Some(noop());
             }
             k.confirm_delete.clear();
-            (k.masked_new_desc.clone(), k.masked_new_site.clone())
+            (k.masked_new_desc.clone(), k.masked_new_site.clone(), k.masked_domain.clone())
         };
-        return Some(masked_job(cache, "create", move |c| crate::masked::create(c, &desc, &site).map(|_| ())));
+        return Some(masked_job(cache, "create", move |c| crate::masked::create_in(c, &desc, &site, &domain).map(|_| ())));
     }
     for (prefix, kind) in [("server.masked.savedesc:", "update"), ("server.masked.toggle:", "update"), ("server.masked.delete:", "destroy")] {
         let Some(id) = key.strip_prefix(prefix) else { continue };
@@ -1296,6 +1659,7 @@ pub fn delete_prompt(key: &str, cache: &Shared) -> Option<(String, &'static str)
         "server.folder" => (&k.mailboxes, "folder", "The server may refuse to delete a folder that is in use.", |m| m["role"].as_str().unwrap_or("").is_empty()),
         "server.cal" => (&k.calendars, "calendar", "This also deletes all events in the calendar.", |v| v["isDefault"] != true),
         "server.book" => (&k.books, "address book", "This also deletes all contacts in the address book.", |v| v["isDefault"] != true),
+        "server.tpl" => (&k.templates, "template", "Existing messages are kept.", |_| true),
         "server.rule" if !k.rules_locked => (&k.rules, "rule", "The filter will stop acting on incoming mail.", |_| true),
         _ => return None,
     };
@@ -1423,6 +1787,59 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         return crate::rule_settings::press(&mut k, field, tags);
     }
+    // the New template form opens on this page only (nothing goes to the server)
+    if key == "server.tpl.new" {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_open = true;
+        return None;
+    }
+    if key == "server.tpl.cancel" {
+        clear_tpl_form(&mut cache.lock().unwrap_or_else(|e| e.into_inner()));
+        return None;
+    }
+    if let Some(id) = key.strip_prefix("server.tpl.edit:") {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.tpl_edit == id { return Some(Box::new(|_, _| Ok(()))); }
+        // what is half typed is not thrown away by one click
+        let dirty = format!("{:?}", form_fields(&k)) != format!("{:?}", k.tpl_old.as_ref().map(crate::templates::fields_of).unwrap_or_default());
+        let ask = format!("edit:{id}");
+        if dirty && k.confirm_delete != ask { k.confirm_delete = ask; return Some(Box::new(|_, _| Ok(()))); }
+        k.confirm_delete.clear();
+        if let Some(t) = k.templates.iter().find(|t| t["id"] == id).cloned() {
+            let f = crate::templates::fields_of(&t);
+            k.tpl_edit = id.to_string();
+            k.tpl_gen += 1;
+            (k.tpl_name, k.tpl_subject, k.tpl_body, k.tpl_category, k.tpl_html, k.tpl_fav) = (f.name, f.subject, f.body, f.category, f.html, f.favorite);
+            (k.tpl_to, k.tpl_cc, k.tpl_bcc) = (f.to.join(", "), f.cc.join(", "), f.bcc.join(", "));
+            k.tpl_error.clear();
+            k.tpl_old = Some(t);
+        }
+        return Some(Box::new(|_, _| Ok(())));
+    }
+    if key == "server.tpl.create" {
+        let (old, f, generation) = {
+            let k = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !k.tpl_edit.is_empty() && k.tpl_old.is_none() { return Some(Box::new(|_, k: &Shared| { let e = "This template is no longer in the list; reload and try again.".to_string(); k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) })); }
+            (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen)
+        };
+        return Some(Box::new(move |c: &Client, k: &Shared| {
+            match crate::templates::save(c, old.as_ref(), &f) {
+                // only when the form still holds what was saved (the user may have moved to another template)
+                Ok(()) => { let mut k = k.lock().unwrap_or_else(|e| e.into_inner()); if k.tpl_gen == generation { clear_tpl_form(&mut k); } Ok(()) }
+                Err(e) => { k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) }
+            }
+        }));
+    }
+    if let Some(id) = key.strip_prefix("server.tpl.delete:") {
+        if !confirmed { return None; }
+        let id = id.to_string();
+        return Some(Box::new(move |c: &Client, k: &Shared| {
+            crate::templates::delete(c, &id)?;
+            // the form was editing the template just deleted
+            let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
+            if k.tpl_edit == id { clear_tpl_form(&mut k); }
+            Ok(())
+        }));
+    }
     if let Some(id) = key.strip_prefix("server.restore:") {
         let id = id.to_string();
         return Some(Box::new(move |c: &Client, k: &Shared| {
@@ -1430,7 +1847,17 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             let r = c.request_using(&ARCHIVE_USING, json!([["x:ArchivedItem/set", {"accountId": acc, "update": { id.clone(): {"status": "requestRestore"} }}, "r"]]))?;
             if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
             if let Some(e) = r[0][1]["notUpdated"].get(&id) { return Err(crate::jmap::set_error(e)); }
-            k.lock().unwrap_or_else(|e| e.into_inner()).archived.retain(|x| x["id"] != id.as_str());
+            let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
+            g.archived.retain(|x| x["id"] != id.as_str());
+            Ok(())
+        }));
+    }
+    if key == "server.recover.more" {
+        return Some(Box::new(|c: &Client, k: &Shared| {
+            let (pos, owner) = { let g = k.lock().unwrap_or_else(|e| e.into_inner()); (g.archived_pos, g.account.clone()) };
+            let page = fetch_archived(c, pos)?;
+            let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
+            if g.account == owner { absorb_archived(&mut g, page); }
             Ok(())
         }));
     }
@@ -1538,13 +1965,16 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if vac_current(&k) && vacation_draft_dirty(&k) {
         // the reply switched while the message was typed: its Save confirms both, as on the page
         let save = if vac_switch_pending(&k) { "server.vacation.saveAndSwitch" } else { "server.vacation.saveMessage" };
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save, label: "Out-of-office message" });
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save, label: "Out-of-office message" });
     } else if vac_current(&k) && k.vac_reply_dirty && k.vac_reply_waits {
         // a reply change not written (refused, or its write failed): written again with the rest
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.vacation.retry", label: "Automatic reply" });
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save: "server.vacation.retry", label: "Automatic reply" });
+    }
+    if !k.rules_locked && k.rule_editor.as_ref().is_some_and(|e| e.dirty()) {
+        out.push(UnsavedForm { page: crate::settings::page::FILTERS, save: "server.rule.save", label: "Filter" });
     }
     if !k.id_busy && form_dirty(&k) {
-        out.push(UnsavedForm { page: crate::settings::page::ADDRESSES, save: "server.ident.save", label: "Address" });
+        out.push(UnsavedForm { page: crate::settings::page::ACCOUNT, save: "server.ident.save", label: "Address" });
     }
     out
 }
@@ -1557,6 +1987,7 @@ pub fn unsaved(cache: &Shared) -> bool { !unsaved_forms(cache).is_empty() }
 pub fn discard_unsaved(cache: &Shared) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     (k.vac_message, k.vac_message_switch) = (None, None);
+    if k.rule_editor.as_ref().is_some_and(|e| e.dirty()) { k.rule_editor = None; }
     // a reply change not written: the page reads what the server has again
     if vac_current(&k) && k.vac_reply_dirty { clear_vacation(&mut k); }
     if !k.id_busy && form_dirty(&k) {
@@ -1868,6 +2299,8 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
             let mut k = shared.lock().unwrap_or_else(|e| e.into_inner());
             if same_vacation(&k, &key, epoch) {
                 k.vac_saved = Some(plan.after.clone());
+                // the filters script was rewritten: the Filters page reads it again when shown
+                if plan.touches_filters { k.filters_loaded = false; }
                 // only a write of the filters part speaks for it (a failed one is written again next);
                 // a failed one whose script could not be read again keeps what was known
                 if plan.after.is_enabled || (plan.touches_filters && (filters.is_some() || res.is_ok())) { k.vac_off_failed = still_running; }
@@ -1976,6 +2409,83 @@ pub fn default_collection(c: &Client, book: bool, id: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     #[test]
+    fn recover_load_more_survives_the_reload_after_a_job() {
+        use super::{button, load, set_account, Shared};
+        use serde_json::{json, Value};
+        let all: Vec<u32> = (1..=250).rev().collect();
+        let gone = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+        let g2 = gone.clone();
+        let c = crate::jmap::Client::fake("https://recover.example.test", "acc", &[], move |calls| {
+            let (m, a, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], calls[0][2].clone());
+            let live: Vec<u32> = all.iter().copied().filter(|i| !g2.lock().unwrap().contains(i)).collect();
+            Ok(vec![match m {
+                "x:ArchivedItem/query" => {
+                    let (pos, lim) = (a["position"].as_u64().unwrap() as usize, a["limit"].as_u64().unwrap() as usize);
+                    json!([m, {"ids": live.iter().skip(pos).take(lim).map(|i| i.to_string()).collect::<Vec<_>>()}, tag])
+                }
+                "x:ArchivedItem/get" => {
+                    let list: Vec<Value> = a["ids"].as_array().unwrap().iter().map(|i| json!({"id": i, "@type": "Email", "subject": format!("m{i}"), "archivedAt": format!("2026-01-01T00:{:02}:{:02}Z", i.as_str().unwrap().parse::<u32>().unwrap() / 60 % 60, i.as_str().unwrap().parse::<u32>().unwrap() % 60)})).collect();
+                    json!([m, {"list": list}, tag])
+                }
+                "x:ArchivedItem/set" => {
+                    for id in a["update"].as_object().unwrap().keys() { g2.lock().unwrap().push(id.parse().unwrap()); }
+                    json!([m, {}, tag])
+                }
+                other => panic!("{other}"),
+            }])
+        });
+        let cache = Shared::default();
+        set_account(&cache, &c.state_key());
+        // a licence answer from before goes once the archive answers
+        cache.lock().unwrap().archive_unlicensed = Some(c.state_key());
+        load("recover", &c, &cache);
+        assert_eq!(cache.lock().unwrap().archive_unlicensed, None);
+        let n = |cache: &Shared| { let k = cache.lock().unwrap(); (k.archived.len(), k.archived_more) };
+        assert_eq!(n(&cache), (100, true));
+        // Load more, then the reload every Settings job ends with
+        button("server.recover.more", &cache).unwrap()(&c, &cache).unwrap();
+        load("recover", &c, &cache);
+        assert_eq!(n(&cache), (200, true));
+        button("server.recover.more", &cache).unwrap()(&c, &cache).unwrap();
+        assert_eq!(n(&cache), (250, false));
+        // a restore and the reload: the depth stays, one item fewer
+        button("server.restore:250", &cache).unwrap()(&c, &cache).unwrap();
+        load("recover", &c, &cache);
+        assert_eq!(n(&cache), (249, false));
+    }
+
+    #[test]
+    fn recover_labels_items_by_type_and_pages_without_repeats() {
+        use super::{absorb_archived, archived_parts, ArchivePage, Cache};
+        use serde_json::json;
+        let ev = json!({"id": "e", "@type": "CalendarEvent", "title": "Dentist", "startTime": "2026-12-01T09:00:00Z", "archivedAt": "2026-12-03T00:00:00Z"});
+        assert_eq!(archived_parts(&ev).1, "Event");
+        assert_eq!(archived_parts(&ev).0, "Dentist");
+        assert_eq!(archived_parts(&json!({"@type": "ContactCard", "name": "Ann"})), ("Ann".into(), "Contact", String::new()));
+        assert_eq!(archived_parts(&json!({"@type": "FileNode", "name": "a.txt"})).1, "File");
+        assert_eq!(archived_parts(&json!({"@type": "Email", "subject": "", "from": "a@b.c"})), ("(no subject)".into(), "Message", "a@b.c".into()));
+        let mut k = Cache::default();
+        let mail = |id: &str, at: &str| json!({"id": id, "@type": "Email", "subject": id, "archivedAt": at});
+        absorb_archived(&mut k, ArchivePage { items: vec![mail("a", "2026-12-02T00:00:00Z"), mail("b", "2026-12-03T00:00:00Z")], ids: 2, more: true });
+        absorb_archived(&mut k, ArchivePage { items: vec![mail("b", "2026-12-03T00:00:00Z"), mail("c", "2026-12-01T00:00:00Z"), mail("d", "2026-11-30T00:00:00Z")], ids: 3, more: false });
+        let ids: Vec<&str> = k.archived.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["b", "a", "c", "d"]);
+        assert_eq!((k.archived_pos, k.archived_more), (5, false));
+    }
+
+    #[test]
+    fn a_page_that_failed_to_load_offers_a_retry() {
+        let shared = Shared::default();
+        shared.lock().unwrap_or_else(|e| e.into_inner()).error = "timed out".into();
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let r = rows("calendars", &shared, &prefs).unwrap();
+        assert!(r.iter().any(|r| r.label.as_str() == "Could not load from the server"));
+        assert!(r.iter().any(|r| r.key.as_str() == "server.rule.reload" && r.kind.as_str() == "button"));
+        shared.lock().unwrap_or_else(|e| e.into_inner()).error.clear();
+        assert!(!rows("calendars", &shared, &prefs).unwrap().iter().any(|r| r.key.as_str() == "server.rule.reload"));
+    }
+
+    #[test]
     fn settings_delete_requires_the_shared_confirmation_and_rechecks_the_item() {
         use super::{button, confirmed_delete, delete_prompt, Shared};
         let cache = Shared::default();
@@ -1987,6 +2497,54 @@ mod tests {
         cache.lock().unwrap().calendars[0]["isDefault"] = serde_json::json!(true);
         assert!(delete_prompt(key, &cache).is_none());
         assert!(confirmed_delete(key, &cache).is_none());
+    }
+
+    #[test]
+    fn a_missing_capability_says_why_and_offers_to_sign_in_again_for_a_browser_sign_in() {
+        use super::{rows, security_missing_rows, Shared};
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let page = |oauth: bool| {
+            let c = Shared::default();
+            {
+                let mut k = c.lock().unwrap();
+                (k.sec.checked, k.sec.password_session) = (true, !oauth);
+                (k.masked_state, k.masked_shown, k.masked_oauth) = (3, true, oauth);
+            }
+            rows("security", &c, &prefs).expect("the page is never hidden without a word")
+        };
+        let again = |r: &[crate::ui_types::SettingRow]| r.iter().filter(|x| x.key.starts_with("server.signin.again")).count();
+        let browser = page(true);
+        assert_eq!(again(&browser), 2, "account security and masked addresses each offer it");
+        assert!(browser.iter().any(|x| x.label.as_str() == "Not available with this sign-in"));
+        assert!(!browser.iter().any(|x| x.label.as_str() == "Nothing to manage on this server."));
+        let password = page(false);
+        assert_eq!(again(&password), 0, "a password sign-in has nothing to sign in again for");
+        assert!(password.iter().any(|x| x.label.as_str() == "Not available"));
+        assert_eq!(again(&security_missing_rows(true)), 1);
+        // refused by the server: said, and cured by signing in again only for a browser sign-in
+        let c = Shared::default();
+        { let mut k = c.lock().unwrap(); (k.sec.checked, k.sec.cap, k.masked_state, k.masked_shown, k.masked_oauth) = (true, Some("urn:stalwart:jmap"), 2, true, true); }
+        let r = rows("security", &c, &prefs).unwrap();
+        assert!(r.iter().any(|x| x.label.as_str() == "Not allowed with this sign-in") && again(&r) == 1);
+    }
+
+    #[test]
+    fn the_domain_picker_shows_with_two_domains_and_goes_into_the_create() {
+        use super::{button, edit, rows, Shared};
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let c = Shared::default();
+        { let mut k = c.lock().unwrap(); (k.sec.checked, k.masked_state, k.masked_shown) = (true, 1, true); k.masked_domains = vec!["a.example".into()]; }
+        assert!(!rows("security", &c, &prefs).unwrap().iter().any(|x| x.key.as_str() == "server.masked.newdomain"), "one domain leaves nothing to choose");
+        c.lock().unwrap().masked_domains = vec!["a.example".into(), "b.example".into()];
+        let pick = |c: &Shared| rows("security", c, &prefs).unwrap().into_iter().find(|x| x.key.as_str() == "server.masked.newdomain").unwrap();
+        let p = pick(&c);
+        assert_eq!((p.options.len(), p.index), (3, 0));
+        edit("server.masked.newdomain", &serde_json::json!(2), &c);
+        assert_eq!(c.lock().unwrap().masked_domain, "b.example");
+        assert_eq!(pick(&c).index, 2);
+        edit("server.masked.newdomain", &serde_json::json!(0), &c);
+        assert_eq!(c.lock().unwrap().masked_domain, "");
+        let _ = button;
     }
 
     #[test]
@@ -2021,6 +2579,34 @@ mod tests {
     }
 
     #[test]
+    fn composing_page_lists_templates_and_edit_and_delete_reach_them() {
+        let cache = cache_with(vec![], vec![]);
+        let t = json!({"id": "t1", "name": "Hello", "subject": "Hi {{name}}", "body": "b", "isHTML": false, "category": "Work", "isFavorite": false});
+        { let mut k = cache.lock().unwrap(); k.templates = vec![t.clone()]; k.tpl_state = 1; }
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let r = rows("composing", &cache, &prefs).expect("Composing has server rows");
+        assert!(r.iter().any(|x| x.kind == "section" && x.label == "Email templates"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.edit:t1" && x.label == "Hello" && x.desc.contains("Work")));
+        assert!(r.iter().any(|x| x.key == "server.tpl.delete:t1"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.new"));
+        // the addresses page no longer carries them
+        assert!(rows("addresses", &cache, &prefs).is_none_or(|r| r.iter().all(|x| !x.key.starts_with("server.tpl."))));
+        assert!(crate::ui::settings_page::server_tab(crate::settings::page::COMPOSING));
+        // Edit opens the form with the template's fields; the delete prompt names it
+        assert!(button("server.tpl.edit:t1", &cache).is_some());
+        assert_eq!(cache.lock().unwrap().tpl_name, "Hello");
+        let r = rows("composing", &cache, &prefs).unwrap();
+        assert!(r.iter().any(|x| x.key == "server.tpl.name" && x.text == "Hello"));
+        assert!(r.iter().any(|x| x.key == "server.tpl.create" && x.text == "Save changes"));
+        assert_eq!(delete_prompt("server.tpl.delete:t1", &cache).map(|p| p.0), Some("Delete template \u{201c}Hello\u{201d}?".to_string()));
+        assert!(button_impl("server.tpl.delete:t1", &cache, true).is_some());
+        // a new account starts without them
+        set_account(&cache, "other");
+        let k = cache.lock().unwrap();
+        assert!(k.templates.is_empty() && k.tpl_edit.is_empty() && k.tpl_name.is_empty());
+    }
+
+    #[test]
     fn account_page_shows_storage_usage_even_without_identities() {
         let q = vec![
             json!({"id": "1", "resourceType": "octets", "scope": "account", "types": ["Email"], "used": 1024 * 1024, "hardLimit": 4 * 1024 * 1024}),
@@ -2041,7 +2627,9 @@ mod tests {
     fn no_quota_adds_nothing_and_other_pages_never_show_it() {
         assert!(rows("account", &cache_with(vec![], vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
         let q = vec![json!({"resourceType": "octets", "used": 1, "hardLimit": 2})];
-        assert!(rows("composing", &cache_with(q.clone(), vec![]), &crate::settings::Settings::with_prefs(Default::default())).is_none());
+        // Composing shows no storage (its rows are the templates')
+        let composing = rows("composing", &cache_with(q.clone(), vec![]), &crate::settings::Settings::with_prefs(Default::default())).unwrap();
+        assert!(composing.iter().all(|x| x.kind != "meter"));
         // The account page keeps storage and the address page shows identities.
         let ids = vec![json!({"id": "i1", "email": "ann@example.test", "name": "Ann"})];
         let cache = cache_with(q, ids);
@@ -2301,6 +2889,26 @@ mod tests {
         assert!(rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).is_none());
     }
 
+    /// Lane 4: Account shows both the storage line (`account` part) and the identities
+    /// (`addresses` part). A failed identities read is said once, in the addresses part, with its
+    /// Retry, and the storage line stays.
+    #[test]
+    fn account_page_error_is_the_addresses_parts_and_keeps_the_storage_line() {
+        let c = Shared::default();
+        {
+            let mut k = c.lock().unwrap_or_else(|e| e.into_inner());
+            k.quota = vec![json!({"used": 10, "hardLimit": 100, "resourceType": "octets"})];
+            k.error = "server refused".into();
+        }
+        let p = crate::settings::Settings::with_prefs(Default::default());
+        let account = rows("account", &c, &p).unwrap_or_default();
+        assert!(!account.iter().any(|r| r.label.as_str() == "Could not load from the server"), "{account:?}");
+        let addresses = rows("addresses", &c, &p).expect("the error shows without identities");
+        assert_eq!(addresses.iter().filter(|r| r.label.as_str() == "Could not load from the server").count(), 1);
+        assert_eq!(addresses[0].label.as_str(), "Your addresses", "{addresses:?}");
+        assert!(addresses.iter().any(|r| r.key.as_str() == "server.rule.reload"));
+    }
+
     fn masked_page(n: usize) -> Shared {
         let c = Shared::default();
         {
@@ -2437,6 +3045,46 @@ mod tests {
         load("organize", &b, &cache);
         assert_eq!(value("folder.icon:a"), Some("Heart".into()));
         assert_eq!(value("folder.counter:a"), Some("Unread and total".into()));
+    }
+
+    #[test]
+    fn out_of_office_shows_its_rows_while_a_filter_editor_is_open() {
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Away until Monday")));
+        {
+            let mut k = shared.lock().unwrap();
+            k.filters_loaded = true;
+            crate::rule_settings::press(&mut k, "new", vec![]);
+            assert!(k.rule_editor.is_some());
+        }
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(rows("vacation", &shared, &prefs).unwrap().iter().any(|r| r.key.as_str() == "server.vacation.textBody"));
+    }
+
+    #[test]
+    fn filters_show_the_server_rules_read_only_or_say_why_not() {
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Away")));
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let labels = |s: &Shared| rows("filters", s, &prefs).unwrap().iter().map(|r| (r.label.to_string(), r.desc.to_string(), r.kind.to_string())).collect::<Vec<_>>();
+        {
+            let mut k = shared.lock().unwrap();
+            k.filters_loaded = true;
+            k.srules_state = 3;
+        }
+        let l = labels(&shared);
+        assert!(l.iter().any(|(a, _, k)| a == "Server rules" && k == "section"));
+        assert!(l.iter().any(|(a, d, _)| a == "Not available" && d.contains("Stalwart 1.2")));
+        {
+            let mut k = shared.lock().unwrap();
+            k.srules_state = 1;
+            k.srules = vec![crate::server_rules::Rule { id: "r1".into(), name: "From Outlook".into(), enabled: false, position: 0, when: "From contains \u{201C}x\u{201D}".into(), then: "Delete".into() }];
+        }
+        let l = labels(&shared);
+        let r = l.iter().find(|(a, _, _)| a == "From Outlook (off)").unwrap();
+        assert_eq!(r.1, "When From contains \u{201C}x\u{201D}. Then Delete.");
+        assert_eq!(r.2, "value");
+        // another account: the rules go with the rest
+        set_account(&shared, "other");
+        assert!(shared.lock().unwrap().srules.is_empty());
     }
 
     #[test]
@@ -2585,7 +3233,7 @@ mod tests {
         assert!(edit("server.vacation.subject", &json!("Back Monday"), &shared).is_none(), "the message waits for its Save");
         assert!(edit("server.vacation.textBody", &json!("Back on Monday"), &shared).is_none());
         let forms = unsaved_forms(&shared);
-        assert_eq!(forms.iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::RULES, "server.vacation.saveMessage")]);
+        assert_eq!(forms.iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::VACATION, "server.vacation.saveMessage")]);
         let log = Log::default();
         let c = fake("A", &log, server(json!({})));
         button(forms[0].save, &shared).expect("the message's Save")(&c, &shared).unwrap();
@@ -2607,7 +3255,7 @@ mod tests {
         button("server.ident.edit:i2", &ids);
         assert!(!unsaved(&ids));
         edit("server.ident.f.name", &json!("Robin (desk)"), &ids);
-        assert_eq!(unsaved_forms(&ids).iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::ADDRESSES, "server.ident.save")]);
+        assert_eq!(unsaved_forms(&ids).iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::ACCOUNT, "server.ident.save")]);
         let job = button("server.ident.save", &ids).expect("the form's Save");
         assert!(!unsaved(&ids), "a save on its way is not counted");
         // refused (here: it reached another account's session): unsaved again, the error on the form
@@ -3167,5 +3815,12 @@ mod tests {
             assert!(plan.patch["textBody"].as_str().unwrap().contains("Thank you"));
             assert!(plan.patch["htmlBody"].is_string());
         }
+    }
+
+    #[test]
+    fn the_archive_without_a_licence_is_told_apart_from_a_missing_permission() {
+        assert!(unlicensed(&json!({"type": "forbidden", "description": "This feature is only available in the Enterprise edition. Obtain your trial license at https://license.stalw.art/trial."})));
+        assert!(!unlicensed(&json!({"type": "forbidden"})));
+        assert!(!unlicensed(&json!({"type": "unknownMethod", "description": "Enterprise edition"})));
     }
 }

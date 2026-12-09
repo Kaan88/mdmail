@@ -256,9 +256,21 @@ pub struct Doc {
 /// The rich surface can give every byte of these blocks a layout position. Protected
 /// signatures, forwarded/quoted originals, pictures, code blocks and tables use other paths.
 pub(crate) fn rich_compose_supported(doc: &Doc) -> bool {
+    rich_blocks_supported(doc, false)
+}
+
+/// What the composer's rich body can show and edit: `rich_compose_supported`, plus a signature
+/// made of text blocks (its separator, lines and lists; the flag survives splits and is sent as
+/// it was). Signatures with pictures or tables, quoted originals, code and tables stay on the
+/// plain composer.
+pub(crate) fn rich_surface_supported(doc: &Doc) -> bool {
+    rich_blocks_supported(doc, true)
+}
+
+fn rich_blocks_supported(doc: &Doc, signatures: bool) -> bool {
     !doc.blocks.is_empty() && doc.blocks.iter().all(|block| {
         matches!(block.kind, Kind::Para | Kind::Heading(1..=3) | Kind::Bullet | Kind::Ordered | Kind::Quote)
-            && !block.signature
+            && (signatures || !block.signature)
             && block.runs.iter().all(|run| !run.text.chars().any(|ch| {
                 matches!(ch, '\u{2028}' | '\u{2029}') || (ch.is_control() && !matches!(ch, '\n' | '\t'))
             }))
@@ -420,6 +432,32 @@ impl Doc {
         nb.normalize();
         self.blocks.insert(p.b + 1, nb);
         Pos::new(p.b + 1, 0)
+    }
+
+    /// Insert whole blocks at `p` (templates): none merges into the text around the caret. An
+    /// empty block is replaced; at the start or end of a block the blocks go before or after it;
+    /// inside one it is split. Returns the caret after the inserted blocks.
+    pub fn insert_whole(&mut self, p: Pos, mut frag: Vec<Block>) -> Pos {
+        let p = self.clamp(p);
+        if frag.is_empty() { return p; }
+        if self.blocks[p.b].kind.is_cell() { return self.insert_blocks(p, frag); }
+        let tables_base = self.blocks.iter().filter_map(|b| b.kind.table()).max().map(|t| t + 1).unwrap_or(0);
+        for b in &mut frag {
+            if let Kind::Cell { table, .. } = &mut b.kind { *table += tables_base; }
+        }
+        let n = frag.len();
+        let blk = &self.blocks[p.b];
+        let at = if blk.is_empty() && !blk.kind.is_atomic() && !blk.signature {
+            self.blocks.remove(p.b);
+            p.b
+        } else if blk.kind.is_atomic() || p.o >= blk.len() { p.b + 1 }
+        else if p.o == 0 { p.b }
+        else { self.split(p).b };
+        self.blocks.splice(at..at, frag);
+        let last = at + n - 1;
+        let end = if self.blocks[last].kind.is_atomic() || self.blocks[last].kind.is_cell() { Pos::new(last + 1, 0) } else { Pos::new(last, self.blocks[last].len()) };
+        self.fix();
+        self.clamp(end)
     }
 
     /// Insert whole blocks at `p`, splitting the block there (paste, templates, signatures).

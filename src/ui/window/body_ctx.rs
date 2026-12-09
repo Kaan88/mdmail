@@ -202,7 +202,7 @@ impl Shell {
         let copies = self.copy_rows(ids);
         let copy_row = items.len();
         if !copies.is_empty() {
-            items.push(Item::new(d(Cmd::CopyAccount), "Copy to account").icon(mdshared_ui::glyph::COPY).sep().into());
+            items.push(Item::new(d(Cmd::CopyAccount), "Copy to").icon(mdshared_ui::glyph::COPY).sep().into());
         }
         if let Some(addr) = m["from"][0]["email"].as_str() {
             let who = m["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
@@ -415,7 +415,9 @@ impl Shell {
             BodyCmd::OpenLink | BodyCmd::ComposeTo => {
                 if let Some(u) = link_url(link.as_ref()) {
                     self.body.last = format!("link {u}{}", if links_off { " (links off)" } else { "" });
-                    self.follow_link_with(cx, &u, links_off);
+                    // a web link is asked about as a click on it is (`follow_checked_link`)
+                    if matches!(c, BodyCmd::OpenLink) { self.follow_checked_link(cx, &u, &hit.link_text, links_off); }
+                    else { self.follow_link_with(cx, &u, links_off); }
                 }
             }
             BodyCmd::CopyLink => if let Some(Link::Web(u)) = &link {

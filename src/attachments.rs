@@ -98,7 +98,8 @@ fn cut_bytes(s: &str, max: usize) -> &str {
 pub fn safe_file_name(name: &str) -> String {
     let bad = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     let s: String = name.chars().filter(|c| !is_bidi_control(*c)).map(|c| if bad.contains(&c) || c.is_control() { '_' } else { c }).collect();
-    let s = s.trim().trim_matches('.').trim().to_string();
+    // dots and spaces both go from the ends, mixed ("a. ." gives "a", Z52)
+    let s = s.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     if s.is_empty() { return "attachment".into(); }
     let (stem, ext) = split_stem_ext(&s);
     let reserved = is_device_name(s.split('.').next().unwrap_or(""));
@@ -269,6 +270,8 @@ mod tests {
         assert_eq!(safe_file_name("  ..hidden.. "), "hidden");
         assert_eq!(safe_file_name(""), "attachment");
         assert_eq!(safe_file_name("..."), "attachment");
+        assert_eq!(safe_file_name("a. ."), "a");
+        assert_eq!(safe_file_name("x . . "), "x");
         // direction overrides are dropped, not turned into a look-alike
         assert_eq!(safe_file_name("report\u{202e}fdp.exe"), "reportfdp.exe");
         assert_eq!(safe_file_name("tab\there.txt"), "tab_here.txt");

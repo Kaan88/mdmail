@@ -316,6 +316,51 @@ fn instant(e: &Value, wall: NaiveDateTime) -> i64 {
     recurrence::zone_to_utc_ms(wall, zone)
 }
 
+/// The wall clock of `e` (its zone, or the user's) at instant `ms`.
+fn wall_of(e: &Value, ms: i64) -> NaiveDateTime {
+    let zone = if e["showWithoutTime"] == true { None } else { e["timeZone"].as_str().filter(|z| !z.is_empty()) };
+    let utc = chrono::Utc.timestamp_millis_opt(ms).single().map(|t| t.naive_utc()).unwrap_or_default();
+    recurrence::local_to_zone(Local.from_utc_datetime(&utc).naive_local(), zone)
+}
+
+/// The reminders of a repeating task in [from_ms, to_ms): each occurrence's relative alerts
+/// (from its start, or its due date; `cal_extra::task_occurrences`); an occurrence done,
+/// cancelled or left out has none. An alert at a set time fires once, as for a single task.
+#[allow(clippy::too_many_arguments)]
+fn task_series_due(e: &Value, alerts: &serde_json::Map<String, Value>, id: &str, title: &str, cal_name: &str, from_ms: i64, to_ms: i64, wf: NaiveDateTime, wt: NaiveDateTime) -> Vec<Due> {
+    let mut out = vec![];
+    let shown = |a: &Value| a["action"].as_str().unwrap_or("display") == "display" && !a["acknowledged"].is_string();
+    let due0 = e["due"].as_str().and_then(parse_local).map(|d| instant(e, d));
+    for (aid, a) in alerts.iter().filter(|(_, a)| shown(a) && a["trigger"]["@type"] == "AbsoluteTrigger") {
+        if let Some(fire) = trigger_time(&a["trigger"], due0, due0).filter(|f| *f >= from_ms && *f < to_ms) {
+            out.push(Due { key: alert_key(id, aid, fire), event: id.to_string(), alert: aid.clone(), fire_ms: fire, start_ms: due0, title: title.to_string(), calendar: cal_name.to_string(), task: true });
+        }
+    }
+    let has_start = e["start"].is_string();
+    let longest = alerts.values().filter_map(|a| a["trigger"]["offset"].as_str().and_then(offset_ms)).map(|x| x.abs()).max().unwrap_or(0);
+    let margin = chrono::Duration::milliseconds(longest + 2 * 86_400_000);
+    // occurrences are found by start, which can lie long before the due date
+    let lead = match (e["start"].as_str().and_then(parse_local), e["due"].as_str().and_then(parse_local)) { (Some(s), Some(d)) => (d - s).abs(), _ => chrono::Duration::zero() };
+    for o in crate::cal_extra::task_occurrences(e, wf - margin - lead, wt + margin, true) {
+        let p = o.patch.as_ref();
+        if p.is_some_and(|p| p["excluded"] == true || p["progress"] == "completed" || p["progress"] == "cancelled") { continue; }
+        let d = instant(e, o.due);
+        let st = has_start.then(|| instant(e, o.start));
+        let alerts = p.and_then(|p| p["alerts"].as_object()).unwrap_or(alerts);
+        for (aid, a) in alerts {
+            if !shown(a) || a["trigger"]["@type"] == "AbsoluteTrigger" { continue; }
+            let base = if a["trigger"]["relativeTo"] != "end" && st.is_some() { st } else { Some(d) };
+            let Some(fire) = trigger_time(&a["trigger"], base, Some(d)) else { continue };
+            if fire >= from_ms && fire < to_ms {
+                let eid = format!("{id}|{}", o.rid);
+                let t = p.and_then(|p| p["title"].as_str()).unwrap_or(title).to_string();
+                out.push(Due { key: alert_key(&eid, aid, fire), event: eid, alert: aid.clone(), fire_ms: fire, start_ms: Some(d), title: t, calendar: cal_name.to_string(), task: true });
+            }
+        }
+    }
+    out
+}
+
 /// Whether an event repeats (rules or per-occurrence overrides), so its occurrences must be
 /// expanded within a window.
 fn is_series(e: &Value) -> bool {
@@ -336,6 +381,10 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
         if calendar::is_task(e) {
             if !tasks || e["progress"] == "completed" || e["progress"] == "cancelled" { continue; }
             let Some(alerts) = e["alerts"].as_object() else { continue };
+            if is_series(e) {
+                out.extend(task_series_due(e, alerts, &id, &title, &cal_name, from_ms, to_ms, wall_of(e, from_ms), wall_of(e, to_ms)));
+                continue;
+            }
             let due = e["due"].as_str().and_then(parse_local).map(|d| instant(e, d));
             let start = e["start"].as_str().and_then(parse_local).map(|d| instant(e, d));
             for (aid, a) in alerts {
@@ -416,6 +465,9 @@ pub fn when_label(d: &Due, now_ms: i64) -> String {
 
 /// File name of the state in the config folder.
 pub const STATE_FILE: &str = "calendar.json";
+/// The copy of the last state written whole; read when `calendar.json` is torn (webcal
+/// subscriptions and reminder state survive a bad file). Removed with it at sign-out.
+pub const STATE_BACKUP: &str = "calendar.json.bak";
 
 fn state_path() -> std::path::PathBuf {
     #[cfg(test)]
@@ -439,8 +491,9 @@ fn state_lock() -> std::sync::MutexGuard<'static, ()> { STATE_LOCK.lock().unwrap
 pub fn state_guard() -> std::sync::MutexGuard<'static, ()> { state_lock() }
 
 /// The state as the file has it (the lock held). No file is an empty state; a file that is there
-/// but not readable JSON is moved aside (calendar.json.bad) rather than read as empty and written
-/// over; a file that cannot be read now (locked, no access) is an error, and nothing is written.
+/// but not readable JSON is moved aside (calendar.json.bad) and the backup of the last good write
+/// (calendar.json.bak) is read instead, an empty state only when that is missing or bad too;
+/// a file that cannot be read now (locked, no access) is an error, and nothing is written.
 fn read_state() -> Result<Value, String> {
     let path = state_path();
     let text = match std::fs::read_to_string(&path) {
@@ -452,26 +505,29 @@ fn read_state() -> Result<Value, String> {
         Ok(v) if v.is_object() => Ok(v),
         _ => {
             let _ = std::fs::rename(&path, path.with_extension("json.bad"));
-            Ok(json!({}))
+            let backup = std::fs::read_to_string(backup_path()).ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(|v| v.is_object());
+            // the file is made whole again now: the next read must not find nothing and start empty
+            if let Some(b) = &backup {
+                if let Err(e) = crate::settings::write_text(&path, &b.to_string()) { eprintln!("The calendar state could not be restored from its backup: {e}"); }
+            }
+            Ok(backup.unwrap_or_else(|| json!({})))
         }
     }
 }
 
-/// Writes the whole state at once (the lock held): a temporary file renamed over the old one, so
-/// a reader never sees half of it. A rename the system refuses for a moment (a virus scanner or
-/// the indexer holding calendar.json) is tried again; then the file is written directly.
+fn backup_path() -> std::path::PathBuf { state_path().with_extension("json.bak") }
+
+/// Writes the whole state at once (the lock held). The backup comes first, whole (a synced
+/// temporary file renamed over the old one), then the file the same way, so a reader never sees
+/// half of either. A rename the system keeps refusing (a virus scanner or the indexer holding
+/// calendar.json) falls back to writing the file directly: a crash in that write leaves a torn
+/// file, and [`read_state`] then reads the backup, which already holds this very state.
 fn write_state(v: &Value) -> Result<(), String> {
     let path = state_path();
-    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
     let text = v.to_string();
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &text).is_ok() {
-        for i in 0..5 {
-            if std::fs::rename(&tmp, &path).is_ok() { return Ok(()); }
-            if i < 4 { std::thread::sleep(std::time::Duration::from_millis(20)); }
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
+    if let Err(e) = crate::settings::write_text(&backup_path(), &text) { eprintln!("The calendar state backup could not be written: {e}"); }
+    if crate::settings::write_text(&path, &text).is_ok() { return Ok(()); }
     std::fs::write(&path, &text).map_err(|e| format!("The calendar state ({}) could not be written: {e}", path.display()))
 }
 
@@ -791,6 +847,7 @@ mod tests {
             let p = dir.join(format!("{name}-{}.json", std::process::id()));
             let _ = std::fs::remove_file(&p);
             let _ = std::fs::remove_file(p.with_extension("json.bad"));
+            let _ = std::fs::remove_file(p.with_extension("json.bak"));
             TEST_STATE.with(|t| *t.borrow_mut() = Some(p.clone()));
             OwnState(p)
         }
@@ -829,6 +886,27 @@ mod tests {
         assert_eq!(acked("o").len(), 160);
         assert!((0..8).all(|t| last_check(&format!("o{t}")) == Some(19)));
         assert!(!path.with_extension("json.tmp").exists(), "no temporary file left");
+    }
+
+    #[test]
+    fn a_torn_state_file_comes_back_from_the_backup() {
+        let own = OwnState::new("torn");
+        update_state(|st| st["subscriptions"] = json!([{"owner": "o", "url": "webcal://x"}])).unwrap();
+        update_state(|st| st["lastCheck"]["o"] = json!(7)).unwrap();
+        assert!(own.0.with_extension("json.bak").exists());
+        std::fs::write(&own.0, "{\"subscriptions\": [{\"own").unwrap();
+        update_state(|st| st["lastCheck"]["o"] = json!(8)).unwrap();
+        assert_eq!(last_check("o"), Some(8));
+        assert_eq!(load_state()["subscriptions"][0]["url"], "webcal://x", "the subscriptions survived");
+        assert!(own.0.with_extension("json.bad").exists(), "the torn file is kept aside");
+        // a read first (the runtime reads before it writes) restores the file, and a later update keeps it
+        std::fs::write(&own.0, "{torn").unwrap();
+        assert_eq!(load_state()["lastCheck"]["o"], 8);
+        assert_eq!(last_check("o"), Some(8));
+        assert!(own.0.exists(), "calendar.json is back");
+        update_state(|st| st["lastCheck"]["o"] = json!(9)).unwrap();
+        assert_eq!(load_state()["subscriptions"][0]["url"], "webcal://x");
+        let _ = std::fs::remove_file(own.0.with_extension("json.bak"));
     }
 
     #[test]

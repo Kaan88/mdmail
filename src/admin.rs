@@ -40,12 +40,58 @@ pub fn bind_session(c: Option<&crate::jmap::Client>) {
 /// The key kept for this server and account, if any. An older bare key (no session with it) is
 /// dropped: nobody knows which server it was entered for, so it is asked for again.
 pub fn key_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, account: &str) -> Option<String> {
-    let text = b.read_checked(&crate::secrets::target(profile, SECRET)).ok().flatten()?;
+    match key_status_in(b, profile, base, account) { KeyStatus::Present(k) => Some(k), _ => None }
+}
+
+/// What the keystore holds for a session's server and account.
+#[derive(Debug, PartialEq)]
+pub enum KeyStatus {
+    Present(String),
+    /// Nothing is stored (never entered, removed, or this is another computer: the key is not synced).
+    Absent,
+    /// A key is stored, but for a different server or account than this session's.
+    OtherServer,
+}
+
+pub fn key_status_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, account: &str) -> KeyStatus {
+    let Some(text) = b.read_checked(&crate::secrets::target(profile, SECRET)).ok().flatten() else { return KeyStatus::Absent };
     let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| v["key"].is_string()) else {
         b.remove(&crate::secrets::target(profile, SECRET));
-        return None;
+        return KeyStatus::Absent;
     };
-    (v["base"] == base && v["account"] == account).then(|| v["key"].as_str().unwrap_or("").to_string()).filter(|k| !k.is_empty())
+    if v["base"] != base || v["account"] != account { return KeyStatus::OtherServer; }
+    match v["key"].as_str().unwrap_or("") { "" => KeyStatus::Absent, k => KeyStatus::Present(k.to_string()) }
+}
+
+/// The key state of the signed-in session (Absent when signed out).
+pub fn status() -> KeyStatus {
+    let Some((base, account, login)) = session() else { return KeyStatus::Absent };
+    scoped_profile(&login).map(|scope| key_status_in(crate::secrets::store(), &scope, &base, &account)).unwrap_or(KeyStatus::Absent)
+}
+
+/// The admin API answered 401: the key is wrong.
+pub const KEY_REJECTED: &str = "The admin API key was rejected.";
+/// The admin API answered 403: the key may not do that.
+pub const KEY_NO_PERMISSION: &str = "This key lacks the permission for that.";
+/// No key is kept for this server: the start of the message (`missing_key`).
+pub const KEY_MISSING: &str = "Add a Stalwart admin API key in ";
+
+/// The message for a missing key, naming where it is entered.
+pub fn missing_key() -> String { format!("{KEY_MISSING}{}.", crate::settings::admin_key_place()) }
+
+/// An error about the key (rejected, not allowed, missing): the page offers the key's place.
+pub fn key_error(e: &str) -> bool {
+    let e = e.trim();
+    e == KEY_REJECTED || e == KEY_NO_PERMISSION || e == crate::jmap::NO_PERMISSION || e.starts_with(KEY_MISSING)
+}
+
+/// Why Admin is missing from the rail, for the Settings "Stalwart admin" section ("" with a key).
+pub fn hidden_note(status: &KeyStatus) -> &'static str {
+    match status {
+        KeyStatus::Present(_) => "",
+        KeyStatus::OtherServer => " Admin is hidden: the key stored here was entered for a different server or account. Enter the key for this one to replace it.",
+        KeyStatus::Absent => " Admin is hidden until a key is entered. The key stays on this computer and is not synced: enter it again on each computer.",
+    }
 }
 
 /// Keep `k` for this server and account (empty: remove it).
@@ -95,6 +141,21 @@ pub struct Admin {
     last: std::cell::RefCell<Vec<Value>>,
 }
 
+/// What a call refused for want of an Enterprise licence answers (Stalwart 1.2.4
+/// `assert_enterprise_object`: Metric, Trace and ArchivedItem without a valid licence).
+pub const LICENCE_REFUSED: &str = "This needs a Stalwart Enterprise licence, and the server has no valid one.";
+
+/// A method error as the admin pages say it: Stalwart's refusal of an Enterprise object
+/// (`forbidden`, "only available in the Enterprise edition") is [`LICENCE_REFUSED`], not a
+/// missing permission.
+pub fn admin_error(err: &Value) -> String {
+    let d = err["description"].as_str().unwrap_or("").to_ascii_lowercase();
+    if err["type"] == "forbidden" && (d.contains("enterprise edition") || d.contains("license.stalw.art") || d.contains("enterprise licen")) {
+        return LICENCE_REFUSED.into();
+    }
+    crate::jmap::method_error(err)
+}
+
 impl Admin {
     pub fn new(c: &crate::jmap::Client) -> Option<Admin> {
         let key = key_for(c);
@@ -114,14 +175,14 @@ impl Admin {
         let body = json!({"using": ["urn:ietf:params:jmap:core", CAP], "methodCalls": [[method, args, "a"]]});
         let r = crate::redirect::send(&self.api, false, |u| self.http.post(u).bearer_auth(&self.key).json(&body))?;
         match r.status().as_u16() {
-            401 => return Err("The admin API key was rejected.".into()),
-            403 => return Err("This key lacks the permission for that.".into()),
+            401 => return Err(KEY_REJECTED.into()),
+            403 => return Err(KEY_NO_PERMISSION.into()),
             s if s >= 400 => return Err(format!("Admin request failed ({s}).")),
             _ => {}
         }
         let v: Value = r.json().map_err(|e| e.to_string())?;
         let res = v["methodResponses"][0].clone();
-        if res[0] == "error" { return Err(crate::jmap::method_error(&res[1])); }
+        if res[0] == "error" { return Err(admin_error(&res[1])); }
         Ok(res[1].clone())
     }
 
@@ -175,6 +236,17 @@ fn when(v: &Value) -> String {
         .unwrap_or_else(|| s(v))
 }
 
+/// An account's disk quota: Stalwart 1.2.x keeps it in `quotas.maxDiskQuota` (bytes, 0 or absent
+/// for none); older servers have a plain `quota`.
+fn quota_text(x: &Value) -> String {
+    let q = x["quotas"].get("maxDiskQuota").filter(|v| !v.is_null()).unwrap_or(&x["quota"]);
+    match q.as_u64().or_else(|| q.as_str().and_then(|t| t.parse().ok())) {
+        Some(0) => String::new(),
+        Some(n) => crate::human_size(n),
+        None => s(q),
+    }
+}
+
 fn s(v: &Value) -> String {
     match v { Value::String(x) => x.clone(), Value::Null => String::new(), x => x.to_string() }
 }
@@ -197,7 +269,7 @@ pub fn pick_sub(section: &str, current: &str) -> String {
 /// Fetch an admin section (accounts, domains, queue, logs, reports, tasks, cluster, actions; anything
 /// else gives the overview tiles) with its sub-page (see `pick_sub`). Blocking: call off the UI thread.
 pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Result<AdminPage, String> {
-    let a = Admin::new(c).ok_or_else(|| "Add a Stalwart admin API key in Settings → Security → Stalwart admin.".to_string())?;
+    let a = Admin::new(c).ok_or_else(missing_key)?;
     let mut note = String::new();
     let mut raw: Option<Vec<Value>> = None;
     let res: Result<(Vec<String>, Vec<AdminRow>, Vec<(String, String)>), String> = (|| {
@@ -212,7 +284,7 @@ pub fn fetch_section(c: &crate::jmap::Client, section: &str, sub: &str) -> Resul
                     x
                 }).collect();
                 (vec!["Name".into(), "Domain".into(), "Type".into(), "Quota".into()],
-                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["domainId"]), s(&x["@type"]), s(&x["quota"])])).collect(), vec![])
+                 l.iter().map(|x| row(x["id"].as_str().unwrap_or(""), [s(&x["name"]), s(&x["domainId"]), s(&x["@type"]), quota_text(x)])).collect(), vec![])
             }
             "domains" => {
                 let (_, l) = a.list("Domain", 500, None)?;
@@ -437,6 +509,35 @@ pub const SECTIONS: [(&str, &str); 8] = [
     ("logs", "Logs"), ("tasks", "Tasks"), ("cluster", "Cluster"), ("actions", "Actions"),
 ];
 
+/// The admin sidebar's groups, as Bulwark 1.22.2's `lib/admin/admin-nav.ts` has them: a heading
+/// ("" for the top group, which has none) and its pages. "dashboard" is the Overview cards,
+/// "monitoring" the dashboard's metric pages (`dashboard::TABS` after Overview), the rest are
+/// [`SECTIONS`].
+pub const GROUPS: [(&str, &[&str]); 4] = [
+    ("", &["dashboard"]),
+    ("Server", &["accounts", "domains", "queue", "reports", "cluster"]),
+    ("Operations", &["tasks", "actions"]),
+    ("System", &["monitoring", "logs"]),
+];
+
+/// A sidebar page's description line (Bulwark's `AdminPageHeader`) and the extra words its search
+/// finds it by (Bulwark's `AdminSectionDef.keywords`).
+pub fn page_info(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "dashboard" => ("The server at a glance: mail flow, queue, storage and security over the period.", "overview summary stats home"),
+        "accounts" => ("The server's accounts, groups and lists, with their addresses and quotas.", "users principals people individuals groups lists mailboxes quota"),
+        "domains" => ("The mail domains this server receives for.", "dns dkim mx domain names"),
+        "queue" => ("Messages waiting to be delivered, and why each one is waiting.", "outbound outgoing delivery retries stuck smtp queued"),
+        "reports" => ("DMARC reports other servers sent about mail from your domains.", "dmarc tls-rpt arf aggregate reports authentication"),
+        "cluster" => ("The servers of this cluster and what each one does.", "nodes roles servers peers"),
+        "tasks" => ("Scheduled and failed background tasks, and the search index queue.", "jobs background scheduled failed index queue"),
+        "actions" => ("Server maintenance actions. Each one asks before it runs.", "maintenance reload restart troubleshoot purge reindex dns check"),
+        "monitoring" => ("Metrics recorded by the server, over the period picked.", "metrics charts graphs network delivery security message authentication encryption performance storage search index task manager cache telemetry"),
+        "logs" => ("The server's recent log lines.", "log lines events errors tracing history"),
+        _ => ("", ""),
+    }
+}
+
 /// Input fields of an action with a form: (property, label, kind: text | multiline | set | bool).
 pub fn form_fields(action: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     match action {
@@ -529,6 +630,155 @@ pub fn delete_queued(c: &crate::jmap::Client, id: &str) -> Result<(), String> {
     Admin::new(c).ok_or("No admin key".to_string()).and_then(|a| a.call("x:QueuedMessage/set", json!({"destroy": [id]}))).map(|_| ())
 }
 
+// ---------------------------------------------------------------- details
+
+/// The ids a row's details are read under: `dns:<domain id>` (Domains) and `queue:<message id>`
+/// (Queue).
+pub fn details_id(section: &str, id: &str) -> Option<String> {
+    match section { "domains" => Some(format!("dns:{id}")), "queue" => Some(format!("queue:{id}")), _ => None }
+}
+
+/// The details dialog's title.
+pub fn details_title(id: &str) -> &'static str {
+    if id.starts_with("dns:") { "DNS records" } else if id.starts_with("queue:") { "Delivery details" } else { "" }
+}
+
+/// The records of a BIND zone file (Stalwart's computed `dnsZoneFile` of an x:Domain,
+/// `stalwart/crates/jmap/src/registry/get.rs:425-432@v1.2.4`): each as ("TYPE name", value).
+/// Comments, directives and blank lines are left out.
+pub fn zone_records(zone: &str) -> Vec<(String, String)> {
+    // a record over several lines (a long TXT such as an RSA DKIM key: `name IN TXT (`, its
+    // quoted chunks, `)`; dns-update's bind serializer) is folded into one first
+    let mut logical: Vec<String> = vec![];
+    let mut open: Option<String> = None;
+    for l in zone.lines().map(str::trim) {
+        if let Some(acc) = open.as_mut() {
+            acc.push(' ');
+            acc.push_str(l);
+            if l.contains(')') { logical.extend(open.take()); }
+            continue;
+        }
+        if l.is_empty() || l.starts_with(';') || l.starts_with('$') { continue; }
+        if l.contains('(') && !l.contains(')') { open = Some(l.to_string()); } else { logical.push(l.to_string()); }
+    }
+    logical.extend(open);
+    logical.iter().map(|l| {
+        let t: Vec<&str> = l.split_whitespace().filter(|x| *x != "(" && *x != ")").collect();
+        match t.iter().position(|x| x.eq_ignore_ascii_case("IN")) {
+            Some(i) if i >= 1 && i + 2 < t.len() => {
+                let ty = t[i + 1].to_uppercase();
+                let raw = t[i + 2..].join(" ");
+                let value = if ty == "TXT" { join_chunks(&raw) } else { raw };
+                (format!("{ty} {}", t[0].trim_end_matches('.')), value)
+            }
+            _ => (String::new(), t.join(" ")),
+        }
+    }).collect()
+}
+
+/// A TXT value's quoted chunks joined into one quoted string (`"a" "b"` is `"ab"`).
+fn join_chunks(raw: &str) -> String {
+    let mut out = String::new();
+    let (mut inq, mut esc, mut any) = (false, false, false);
+    for ch in raw.chars() {
+        if inq {
+            if esc { out.push(ch); esc = false; }
+            else if ch == '\\' { out.push(ch); esc = true; }
+            else if ch == '"' { inq = false; }
+            else { out.push(ch); }
+        } else if ch == '"' { inq = true; any = true; }
+    }
+    if any { format!("\"{out}\"") } else { raw.to_string() }
+}
+
+/// Why a queued message is waiting or failed, per recipient (x:QueuedMessage `recipients`,
+/// `stalwart/crates/registry/src/schema/structs.rs:5672-5728, 1457-1471@v1.2.4`).
+pub fn queue_details(x: &Value) -> Vec<(String, String)> {
+    let mut out = vec![("From".to_string(), s(&x["returnPath"]))];
+    if !x["nextRetry"].is_null() { out.push(("Next retry".into(), when(&x["nextRetry"]))); }
+    let Some(rc) = x["recipients"].as_object() else { return out };
+    for (addr, r) in rc {
+        let st = &r["status"];
+        let kind = st["@type"].as_str().unwrap_or("");
+        // the server's answer first: it says why
+        let mut parts: Vec<String> = vec![];
+        let code = [s(&st["responseCode"]), s(&st["responseEnhanced"])].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ");
+        if !code.is_empty() { parts.push(code); }
+        for k in ["responseMessage", "errorMessage"] { if let Some(m) = st[k].as_str().filter(|m| !m.is_empty()) { parts.push(m.to_string()); } }
+        if let Some(t) = st["errorType"].as_str() { parts.push(error_type(t).to_string()); }
+        if let Some(h) = st["responseHostname"].as_str().filter(|h| !h.is_empty()) { parts.push(format!("from {h}")); }
+        if let Some(c) = st["errorCommand"].as_str().filter(|c| !c.is_empty()) { parts.push(format!("after {c}")); }
+        let head = match kind {
+            "Scheduled" => "Waiting to be delivered",
+            "Completed" => "Delivered",
+            "TemporaryFailure" => "Temporary failure, will retry",
+            "PermanentFailure" => "Failed permanently",
+            other => other,
+        };
+        out.push((addr.clone(), std::iter::once(head.to_string()).chain(parts).collect::<Vec<_>>().join(" · ")));
+        let tries = r["retryCount"].as_u64().unwrap_or(0);
+        if tries > 0 && kind == "TemporaryFailure" {
+            out.push((String::new(), format!("{tries} attempt{} so far · next {}", if tries == 1 { "" } else { "s" }, when(&r["retryDue"]))));
+        }
+    }
+    out
+}
+
+fn error_type(t: &str) -> &str {
+    match t {
+        "dnsError" => "DNS error", "unexpectedResponse" => "Refused by the receiving server", "connectionError" => "Connection error",
+        "tlsError" => "TLS error", "daneError" => "DANE error", "mtaStsError" => "MTA-STS error", "rateLimited" => "Rate limited",
+        "concurrencyLimited" => "Too many connections", "io" => "I/O error", "encryptionError" => "Encryption error", other => other,
+    }
+}
+
+/// Read a row's details (see [`details_id`]). Blocking: call off the UI thread.
+pub fn fetch_details(c: &crate::jmap::Client, id: &str) -> Result<Vec<(String, String)>, String> {
+    let a = Admin::new(c).ok_or_else(missing_key)?;
+    if let Some(d) = id.strip_prefix("dns:") {
+        let r = a.call("x:Domain/get", json!({"ids": [d], "properties": ["name", "dnsZoneFile"]}))?;
+        let zone = r["list"][0]["dnsZoneFile"].as_str().ok_or("The server did not send the DNS records for this domain.")?;
+        let recs = zone_records(zone);
+        if recs.is_empty() { return Err("The server has no DNS records for this domain.".into()); }
+        Ok(recs)
+    } else if let Some(q) = id.strip_prefix("queue:") {
+        let r = a.call("x:QueuedMessage/get", json!({"ids": [q]}))?;
+        let x = r["list"].get(0).filter(|x| x.is_object()).ok_or("That message is no longer in the queue.")?;
+        Ok(queue_details(x))
+    } else { Err("Nothing to show.".into()) }
+}
+
+/// A details value as display lines of at most `width` characters: broken at spaces where it
+/// can, inside a long word (a DKIM key) where it must, each cleaned for drawing ([`clean_cell`]).
+pub fn wrap_value(v: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    for word in v.split(' ') {
+        let mut w: Vec<char> = word.chars().collect();
+        loop {
+            let used = cur.chars().count();
+            let room = if used == 0 { width } else { width.saturating_sub(used + 1) };
+            if w.len() <= room {
+                if used > 0 { cur.push(' '); }
+                cur.extend(w.iter());
+                break;
+            }
+            // the word starts a line of its own, and is cut only when no line holds it
+            if used > 0 { out.push(std::mem::take(&mut cur)); continue; }
+            cur.extend(w.drain(..width));
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() || out.is_empty() { out.push(cur); }
+    out.iter().map(|l| clean_cell(l)).collect()
+}
+
+/// The text a details dialog's Copy puts on the clipboard, one line each.
+pub fn details_text(lines: &[(String, String)]) -> String {
+    lines.iter().map(|(k, v)| if k.is_empty() { v.clone() } else { format!("{k}\t{v}") }).collect::<Vec<_>>().join("\n")
+}
+
 fn short(v: &Value) -> String {
     let t = match v {
         Value::String(x) => x.clone(),
@@ -578,6 +828,17 @@ mod tests {
         set_key_in(&b, "default", "adm-2", base, acct);
         set_key_in(&b, "default", "", base, acct);
         assert_eq!(crate::secrets::load(&b, "default", SECRET), None);
+    }
+
+    #[test]
+    fn the_key_state_tells_a_missing_key_from_one_for_another_server() {
+        let b = crate::secrets::testkit::Fake::default();
+        let (base, acct) = ("https://mail.example.test", "https://mail.example.test\nann@example.test\na");
+        assert_eq!(key_status_in(&b, "default", base, acct), KeyStatus::Absent);
+        set_key_in(&b, "default", "adm-1", base, acct);
+        assert_eq!(key_status_in(&b, "default", base, acct), KeyStatus::Present("adm-1".into()));
+        assert_eq!(key_status_in(&b, "default", "https://other.example.test", acct), KeyStatus::OtherServer);
+        assert!(hidden_note(&KeyStatus::OtherServer).contains("different server") && hidden_note(&KeyStatus::Absent).contains("not synced"));
     }
 
     #[test]
@@ -655,5 +916,46 @@ mod tests {
         let bad = json!({"notCreated": {"action-0": {"type": "forbidden", "description": "No"}}});
         assert_eq!(action_result(&bad), Err("No".to_string()));
         assert_eq!(action_result(&json!({"created": {"action-0": {"id": "1"}}})), Ok(vec![]));
+    }
+
+    #[test]
+    fn dns_records_from_the_zone_file() {
+        let zone = "; zone for example.test\n$ORIGIN example.test.\n\nexample.test. 3600 IN MX 10 mail.example.test.\n_dmarc.example.test. IN TXT \"v=DMARC1; p=reject\"\nodd line\n";
+        assert_eq!(zone_records(zone), vec![
+            ("MX example.test".to_string(), "10 mail.example.test.".to_string()),
+            ("TXT _dmarc.example.test".to_string(), "\"v=DMARC1; p=reject\"".to_string()),
+            (String::new(), "odd line".to_string()),
+        ]);
+        // an RSA DKIM key as dns-update's bind serializer writes it: over several lines
+        let dkim = "202612r._domainkey.example.test. 3600 IN TXT (\n    \"v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu5\"\n    \"Xk2QnB7r9yZ1pZq0IDAQAB\"\n)\nexample.test. IN A 192.0.2.1\n";
+        assert_eq!(zone_records(dkim), vec![
+            ("TXT 202612r._domainkey.example.test".to_string(), "\"v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu5Xk2QnB7r9yZ1pZq0IDAQAB\"".to_string()),
+            ("A example.test".to_string(), "192.0.2.1".to_string()),
+        ]);
+        assert_eq!(details_id("domains", "d1").as_deref(), Some("dns:d1"));
+        assert_eq!(details_id("queue", "q1").as_deref(), Some("queue:q1"));
+        assert_eq!(details_id("accounts", "a"), None);
+        assert_eq!(details_title("dns:d1"), "DNS records");
+        assert_eq!(wrap_value("ab cd efghijklmnop", 8), vec!["ab cd", "efghijkl", "mnop"]);
+        assert_eq!(wrap_value("", 6), vec![""]);
+        assert!(wrap_value(&"x".repeat(500), 90).iter().all(|l| l.chars().count() <= 90));
+        assert_eq!(details_text(&[("MX a".into(), "10 b".into()), (String::new(), "x".into())]), "MX a\t10 b\nx");
+    }
+
+    #[test]
+    fn why_a_queued_message_failed() {
+        let x = json!({"returnPath": "me@example.test", "nextRetry": null, "recipients": {
+            "bob@example.org": {"retryCount": 3, "retryDue": "2026-12-09T10:00:00Z", "status": {"@type": "TemporaryFailure",
+                "errorType": "unexpectedResponse", "responseCode": 451, "responseEnhanced": "4.7.1", "responseMessage": "Greylisted", "responseHostname": "mx.example.org", "errorCommand": "RCPT TO"}},
+            "eve@example.org": {"retryCount": 0, "status": {"@type": "PermanentFailure", "errorType": "dnsError", "errorMessage": "no MX"}},
+            "amy@example.org": {"retryCount": 0, "status": {"@type": "Scheduled"}},
+        }});
+        let d = queue_details(&x);
+        assert_eq!(d[0], ("From".to_string(), "me@example.test".to_string()));
+        let line = |a: &str| d.iter().find(|(k, _)| k == a).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(line("bob@example.org"), "Temporary failure, will retry · 451 4.7.1 · Greylisted · Refused by the receiving server · from mx.example.org · after RCPT TO");
+        assert_eq!(line("eve@example.org"), "Failed permanently · no MX · DNS error");
+        assert_eq!(line("amy@example.org"), "Waiting to be delivered");
+        assert!(d.iter().any(|(k, v)| k.is_empty() && v.starts_with("3 attempts so far")));
     }
 }

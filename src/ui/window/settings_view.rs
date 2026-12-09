@@ -222,7 +222,7 @@ impl Shell {
         if let Some(tab) = tab { page.open_id(tab); }
         page.accounts_only = matches!(self.session, Session::SignIn(_));
         if page.accounts_only {
-            page.tabs.retain(|tab| tab.id == "account");
+            page.tabs.retain(|tab| tab.id == crate::settings::page::ACCOUNT);
             page.search("");
             page.open_id(crate::settings::page::ACCOUNT);
         }
@@ -233,6 +233,10 @@ impl Shell {
             crate::server_settings::set_account(&self.srv, &client.state_key());
             crate::server_settings::claim_client(&self.srv, client);
             page.srv = Some(self.srv.clone());
+            // the pages this account's session offers (L11): the rest leave the list
+            if !page.accounts_only {
+                page.set_caps(Some(sp::Caps::from_session(&client.session_snapshot(), &client.account, client.tokens().is_some())));
+            }
             page.load();
         } else if demo::mockups() {
             // the mockups' addresses (Account > Your addresses) and the demo's folders, calendars and
@@ -482,11 +486,16 @@ impl Shell {
         acts.extend(p.take_deferred());
         if p.ai_dirty() { p.cancel_ai_check(); p.hide_ai_keys(); } else { p.forget_ai_form(); }
         p.forget_typed_secrets();
-        let notice = self.settings_plain_acts(acts);
+        let mut notice = self.settings_plain_acts(acts);
         self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.forget_secrets();
         // the admin key may have been entered or removed (Settings > Security): the rail's
         // Admin follows it
+        let had_admin = self.admin.key;
         self.admin_recheck();
+        // the rail's Admin went with the key: say why and where the key goes back
+        if had_admin && !self.admin.key && !matches!(self.session, Session::Demo { .. }) {
+            notice.get_or_insert_with(|| format!("Admin is hidden: no Stalwart admin key is stored for this server. Add one in {} to bring it back.", crate::settings::admin_key_place()).as_info());
+        }
         notice
     }
 
@@ -499,8 +508,9 @@ impl Shell {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
                 Act::Say(t) => notice = Some(if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }),
                 Act::Applied(key) if key.starts_with("tag.rename:") => {
-                    let rows = mail::folder_rows();
+                    let rows = mail::sidebar_folder_rows();
                     let tags = mail::tag_rows();
+                    self.tree.set_favourites(mail::favourite_ids());
                     self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
                 }
                 _ => {}
@@ -540,13 +550,13 @@ impl Shell {
     pub(super) fn settings_filters_refresh(&mut self) {
         if self.view != RailItem::Settings { return; }
         let Session::Live { client, .. } = &self.session else { return };
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && p.server_ready) else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::FILTERS && p.server_ready) else { return };
         // not under typed text, an open editor, or more often than once a minute
         if page.busy_typing() || page.refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
         let Some(srv) = page.srv.clone() else { return };
         if srv.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some() { return; }
         page.refreshed = Some(std::time::Instant::now());
-        let (c, parts) = (client.clone(), sp::server_parts("rules"));
+        let (c, parts) = (client.clone(), sp::server_parts(crate::settings::page::FILTERS));
         server_queue(Box::new(move || {
             let was = srv.lock().unwrap_or_else(|e| e.into_inner()).filters_loaded;
             let ok = load_parts(&parts, &c, &srv);
@@ -559,7 +569,7 @@ impl Shell {
             }
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == "rules" && !p.busy_typing()) { p.load(); }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::FILTERS && !p.busy_typing()) { p.load(); }
                 cx.request_redraw_all();
             });
         }));
@@ -571,16 +581,19 @@ impl Shell {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
-        if tab == crate::settings::page::GENERAL && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+        if tab == crate::settings::page::DESKTOP && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
             std::thread::spawn(|| {
                 crate::protocol_links::refresh_calendar_status();
                 post::hop(|sh, cx| {
-                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
+                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::DESKTOP) { p.load(); }
                     cx.request_redraw_all();
                 });
             });
         }
         let Session::Live { client, .. } = &self.session else { return };
+        // a page this session lacks is not read: it shows why instead
+        // (Recover is read anyway: a licence added since must bring it back)
+        if tab != crate::settings::page::RECOVERY && self.settings_page.as_ref().is_some_and(|p| p.hidden_reason(&tab).is_some()) { return; }
         let parts = sp::server_parts(&tab);
         if parts.is_empty() { return; }
         let (c, srv) = (client.clone(), self.srv.clone());
@@ -629,9 +642,11 @@ impl Shell {
                     return;
                 }
                 let ok = r.is_ok();
-                if matches!(tab.as_str(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES) && ok { sh.load_sender_identities(); }
+                if matches!(tab.as_str(), crate::settings::page::ACCOUNT) && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
+                    // Restore and Load more are not saves
+                    Ok(()) if tab == crate::settings::page::RECOVERY => String::new().as_info(),
                     Ok(()) => Status::success("Saved."),
                     Err(e) if e.starts_with("Not saved:") => Status::error(e),
                     Err(e) => Status::error(format!("Not saved: {e}")),
@@ -712,7 +727,7 @@ impl Shell {
     /// The updater's state changed: the About & updates page, when it is open, reads its rows again.
     /// Whether it did.
     pub(crate) fn reload_update_page(&mut self) -> bool {
-        match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::BACKUP) {
+        match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::ABOUT) {
             Some(page) => { page.load(); true }
             None => false,
         }
@@ -760,7 +775,7 @@ impl Shell {
             }
             // what the sidebar's rows show, and the badge in the window title and on the taskbar
             "showFolderTotalCount" | "colorfulSidebarIcons" | "nestedTags" | "enableUnifiedMailbox"
-            | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" => self.folders_changed(cx),
+            | "folderIcons" | "folderCountModes" | "pinnedFolders" | "notificationMutes" | "emailKeywords" | "hideUnsubscribedFolders" => self.folders_changed(cx),
             // the Email tags section: a tag's name or colour changed (the page saved it)
             k if k.starts_with("tag.") => self.folders_changed(cx),
             "unifiedCrossAccount" if mail::showing_unified() => { self.reload_list(); }
@@ -814,7 +829,7 @@ impl Shell {
         self.status = "Every setting is back to its default.".into();
     }
 
-    /// Accessibility > Reset: only the settings that page is the home of.
+    /// Accessibility > Reset: exactly the settings shown on that page ([`crate::a11y::reset_keys`]).
     pub(super) fn a11y_reset(&mut self, cx: &mut Cx<'_, Msg>) {
         let before = settings::snapshot();
         // Settings::set saves the prefs and returns before the assistant's config
@@ -852,7 +867,7 @@ impl Shell {
     pub(crate) fn settings_write_failed(&mut self, cx: &mut Cx<'_, Msg>, error: &str) {
         if settings::write_failure().is_none() { return; }
         self.status = Status::error(settings::write_failure_notice(error));
-        if let Some(p) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::BACKUP) { p.load(); }
+        if let Some(p) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::TROUBLESHOOTING) { p.load(); }
         cx.request_redraw_all();
     }
 
@@ -875,7 +890,7 @@ impl Shell {
     /// A row's button.
     fn open_rule_folder_picker(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         let Some(page) = self.settings_page.as_ref() else { return };
-        if page.waits_for_key(key) { self.status = sp::SERVER_WAIT.as_info(); return; }
+        if page.waits_for_key(key) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
         let Some((editor, choices)) = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .and_then(|cache| crate::rule_settings::folder_choices(&cache, key)) else { return };
         let anchor = page.row_rect_for_key(key).unwrap_or_else(|| Rect::new(self.pointer.0, self.pointer.1, 0.0, 0.0));
@@ -889,16 +904,16 @@ impl Shell {
 
     pub(super) fn settings_rule_folder(&mut self, cx: &mut Cx<'_, Msg>, key: &str, editor: &Arc<()>, folder: &str) {
         if self.view != RailItem::Settings { return; }
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES) else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::FILTERS) else { return };
         let changed = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .is_some_and(|mut cache| crate::rule_settings::choose_folder(&mut cache, key, editor, folder));
         if changed { page.load(); cx.request_redraw_all(); }
     }
 
     fn settings_tag_menu(&mut self, cx: &mut Cx<'_, Msg>, id: &str) {
-        let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == "folders") else { return };
+        let Some(page) = self.settings_page.as_ref().filter(|page| page.tab_id() == crate::settings::page::FOLDERS) else { return };
         let key = format!("tag.rename:{id}");
-        let Some(index) = page.row_by_key("folders", &key) else { return };
+        let Some(index) = page.row_by_key(crate::settings::page::FOLDERS, &key) else { return };
         let row = &page.rows[index];
         let anchor = page.form_rows_ref().iter().position(|r| r.id() == Some(index as u32))
             .map(|i| page.row_rect(i)).unwrap_or_default();
@@ -929,6 +944,10 @@ impl Shell {
     pub(super) fn settings_button(&mut self, cx: &mut Cx<'_, Msg>, key: &str) {
         if key == "deviceSync.refresh" {
             if self.settings_page.as_ref().is_some_and(|page| page.store) { crate::device_sync::refresh(); }
+            return;
+        }
+        if key == "deviceSync.reupload" {
+            if self.settings_page.as_ref().is_some_and(|page| page.store) { self.ask_open(super::folder_menu::Ask::DeviceSyncReupload); }
             return;
         }
         if matches!(key, "deviceSync.unlock" | "deviceSync.rotate") {
@@ -1025,6 +1044,7 @@ impl Shell {
                 }
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
+            crate::security::SIGN_IN_AGAIN_KEY => self.sign_in_again(cx, "Sign in with your password or an app password to use that page."),
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();
@@ -1032,7 +1052,7 @@ impl Shell {
             k if k.starts_with("server.rule.action.folder:") => self.open_rule_folder_picker(cx, k),
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
                 let Some(page) = self.settings_page.as_mut() else { return };
-                if page.waits_for_key(k) { self.status = sp::SERVER_WAIT.as_info(); return; }
+                if page.waits_for_key(k) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);
                 if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
@@ -1065,6 +1085,8 @@ impl Shell {
             }
             // Backup > Import settings: a mdmail export or Bulwark's own; applied at once
             "backup.import" => self.ask_open(super::folder_menu::Ask::SettingsImport),
+            // Backup > Mail files: the whole account as files (mailexport::export_account)
+            "backup.mail.eml" | "backup.mail.mbox" => self.export_account(key == "backup.mail.mbox"),
             "backup.reset" => self.ask_open(super::folder_menu::Ask::SettingsReset),
             // About > Refresh cached data (cachedata.rs): sender pictures, brand answers, bodies
             "cache.refresh" => {
@@ -1125,7 +1147,7 @@ impl Shell {
                             else { crate::protocol_links::register_calendar() };
                         post::hop(move |sh, cx| {
                             sh.status = match result { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
-                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
+                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::DESKTOP) { p.load(); }
                             cx.request_redraw_all();
                         });
                     });
@@ -1133,7 +1155,7 @@ impl Shell {
                     self.status = "Calendar link registration is unavailable in this session.".as_warning();
                 }
             }
-            // Composing > Default mail app
+            // Desktop app > Mail links and files
             "mailapp.register" | "mailapp.unregister" => {
                 let r = if key == "mailapp.register" { crate::mailto::register_default() } else { crate::mailto::unregister() };
                 crate::mailto::refresh_default();
@@ -1156,6 +1178,7 @@ impl Shell {
                 if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
                 self.refresh_update_settings(cx);
             }
+            k if k.starts_with("server.signin.again") => self.sign_in_again_for_scopes(cx),
             k if k.starts_with("server.") => {
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
                 // Demo snapshots can show the confirmation even though there is no live write.
@@ -1186,6 +1209,22 @@ impl Shell {
         self.set_view(cx, RailItem::Mail);
         self.focus.focus(Fid::Sign(signin::Part::Field(signin::Field::Email)));
         cx.request_redraw_all();
+    }
+
+    /// Settings > Password & sign-in: the shown account's browser sign-in lacks the Stalwart
+    /// scopes. Starts the browser sign-in again for that account (it asks for the scopes) and
+    /// replaces its saved sign-in when it comes back.
+    fn sign_in_again_for_scopes(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(account) = self.accounts.get(self.active).cloned() else { return; };
+        if !matches!(self.session, Session::Live { .. }) { return; }
+        self.repair_account_row(cx, &account);
+        if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
+            // keep what the account had: a login that was not remembered stays so
+            self.signin.remember = !account.login.sign_again;
+            // Settings > Security opens again when the new sign-in is up
+            self.switch_settings_tab = Some(crate::settings::page::SECURITY.to_string());
+            self.submit_signin(cx, signin::Method::Sso);
+        }
     }
 
     pub(super) fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {
@@ -1696,7 +1735,7 @@ impl Shell {
                     _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
                     _ => r.text.clone(),
                 }, r.label)).collect::<Vec<_>>().join(" | "),
-            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key("ai", arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
+            "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key(crate::settings::page::AI, arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
             "set" => {
@@ -1880,8 +1919,8 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut shell = Shell::new(true);
         let mut page = sp::Page::new(false, settings::Account::default());
-        assert!(page.open_id("retention"));
-        let row = page.row_by_key("retention", "retentionTrashDays").unwrap();
+        assert!(page.open_id(settings::page::RETENTION));
+        let row = page.row_by_key(settings::page::MESSAGE_LIST, "retentionTrashDays").unwrap();
         assert_eq!(page.apply(row as u32, mdshared_ui::settings::Value::Text("abc".into())), Act::Redraw);
         shell.settings_page = Some(page);
         let notice = shell.leave_settings_notice().expect("the refused value is reported");
@@ -1889,7 +1928,7 @@ mod tests {
         assert!(shell.leave_settings_notice().is_none(), "the notice is consumed once");
     }
 
-    /// A shell in Settings on Rules & auto-reply, the reply read into the server cache.
+    /// A shell in Settings on Out of office, the reply read into the server cache.
     fn shell_on_the_reply() -> super::Shell {
         use super::*;
         let mut shell = Shell::new(true);
@@ -1905,7 +1944,7 @@ mod tests {
         let mut page = sp::Page::new(false, settings::Account::default());
         page.login = Some(shell.rec_account());
         page.srv = Some(srv);
-        assert!(page.open_id(settings::page::RULES));
+        assert!(page.open_id(settings::page::VACATION));
         page.server_ready = true;
         page.load();
         shell.settings_page = Some(page);
@@ -1980,7 +2019,7 @@ mod tests {
         // the reply's subject typed, the keyboard still in it, then a search for another page
         let mut shell = shell_on_the_reply();
         let page = shell.settings_page.as_mut().unwrap();
-        let id = page.row_by_key(settings::page::RULES, "server.vacation.subject").expect("the subject") as u32;
+        let id = page.row_by_key(settings::page::VACATION, "server.vacation.subject").expect("the subject") as u32;
         let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
@@ -1988,7 +2027,7 @@ mod tests {
         assert!(page.form.focus_row(id));
         page.key(&KeyName::Char('B'), Mods::default(), Some("Back Monday"));
         page.search("appearance");
-        assert_ne!(page.tab_id(), settings::page::RULES, "the search took the page away");
+        assert_ne!(page.tab_id(), settings::page::VACATION, "the search took the page away");
         // the page keeps what it did for the window: the search's handler must run it now
         let acts = page.take_deferred();
         assert!(matches!(acts.as_slice(), [Act::Server(key, _)] if key == "server.vacation.subject"), "{acts:?}");
@@ -2029,9 +2068,8 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut sh = Shell::new(true);
         let mut page = Page::new(false, settings::Account::default());
-        // "about" is the old name of the page the updater's row is on
-        assert!(page.open_id("about"));
-        assert_eq!(page.tab_id(), settings::page::BACKUP);
+        assert!(page.open_id(settings::page::ABOUT));
+        assert_eq!(page.tab_id(), settings::page::ABOUT);
         sh.settings_page = Some(page);
         // (a test run is never the default profile, so the row itself is a note here; the callback's
         // reaching the open page is what is pinned)
@@ -2155,7 +2193,7 @@ mod tests {
         let page = shell.settings_page.as_mut().unwrap();
         assert_eq!(page.save_next_draft(), None);
         page.end_save();
-        assert_eq!(page.tab_id(), settings::page::ADDRESSES, "the Save stops on the form's page");
+        assert_eq!(page.tab_id(), settings::page::ACCOUNT, "the Save stops on the form's page");
         shell.fm.settings_after = Some(AfterSave::Leave(SettingsLeave::Rail(RailItem::Mail)));
         let (tx, done) = std::sync::mpsc::channel();
         let (rtx, result) = std::sync::mpsc::channel();
