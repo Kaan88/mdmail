@@ -2831,7 +2831,16 @@ impl Client {
         if response.as_ref().ok().and_then(Option::as_ref).is_some_and(|reply| mail_from_refused(&reply["notCreated"]["s"]))
             && !mail_from.eq_ignore_ascii_case(&identity_mail_from)
         {
+            // the in-flight window (`settle_unconfirmed_submission`) counts from the last submit
+            op.missing_since = Some(chrono::Utc::now().timestamp());
+            let _ = op.record(Phase::Submit(draft_copy.clone()));
             response = submit(&identity_mail_from);
+        }
+        if matches!(response, Ok(None)) {
+            // a lost answer: the request may have gone out again after a 401 renewal
+            // (`post_transport`), so the window starts no earlier than now
+            op.missing_since = Some(chrono::Utc::now().timestamp());
+            let _ = op.record(Phase::Submit(draft_copy.clone()));
         }
         let submission = match response {
             Ok(None) => match self.resolve_submission(&mut op, &sub_acc, &draft_copy, o.operation_scope.as_deref()) {
