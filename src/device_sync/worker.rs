@@ -601,11 +601,11 @@ fn plan_keys<'a>(
         );
         key_snapshot(&slots, &removed)?
     };
-    let first_contact = checkpoint.applied.get(KEY_BLOCK).is_none();
     let old = items.clone();
     let edits = checkpoint.edits(KEY_BLOCK, &before, stamp, &|value| {
         secret_digest(&marker, value)
     });
+    let first_contact = checkpoint.applied.get(KEY_BLOCK).is_none();
     merge_items(&mut items, &edits);
     keep_revived_keys(&mut items, &old, &before, revived, stamp);
     keep_keys_of_unremoved(&mut items, &old, &edits, connections, &config::named_key_slots());
@@ -624,6 +624,20 @@ fn plan_keys<'a>(
         marker,
         remember: operation.map(|_| next),
     }))
+}
+
+/// On first contact a connection that still exists here is not removed by a tombstone this device
+/// never saw (another install removed the same migrated id before the devices met): the local
+/// record is re-stamped so it wins and goes out, like its key (`keep_local_keys_on_first_contact`).
+fn keep_local_connections_on_first_contact(records: &mut Items, local: &Items, stamp: &Stamp) {
+    for (id, edit) in local {
+        if edit.value.is_some() && records.get(id).is_some_and(|record| record.value.is_none()) {
+            records.insert(
+                id.clone(),
+                super::Record { stamp: stamp.clone(), value: edit.value.clone() },
+            );
+        }
+    }
 }
 
 /// On first contact this device never agreed to the envelope's key tombstones: a removal made
@@ -756,6 +770,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         .into_iter()
         .collect();
     let mut edits = Blocks::new();
+    let connections_first_contact = !checkpoint.applied.contains_key(local::CONNECTION_ITEMS);
     for (block, values) in &snapshot.values {
         if carry && block == local::CONNECTION_ITEMS {
             continue;
@@ -838,6 +853,14 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         let remote_connections = merged.items.get(local::CONNECTION_ITEMS).cloned();
         for (name, items) in &edits {
             merge_items(merged.items.entry(name.clone()).or_default(), items);
+        }
+        if connections_first_contact {
+            if let (Some(local), Some(records)) = (
+                edits.get(local::CONNECTION_ITEMS),
+                merged.items.get_mut(local::CONNECTION_ITEMS),
+            ) {
+                keep_local_connections_on_first_contact(records, local, &stamp);
+            }
         }
         snapshot.merge_pending_inbox(&pending_inbox, &mut merged.items, &stamp);
         snapshot.compact(&mut merged.items);
@@ -1192,6 +1215,41 @@ mod connection_key_tests {
 
     fn record(value: Option<&str>) -> Record {
         Record { stamp: Stamp(1, "other-device".into()), value: value.map(|v| json!(v)) }
+    }
+
+    #[test]
+    fn first_contact_keeps_a_local_connection_and_key_another_install_removed() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(crate::config_dir().join("settings.json"));
+        let slot = "ai-cfirst1-key";
+        let id = local::key_connection(slot).unwrap();
+        let hash = |v: &Value| v.to_string();
+        let key = json!(r#"{"key":"sk-stored-first","origin":"https://x.test"}"#);
+        assert!(secrets::set(slot, key.as_str().unwrap()));
+        let stamp = Stamp(50, "here".into());
+        // the document: the other install removed the connection and its key
+        let mut conns = Items::from([(id.clone(), record(None))]);
+        let envelope = Items::from([(slot.to_string(), record(None))]);
+        // first contact: this device's connection edit carries the default stamp and loses
+        let local_edit = Items::from([(id.clone(), Record { stamp: Stamp::default(), value: Some(json!({"id": "x"})) })]);
+        merge_items(&mut conns, &local_edit);
+        assert_eq!(conns[&id].value, None, "without the guard the tombstone wins");
+        keep_local_connections_on_first_contact(&mut conns, &local_edit, &stamp);
+        assert_eq!(conns[&id], Record { stamp: stamp.clone(), value: Some(json!({"id": "x"})) });
+        // the key plan: no baseline, the local key is read and wins over the key tombstone
+        let mut checkpoint = Checkpoint::default();
+        let (slots, removed) = key_slot_set(envelope.keys(), Some(&conns));
+        assert!(!removed.contains(slot), "the connection is live");
+        let before = key_snapshot(&slots, &removed).unwrap();
+        assert_eq!(before.get(slot), Some(&key));
+        let mut items = envelope.clone();
+        merge_items(&mut items, &checkpoint.edits(KEY_BLOCK, &before, &stamp, &hash));
+        keep_local_keys_on_first_contact(&mut items, &before, &stamp);
+        assert_eq!(items[slot].value, Some(key.clone()));
+        let mut baseline = std::collections::BTreeMap::new();
+        persist_keys(&before, &items, &mut baseline, &hash, Some(&conns)).unwrap();
+        assert_eq!(secrets::get(slot).map(|v| json!(v)), Some(key), "the local key survives");
+        secrets::delete(slot);
     }
 
     #[test]
