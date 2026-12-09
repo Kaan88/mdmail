@@ -35,7 +35,12 @@ pub(super) enum BodyMenuAction {
     Spelling(std::ops::Range<usize>, String, SpellAction),
     Edit(mdshared_ui::textarea::MenuAction),
     Writing(super::composer_writing::Entry),
+    /// The formatting body's quoted original: remove it, or edit it in the text area.
+    Quote(QuoteAction),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuoteAction { Remove, EditAsText }
 
 fn signature_separator(text: &str) -> Option<usize> {
     let mut at = 0;
@@ -166,7 +171,29 @@ fn rich_preview_enabled() -> bool {
     compose::configured_editor_mode()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests of the text area's own quote handling (editing the open quote, deleting it): a
+    /// reply or forward opens there, as it does when its blocks are past the formatting editor.
+    static QUOTES_ON_TEXT_AREA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: until dropped, replies and forwards open in the text area.
+#[cfg(test)]
+pub(crate) struct QuotesOnTextArea(bool);
+
+#[cfg(test)]
+impl Drop for QuotesOnTextArea {
+    fn drop(&mut self) { QUOTES_ON_TEXT_AREA.with(|f| f.set(self.0)); }
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) fn quotes_on_text_area() -> QuotesOnTextArea { QuotesOnTextArea(QUOTES_ON_TEXT_AREA.with(|f| f.replace(true))) }
+
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
+    #[cfg(test)]
+    if QUOTES_ON_TEXT_AREA.with(|f| f.get()) && crate::rte::quote::island_start(doc).is_some() { return None; }
     (enabled && (!compose::reopened() || has_draft_formatting(doc)) && RichBody::supported(doc))
         .then(|| Box::new(RichBody::new(doc.clone())))
 }
@@ -904,7 +931,12 @@ impl Composer {
             }).collect();
             writing = writing.submenu(Item::new(u32::MAX, "AI &writing help"), children);
         }
-        let mut menu = ContextMenu::new(vec![spelling], vec![writing]);
+        let mut quote = ContextSection::new();
+        if self.rich_body.as_ref().is_some_and(|rich| rich.quote_state().is_some()) {
+            quote = quote.item(Item::new(command(BodyMenuAction::Quote(QuoteAction::Remove)), "Re&move quoted text"))
+                .item(Item::new(command(BodyMenuAction::Quote(QuoteAction::EditAsText)), "Edit &quoted text as plain text"));
+        }
+        let mut menu = ContextMenu::new(vec![spelling], vec![quote, writing]);
         if let Some(rich) = &self.rich_body {
             let selected = !rich.selection().is_empty();
             for (action, enabled) in [
@@ -1218,13 +1250,13 @@ impl Composer {
                     || compose::quote_has_inline_images(self.quote.as_ref().map(|q| q.origin.html.as_str())))
             } else {
                 !inline_images && self.quote.is_none()
-                    && !self.rich_body.as_ref().is_some_and(|b| has_draft_formatting(&b.editor.doc))
+                    && !self.rich_body.as_ref().is_some_and(|b| has_draft_formatting(&b.full_doc()))
                     && !self.template_html
             }
         } else {
             let required = inline_images || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
             !required && (compose::plain_text_only()
-                || (self.quote.is_none() && !self.authored_formatting() && !self.template_html))
+                || (!self.has_quote() && !self.authored_formatting() && !self.template_html))
         };
         Fields {
             to: self.recip[0].clone(),
@@ -1268,7 +1300,7 @@ impl Composer {
 
     fn authored_formatting(&self) -> bool {
         match &self.rich_body {
-            Some(body) => has_body_formatting(&body.editor.doc),
+            Some(body) => has_body_formatting(&body.full_doc()),
             None => self.rich_body_text.is_some() && crate::rte::with(|e| has_body_formatting(&e.doc)),
         }
     }
@@ -1288,7 +1320,7 @@ impl Composer {
         use crate::rte::quote::{self, QuoteView};
         if !self.body_dirty { return; }
         if let Some(rich) = &self.rich_body {
-            compose::commit_rich_document(rich.editor.doc.clone());
+            compose::commit_rich_document(rich.full_doc());
             self.body_dirty = false;
             return;
         }
@@ -1536,7 +1568,7 @@ impl Composer {
     fn sync_legacy_body(&mut self) {
         if !self.body_dirty { return; }
         if let Some(rich) = &self.rich_body {
-            crate::rte::set_doc(rich.editor.doc.clone());
+            crate::rte::set_doc(rich.full_doc());
             self.body_dirty = false;
             return;
         }
@@ -1655,7 +1687,7 @@ impl Composer {
                 image.occurrences.set(image.occurrences.get().saturating_sub(before) + after);
             }
         }
-        if let Some(q) = &mut self.quote { q.track_replacement(text, edit.old_len, edit.replaced, end); }
+        if let Some(q) = self.quote.as_mut().filter(|_| self.rich_body.is_none()) { q.track_replacement(text, edit.old_len, edit.replaced, end); }
         self.spelling.body_changed();
     }
 
@@ -1671,7 +1703,10 @@ impl Composer {
         use crate::assistant::prompts::{ComposeDetails, ComposeDoc};
         self.sync_body();
         let body = self.body.text();
-        let (quote_at, quote_end) = self.quote.as_ref().map_or((body.len(), body.len()), |q| q.span(body));
+        let (quote_at, quote_end) = match &self.rich_body {
+            Some(rich) => rich.quote_span().unwrap_or((body.len(), body.len())),
+            None => self.quote.as_ref().map_or((body.len(), body.len()), |q| q.span(body)),
+        };
         let before_quote = &body[..quote_at];
         let projected = self.writing_projection(&crate::rte::doc(), body);
         let marked = crate::rte::quote::signature_bytes(&projected, body).map(|span| span.start);
@@ -1714,7 +1749,7 @@ impl Composer {
             else { None };
         let range = if selected { selection } else { 0..own.len() };
         let quote = self.quote.as_ref().map_or_else(String::new, |q| {
-            if q.open { body[quote_at..quote_end].chars().take(crate::assistant::prompts::MAX_QUOTE).collect() }
+            if q.open && self.rich_body.is_none() { body[quote_at..quote_end].chars().take(crate::assistant::prompts::MAX_QUOTE).collect() }
             else { q.origin.text.chars().take(crate::assistant::prompts::MAX_QUOTE).collect() }
         });
         let fields = self.form();
@@ -1895,7 +1930,44 @@ impl Composer {
     }
 
     /// Whether the "•••" pill shows: a reply has its original folded away or open.
-    pub fn quote_pill(&self) -> bool { self.quote.as_ref().is_some_and(|q| q.foldable()) }
+    /// The draft holds a quoted original (the formatting body's own block, or the text area's).
+    fn has_quote(&self) -> bool {
+        match &self.rich_body {
+            Some(rich) => rich.quote_state().is_some(),
+            None => self.quote.is_some(),
+        }
+    }
+
+    pub fn quote_pill(&self) -> bool {
+        match &self.rich_body {
+            Some(rich) => rich.quote_state().is_some_and(|(_, cite)| cite),
+            None => self.quote.as_ref().is_some_and(|q| q.foldable()),
+        }
+    }
+
+    /// The formatting body's quote menu rows: "Remove quoted text" (one undo step) and "Edit
+    /// quoted text", which moves the draft to the text area, where the quote's lines are text.
+    pub(super) fn quote_action(&mut self, action: QuoteAction) -> bool {
+        let Some(rich) = self.rich_body.as_mut() else { return false; };
+        match action {
+            QuoteAction::Remove => {
+                if !rich.remove_quote() { return false; }
+                // AI writing, the greeting and the own-text checks stop using the original
+                self.quote = None;
+                self.sync_rich_preview();
+            }
+            QuoteAction::EditAsText => {
+                if rich.quote_state().is_none() { return false; }
+                if rich.quote_state().is_some_and(|(open, _)| !open) { rich.set_quote_open(true); }
+                self.body_dirty = true;
+                self.sync_body();
+                self.reload_body_with_editor(false);
+            }
+        }
+        self.body_dirty = true;
+        self.note.clear();
+        true
+    }
 
     /// Follows an edit of the body (one at a time, so the quote's place is known).
     pub fn track_quote(&mut self) {
@@ -1924,6 +1996,18 @@ impl Composer {
 
     fn toggle_rich_quote(&mut self) {
         use crate::rte::{model::Kind, quote::edit_region};
+        if let Some(rich) = self.rich_body.as_mut() {
+            // the formatting editor holds the original as one block: the pill folds or opens it
+            let Some((open, true)) = rich.quote_state() else { return; };
+            if rich.set_quote_open(!open) {
+                if let Some(q) = self.quote.as_mut() { q.open = !open; }
+                self.sync_rich_preview();
+                self.body_dirty = true;
+                self.note.clear();
+                self.sync_body();
+            }
+            return;
+        }
         self.sync_body();
         let before = crate::rte::doc();
         let old_quote = self.quote.clone();
@@ -1972,7 +2056,11 @@ impl Composer {
 
     /// The pill's tooltip.
     pub fn quote_tip(&self) -> &'static str {
-        if self.quote.as_ref().is_some_and(|q| q.open) { "Hide trimmed content" } else { "Show trimmed content" }
+        let open = match &self.rich_body {
+            Some(rich) => rich.quote_state().is_some_and(|(open, _)| open),
+            None => self.quote.as_ref().is_some_and(|q| q.open),
+        };
+        if open { "Hide trimmed content" } else { "Show trimmed content" }
     }
 
     /// The fields shown, in tab order.
@@ -2987,6 +3075,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let focused = look.focus == Some(Part::Body);
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret_on = super::caret::on(look.caret_on && focused, inner);
+    let mut rich_pill = None;
     let (caret, candidate, rich_line, bars) = if let Some(rich) = &mut c.rich_body {
         let frame = rich.draw(p, body_area, pal, look.high_contrast, focused, caret_on, hot(Part::Body), c.body.matches());
         if !rich.composing() {
@@ -2995,6 +3084,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
                 (indices.start, frame.rects(&issues[indices]))
             });
         }
+        rich_pill = Some(frame.pill_y);
         (Some(frame.caret), frame.candidate, Some(frame.line), (None, None))
     } else {
         let caret = c.body.draw_highlighted(p, body_area, &colors, super::selection::highlight(pal, look.high_contrast), focused, caret_on);
@@ -3039,7 +3129,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             shown.split('\n').map(|l| (p.measure(Face::Ui, m.composer_text_size(), l) / inner.w).ceil().max(1.0)).sum()
         };
         let low = body_bottom - 4.0 - strip + (strip - QUOTE_HIT_H) / 2.0;
-        let under = inner.y + rows * line_h + 4.0;
+        let under = rich_pill.map_or(inner.y + rows * line_h, |y| y.max(inner.y)) + 4.0;
         let r = Rect::new(x + BODY_PAD_X - 2.0, under.min(low), QUOTE_HIT_W, QUOTE_HIT_H);
         let lit = hot(Part::Quote) && c.busy.is_none();
         let v = Rect::new(r.cx() - QUOTE_W / 2.0, r.cy() - QUOTE_H / 2.0, QUOTE_W, QUOTE_H);
@@ -3299,6 +3389,7 @@ mod tests {
 
     #[test]
     fn rich_quote_open_close_and_undo_keep_one_edited_original() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::{self, model::{Block, Doc, Kind}};
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
@@ -3386,6 +3477,7 @@ mod tests {
 
     #[test]
     fn template_insert_on_the_standard_surface_keeps_formatting_signature_and_quote() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use serde_json::json;
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
@@ -3815,6 +3907,7 @@ mod tests {
 
     #[test]
     fn saved_html_forward_retains_the_explicit_file_after_its_quote_is_deleted() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use serde_json::json;
         let _prefs = crate::settings::CacheScope::new();
         crate::settings::set_pref("plainTextMode", json!(false));
@@ -3887,6 +3980,7 @@ mod tests {
 
     #[test]
     fn last_empty_quote_line_matches_preview_and_sent_plain_text() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::{self, model::{Block, Doc, Kind}};
         use serde_json::json;
         let _feature = compose::RichEditorScope::enabled();
@@ -3931,6 +4025,7 @@ mod tests {
 
     #[test]
     fn consecutive_undos_flush_deferred_text_before_reopening_the_quote() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::{self, model::{Block, Doc, Kind}};
         use mdshared_ui::textarea::MenuAction;
         let _feature = compose::RichEditorScope::enabled();
@@ -3971,6 +4066,7 @@ mod tests {
 
     #[test]
     fn native_fold_undo_and_redo_work_when_full_snapshots_do_not_fit() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::{self, model::{Block, Doc, Kind}};
         use mdshared_ui::textarea::{MenuAction, MAX_UNDO_BYTES};
         let _feature = compose::RichEditorScope::enabled();
@@ -4029,6 +4125,7 @@ mod tests {
 
     #[test]
     fn open_quote_keeps_unspaced_and_empty_quote_lines_after_rebuild() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::{self, model::{Block, Doc, Kind}};
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
@@ -4320,6 +4417,7 @@ mod tests {
 
     #[test]
     fn quote_prefix_spacing_alone_reports_normalization_on_send() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::{self, model::{Block, Doc, Kind}};
         let _rich = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
@@ -4400,6 +4498,7 @@ mod tests {
 
     #[test]
     fn derived_address_guard_is_local_to_its_line_with_a_large_open_quote() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::{self, html, model::{Doc, Block, Kind}};
         let _rich = compose::RichEditorScope::enabled();
         compose::reset();
@@ -5236,6 +5335,7 @@ mod tests {
 
     #[test]
     fn writing_replace_draft_keeps_folded_quote_and_preserves_its_html() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::model::{Block, Doc, Kind};
         let quoted = Block::new(Kind::Quoted {
             html: "<b>Original</b>".into(), text: "Original".into(), open: false, cite: true,
@@ -6270,6 +6370,7 @@ mod tests {
 
     #[test]
     fn a_reply_starts_with_the_quote_folded_and_sends_all_of_it() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         let mut c = opened_reply(&reply_msg());
         assert!(c.quote_pill() && !c.quote.as_ref().unwrap().open);
         // only the user's own text is in the text area
@@ -6294,6 +6395,7 @@ mod tests {
 
     #[test]
     fn expand_edit_send_uses_the_edit_and_collapsing_keeps_it() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         let mut c = opened_reply(&reply_msg());
         type_body(&mut c, "Hi");
         c.toggle_quote();
@@ -6317,6 +6419,7 @@ mod tests {
 
     #[test]
     fn a_draft_keeps_the_quote_and_whether_it_was_open() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         for open in [false, true] {
             let mut c = opened_reply(&reply_msg());
             type_body(&mut c, "Hi");
@@ -6338,6 +6441,7 @@ mod tests {
 
     #[test]
     fn a_forward_is_open_with_its_header_block_and_keeps_the_original_html() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         let m = reply_msg();
         let o = compose::start(compose::ComposeKind::Forward, Some(&m), "me@example.com", &[]);
         let mut c = Composer::new("Forward", "m1", &o);
@@ -6364,6 +6468,7 @@ mod tests {
 
     #[test]
     fn the_quotes_images_go_while_the_quote_stays_and_not_when_it_is_deleted() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         let mut m = reply_msg();
         m["__cidBodyValues"] = serde_json::json!({"1": "<p>pic</p><img src=\"cid:q@example.test\">"});
         m["attachments"] = serde_json::json!([{"cid": "<q@example.test>", "blobId": "BQ", "type": "image/png", "name": "q.png", "size": 3, "disposition": "inline"}]);
@@ -6381,6 +6486,7 @@ mod tests {
 
     #[test]
     fn the_pill_is_in_the_tab_order_after_the_body_and_only_for_a_reply() {
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         let c = opened_reply(&reply_msg());
         let order = c.stops();
         let b = order.iter().position(|p| *p == Part::Body).unwrap();
@@ -6389,6 +6495,229 @@ mod tests {
         crate::rte::set_doc(crate::rte::model::Doc::default());
         let plain = Composer::new("New message", "", &opening("", "", ""));
         assert!(!plain.stops().contains(&Part::Quote));
+    }
+
+    fn rich_prefs() -> (compose::RichEditorScope, crate::settings::CacheScope) {
+        let rich = compose::RichEditorScope::enabled();
+        let prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        (rich, prefs)
+    }
+
+    fn type_at(c: &mut Composer, at: usize, text: &str) {
+        let rich = c.rich_body.as_mut().unwrap();
+        assert!(rich.replace(at..at, text));
+        rich.select(at + text.len()..at + text.len());
+        c.sync_rich_preview();
+        c.body_dirty = true;
+    }
+
+    fn bold_reply_text(c: &mut Composer, text: &str) {
+        type_at(c, 0, text);
+        c.rich_body.as_mut().unwrap().select(0..text.len());
+        assert!(c.apply_format(Format::Mark(crate::rte::model::Mark::Bold)));
+    }
+
+    #[test]
+    fn a_rich_reply_has_the_toolbar_and_sends_text_then_one_quote_folded_or_open() {
+        let _scopes = rich_prefs();
+        let mut c = opened_reply(&reply_msg());
+        assert!(c.rich_body_active() && c.format_allowed(), "a reply gets the formatting toolbar");
+        assert!(c.quote_pill() && !c.quote.as_ref().unwrap().open);
+        assert!(c.body.text().starts_with("\nOn "), "the quote is one block after the text: {:?}", c.body.text());
+        bold_reply_text(&mut c, "Sounds good.");
+        let o = sent(&mut c);
+        let h = o.html.clone().unwrap();
+        assert!(h.contains("<strong>Sounds good.</strong>") || h.contains("<b>Sounds good.</b>"), "{h}");
+        assert!(h.find("Sounds good.").unwrap() < h.find("wrote:").unwrap(), "{h}");
+        assert_eq!(h.matches("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>").count(), 1, "{h}");
+        assert_eq!(h.matches("wrote:").count(), 1, "{h}");
+        assert!(o.text.starts_with("Sounds good.\nOn ") && o.text.contains("> Lunch at one?\n> > older"), "{}", o.text);
+        // the pill opens the quote under the text: the same message goes out, still formatted
+        c.toggle_quote();
+        assert!(c.quote.as_ref().unwrap().open && c.rich_body_active());
+        assert_eq!(c.quote_tip(), "Hide trimmed content");
+        let o2 = sent(&mut c);
+        assert_eq!(crate::rte::html::without_marks(o2.html.as_deref().unwrap()), crate::rte::html::without_marks(&h));
+        assert_eq!(o2.text, o.text);
+        c.toggle_quote();
+        assert!(!c.quote.as_ref().unwrap().open);
+        // Undo takes the bold off; the quote stays
+        assert!(c.undo_body());
+        c.body_dirty = true;
+        let o3 = sent(&mut c);
+        let h3 = o3.html.unwrap();
+        assert!(!h3.contains("<strong>Sounds") && !h3.contains("<b>Sounds"), "{h3}");
+        assert_eq!(h3.matches("<blockquote>older</blockquote>").count(), 1, "{h3}");
+    }
+
+    #[test]
+    fn a_rich_reply_draft_reopens_with_the_toolbar_and_its_quote() {
+        for open in [false, true] {
+            let _scopes = rich_prefs();
+            let mut c = opened_reply(&reply_msg());
+            bold_reply_text(&mut c, "Hi");
+            if open { c.toggle_quote(); }
+            c.sync_body();
+            let saved = compose::outgoing(&c.saved_form());
+            let m = serde_json::json!({"id": "D1", "subject": "Re: Plans", "keywords": {"$draft": true},
+                "htmlBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": saved.html.clone().unwrap()}}});
+            let (od, _) = compose::start_draft(&m);
+            let mut c2 = Composer::new("Draft", "", &od);
+            assert!(c2.rich_body_active(), "the reopened reply has the toolbar");
+            assert_eq!(c2.quote.as_ref().expect("the quote is kept").open, open);
+            assert!(c2.body.text().starts_with("Hi\n"), "{:?}", c2.body.text());
+            type_at(&mut c2, 2, " there");
+            let o2 = sent(&mut c2);
+            let h = o2.html.unwrap();
+            assert_eq!(h.matches("<blockquote>older</blockquote>").count(), 1, "{h}");
+            assert_eq!(h.matches("wrote:").count(), 1, "{h}");
+            assert!(o2.text.starts_with("Hi there\nOn "), "{}", o2.text);
+        }
+    }
+
+    #[test]
+    fn a_rich_forward_keeps_its_header_and_original_under_the_formatted_text() {
+        let _scopes = rich_prefs();
+        let o = compose::start(compose::ComposeKind::Forward, Some(&reply_msg()), "me@example.com", &[]);
+        let mut c = Composer::new("Forward", "m1", &o);
+        assert!(c.rich_body_active() && !c.quote_pill(), "a forward has the toolbar and no pill");
+        bold_reply_text(&mut c, "FYI");
+        let out = sent(&mut c);
+        let h = out.html.unwrap();
+        assert_eq!(h.matches("Forwarded message").count(), 1, "{h}");
+        assert_eq!(h.matches("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>").count(), 1, "{h}");
+        assert!(h.find("FYI").unwrap() < h.find("Forwarded message").unwrap(), "{h}");
+        // the saved forward reopens with the toolbar and one original
+        let m = serde_json::json!({"id": "D2", "subject": "Fwd: Plans", "keywords": {"$draft": true},
+            "htmlBody": [{"partId": "1", "type": "text/html"}], "bodyValues": {"1": {"value": h}}});
+        let (od, _) = compose::start_draft(&m);
+        let mut c2 = Composer::new("Draft", "", &od);
+        assert!(c2.rich_body_active());
+        let h2 = sent(&mut c2).html.unwrap();
+        assert_eq!(h2.matches("Forwarded message").count(), 1, "{h2}");
+        assert_eq!(h2.matches("<blockquote>older</blockquote>").count(), 1, "{h2}");
+    }
+
+    #[test]
+    fn a_rich_reply_keeps_one_signature_and_takes_templates_above_the_quote() {
+        let _scopes = rich_prefs();
+        let mut c = reply_with_signature_composer(true);
+        assert!(c.rich_body_active(), "a text signature below the quote stays with it");
+        c.rich_body.as_mut().unwrap().select(0..0);
+        let t = serde_json::json!({"subject": "", "isHTML": true, "body": "<p>Hi <strong>{{name}}</strong></p>"});
+        let values: std::collections::HashMap<String, String> = [("name".to_string(), "Ann".to_string())].into();
+        assert!(c.insert_template_body(&t, &values).html);
+        assert!(c.rich_body_active());
+        let o = sent(&mut c);
+        let h = o.html.unwrap();
+        assert!(h.contains("<strong>Ann</strong>"), "{h}");
+        assert_eq!(h.matches("Robin").count(), 1, "{h}");
+        assert_eq!(h.matches("Original quote").count(), 1, "{h}");
+        assert!(h.find("Ann").unwrap() < h.find("My reply").unwrap() && h.find("My reply").unwrap() < h.find("Original quote").unwrap(), "{h}");
+        // the template is one undo step
+        assert!(c.undo_body());
+        c.body_dirty = true;
+        let h2 = sent(&mut c).html.unwrap();
+        assert!(!h2.contains("Ann") && h2.matches("Original quote").count() == 1 && h2.matches("Robin").count() == 1, "{h2}");
+    }
+
+    fn rich_html(c: &mut Composer) -> String {
+        c.body_dirty = true;
+        // without a quote or formatting the draft goes out as text alone
+        let o = sent(c);
+        o.html.unwrap_or(o.text)
+    }
+
+    #[test]
+    fn backspace_at_the_quote_or_a_selection_removes_it_whole_and_undo_brings_it_back() {
+        let _scopes = rich_prefs();
+        let mut c = opened_reply(&reply_msg());
+        c.toggle_quote();
+        type_at(&mut c, 0, "Hi");
+        // the caret right after the quote (the empty paragraph after it), then Backspace
+        let rich = c.rich_body.as_mut().unwrap();
+        let q = rich.editor.doc.blocks.iter().position(|b| matches!(b.kind, crate::rte::model::Kind::Quoted { .. })).unwrap();
+        let after = rich.text().len();
+        rich.select(after..after);
+        assert_eq!(rich.editor.sel.focus, crate::rte::model::Pos::new(q + 1, 0));
+        assert!(rich.apply_format(|e| e.backspace(false)));
+        assert!(!rich_html(&mut c).contains("Lunch at"), "the quote went in one step");
+        assert!(c.undo_body());
+        assert_eq!(rich_html(&mut c).matches("<blockquote>older</blockquote>").count(), 1);
+        // all selected and deleted: the quote goes with the text
+        let rich = c.rich_body.as_mut().unwrap();
+        let all = rich.text().len();
+        assert!(rich.replace(0..all, ""));
+        let h = rich_html(&mut c);
+        assert!(!h.contains("Lunch at") && !h.contains("Hi"), "{h}");
+        assert!(c.undo_body());
+        assert!(rich_html(&mut c).contains("Lunch at"));
+    }
+
+    #[test]
+    fn remove_quoted_text_is_one_undo_step_and_edit_as_text_moves_to_the_text_area() {
+        let _scopes = rich_prefs();
+        let mut c = opened_reply(&reply_msg());
+        type_at(&mut c, 0, "Hi");
+        assert!(c.quote_action(QuoteAction::Remove));
+        let h = rich_html(&mut c);
+        assert!(!h.contains("Lunch at") && !h.contains("wrote:") && h.contains("Hi"), "{h}");
+        assert!(!c.quote_pill());
+        assert!(c.undo_body());
+        assert!(c.quote_pill());
+        assert_eq!(rich_html(&mut c).matches("wrote:").count(), 1);
+        // edit the quote's lines: the draft moves to the text area with the quote open
+        assert!(c.quote_action(QuoteAction::EditAsText));
+        assert!(!c.rich_body_active());
+        assert!(c.quote.as_ref().unwrap().open && c.body.text().contains("> Lunch at one?"), "{}", c.body.text());
+        let t = c.body.text().replace("> Lunch at one?", "> Lunch at two?");
+        type_body(&mut c, &t);
+        let o = sent(&mut c);
+        assert!(o.text.starts_with("Hi\nOn ") && o.text.contains("> Lunch at two?"), "{}", o.text);
+    }
+
+    #[test]
+    fn a_folded_reply_keeps_its_attribution_line_visible_and_editable() {
+        // every row of the body is drawn: the caret never goes where nothing is shown
+        let _scopes = rich_prefs();
+        let mut c = opened_reply(&reply_msg());
+        assert!(!c.quote.as_ref().unwrap().open);
+        type_at(&mut c, 0, "Hi");
+        let at = c.body.text().find("On ").unwrap();
+        assert_eq!(&c.body.text()[..at], "Hi
+");
+        // Delete at the end of the text joins the visible attribution line, as any paragraph
+        let rich = c.rich_body.as_mut().unwrap();
+        assert!(rich.replace(2..3, ""));
+        let h = rich_html(&mut c);
+        assert!(h.contains("HiOn "), "{h}");
+        assert_eq!(h.matches("<blockquote>older</blockquote>").count(), 1, "{h}");
+    }
+
+    #[test]
+    fn a_signature_below_the_quote_stays_editable() {
+        let _scopes = rich_prefs();
+        let mut c = reply_with_signature_composer(true);
+        assert!(c.rich_body_active());
+        let at = c.body.text().find("Robin").unwrap() + "Robin".len();
+        type_at(&mut c, at, " Fernwood");
+        let h = rich_html(&mut c);
+        assert!(h.contains("Fernwood"), "{h}");
+        assert!(h.find("Original quote").unwrap() < h.find("Fernwood").unwrap(), "{h}");
+        assert_eq!(h.matches("Robin").count(), 1, "{h}");
+    }
+
+    #[test]
+    fn a_reply_with_plain_text_only_keeps_the_text_area() {
+        let _rich = compose::RichEditorScope::for_mode(false);
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+        compose::reset();
+        let c = opened_reply(&reply_msg());
+        assert!(!c.rich_body_active() && !c.format_allowed());
+        assert!(c.quote_pill());
     }
 
 }
