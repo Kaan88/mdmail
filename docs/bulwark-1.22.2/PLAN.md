@@ -57,6 +57,8 @@ search hits the same way, and add Bulwark 1.22.0's domain picker (#1703; v1.2.4 
 
 ## Wave 1: things that are wrong today (S each)
 
+Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done on main; item 5 is another lane. Item 3 draws a note under the guest line; item 6 drops the empty Settings heading (the categories feature itself is parity row U-003, missing).
+
 1. **Rules lose the Delivered-to condition.** A rule Bulwark wrote on Delivered-to is shown as From
    and saved as `header :contains "X-Unknown"` (`src/sieve.rs:330-335`), so it stops matching.
 2. **Server-managed rules block** (Bulwark 1.22.0 `lib/sieve/server-rules.ts`) is moved after the

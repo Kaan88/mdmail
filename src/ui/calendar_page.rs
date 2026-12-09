@@ -93,6 +93,8 @@ pub struct Details {
     /// (name, status label, tone: 1 accepted, 2 waiting, 0 other)
     pub guests: Vec<(String, String, i32)>,
     pub guests_line: String,
+    /// Shown under the guest line: why the user's own "waiting" has no buttons (answering is by email for now).
+    pub guests_note: String,
     pub notes: String,
     pub editable: bool,
     /// The user's answer when they are a guest of the event ("needs-action", "accepted",
@@ -3012,6 +3014,11 @@ impl Page {
             y += 20.0;
             p.text(Face::Ui, m.text_small, r.x + 16.0, y + 8.0, &d.guests_line, pal.muted, r.w - 32.0);
             y += 24.0;
+            if !d.guests_note.is_empty() {
+                let h = p.paragraph_height(Face::Ui, m.text_small, r.w - 32.0, &d.guests_note);
+                p.paragraph(Face::Ui, m.text_small, r.x + 16.0, y, r.w - 32.0, &d.guests_note, pal.muted);
+                y += h + 8.0;
+            }
             for (name, status, tone) in &d.guests {
                 if y + 24.0 > r.bottom() { break; }
                 let person = name.strip_suffix(" (you)").or_else(|| name.strip_suffix(" (organiser)")).unwrap_or(name);

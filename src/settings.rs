@@ -1478,7 +1478,8 @@ impl Settings {
                 out.push(row("section", "", "About", &format!("mdmail {}: mail, calendar and contacts for Stalwart.", crate::updater::VERSION)));
             }
             "admin" => {
-                out.push(row("section", "", "Stalwart admin", "Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports."));
+                let why = if indexing { "" } else { crate::admin::hidden_note(&crate::admin::status()) };
+                out.push(row("section", "", "Stalwart admin", &format!("Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports.{why}")));
                 out.push(text("password", "admin.key", "Admin API key", &format!("Kept in {}. Leave empty to hide the admin tab.", crate::platform::keystore_name()), &if indexing { String::new() } else { crate::admin::key() }));
             }
             // General > Default mail app (Bulwark protocol-handler-settings / desktop "Default mail app")

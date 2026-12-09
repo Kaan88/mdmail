@@ -94,7 +94,6 @@
     },
     {
       "name": "server-rules",
-      "knownFailure": "mdmail drops Bulwark's \"Server rules (managed outside Bulwark)\" region (lib/sieve/server-rules.ts, Bulwark 1.22) on save: the host's include no longer runs",
       "options": {"serverRules": "include :personal :optional \"host-rules\";"},
       "rules": [
         {"id": "s1", "name": "Rule after the host's region", "enabled": true, "matchType": "all", "stopProcessing": false,
