@@ -106,18 +106,36 @@ pub fn draft_fields(plain: bool, subject: &str, name: &str) -> (templates::Field
     (templates::Fields { name: name.to_string(), subject: subject.to_string(), body, html, ..Default::default() }, dropped)
 }
 
-/// Takes the quoted originals out of a composer document, each with the paragraphs right above it
-/// that only introduce it (attribution, forward line, From/Date/Subject header lines).
+/// The most header paragraphs a forward's intro has (From, Date, Subject, To, Cc, each its own
+/// paragraph once a draft is reopened).
+const MAX_FORWARD_HEADERS: usize = 8;
+
+/// Takes the quoted originals out of a composer document, each with only the intro the composer
+/// writes above it: a reply's one attribution paragraph ("On ... wrote:"), a forward's header
+/// paragraphs when a "---------- Forwarded message ----------" paragraph tops them. The user's own
+/// lines ("Order: 1234", "Tel: ..." of a signature) stay.
 fn strip_quote_blocks(blocks: &mut Vec<rte::model::Block>) {
-    let intro = |b: &rte::model::Block| matches!(b.kind, rte::model::Kind::Para) && !b.is_empty()
-        && b.text().lines().filter(|l| !l.trim().is_empty())
-            .all(|l| attribution(l) || forward_line(l) || header_line(l));
+    use rte::model::{Block, Kind};
+    let lines = |b: &Block| -> Option<Vec<String>> {
+        if !matches!(b.kind, Kind::Para) || b.is_empty() { return None; }
+        Some(b.text().lines().filter(|l| !l.trim().is_empty()).map(String::from).collect())
+    };
+    let is_attribution = |b: &Block| lines(b).is_some_and(|l| l.len() == 1 && attribution(&l[0]));
+    let is_forward_line = |b: &Block| lines(b).is_some_and(|l| l.len() == 1 && forward_line(&l[0]));
+    let is_headers = |b: &Block| lines(b).is_some_and(|l| !l.is_empty() && l.iter().all(|x| header_line(x)));
     let mut keep = vec![true; blocks.len()];
     for (i, b) in blocks.iter().enumerate() {
-        if !matches!(b.kind, rte::model::Kind::Quoted { .. }) { continue; }
+        let Kind::Quoted { cite, .. } = b.kind else { continue };
         keep[i] = false;
+        if cite {
+            if i > 0 && keep[i - 1] && is_attribution(&blocks[i - 1]) { keep[i - 1] = false; }
+            continue;
+        }
         let mut j = i;
-        while j > 0 && keep[j - 1] && intro(&blocks[j - 1]) { j -= 1; keep[j] = false; }
+        while j > 0 && i - j < MAX_FORWARD_HEADERS && keep[j - 1] && is_headers(&blocks[j - 1]) { j -= 1; }
+        if j > 0 && keep[j - 1] && is_forward_line(&blocks[j - 1]) {
+            for k in &mut keep[j - 1..i] { *k = false; }
+        }
     }
     let mut k = keep.into_iter();
     blocks.retain(|_| k.next().unwrap_or(true));

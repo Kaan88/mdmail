@@ -1462,10 +1462,12 @@ pub fn unresolved_reply() -> Option<String> {
 /// The lookup of `in_reply_to` found `original`: the composer, if it still replies to that
 /// message (a save in between gives the draft a new id, so the reply's In-Reply-To says which)
 /// and still answers nothing, now answers it.
-pub fn restore_answering(in_reply_to: &str, original: String) {
+/// `draft_account`: the draft's account the lookup ran in, which the composer must still hold.
+pub fn restore_answering(in_reply_to: &str, draft_account: Option<&str>, original: String) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
-        if s.answering.is_none() && s.reopened && s.in_reply_to.first().map(String::as_str) == Some(in_reply_to) {
+        if s.answering.is_none() && s.reopened && s.in_reply_to.first().map(String::as_str) == Some(in_reply_to)
+            && s.draft_account.as_deref() == draft_account {
             s.answering = Some(original);
         }
     });
@@ -2862,9 +2864,11 @@ mod parked_state_tests {
         start_draft(&d);
         assert_eq!(answering(), None);
         assert_eq!(unresolved_reply().as_deref(), Some("m1@x"));
-        restore_answering("other@x", "o9".into());
+        restore_answering("other@x", None, "o9".into());
         assert_eq!(answering(), None, "a lookup for another message changes nothing");
-        restore_answering("m1@x", "o1".into());
+        restore_answering("m1@x", Some("shared-acc"), "o8".into());
+        assert_eq!(answering(), None, "a lookup in another account changes nothing");
+        restore_answering("m1@x", None, "o1".into());
         assert_eq!(answering().as_deref(), Some("o1"));
         assert_eq!(unresolved_reply(), None);
         assert_eq!(outgoing(&Fields::default()).answering.as_deref(), Some("o1"));
