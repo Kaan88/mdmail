@@ -505,11 +505,17 @@ pub fn identity_addresses() -> Vec<String> {
 }
 
 /// Whether the remote content of message `m` loads when it opens: policy `allow`, or a trusted
-/// sender (Bulwark email-viewer.tsx:3129).
+/// sender (Bulwark email-viewer.tsx:3129). A trusted From vouches only for a message that is not
+/// forged (its auth results do not tie it to the From domain) and not in Junk (F38): a spoofed
+/// "trusted" sender must not get its tracking pixels loaded. Policy `allow` still loads.
 pub fn allow_remote(m: &Value) -> bool {
     let prefs = settings::snapshot();
     let from = m["from"][0]["email"].as_str().unwrap_or("");
-    trust::loads_on_open(trust::policy(&prefs), trustbook::is_trusted(&prefs, from))
+    let policy = trust::policy(&prefs);
+    if policy == trust::ContentPolicy::Allow { return true; }
+    let trusted = trustbook::is_trusted(&prefs, from)
+        && !mail::in_junk(m) && !trust::forged(&reader::open_trust(m), from);
+    trust::loads_on_open(policy, trusted)
 }
 
 /// What the "remote images blocked" banner offers for the open message.

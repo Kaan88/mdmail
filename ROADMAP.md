@@ -48,6 +48,7 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
 **External review 2026-12-09 (z.ai and Fable), checked:** [docs/reviews/2026-12-09-zai-fable.md](docs/reviews/2026-12-09-zai-fable.md). Noted only, not started. New High: Sieve body "does not contain" written as "contains" (Z40/F30). Corrections there apply to H1 (newest 500, real cut is `take(300)`), H4, H5, S1, L1 and the RSVP item below.
+- Ranked item 15, done on `fix/reader-safety`: link hover bubble with the registered name in bold and an "Open this link?" question for a deceptive link (Z31/F39); macOS/Linux risky types and the macOS quarantine mark (F27, not built on mac/Linux yet); remote content no longer loads for a trusted From that is forged or in Junk (F38); Z52/F29 points 3-5 (bidi in chip names, `safe_file_name("a. .")`, ics line injection). Points 1, 2 and 6 of Z52 remain.
 
 **Stalwart 1.x follow-ups (release check 0.16.27 → v1.2.4, 2026-12-08)**
 
