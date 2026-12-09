@@ -32,7 +32,8 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
         ],
         settings::page::SECURITY => &[
             ("Change password", "current password new password confirm new password verification code change password"),
-            ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key setup link copy link two-step MFA OTP one-time code"),
+            ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key QR code scan setup link copy link two-step MFA OTP one-time code"),
+            ("Use your mail in other apps", "mail apps IMAP SMTP CalDAV CardDAV WebDAV server host hostname port user name username incoming outgoing Thunderbird Apple Mail Outlook phone mail app setup copy"),
             ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
             ("API keys", "key name expires allowed IPs create API key revoke"),
             ("Encryption at rest", "encryption algorithm encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
@@ -143,6 +144,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "calendarTintedEvents" => &["Light event colors"],
         "calendarDayEndHour" => &["Visible hours"],
         "admin.key" => &["Stalwart admin key", "admin access token"],
+        "backup.mail.eml" | "backup.mail.mbox" => &["Mail files", "Export all mail", "Download all mail", "Mail backup", "mbox eml export mail"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
         "fontSize" => &["Text & layout", "Font size", BW_TEXT_SIZE],
         "plainTextFont" => &["Font for plain text mail"],

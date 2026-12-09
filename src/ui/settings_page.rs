@@ -316,7 +316,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         }
         // a multi-line box comes later: the row says what it holds and opens nothing
         "textarea" => Row::action(id, r.label.clone(), "Edit\u{2026}").help(lines_preview(&r.text, &r.desc)),
-        "details" => Row::action(id, r.label.clone(), "View details"),
+        "details" => Row::action(id, r.label.clone(), if r.key == crate::security::QR_KEY { "Show" } else { "View details" }),
         // a filter rule: on or off (its other parts are edited in the rule editor)
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         // an address: an action row with a help line, drawn by the form with its Edit button, its
@@ -2222,10 +2222,14 @@ impl Page {
         l.rect = Rect::new(frame.x + 10.0, frame.y + 6.0, (frame.w - 14.0).max(1.0), (frame.h - 8.0).max(1.0));
         let colors = AreaColors::from_palette(pal);
         let area = Area::new(l.rect, Face::Ui, text, p.scale);
-        l.area.draw_highlighted(p, area, &colors, super::selection::highlight(pal, self.hc), caret_on, super::caret::on(caret_on, frame));
-        l.area.draw_bars(p, pal, area, false);
+        if l.key == crate::security::QR_KEY {
+            draw_qr(p, frame, l.area.text());
+        } else {
+            l.area.draw_highlighted(p, area, &colors, super::selection::highlight(pal, self.hc), caret_on, super::caret::on(caret_on, frame));
+            l.area.draw_bars(p, pal, area, false);
+        }
         let by = frame.bottom() + 12.0;
-        if l.key == "deviceSync.status" {
+        if l.key == "deviceSync.status" || l.key == crate::security::QR_KEY {
             let width = button::width(p, "Done", button::Kind::Secondary);
             l.save = Rect::default();
             l.cancel = Rect::new(x + w - width, by, width, button::HEIGHT);
@@ -2532,6 +2536,21 @@ impl Page {
             if let Some(bar) = meter_bar(r, row.index) { mdshared_ui::slider::draw_progress(p, pal, bar, row.index as f32 / 100.0); }
         }
         p.restore(clip);
+    }
+}
+
+/// A QR code of `text` centred in `frame`: black modules on a white square with the four-module
+/// quiet zone a scanner needs, whatever the theme. Nothing when the text does not fit a code.
+fn draw_qr(p: &mut Painter, frame: Rect, text: &str) {
+    let Some((n, modules)) = crate::security::qr_modules(text) else { return };
+    let cells = (n + 8) as f32;
+    let cell = (frame.w.min(frame.h) / cells).floor().max(1.0);
+    let side = cell * cells;
+    let x = (frame.x + (frame.w - side) / 2.0).round();
+    let y = (frame.y + (frame.h - side) / 2.0).round();
+    p.fill(Rect::new(x, y, side, side), [255, 255, 255]);
+    for (i, dark) in modules.iter().enumerate() {
+        if *dark { p.fill(Rect::new(x + cell * (4 + i % n) as f32, y + cell * (4 + i / n) as f32, cell, cell), [0, 0, 0]); }
     }
 }
 
@@ -3349,10 +3368,38 @@ mod tests {
     }
 
     #[test]
+    fn the_two_step_qr_code_opens_in_the_viewer_and_is_drawn_dark_on_white() {
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id(settings::page::SECURITY));
+        let uri = "otpauth://totp/Stalwart:ann%40example.test?issuer=Stalwart&secret=MZXW6YTBOI&algorithm=SHA1&digits=6&period=30";
+        let index = page.rows.len();
+        page.rows.push(SettingRow { kind: "details".into(), key: crate::security::QR_KEY.into(), label: "QR code".into(), text: uri.into(), ..Default::default() });
+        assert!(matches!(form_row(0, &page.rows[index]), Some(Row::Action { .. })));
+        assert_eq!(page.outcome(Outcome::Action(index as u32)), Act::Redraw);
+        assert!(page.lines.as_ref().is_some_and(Lines::secret), "never kept as a draft after Settings is left");
+        let mut bitmap = mdshared_text::Bitmap::new(900, 720);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let frame = Rect::new(100.0, 100.0, 400.0, 400.0);
+        draw_qr(&mut Painter::new(&mut bitmap, &mut gfx, 1.0), frame, uri);
+        let (n, _) = crate::security::qr_modules(uri).unwrap();
+        let cell = (400.0 / (n + 8) as f32).floor();
+        let x0 = (100.0 + (400.0 - cell * (n + 8) as f32) / 2.0).round();
+        let px = |mx: f32, my: f32| { let i = ((my as usize) * 900 + mx as usize) * 4; bitmap.pixels[i] };
+        assert_eq!(px(x0 + 1.0, x0 + 1.0), 255, "the quiet zone is white");
+        assert_eq!(px(x0 + cell * 4.5, x0 + cell * 4.5), 0, "the first finder square's corner is dark");
+        assert_eq!(page.close_lines(false), Act::Redraw);
+        assert!(page.lines.is_none());
+    }
+
+    #[test]
     fn a_fresh_search_routes_unopened_settings_and_section_headings() {
         for (query, destination, label) in [
             ("app password", settings::page::SECURITY, "App passwords"),
             ("two-step", settings::page::SECURITY, "Two-step sign-in"),
+            ("imap", settings::page::SECURITY, "Use your mail in other apps"),
+            ("carddav", settings::page::SECURITY, "Use your mail in other apps"),
+            ("export all mail", settings::page::BACKUP, "Save all mail as EML files"),
+            ("mbox", settings::page::BACKUP, "Save all mail as MBOX files"),
             ("privacy", settings::page::PRIVACY, "Remote content"),
             ("remote content", settings::page::PRIVACY, "Remote content"),
             ("Starting and closing", settings::page::DESKTOP, "Starting and closing"),

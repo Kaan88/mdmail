@@ -89,10 +89,10 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 | Sender check shown: forged/unverified From warning and an SPF/DKIM/DMARC details panel (verdict already in `auth.rs`, `trust.rs`). **Done** on `wave2/sender-check` (2026-12-09): reader banner with Bulwark 1.22.2 wording (failed / unverified, sent-from host, caution line) and a Details toggle listing our server's SPF/DKIM/DMARC results; only when the results are our server's own. Not yet: a details panel for mail that passes (needs the expandable header, audit-mail row 51) | M | audit-mail |
 | Answer invitations you receive: restore archived group D (owner: yes, 2026-12-09). Done 2026-12-09 (wave2/invitations): reader banner, Accept/Maybe/Decline in the calendar, guests in the editor (F73 fixed) | M | audit-other, ARCHIVE.md |
 | Templates, with 1.22.2's "Save as template": restore archived group P (owner: yes, 2026-12-09). **Done on `wave2/templates` (2026-12-09)**: group P reverted and reconciled; "Save as template…" in the reader's More menu | M | audit-mail, ARCHIVE.md |
-| Two-step sign-in setup QR code (`src/security.rs:500-503` shows only the secret) | S | audit-other |
+| Two-step sign-in setup QR code (`src/security.rs:500-503` shows only the secret). **Done on `wave2/account-smalls` (2026-12-09)**: a "QR code" row (Show) opens the otpauth link as a QR code beside the secret and link (`qrcode` crate) | S | audit-other |
 | Saved searches (1.22.2) — done: `saved_searches.rs`, Filters panel "Save search"/"Update saved search", listed in the search dropdown, synced by device sync (mail section) | M | audit-mail |
-| Whole-account mail backup (`mailexport::export_account`, no entry point) | S | audit-other |
-| Mail-apps setup panel (IMAP/SMTP/DAV hosts and ports next to App passwords) | S | audit-other |
+| Whole-account mail backup (`mailexport::export_account`, no entry point). **Done on `wave2/account-smalls` (2026-12-09)**: Backup & sync > Mail files, "Save all mail as EML files" / "as MBOX files", with the progress card, Cancel and a result message | S | audit-other |
+| Mail-apps setup panel (IMAP/SMTP/DAV hosts and ports next to App passwords). **Done on `wave2/account-smalls` (2026-12-09)**: "Use your mail in other apps" in Password & sign-in, read from the server's autoconfig document (`mail_apps.rs`), a Copy button per address | S | audit-other |
 | Stalwart 1.2 server-side mail rules (`x:MailRule`, where Outlook and WebUI rules live) shown read-only next to Filters; junk lists are ROADMAP S5 | S | audit-other, ROADMAP S5 |
 
 ## Wave 3: small everyday gaps (S each)
