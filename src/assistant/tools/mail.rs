@@ -1813,6 +1813,7 @@ fn describe_transfer(a: &mut Value, ctx: &Ctx, verb: &str) -> Result<String, Str
     a["_resolvedFolder"] = json!({"id": folder.id, "label": destination, "login": dest.login, "account": dest.account,
         "generation": dest.generation(), "sourceGeneration": source.generation()});
     a["_crossAccount"] = json!(cross);
+    a["_toTrashJunk"] = json!(matches!(folder.role.as_str(), "trash" | "junk"));
     a["_copyReview"] = Value::Null;
     if cross {
         use std::fmt::Write;
@@ -2531,7 +2532,7 @@ mod tests {
             let result = super::super::run_tool(&ToolCall { id:"transfer".into(), name:name.into(), args, invalid:false }, &ctx).unwrap();
             let mut change = result.mail_change.unwrap();
             assert!(change.summary.contains(&format!("1 message to Ann Example{destination}")), "{}", change.summary);
-            assert!(change.can_undo() && !host.asked()[0].always);
+            assert!(change.can_undo() && host.asked()[0].always == (name == "mark_messages"));
             // Undo preserves unrelated changes made after the assistant action.
             let target = target_of(ctx.mail.as_ref(), "l1", "a").unwrap();
             update(&ctx, &target, &["M1".into()], &json!({"keywords/$flagged":true})).unwrap();

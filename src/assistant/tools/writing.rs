@@ -286,7 +286,7 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
     } else { Vec::new() };
     let bcc = [&message.bcc[..]].into_iter().filter(|s| !s.is_empty()).chain(extra.iter().map(String::as_str)).collect::<Vec<_>>().join(", ");
     let verb = match intent { Intent::Open => "Open a", Intent::Draft => "Save a draft", Intent::Send => "Send" };
-    let subject = if message.subject.is_empty() { String::new() } else { format!(" “{}”", message.subject) };
+    let subject = if message.subject.is_empty() { String::new() } else { format!(" “{}”", shown_subject(&message.subject)) };
     let recipients = [(&message.to[..], ""), (&message.cc[..], "cc "), (&bcc[..], "bcc ")]
         .into_iter().filter(|(s, _)| !s.is_empty()).map(|(s, prefix)| format!("{prefix}{s}")).collect::<Vec<_>>().join(", ");
     let to = if recipients.is_empty() { String::new() } else { format!(" to {recipients}") };
@@ -330,6 +330,13 @@ fn prepare(a: &mut Value, ctx: &Ctx, intent: Intent) -> Result<String, String> {
         "answering": message.answering, "forwarding": message.forwarding,
     });
     Ok(description)
+}
+
+/// The subject as the approval card shows it: one line, at most 120 characters.
+fn shown_subject(subject: &str) -> String {
+    let line = crate::assistant::context::one_line(subject);
+    if line.chars().count() <= 120 { return line; }
+    format!("{}…", line.chars().take(119).collect::<String>().trim_end())
 }
 
 /// Walk the prepared MIME tree. JMAP creation takes blob ids, so resolve each emitted
@@ -468,4 +475,19 @@ fn send_card_enumerates_only_the_parts_in_the_prepared_message() {
     assert_eq!(html_link_details(&email).as_deref(), Some(
         "Visible label\nhttps://actual.example.test/?a=1&b=2\n\nReply\nmailto:reply@example.test"
     ));
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::shown_subject;
+
+    #[test]
+    fn the_card_subject_is_one_capped_line() {
+        assert_eq!(shown_subject("a
+b
+  c"), "a b c");
+        let long = shown_subject(&"x".repeat(500));
+        assert_eq!(long.chars().count(), 120);
+        assert!(long.ends_with('…'));
+    }
 }
