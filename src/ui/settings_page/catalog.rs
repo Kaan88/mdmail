@@ -165,7 +165,6 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
         super::YOUR_ADDRESSES => Some((settings::page::ACCOUNT, "Your addresses")),
         "externalContentPolicy" => Some((settings::page::PRIVACY, "Remote content")),
         "trustedSenders" | "trustedSendersText" => Some((settings::page::PRIVACY, "Trusted senders")),
-        "recover-deleted-items" => Some((settings::page::RECOVERY, "Recover deleted items")),
         _ => None,
     };
     if let Some((page, label)) = fixed { return Some((page, label.into())); }

@@ -1019,7 +1019,6 @@ pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if tab == "vacation" && k.rule_editor.is_some() { return Some(vec![]); }
     // The demo shows read-only snapshots of empty Rules and Recovery.
     if k.demo {
         match tab {
@@ -2205,6 +2204,8 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
             let mut k = shared.lock().unwrap_or_else(|e| e.into_inner());
             if same_vacation(&k, &key, epoch) {
                 k.vac_saved = Some(plan.after.clone());
+                // the filters script was rewritten: the Filters page reads it again when shown
+                if plan.touches_filters { k.filters_loaded = false; }
                 // only a write of the filters part speaks for it (a failed one is written again next);
                 // a failed one whose script could not be read again keeps what was known
                 if plan.after.is_enabled || (plan.touches_filters && (filters.is_some() || res.is_ok())) { k.vac_off_failed = still_running; }
@@ -2946,6 +2947,19 @@ mod tests {
         load("organize", &b, &cache);
         assert_eq!(value("folder.icon:a"), Some("Heart".into()));
         assert_eq!(value("folder.counter:a"), Some("Unread and total".into()));
+    }
+
+    #[test]
+    fn out_of_office_shows_its_rows_while_a_filter_editor_is_open() {
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Away until Monday")));
+        {
+            let mut k = shared.lock().unwrap();
+            k.filters_loaded = true;
+            crate::rule_settings::press(&mut k, "new", vec![]);
+            assert!(k.rule_editor.is_some());
+        }
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(rows("vacation", &shared, &prefs).unwrap().iter().any(|r| r.key.as_str() == "server.vacation.textBody"));
     }
 
     #[test]

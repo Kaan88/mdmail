@@ -1264,8 +1264,8 @@ impl Page {
         true
     }
 
-    /// Shows the page with this id (or the old id of a page it took in: "vacation" opens Rules &
-    /// out of office).
+    /// Shows the page with this id (or the old id of a page it took in: "rules" opens Filters, and
+    /// "rules/server.vacation.<key>" Out of office).
     pub fn open_id(&mut self, id: &str) -> bool {
         let (page, key) = id.split_once('/').unwrap_or((id, ""));
         if let Some((destination, label)) = catalog::deep_link(if key.is_empty() { page } else { key }) {
@@ -3647,8 +3647,7 @@ mod tests {
         assert!(p.open_id("vacation"));
         assert_eq!(p.tab_id(), "vacation");
         p.srv = Some(Default::default());
-        p.rows = vec![SettingRow { kind: "toggle".into(), key: "server.vacation.isEnabled".into(), label: "Automatic reply".into(), ..Default::default() },
-            SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
+        p.rows = vec![SettingRow { kind: "toggle".into(), key: "server.vacation.isEnabled".into(), label: "Automatic reply".into(), ..Default::default() }];
         assert!(p.waits_for_server());
         assert_eq!(p.apply(0, FormValue::Bool(true)), Act::Say(SERVER_WAIT.into()));
         p.rows = vec![SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
