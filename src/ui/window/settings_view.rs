@@ -632,6 +632,8 @@ impl Shell {
                 if matches!(tab.as_str(), crate::settings::page::ACCOUNT | crate::settings::page::ADDRESSES) && ok { sh.load_sender_identities(); }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
+                    // Restore and Load more are not saves
+                    Ok(()) if tab == "recover" => String::new().as_info(),
                     Ok(()) => Status::success("Saved."),
                     Err(e) if e.starts_with("Not saved:") => Status::error(e),
                     Err(e) => Status::error(format!("Not saved: {e}")),
@@ -1025,6 +1027,7 @@ impl Shell {
                 }
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
+            crate::security::SIGN_IN_AGAIN_KEY => self.sign_in_again(cx, "Sign in with your password or an app password to use that page."),
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();
