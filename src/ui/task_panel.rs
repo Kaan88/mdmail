@@ -88,6 +88,10 @@ pub struct TaskPanel {
     /// of (uid, title: its own list, no loop; set by the page).
     parent: String,
     parents: Vec<(String, String)>,
+    /// The parent's title when it is not one of `parents` (another list, hidden).
+    parent_title: String,
+    /// A subtask title typed and left (the field lost the keyboard): made by the page.
+    pending_sub: Option<String>,
     step_field: FramedField,
     /// The pointer's editing of the title and the step being added (`ui::textin`).
     title_in: FieldInput,
@@ -138,7 +142,7 @@ impl TaskPanel {
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
@@ -150,7 +154,9 @@ impl TaskPanel {
     pub fn written(&self) -> &TaskForm { &self.base }
     pub fn set_locked(&mut self, on: bool) { self.locked = on; }
     /// The tasks the "Subtask of" list offers (uid, title).
-    pub fn set_parents(&mut self, v: Vec<(String, String)>) { self.parents = v; }
+    pub fn set_parents(&mut self, v: Vec<(String, String)>, parent_title: String) { self.parents = v; self.parent_title = parent_title; }
+    /// A subtask title left in the field, to be made (the task's id and the title).
+    pub fn take_subtask(&mut self) -> Option<(String, String)> { self.pending_sub.take().map(|t| (self.id.clone(), t)) }
     /// Make the task a subtask of `uid` (empty: none); only a task the list offers.
     pub fn set_parent(&mut self, uid: &str) { if uid.is_empty() || self.parents.iter().any(|p| p.0 == uid) { self.parent = uid.to_string(); } }
     /// Ask for a subtask titled `title` (the automation channel and the tests).
@@ -514,8 +520,17 @@ impl TaskPanel {
     fn status(&self) -> i32 { if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress } }
 
     fn commit_step_text(&mut self) {
-        // a subtask's title is made only by Enter
-        if self.sub_mode { return; }
+        // a subtask's title left in the field is made (never a step); the field closes
+        if self.sub_mode {
+            let t = self.step_field.text().trim().to_string();
+            if !t.is_empty() && !self.locked { self.pending_sub = Some(t); }
+            if self.focus != PFoc::Step {
+                self.step_field.field_mut().set_text("");
+                self.sub_mode = false;
+                self.adding = false;
+            }
+            return;
+        }
         let t = self.step_field.text().trim().to_string();
         if self.adding && !t.is_empty() { self.steps.push((t, false)); self.step_field.field_mut().set_text(""); }
     }
@@ -707,7 +722,7 @@ impl TaskPanel {
         // subtask of (Bulwark "Subtask of {title}", #1048): a task of the same list
         if self.shows_parent() {
             p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Subtask of", pal.muted, LABEL_W);
-            let cur = self.parents.iter().find(|q| q.0 == self.parent).map(|q| q.1.clone()).unwrap_or_else(|| if self.parent.is_empty() { "None".into() } else { "A task not listed".into() });
+            let cur = self.parents.iter().find(|q| q.0 == self.parent).map(|q| q.1.clone()).unwrap_or_else(|| if self.parent.is_empty() { "None".into() } else if self.parent_title.is_empty() { "A task not loaded".into() } else { self.parent_title.clone() });
             self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), &cur, PHit::Parent, None);
             y += ROW + 8.0;
         }
@@ -1051,7 +1066,7 @@ mod tests {
         let t = serde_json::json!({"@type": "Task", "id": "t1", "uid": "uid-t1", "title": "Child", "calendarIds": {"c1": true}});
         let it = TaskItem { id: "t1".into(), title: "Child".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
         let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
-        p.set_parents(vec![("uid-p".into(), "Parent".into())]);
+        p.set_parents(vec![("uid-p".into(), "Parent".into())], String::new());
         // only an offered task
         p.set_parent("uid-nope");
         assert_eq!(p.flush(), TAct::None);
@@ -1067,5 +1082,66 @@ mod tests {
         assert_eq!(p.add_subtask("  "), TAct::None);
         p.set_locked(true);
         assert_eq!(p.add_subtask("x"), TAct::None);
+    }
+
+    fn sub_panel() -> TaskPanel {
+        let t = serde_json::json!({"@type": "Task", "id": "t1", "uid": "uid-t1", "title": "Parent", "calendarIds": {"c1": true}});
+        let it = TaskItem { id: "t1".into(), title: "Parent".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
+        TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1)
+    }
+
+    #[test]
+    fn enter_in_subtask_mode_makes_a_subtask_never_a_step() {
+        let mut p = sub_panel();
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Book the van");
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), TAct::NewSubtask("t1".into(), "Book the van".into()));
+        assert!(p.steps.is_empty() && p.step_field.text().is_empty());
+        assert_eq!(p.take_subtask(), None);
+    }
+
+    #[test]
+    fn leaving_a_typed_subtask_title_makes_it() {
+        // blur (a press elsewhere, another task picked, the panel closed)
+        let mut p = sub_panel();
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Pack");
+        p.blur();
+        assert!(p.steps.is_empty() && !p.sub_mode && !p.adding);
+        assert_eq!(p.take_subtask(), Some(("t1".into(), "Pack".into())));
+        assert_eq!(p.take_subtask(), None);
+        // Tab out of the field
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Label boxes");
+        p.key(&KeyName::Tab, Mods::default(), None);
+        assert!(p.steps.is_empty() && !p.sub_mode);
+        assert_eq!(p.take_subtask(), Some(("t1".into(), "Label boxes".into())));
+        // Escape drops it
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Nope");
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert_eq!(p.take_subtask(), None);
+        // a read-only list makes none
+        p.set_locked(true);
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Nope");
+        p.blur();
+        assert_eq!(p.take_subtask(), None);
+    }
+
+    #[test]
+    fn switching_between_step_and_subtask_clears_the_field() {
+        let mut p = sub_panel();
+        p.start_adding(false);
+        p.step_field.field_mut().set_text("a step");
+        p.start_adding(true);
+        assert!(p.step_field.text().is_empty() && p.sub_mode);
+        p.step_field.field_mut().set_text("a subtask");
+        p.start_adding(false);
+        assert!(p.step_field.text().is_empty() && !p.sub_mode);
+        p.step_field.field_mut().set_text("a step");
+        p.key(&KeyName::Enter, Mods::default(), None);
+        assert_eq!(p.steps, vec![("a step".to_string(), false)]);
+        assert_eq!(p.take_subtask(), None);
     }
 }

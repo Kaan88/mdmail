@@ -69,6 +69,7 @@ struct TaskRows {
     tasks: Vec<cal_extra::TaskItem>,
     counts: Vec<i32>,
     lists: Vec<(String, String, [u8; 3], i32)>,
+    links: Vec<cal_extra::TaskLink>,
 }
 
 struct CalRows {
@@ -110,7 +111,7 @@ impl CalExpansion {
                 let id = c["id"].as_str().unwrap_or_default();
                 (id.to_owned(), cal_editor::calendar_label(c), cp::color_of(&self.cals, id), open.get(id).copied().unwrap_or(0))
             }).collect();
-            TaskRows { tasks, counts, lists }
+            TaskRows { tasks, counts, lists, links: cal_extra::task_links(&self.events) }
         });
         CalRows { occs, limited, month_days, agenda, split_masters, ev_colors, tasks }
     }
@@ -585,11 +586,14 @@ impl Shell {
         page.agenda = result.agenda;
         page.split_masters = result.split_masters;
         page.ev_colors = result.ev_colors;
-        if let Some(TaskRows { tasks, counts, lists }) = result.tasks {
+        if let Some(TaskRows { tasks, counts, lists, links }) = result.tasks {
             page.task_lists = lists;
             if page.task_list.as_ref().is_some_and(|l| page.task_lists.iter().all(|x| &x.0 != l)) { page.task_list = None; }
-            page.tasks = match page.task_list.as_ref() { Some(l) => tasks.into_iter().filter(|t| &t.form.list == l).collect(), None => tasks };
+            // nested again: a parent in another list is not shown with one list picked
+            page.tasks = match page.task_list.as_ref() { Some(l) => cal_extra::nest_tasks(tasks.into_iter().filter(|t| &t.form.list == l).collect()), None => tasks };
             page.task_counts = counts;
+            page.task_links = links;
+            page.refresh_task_parents();
         }
         // the selection and its details go when what they name went, and follow its changes
         if let Some(id) = page.sel.clone() { if page.occs.iter().all(|o| o.id != id) { page.sel = None; page.details = None; } }
@@ -725,8 +729,16 @@ impl Shell {
     }
 
     /// What the page asked for.
+    /// Subtask titles the task panel kept when it was left (closed, another task picked, Tab
+    /// out): made as Enter would.
+    fn cal_new_subtasks(&mut self) {
+        let queued = self.cal.page.as_mut().map(Page::take_new_subtasks).unwrap_or_default();
+        for (id, title) in queued { self.cal_write(Op::NewSubtask(id, title), "Subtask added.".into()); }
+    }
+
     pub(super) fn cal_act(&mut self, cx: &mut Cx<'_, Msg>, act: Act) {
         use super::folder_menu::EditorKind;
+        self.cal_new_subtasks();
         if self.cal.page.as_ref().is_none_or(|page| !page.has_ask() && page.editor.as_ref().is_none_or(|editor| !editor.busy)) {
             self.editor_save_done(cx, EditorKind::Calendar, false);
         }
@@ -1141,7 +1153,7 @@ impl Shell {
             }
             Op::NewSubtask(id, title) => {
                 let parent = find(&id).ok_or("That task is gone.")?;
-                let (list, t) = cal_extra::new_subtask(&parent, &title).ok_or("The subtask has no title.")?;
+                let (list, t) = cal_extra::new_subtask(&parent, &title)?;
                 calendar::create_in(c, &list, t)
             }
             Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
@@ -1590,7 +1602,7 @@ impl Shell {
             }
             Op::NewSubtask(id, title) => {
                 let at = find(&self.cal.events, &id).ok_or("That task is gone.")?;
-                let (list, mut t) = cal_extra::new_subtask(&self.cal.events[at], &title).ok_or("The subtask has no title.")?;
+                let (list, mut t) = cal_extra::new_subtask(&self.cal.events[at], &title)?;
                 self.cal.demo_seq += 1;
                 t["id"] = json!(format!("demo-task-{}", self.cal.demo_seq));
                 t["calendarIds"] = json!({ list: true });
@@ -1758,6 +1770,7 @@ impl Shell {
             }
             _ => return false,
         };
+        self.cal_new_subtasks();
         if matches!(act, Act::Unused) { return self.cal.modal(); }
         let continue_tab = matches!(act, Act::TaskPatchAndTab(..));
         self.cal_act(cx, act);
