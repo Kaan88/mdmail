@@ -674,12 +674,6 @@
      "default": "full"
     },
     {
-     "kind": "info",
-     "label": "Density and toolbar labels",
-     "desc": "How close together list rows are, and whether toolbar buttons show their names, is set on the Appearance page.",
-     "key": ""
-    },
-    {
      "kind": "section",
      "label": "Colour and contrast",
      "desc": ""
@@ -690,18 +684,6 @@
      "desc": "Underlines links in the app and in messages, so they don't depend on colour.",
      "key": "underlineLinks",
      "default": false
-    },
-    {
-     "kind": "info",
-     "label": "Theme and colour mode",
-     "desc": "Light, dark and the themes are on the Appearance page.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Light background for messages",
-     "desc": "Showing messages on a light background in dark mode is set on the Reading page.",
-     "key": ""
     },
     {
      "kind": "section",
@@ -758,18 +740,6 @@
      "desc": "Shows a button on each row that opens the message's actions, so you don't need to hover or right-click.",
      "key": "showRowActionButton",
      "default": false
-    },
-    {
-     "kind": "info",
-     "label": "Hover and swipe actions",
-     "desc": "Which actions appear on message rows.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Event previews in the calendar",
-     "desc": "Whether pointing at an event shows its details is set on the Calendar page.",
-     "key": ""
     },
     {
      "kind": "section",
@@ -838,18 +808,6 @@
      "default": false
     },
     {
-     "kind": "info",
-     "label": "Conversations and preview lines",
-     "desc": "Grouping by conversation and the preview line under each message are set on the Message list page.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Marking mail as read",
-     "desc": "When a message counts as read, and where you go after deleting or moving it, is set on the Reading page.",
-     "key": ""
-    },
-    {
      "kind": "section",
      "label": "Timing and mistakes",
      "desc": ""
@@ -884,18 +842,6 @@
      "default": false
     },
     {
-     "kind": "info",
-     "label": "Warnings before sending",
-     "desc": "Undo send, and the warnings about a missing subject, a forgotten attachment or placeholder text.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Asking before deleting several messages",
-     "desc": "This is set on the Message list page.",
-     "key": ""
-    },
-    {
      "kind": "section",
      "label": "Alerts and distractions",
      "desc": ""
@@ -920,18 +866,6 @@
       ]
      ],
      "default": "count"
-    },
-    {
-     "kind": "info",
-     "label": "Do not disturb",
-     "desc": "Pause notifications and set quiet hours on the Notifications page.",
-     "key": ""
-    },
-    {
-     "kind": "info",
-     "label": "Sounds and the unread badge",
-     "desc": "Notification sounds and the unread count on the taskbar icon are set on the Notifications page.",
-     "key": ""
     },
     {
      "kind": "section",

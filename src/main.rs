@@ -18,6 +18,7 @@ mod bimi;
 mod quota;
 mod crashguard;
 mod tags;
+mod mail_apps;
 mod mailexport;
 mod mailimport;
 mod tnef;
