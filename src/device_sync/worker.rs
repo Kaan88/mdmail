@@ -586,13 +586,12 @@ fn plan_keys<'a>(
         key_snapshot(&slots, &removed)?
     };
     let old = items.clone();
-    merge_items(
-        &mut items,
-        &checkpoint.edits(KEY_BLOCK, &before, stamp, &|value| {
-            secret_digest(&marker, value)
-        }),
-    );
+    let edits = checkpoint.edits(KEY_BLOCK, &before, stamp, &|value| {
+        secret_digest(&marker, value)
+    });
+    merge_items(&mut items, &edits);
     keep_revived_keys(&mut items, &old, &before, revived, stamp);
+    keep_keys_of_unremoved(&mut items, &old, &edits, connections, &config::named_key_slots());
     keep_live_connection_keys(&mut items, &before, connections, stamp);
     let envelope = match existing {
         Some(existing) if !rotate && items == old => existing.clone(),
@@ -634,6 +633,30 @@ fn keep_revived_keys(
                 },
             );
         }
+    }
+}
+
+/// This device's key tombstone for a connection it no longer names (it removed it) gives way
+/// when the connection is live after this sync: the removal did not happen everywhere, so the key
+/// stays. A key cleared on a connection still named here is a real key removal and goes out.
+fn keep_keys_of_unremoved(
+    items: &mut Items,
+    old: &Items,
+    edits: &Items,
+    connections: Option<&Items>,
+    named: &[String],
+) {
+    for (slot, edit) in edits {
+        let live = local::key_connection(slot)
+            .and_then(|id| connections?.get(&id))
+            .is_some_and(|record| record.value.is_some());
+        if edit.value.is_some() || !live || named.contains(slot) {
+            continue;
+        }
+        match old.get(slot) {
+            Some(record) => items.insert(slot.clone(), record.clone()),
+            None => items.remove(slot),
+        };
     }
 }
 
@@ -763,7 +786,8 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         if std::mem::take(&mut carry) {
             snapshot.carry_connection_baseline(
                 &mut checkpoint.applied,
-                local::Snapshot::document_connections(&merged.items),
+                &merged.items,
+                merged.devices.get(&device).map(|entry| entry.last_sync),
             );
             let edited = checkpoint.edits(
                 local::CONNECTION_ITEMS,
@@ -1173,6 +1197,27 @@ mod connection_key_tests {
             (id(kept), Record { stamp: Stamp(30, "b".into()), value: Some(json!({"id": "x"})) }),
             (id(gone), Record { stamp: Stamp(30, "a".into()), value: None }),
         ])
+    }
+
+    #[test]
+    fn a_key_tombstone_from_a_removal_here_spares_a_connection_live_after_the_sync() {
+        let (kept, gone) = ("ai-ckept1-key", "ai-cgone1-key");
+        let conns = connections(kept, gone);
+        let live = record(Some("envelope key"));
+        let old = Items::from([(kept.to_string(), live.clone())]);
+        let tombstone = |slot: &str| Items::from([(slot.to_string(), Record { stamp: Stamp(40, "here".into()), value: None })]);
+        // removed here, live after the sync: the envelope's key stays
+        let mut items = tombstone(kept);
+        keep_keys_of_unremoved(&mut items, &old, &tombstone(kept), Some(&conns), &[]);
+        assert_eq!(items[kept], live);
+        // a key cleared on a connection still named here goes out
+        let mut items = tombstone(kept);
+        keep_keys_of_unremoved(&mut items, &old, &tombstone(kept), Some(&conns), &[kept.to_string()]);
+        assert_eq!(items[kept].value, None);
+        // the connection is removed too: the key goes with it
+        let mut items = tombstone(gone);
+        keep_keys_of_unremoved(&mut items, &Items::new(), &tombstone(gone), Some(&conns), &[]);
+        assert_eq!(items[gone].value, None);
     }
 
     #[test]
@@ -1607,6 +1652,34 @@ mod real_sync_tests {
         let before = world.document().items;
         b.sync(&world);
         assert_eq!(world.document().items, before, "nothing counts as edited");
+    }
+
+    /// Both sides changed before the upgrade: `b` (Assistant sync paused) removed `cb`, `a`
+    /// renamed `ca` afterwards. When `b` resumes, its removal goes out as a removal, `a`'s rename
+    /// is kept, and `cb`'s key is gone everywhere while `ca`'s stays.
+    #[test]
+    fn an_upgraded_profile_with_changes_on_both_sides_merges_by_connection() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        let whole = world.document().items[local::CONNECTIONS][""].value.clone().unwrap();
+        b.edit_checkpoint(|checkpoint| {
+            checkpoint.applied.remove(local::CONNECTION_ITEMS);
+            checkpoint.applied.insert(local::CONNECTIONS.into(), [(String::new(), value_digest(&whole))].into());
+        });
+        Settings::put("deviceSync.only.assistant", Some(json!(true)));
+        b.edit(&world, |settings| settings.remove_connection("cb"));
+        Settings::put("deviceSync.only.assistant", None);
+        std::thread::sleep(Duration::from_millis(5));
+        a.edit(&world, rename("ca", "A on a"));
+        a.sync(&world);
+        b.sync(&world);
+        a.sync(&world);
+        b.sync(&world);
+        for device in [&a, &b] {
+            assert_eq!(device.names(), pairs(&[("ca", "A on a")]));
+            assert!(device.has_key("ca") && !device.has_key("cb"));
+        }
     }
 }
 
