@@ -46,6 +46,8 @@ const CARD_PAD_Y: f32 = 12.0;
 const ROW_H: f32 = 28.0;
 const ROW_PITCH: f32 = 30.0;
 const NAV_HEAD_H: f32 = 40.0;
+/// The page header's description line.
+const DESC_H: f32 = 22.0;
 const EXP_H: f32 = 32.0;
 const GUTTER: f32 = 44.0;
 /// A ranked bar's row (six fit the Overview's 182 px card, as the Slint version's 21 px did).
@@ -67,6 +69,9 @@ pub fn series(dark: bool, i: usize) -> Rgb {
     tk::chart_series(dark)[i % 5]
 }
 
+/// The sidebar's search box, as a [`textin::Fields`] key (the action form's fields are 0..).
+pub const SEARCH: usize = usize::MAX;
+
 /// What the sidebar picks: a dashboard page (index of `dashboard::TABS`) or a management page
 /// (index of `admin::SECTIONS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +87,25 @@ impl Nav {
         match self { Nav::Dash(i) => dashboard::TABS[i.min(10)], Nav::Sec(i) => admin::SECTIONS[i.min(7)].1 }
     }
 
+    /// The sidebar page it is on (an id of `admin::GROUPS`): a metric page is Monitoring's.
+    pub fn side_id(self) -> &'static str {
+        match self { Nav::Dash(0) => "dashboard", Nav::Dash(_) => "monitoring", Nav::Sec(_) => self.section() }
+    }
+
+    /// The page header's title: the sidebar page's name (a metric page's is "Monitoring").
+    pub fn title(self) -> &'static str {
+        match self { Nav::Dash(i) if i > 0 => dashboard::MONITORING, _ => self.label() }
+    }
+
+    /// The page a sidebar id opens ("monitoring": its first metric page).
+    pub fn of_side(id: &str) -> Option<Nav> {
+        match id {
+            "dashboard" => Some(Nav::Dash(0)),
+            "monitoring" => Some(Nav::Dash(1)),
+            _ => admin::SECTIONS.iter().position(|(k, _)| *k == id).map(Nav::Sec),
+        }
+    }
+
     /// The section id (`admin::fetch_section`); "" for a dashboard page.
     pub fn section(self) -> &'static str { match self { Nav::Dash(_) => "", Nav::Sec(i) => admin::SECTIONS[i.min(7)].0 } }
 
@@ -92,7 +116,10 @@ impl Nav {
 
     pub fn parse(s: &str) -> Option<Nav> {
         let s = s.trim().to_lowercase();
-        (0..Nav::ALL).map(Nav::at).find(|n| n.id() == s || n.label().eq_ignore_ascii_case(&s) || (s == "dashboard" && *n == Nav::Dash(0)))
+        // "overview" was the Dashboard's id before it took Bulwark's name
+        if s == "overview" { return Some(Nav::Dash(0)); }
+        if s == "monitoring" { return Some(Nav::Dash(1)); }
+        (0..Nav::ALL).map(Nav::at).find(|n| n.id() == s || n.label().eq_ignore_ascii_case(&s))
     }
 
     pub fn icon(self) -> &'static str {
@@ -102,6 +129,44 @@ impl Nav {
             Nav::Sec(i) => [i::PEOPLE, i::GLOBE, i::CLOCK, i::DOC, i::LIST, i::RECENT, i::BUILDING, i::PLAY][i.min(7)],
         }
     }
+}
+
+/// A row of the admin sidebar: a group's heading or a page (an id of `admin::GROUPS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideRow { Head(&'static str), Page(&'static str) }
+
+/// The sidebar's name of a page id.
+pub fn side_label(id: &str) -> &'static str { Nav::of_side(id).map_or("", |n| n.title()) }
+
+/// The sidebar's icon of a page id.
+fn side_icon(id: &str) -> &'static str {
+    match id { "monitoring" => icons::MONITOR, _ => Nav::of_side(id).map_or(icons::INFO, |n| n.icon()) }
+}
+
+/// A sidebar page matches the search when every word starts a word of its name, its group's,
+/// or its keywords (`admin::page_info`; Monitoring's name its metric pages), the settings
+/// search's matcher (Bulwark's `matchesAllWords`).
+pub fn side_hit(id: &str, group: &str, q: &str) -> bool {
+    super::settings_page::matches_all_words(&format!("{} {group} {id} {}", side_label(id), admin::page_info(id).1), q)
+}
+
+/// The sidebar's rows for a search (every row for none): Bulwark's groups, a heading only over
+/// a page the search keeps.
+pub fn side_rows(q: &str) -> Vec<SideRow> {
+    let q = q.trim();
+    let mut out = vec![];
+    for (group, ids) in admin::GROUPS {
+        let shown: Vec<&str> = ids.iter().copied().filter(|id| q.is_empty() || side_hit(id, group, q)).collect();
+        if shown.is_empty() { continue; }
+        if !group.is_empty() { out.push(SideRow::Head(group)); }
+        out.extend(shown.into_iter().map(SideRow::Page));
+    }
+    out
+}
+
+/// The sidebar's pages for a search, in order (the keyboard's rows).
+pub fn side_pages(q: &str) -> Vec<&'static str> {
+    side_rows(q).into_iter().filter_map(|r| match r { SideRow::Page(id) => Some(id), SideRow::Head(_) => None }).collect()
 }
 
 /// The shell icon for a dashboard panel's Segoe MDL2 glyph (the data layer names Slint's icons).
@@ -134,8 +199,10 @@ fn panel_icon(glyph: &str) -> &'static str {
 /// Where a press or the pointer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hit {
-    /// An expander head of the sidebar: true the dashboard's, false the management's.
-    Group(bool),
+    /// The sidebar's search box.
+    Search,
+    /// "Admin key": the key's one home, Settings > Password & sign-in > Stalwart admin.
+    KeyLink,
     Nav(Nav),
     Range,
     Refresh,
@@ -228,6 +295,8 @@ pub enum Act {
     Say(String),
     /// The range menu under this rect.
     RangeMenu(Rect),
+    /// Open Settings at the Stalwart admin key (Password & sign-in).
+    KeySettings,
 }
 
 /// A panel as laid out in the last frame (for the hover).
@@ -253,9 +322,15 @@ pub struct Page {
     pub host: String,
     /// The queue's length when known (the sidebar's count).
     pub queue_n: Option<usize>,
-    pub dash_open: bool,
-    pub mgmt_open: bool,
-    /// The keyboard is on the sidebar, and the row it is on.
+    /// The sidebar's search box (Bulwark's admin sidebar search), its input, whether it has the
+    /// keyboard and where it was drawn.
+    pub search: FramedField,
+    pub search_in: FieldInput,
+    pub search_focus: bool,
+    pub search_rect: Rect,
+    /// The metric page Monitoring opens on (the last one shown).
+    mon_tab: usize,
+    /// The keyboard is on the sidebar, and the page it is on (index of `side_pages`).
     pub side_on: bool,
     nav_at: usize,
     scroll: f32,
@@ -298,19 +373,60 @@ impl Page {
     pub fn new() -> Page {
         Page {
             nav: Nav::Dash(0), sub: String::new(), range: 1, dash: vec![], table: AdminPage::default(), error: None, info: String::new(),
-            loading: false, skel: None, host: String::new(), queue_n: None, dash_open: true, mgmt_open: true, side_on: false, nav_at: 0,
+            loading: false, skel: None, host: String::new(), queue_n: None, search: Page::search_field(), search_in: textin::input("mdmail.field.admin-search"), search_focus: false, search_rect: Rect::default(), mon_tab: 1, side_on: false, nav_at: 0,
             scroll: 0.0, bar: crate::ui::kit::scroll::Scroll::new("admin-bar"), content_h: 0.0, body: Rect::default(), sel: None, confirm: None, armed_at: None, hover: None, pressed: None, pointer: (0.0, 0.0),
             hits: vec![], geo: vec![], dialog: None, dlg_hits: vec![], dlg_focus: 0, dlg_opened: None, tip_rect: None, tip_key: None, tbl: Table::new(vec![]), tbl_for: String::new(),
         }
     }
 
+    fn search_field() -> FramedField {
+        let mut f = FramedField::new().with_undo().with_icon(icons::SEARCH).with_placeholder("Search admin").with_quiet_edge();
+        f.set_escape_clears(true);
+        f
+    }
+
+    /// The search's words.
+    pub fn query(&self) -> String { self.search.text().trim().to_string() }
+
     /// Go to a page: what it shows goes, its sub-page is the first (or the one asked for).
     pub fn go(&mut self, nav: Nav, sub: &str) {
         if nav != self.nav { self.scroll = 0.0; self.sel = None; }
         self.nav = nav;
+        if let Nav::Dash(i) = nav { if i > 0 { self.mon_tab = i; } }
         self.sub = admin::pick_sub(nav.section(), sub);
         self.confirm = None;
-        self.nav_at = nav.index();
+        self.nav_at = side_pages(&self.query()).iter().position(|id| *id == nav.side_id()).unwrap_or(0);
+    }
+
+    /// The page a sidebar row opens: Monitoring's metric page the search names, else the last one shown.
+    pub fn side_target(&self, id: &str) -> Nav {
+        if id == "monitoring" {
+            let q = self.query();
+            let named = (!q.is_empty()).then(|| (1..dashboard::TABS.len()).find(|&i| super::settings_page::matches_all_words(dashboard::TABS[i], &q))).flatten();
+            return Nav::Dash(named.unwrap_or(self.mon_tab));
+        }
+        Nav::of_side(id).unwrap_or(Nav::Dash(0))
+    }
+
+    /// The search's text changed: the keyboard's row goes back to the page shown, or the first.
+    pub fn search_changed(&mut self) {
+        self.nav_at = side_pages(&self.query()).iter().position(|id| *id == self.nav.side_id()).unwrap_or(0);
+    }
+
+    /// The sub-pages shown as chips under the header: a table's (`admin::subs`) or Monitoring's metric pages.
+    fn chips(&self) -> Vec<&'static str> {
+        match self.nav {
+            Nav::Dash(i) if i > 0 => dashboard::TABS[1..].to_vec(),
+            _ => admin::subs(self.nav.section()).iter().map(|(_, l)| *l).collect(),
+        }
+    }
+
+    /// The chip that is on.
+    fn chip_on(&self) -> Option<usize> {
+        match self.nav {
+            Nav::Dash(i) if i > 0 => Some(i - 1),
+            _ => admin::subs(self.nav.section()).iter().position(|(k, _)| *k == self.sub),
+        }
     }
 
     /// A load is starting: the skeleton stands where the page's rows go.
@@ -338,6 +454,14 @@ impl Page {
         self.error = None;
         self.dash = rows;
         self.info = info;
+    }
+
+    /// The server refused the admin key: the page offers the key's place in Settings.
+    pub fn key_refused(&self) -> bool {
+        self.error.as_deref().is_some_and(|e| {
+            let e = e.to_lowercase();
+            ["401", "403", "unauthorized", "forbidden", "authentication"].iter().any(|w| e.contains(w))
+        })
     }
 
     pub fn set_error(&mut self, e: String) {
@@ -381,6 +505,8 @@ impl Page {
         self.pressed = h;
         // a delete asked about is confirmed only by the very next press on it
         if !matches!(h, Some(Hit::Delete(_))) { self.confirm = None; }
+        // a press anywhere but the search box takes the keyboard from it
+        if self.dialog.is_none() && h != Some(Hit::Search) { self.search_focus = false; }
         let Some(h) = h else { return Act::Redraw };
         // a button answers on release over the one the press was on (the further clicks of a double click arm nothing)
         if Self::is_button(h) {
@@ -392,15 +518,19 @@ impl Page {
 
     /// The hits that are buttons: they act on release; the rest (rows, fields, charts) on press.
     fn is_button(h: Hit) -> bool {
-        matches!(h, Hit::Group(_) | Hit::Nav(_) | Hit::Range | Hit::Refresh | Hit::Sub(_) | Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls)
+        matches!(h, Hit::KeyLink | Hit::Nav(_) | Hit::Range | Hit::Refresh | Hit::Sub(_) | Hit::Run(_) | Hit::Delete(_) | Hit::DlgOk | Hit::DlgCancel | Hit::Tls)
     }
 
     fn activate(&mut self, h: Hit, clicks: u8) -> Act {
         match h {
-            Hit::Group(dash) => { if dash { self.dash_open = !self.dash_open; } else { self.mgmt_open = !self.mgmt_open; } Act::Redraw }
+            Hit::Search => { self.search_focus = true; Act::Redraw }
+            Hit::KeyLink => Act::KeySettings,
             Hit::Nav(n) => { self.side_on = false; self.go(n, ""); Act::Load }
             Hit::Range => Act::RangeMenu(self.rect_of(Hit::Range).unwrap_or_default()),
             Hit::Refresh => Act::Load,
+            Hit::Sub(i) if matches!(self.nav, Nav::Dash(t) if t > 0) => {
+                if i + 1 < dashboard::TABS.len() && Nav::Dash(i + 1) != self.nav { self.go(Nav::Dash(i + 1), ""); Act::Load } else { Act::None }
+            }
             Hit::Sub(i) => {
                 let subs = admin::subs(self.nav.section());
                 match subs.get(i) { Some((k, _)) if *k != self.sub => { self.sub = k.to_string(); self.sel = None; self.scroll = 0.0; Act::Load } _ => Act::None }
@@ -597,15 +727,37 @@ impl Page {
         }
     }
 
-    /// A key for the sidebar: Up and Down move, Enter opens.
+    /// A key for the sidebar: Up and Down move over the pages the search shows, Enter opens.
+    /// Up from the first page goes to the search box.
     pub fn side_key(&mut self, name: &KeyName) -> Act {
-        let visible: Vec<usize> = (0..Nav::ALL).filter(|&i| if i < dashboard::TABS.len() { self.dash_open } else { self.mgmt_open }).collect();
-        if visible.is_empty() { return Act::Unused; }
-        let at = visible.iter().position(|&i| i == self.nav_at).unwrap_or(0);
+        let visible = side_pages(&self.query());
+        if visible.is_empty() {
+            return if *name == KeyName::Up { self.search_focus = true; Act::Redraw } else { Act::Unused };
+        }
+        let at = self.nav_at.min(visible.len() - 1);
         match name {
-            KeyName::Down => { self.nav_at = visible[(at + 1).min(visible.len() - 1)]; Act::Redraw }
-            KeyName::Up => { self.nav_at = visible[at.saturating_sub(1)]; Act::Redraw }
-            KeyName::Enter | KeyName::Space => { self.go(Nav::at(self.nav_at), ""); Act::Load }
+            KeyName::Down => { self.nav_at = (at + 1).min(visible.len() - 1); Act::Redraw }
+            KeyName::Up if at == 0 => { self.search_focus = true; Act::Redraw }
+            KeyName::Up => { self.nav_at = at - 1; Act::Redraw }
+            KeyName::Home => { self.nav_at = 0; Act::Redraw }
+            KeyName::End => { self.nav_at = visible.len() - 1; Act::Redraw }
+            KeyName::Enter | KeyName::Space => { let n = self.side_target(visible[at]); self.go(n, ""); Act::Load }
+            _ => Act::Unused,
+        }
+    }
+
+    /// A key the search box does not use: Down, Tab or Enter go to the first page it shows (Enter
+    /// opens it), Escape leaves the box. `Unused` for the others.
+    pub fn search_key(&mut self, name: &KeyName, mods: Mods) -> Act {
+        match name {
+            KeyName::Down | KeyName::Tab if !mods.shift => { self.search_focus = false; self.side_on = true; self.nav_at = 0; Act::Redraw }
+            KeyName::Enter => {
+                self.search_focus = false;
+                self.side_on = true;
+                self.nav_at = 0;
+                match side_pages(&self.query()).first() { Some(id) => { let n = self.side_target(id); self.go(n, ""); Act::Load } None => Act::Redraw }
+            }
+            KeyName::Escape => { self.search_focus = false; Act::Redraw }
             _ => Act::Unused,
         }
     }
@@ -625,16 +777,15 @@ impl Page {
         let pal = cols.pal;
         self.hits.clear();
         self.geo.clear();
-        if side.w > 0.0 { self.draw_side(p, &pal, side, m); }
+        if side.w > 0.0 { self.draw_side(p, &pal, side, m, focused); }
         p.fill(r, pal.page);
         match self.nav {
             Nav::Dash(_) => self.draw_dash(p, cols, r, m),
             _ => self.draw_table(p, cols, r, m),
         }
-        let _ = focused;
     }
 
-    fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics) {
+    fn draw_side(&mut self, p: &mut Painter, pal: &Palette, side: Rect, m: &Metrics, focused: bool) {
         // folded away (the window narrow, or by hand): no sidebar, and nothing of it drawn at the corner
         if side.w <= 0.0 {  return; }
         // the kit's .sidebar: padding 2 / 8 / 10 / 4, inside the 1 px split line
@@ -645,34 +796,45 @@ impl Page {
         p.text(Face::Semibold, tk::TEXT_HEAD, head.x + 10.0, head.cy(), "Server", pal.text, w - 20.0);
         let host = if self.host.is_empty() { "Stalwart" } else { self.host.as_str() };
         p.text(Face::Ui, m.text_small, head.x + 10.0 + tw + 6.0, head.cy(), host, pal.muted, (w - 26.0 - tw).max(0.0));
-        let area = Rect::new(x, head.bottom() + 2.0, w, (side.bottom() - 10.0 - head.bottom() - 2.0).max(0.0));
+        // the search box (Bulwark's admin sidebar search)
+        let fr = Rect::new(x + 2.0, head.bottom() + 2.0, (w - 4.0).max(0.0), 28.0);
+        self.search_rect = fr;
+        let look = field::Look { focused: self.search_focus, ..field::Look::default() };
+        crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.search, look, super::caret::on(focused && self.search_focus, fr));
+        self.hits.push((Hit::Search, fr));
+        let area = Rect::new(x, fr.bottom() + 6.0, w, (side.bottom() - 10.0 - fr.bottom() - 6.0).max(0.0));
         let clip = p.clip(area);
         let mut y = area.y;
-        for (dash, label) in [(true, "Dashboard"), (false, "Management")] {
-            if !dash { y += 6.0; }
-            let b = Rect::new(area.x, y, area.w, EXP_H);
-            let open = if dash { self.dash_open } else { self.mgmt_open };
-            kit::fill(p, control_key(Hit::Group(dash)), b, tk::RADIUS_CARD, pal.hover, pal.press, self.ix(Hit::Group(dash)));
-            mdshared_ui::glyph::draw_disclosure(p, b.x + 16.0, b.cy(), 12.0, if open { 1.0 } else { 0.0 }, pal.muted);
-            p.text(Face::Semibold, tk::TEXT_SECONDARY, b.x + 30.0, b.cy() - 1.0, label, pal.muted, b.w - 40.0);
-            self.hits.push((Hit::Group(dash), b));
-            y += EXP_H;
-            if !open { continue; }
-            let range = if dash { 0..dashboard::TABS.len() } else { dashboard::TABS.len()..Nav::ALL };
-            for i in range {
-                let n = Nav::at(i);
-                let b = Rect::new(area.x, y, area.w, m.row_h);
-                y += m.row_pitch;
-                let selected = n == self.nav;
-                kit::row_fill(p, pal, control_key(Hit::Nav(n)), b, selected, self.ix(Hit::Nav(n)));
-                if self.side_on && self.nav_at == i { p.outline(b.inset(1.0), 5.0, pal.accent); }
-                p.icon(n.icon(), m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
-                let count = if n.section() == "queue" { self.queue_n.filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default() } else { String::new() };
-                let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 8.0 };
-                p.text(Face::Ui, m.text, b.x + 36.0, b.cy() - 1.0, n.label(), pal.text, (b.right() - b.x - 36.0 - cw - 6.0).max(0.0));
-                if !count.is_empty() { p.text_right(Face::Ui, m.text_small, b.right() - 10.0, b.cy() - 1.0, &count, pal.muted); }
-                self.hits.push((Hit::Nav(n), b));
-            }
+        let q = self.query();
+        let rows = side_rows(&q);
+        if rows.is_empty() {
+            p.text(Face::Ui, m.text_small, area.x + 10.0, y + 14.0, "No admin page matches.", pal.muted, area.w - 20.0);
+        }
+        let mut at = 0;
+        for row in rows {
+            let id = match row {
+                SideRow::Head(label) => {
+                    // a group's heading (Bulwark's group label): quiet, above its pages
+                    y += 8.0;
+                    p.text(Face::Semibold, tk::TEXT_SECONDARY, area.x + 10.0, y + EXP_H / 2.0 - 1.0, label, pal.muted, area.w - 20.0);
+                    y += EXP_H;
+                    continue;
+                }
+                SideRow::Page(id) => id,
+            };
+            let n = self.side_target(id);
+            let b = Rect::new(area.x, y, area.w, m.row_h);
+            y += m.row_pitch;
+            let selected = id == self.nav.side_id();
+            kit::row_fill(p, pal, control_key(Hit::Nav(n)), b, selected, self.ix(Hit::Nav(n)));
+            if self.side_on && self.nav_at == at { p.outline(b.inset(1.0), 5.0, pal.accent); }
+            at += 1;
+            p.icon(side_icon(id), m.icon, b.x + 18.0, b.cy(), if selected { pal.text } else { pal.muted });
+            let count = if id == "queue" { self.queue_n.filter(|n| *n > 0).map(|n| n.to_string()).unwrap_or_default() } else { String::new() };
+            let cw = if count.is_empty() { 0.0 } else { p.measure(Face::Ui, m.text_small, &count) + 8.0 };
+            p.text(Face::Ui, m.text, b.x + 36.0, b.cy() - 1.0, side_label(id), pal.text, (b.right() - b.x - 36.0 - cw - 6.0).max(0.0));
+            if !count.is_empty() { p.text_right(Face::Ui, m.text_small, b.right() - 10.0, b.cy() - 1.0, &count, pal.muted); }
+            self.hits.push((Hit::Nav(n), b));
         }
         p.restore(clip);
     }
@@ -682,13 +844,13 @@ impl Page {
     fn draw_head(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics) -> Rect {
         let head = Rect::new(r.x, r.y, r.w, HEAD_H);
         let cy = head.cy();
-        let title = self.nav.label();
+        let title = self.nav.title();
         let tw = p.measure(Face::Semibold, tk::TEXT_PAGE_TITLE, title).min(head.w * 0.4);
         p.text(Face::Semibold, tk::TEXT_PAGE_TITLE, head.x + PAD, cy - 1.0, title, pal.text, tw + 2.0);
         let mut lx = head.x + PAD + tw + 8.0;
         let dash = matches!(self.nav, Nav::Dash(_));
-        let subs = admin::subs(self.nav.section());
-        if !dash && subs.is_empty() && !self.loading && self.error.is_none() {
+        let chips = self.chips();
+        if !dash && chips.is_empty() && !self.loading && self.error.is_none() {
             // the kit's .badge.quiet: the row count
             let t = self.table.rows.len().to_string();
             let bw = (p.measure(Face::Semibold, tk::TEXT_LABEL, &t) + 10.0).max(18.0);
@@ -696,15 +858,6 @@ impl Page {
             p.rbox(b, tk::RADIUS_TILE, pal.hover);
             p.text_center(Face::Semibold, tk::TEXT_LABEL, b, &t, pal.muted);
             lx = b.right() + 8.0;
-        }
-        if !subs.is_empty() {
-            let labels: Vec<&str> = subs.iter().map(|(_, l)| *l).collect();
-            let sw = segments::bar_width(p, &labels);
-            let sr = Rect::new(lx, cy - 14.0, sw, 28.0);
-            let sel = subs.iter().position(|(k, _)| *k == self.sub);
-            let hov = match self.hover { Some(Hit::Sub(i)) => Some(i), _ => None };
-            for (i, rr) in kit::segments(p, pal, kit::key(("admin-subnav", self.nav.section())), sr, &labels, sel, hov).into_iter().enumerate() { self.hits.push((Hit::Sub(i), rr)); }
-            lx = sr.right() + 8.0;
         }
         // the right side, from the end: padding 12, gap 8
         let mut x = head.right() - 12.0;
@@ -731,6 +884,14 @@ impl Page {
             self.hits.push((Hit::Refresh, rf));
             x = rf.x - 12.0;
         }
+        if self.key_refused() {
+            let label = "Admin key";
+            let bw = button::width_with_icon(p, label, button::Kind::Subtle).min(130.0);
+            let kl = Rect::new(x - bw, cy - 16.0, bw, 32.0);
+            kit::button(p, pal, control_key(Hit::KeyLink), kl, Some(icons::KEY), label, kit::Role::Subtle, self.ix(Hit::KeyLink));
+            self.hits.push((Hit::KeyLink, kl));
+            x = kl.x - 8.0;
+        }
         // the note, the error or the line about what was read, right-aligned before the buttons
         let (note, c) = if let Some(e) = &self.error { (e.clone(), pal.danger) }
             else if !self.info.is_empty() { (self.info.clone(), pal.muted) }
@@ -741,7 +902,22 @@ impl Page {
             let t = p.elide(Face::Ui, m.text_small, &note, room);
             p.text_right(Face::Ui, m.text_small, x, cy - 1.0, &t, if self.error.is_some() && pal.dark { tk::danger_ink(pal) } else { c });
         }
-        head
+        // the description line (Bulwark's `AdminPageHeader`), then the sub-pages' chips (its `SectionNav`)
+        let mut bottom = head.bottom();
+        let desc = admin::page_info(self.nav.side_id()).0;
+        if !desc.is_empty() {
+            p.text(Face::Ui, m.text_small, head.x + PAD, bottom - 6.0 + DESC_H / 2.0, desc, pal.muted, (head.w - 2.0 * PAD).max(0.0));
+            bottom += DESC_H - 6.0;
+        }
+        if !chips.is_empty() {
+            let sw = segments::bar_width(p, &chips).min((head.w - 2.0 * PAD).max(0.0));
+            let sr = Rect::new(head.x + PAD, bottom + 4.0, sw, 28.0);
+            let hov = match self.hover { Some(Hit::Sub(i)) => Some(i), _ => None };
+            let key = kit::key(("admin-subnav", self.nav.side_id()));
+            for (i, rr) in kit::segments(p, pal, key, sr, &chips, self.chip_on(), hov).into_iter().enumerate() { self.hits.push((Hit::Sub(i), rr)); }
+            bottom = sr.bottom() + 8.0;
+        }
+        Rect::new(head.x, head.y, head.w, bottom - head.y)
     }
 
     // ---------------------------------------------------------------- the dashboard
@@ -1436,10 +1612,11 @@ pub fn scaled(d: &str, r: Rect) -> Path {
 }
 
 impl textin::Fields for Page {
-    /// The action form's field, by its index.
+    /// The action form's field, by its index; [`SEARCH`] the sidebar's search box.
     type Key = usize;
 
     fn text_at(&self, x: f32, y: f32) -> Option<usize> {
+        if self.dialog.is_none() { return self.search_rect.contains(x, y).then_some(SEARCH); }
         if !matches!(self.dialog, Some(Dialog::Form { .. })) { return None; }
         match self.dlg_hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h) {
             Some(Hit::Field(i)) => Some(i),
@@ -1448,10 +1625,18 @@ impl textin::Fields for Page {
     }
 
     fn text_focus(&self) -> Option<usize> {
-        match &self.dialog { Some(Dialog::Form { fields, focus, .. }) if *focus < fields.len() => Some(*focus), _ => None }
+        match &self.dialog {
+            Some(Dialog::Form { fields, focus, .. }) if *focus < fields.len() => Some(*focus),
+            None if self.search_focus => Some(SEARCH),
+            _ => None,
+        }
     }
 
     fn text_slots(&mut self) -> Vec<Slot<'_, usize>> {
+        if self.dialog.is_none() {
+            let r = self.search_rect;
+            return vec![Slot { key: SEARCH, field: Field::Framed(&mut self.search), input: &mut self.search_in, r }];
+        }
         let hits = &self.dlg_hits;
         let Some(Dialog::Form { fields, inputs, .. }) = self.dialog.as_mut() else { return vec![] };
         fields.iter_mut().zip(inputs.iter_mut()).enumerate().map(|(i, ((_, _, f), input))| {
@@ -1460,10 +1645,10 @@ impl textin::Fields for Page {
         }).collect()
     }
 
-    fn text_edited(&mut self, _: usize) {}
+    fn text_edited(&mut self, k: usize) { if k == SEARCH { self.search_changed(); } }
 
     fn text_menu_open(&self) -> bool {
-        matches!(&self.dialog, Some(Dialog::Form { inputs, message, .. }) if inputs.iter().any(|i| i.menu_open()) || message.menu_open())
+        self.search_in.menu_open() || matches!(&self.dialog, Some(Dialog::Form { inputs, message, .. }) if inputs.iter().any(|i| i.menu_open()) || message.menu_open())
     }
 }
 
@@ -1481,6 +1666,96 @@ mod tests {
         assert_eq!(Nav::parse("queue"), Some(Nav::Sec(2)));
         assert_eq!(Nav::parse("dashboard"), Some(Nav::Dash(0)));
         assert_eq!(Nav::parse("message-authentication"), Some(Nav::Dash(4)));
+        // the ids from before the Bulwark layout still open the same pages
+        assert_eq!(Nav::parse("overview"), Some(Nav::Dash(0)));
+        assert_eq!(Nav::parse("network"), Some(Nav::Dash(1)));
+        assert_eq!(Nav::parse("cache"), Some(Nav::Dash(10)));
+        assert_eq!(Nav::parse("monitoring"), Some(Nav::Dash(1)));
+        for (id, _) in admin::SECTIONS { assert_eq!(Nav::parse(id).map(|n| n.section()), Some(id)); }
+    }
+
+    /// The sidebar is Bulwark's admin groups: Dashboard on top, then Server, Operations, System.
+    #[test]
+    fn the_sidebar_has_bulwarks_groups_in_order() {
+        use SideRow::{Head, Page as P};
+        assert_eq!(side_rows(""), vec![
+            P("dashboard"),
+            Head("Server"), P("accounts"), P("domains"), P("queue"), P("reports"), P("cluster"),
+            Head("Operations"), P("tasks"), P("actions"),
+            Head("System"), P("monitoring"), P("logs"),
+        ]);
+        // every management page has exactly one place, and every metric page is Monitoring's
+        for (id, _) in admin::SECTIONS {
+            assert_eq!(admin::GROUPS.iter().flat_map(|g| g.1.iter()).filter(|x| **x == id).count(), 1, "{id}");
+        }
+        for t in 1..dashboard::TABS.len() {
+            assert_eq!(Nav::Dash(t).side_id(), "monitoring");
+            assert_eq!(Nav::Dash(t).title(), "Monitoring");
+        }
+        assert_eq!(Nav::Dash(0).title(), "Dashboard");
+        assert_eq!(side_label("queue"), "Delivery queue");
+        // every page has a description line
+        for (_, ids) in admin::GROUPS { for id in ids { assert!(!admin::page_info(id).0.is_empty(), "{id}"); } }
+    }
+
+    #[test]
+    fn the_admin_search_keeps_matching_pages_under_their_headings() {
+        use SideRow::{Head, Page as P};
+        assert_eq!(side_rows("dmarc"), vec![Head("Server"), P("reports")]);
+        assert_eq!(side_rows("logs"), vec![Head("System"), P("logs")]);
+        // a metric page's name finds Monitoring, which opens on that page
+        assert_eq!(side_rows("encryption"), vec![Head("System"), P("monitoring")]);
+        let mut p = Page::new();
+        p.search.field_mut().set_text("message auth");
+        assert_eq!(p.side_target("monitoring"), Nav::Dash(4));
+        // word starts only (the settings matcher): "ount" is not "accounts"
+        assert!(side_rows("ount").is_empty());
+        assert_eq!(side_rows("users"), vec![Head("Server"), P("accounts")]);
+        assert!(side_rows("").len() > side_rows("queue").len());
+    }
+
+    #[test]
+    fn the_search_box_and_sidebar_keys_move_between_each_other() {
+        let mut p = Page::new();
+        p.search_focus = true;
+        p.search.field_mut().set_text("domain");
+        p.search_changed();
+        assert_eq!(p.search_key(&KeyName::Enter, Mods::default()), Act::Load);
+        assert_eq!(p.nav, Nav::Sec(1));
+        assert!(!p.search_focus && p.side_on);
+        assert_eq!(p.side_key(&KeyName::Up), Act::Redraw);
+        assert!(p.search_focus, "Up from the first page goes back to the box");
+        p.search.field_mut().set_text("");
+        p.search_changed();
+        p.search_focus = false;
+        assert_eq!(p.side_key(&KeyName::End), Act::Redraw);
+        assert_eq!(p.side_key(&KeyName::Enter), Act::Load);
+        assert_eq!(p.nav, Nav::Sec(4), "the last page is Logs");
+    }
+
+    #[test]
+    fn monitoring_chips_switch_metric_pages_and_are_remembered() {
+        let mut p = Page::new();
+        p.go(Nav::Dash(1), "");
+        assert_eq!(p.chips().len(), dashboard::TABS.len() - 1);
+        assert_eq!(p.chip_on(), Some(0));
+        assert_eq!(p.activate(Hit::Sub(2), 1), Act::Load);
+        assert_eq!(p.nav, Nav::Dash(3));
+        p.go(Nav::Sec(0), "");
+        assert!(p.chips().is_empty(), "Accounts has no sub-pages");
+        assert_eq!(p.side_target("monitoring"), Nav::Dash(3), "Monitoring opens on the last metric page");
+        p.go(Nav::Sec(5), "");
+        assert_eq!(p.chips(), vec!["Scheduled", "Failed", "Index queue"]);
+    }
+
+    #[test]
+    fn a_refused_key_offers_its_place_in_settings() {
+        let mut p = Page::new();
+        p.set_error("HTTP 401 Unauthorized".into());
+        assert!(p.key_refused());
+        assert_eq!(p.activate(Hit::KeyLink, 1), Act::KeySettings);
+        p.set_error("connection reset".into());
+        assert!(!p.key_refused());
     }
 
     fn queue_page() -> Page {

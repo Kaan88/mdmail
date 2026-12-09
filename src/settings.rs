@@ -1535,7 +1535,7 @@ impl Settings {
             }
             "admin" => {
                 let why = if indexing { "" } else { crate::admin::hidden_note(&crate::admin::status()) };
-                out.push(row("section", "", "Stalwart admin", &format!("Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports.{why}")));
+                out.push(row("section", "", "Stalwart admin", &format!("Enter an administrator API key (or admin access token) to open the Admin view: dashboard, accounts, domains, delivery queue, DMARC reports, monitoring and logs.{why}")));
                 out.push(text("password", "admin.key", "Admin API key", &format!("Kept in {}. Leave empty to hide the admin tab.", crate::platform::keystore_name()), &if indexing { String::new() } else { crate::admin::key() }));
             }
             // Desktop app > Mail links and files (Bulwark protocol-handler-settings / desktop "Default mail app")

@@ -157,7 +157,8 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
     Pages that signing in again would fix stay visible with a "Sign in again" button (owner, 2026-12-09).
 12. Bulwark's search matcher (M). Done 2026-12-09 (branch `settings/lane12-search`): word-prefix, all words in one row,
     a one-word query under six letters skips descriptions; Bulwark's English synonyms on the matching rows.
-13. Admin layout (M, can run any time after lane 1).
+13. Admin layout (M, can run any time after lane 1). Done 2026-12-09 (branch `settings/lane13-admin`): Bulwark's
+    groups (Dashboard; Server; Operations; System with Monitoring and Logs), a search box, a description line and chips.
 14. Clean-up and CHANGELOG (S).
 15. Optional: section chips under the page title (S–M).
 

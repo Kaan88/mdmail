@@ -191,6 +191,8 @@ impl Shell {
             }
             Act::Delete(id) => self.admin_delete(id),
             Act::Run(id, values) => self.admin_run(id, values),
+            // the admin key's one home: Settings > Password & sign-in > Stalwart admin
+            Act::KeySettings => { self.open_settings_at(cx, Some(crate::settings::page::SECURITY)); return; }
         }
         cx.request_redraw_all();
     }
@@ -283,6 +285,30 @@ impl Shell {
         let side_keys = self.focus.focused() == Some(Fid::AdminSide);
         let folded = self.folded();
         let Some(page) = self.admin.page.as_mut() else { return false };
+        // the sidebar's search box: its menu, drags and Shift+F10 (`ui::textin`), then its typing
+        if !modal && !folded {
+            let keyed = (keys_here || side_keys) && page.search_focus;
+            if crate::ui::textin::before(cx, page, keyed, event) { cx.request_redraw_all(); return true; }
+            if keyed && matches!(event, Event::Key(_) | Event::Text(_)) {
+                let r = page.search_rect;
+                match page.search.on_event_pass(cx, &mut page.search_in, r, true, event) {
+                    FieldOutcome::Edited => { page.search_changed(); cx.request_redraw_all(); return true; }
+                    o if o.taken() => { cx.request_redraw_all(); return true; }
+                    _ => {}
+                }
+                if let Event::Key(ref k) = *event {
+                    if let Some(name) = k.name.clone().filter(|n| !matches!(n, KeyName::F(_))) {
+                        let act = page.search_key(&name, k.mods);
+                        if act != Act::Unused {
+                            if !page.search_focus { self.focus.focus(Fid::AdminSide); }
+                            self.admin_act(cx, act);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(page) = self.admin.page.as_mut() else { return false };
         let act = match *event {
             Event::PointerMove { x, y } => {
                 if page.pointer_move(x, y) { cx.request_redraw_all(); }
@@ -344,7 +370,10 @@ impl Shell {
                 let Some(name) = k.name.clone() else { return false };
                 if matches!(name, KeyName::F(6)) { return false; }
                 page.side_on = true;
-                page.side_key(&name)
+                let a = page.side_key(&name);
+                // Up from the first page: the keyboard goes to the search box
+                if page.search_focus { page.side_on = false; }
+                a
             }
             Event::Key(ref k) if keys_here => {
                 let Some(name) = k.name.clone() else { return false };

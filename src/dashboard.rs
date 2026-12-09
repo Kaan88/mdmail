@@ -735,10 +735,14 @@ pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) ->
     }
 }
 
-/// The dashboard's pages (tab index order of [`load_tab`]): label and the shell icon's name.
+/// The dashboard's pages (tab index order of [`load_tab`]). The first is the admin's Dashboard
+/// (the Overview cards); the others are the sub-pages of Monitoring, Bulwark's name for them.
 /// "Task manager" is the WebUI's "Tasks" metrics, named apart from the Tasks list beside it.
-pub const TABS: [&str; 11] = ["Overview", "Network", "Delivery", "Security", "Message authentication", "Encryption",
+pub const TABS: [&str; 11] = ["Dashboard", "Network", "Delivery", "Security", "Message authentication", "Encryption",
     "Performance", "Storage", "Search index", "Task manager", "Cache"];
+
+/// The sidebar name of the metric pages (`TABS[1..]`), Bulwark's.
+pub const MONITORING: &str = "Monitoring";
 
 /// The time ranges of [`load_tab`], in its order.
 pub const RANGES: [&str; 4] = ["Last hour", "Last 24 hours", "Last 7 days", "Last 30 days"];

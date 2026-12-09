@@ -478,6 +478,35 @@ pub const SECTIONS: [(&str, &str); 8] = [
     ("logs", "Logs"), ("tasks", "Tasks"), ("cluster", "Cluster"), ("actions", "Actions"),
 ];
 
+/// The admin sidebar's groups, as Bulwark 1.22.2's `lib/admin/admin-nav.ts` has them: a heading
+/// ("" for the top group, which has none) and its pages. "dashboard" is the Overview cards,
+/// "monitoring" the dashboard's metric pages (`dashboard::TABS` after Overview), the rest are
+/// [`SECTIONS`].
+pub const GROUPS: [(&str, &[&str]); 4] = [
+    ("", &["dashboard"]),
+    ("Server", &["accounts", "domains", "queue", "reports", "cluster"]),
+    ("Operations", &["tasks", "actions"]),
+    ("System", &["monitoring", "logs"]),
+];
+
+/// A sidebar page's description line (Bulwark's `AdminPageHeader`) and the extra words its search
+/// finds it by (Bulwark's `AdminSectionDef.keywords`).
+pub fn page_info(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "dashboard" => ("The server at a glance: mail flow, queue, storage and security over the period.", "overview summary stats home"),
+        "accounts" => ("The server's accounts, groups and lists, with their addresses and quotas.", "users principals people individuals groups lists mailboxes quota"),
+        "domains" => ("The mail domains this server receives for.", "dns dkim mx domain names"),
+        "queue" => ("Messages waiting to be delivered, and why each one is waiting.", "outbound outgoing delivery retries stuck smtp queued"),
+        "reports" => ("DMARC reports other servers sent about mail from your domains.", "dmarc tls-rpt arf aggregate reports authentication"),
+        "cluster" => ("The servers of this cluster and what each one does.", "nodes roles servers peers"),
+        "tasks" => ("Scheduled and failed background tasks, and the search index queue.", "jobs background scheduled failed index queue"),
+        "actions" => ("Server maintenance actions. Each one asks before it runs.", "maintenance reload restart troubleshoot purge reindex dns check"),
+        "monitoring" => ("Metrics recorded by the server, over the period picked.", "metrics charts graphs network delivery security message authentication encryption performance storage search index task manager cache telemetry"),
+        "logs" => ("The server's recent log lines.", "log lines events errors tracing history"),
+        _ => ("", ""),
+    }
+}
+
 /// Input fields of an action with a form: (property, label, kind: text | multiline | set | bool).
 pub fn form_fields(action: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     match action {
