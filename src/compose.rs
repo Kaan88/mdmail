@@ -913,8 +913,14 @@ pub(crate) fn rich_editor_enabled() -> bool {
 /// The preference for a new composer or a reader, outside an active recovery.
 pub(crate) fn configured_editor_mode() -> bool {
     if let Some(value) = EDITOR_MODE.with(|flag| flag.get()) { return value; }
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1"))
+    rich_by_default(std::env::var("MDMAIL_RICH_COMPOSE").ok().as_deref(),
+        crate::settings::bool_pref("plainTextMode", false))
+}
+
+/// The rich editor is the default, as in Bulwark (isHTML = !plainTextMode): "Plain text only"
+/// turns it off. `MDMAIL_RICH_COMPOSE=0` (or `1`) still forces the mode for testing.
+pub(crate) fn rich_by_default(env: Option<&str>, plain_text_mode: bool) -> bool {
+    match env { Some("1") => true, Some("0") => false, _ => !plain_text_mode }
 }
 
 thread_local! {
@@ -1773,6 +1779,26 @@ pub(crate) fn set_draft_location(draft: &crate::jmap::DraftLocation, gen: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_rich_editor_is_the_default_and_plain_text_only_turns_it_off() {
+        use super::*;
+        assert!(rich_by_default(None, false));
+        assert!(!rich_by_default(None, true));
+        assert!(rich_by_default(Some("1"), true));
+        assert!(!rich_by_default(Some("0"), false));
+        assert!(rich_by_default(Some(""), false));
+        if std::env::var_os("MDMAIL_RICH_COMPOSE").is_none() {
+            let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let _prefs = crate::settings::CacheScope::new();
+            crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+            assert!(configured_editor_mode());
+            crate::settings::set_pref("plainTextMode", serde_json::json!(true));
+            assert!(!configured_editor_mode(), "the setting applies without a restart");
+            let _rich = RichEditorScope::for_mode(true);
+            assert!(configured_editor_mode(), "an open composer keeps its own mode");
+        }
+    }
+
     #[test]
     fn attachment_upload_names_each_failure_and_keeps_later_files_with_duplicate_basenames() {
         use super::*;

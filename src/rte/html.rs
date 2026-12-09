@@ -1164,6 +1164,8 @@ mod tests {
 
     #[test]
     fn round_trip() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         let src = "<h2>Title</h2><div>Plain <strong>bold</strong> and <em>it</em></div><ul><li>a</li><li>b<ol><li>c</li></ol></li></ul><table><tr><td>x</td><td>y</td></tr></table><blockquote><div>quote</div></blockquote>";
         let d1 = Doc { blocks: import(src) };
         let html = export(&d1);

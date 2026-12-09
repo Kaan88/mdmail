@@ -588,7 +588,7 @@ const ROW_TEXT: &[(&str, &str, &str)] = &[
     ("density", "Density", "Spacing in mail, contacts, files and the calendar agenda."),
     ("showToolbarLabels", "Show toolbar labels", "A word beside each button of the message toolbar, for every button that has room."),
     ("mvInboxType", "Inbox type", "Unread first shows your newest unread messages in a section above the rest of the Inbox."),
-    ("plainTextMode", "Plain text only", "Replies and forwards go out as plain text too, with the original as \"> \" lines, and signatures are edited as plain text. New messages are always plain text."),
+    ("plainTextMode", "Plain text only", "Replies and forwards go out as plain text too, with the original as \"> \" lines, and signatures are edited as plain text. New messages are written and sent as plain text, without the formatting toolbar."),
     ("replyUnderMessage", "Replies under the message", "A reply or forward opens in the reading pane below its message, which folds to one line above it. When off, it takes the whole reading pane, like a new message."),
     ("underlineLinks", "Underline links", "Underlines links in messages, so they don't depend on colour."),
     ("unreadCountStyle", "Unread counts", "How the folder list shows unread mail."),

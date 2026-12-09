@@ -163,7 +163,7 @@ fn legacy_has_draft_formatting(doc: &crate::rte::model::Doc) -> bool {
 }
 
 fn rich_preview_enabled() -> bool {
-    std::env::var("MDMAIL_RICH_COMPOSE").as_deref() == Ok("1")
+    compose::configured_editor_mode()
 }
 
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
@@ -5379,6 +5379,8 @@ mod tests {
 
     #[test]
     fn ordinary_typing_in_a_large_draft_keeps_the_rich_undo_snapshot_until_its_step_expires() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::{keys::{KeyName, Mods}, textarea::{MenuAction, Outcome}};
         let large = format!("{}<p><b>Original</b></p>", "<p>Filler for the draft buffer.</p>".repeat(7_200));
         let before = crate::rte::model::Doc { blocks: crate::rte::html::import(&large) };
@@ -5416,6 +5418,8 @@ mod tests {
 
     #[test]
     fn byte_cap_keeps_the_ai_result_as_the_oldest_reachable_state() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::textarea::{MAX_UNDO_BYTES, MenuAction};
         let doc = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Original</b></p>") };
         crate::rte::set_doc(doc);
@@ -5439,6 +5443,8 @@ mod tests {
 
     #[test]
     fn full_undo_history_evicts_the_oldest_step_and_still_groups_typed_words() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::{keys::{KeyName, Mods}, textarea::{MAX_UNDO_STEPS, MenuAction, Outcome}};
         let doc = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Original</b></p>") };
         crate::rte::set_doc(doc);
@@ -5468,6 +5474,8 @@ mod tests {
 
     #[test]
     fn right_click_at_full_undo_history_preserves_the_first_word_and_autosaves_it() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         use mdshared_ui::{keys::{KeyName, Mods}, textarea::{MAX_UNDO_STEPS, Outcome}};
         let doc = crate::rte::model::Doc { blocks: crate::rte::html::import("<p><b>Original</b> body </p>") };
         crate::rte::set_doc(doc);
@@ -5596,6 +5604,8 @@ mod tests {
 
     #[test]
     fn cc_shows_when_the_opening_has_one() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         crate::rte::set_doc(crate::rte::model::Doc::default());
         let c = Composer::new("Reply all", "m1", &opening("a@example.org", "b@example.org", "Re: x"));
         assert!(c.show_cc);
@@ -5700,6 +5710,8 @@ mod tests {
 
     #[test]
     fn the_body_reaches_compose_only_when_it_changed() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         crate::rte::set_doc(crate::rte::model::Doc::from_text("first"));
         let mut c = Composer::new("New message", "", &opening("", "", ""));
         c.body.set_text("second line\nthird");

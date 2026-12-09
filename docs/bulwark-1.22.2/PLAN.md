@@ -85,7 +85,7 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 
 | Gap | Size | Where it is documented |
 | --- | --- | --- |
-| Rich composer on by default (now behind `MDMAIL_RICH_COMPOSE=1`, `src/compose.rs:917`) | L | ROADMAP #1 |
+| Rich composer on by default (was behind `MDMAIL_RICH_COMPOSE=1`, `src/compose.rs:917`). **Done on `wave2/rich-default` (2026-12-09)**: the rich editor is the default unless "Plain text only" is on (Bulwark: isHTML = !plainTextMode), read live; `MDMAIL_RICH_COMPOSE=0`/`1` still forces a mode. Not yet: a reopened draft without formatting opens in the plain body (toolbar appears only once it has formatting) | L | ROADMAP #1 |
 | Sender check shown: forged/unverified From warning and an SPF/DKIM/DMARC details panel (verdict already in `auth.rs`, `trust.rs`). **Done** on `wave2/sender-check` (2026-12-09): reader banner with Bulwark 1.22.2 wording (failed / unverified, sent-from host, caution line) and a Details toggle listing our server's SPF/DKIM/DMARC results; only when the results are our server's own. Not yet: a details panel for mail that passes (needs the expandable header, audit-mail row 51) | M | audit-mail |
 | Answer invitations you receive: restore archived group D (owner: yes, 2026-12-09). Done 2026-12-09 (wave2/invitations): reader banner, Accept/Maybe/Decline in the calendar, guests in the editor (F73 fixed) | M | audit-other, ARCHIVE.md |
 | Templates, with 1.22.2's "Save as template": restore archived group P (owner: yes, 2026-12-09). **Done on `wave2/templates` (2026-12-09)**: group P reverted and reconciled; "Save as template…" in the reader's More menu | M | audit-mail, ARCHIVE.md |

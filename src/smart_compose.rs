@@ -1450,6 +1450,8 @@ mod composer_tests {
 
     #[test]
     fn tab_takes_the_greeting_as_one_undo_step() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         let mut c = composer("Anna Smith <anna@example.com>");
         typed(&mut c, "Hi ", true);
         assert_eq!(c.ghost_shown().map(|g| g.insert.as_str()), Some("Anna,"));
@@ -1483,6 +1485,8 @@ mod composer_tests {
 
     #[test]
     fn taken_then_undone_is_not_offered_again_there() {
+        // the legacy plain composer; the rich editor is the default now
+        let _legacy = crate::compose::RichEditorScope::for_mode(false);
         let mut c = composer("Anna Smith <anna@example.com>");
         typed(&mut c, "Hi ", true);
         assert!(c.ghost_take());
