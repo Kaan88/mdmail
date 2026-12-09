@@ -2,7 +2,7 @@
 mock = "settings-security"
 theme = "dark"
 demo = "mockups"
-steps = ["settings open", "settings tab privacy", "sleep 0.8"]
+steps = ["settings open", "settings tab security", "sleep 0.8"]
 
 [[probe]]
 id = "S.page-fill"

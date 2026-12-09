@@ -308,7 +308,7 @@ pub fn subtitle(id: &str) -> &'static str {
     match id {
         settings::page::ACCOUNT => "Manage sign-ins and mail across accounts.",
         settings::page::ADDRESSES => "Choose the addresses and signatures you send from.",
-        settings::page::PRIVACY => "Passwords, sign-in and access to your mail account.",
+        settings::page::SECURITY => "Passwords, sign-in and access to your mail account.",
         settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
         settings::page::GENERAL => "Dates, times, startup and links.",
         settings::page::APPEARANCE => "Customise the look and feel of mdmail.",
@@ -323,8 +323,9 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::FILES => "How files show, and how messages saved as files are named.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
         settings::page::RETENTION => "Choose how mail is archived, deleted and recovered.",
-        settings::page::SYNC => "Sync settings between devices and back them up.",
-        settings::page::BACKUP => "Check for updates, refresh cached data or reset settings.",
+        settings::page::BACKUP => "Sync settings between devices and back them up.",
+        settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
+        settings::page::ABOUT => "The version you run, and updates.",
         _ => "",
     }
 }
@@ -334,7 +335,7 @@ pub fn tab_icon(id: &str) -> &'static str {
     use crate::ui::icons as i;
     match id {
         settings::page::ACCOUNT | settings::page::ADDRESSES => i::USER,
-        settings::page::PRIVACY => i::SHIELD,
+        settings::page::SECURITY => i::SHIELD,
         settings::page::NOTIFICATIONS => i::BELL,
         settings::page::ACCESSIBILITY => i::EYE,
         settings::page::READING | settings::page::MESSAGE_LIST => i::MAIL,
@@ -344,7 +345,9 @@ pub fn tab_icon(id: &str) -> &'static str {
         settings::page::FILES => i::FOLDER_OPEN,
         settings::page::CALENDAR => i::CALENDAR,
         settings::page::CONTACTS => i::CONTACTS,
-        settings::page::BACKUP | settings::page::RETENTION | settings::page::SYNC => i::ARCHIVE,
+        settings::page::BACKUP | settings::page::RETENTION => i::ARCHIVE,
+        settings::page::TROUBLESHOOTING => i::RELOAD,
+        settings::page::ABOUT => i::INFO,
         settings::page::APPEARANCE => i::PALETTE,
         settings::page::AI => i::STAR,
         _ => i::GEAR,
@@ -557,10 +560,10 @@ impl Page {
         p
     }
 
-    /// The page pinned under the list (Backup & reset) while no search is on.
+    /// The page pinned under the list (About & updates) while no search is on.
     fn pinned_tab(&self) -> Option<usize> {
         if !self.query.is_empty() { return None; }
-        self.tabs.iter().position(|t| t.id == settings::page::BACKUP)
+        self.tabs.iter().position(|t| t.id == settings::page::ABOUT)
     }
 
     /// The form row under `x, y` (inside the scrolling body), as the index `row_rect` takes.
@@ -2068,10 +2071,10 @@ impl Page {
     pub fn reveal_nav(&mut self, i: usize) {
         if self.nav_area.h <= 0.0 || !self.query.is_empty() { self.nav_reveal = true; return; }
         self.nav_reveal = false;
-        if self.tabs.get(i).is_some_and(|t| t.id == settings::page::BACKUP) { return; }
+        if self.tabs.get(i).is_some_and(|t| t.id == settings::page::ABOUT) { return; }
         let mut y = 10.0;
         for &j in &self.shown {
-            if self.tabs[j].id == settings::page::BACKUP { continue; }
+            if self.tabs[j].id == settings::page::ABOUT { continue; }
             y += self.nav_gap(j, false);
             if j == i { break; }
             y += NAV_ROW;
@@ -2211,8 +2214,8 @@ impl Page {
         }
         // a search shows the matching pages without the group headings
         let filtered = !self.query.is_empty();
-        // Backup & reset is pinned under the list (the mockup), unless a search is on
-        let pinned = (!filtered).then(|| self.tabs.iter().position(|t| t.id == settings::page::BACKUP)).flatten();
+        // About & updates is pinned under the list (the mockup), unless a search is on
+        let pinned = (!filtered).then(|| self.tabs.iter().position(|t| t.id == settings::page::ABOUT)).flatten();
         let nav = match pinned {
             Some(_) => Rect::new(nav.x, nav.y, nav.w, (nav.h - NAV_ROW - 13.0).max(0.0)),
             None => nav,
@@ -2790,14 +2793,14 @@ mod tests {
     fn unused_keys_go_back_and_escape_cancels_a_typed_text() {
         let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
-        assert!(p.open_id("privacy"));
+        assert!(p.open_id(settings::page::SECURITY));
         let ctrl = Mods { ctrl: true, ..Mods::default() };
         // the first row is a choice: Ctrl+Z is the window's
         assert_eq!(p.key(&KeyName::Char('z'), ctrl, None), Act::Unused);
         p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
         let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row") as u32;
         assert!(p.form.focus_row(id));
-        p.pending = Some(Typed { id, key: "senderExample".into(), tab: "privacy".into(), text: "typed".into() });
+        p.pending = Some(Typed { id, key: "senderExample".into(), tab: settings::page::SECURITY.into(), text: "typed".into() });
         assert_eq!(p.key(&KeyName::Escape, Mods::default(), None), Act::Redraw);
         assert!(p.pending.is_none());
         assert_eq!(p.rows[id as usize].text, "");
@@ -2818,14 +2821,14 @@ mod tests {
             p.draw(&mut pt, &mdshared_ui::theme::LIGHT, area, &crate::ui::metrics::Metrics::DEFAULT, true, &mut anim);
         };
         paint(&mut p);
-        let privacy = p.tabs.iter().position(|t| t.id == "privacy").unwrap();
+        let privacy = p.tabs.iter().position(|t| t.id == settings::page::SECURITY).unwrap();
         let nav = p.nav_rect(privacy).expect("the list shows");
         assert!(nav.w > 400.0, "the list is the view's width: {nav:?}");
         assert!(p.back.w <= 0.0 && p.form.body_rect().w <= 0.0, "no page, no Back");
         p.press(nav.cx(), nav.cy(), Mods::default(), 1);
         p.release(nav.cx(), nav.cy());
         paint(&mut p);
-        assert_eq!(p.tab_id(), "privacy");
+        assert_eq!(p.tab_id(), settings::page::SECURITY);
         assert!(p.back.w > 0.0 && p.nav_rect(privacy).is_none(), "the page shows under a Back button");
         assert!(p.form.body_rect().w > 300.0, "the page is the view's width: {:?}", p.form.body_rect());
         let back = p.back;
@@ -2862,9 +2865,9 @@ mod tests {
         };
         let mut p = Page::new(false, settings::Account::default());
         p.single = true;
-        assert!(p.open_id("privacy"));
+        assert!(p.open_id(settings::page::SECURITY));
         paint(&mut p);
-        assert_eq!(p.tab_id(), "privacy");
+        assert_eq!(p.tab_id(), settings::page::SECURITY);
         assert!(p.back.w > 0.0 && !p.form.rows().is_empty(), "the page, not the list");
         // the list: a background read refills the form, yet no key or press reaches a row
         p.show_list();
@@ -2890,7 +2893,7 @@ mod tests {
         use mdshared_ui::textarea::MenuAction;
         let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
-        assert!(p.open_id("privacy"));
+        assert!(p.open_id(settings::page::SECURITY));
         p.set_form_rows(vec![SettingRow { kind: "text".into(), key: "senderExample".into(), label: "Sender example".into(), ..Default::default() }]);
         let id = p.rows.iter().position(|r| r.key == "senderExample").expect("the text row");
         let fi = p.form_index(id).unwrap() as u32;
@@ -2958,9 +2961,9 @@ mod tests {
     fn typed_text_and_the_editor_follow_their_row_by_key() {
         let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
-        assert!(p.open_id("privacy"));
+        assert!(p.open_id(settings::page::SECURITY));
         // the page was rebuilt and the typed row is gone: nothing is applied anywhere
-        p.pending = Some(Typed { id: 1, key: "server.gone".into(), tab: "privacy".into(), text: "x".into() });
+        p.pending = Some(Typed { id: 1, key: "server.gone".into(), tab: settings::page::SECURITY.into(), text: "x".into() });
         assert_eq!(p.flush(), Act::None);
         p.rows.push(SettingRow { kind: "textarea".into(), key: "exampleTextarea".into(), label: "Test field".into(), ..Default::default() });
         // text typed on another page is never applied to this one
@@ -2969,7 +2972,7 @@ mod tests {
         // the row moved: it is found by its key
         let at = p.rows.iter().position(|r| r.key == "exampleTextarea").unwrap();
         p.rows.insert(0, SettingRow { kind: "section".into(), label: "New".into(), ..Default::default() });
-        assert_eq!(p.row_by_key("privacy", "exampleTextarea"), Some(at + 1));
+        assert_eq!(p.row_by_key(settings::page::SECURITY, "exampleTextarea"), Some(at + 1));
         // the editor of a row that left the page saves nothing, and a search closes it
         let i = p.rows.iter().position(|r| r.kind == "textarea").unwrap();
         assert_eq!(p.open_lines(i), Act::Redraw);
@@ -3219,7 +3222,7 @@ mod tests {
     #[test]
     fn device_sync_details_open_with_the_full_status() {
         let mut page = Page::new(false, settings::Account::default());
-        assert!(page.open_id("sync"));
+        assert!(page.open_id(settings::page::BACKUP));
         let key = "deviceSync.status";
         let status = format!("Could not send Inbox settings. {}\nNamespace values must be objects.", "Long error details. ".repeat(100));
         page.rows.retain(|row| row.key != key);
@@ -3237,8 +3240,8 @@ mod tests {
     #[test]
     fn a_fresh_search_routes_unopened_settings_and_section_headings() {
         for (query, destination, label) in [
-            ("app password", "privacy", "App passwords"),
-            ("two-step", "privacy", "Two-step sign-in"),
+            ("app password", settings::page::SECURITY, "App passwords"),
+            ("two-step", settings::page::SECURITY, "Two-step sign-in"),
             ("privacy", "reading", "Remote content"),
             ("remote content", "reading", "Remote content"),
             ("Starting and closing", "general", "Starting and closing"),
@@ -3354,22 +3357,22 @@ mod tests {
             (k.sec.api_keys_available, k.sec.crypto_available) = (true, true);
         }
         p.srv = Some(srv.clone());
-        assert!(p.open_id("privacy"));
+        assert!(p.open_id(settings::page::SECURITY));
         let labels = |p: &Page| p.rows.iter().filter(|r| r.kind == "section").map(|r| r.label.clone()).collect::<Vec<_>>();
         for l in ["App passwords", "API keys", "Encryption at rest", "Public keys"] { assert!(labels(&p).contains(&l.to_string()), "{l}: {:?}", labels(&p)); }
         // the settings search finds them (server rows count, not only the schema's)
         p.search("api keys");
-        assert_eq!(p.tab_id(), "privacy");
+        assert_eq!(p.tab_id(), settings::page::SECURITY);
         assert!(labels(&p).contains(&"API keys".to_string()), "{:?}", labels(&p));
         p.search("encryption at rest");
-        assert_eq!(p.tab_id(), "privacy");
+        assert_eq!(p.tab_id(), settings::page::SECURITY);
         // without a server (the demo): shown, unavailable, with why
         let demo = crate::server_settings::offline_rows("security").unwrap();
         let unavailable: Vec<_> = demo.iter().filter(|r| r.kind == "value").map(|r| (r.label.as_str(), r.text.as_str())).collect();
         assert_eq!(unavailable, [("API keys", "Needs a server"), ("Encryption at rest", "Needs a server")]);
         // drawn as read-only values (Form row marks): no control, so no keyboard stop and no press
         let mut q = Page::new(false, settings::Account::default());
-        assert!(q.open_id("privacy"));
+        assert!(q.open_id(settings::page::SECURITY));
         let values: Vec<u32> = q.form.rows().iter().filter_map(|r| match r { Row::Text { id, .. } if id & VALUE_ID != 0 => Some(*id), _ => None }).collect();
         assert!(!values.is_empty(), "the offline rows are values");
         for id in values { assert!(!q.form.focus_row(id), "a value row takes no keyboard"); }

@@ -719,7 +719,7 @@ impl Shell {
     /// The updater's state changed: the About & updates page, when it is open, reads its rows again.
     /// Whether it did.
     pub(crate) fn reload_update_page(&mut self) -> bool {
-        match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::BACKUP) {
+        match self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::ABOUT) {
             Some(page) => { page.load(); true }
             None => false,
         }
@@ -859,7 +859,7 @@ impl Shell {
     pub(crate) fn settings_write_failed(&mut self, cx: &mut Cx<'_, Msg>, error: &str) {
         if settings::write_failure().is_none() { return; }
         self.status = Status::error(settings::write_failure_notice(error));
-        if let Some(p) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::BACKUP) { p.load(); }
+        if let Some(p) = self.settings_page.as_mut().filter(|p| p.tab_id() == settings::page::TROUBLESHOOTING) { p.load(); }
         cx.request_redraw_all();
     }
 
@@ -1212,7 +1212,7 @@ impl Shell {
             // keep what the account had: a login that was not remembered stays so
             self.signin.remember = !account.login.sign_again;
             // Settings > Security opens again when the new sign-in is up
-            self.switch_settings_tab = Some(crate::settings::page::PRIVACY.to_string());
+            self.switch_settings_tab = Some(crate::settings::page::SECURITY.to_string());
             self.submit_signin(cx, signin::Method::Sso);
         }
     }
@@ -2058,9 +2058,8 @@ mod tests {
         let _scope = settings::CacheScope::new();
         let mut sh = Shell::new(true);
         let mut page = Page::new(false, settings::Account::default());
-        // "about" is the old name of the page the updater's row is on
-        assert!(page.open_id("about"));
-        assert_eq!(page.tab_id(), settings::page::BACKUP);
+        assert!(page.open_id(settings::page::ABOUT));
+        assert_eq!(page.tab_id(), settings::page::ABOUT);
         sh.settings_page = Some(page);
         // (a test run is never the default profile, so the row itself is a note here; the callback's
         // reaching the open page is what is pinned)

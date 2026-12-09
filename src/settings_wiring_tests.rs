@@ -467,7 +467,8 @@ fn every_setting_has_one_page() {
 
 #[test]
 fn the_pages_are_few_and_none_is_empty() {
-    assert!(settings::PAGES.len() <= 19);
+    // the target structure has 22 pages (settings-plan.md §3)
+    assert!(settings::PAGES.len() <= 22);
     let mut p = crate::ui::settings_page::Page::new(false, acc());
     let ids: Vec<String> = p.tabs.iter().map(|t| t.id.clone()).collect();
     // the demo's list: no keystore pages
@@ -491,9 +492,9 @@ fn the_pages_are_few_and_none_is_empty() {
 fn page_ids_are_constants_and_labels_follow_bulwark() {
     use settings::page;
     use crate::ui::settings_page::{subtitle, tab_icon};
-    let current = [page::ACCOUNT, page::ADDRESSES, page::PRIVACY, page::GENERAL, page::APPEARANCE, page::NOTIFICATIONS,
+    let current = [page::ACCOUNT, page::ADDRESSES, page::SECURITY, page::GENERAL, page::APPEARANCE, page::NOTIFICATIONS,
         page::ACCESSIBILITY, page::MESSAGE_LIST, page::READING, page::COMPOSING, page::RETENTION, page::RULES, page::FOLDERS,
-        page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::SYNC, page::BACKUP];
+        page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::BACKUP, page::TROUBLESHOOTING, page::ABOUT];
     let ids: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
     assert_eq!(ids.len(), current.len());
     for id in current { assert!(ids.contains(&id), "{id} is a page"); }
@@ -502,16 +503,17 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
         assert!(*id == page::GENERAL || tab_icon(id) != crate::ui::icons::GEAR, "{id} has its own icon");
     }
     // the target ids are not pages yet; the ones that exist as aliases still open their page
-    for (future, today) in [(page::SECURITY, Some(page::PRIVACY)), (page::DESKTOP, Some(page::GENERAL)), (page::ORGANIZE, Some(page::FOLDERS)),
-        (page::FILTERS, Some(page::RULES)), (page::VACATION, Some(page::RULES)), (page::ABOUT, Some(page::BACKUP)),
-        (page::TROUBLESHOOTING, Some(page::BACKUP)), (page::RECOVERY, None)] {
+    for (future, today) in [(page::DESKTOP, Some(page::GENERAL)), (page::ORGANIZE, Some(page::FOLDERS)),
+        (page::FILTERS, Some(page::RULES)), (page::VACATION, Some(page::RULES)), (page::RECOVERY, None)] {
         assert!(!ids.contains(&future), "{future} is not a page yet");
         assert_eq!(settings::page_def(future).map(|p| p.id), today, "{future}");
     }
     let label = |id| settings::page_def(id).unwrap().label;
     assert_eq!(label(page::ACCOUNT), "Account");
-    assert_eq!(label(page::PRIVACY), "Password & sign-in");
-    assert_eq!(label(page::SYNC), "Backup & sync");
+    assert_eq!(label(page::SECURITY), "Password & sign-in");
+    assert_eq!(label(page::BACKUP), "Backup & sync");
+    assert_eq!(label(page::TROUBLESHOOTING), "Troubleshooting");
+    assert_eq!(label(page::ABOUT), "About & updates");
     // no earlier name is a current label
     for p in &settings::PAGES {
         for name in p.earlier_names { assert!(!settings::PAGES.iter().any(|q| q.label == *name), "{name}"); }
@@ -522,7 +524,8 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     assert_eq!(heads, ["Mail", "Apps", "-"]);
     // search still finds pages by the names they had
     let mut p = crate::ui::settings_page::Page::new(false, acc());
-    for (q, id) in [("accounts", page::ACCOUNT), ("security", page::PRIVACY), ("sync & backup", page::SYNC), ("password", page::PRIVACY)] {
+    for (q, id) in [("accounts", page::ACCOUNT), ("security", page::SECURITY), ("sync & backup", page::BACKUP), ("password", page::SECURITY),
+        ("backup & reset", page::TROUBLESHOOTING), ("about & backup", page::ABOUT)] {
         p.search(q);
         assert!(p.shown().iter().any(|&i| p.tabs[i].id == id), "{q} finds {id}");
     }
@@ -530,8 +533,12 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
 
 #[test]
 fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
-    for (old, new) in [("message_list", "message_list"), ("security", "privacy"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
-        ("recover", "retention"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("about", "backup"), ("spam", "reading")] {
+    // lane 2 (settings-plan.md §6.2): `privacy` and `backup` changed meaning; the old `sync` and
+    // `admin` still open their page, and a keyed `privacy/<key>` link routes by the key
+    for (old, new) in [("message_list", "message_list"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
+        ("recover", "retention"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("spam", "reading"),
+        ("security", "security"), ("admin", "security"), ("privacy", "reading"), ("sync", "backup"), ("backup", "backup"),
+        ("about", "about"), ("troubleshooting", "troubleshooting")] {
         assert_eq!(settings::page_def(old).map(|d| d.id), Some(new), "{old}");
     }
     let mut p = crate::ui::settings_page::Page::new(false, acc());
@@ -545,6 +552,10 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     assert!(shown(&p).contains(&"retention".to_string()));
     p.search("out of office");
     assert!(shown(&p).contains(&"rules".to_string()));
+    p.search("refresh cached data");
+    assert_eq!(shown(&p), ["troubleshooting"]);
+    p.search("check for updates");
+    assert!(shown(&p).contains(&"about".to_string()));
     p.search("start when you sign in");
     assert_eq!(shown(&p), ["general"]);
     p.search("");

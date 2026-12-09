@@ -4953,7 +4953,7 @@ impl App for Shell {
             crate::settings_sync::init(&prefs.prefs, Box::new(|| {
                 post::hop(|shell, cx| {
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::SYNC | crate::settings::page::BACKUP)) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|p| matches!(p.tab_id(), crate::settings::page::ACCOUNT | crate::settings::page::BACKUP | crate::settings::page::TROUBLESHOOTING | crate::settings::page::ABOUT)) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));
@@ -4965,7 +4965,7 @@ impl App for Shell {
                     }
                     shell.refresh_assistant_rail();
                     shell.cal_sync();
-                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::SYNC || page.tab_id() == crate::settings::page::AI) { page.load(); }
+                    if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || page.tab_id() == crate::settings::page::AI) { page.load(); }
                     cx.request_redraw_all();
                 });
             }));
