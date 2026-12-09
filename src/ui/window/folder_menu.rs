@@ -895,9 +895,13 @@ impl Shell {
                 }
             }
             Ask::SavedSearchDelete { login, id, .. } => {
-                if !self.demo { crate::saved_searches::remove(&login, &id); }
+                let done = if self.demo { Ok(true) } else { crate::saved_searches::remove(&login, &id) };
                 self.sx.stale();
-                self.status = "Saved search deleted".into();
+                match done {
+                    Ok(true) => self.status = "Saved search deleted".into(),
+                    Ok(false) => self.status = "That saved search is already gone.".as_info(),
+                    Err(e) => self.status = e.as_error(),
+                }
             }
             Ask::Contact(id) => self.contacts_delete(cx, id),
             Ask::MergeContacts { sets } => self.contacts_merge(cx, sets),

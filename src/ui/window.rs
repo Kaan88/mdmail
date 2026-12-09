@@ -1257,6 +1257,8 @@ impl Shell {
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         crate::smart_compose::forget_session();
+        self.sx.stale();
+        self.sx.panel = None;
         self.conn.reset();
         app::LINK_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ai.reset();

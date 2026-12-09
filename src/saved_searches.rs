@@ -30,22 +30,22 @@ pub fn sanitize(list: Vec<Saved>) -> Vec<Saved> {
             if s.id.is_empty() || name.is_empty() || query.is_empty() || !seen.insert(s.id.clone()) { return None; }
             Some(Saved { id: s.id, name, query })
         })
-        .take(MAX)
         .collect()
 }
 
 pub fn load(login: &str) -> Vec<Saved> {
-    let list = path(login).and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<Vec<Saved>>(&s).ok())
+    let raw = path(login).and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
         .unwrap_or_default();
-    sanitize(list)
+    // one bad entry does not take the others with it
+    sanitize(raw.into_iter().filter_map(|v| serde_json::from_value::<Saved>(v).ok()).collect())
 }
 
-fn save(login: &str, v: &[Saved]) {
-    let Some(p) = path(login) else { return; };
-    if crate::settings::write_text(&p, &serde_json::to_string(v).unwrap_or_default()).is_ok() {
-        crate::device_sync::changed();
-    }
+fn save(login: &str, v: &[Saved]) -> Result<(), String> {
+    let p = path(login).ok_or("There is no profile folder for this account.")?;
+    crate::settings::write_text(&p, &serde_json::to_string(v).unwrap_or_default()).map_err(|e| format!("Could not save: {e}"))?;
+    crate::device_sync::changed();
+    Ok(())
 }
 
 fn new_id(list: &[Saved]) -> String {
@@ -86,25 +86,25 @@ pub fn matching(list: &[Saved], text: &str) -> Vec<Saved> {
 
 pub fn with_removed(list: &[Saved], id: &str) -> Vec<Saved> { list.iter().filter(|s| s.id != id).cloned().collect() }
 
-pub fn add(login: &str, name: &str, query: &str) -> Result<(), &'static str> {
+pub fn add(login: &str, name: &str, query: &str) -> Result<(), String> {
     let _guard = crate::device_sync::lock_files();
     let next = with_added(&load(login), name, query)?;
-    save(login, &next);
-    Ok(())
+    save(login, &next)
 }
 
-pub fn update(login: &str, id: &str, name: &str, query: &str) -> Result<(), &'static str> {
+pub fn update(login: &str, id: &str, name: &str, query: &str) -> Result<(), String> {
     let _guard = crate::device_sync::lock_files();
     let next = with_updated(&load(login), id, name, query)?;
-    save(login, &next);
-    Ok(())
+    save(login, &next)
 }
 
-pub fn remove(login: &str, id: &str) {
+/// `Ok(true)` when the saved search was there and is gone.
+pub fn remove(login: &str, id: &str) -> Result<bool, String> {
     let _guard = crate::device_sync::lock_files();
     let cur = load(login);
     let next = with_removed(&cur, id);
-    if next.len() != cur.len() { save(login, &next); }
+    if next.len() == cur.len() { return Ok(false); }
+    save(login, &next).map(|()| true)
 }
 
 #[cfg(test)]
@@ -142,6 +142,15 @@ mod tests {
         let mut v = Vec::new();
         for i in 0..MAX { v = with_added(&v, &format!("s{i}"), "is:unread").unwrap(); }
         assert!(with_added(&v, "one more", "is:unread").is_err());
+    }
+
+    #[test]
+    fn sanitize_keeps_a_long_list_and_a_bad_entry_does_not_empty_it() {
+        let s = |i: usize| Saved { id: format!("{i}"), name: "n".into(), query: "q".into() };
+        assert_eq!(sanitize((0..MAX + 5).map(s).collect()).len(), MAX + 5);
+        let raw: Vec<serde_json::Value> = serde_json::from_str(r#"[{"id":"1","name":"a","query":"x"},{"id":5},{"id":"2","name":"b","query":"y"}]"#).unwrap();
+        let v = sanitize(raw.into_iter().filter_map(|v| serde_json::from_value::<Saved>(v).ok()).collect());
+        assert_eq!(v.len(), 2);
     }
 
     #[test]

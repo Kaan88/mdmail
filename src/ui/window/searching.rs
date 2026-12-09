@@ -49,6 +49,8 @@ const SEP: f32 = 9.0;
 const HEAD: f32 = 26.0;
 const LEAD: f32 = 30.0;
 /// The operator chips the dropdown offers (typing them is the other way).
+/// The saved searches an empty search box lists.
+const IDLE_SAVED: usize = 8;
 const CHIPS: [&str; 5] = ["from:", "to:", "has:attachment", "is:unread", "after:"];
 
 /// What a dropdown row stands for.
@@ -406,19 +408,23 @@ impl Shell {
     /// After every event: a search that just got the keyboard shows its dropdown again.
     pub(super) fn sx_after(&mut self, cx: &Cx<'_, Msg>) {
         let on = self.focus.is_focused(Fid::Search);
-        if on && !self.sx.was_focused { self.sx.closed = false; self.sx.active = -1; }
+        // a search that gets the keyboard re-reads the saved searches (device sync may have changed them)
+        if on && !self.sx.was_focused { self.sx.closed = false; self.sx.active = -1; self.sx.stale(); }
         self.sx.was_focused = on;
         if !self.pop_wanted(cx) { self.sx.geo = None; self.sx.press.cancel(); }
     }
 
     fn refresh_rows(&mut self) {
         let text = self.search.text().to_string();
-        if self.sx.rows_for.as_deref() == Some(text.as_str()) { return; }
+        let key = format!("{}\n{}", self.rec_account(), text);
+        if self.sx.rows_for.as_deref() == Some(key.as_str()) { return; }
         let mut cands = crate::contacts::people();
         cands.extend(mail::senders());
         self.sx.rows = search_ui::suggestions(&self.rec_account(), &text, &cands);
         self.sx.saved = crate::saved_searches::matching(&crate::saved_searches::load(&self.rec_account()), &text);
-        self.sx.rows_for = Some(text);
+        // an idle box lists only the first few; the rest are found by typing
+        if text.trim().is_empty() { self.sx.saved.truncate(IDLE_SAVED); }
+        self.sx.rows_for = Some(key);
     }
 
     /// Draws the dropdown or the Filters panel (the popup layer, after the menus).
@@ -794,7 +800,11 @@ impl Shell {
                 }
                 match &k.name {
                     Some(KeyName::Escape) => { if !panel.press.cancel() { self.sx.panel = None; } }
-                    Some(KeyName::Enter) if !k.repeat => return { self.apply_filters(cx); true },
+                    Some(KeyName::Enter) if !k.repeat => {
+                        let save = panel.focus == Some(2) || panel.editing.is_some() || !panel.name.text().trim().is_empty();
+                        if save { self.save_panel_search(cx); } else { self.apply_filters(cx); }
+                        return true;
+                    }
                     Some(KeyName::Tab) => {
                         let order = [None, Some(0u8), Some(1u8), Some(2u8)];
                         let at = order.iter().position(|o| *o == panel.focus).unwrap_or(0);
