@@ -576,11 +576,11 @@ impl Shell {
         let Some(tab) = self.settings_page.as_ref().map(|p| p.tab_id().to_string()) else { return };
         if tab == self.settings_server_tab { return; }
         self.settings_server_tab = tab.clone();
-        if tab == crate::settings::page::GENERAL && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
+        if tab == crate::settings::page::DESKTOP && self.settings_page.as_ref().is_some_and(|p| p.store) && !self.background {
             std::thread::spawn(|| {
                 crate::protocol_links::refresh_calendar_status();
                 post::hop(|sh, cx| {
-                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
+                    if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::DESKTOP) { p.load(); }
                     cx.request_redraw_all();
                 });
             });
@@ -1137,7 +1137,7 @@ impl Shell {
                             else { crate::protocol_links::register_calendar() };
                         post::hop(move |sh, cx| {
                             sh.status = match result { Ok(said) => Status::success(said), Err(e) => Status::error(e) };
-                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::GENERAL) { p.load(); }
+                            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::DESKTOP) { p.load(); }
                             cx.request_redraw_all();
                         });
                     });

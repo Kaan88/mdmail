@@ -717,18 +717,20 @@ pub mod page {
     pub const FILTERS: &str = "filters";
     pub const VACATION: &str = "vacation";
     pub const RECOVERY: &str = "recovery";
-    // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Not
-    // pages yet: today `desktop` and `organize` are aliases of the current pages.
+    // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Lane 6
+    // made `desktop` a page; `organize` is still an alias of Folders & tags.
     pub const DESKTOP: &str = "desktop";
     pub const ORGANIZE: &str = "organize";
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
-pub const PAGES: [PageDef; 22] = [
+pub const PAGES: [PageDef; 23] = [
     PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), all("addresses"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[page::ADDRESSES, "identities"], earlier_names: &["Accounts", "Account & addresses", "Addresses & signatures", "Addresses"] },
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
     PageDef { id: page::PRIVACY, label: "Privacy & security", group: "accounts", parts: &[all("privacy")], aliases: &[], earlier_names: &["Remote content"] },
-    PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &[page::DESKTOP], earlier_names: &[] },
+    PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general")], aliases: &[], earlier_names: &[] },
+    // always shown: the app is always the desktop app, and every row works on each platform
+    PageDef { id: page::DESKTOP, label: "Desktop app", group: "top", parts: &[all("desktop"), all("mailapp")], aliases: &[], earlier_names: &["Default mail app", "Startup", "Link handling"] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
@@ -1522,7 +1524,7 @@ impl Settings {
             }
             // General > Default mail app (Bulwark protocol-handler-settings / desktop "Default mail app")
             "mailapp" => {
-                out.push(row("section", "", "Link handling", "Open mail and calendar links in mdmail."));
+                out.push(row("section", "", "Mail links and files", "Open mail and calendar links in mdmail."));
                 let choices = option_override("protocolOpenMode").unwrap_or_default();
                 let open = self.str("protocolOpenMode", "active-session");
                 let selected = usize::from(open == "new-tab") as i32;

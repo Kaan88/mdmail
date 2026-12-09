@@ -312,7 +312,8 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::ACCOUNT => "Your sign-ins, the addresses you send from, and mail across accounts.",
         settings::page::SECURITY => "Passwords, sign-in and access to your mail account.",
         settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
-        settings::page::GENERAL => "Dates, times, startup and links.",
+        settings::page::GENERAL => "Dates and times.",
+        settings::page::DESKTOP => "Starting and closing, and opening mail and calendar links in mdmail.",
         settings::page::APPEARANCE => "Customise the look and feel of mdmail.",
         settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
@@ -358,6 +359,7 @@ pub fn tab_icon(id: &str) -> &'static str {
         settings::page::ABOUT => i::INFO,
         settings::page::APPEARANCE => i::PALETTE,
         settings::page::AI => i::STAR,
+        settings::page::DESKTOP => i::MONITOR,
         _ => i::GEAR,
     }
 }
@@ -3260,7 +3262,7 @@ mod tests {
             ("two-step", settings::page::SECURITY, "Two-step sign-in"),
             ("privacy", settings::page::PRIVACY, "Remote content"),
             ("remote content", settings::page::PRIVACY, "Remote content"),
-            ("Starting and closing", "general", "Starting and closing"),
+            ("Starting and closing", settings::page::DESKTOP, "Starting and closing"),
             ("Theme", "appearance", "Theme"),
             ("new address", settings::page::ACCOUNT, "My other addresses"),
             ("add address", settings::page::ACCOUNT, "Your addresses"),
@@ -3736,7 +3738,7 @@ b@x.org
         let s = Settings::with_prefs(Default::default());
         let cfg = crate::ai::Config::default();
         let acc = settings::Account::default();
-        let desk: Vec<String> = s.rows("general", &cfg, &acc).into_iter().map(|r| r.key).collect();
+        let desk: Vec<String> = s.rows(settings::page::DESKTOP, &cfg, &acc).into_iter().map(|r| r.key).collect();
         assert!(desk.contains(&"desktop.closeToTray".to_string()));
         let notes = s.rows("notifications", &cfg, &acc);
         let at = |k: &str| notes.iter().position(|r| r.key == k);
