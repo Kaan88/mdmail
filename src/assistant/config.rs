@@ -1037,14 +1037,19 @@ fn scrub_file_models(file: &mut Value, redactor: &super::redact::Redactor) {
 
 /// The keystore entries of the connections' keys the file names, and the two of version 2.
 pub(crate) fn key_slots() -> Vec<String> {
-    let file = read_file().unwrap_or_default();
     let mut slots = vec![OPENAI_SECRET.to_string(), ANTHROPIC_SECRET.to_string()];
-    if let Some(a) = file.get("assistant").filter(|a| a.is_object()) {
-        for slot in Settings::from_value(a, &|_| None).connections.iter().filter_map(Connection::slot) {
-            if !slots.contains(&slot) { slots.push(slot); }
-        }
+    for slot in named_key_slots() {
+        if !slots.contains(&slot) { slots.push(slot); }
     }
     slots
+}
+
+/// The keystore entries of the connections' keys the file names, only.
+pub(crate) fn named_key_slots() -> Vec<String> {
+    let file = read_file().unwrap_or_default();
+    file.get("assistant").filter(|a| a.is_object())
+        .map(|a| Settings::from_value(a, &|_| None).connections.iter().filter_map(Connection::slot).collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn configured_keys() -> Vec<String> {
