@@ -29,7 +29,7 @@ png = "0.17"
 iana-time-zone = "0.1"
 # app, tray and badge icons drawn from ui/mdmail.svg
 resvg = { version = "0.48", default-features = false }
-parley = "=0.11.1"
+parley = "=0.12.0"
 # Matches the layout type accepted by mdshared-ui::gfx::Painter::rich_text.
 parley-panel = { package = "parley", version = "=0.12.0" }
 idna = "1.1"
