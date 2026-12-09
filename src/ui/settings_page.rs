@@ -419,8 +419,7 @@ pub fn tab_icon(id: &str) -> &'static str {
 /// Whether `q` (lower case) names a page: by its label, or by an older name people still search
 /// for (Filters were Rules).
 pub fn page_matches(label: &str, q: &str) -> bool {
-    let label = label.to_lowercase();
-    label.contains(q) || (label.contains("filters") && q.len() > 1 && "rules".starts_with(q))
+    catalog::matches_all_words(label, q) || (catalog::matches_all_words(label, "filters") && catalog::matches_all_words("rules", q))
 }
 
 /// The rows of a page that match `q` (lower case), each with the section it is in; all of
@@ -434,7 +433,7 @@ fn matching_rows(rows: Vec<SettingRow>, q: &str, sections: &[&str]) -> Vec<Setti
     let mut out = Vec::new();
     let mut section = None;
     let mut section_matches = false;
-    let section_hit = |row: &SettingRow| row.label.to_lowercase().contains(q) || sections.contains(&row.label.as_str());
+    let section_hit = |row: &SettingRow| catalog::matches_all_words(&row.label, q) || sections.contains(&row.label.as_str());
     let has_section_hit = rows.iter().any(|row| row.kind == "section" && section_hit(row));
     for row in rows {
         let hit = catalog::row_hit(&row, q);

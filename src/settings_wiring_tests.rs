@@ -619,8 +619,11 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     assert_eq!(shown(&p), ["troubleshooting"]);
     p.search("check for updates");
     assert!(shown(&p).contains(&"about".to_string()));
+    // lane 12: Bulwark's word-prefix rule finds the words in any order within one row, so a
+    // Composing row whose description has "start", "when", "you" and "signature" matches too
     p.search("start when you sign in");
-    assert_eq!(shown(&p), [settings::page::DESKTOP]);
+    assert_eq!(shown(&p).first().map(String::as_str), Some(settings::page::DESKTOP));
+    assert!(p.rows.iter().any(|r| r.key == "desktop.startAtLogin"));
     p.search("");
     assert_eq!(p.shown().len(), p.tabs.len());
 }
