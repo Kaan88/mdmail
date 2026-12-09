@@ -1828,7 +1828,9 @@ impl Shell {
             let mut prompt = None;
             // Approval is for the old journal only. A timer checks the new attempt without it.
             let approval = pending.review.take();
+            let _ = jmap::take_send_warning();
             let result = writing.send_message_reviewed(&pending.outgoing, &mut adopted, approval.as_deref(), &mut prompt);
+            let warning = jmap::take_send_warning();
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) || crate::autosave::gen() != pending.gen { return; }
                 if result.as_ref().is_err_and(|error| error == crate::mail_operations::SEND_UNKNOWN) {
@@ -1856,6 +1858,12 @@ impl Shell {
                 let result = if pending.resending { result.map_err(resend_error) } else { result };
                 let scope = pending.outgoing.operation_scope;
                 sh.sent(cx, pending.gen, pending.seq, result, pending.delay, pending.at, pending.snap);
+                if let Some(warning) = warning.filter(|_| acknowledge) {
+                    // some recipients were refused: say whom, keeping the sent line (undo reads it)
+                    let line = if sh.status.ends_with(SENT_LINE) { format!("{warning} {SENT_LINE}") } else { format!("{warning} {}", sh.status) };
+                    sh.status = line.as_warning();
+                    cx.request_redraw_all();
+                }
                 if let Some(scope) = scope.filter(|scope| acknowledge && crate::recovery::remove_checked(scope).is_ok()) {
                     writing.acknowledge_mail_operation("send", &scope);
                 }
