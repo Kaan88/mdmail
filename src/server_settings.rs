@@ -1871,13 +1871,13 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if vac_current(&k) && vacation_draft_dirty(&k) {
         // the reply switched while the message was typed: its Save confirms both, as on the page
         let save = if vac_switch_pending(&k) { "server.vacation.saveAndSwitch" } else { "server.vacation.saveMessage" };
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save, label: "Out-of-office message" });
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save, label: "Out-of-office message" });
     } else if vac_current(&k) && k.vac_reply_dirty && k.vac_reply_waits {
         // a reply change not written (refused, or its write failed): written again with the rest
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.vacation.retry", label: "Automatic reply" });
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save: "server.vacation.retry", label: "Automatic reply" });
     }
     if !k.rules_locked && k.rule_editor.as_ref().is_some_and(|e| e.dirty()) {
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.rule.save", label: "Filter" });
+        out.push(UnsavedForm { page: crate::settings::page::FILTERS, save: "server.rule.save", label: "Filter" });
     }
     if !k.id_busy && form_dirty(&k) {
         out.push(UnsavedForm { page: crate::settings::page::ACCOUNT, save: "server.ident.save", label: "Address" });
@@ -3094,7 +3094,7 @@ mod tests {
         assert!(edit("server.vacation.subject", &json!("Back Monday"), &shared).is_none(), "the message waits for its Save");
         assert!(edit("server.vacation.textBody", &json!("Back on Monday"), &shared).is_none());
         let forms = unsaved_forms(&shared);
-        assert_eq!(forms.iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::RULES, "server.vacation.saveMessage")]);
+        assert_eq!(forms.iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::VACATION, "server.vacation.saveMessage")]);
         let log = Log::default();
         let c = fake("A", &log, server(json!({})));
         button(forms[0].save, &shared).expect("the message's Save")(&c, &shared).unwrap();

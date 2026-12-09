@@ -319,13 +319,15 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
         settings::page::READING => "Opening messages, attachments and spam scores.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
-        settings::page::RULES => "The automatic reply while you are away, and the filters the server runs on new mail.",
+        settings::page::FILTERS => "The filters the server runs on new mail.",
+        settings::page::VACATION => "The automatic reply while you are away.",
+        settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
         settings::page::FOLDERS => "Organise mail with folders and tags.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
         settings::page::CONTACTS => "The contact list, import and export, and your address books.",
         settings::page::FILES => "How files show, and how messages saved as files are named.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
-        settings::page::RETENTION => "Choose how mail is archived, deleted and recovered.",
+        settings::page::RETENTION => "Choose how mail is archived and deleted.",
         settings::page::BACKUP => "Sync settings between devices and back them up.",
         settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
         settings::page::ABOUT => "The version you run, and updates.",
@@ -344,7 +346,9 @@ pub fn tab_icon(id: &str) -> &'static str {
         settings::page::ACCESSIBILITY => i::EYE,
         settings::page::READING | settings::page::MESSAGE_LIST => i::MAIL,
         settings::page::COMPOSING => i::EDIT,
-        settings::page::RULES => i::FILTER,
+        settings::page::FILTERS => i::FILTER,
+        settings::page::VACATION => i::REPLY,
+        settings::page::RECOVERY => i::DELETE,
         settings::page::FOLDERS => i::FOLDER,
         settings::page::FILES => i::FOLDER_OPEN,
         settings::page::CALENDAR => i::CALENDAR,
@@ -1277,6 +1281,8 @@ impl Page {
             return false;
         }
         let id = settings::page_def(page).map_or(page, |d| d.id);
+        // `rules` (Rules & auto-reply) aliases Filters; its out-of-office keys went to Out of office
+        let id = if id == settings::page::FILTERS && key.starts_with("server.vacation.") { settings::page::VACATION } else { id };
         match self.tabs.iter().position(|t| t.id == id) { Some(i) => self.open(i), None => false }
     }
 
@@ -3123,7 +3129,7 @@ mod tests {
         let srv = p.srv.clone().unwrap();
         assert!(!p.has_unsaved());
         // the message's editor: its Done only puts the text into the reply's section
-        assert!(p.open_id(crate::settings::page::RULES));
+        assert!(p.open_id(crate::settings::page::VACATION));
         p.server_ready = true;
         p.load();
         let i = p.rows.iter().position(|r| r.key == "server.vacation.textBody").expect("the message editor");
@@ -3141,7 +3147,7 @@ mod tests {
         assert!(p.open_id(crate::settings::page::GENERAL));
         p.begin_save();
         assert_eq!(p.save_next_draft(), Some(Act::Button("server.vacation.saveMessage".into())));
-        assert_eq!(p.tab_id(), crate::settings::page::RULES);
+        assert_eq!(p.tab_id(), crate::settings::page::VACATION);
         assert!(!p.waits_for_key("server.vacation.saveMessage"));
         assert_eq!(p.save_next_draft(), Some(Act::Button("server.ident.save".into())));
         assert_eq!(p.tab_id(), crate::settings::page::ACCOUNT);
@@ -3149,7 +3155,7 @@ mod tests {
         assert_eq!(p.save_next_draft(), None, "a Save the window could not send is not pressed again");
         // neither Save was sent (the window does that): the first section still unsaved stays shown
         p.end_save();
-        assert_eq!(p.tab_id(), crate::settings::page::RULES, "a section still unsaved keeps its page");
+        assert_eq!(p.tab_id(), crate::settings::page::VACATION, "a section still unsaved keeps its page");
         // both sent (the window presses each Save): a Save from another page ends back there
         assert!(crate::server_settings::button("server.vacation.saveMessage", &srv).is_some());
         assert!(crate::server_settings::button("server.ident.save", &srv).is_some());
@@ -3639,7 +3645,7 @@ mod tests {
         let acc = settings::Account::default();
         let mut p = Page::new(false, acc);
         assert!(p.open_id("vacation"));
-        assert_eq!(p.tab_id(), "rules");
+        assert_eq!(p.tab_id(), "vacation");
         p.srv = Some(Default::default());
         p.rows = vec![SettingRow { kind: "toggle".into(), key: "server.vacation.isEnabled".into(), label: "Automatic reply".into(), ..Default::default() },
             SettingRow { kind: "rule".into(), key: "r1".into(), label: "Rule".into(), ..Default::default() }];
@@ -3663,6 +3669,28 @@ mod tests {
         assert!(page_matches("Filters & out of office", "rules"));
         assert!(page_matches("Filters & out of office", "rule"));
         assert!(!page_matches("Folders", "rules"));
+    }
+
+    #[test]
+    fn lane5_old_rules_and_recover_links_open_the_split_pages() {
+        let mut p = Page::new(false, settings::Account::default());
+        assert!(p.open_id("rules"));
+        assert_eq!(p.tab_id(), settings::page::FILTERS);
+        assert!(p.open_id("rules/server.vacation.isEnabled"));
+        assert_eq!(p.tab_id(), settings::page::VACATION);
+        assert!(p.open_id("recover"));
+        assert_eq!(p.tab_id(), settings::page::RECOVERY);
+        assert!(p.open_id("recover-deleted-items"));
+        assert_eq!(p.tab_id(), settings::page::RECOVERY);
+        // each page reads only its own server part
+        assert_eq!(server_parts(settings::page::FILTERS), ["filters"]);
+        assert_eq!(server_parts(settings::page::VACATION), ["vacation"]);
+        assert_eq!(server_parts(settings::page::RECOVERY), ["recover"]);
+        assert!(server_parts(settings::page::RETENTION).is_empty());
+        // the old page's name still finds both halves
+        p.search("rules & auto-reply");
+        let shown: Vec<String> = p.shown().iter().map(|&i| p.tabs[i].id.clone()).collect();
+        assert!(shown.contains(&settings::page::FILTERS.to_string()) && shown.contains(&settings::page::VACATION.to_string()), "{shown:?}");
     }
 
     #[test]

@@ -493,7 +493,7 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     use settings::page;
     use crate::ui::settings_page::{subtitle, tab_icon};
     let current = [page::ACCOUNT, page::SECURITY, page::GENERAL, page::APPEARANCE, page::NOTIFICATIONS,
-        page::ACCESSIBILITY, page::MESSAGE_LIST, page::PRIVACY, page::READING, page::COMPOSING, page::RETENTION, page::RULES, page::FOLDERS,
+        page::ACCESSIBILITY, page::MESSAGE_LIST, page::PRIVACY, page::READING, page::COMPOSING, page::RETENTION, page::FILTERS, page::VACATION, page::RECOVERY, page::FOLDERS,
         page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::BACKUP, page::TROUBLESHOOTING, page::ABOUT];
     let ids: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
     assert_eq!(ids.len(), current.len());
@@ -504,7 +504,7 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
     }
     // the target ids are not pages yet; the ones that exist as aliases still open their page
     for (future, today) in [(page::DESKTOP, Some(page::GENERAL)), (page::ORGANIZE, Some(page::FOLDERS)),
-        (page::FILTERS, Some(page::RULES)), (page::VACATION, Some(page::RULES)), (page::RECOVERY, None)] {
+        ] {
         assert!(!ids.contains(&future), "{future} is not a page yet");
         assert_eq!(settings::page_def(future).map(|p| p.id), today, "{future}");
     }
@@ -540,8 +540,8 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
 fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     // lane 2 (settings-plan.md §6.2): `privacy` and `backup` changed meaning; the old `sync` and
     // `admin` still open their page, and a keyed `privacy/<key>` link routes by the key
-    for (old, new) in [("message_list", "message_list"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),
-        ("recover", "retention"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("spam", "reading"),
+    for (old, new) in [("message_list", "message_list"), ("vacation", "vacation"), ("filters", "filters"), ("rules", "filters"), ("organize", "folders"),
+        ("recover", "recovery"), ("recovery", "recovery"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "general"), ("spam", "reading"),
         ("security", "security"), ("admin", "security"), ("privacy", "privacy"), ("sync", "backup"), ("backup", "backup"),
         ("about", "about"), ("troubleshooting", "troubleshooting")] {
         assert_eq!(settings::page_def(old).map(|d| d.id), Some(new), "{old}");
@@ -556,7 +556,7 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     p.search("trash retention");
     assert!(shown(&p).contains(&"retention".to_string()));
     p.search("out of office");
-    assert!(shown(&p).contains(&"rules".to_string()));
+    assert!(shown(&p).contains(&"vacation".to_string()));
     p.search("refresh cached data");
     assert_eq!(shown(&p), ["troubleshooting"]);
     p.search("check for updates");

@@ -40,10 +40,12 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again"),
             ("Create masked address", "new masked address website (optional) domain description (optional) refresh"),
         ],
-        settings::page::RULES => &[
-            ("Out of office", "vacation automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
+        settings::page::VACATION => &[
+            ("Out of office", "vacation auto-reply automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
             ("Message", "subject message HTML unsaved message save message discard edits"),
             ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
+        ],
+        settings::page::FILTERS => &[
             ("Filters", "rules new filter add filter edit filter reload retry apply filter to matching messages cancel preview add condition remove condition add action remove action move up move down check inbox delete filter"),
             ("Script", "Sieve active script edit the mail filter script"),
             ("Filter options", "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter"),
@@ -53,7 +55,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Your folders", "new folder create rename delete folder folder subscription counter folder message count folder icon"),
             ("Standard folder roles", "inbox drafts sent trash archive spam junk"),
         ],
-        settings::page::RETENTION => &[("Recover deleted items", "restore recoverable messages deleted mail")],
+        settings::page::RECOVERY => &[("Recover deleted items", "restore recoverable messages deleted mail load more sign in again")],
         settings::page::CALENDAR => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
         settings::page::CONTACTS => &[("Address books", "new address book create address book name default address book set as default delete address book")],
         settings::page::AI => &[
@@ -163,7 +165,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
         super::YOUR_ADDRESSES => Some((settings::page::ACCOUNT, "Your addresses")),
         "externalContentPolicy" => Some((settings::page::PRIVACY, "Remote content")),
         "trustedSenders" | "trustedSendersText" => Some((settings::page::PRIVACY, "Trusted senders")),
-        "recover-deleted-items" => Some((settings::page::RETENTION, "Recover deleted items")),
+        "recover-deleted-items" => Some((settings::page::RECOVERY, "Recover deleted items")),
         _ => None,
     };
     if let Some((page, label)) = fixed { return Some((page, label.into())); }
@@ -173,7 +175,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::RULES) }
+pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::FILTERS | settings::page::VACATION | settings::page::RECOVERY) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
