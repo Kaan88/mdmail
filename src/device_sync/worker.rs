@@ -1583,4 +1583,30 @@ mod real_sync_tests {
             assert!(device.has_key("cb"), "the key follows its connection");
         }
     }
+
+    /// The whole-list baseline is the saved list in its own order (not the id-sorted applied
+    /// one), so a downgraded build sends no whole-list edit, and the carry after an upgrade back
+    /// finds the list unchanged and sends nothing.
+    #[test]
+    fn the_whole_list_baseline_is_the_saved_list_in_its_order() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let mut a = Device::new(&[conn("cb", "B"), conn("ca", "A")]);
+        let mut b = Device::new(&[conn("cd", "D"), conn("cc", "C")]);
+        a.sync(&world);
+        b.sync(&world);
+        a.sync(&world);
+        for device in [&mut a, &mut b] {
+            let saved = device.with(&world, || config::sync_settings().unwrap()["connections"].clone());
+            assert_ne!(saved[0]["id"], "ca", "not in id order");
+            let checkpoint: Checkpoint = serde_json::from_str(device.checkpoint.as_ref().unwrap()).unwrap();
+            assert_eq!(checkpoint.applied[local::CONNECTIONS][""], value_digest(&saved));
+        }
+        // an older build ran here (it keeps only the whole baseline), then this build again
+        b.edit_checkpoint(|checkpoint| { checkpoint.applied.remove(local::CONNECTION_ITEMS); });
+        let before = world.document().items;
+        b.sync(&world);
+        assert_eq!(world.document().items, before, "nothing counts as edited");
+    }
 }
+
