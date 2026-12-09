@@ -876,4 +876,34 @@ mod tests {
         let again = super::parse(&g);
         assert!(!again.external.contains("Vacation auto-reply"));
     }
+
+    /// Scripts written by Bulwark's own generator (tools/bulwark-sieve/generate.mjs, run by the
+    /// Upstream workflow) are read and saved back unchanged. MDMAIL_TEST_BULWARK_DIR is the
+    /// generator's output folder; cases.json marks the differences mdmail is known to have.
+    #[test]
+    #[ignore = "needs scripts from Bulwark's generator in MDMAIL_TEST_BULWARK_DIR"]
+    fn bulwark_generated_scripts_round_trip() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MDMAIL_TEST_BULWARK_DIR").expect("generator output folder"));
+        let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("cases.json")).unwrap()).unwrap();
+        let ext: Vec<String> = serde_json::from_value(cases["extensions"].clone()).unwrap();
+        let (mut failed, mut fixed) = (vec![], vec![]);
+        for case in cases["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            // cases.json comes out of the run of Bulwark's code: a name must stay inside `dir`
+            assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "case name {name:?}");
+            let original = std::fs::read_to_string(dir.join(format!("{name}.sieve"))).unwrap();
+            let parsed = super::parse(&original);
+            let saved = super::generate_meta(&parsed.metadata, &parsed.external, &ext);
+            let same = !parsed.locked && saved.trim_end() == original.trim_end();
+            let known = case["knownFailure"].as_str();
+            match (same, known) {
+                (true, None) => eprintln!("PASS {name}"),
+                (true, Some(_)) => { eprintln!("FIXED {name}: passes now, remove its knownFailure mark"); fixed.push(name.to_string()); }
+                (false, Some(why)) => eprintln!("KNOWN FAILURE {name}: {why}"),
+                (false, None) => { eprintln!("FAIL {name} (locked: {})", parsed.locked); failed.push(name.to_string()); }
+            }
+            if !same { eprintln!("--- Bulwark\n{original}\n--- mdmail\n{saved}\n---"); }
+        }
+        assert!(failed.is_empty() && fixed.is_empty(), "changed by a round trip: {failed:?}; known failures that now pass: {fixed:?}");
+    }
 }

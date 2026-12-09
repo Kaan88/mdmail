@@ -1,0 +1,40 @@
+# Ignored live tests the Upstream workflow runs against tools/stalwart-fixture.sh, in this order,
+# one exact test path per line (cargo test --bin mdmail -- --ignored --exact). They take the
+# fixture's generated passwords from MDMAIL_TEST_ALICE_PASSWORD / MDMAIL_TEST_BOB_PASSWORD.
+# Not listed: recovery_crash_child (started by live_composer_parity), dump_live_replies (a manual
+# dump), and the tests that still sign in with the old fixed fixture passwords
+# (live_calendar_datasafe_restores_alice_and_bob, live_retention, live_cal_editor,
+# live_calendar_large_import_and_following, live_calendar_url_import, live_calhook,
+# live_contact_round_trip); add them here once they read the password variables.
+assistant::tools::extras::tests::live_round2_extras_and_denied_routing
+assistant::tools::extras::tests::live_round3_automatic_requires_approval
+cal_extra::tests::live_calendar_feed_refresh_is_read_only_on_the_second_refresh
+device_sync::remote::live_device_sync_guard_and_push
+files::live_tests::live_files_parity
+files::live_tests::live_large_eml
+reader::live_tests::live_composer_cancelled_schedule
+reader::live_tests::live_composer_merged_cid_and_missing
+reader::live_tests::live_composer_parity
+reader::live_tests::live_composer_recheck
+reader::live_tests::live_contact_merge_preserves_paged_group_references
+reader::live_tests::live_contact_structured_fields_and_split_photo
+reader::live_tests::live_conversation_action_ten_thousand
+reader::live_tests::live_conversation_round_three
+reader::live_tests::live_conversation_rows
+reader::live_tests::live_conversation_search_cap
+reader::live_tests::live_low_review_regressions
+reader::live_tests::live_mailsafe_can_park_and_reopen_an_unconfirmed_send
+reader::live_tests::live_mailsafe_confirmed_deletion_cancel_and_conversation_undo
+reader::live_tests::live_mailsafe_replays_an_interrupted_create_and_fences_the_late_request
+reader::live_tests::live_mailsafe_undo_scopes_draft_save_edit_and_discard_to_the_submission_account
+reader::live_tests::live_outlook_html_cards
+reader::live_tests::live_pim_push
+reader::live_tests::live_reader_parity
+reader::live_tests::live_shared_conversation_rights
+reader::live_tests::live_shared_mailbox
+# settings_live_review leaves its handmade-review script active; the vacation re-check expects the
+# fresh account's own script, so it runs first.
+settings_live_tests::settings_live_vacation_recheck
+settings_live_tests::settings_live_review
+settings_sync::tests::live_inbox_metadata_object_parts_round_trip
+ui::window::reader_actions::row_source_tests::live_cross_account_writes
