@@ -280,7 +280,13 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
 /// Without the keystore (the demo, the automation) the rows kept in it are not shown: the admin
 /// key and its heading on Security.
 pub fn without_store_rows(mut rows: Vec<SettingRow>, store: bool) -> Vec<SettingRow> {
-    if !store { rows.retain(|r| r.key != "admin.key" && !(r.kind == "section" && r.label == "Stalwart admin")); }
+    if !store {
+        // the heading stays, with the reason: there is no key to enter and no Admin tab
+        rows.retain(|r| r.key != "admin.key");
+        for r in rows.iter_mut().filter(|r| r.kind == "section" && r.label == "Stalwart admin") {
+            r.desc = "Admin needs the system keychain to keep an admin key. It is not available here (the demo or an automated run), so there is no Admin tab.".into();
+        }
+    }
     rows
 }
 

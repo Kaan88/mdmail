@@ -676,9 +676,8 @@ impl Shell {
                 guests.push((if owner { format!("{name} (organiser)") } else if you { format!("{name} (you)") } else { name }, label.to_string(), tone));
             }
         }
-        let waiting_me = master["participants"].as_object().is_some_and(|ps| ps.values().any(|p| {
-            me.iter().any(|m| m.eq_ignore_ascii_case(&calendar::participant_email(p))) && p["participationStatus"].as_str().unwrap_or("needs-action") == "needs-action"
-        }));
+        // an organiser does not answer their own event
+        let waiting_me = calendar::participation_in(master, &me).is_some_and(|(_, st)| st == "needs-action");
         let guests_note = if waiting_me { "You have not answered this invitation. Answering from mdmail is not available yet: reply to the organiser by email.".to_string() } else { String::new() };
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
         let repeat = recurrence::rules(&master).first().map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();

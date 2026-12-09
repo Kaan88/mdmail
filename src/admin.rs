@@ -40,12 +40,42 @@ pub fn bind_session(c: Option<&crate::jmap::Client>) {
 /// The key kept for this server and account, if any. An older bare key (no session with it) is
 /// dropped: nobody knows which server it was entered for, so it is asked for again.
 pub fn key_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, account: &str) -> Option<String> {
-    let text = b.read_checked(&crate::secrets::target(profile, SECRET)).ok().flatten()?;
+    match key_status_in(b, profile, base, account) { KeyStatus::Present(k) => Some(k), _ => None }
+}
+
+/// What the keystore holds for a session's server and account.
+#[derive(Debug, PartialEq)]
+pub enum KeyStatus {
+    Present(String),
+    /// Nothing is stored (never entered, removed, or this is another computer: the key is not synced).
+    Absent,
+    /// A key is stored, but for a different server or account than this session's.
+    OtherServer,
+}
+
+pub fn key_status_in(b: &dyn crate::secrets::Backend, profile: &str, base: &str, account: &str) -> KeyStatus {
+    let Some(text) = b.read_checked(&crate::secrets::target(profile, SECRET)).ok().flatten() else { return KeyStatus::Absent };
     let Some(v) = serde_json::from_str::<Value>(&text).ok().filter(|v| v["key"].is_string()) else {
         b.remove(&crate::secrets::target(profile, SECRET));
-        return None;
+        return KeyStatus::Absent;
     };
-    (v["base"] == base && v["account"] == account).then(|| v["key"].as_str().unwrap_or("").to_string()).filter(|k| !k.is_empty())
+    if v["base"] != base || v["account"] != account { return KeyStatus::OtherServer; }
+    match v["key"].as_str().unwrap_or("") { "" => KeyStatus::Absent, k => KeyStatus::Present(k.to_string()) }
+}
+
+/// The key state of the signed-in session (Absent when signed out).
+pub fn status() -> KeyStatus {
+    let Some((base, account, login)) = session() else { return KeyStatus::Absent };
+    scoped_profile(&login).map(|scope| key_status_in(crate::secrets::store(), &scope, &base, &account)).unwrap_or(KeyStatus::Absent)
+}
+
+/// Why Admin is missing from the rail, for the Settings "Stalwart admin" section ("" with a key).
+pub fn hidden_note(status: &KeyStatus) -> &'static str {
+    match status {
+        KeyStatus::Present(_) => "",
+        KeyStatus::OtherServer => " Admin is hidden: the key stored here was entered for a different server or account. Enter the key for this one to replace it.",
+        KeyStatus::Absent => " Admin is hidden until a key is entered. The key stays on this computer and is not synced: enter it again on each computer.",
+    }
 }
 
 /// Keep `k` for this server and account (empty: remove it).
@@ -589,6 +619,17 @@ mod tests {
         set_key_in(&b, "default", "adm-2", base, acct);
         set_key_in(&b, "default", "", base, acct);
         assert_eq!(crate::secrets::load(&b, "default", SECRET), None);
+    }
+
+    #[test]
+    fn the_key_state_tells_a_missing_key_from_one_for_another_server() {
+        let b = crate::secrets::testkit::Fake::default();
+        let (base, acct) = ("https://mail.example.test", "https://mail.example.test\nann@example.test\na");
+        assert_eq!(key_status_in(&b, "default", base, acct), KeyStatus::Absent);
+        set_key_in(&b, "default", "adm-1", base, acct);
+        assert_eq!(key_status_in(&b, "default", base, acct), KeyStatus::Present("adm-1".into()));
+        assert_eq!(key_status_in(&b, "default", "https://other.example.test", acct), KeyStatus::OtherServer);
+        assert!(hidden_note(&KeyStatus::OtherServer).contains("different server") && hidden_note(&KeyStatus::Absent).contains("not synced"));
     }
 
     #[test]

@@ -69,7 +69,7 @@ pub fn parse(script: &str) -> Parsed {
         // parseScript filters "# Rule:" / "# Vacation auto-reply" only after its metadata)
         let metadata = json!({"version": 1, "rules": []});
         let (cleaned, region) = extract_server_rules(script);
-        let external = with_server_region(&region, external_blocks(cleaned.trim(), &metadata, false));
+        let external = with_server_region(&region, external_blocks(cleaned.trim(), &metadata, false, !region.is_empty()));
         return Parsed { metadata, external, locked: false, include_name: None, audience_idle: false };
     };
     let e = script[b..].find(END).map(|i| b + i).unwrap_or(script.len());
@@ -79,7 +79,7 @@ pub fn parse(script: &str) -> Parsed {
     let locked = parsed.as_ref().is_none_or(|m| !metadata_ok(m));
     let metadata = parsed.unwrap_or(json!({"version": 1, "rules": []}));
     let (rest_clean, region) = extract_server_rules(rest);
-    let external = with_server_region(&region, external_blocks(&rest_clean, &metadata, true));
+    let external = with_server_region(&region, external_blocks(&rest_clean, &metadata, true, !region.is_empty()));
     let (include_name, audience_idle) = if metadata["includeVacation"] == true {
         vacation_include_of(&rest_clean, metadata.get("vacationAudience").is_some())
     } else { (None, false) };
@@ -116,7 +116,7 @@ fn vacation_include_of(rest: &str, has_audience: bool) -> (Option<String>, bool)
 /// "# Vacation auto-reply", the vacation forwarding block while it is on) and its External
 /// header are dropped, and "include" is kept only when an external block uses it. A script
 /// without metadata is nobody's output but its author's: all of it is kept.
-fn external_blocks(rest: &str, meta: &Value, after_meta: bool) -> String {
+fn external_blocks(rest: &str, meta: &Value, after_meta: bool, has_region: bool) -> String {
     let rest: String = if after_meta { rest.lines().filter(|l| l.trim() != EXTERNAL).collect::<Vec<_>>().join("\n") } else { rest.to_string() };
     let names: Vec<String> = meta["rules"].as_array().map(|a| a.iter().map(|r| collapse_ws(r["name"].as_str().unwrap_or("")).trim().to_string()).collect()).unwrap_or_default();
     let forward_on = meta["vacationForward"]["enabled"] == true;
@@ -142,7 +142,8 @@ fn external_blocks(rest: &str, meta: &Value, after_meta: bool) -> String {
     }
     if after_meta && !kept.iter().any(|k| has_word(k, "include")) { requires.retain(|r| r != "include"); }
     let mut out = String::new();
-    if !requires.is_empty() && !kept.is_empty() {
+    // the host's region has no require of its own: its tokens stay even with no block left
+    if !requires.is_empty() && (!kept.is_empty() || has_region) {
         out.push_str(&format!("require [{}];\n", requires.iter().map(|r| format!("\"{r}\"")).collect::<Vec<_>>().join(", ")));
     }
     out.push_str(&kept.join("\n\n"));
@@ -1153,6 +1154,15 @@ mod tests {
             if !same { eprintln!("--- Bulwark\n{original}\n--- mdmail\n{saved}\n---"); }
         }
         assert!(failed.is_empty() && fixed.is_empty(), "changed by a round trip: {failed:?}; known failures that now pass: {fixed:?}");
+    }
+
+    #[test]
+    fn require_tokens_of_the_region_stay_when_no_block_is_left() {
+        let script = "/* @metadata:begin\n{\"version\":1,\"rules\":[]}\n@metadata:end */\nrequire [\"fileinto\", \"include\"];\n# --- Server rules (managed outside Bulwark) ---\ninclude :personal :optional \"host-rules\";\n# --- End of server rules ---\n";
+        let p = super::parse(script);
+        assert!(p.external.contains("require [\"fileinto\"];"), "{}", p.external);
+        let g = super::generate_meta(&p.metadata, &p.external, &[]);
+        assert!(g.contains("require [\"fileinto\", \"include\"];"), "{g}");
     }
 
     #[test]
