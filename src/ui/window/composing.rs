@@ -287,12 +287,18 @@ impl Shell {
         };
         self.compose_answer_in(cx, action, row, message, false);
         if self.composer.is_none() { return Err("Could not open the reply.".into()); }
+        self.put_assistant_text(text);
+        cx.request_redraw_all();
+        Ok(())
+    }
+
+    /// The assistant's text above the opened reply's quote. The body shows the document again:
+    /// a formatting body holds its own copy, which the next sync would otherwise write back.
+    fn put_assistant_text(&mut self, text: &str) {
         let mut doc = crate::rte::model::Doc::from_text(text);
         doc.blocks.extend(crate::rte::doc().blocks);
         crate::rte::set_doc(doc);
-        if let Some(c) = self.composer.as_mut() { c.body_dirty = true; }
-        cx.request_redraw_all();
-        Ok(())
+        if let Some(c) = self.composer.as_mut() { c.reload_body(); c.body_dirty = true; }
     }
 
     /// A new message with the open message attached as .eml. `source`: the message's own client
@@ -1547,6 +1553,12 @@ impl Shell {
                         self.ghost_refresh();
                     }
                     Some(composer::BodyMenuAction::Writing(entry)) => self.open_writing(cx, entry, false),
+                    Some(composer::BodyMenuAction::Quote(action)) => {
+                        if c.quote_action(action) {
+                            c.discard_armed = None;
+                            self.ghost_refresh();
+                        }
+                    }
                     None => {}
                 }
                 cx.request_redraw_all();
@@ -2961,6 +2973,28 @@ mod tests {
         assert_eq!(k.from_index, idx);
         assert!(k.from_note.as_deref().is_some_and(|n| n.contains("robin@work.example")));
         compose::clear_identities();
+    }
+
+    #[test]
+    fn an_assistant_reply_draft_keeps_its_text_in_the_formatting_body() {
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", serde_json::json!(false));
+        compose::reset();
+        let m = serde_json::json!({"id": "m1", "subject": "Plans", "from": [{"name": "Ada", "email": "ada@example.org"}],
+            "to": [{"email": "me@example.com"}], "receivedAt": "2026-03-02T09:00:00Z", "messageId": ["a@x"],
+            "htmlBody": [{"partId": "1"}], "bodyValues": {"1": {"value": "<p>Lunch?</p>"}}});
+        let o = compose::start(compose::ComposeKind::Reply, Some(&m), "me@example.com", &["me@example.com".to_string()]);
+        let mut sh = Shell::new(true);
+        sh.composer = Some(Composer::new("Reply", "m1", &o));
+        assert!(sh.composer.as_ref().unwrap().rich_body_active());
+        sh.put_assistant_text("Yes, one works.");
+        let c = sh.composer.as_mut().unwrap();
+        c.sync_body();
+        let out = compose::outgoing(&c.form());
+        assert!(out.text.starts_with("Yes, one works.
+"), "{}", out.text);
+        assert_eq!(out.html.unwrap().matches("Lunch?").count(), 1);
     }
 
     #[test]

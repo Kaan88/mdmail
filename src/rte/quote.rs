@@ -113,7 +113,7 @@ fn prefixed_reply_line(line: &str) -> String {
 }
 
 /// Both the rich preview and the plain MIME alternative keep the last line.
-pub(super) fn reply_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+pub(crate) fn reply_lines(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split('\n').map(prefixed_reply_line)
 }
 
@@ -203,25 +203,6 @@ fn quote_blocks(blocks: &[Block]) -> Option<(usize, usize)> {
 /// composer edits the blocks before it and keeps this part as it is.
 pub(crate) fn island_start(doc: &Doc) -> Option<usize> {
     quote_blocks(&doc.blocks).map(|(lead, _)| lead)
-}
-
-/// What the rich composer shows under its text for `island` (the lead, the quote, anything after
-/// it), as the plain composer shows it: the open quote as `> ` lines after a blank line; a folded
-/// one as a blank line for the pill. Text after the quote (a signature below it) follows.
-pub(crate) fn island_text(island: &[Block]) -> String {
-    let Some((ls, qi)) = quote_blocks(island) else { return blocks_text(island); };
-    let Kind::Quoted { html: qhtml, text: qtext, open, cite } = island[qi].kind.clone() else { unreachable!() };
-    let origin = Origin { lead: island[ls..qi].iter().map(|b| clean(&b.text())).collect(), html: qhtml, text: clean(&qtext), cite };
-    let mut tail = &island[qi + 1..];
-    while tail.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) { tail = &tail[..tail.len() - 1]; }
-    let tail_text = if tail.is_empty() { String::new() } else { format!("
-{}", blocks_text(tail)) };
-    if open || !cite {
-        let section = expected(&origin);
-        format!("{}{tail_text}", &section[1..])
-    } else {
-        tail_text
-    }
 }
 
 pub(crate) fn unformatted_reply_prefix(doc: &Doc) -> Option<usize> {

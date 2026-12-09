@@ -1506,7 +1506,7 @@ mod composer_tests {
 
     #[test]
     fn a_reply_written_under_the_quote() {
-        crate::ui::composer::quotes_on_text_area();
+        let _text_area = crate::ui::composer::quotes_on_text_area();
         use crate::rte::model::{Block, Doc, Kind as BKind};
         let mut d = Doc { blocks: vec![Block::para(""), Block::para("On Mon 2 Mar 2026, 09:00, Anna <anna@example.com> wrote:"),
             Block::new(BKind::Quoted { html: "<p>Lunch at one?</p>".into(), text: "Lunch at one?".into(), open: true, cite: true })] };

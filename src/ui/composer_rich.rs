@@ -157,14 +157,10 @@ impl SelectionUnit {
     }
 }
 
+const QUOTE_INSET: f32 = 12.0;
+
 pub(super) struct RichBody {
     pub(super) editor: Editor,
-    /// A reply's or forward's original (its lead, the quote, what follows it): kept as it is,
-    /// drawn under the editable text and sent after it.
-    island: Vec<crate::rte::model::Block>,
-    footer: String,
-    footer_stamp: u64,
-    footer_h: f32,
     projected: Projection,
     layouts: RichLayouts,
     ime: ime::Composer,
@@ -185,76 +181,57 @@ impl RichBody {
     // The current stable composer handles atomic images, reply/forward islands, and signature
     // boundaries. Enable this surface only where every displayed block has direct RTE offsets.
     pub(super) fn supported(doc: &Doc) -> bool {
-        match crate::rte::quote::island_start(doc) {
-            // the original stays a block of its own; the text above it and after it is text
-            Some(at) => at > 0 && {
-                let (head, island) = doc.blocks.split_at(at);
-                crate::rte::model::rich_surface_supported(&Doc { blocks: head.to_vec() })
-                    && island.iter().filter(|b| !matches!(b.kind, Kind::Quoted { .. })).all(|b| {
-                        crate::rte::model::rich_surface_supported(&Doc { blocks: vec![b.clone()] })
-                    })
-                    && island.iter().filter(|b| matches!(b.kind, Kind::Quoted { .. })).count() == 1
-            },
-            None => crate::rte::model::rich_surface_supported(doc),
-        }
+        // a reply's or forward's original is one atomic block of the document: drawn as its
+        // text in quote ink, removed whole by Backspace or a selection, kept verbatim otherwise
+        let quotes = doc.blocks.iter().filter(|b| matches!(b.kind, Kind::Quoted { .. })).count();
+        if quotes == 0 { return crate::rte::model::rich_surface_supported(doc); }
+        quotes == 1 && doc.blocks.iter().filter(|b| !matches!(b.kind, Kind::Quoted { .. })).all(|b| {
+            crate::rte::model::rich_surface_supported(&Doc { blocks: vec![b.clone()] })
+        })
     }
 
-    pub(super) fn new(mut doc: Doc) -> Self {
-        let island = match crate::rte::quote::island_start(&doc) {
-            Some(at) if at > 0 => doc.blocks.split_off(at),
-            _ => Vec::new(),
-        };
-        let mut body = Self::editable(doc);
-        body.set_island(island);
-        body
+    pub(super) fn new(doc: Doc) -> Self {
+        Self::editable(doc)
     }
 
-    /// The same original under new text (the body's text was replaced).
-    pub(super) fn with_island(doc: Doc, island: Vec<crate::rte::model::Block>) -> Self {
-        let mut body = Self::editable(doc);
-        body.set_island(island);
-        body
+    /// The whole document.
+    pub(super) fn full_doc(&self) -> Doc { self.editor.doc.clone() }
+
+    fn quote_index(&self) -> Option<usize> {
+        self.editor.doc.blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }))
     }
 
-    pub(super) fn island(&self) -> &[crate::rte::model::Block] { &self.island }
-
-    /// The whole document: the edited text, then the original as it is.
-    pub(super) fn full_doc(&self) -> Doc {
-        if self.island.is_empty() { return self.editor.doc.clone(); }
-        let mut blocks = self.editor.doc.blocks.clone();
-        blocks.extend(self.island.iter().cloned());
-        Doc { blocks }
-    }
-
-    /// Fold or open the quote under the text. True when it changed.
-    pub(super) fn set_quote_open(&mut self, want: bool) -> bool {
-        let Some(open) = self.island.iter_mut().find_map(|b| match &mut b.kind {
-            Kind::Quoted { open, cite: true, .. } => Some(open),
+    /// The quote: whether it is open, whether it is a reply's (foldable).
+    pub(super) fn quote_state(&self) -> Option<(bool, bool)> {
+        self.quote_index().and_then(|i| match &self.editor.doc.blocks[i].kind {
+            Kind::Quoted { open, cite, .. } => Some((*open || !*cite, *cite)),
             _ => None,
-        }) else { return false; };
+        })
+    }
+
+    /// The quote's place in `text()`: from the line break before its lead to its end.
+    pub(super) fn quote_span(&self) -> Option<(usize, usize)> {
+        let q = self.quote_index()?;
+        let lead = crate::rte::quote::island_start(&self.editor.doc).unwrap_or(q);
+        Some((self.projected.starts[lead].saturating_sub(1), self.projected.range(q).end))
+    }
+
+    /// Fold or open the quote. Not an edit of the text: not an undo step.
+    pub(super) fn set_quote_open(&mut self, want: bool) -> bool {
+        let Some(q) = self.quote_index() else { return false; };
+        let Kind::Quoted { open, cite: true, .. } = &mut self.editor.doc.blocks[q].kind else { return false; };
         if *open == want { return false; }
         *open = want;
-        let island = std::mem::take(&mut self.island);
-        self.set_island(island);
+        self.changed();
+        self.heights.iter_mut().take(q + 1).for_each(|h| *h = None);
         true
     }
 
-    fn set_island(&mut self, island: Vec<crate::rte::model::Block>) {
-        const SHOWN: usize = 256 * 1024;
-        let mut footer = if island.is_empty() { String::new() } else { crate::rte::quote::island_text(&island) };
-        if footer.len() > SHOWN {
-            let mut at = SHOWN;
-            while !footer.is_char_boundary(at) { at -= 1; }
-            footer.truncate(at);
-            footer.push_str("
-…");
-        }
-        let mut hash = DefaultHasher::new();
-        footer.hash(&mut hash);
-        self.footer_stamp = hash.finish();
-        self.footer = footer;
-        self.footer_h = 0.0;
-        self.island = island;
+    /// "Remove quoted text": the lead and the quote go, as one undo step.
+    pub(super) fn remove_quote(&mut self) -> bool {
+        let Some(q) = self.quote_index() else { return false; };
+        let lead = crate::rte::quote::island_start(&self.editor.doc).unwrap_or(q);
+        self.apply_format(|e| e.edit_text(Sel { anchor: Pos::new(lead, 0), focus: Pos::new(q + 1, 0) }, "", EditKind::Other))
     }
 
     fn editable(doc: Doc) -> Self {
@@ -263,10 +240,6 @@ impl RichBody {
         Self {
             heights: vec![None; projected.starts.len()],
             editor,
-            island: Vec::new(),
-            footer: String::new(),
-            footer_stamp: 0,
-            footer_h: 0.0,
             projected,
             layouts: RichLayouts::new(),
             ime: ime::Composer::new(),
@@ -497,7 +470,47 @@ impl RichBody {
         (layout, range)
     }
 
+    /// The quote's own text, drawn in its row: the open quote as `> ` lines (a forward's as
+    /// it is), the folded one as an empty line for the pill. The row itself has no text, so
+    /// the caret and edits treat the quote as one block.
+    fn quote_layout(&mut self, gfx: &mut Gfx, style: Style, index: usize, ink: Rgb) -> Option<Rc<RichBlock>> {
+        const SHOWN: usize = 256 * 1024;
+        let Kind::Quoted { text, open, cite, .. } = &self.editor.doc.blocks[index].kind else { return None; };
+        let mut shown = if *cite && *open {
+            crate::rte::quote::reply_lines(&clean(text)).collect::<Vec<_>>().join("\n")
+        } else if *cite { String::new() } else { clean(text) };
+        if shown.len() > SHOWN {
+            let mut at = SHOWN;
+            while !shown.is_char_boundary(at) { at -= 1; }
+            shown.truncate(at);
+            shown.push_str("\n…");
+        }
+        let base = BlockStyle::new(style.area.size, ink, style.link).line_height(super::composer::BODY_LINE);
+        let width = (style.area.rect.w - 8.0 - QUOTE_INSET).max(1.0);
+        let mut stamp = DefaultHasher::new();
+        (self.projected.revisions[index], ink).hash(&mut stamp);
+        let text = BlockText::new(&shown, base);
+        Some(self.layouts.layout(gfx, (1 << 40) + index as u64, stamp.finish(), width, style.area.scale, &text))
+    }
+
+    fn row_height(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> f32 {
+        if self.hidden(index) { return 0.0; }
+        let ink = style.colors.placeholder;
+        match self.quote_layout(gfx, style, index, ink) {
+            Some(quote) => quote.height(),
+            None => self.layout_row(gfx, style, index).0.height(),
+        }
+    }
+
+    /// A folded reply hides its attribution line with the quote (Bulwark folds both).
+    fn hidden(&self, i: usize) -> bool {
+        let Some(q) = self.quote_index() else { return false; };
+        let lead = crate::rte::quote::island_start(&self.editor.doc).unwrap_or(q);
+        (lead..q).contains(&i) && matches!(self.editor.doc.blocks[q].kind, Kind::Quoted { open: false, cite: true, .. })
+    }
+
     fn height(&self, style: Style, i: usize) -> f32 {
+        if self.hidden(i) { return 0.0; }
         self.heights[i].unwrap_or_else(|| {
             let text = &self.projected.text[self.projected.range(i)];
             let size = self.row_size(style, i);
@@ -529,21 +542,7 @@ impl RichBody {
     }
 
     fn content_height(&self) -> f32 {
-        self.text_height() + self.footer_h
-    }
-
-    fn text_height(&self) -> f32 {
         self.tops.last().copied().unwrap_or_default()
-    }
-
-    fn footer_layout(&mut self, gfx: &mut Gfx, style: Style, ink: Rgb) -> Option<Rc<RichBlock>> {
-        if self.footer.is_empty() { return None; }
-        let base = BlockStyle::new(style.area.size, ink, style.link).line_height(super::composer::BODY_LINE);
-        let width = (style.area.rect.w - 8.0).max(1.0);
-        let text = BlockText::new(&self.footer, base);
-        let mut stamp = DefaultHasher::new();
-        (self.footer_stamp, ink).hash(&mut stamp);
-        Some(self.layouts.layout(gfx, u64::MAX, stamp.finish(), width, style.area.scale, &text))
     }
 
     fn scroll_to(&mut self, y: f32, area: Rect) {
@@ -582,7 +581,7 @@ impl RichBody {
         let (index, caret) = self.caret();
         let caret_layout = self.layout_row(gfx, style, index).0;
         if composition.is_none() {
-            self.heights[index] = Some(caret_layout.height());
+            self.heights[index] = Some(self.row_height(gfx, style, index));
         }
         self.update_tops(style, composition);
         let line = caret_layout.caret_line_box(caret);
@@ -601,14 +600,13 @@ impl RichBody {
                 Some((start, _, h)) if i == start => y += h,
                 Some((start, end, _)) if i > start && i <= end => {}
                 _ => {
-                    let h = self.layout_row(gfx, style, i).0.height();
+                    let h = self.row_height(gfx, style, i);
                     self.heights[i] = Some(h);
                     y += h;
                 }
             }
         }
         self.update_tops(style, composition);
-        self.footer_h = self.footer_layout(gfx, style, style.colors.text).map_or(0.0, |l| l.height());
         if reveal {
             self.reveal_line(index, line, area);
         }
@@ -697,18 +695,26 @@ impl RichBody {
                     view.w,
                 );
             }
+            if let Some(quote) = self.quote_layout(p.gfx, style, i, palette.muted) {
+                let all = self.editor.sel.start() <= Pos::new(i, 0) && self.editor.sel.end() >= Pos::new(i + 1, 0);
+                if all && !self.editor.sel.is_collapsed() {
+                    p.fill(Rect::new(view.x, y, view.w - 8.0, quote.height()), palette.hover);
+                }
+                if quote.text_len() > 0 {
+                    p.fill(Rect::new(view.x + 2.0, y, 2.0, quote.height()), palette.line);
+                    block::draw(p, &quote, view.x + QUOTE_INSET, y, &colors, &[], None);
+                }
+            }
             block::draw(p, &layout, x, y, &colors, selected, (focused && i == index).then_some((caret, on)));
             rows.push(Row { range, x, y, layout });
         }
-        let text_end = view.y + self.text_height() - self.scroll;
-        let mut pill_y = text_end;
-        if let Some(footer) = self.footer_layout(p.gfx, style, style.colors.text) {
-            if text_end < view.bottom() && text_end + footer.height() > view.y {
-                block::draw(p, &footer, view.x, text_end, &colors, &[], None);
+        let pill_y = match self.quote_index() {
+            Some(q) => {
+                let top = view.y + self.tops[q] - self.scroll;
+                if matches!(self.editor.doc.blocks[q].kind, Kind::Quoted { open: false, .. }) { top } else { view.y + self.tops[q + 1] - self.scroll }
             }
-            let folded = self.island.iter().any(|b| matches!(b.kind, Kind::Quoted { open: false, cite: true, .. }));
-            if !folded { pill_y = text_end + footer.height(); }
-        }
+            None => view.y + self.content_height() - self.scroll,
+        };
         if let Some((track, thumb)) = self.bars(view) {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
         }
@@ -742,7 +748,7 @@ impl RichBody {
     }
 
     fn move_to(&mut self, index: usize, at: Caret, extend: bool, goal: Option<f32>) {
-        let pos = Pos::new(index, at.offset);
+        let pos = Pos::new(index, at.offset.min(self.editor.doc.blocks[index].len()));
         let anchor = if extend { self.editor.sel.anchor } else { pos };
         self.editor.select(anchor, pos);
         self.editor.goal_x = goal;
