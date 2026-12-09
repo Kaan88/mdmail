@@ -1257,6 +1257,8 @@ impl Shell {
     /// The list, the search and the reader go back to empty (another account, a sign-out).
     fn clear_mail_view(&mut self) {
         crate::smart_compose::forget_session();
+        self.sx.stale();
+        self.sx.panel = None;
         self.conn.reset();
         app::LINK_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         self.ai.reset();
@@ -1580,7 +1582,7 @@ impl Shell {
         self.admin_recheck();
         // a key kept for another server or account hides Admin: say so once per session
         if matches!(self.session, Session::Live { .. }) && !self.admin.key && crate::admin::status() == crate::admin::KeyStatus::OtherServer {
-            self.status = "Admin is hidden: the Stalwart admin key stored here was entered for a different server or account. Enter the key for this one in Settings > Security > Stalwart admin.".as_info();
+            self.status = format!("Admin is hidden: the Stalwart admin key stored here was entered for a different server or account. Enter the key for this one in {}.", crate::settings::admin_key_place()).as_info();
         }
         self.storage = None;
         self.storage_at = None;

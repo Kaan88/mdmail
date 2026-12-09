@@ -707,7 +707,7 @@ fn fetch(a: &Admin, names: &[&str], from: i64, to: i64) -> Result<Vec<Sample>, S
 /// status says why. Blocking: call off the UI thread.
 pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) -> (Vec<DashRow>, String) {
     let res = (|| -> Result<Data, String> {
-        let a = Admin::new(c).ok_or("Add a Stalwart admin API key in Settings → Security → Stalwart admin.")?;
+        let a = Admin::new(c).ok_or_else(|| format!("Add a Stalwart admin API key in {}.", crate::settings::admin_key_place()))?;
         let to = chrono::Utc::now().timestamp();
         let (span, buckets) = match range { 0 => (3600, 60), 2 => (7 * 86400, 56), 3 => (30 * 86400, 60), _ => (86400, 48) };
         let from = to - span;

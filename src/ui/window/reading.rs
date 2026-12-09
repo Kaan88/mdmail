@@ -861,6 +861,8 @@ impl Shell {
             ("source", "copy") => { self.status = if crate::platform::copy_text(&crate::reader::source_text()) { "Source copied.".into() } else { "Could not copy source.".as_error() }; }
             ("source", "save") => self.save_eml(cx),
             ("source", "close") => { self.close_reader_source(cx); }
+            ("sender", "details") => crate::reader::toggle_sender_checks(true),
+            ("sender", "hide") => crate::reader::toggle_sender_checks(false),
             ("trunc", "full") => self.load_full(cx, &id),
             ("scheduled", a) => { let a = a.to_string(); self.scheduled_action(cx, &a); }
             _ => self.status = format!("{label}: not available here.").as_warning(),
