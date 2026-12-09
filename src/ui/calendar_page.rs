@@ -1022,7 +1022,7 @@ impl Page {
     }
 
     /// Whether a dialog (the editor or a question) has the keyboard and the pointer.
-    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() }
+    pub fn modal(&self) -> bool { self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.task_panel.as_ref().is_some_and(|t| t.repeat_dialog_open()) }
 
     /// Something of the page's own is open over it and has the keyboard: the editor (and its
     /// pickers and suggestions), a question, the head's More menu, the task panel's dropdown or
@@ -1466,7 +1466,9 @@ impl Page {
                 Act::Select(id)
             }
             Some(Hit::TaskRow(id)) => { let next = if self.task_sel.as_deref() == Some(id.as_str()) { None } else { Some(id) }; self.select_task(next) }
-            Some(Hit::TaskBox(_)) | Some(Hit::TaskTick(_)) | Some(Hit::TaskAdd) | Some(Hit::RsvpNote) => Act::Redraw,
+            // a task's box on the grid selects its task too (the tick is on release)
+            Some(Hit::TaskTick(id)) => { self.sel = Some(id.clone()); Act::Select(id) }
+            Some(Hit::TaskBox(_)) | Some(Hit::TaskAdd) | Some(Hit::RsvpNote) => Act::Redraw,
             Some(Hit::Slot(t)) if clicks >= 2 => { self.pressed = None; self.new_at(t) }
             Some(Hit::Cell(d)) if clicks >= 2 => { self.pressed = None; let t = d.and_hms_opt(9, 0, 0).unwrap(); self.new_at(t) }
             Some(Hit::Slot(_)) | Some(Hit::Cell(_)) => { self.sel = None; Act::Select(String::new()) }
@@ -3114,7 +3116,7 @@ impl Page {
         self.ctx_for = None;
         let target = match (forced, on_card) { (Some(h), _) => Some(h), (None, Some(id)) => Some(Hit::Event(id)), (None, None) => self.hit(x, y) };
         let (items, act): (Vec<MarkedItem<CtxAct>>, Act) = match target {
-            Some(Hit::Event(id)) | Some(Hit::Row(id)) => {
+            Some(Hit::Event(id)) | Some(Hit::Row(id)) | Some(Hit::TaskTick(id)) => {
                 self.ctx_for = Some(id.clone());
                 (self.event_menu(&id), Act::Redraw)
             }

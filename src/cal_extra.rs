@@ -610,7 +610,8 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
     }
     if new.list != old.list && !new.list.is_empty() { b.insert("calendarIds".into(), json!({ new.list.clone(): true })); }
     // a custom rule made or changed in the dialog (Bulwark task-modal: recurrenceRules = [customRule])
-    if let (5, Some(r)) = (new.repeat, new.rule.as_ref()) {
+    // (a series repeats from its due date or start: without either nothing is written, Bulwark task-modal)
+    if let (5, Some(r), false) = (new.repeat, new.rule.as_ref(), new.due_date.trim().is_empty() && old.start.is_empty()) {
         if old.repeat != 5 || old.rule.as_ref() != Some(r) { b.insert("recurrenceRules".into(), json!([r.to_json()])); }
     }
     // Never takes the occurrences' changes off with the rule

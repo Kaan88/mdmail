@@ -519,7 +519,9 @@ fn task_days(e: &Value, f: NaiveDateTime, t: NaiveDateTime) -> Vec<(Option<Strin
         let Some(due) = e["due"].as_str().and_then(parse_local) else { return vec![] };
         return in_view(due).map(|day| (None, day, finished(e), master_title)).into_iter().collect();
     }
-    let due = e["due"].as_str().and_then(parse_local);
+    // a series without a due date is not on the grid (Bulwark)
+    let Some(due) = e["due"].as_str().and_then(parse_local) else { return vec![] };
+    let due = Some(due);
     let start = e["start"].as_str().and_then(parse_local);
     let lead = match (start, due) { (Some(s), Some(d)) => (d - s).max(Duration::zero()), _ => Duration::zero() };
     // the window on the task's own clock, a day wider, and back by the time a start leads its due

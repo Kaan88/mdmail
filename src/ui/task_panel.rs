@@ -217,6 +217,7 @@ impl TaskPanel {
     /// Opens the custom repeat dialog on the task's rule, repeating from its due date (its start,
     /// or today, without one), as Bulwark's task modal does.
     pub fn open_custom_repeat(&mut self) {
+        if self.locked { return; }
         let due = self.due.date().map(naive).map(|d| d.and_time(self.due.time().and_then(|t| chrono::NaiveTime::from_hms_opt(t.hour() as u32, t.minute() as u32, 0)).unwrap_or_default()));
         let start = due.or_else(|| crate::recurrence::parse_local(&self.base.start)).unwrap_or_else(|| self.today.and_hms_opt(9, 0, 0).unwrap());
         self.cust = Some(Box::new(RepeatDialog::new(self.rule.as_ref().filter(|_| self.repeat == 5), start, self.first_weekday)));
@@ -397,7 +398,9 @@ impl TaskPanel {
             DropKind::List => (self.lists.iter().map(|l| (l.1.clone(), Some(l.2))).collect(), self.lists.iter().position(|l| l.0 == self.list).unwrap_or(0)),
             DropKind::Repeat => {
                 let mut items: Vec<_> = REPEATS.iter().map(|s| (s.to_string(), None)).collect();
-                items.push((if self.repeat == 5 { format!("Custom: {}", self.repeat_text) } else { "Custom\u{2026}".into() }, None));
+                // a series repeats from its due date or start: without either, no custom rule (Bulwark task-modal)
+                if self.repeat == 5 { items.push((format!("Custom: {}", self.repeat_text), None)); }
+                else if self.can_repeat_custom() { items.push(("Custom\u{2026}".into(), None)); }
                 (items, self.repeat as usize)
             }
             DropKind::Reminder => {
@@ -407,7 +410,19 @@ impl TaskPanel {
             }
             DropKind::Status => (STATUSES.iter().map(|s| (s.to_string(), None)).collect(), self.status() as usize),
         };
-        Drop::new(kind, anchor, items, selected)
+        let drop = Drop::new(kind, anchor, items, selected);
+        // choosing the selected "Custom: ..." again opens the dialog on that rule
+        if kind == DropKind::Repeat { drop.reselect() } else { drop }
+    }
+
+    /// A custom rule can be made: the panel writes, and the task has a due date or a start.
+    fn can_repeat_custom(&self) -> bool { !self.locked && (self.due.date().is_some() || !self.base.start.is_empty()) }
+
+    /// A choice from the Repeat list: a preset, or the custom dialog (its last row).
+    fn choose_repeat(&mut self, i: usize) -> TAct {
+        if i < REPEATS.len() { self.set_repeat(i as i32); return self.flush_idle(); }
+        if self.repeat == 5 || self.can_repeat_custom() { self.open_custom_repeat(); }
+        TAct::Redraw
     }
 
     pub(super) fn observe_dropdown(&mut self, event: &Event) {
@@ -445,10 +460,7 @@ impl TaskPanel {
             InputOutcome::Chosen(i) => {
                 match kind {
                     DropKind::List => { if let Some(list) = self.lists.get(i) { self.list.clone_from(&list.0); } }
-                    DropKind::Repeat => {
-                        if i < REPEATS.len() { self.set_repeat(i as i32); }
-                        else { self.open_custom_repeat(); return Some(TAct::Redraw); }
-                    }
+                    DropKind::Repeat => return Some(self.choose_repeat(i)),
                     DropKind::Reminder => self.set_alert(i as i32),
                     DropKind::Status => self.set_progress(i as i32),
                 }
@@ -934,6 +946,30 @@ mod tests {
         let TAct::Patch(_, patch) = p.key(&KeyName::Enter, Mods::default(), None) else { panic!("a patch") };
         assert_eq!((p.form().repeat, p.form().rule.unwrap().interval), (5, 1));
         assert_eq!(patch["recurrenceRules"][0]["interval"], 1);
+    }
+
+    #[test]
+    fn the_selected_custom_row_reopens_its_rule_and_a_dateless_task_has_none() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "Report", "due": "2026-11-25T17:00:00", "start": "2026-11-25T17:00:00", "timeZone": "UTC", "calendarIds": {"c1": true},
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "weekly", "interval": 2}]});
+        let it = TaskItem { id: "t1".into(), form: cal_extra::task_form(Some(&t)), repeat_text: cal_extra::task_repeat_text(&t), ..Default::default() };
+        let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
+        let d = p.dropdown_for(DropKind::Repeat, Rect::default());
+        assert_eq!(d.kind, DropKind::Repeat);
+        // the selected row chosen again (the list reselects)
+        assert_eq!(p.choose_repeat(5), TAct::Redraw);
+        assert_eq!(p.custom_rule().unwrap().interval, 2);
+        p.key(&KeyName::Escape, Mods::default(), None);
+        // locked: no dialog
+        p.set_locked(true);
+        p.choose_repeat(5);
+        assert!(!p.repeat_dialog_open());
+        // no due date and no start: no Custom row, no dialog
+        let mut q = panel();
+        q.set_due(None, None);
+        assert!(!q.can_repeat_custom());
+        q.choose_repeat(5);
+        assert!(!q.repeat_dialog_open());
     }
 
     #[test]
