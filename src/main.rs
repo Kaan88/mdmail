@@ -18,6 +18,7 @@ mod bimi;
 mod quota;
 mod crashguard;
 mod tags;
+mod mail_apps;
 mod mailexport;
 mod mailimport;
 mod tnef;
@@ -58,6 +59,7 @@ mod dlnames;
 mod glance;
 mod identities;
 mod masked;
+mod server_rules;
 mod subaddr;
 mod jmap;
 #[cfg(test)]

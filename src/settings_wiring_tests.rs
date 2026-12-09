@@ -492,6 +492,28 @@ fn accessibility_and_appearance_sections_follow_bulwark() {
     }
 }
 
+/// After every move (lanes 1-13): no page ends on a heading or shows two headings in a row unless the
+/// heading carries its own line (a note), and the Accessibility schema keeps no keyless "info" row that
+/// only points to another page.
+#[test]
+fn no_page_has_an_empty_heading_and_accessibility_has_no_pointer_rows() {
+    let s = Settings::with_prefs(Map::new());
+    for (id, ..) in s.tab_list() {
+        let rows = page_rows(&s, &id);
+        for (i, r) in rows.iter().enumerate() {
+            if r.kind == "section" && r.desc.is_empty() {
+                assert!(rows.get(i + 1).is_some_and(|n| n.kind != "section"), "{id}: heading {:?} has no rows", r.label);
+            }
+        }
+    }
+    let schema = settings::schema_value();
+    let tab = schema["tabs"].as_array().unwrap().iter().find(|t| t["id"] == "accessibility").unwrap();
+    let pointers: Vec<&str> = tab["rows"].as_array().unwrap().iter()
+        .filter(|r| r["kind"] == "info" && r["key"].as_str().unwrap_or("").is_empty() && r["label"] != "Keyboard shortcuts")
+        .filter_map(|r| r["label"].as_str()).collect();
+    assert!(pointers.is_empty(), "pointer rows left: {pointers:?}");
+}
+
 #[test]
 fn the_pages_are_few_and_none_is_empty() {
     // the target structure has 22 pages here (settings-plan.md §3; lane 6 added Desktop app, lane 7 merged Deleting & retention into Message list)

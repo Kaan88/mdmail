@@ -1523,6 +1523,9 @@ impl Settings {
                 out.push(row("section", "", "Backup", "Save your settings to a file, or bring them back on another computer."));
                 out.push(text("button", "backup.export", "Export settings", "Downloads a JSON file with your settings (API keys are not included).", "Export"));
                 out.push(text("button", "backup.import", "Import settings", "Adds the settings in a file you exported to yours: each one in the file replaces the same setting here, and the rest stay.", "Import"));
+                out.push(row("section", "", "Mail files", "Save all of your mail from the server as files on this computer."));
+                out.push(text("button", "backup.mail.eml", "Save all mail as EML files", "One folder per mail folder and one .eml file per message, in a new \"Mail export\" folder inside the folder you choose.", "Save"));
+                out.push(text("button", "backup.mail.mbox", "Save all mail as MBOX files", "One .mbox file per mail folder that has messages, in a new \"Mail export\" folder inside the folder you choose.", "Save"));
             }
             "backup" => {
                 out.push(row("section", "", "Fix problems", "When mail, contacts or settings look wrong or out of date."));
@@ -1898,6 +1901,16 @@ mod tests {
         assert!(!r.on, "full device sync is opt-in");
         assert!(!s.is_inverted(crate::device_sync::ENABLED));
         assert_eq!(r.label, "Sync between devices");
+    }
+
+    #[test]
+    fn backup_and_sync_offers_the_whole_account_mail_export() {
+        let s = Settings::with_prefs(Map::new());
+        let rows = s.rows("sync", &Config::default(), &Account::default());
+        let at = |key: &str| rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("{key}"));
+        assert!(at("backup.mail.eml") > at("backup.import"));
+        assert_eq!(at("backup.mail.mbox"), at("backup.mail.eml") + 1);
+        assert!(rows.iter().filter(|r| r.key.starts_with("backup.mail.")).all(|r| r.kind == "button"));
     }
 
     #[test]

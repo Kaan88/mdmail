@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
-pub(super) enum JobKind { Export, Import, Copy }
+pub(super) enum JobKind { Export, ExportAll, Import, Copy }
 
 impl JobKind {
     fn title(self) -> &'static str {
-        match self { Self::Export => "Exporting", Self::Import => "Importing", Self::Copy => "Copying" }
+        match self { Self::Export | Self::ExportAll => "Exporting", Self::Import => "Importing", Self::Copy => "Copying" }
     }
 }
 
@@ -28,7 +28,7 @@ impl Job {
     pub(super) fn cancellable(&self) -> bool { !self.cancel.load(Ordering::Relaxed) }
 
     pub(super) fn cancel_label(&self) -> &'static str {
-        match self.kind { JobKind::Export => "Cancel export", JobKind::Import => "Cancel import", JobKind::Copy => "Cancel copy" }
+        match self.kind { JobKind::Export | JobKind::ExportAll => "Cancel export", JobKind::Import => "Cancel import", JobKind::Copy => "Cancel copy" }
     }
 }
 
@@ -174,7 +174,39 @@ impl Shell {
     pub(super) fn cancel_transfer(&mut self) {
         if let Some(job) = &self.fm.transfer {
             job.cancel.store(true, Ordering::Relaxed);
+            // the whole-account export keeps its own flag
+            if matches!(job.kind, JobKind::ExportAll) { mailexport::cancel(); }
         }
+    }
+
+    /// Backup & sync > Save all mail: every folder of the signed-in account, as .eml files or
+    /// .mbox files, in a new "Mail export" folder inside the one the person picks.
+    pub(super) fn export_account(&mut self, mbox: bool) {
+        if self.fm.transfer.is_some() {
+            self.status = "A mail transfer is already running.".as_warning();
+            return;
+        }
+        let Session::Live { client, .. } = &self.session else {
+            self.status = "Sign in to save your mail.".as_warning();
+            return;
+        };
+        let c = client.clone();
+        let Some(target) = crate::automation::pick_folder() else { return };
+        let Some(cancel) = self.start_transfer(JobKind::ExportAll) else { return };
+        std::thread::spawn(move || {
+            let mut progress = progress_for(&cancel);
+            let result = mailexport::export_account(&c, &target, mbox, &mut progress);
+            post::hop(move |sh, cx| {
+                if !sh.finish_transfer(&cancel) { return; }
+                cx.request_redraw_all();
+                // said for the account it was run for, even when the person has gone elsewhere
+                sh.status = match result {
+                    Ok(said) if said.contains("not exported") => Status::warning(said),
+                    Ok(said) => Status::success(said),
+                    Err(e) => Status::error(e),
+                };
+            });
+        });
     }
 
     pub(super) fn export_folder(&mut self, _cx: &mut Cx<'_, Msg>, id: String, mbox: bool) {
