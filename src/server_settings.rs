@@ -1037,6 +1037,10 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
     // the account part cannot fail (its storage line is a courtesy): an error on Account is the
     // addresses part's, said once, there
     if !k.error.is_empty() && tab != "account" {
+        // nothing loaded yet: the error stands under the identities' own heading
+        if tab == "addresses" && !k.ids_loaded && k.identities.is_empty() {
+            out.push(row("section", "", "Your addresses", "The addresses you can send from, each with its own name and signature.", "", false));
+        }
         out.push(row("value", "", "Could not load from the server", &k.error, "", false));
         // Filters has its own Retry below; every other server page reads again from here
         if tab != "filters" { out.push(row("button", "server.rule.reload", "This page", "Read this page from the server again.", "Retry", false)); }
@@ -2802,6 +2806,7 @@ mod tests {
         assert!(!account.iter().any(|r| r.label.as_str() == "Could not load from the server"), "{account:?}");
         let addresses = rows("addresses", &c, &p).expect("the error shows without identities");
         assert_eq!(addresses.iter().filter(|r| r.label.as_str() == "Could not load from the server").count(), 1);
+        assert_eq!(addresses[0].label.as_str(), "Your addresses", "{addresses:?}");
         assert!(addresses.iter().any(|r| r.key.as_str() == "server.rule.reload"));
     }
 

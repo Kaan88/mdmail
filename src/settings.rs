@@ -785,7 +785,7 @@ const READING: [Group; 3] = [
 ];
 const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
-    ("Replying", "Edit a signature with its sending address in Account > Email addresses.", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
+    ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
 ];
 const NOTIFICATIONS: [Group; 7] = [
@@ -1658,6 +1658,12 @@ impl Settings {
                     }
                 }
                 out = self.arrange(tab, out);
+            }
+        }
+        if tab == page::COMPOSING {
+            // the signature text is edited with its address, on Account (lane 4)
+            if let Some(r) = out.iter_mut().find(|r| r.key == "signatureNewMailEnabled") {
+                r.desc = format!("{} Edit a signature's text with its sending address in Account > Your addresses.", r.desc).trim().to_string();
             }
         }
         out

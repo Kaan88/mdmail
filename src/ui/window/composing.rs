@@ -1742,7 +1742,7 @@ impl Shell {
             composer::FROM_EDIT_IDS => {
                 // the composer stays (its draft is kept); the Account page lists the identities
                 self.open_settings(cx);
-                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::settings::page::ACCOUNT); }
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::ui::settings_page::YOUR_ADDRESSES); }
                 self.settings_server_load();
             }
             _ => if let Some(m) = composer::masked_of(i) {

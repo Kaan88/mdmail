@@ -141,6 +141,9 @@ pub const SERVER_FAILED: &str = "This page could not be read from the server: us
 
 /// The parts of pages whose rows come from the server, in part or whole (`server_settings::rows`),
 /// each read by `server_settings::load` under its own name.
+/// Opens Account scrolled to Your addresses (a fixed `catalog::deep_link` entry), for `open_id`.
+pub const YOUR_ADDRESSES: &str = "your-addresses";
+
 pub const SERVER_PARTS: [&str; 10] = ["account", "addresses", "composing", "security", "organize", "filters", "vacation", "recover", "calendars", "addressbooks"];
 
 /// The server-backed parts of page `id` (`settings::PAGES`), in the page's order.
@@ -861,7 +864,8 @@ impl Page {
         self.drafts.extend(run.queue);
         let stuck = self.srv.as_ref().and_then(|c| crate::server_settings::unsaved_forms(c).into_iter().find(|f| run.forms.contains(&f.save)));
         if let Some(form) = stuck {
-            self.open_id(form.page);
+            // a refused address opens at Your addresses, where its form is
+            self.open_id(if form.save == "server.ident.save" { YOUR_ADDRESSES } else { form.page });
             self.load();
             return;
         }
@@ -1012,7 +1016,9 @@ impl Page {
                 let at = rows.iter().position(|r| r.kind == "section" && r.label == "Sub-addressing").unwrap_or(rows.len());
                 rows.splice(at..at, self.other_address_rows(s, login));
             }
-            rows.splice(0..0, self.managed_accounts.iter().cloned());
+            // Signed-in accounts after the addresses, just above Multiple accounts
+            let at = rows.iter().position(|r| r.kind == "section" && r.label == "Multiple accounts").unwrap_or(rows.len());
+            rows.splice(at..at, self.managed_accounts.iter().cloned());
             rows.extend(crate::shared_mail::settings_rows(s));
         }
         if id == settings::page::AI && self.store && crate::device_sync::status().keys_locked {
