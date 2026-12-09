@@ -388,10 +388,10 @@ The target uses Bulwark's ids, order, groups and labels, adapted for a single-us
 
 Nav headings: drop "Accounts / App / Maintenance". Only **Mail** and **Apps** get headings, with a rule before Mail, before Apps and before the bottom group. Page ids are Bulwark's.
 
-| # | Group | id (new) | Label | Sections, in order | Gate (hide the nav row; search still finds it and explains why) |
+| # | Group | id (new) | Label | Sections, in order | Gate (hide the nav row; search still finds it and explains why; a page that signing in again would fix stays visible with a "Sign in again" button instead) |
 |---|---|---|---|---|---|
 | 1 | top | `account` | Account | Account (values, storage) · Email addresses (Your addresses editor, My other addresses, Sub-addressing) · Signed-in accounts (+ Recover drafts) · Multiple accounts (Unified mailbox, Across all accounts, Tell accounts apart, All mail view) | always |
-| 2 | top | `security` | Password & sign-in | Account security (Change password, Two-step sign-in, App passwords, API keys) · Encryption (Encryption at rest, Public keys) · Masked addresses (+ Create) · Stalwart admin (Admin API key) | Stalwart management capability. Otherwise the page shows its "not available" note and its nav row is hidden. On Stalwart v1.2.4 the capability is missing only for an OAuth session without the security, settings or full scope (`stalwart/crates/jmap/src/api/session.rs:223-236@v1.2.4`), so the note should say "sign in again". Masked addresses, public keys and encryption at rest also need the `settings` scope (`stalwart/crates/common/src/auth/oauth/scope.rs:504-519@v1.2.4`). The Stalwart admin key is a local credential and must not be hidden with the rest |
+| 2 | top | `security` | Password & sign-in | Account security (Change password, Two-step sign-in, App passwords, API keys) · Encryption (Encryption at rest, Public keys) · Masked addresses (+ Create) · Stalwart admin (Admin API key) | Stalwart management capability. Otherwise the page stays in the navigation and shows its "not available" note ("sign in again" with a "Sign in again" button when the cause is a missing OAuth scope); it is not hidden, because the admin key lives here. On Stalwart v1.2.4 the capability is missing only for an OAuth session without the security, settings or full scope (`stalwart/crates/jmap/src/api/session.rs:223-236@v1.2.4`), so the note should say "sign in again". Masked addresses, public keys and encryption at rest also need the `settings` scope (`stalwart/crates/common/src/auth/oauth/scope.rs:504-519@v1.2.4`). The Stalwart admin key is a local credential and must not be hidden with the rest |
 | 3 | top | `privacy` | Privacy & security | Images & external content (Remote content, Trusted senders, Sync with address book) · Read receipts (Ask for a read receipt, Respond to read-receipt requests) · Sender pictures (Show sender logos, Gravatar photos, Refresh, in Spam) | always |
 | 4 | top | `notifications` | Notifications | Do not disturb · New mail · Calendar notifications · Sound · On this computer (Show system notifications, Show the message in notifications) · Unread badge (in New mail, as Bulwark) | always |
 | 5 | top | `general` | General | Language, region & time → kept as "Dates & times" (date format, region, time format, first day) | always |
@@ -404,7 +404,7 @@ Nav headings: drop "Accounts / App / Maintenance". Only **Mail** and **Apps** ge
 | 12 | Mail | `organize` | Folders & tags | Your folders · Standard folder roles · Email tags | always |
 | 13 | Mail | `filters` | Filters | Email filters (list, editor) · Script (raw Sieve) | Sieve capability |
 | 14 | Mail | `vacation` | Out of office | Out of office · Message · Forward while away · Template preview | VacationResponse capability, or a Sieve vacation script |
-| 15 | Mail | `recovery` | Recover deleted items | the list | the server supports recovery (what `recover` probes today). On v1.2.4 that needs a valid Enterprise licence, and a password or app-password session: no OAuth scope except `full` allows `sysArchivedItem*` (`stalwart/crates/common/src/auth/oauth/scope.rs:236-520@v1.2.4`), and mdmail never asks for `full` |
+| 15 | Mail | `recovery` | Recover deleted items | the list | the server supports recovery (what `recover` probes today). On v1.2.4 that needs a valid Enterprise licence (hide the row without it), and a password or app-password session (with an OAuth session, keep the page visible with a "Sign in again" button, owner 2026-12-09): no OAuth scope except `full` allows `sysArchivedItem*` (`stalwart/crates/common/src/auth/oauth/scope.rs:236-520@v1.2.4`), and mdmail never asks for `full` |
 | 16 | Apps | `calendar` | Calendar | Calendar settings (Views, Working days, Birthdays & tasks) · Calendar management (Calendars) | calendars capability |
 | 17 | Apps | `contacts` | Contacts | Contact list (group, sort, import, export) · Address books | contacts capability |
 | 18 | Apps | `files` | Files | Display · Icons · Behaviour (Show hidden files) | Files capability |
@@ -418,7 +418,7 @@ Placement decisions:
 - **AI Assistant** sits in Apps where Bulwark lists Add-ons. Plugins are cut, so the slot is free and it is the nearest equivalent.
 - **"Backup & sync"** differs from Bulwark's "Backup & import" on purpose. mdmail has no mail import or export on that page, and device sync is the bigger part of it. Search keeps "Backup & import", "Backup & reset" and "Sync & backup" as earlier names.
 - **Signatures**: the signature *text* stays in the identity editor (Account > Email addresses), as today. The signature switches move to Composing > Replying, as in Bulwark. This splits "Addresses & signatures", the same way Bulwark does.
-- **Accessibility homes**: Bulwark puts Text size, Message text size, Show messages as, Plain text mail font, Actions button, Unread counts, Notification duration and the three Confirm rows on Accessibility. Following that moves 10 settings out of Appearance, Reading, Message list, Notifications, Composing and Deleting. This is the **one judgement call to confirm with the owner**. The alternative keeps mdmail's current `HOME` entries and only renames pages and sections. The table in §4 follows Bulwark, with the alternative in the "keep" column.
+- **Accessibility homes**: Bulwark puts Text size, Message text size, Show messages as, Plain text mail font, Actions button, Unread counts, Notification duration and the three Confirm rows on Accessibility. Following that moves 10 settings out of Appearance, Reading, Message list, Notifications, Composing and Deleting. The owner decided this on 2026-12-09 (follow Bulwark). The alternative keeps mdmail's current `HOME` entries and only renames pages and sections. The table in §4 follows Bulwark, with the alternative in the "keep" column.
 
 ### 3.1 Admin: keep it a separate area
 
@@ -444,7 +444,7 @@ What changes, to mirror Bulwark's admin shell:
 
 ## 4. Mapping table: every current setting to its new page and group
 
-"Keep" gives the alternative if the owner declines the Accessibility moves.
+"Keep" gives the alternative the owner did not choose (Accessibility moves decided 2026-12-09); kept for reference.
 
 | Current page › group | Setting (key) | New page › group | Note |
 |---|---|---|---|
@@ -657,7 +657,7 @@ Flagged only, not designed. Items marked cut or archived are noted as such.
 4. **Search "earlier names"**: `page_hit` has hard-coded strings per old id. Port them to the new ids (§5.1) or "privacy" stops matching. Note the special case `if id == "privacy" && q == "privacy" { return false; }` exists **because** today's privacy page is Security. Remove it after the swap.
 5. **Tests to update**:
    - `src/settings_wiring_tests.rs`:
-     - `the_pages_are_few_and_none_is_empty` asserts `PAGES.len() <= 19`; the target has 22. It also opens `admin` expecting no key row: keep that alias.
+     - `the_pages_are_few_and_none_is_empty` asserts `PAGES.len() <= 19`; the target has 22, so the guard must change in the same lane (Fable keeps 18-19 pages instead: F63, a design point for the owner). It also opens `admin` expecting no key row: keep that alias.
      - `the_old_page_ids_open_their_new_page_and_search_finds_rows_there` has a table of old → new ids (`security→privacy`, `vacation→rules`, `about→backup`, `desktop→general`, `spam→reading`…); all rows change. Its searches change too: "start when you sign in" → `desktop`; "trash retention" → `message_list`; "out of office" → `vacation`.
      - `every_setting_has_one_page` keeps working once `HOME` is updated.
    - `catalog.rs` tests: `scopes_distinguish_inbox_sync_files_sync_and_server_rows` asserts `page("privacy", [server.sec.app.create])` = "Account: …"; it becomes `security`. `settings_copy_uses_plain_platform_neutral_wording` walks every page's subtitle.
@@ -692,8 +692,8 @@ Each lane builds and passes tests on its own. S is about half a day, M one to tw
 | L7 | **Message list absorbs Deleting & retention**: deleting rows and retention days into Message list › Deleting & archiving; `emailsPerPage` into Loading & search. `retention` becomes an alias. | S | `settings.rs` (`MESSAGE_LIST`, `RETENTION`, `HOME`), `settings_view.rs:1883` test, wiring test |
 | L8 | **Reading › Downloads**: move "Messages saved as files" from Files. Spam score goes under Message display. | S | `settings.rs` (files/reading builders, `READING`) |
 | L9 | **Notifications regroup** in Bulwark's order (Do not disturb first, unread badge in New mail, On this computer). Settle the Tone dependency (§6.8). | S | `settings.rs` (`NOTIFICATIONS`), `catalog.rs` (`dependency`) |
-| L10 | **Accessibility homes (needs the owner's decision)**: move the 10 rows listed in §3, and put Appearance's headings in Bulwark's names. Update `a11y::reset_keys()` to the page's new rows; the "Reset puts back only this page" rule is from 0.7.0. | M | `settings.rs` (`HOME`, `APPEARANCE`, `MESSAGE_LIST`, `READING`, `COMPOSING`, `NOTIFICATIONS`), `src/a11y.rs`, wiring tests (`every_setting_has_one_page` key list) |
-| L11 | **Capability gating**: hide the nav rows of `security`, `filters`, `vacation`, `recovery`, `calendar`, `contacts` and `files` when the session lacks the capability. A search hit on a hidden page opens it with its "Not available on this server" note. The offline demo keeps every page. | M | `settings_page.rs` (`shown_tabs`, `Page::new`, `search`), `window/settings_view.rs` (session capabilities), `server_settings.rs` (`offline_note`), `the_pages_are_few_and_none_is_empty` |
+| L10 | **Accessibility homes (owner decided 2026-12-09: follow Bulwark)**: move the 10 rows listed in §3, and put Appearance's headings in Bulwark's names. Update `a11y::reset_keys()` to the page's new rows; the "Reset puts back only this page" rule is from 0.7.0. | M | `settings.rs` (`HOME`, `APPEARANCE`, `MESSAGE_LIST`, `READING`, `COMPOSING`, `NOTIFICATIONS`), `src/a11y.rs`, wiring tests (`every_setting_has_one_page` key list) |
+| L11 | **Capability gating**: hide the nav rows of `filters`, `vacation`, `calendar`, `contacts` and `files` when the session lacks the capability. `recovery` is hidden only when the server lacks it or has no valid licence; when an OAuth session is the cause, keep it visible with a "Sign in again" button. Do not hide `security` (Password & sign-in): it is the only home of the Stalwart admin key (Z63, F65), and a missing capability there usually means signing in again would fix it, so show the page with the reason and a "Sign in again" button (owner, 2026-12-09). A search hit on a hidden page opens it with its "Not available on this server" note. The offline demo keeps every page. | M | `settings_page.rs` (`shown_tabs`, `Page::new`, `search`), `window/settings_view.rs` (session capabilities), `server_settings.rs` (`offline_note`), `the_pages_are_few_and_none_is_empty` |
 | L12 | **Search matcher**: Bulwark's word-prefix, all-words-in-one-row rule; Bulwark synonyms as `row_aliases`. | M | `catalog.rs` (`row_hit`, `page_hit`, `page_has_rows`, `sections`), `settings_page.rs` search tests (~3230, 3622), wiring test |
 | L13 | **Admin shell alignment** (§3.1): grouped sidebar with headings, Monitoring split from Dashboard, admin search box, page header line. The key stays in Password & sign-in; the Admin empty state links there. | M | `src/admin.rs` (`SECTIONS` → groups + keywords), `src/dashboard.rs` (`TABS`), `src/ui/admin_page.rs`, `src/ui/window/admin_view.rs` |
 | L14 | **Clean-up**: drop the Accessibility info rows; re-check the `tidy()` empty-heading rule after all moves; regenerate the mockup and automation Settings dumps; CHANGELOG entry ("Existing page links and names still resolve" plus the earlier-names list). | S | `settings.rs` (`schema_rows_in` "info" handling), `docs/mockups/*`, `CHANGELOG.md` |
@@ -703,7 +703,7 @@ Ordering:
 
 - L1 and L2 come first: they change ids and touch every test.
 - L3–L9 are row moves that each touch a few files, with low risk.
-- L10 waits for the owner.
+- L10 (Accessibility) is decided: the owner chose on 2026-12-09 (PLAN.md) to follow Bulwark, so it no longer waits.
 - L11 and L12 change behaviour and are reviewed on their own.
 - L13 is independent of the rest; it can run in parallel any time after L1.
 

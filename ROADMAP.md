@@ -54,13 +54,13 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 mdmail already runs on Stalwart 1.x (x: objects, managed vacation script, photo blobs). Todo:
 - **Source check against v1.2.4 (2026-12-09)**, detail in [docs/bulwark-1.22.2/stalwart-1.2.4-check.md](docs/bulwark-1.22.2/stalwart-1.2.4-check.md). Wrong in mdmail today:
   - **H3 (do first).** Server rules and mdmail's filters switch each other off: any write to Stalwart's `managed` Sieve script (WebUI or Outlook rules, junk lists, vacation) activates it unless the active script includes it (`stalwart/crates/email/src/sieve/rules/managed.rs@v1.2.4:243-250`). mdmail includes `managed` only when vacation is on (`src/sieve.rs:605`). Always emit `include :personal :optional "managed";`, before S5 (S).
-  - **H5 (found by the Upstream workflow).** Bulwark 1.22's "Server rules (managed outside Bulwark)" region is dropped when mdmail saves the filters, so the host's `include` stops running; fix with H3. Known failure `server-rules` in `tools/bulwark-sieve/fixtures.json` (S).
+  - **H5 (found by the Upstream workflow).** Bulwark 1.22's "Server rules (managed outside Bulwark)" region is moved after the user's rules and loses its end marker when mdmail saves the filters (not dropped; PLAN.md says this correctly), so the host's `include` may stop running; fix with H3. On the owner's own server it is Low. Known failure `server-rules` in `tools/bulwark-sieve/fixtures.json` (S).
   - **H6 (found by the Upstream workflow).** Device sync: `Client::call` turns a method-level `stateMismatch` into an error, so `write_named`'s `Ok(false)` branch for the losing writer is never reached and the user sees "Someone else changed this at the same time". `live_device_sync_guard_and_push` (`src/device_sync/remote.rs:275`) fails about half the time (S).
-  - **H4.** Since 1.2.0 `EmailSubmission/set` honours `ifInState` and answers `stateMismatch` (`stalwart/crates/jmap/src/submission/set.rs@v1.2.4:93-101`). send-guard's premise is outdated: keep its re-check for lost answers, fix the comments (`src/jmap.rs:2810-2813`, `:2971`), PLAN.md, and `src/reader_live_tests.rs:946-955`, which asserts the opposite; on `stateMismatch` re-read the state and retry once (M).
-  - **H1.** Recover deleted items: since 1.2.3 the list also holds events, contacts, files and Sieve scripts (shown as "(no subject)"), and the query returns the oldest 500, so new deletions drop off (`src/server_settings.rs:730`, `:904-909`). With S3 (S).
+  - **H4.** Since 1.2.0 `EmailSubmission/set` honours `ifInState` and answers `stateMismatch` (`stalwart/crates/jmap/src/submission/set.rs@v1.2.4:93-101`). send-guard's premise is outdated: keep its re-check for lost answers, the stale comments in `src/jmap.rs` (`:2680`, `:2810-2813`, `:2897`, `:2971`, `:3034`) are fixed (comment-only), so H4's comment part is done;, PLAN.md, still to do: PLAN.md and `src/reader_live_tests.rs:946-955`, which asserts the opposite; on `stateMismatch` re-read the state and retry once (M).
+  - **H1.** Recover deleted items: since 1.2.3 the list also holds events, contacts, files and Sieve scripts (shown as "(no subject)"), and the query returns the newest 500 (no sort means id descending, and ids are time-ordered), so the proposed sort fix changes nothing; the real cut is `.take(300)` when the rows are drawn (`src/server_settings.rs:730`, `:904-909`). With S3 (S).
   - **H2.** `x:ArchivedItem` needs the OAuth `full` scope, so a browser sign-in is refused on Recover; say so (S).
   - **S2** is one id: `sieve.connection-start` → `manage-sieve.connection-start` (`src/dashboard.rs:478`, `:535`). **M2** Admin Quota reads `quota`; Stalwart has `quotas.maxDiskQuota` and `usedDiskQuota` (`src/admin.rs:215`). **M3** the 2047-byte signature cap is stale (100 KB since 1.2.2). **M4** `GET /api/account` gives effective permissions and the edition, replacing error-text probes.
-- **S1 (fix).** OAuth sign-in doesn't request the Stalwart scopes added in v1.0.2 (`urn:stalwart:oauth:scope:security`, `…:settings`); without them, app passwords, API keys and account settings (`security.rs`) are likely refused. Request them in `oauth.rs` `pick_scope` (lines 61-69) when `scopes_supported` lists them; not `…:full`. Password and app-password sign-ins are unaffected. Confirm against the live server.
+- **S1 (done: `src/oauth.rs` requests the scopes; the text below is the original finding).** OAuth sign-in doesn't request the Stalwart scopes added in v1.0.2 (`urn:stalwart:oauth:scope:security`, `…:settings`); without them, app passwords, API keys and account settings (`security.rs`) are likely refused. Request them in `oauth.rs` `pick_scope` (lines 61-69) when `scopes_supported` lists them; not `…:full`. Password and app-password sign-ins are unaffected. Confirm against the live server.
 - **S2 (check).** v1.0.1 renamed metrics to OpenTelemetry/Prometheus names; open the Admin dashboard (`dashboard.rs:679-687`, `x:Metric`) against 1.2.x once and fix ids if empty.
 - **S3.** Restore deleted calendar events, contacts, files and Sieve scripts via `x:ArchivedItem` (v1.2.3), as mail already does (S).
 - **S4.** Security page: list and revoke connected OAuth applications (v1.0.0) (S–M).
@@ -72,16 +72,21 @@ mdmail already runs on Stalwart 1.x (x: objects, managed vacation script, photo 
 **Bulwark 1.22.2 audit and Settings reorganisation (owner, 2026-12-09)**
 
 Todo: see [docs/bulwark-1.22.2/PLAN.md](docs/bulwark-1.22.2/PLAN.md). Wave 1 fixes what is wrong
-today (rules losing Delivered-to, masked addresses hidden without a word on Stalwart Community,
-invitation buttons that do nothing, Admin on Community); then the Settings lanes in Bulwark's order.
+today (rules losing Delivered-to, masked addresses hidden without a word, the guest list that says "waiting" with no way to answer
+and no explanation (F73; the Accept, Maybe and Decline buttons are never drawn), Admin on Community); then the Settings lanes in Bulwark's order.
+
+Owner decisions (2026-12-09):
+- A Settings page that signing in again would fix stays visible, with a reason and a "Sign in again" button; it is not hidden (F65, Z63).
+- mdmail must work with whatever sign-in method the owner uses. For masked addresses: when the OAuth token lacks the `settings` scope, say "sign in again" instead of failing or hiding the section.
+- Masked addresses are not Enterprise-gated: on v1.2.4 only ArchivedItem, Metric and Trace are. "Stalwart Community" does not explain a missing section.
 
 **macOS and Linux reader bugs (owner, 2026-12-08)**
 
 Todo:
 - **M1 (macOS).** Moving from one message to the next shows the previous message for a moment before the new one (`src/ui/webview/macos.rs`, `reading.rs`). Hide or blank the web view until the new page has loaded.
 - **M2 (macOS, maybe Linux).** Broken pictures in a message take up a lot of room: WebKit draws a bordered box with its `?` glyph at the picture's full given size, and a picture's alt text (even raw `<p>…</p>`) shows in it in dark text. Seen in a DxO newsletter. `BLOCKED_IMG_CSS` / `blocked_images` (`mailview.rs:456`) cover only blocked remote pictures; pictures that fail to load (or aren't remote, such as a `cid:` part that's missing) still get the engine's glyph and border. Draw them as the quiet placeholder too, or collapse them.
-- **L1 (Linux).** The mail web view shows a dark rectangle and no content, and right-click doesn't work in it (`src/ui/webview/linux.rs`).
-- **L2 (Linux, 0.9.0, owner 2026-12-09).** Opening the window from the tray while it is windowed (not maximized) draws the shadow margin as an opaque black band, about 40 px on every side, instead of a transparent shadow. Likely the transparent visual or the margin's redraw is lost when the hidden window is shown again (toolkit `host-shadow`/`client-margin` with `run_gtk`; mdmail's tray show path in `src/ui/linux_host.rs`). Check whether `MD_SHADOW=none` avoids it, and whether a fix belongs in the toolkit.
+- **L1 (Linux), fixed.** The mail web view showed a dark rectangle and no content, and right-click didn't work in it (`src/ui/webview/linux.rs`). Fixed in 0.9.0 (`88d133fe`); the owner reports on 2026-12-09 that software rendering mode fixes the dark view and the missing right-click.
+- **L2 (Linux, 0.9.0, owner 2026-12-09), still open.** Opening the window from the tray while it is windowed (not maximized) draws the shadow margin as an opaque black band, about 40 px on every side, instead of a transparent shadow. Likely the transparent visual or the margin's redraw is lost when the hidden window is shown again (toolkit `host-shadow`/`client-margin` with `run_gtk`; mdmail's tray show path in `src/ui/linux_host.rs`). Check whether `MD_SHADOW=none` avoids it, and whether a fix belongs in the toolkit.
 
 **Appearance settings (owner, 2026-12-08)**
 
@@ -128,8 +133,7 @@ The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, gro
 
 Cut and not coming back: see docs/FEATURE-CUT.md (plugins, offline and outbox, i18n and time zone, admin writes, delegation and Pro, Files sync and WOPI, pop-out windows, app lock, grant management for mail, calendars and address books, Find a time, tour, list columns and order, tabs and structured cards, RTL, swipe and other mobile-only settings, the reading pane at the bottom). Settings hidden since with a reason in `settings::NOT_APPLICABLE`: Bulwark's web styles, interface layout; focus outline, large targets, visual alerts and the rail account list dropped (owner 2026-12-02). Public file links (the owner's Stalwart fork's file sharing) and file links in mail (G-079) are cut (owner 2026-12-02). Settings link rows to other pages are not built: one home per setting (owner 2026-12-02). Date format region stays (owner 2026-12-02). The archived team features (shared mailboxes, sharing, invitations, groups, templates, phishing reports and the rest) are each one revertable group in docs/ARCHIVE.md; deferred with them: grammar proofreading, Compose button placement, the theme gallery and theme import, Settings and menu text scaling, and checks of the macOS and Linux port on real desktops (the port itself is done, see docs/PORTING.md).
 
-## Schedule
- (history, superseded 2026-11-25)
+## Schedule (history, superseded 2026-11-25)
 
 Week 0 is the week of 2026-11-23. Estimates are rough and assume one coordinator, one worker and one reviewer running the branch loop (worker edits in a worktree, Opus reviews, the coordinator merges). A phase starts when the one before it in the same track is merged.
 
@@ -155,8 +159,7 @@ Week 0 is the week of 2026-11-23. Estimates are rough and assume one coordinator
 
 **Decisions needed by week:** LICENSE (week 1); installer decisions from the 0.1.0 handoff (week 1); Linux builds on or off for releases (week 4); plugin distribution format (before 0.3); sandbox (before 1.0).
 
-## Phase 0: foundations (about 1 week, do first)
- (history, superseded 2026-11-25)
+## Phase 0: foundations (about 1 week, do first) (history, superseded 2026-11-25)
 
 The repository is public, and every later phase builds on these.
 
@@ -184,8 +187,7 @@ The repository is public, and every later phase builds on these.
    - Old hook names are aliases (`email.details` → `onEmailOpen`, `compose.check` → `onBeforeEmailSend`).
 8. **Tracking (S).** One parity table, `spec/parity.csv`, built from GAPS.md and the C# `gaps.csv` and `settings.csv`. Each row gets an ID, a Bulwark reference, a status and the Rust call site. GAPS.md stays as the narrative.
 
-## Phase 1: P0 leftovers (about 1 week; all S, specs in the C# decisions)
- (history, superseded 2026-11-25)
+## Phase 1: P0 leftovers (about 1 week; all S, specs in the C# decisions) (history, superseded 2026-11-25)
 
 | Item | Spec |
 |---|---|
@@ -201,8 +203,7 @@ The repository is public, and every later phase builds on these.
 | vCard limits on untrusted files | D-M5-03, D-M5-A03, D-M5-A04 |
 | Mailto on Linux | GAPS P0-5 (needs a Linux build); macOS and Linux build and handlers done since 0.5.0 (docs/PORTING.md) |
 
-## Phase 2, track A: reader safety and mail moves (2–3 weeks)
- (history, superseded 2026-11-25)
+## Phase 2, track A: reader safety and mail moves (2–3 weeks) (history, superseded 2026-11-25)
 
 - **Per-sender trust (M):** `trustedSenders` and `externalContentPolicy`.
 - **External-sender chip (S).**
@@ -216,8 +217,7 @@ The repository is public, and every later phase builds on these.
   - decode winmail.dat (S).
 - **Reader extras:** retention banner and renaming an attachment (S).
 
-## Phase 3, track A: server settings and account (3–4 weeks)
- (history, superseded 2026-11-25)
+## Phase 3, track A: server settings and account (3–4 weeks) (history, superseded 2026-11-25)
 
 **Settings sync first.** Correction (2026-11-24): Bulwark does not keep its settings on Stalwart. It stores them as an encrypted blob on its own web server (lib/settings-sync.ts, app/api/settings/route.ts). Only templates and shared tags live in JMAP mailbox metadata (lib/jmap/bulwark-metadata.ts, namespace `org.bulwarkmail.*`). Owner decision: Barbican syncs its own settings in mailbox metadata under its own namespace, so they follow the account between PCs but are not shared with Bulwark. Templates and shared tags use Bulwark's namespaces, so those are shared. The C# choice to keep identity order and pinned folders under its own keys is **not** followed.
 
@@ -256,8 +256,7 @@ The repository is public, and every later phase builds on these.
   - `ShareNotification` and `CalendarEventNotification`;
   - the bell in the rail.
 
-## Phase 4, track A: Files depth (2 weeks)
- (history, superseded 2026-11-25)
+## Phase 4, track A: Files depth (2 weeks) (history, superseded 2026-11-25)
 
 Port the C# pure-logic parts first (`FileTransfer.Zip`/`Upload`, the `FileNames` rules). Then build:
 - an in-app preview of images, text and .eml (no PDF, D-M5-15);
@@ -268,8 +267,7 @@ Port the C# pure-logic parts first (`FileTransfer.Zip`/`Upload`, the `FileNames`
 - a new text file;
 - the filename download rules.
 
-## Phase 5, track B: our own plugin system (5–7 weeks, starts after Phase 0)
- (history, superseded 2026-11-25)
+## Phase 5, track B: our own plugin system (5–7 weeks, starts after Phase 0) (history, superseded 2026-11-25)
 
 **Decision (2026-11-23):** no Bulwark plugin compatibility and no web or JavaScript plugin runtime. Plugins are native (C ABI, as today, `src/plugins.rs`). Barbican offers comparable hooks, slots and host calls under Bulwark's names where that is sensible, so porting a Bulwark plugin means rewriting its logic, not reinventing its API.
 
@@ -292,8 +290,7 @@ What we change: no iframes and no postMessage. A plugin cannot draw its own UI. 
 
 Risk: native plugins run in the app's process with its rights, so enabling one is a trust decision. A later step can add a sandbox (see the open decisions).
 
-## Phase 6, track A: shell, list and composer parity (4–6 weeks)
- (history, superseded 2026-11-25)
+## Phase 6, track A: shell, list and composer parity (4–6 weeks) (history, superseded 2026-11-25)
 
 Many of the plugin slots live on these screens.
 
@@ -327,8 +324,7 @@ Many of the plugin slots live on these screens.
   - then Bulwark's built-in themes;
   - then theme import.
 
-## Phase 7, track A: large areas (L each, ordered by value)
- (history, superseded 2026-11-25)
+## Phase 7, track A: large areas (L each, ordered by value) (history, superseded 2026-11-25)
 
 1. Offline mode and outbox: send exactly once, keyed by Message-ID. A 5xx response means the outcome is unknown, so never re-send blind.
 2. Language (i18n) and a time zone picker.
@@ -336,8 +332,7 @@ Many of the plugin slots live on these screens.
 4. Delegation and impersonation; the Pro interface; organisation announcements.
 5. Files sync, WebDAV and WOPI editing.
 
-## Track C: distribution (alongside, when a release is wanted)
- (history, superseded 2026-11-25)
+## Track C: distribution (alongside, when a release is wanted) (history, superseded 2026-11-25)
 
 - Run CI for the first time: Inno installer, portable zip, .deb, AppImage. The MSI is on hold (built only with the repository variable `BUILD_MSI` = true). `packaging/inno/README.md` and Hub's `docs/COMPLIANCE.md` say what a release must carry; `CHANGELOG.md` drives the notes.
 - Run the updater end to end, and add the started-marker rollback (C# ADR 0009).
@@ -346,15 +341,13 @@ Many of the plugin slots live on these screens.
 
 ---
 
-## Open decisions
- (history, superseded 2026-11-25)
+## Open decisions (history, superseded 2026-11-25)
 
 1. **Plugin sandbox.** Native plugins run with full trust. Is that acceptable, or do we later move to a sandboxed format (for example WebAssembly) with the same API? Not needed to start; the API in B1 should not rule it out.
 2. **Plugin distribution.** Loose folders and ZIPs only, or also a signed bundle format and a catalogue of plugins?
 3. **JMAP extensions.** Several features use Stalwart-only `x:` extensions (account security, masked addresses). Hide them on other servers, as Bulwark does.
 
-## Polish backlog (from earlier passes)
- (history, superseded 2026-11-25)
+## Polish backlog (from earlier passes) (history, superseded 2026-11-25)
 
 - **Design:**
   - some menus and composer buttons still use Segoe Fluent glyphs;
@@ -370,8 +363,7 @@ Many of the plugin slots live on these screens.
   - the calendar Tasks view hides the view switcher.
 - **Fonts:** side-by-side check of font sizes and weights against Bulwark, done through the hidden automation channel.
 
-## Done (summary)
- (history, superseded 2026-11-25)
+## Done (summary) (history, superseded 2026-11-25)
 
 Details are in git history and earlier versions of this file.
 - Bento × Nordic design language.

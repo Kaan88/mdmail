@@ -5,7 +5,7 @@
 //! Every call names the signed-in account and checks the answer is for it; a record that names
 //! another owner, a list that changes while it is read, or an answer that does not say a change
 //! was made is an error, not a success. The section stays hidden until the server answers with
-//! anything but "not supported" (most servers, Stalwart Community among them, have none).
+//! anything but "not supported" (most servers have none; Stalwart v1.2.4 does, and does not gate it to Enterprise).
 use crate::jmap::Client;
 use serde_json::{json, Value};
 
@@ -40,7 +40,9 @@ impl MErr {
     pub fn http(status: Option<u16>, desc: &str) -> MErr {
         match status { Some(403) => MErr::new("forbidden", desc), Some(401) => MErr::new("unauthorized", desc), _ => MErr::new("transport", desc) }
     }
-    /// maskedEmailUnavailable: not supported, or Stalwart Community's enterprise-only answer.
+    /// maskedEmailUnavailable: not supported. The `forbidden` + "only available in the enterprise edition"
+    /// arm is for servers before v1.1.1, which gated MaskedEmail to Enterprise; it is dead on v1.2.4,
+    /// where only ArchivedItem, Metric and Trace are Enterprise-gated.
     pub fn unavailable(&self) -> bool {
         matches!(self.kind.as_str(), "unknownMethod" | "unknownCapability" | "notImplemented" | "unsupported")
             || (self.kind == "forbidden" && self.desc.to_lowercase().contains("only available in the enterprise edition"))
@@ -79,7 +81,7 @@ pub fn verify_record(raw: &Value, account: &str, prop: &str) -> Result<Masked, M
 /// Reads the account's masked addresses through `send` (one request in, its method responses
 /// out): x:MaskedEmail/query pages filtered by the account, then /get in batches. Stops only at
 /// a verified complete result; an empty first page is confirmed with an empty /get, so a query
-/// that works where the objects do not (Stalwart Community) does not show an empty list.
+/// that works where the objects do not does not show an empty list.
 pub fn list_with(account: &str, prop: &str, max_get: usize, mut send: impl FnMut(Value) -> Result<Vec<Value>, MErr>) -> Result<Vec<Masked>, MErr> {
     let props = json!(["id", "accountId", "email", "forDomain", "description", prop]);
     let batch = max_get.clamp(1, 50);
@@ -324,7 +326,7 @@ mod tests {
         assert!(ent.unavailable() && !ent.forbidden());
         let perm = MErr::new("forbidden", "no");
         assert!(perm.forbidden() && !perm.unavailable());
-        // Community: the query works, the get does not
+        // a server where the query works but the get does not
         let r = list_with(ACC, "enable", 50, |c: Value| {
             if c[0][0] == "x:MaskedEmail/query" { Ok(vec![json!(["x:MaskedEmail/query", {"accountId": ACC, "ids": [], "total": 0}, "masked"])]) }
             else { Ok(vec![json!(["error", {"type": "forbidden", "description": "only available in the enterprise edition"}, "masked"])]) }

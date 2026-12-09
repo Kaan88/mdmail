@@ -2677,7 +2677,7 @@ impl Client {
                     let previously_reported = op.unconfirmed;
                     let scope = o.operation_scope.as_deref();
                     let resend = previously_reported && scope.is_some() && approved == Some(op.message_id.as_str());
-                    // Stalwart ignores `ifInState` on EmailSubmission/set: before sending another
+                    // Stalwart checks `ifInState` on EmailSubmission/set only from 1.2.0 and an answer can be lost: before sending another
                     // copy, make sure the first submit did not land late
                     let late = if !resend { Ok(None) } else {
                         self.settle_unconfirmed_submission(&sub_acc, &email, &op.message_id, op.missing_since)
@@ -2808,9 +2808,10 @@ impl Client {
             }
         };
         // On servers that check it, the state precondition also stops a delayed request from
-        // being accepted after a reconciliation read saw a later submission state. Stalwart does
-        // not check `ifInState` on EmailSubmission/set (crates/jmap/src/submission/set.rs), so
-        // an approved re-send first looks for a late submission (`settle_unconfirmed_submission`).
+        // being accepted after a reconciliation read saw a later submission state. Stalwart checks
+        // `ifInState` on EmailSubmission/set since 1.2.0 (crates/jmap/src/submission/set.rs), but older
+        // servers do not and an answer can be lost, so an approved re-send first looks for a late
+        // submission (`settle_unconfirmed_submission`).
         op.begin(Phase::Submit(draft_copy.clone()), Some(sub_state.clone()))?;
         let submit = |sender: &str| -> R<Option<Value>> {
             let replies = self.operation_request(json!([["EmailSubmission/set", {
@@ -2894,8 +2895,8 @@ impl Client {
     /// went out after all. Its copies are the journaled send copy `email` and every message with
     /// its `message_id` (a message to yourself also lands in Inbox): one that is no longer a
     /// draft went out ([`LateSend::Delivered`]); else a held or sent submission of any of them
-    /// ([`LateSend::Submission`]). Stalwart does not check `ifInState` on EmailSubmission/set,
-    /// so a create it was still working on can land after a look that found nothing: this looks,
+    /// ([`LateSend::Submission`]). Stalwart checks `ifInState` on EmailSubmission/set since 1.2.0, but
+    /// older servers do not and an answer can be lost, so a create it was still working on can land after a look that found nothing: this looks,
     /// waits (`recheck_delay`: `RESEND_RECHECK_WAIT`, or until `SUBMIT_IN_FLIGHT` has passed
     /// since `dispatched`, Unix seconds), and looks again. Err when a look fails: then nothing
     /// may be sent again.
@@ -2968,7 +2969,7 @@ impl Client {
         let c = self.call(json!([["EmailSubmission/set", {"accountId": acc, "update": { id: {"undoStatus": "canceled"} }}, "c"]]))?;
         if let Some(err) = c[0][1]["notUpdated"].get(id) { return Err(set_error(err)); }
         // every create below names the state after the cancel, so at most one of them can land
-        // where the server checks it (Stalwart does not: see `settle_lost_submission`)
+        // where the server checks it (Stalwart does since 1.2.0, older ones do not, and a lost answer is not covered: see `settle_lost_submission`)
         let after_cancel = c[0][1]["newState"].as_str().map(String::from);
         let create = |until: Option<i64>| -> Resubmit {
             let mut mail_from = json!({"email": from});
@@ -3032,8 +3033,8 @@ impl Client {
         res
     }
 
-    /// A reschedule create whose answer was lost: whether the server made it. Stalwart ignores
-    /// `ifInState` on EmailSubmission/set, so a create it is still working on could land after
+    /// A reschedule create whose answer was lost: whether the server made it. Stalwart honours
+    /// `ifInState` on EmailSubmission/set only from 1.2.0 on (and the answer can be lost), so a create it is still working on could land after
     /// one look; when the first finds none it looks again after `wait`. Made, Refused (none
     /// there either time) or Lost (it could not be checked).
     fn settle_lost_submission(&self, acc: &str, email: &str, except: &str, wait: std::time::Duration) -> Resubmit {
