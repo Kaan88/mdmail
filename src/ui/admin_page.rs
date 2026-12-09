@@ -69,6 +69,19 @@ pub fn series(dark: bool, i: usize) -> Rgb {
     tk::chart_series(dark)[i % 5]
 }
 
+/// The chips' rows: ranges of chips whose widths (one chip's bar each) fit `room` together; a
+/// chip wider than the room has a row of its own.
+pub fn chip_rows(widths: &[f32], room: f32) -> Vec<(usize, usize)> {
+    let mut out = vec![];
+    let (mut start, mut w) = (0, 0.0);
+    for (i, cw) in widths.iter().enumerate() {
+        if i > start && w + cw > room { out.push((start, i)); start = i; w = 0.0; }
+        w += cw;
+    }
+    if start < widths.len() { out.push((start, widths.len())); }
+    out
+}
+
 /// The sidebar's search box, as a [`textin::Fields`] key (the action form's fields are 0..).
 pub const SEARCH: usize = usize::MAX;
 
@@ -116,8 +129,8 @@ impl Nav {
 
     pub fn parse(s: &str) -> Option<Nav> {
         let s = s.trim().to_lowercase();
-        // "overview" was the Dashboard's id before it took Bulwark's name
-        if s == "overview" { return Some(Nav::Dash(0)); }
+        // "dashboard" is the sidebar id of Overview
+        if s == "dashboard" { return Some(Nav::Dash(0)); }
         if s == "monitoring" { return Some(Nav::Dash(1)); }
         (0..Nav::ALL).map(Nav::at).find(|n| n.id() == s || n.label().eq_ignore_ascii_case(&s))
     }
@@ -458,10 +471,7 @@ impl Page {
 
     /// The server refused the admin key: the page offers the key's place in Settings.
     pub fn key_refused(&self) -> bool {
-        self.error.as_deref().is_some_and(|e| {
-            let e = e.to_lowercase();
-            ["401", "403", "unauthorized", "forbidden", "authentication"].iter().any(|w| e.contains(w))
-        })
+        self.error.as_deref().is_some_and(admin::key_error)
     }
 
     pub fn set_error(&mut self, e: String) {
@@ -772,7 +782,11 @@ impl Page {
 
     // ---------------------------------------------------------------- drawing
 
-    /// Draws the sidebar in `side` (empty: folded) and the page in `r`.
+    /// The sidebar does not have the window's keyboard: no row mark, and the search box lets go.
+    pub fn side_left(&mut self) { self.side_on = false; self.search_focus = false; }
+
+    /// Draws the sidebar in `side` (empty: folded) and the page in `r`; `focused`: the sidebar has
+    /// the window's keyboard (the search box's caret).
     pub fn draw(&mut self, p: &mut Painter, cols: &Colours, side: Rect, r: Rect, m: &Metrics, focused: bool) {
         let pal = cols.pal;
         self.hits.clear();
@@ -910,12 +924,23 @@ impl Page {
             bottom += DESC_H - 6.0;
         }
         if !chips.is_empty() {
-            let sw = segments::bar_width(p, &chips).min((head.w - 2.0 * PAD).max(0.0));
-            let sr = Rect::new(head.x + PAD, bottom + 4.0, sw, 28.0);
+            // the chips wrap to further rows rather than squeeze: every one stays whole and reachable
+            let room = (head.w - 2.0 * PAD).max(0.0);
+            let widths: Vec<f32> = chips.iter().map(|c| segments::bar_width(p, &[*c])).collect();
             let hov = match self.hover { Some(Hit::Sub(i)) => Some(i), _ => None };
-            let key = kit::key(("admin-subnav", self.nav.side_id()));
-            for (i, rr) in kit::segments(p, pal, key, sr, &chips, self.chip_on(), hov).into_iter().enumerate() { self.hits.push((Hit::Sub(i), rr)); }
-            bottom = sr.bottom() + 8.0;
+            let on = self.chip_on();
+            let mut y = bottom + 4.0;
+            for (row, (start, end)) in chip_rows(&widths, room).into_iter().enumerate() {
+                let labels = &chips[start..end];
+                let sw = segments::bar_width(p, labels).min(room.max(1.0));
+                let sr = Rect::new(head.x + PAD, y, sw, 28.0);
+                let key = kit::key(("admin-subnav", self.nav.side_id(), row));
+                let sel = on.filter(|i| (start..end).contains(i)).map(|i| i - start);
+                let hv = hov.filter(|i| (start..end).contains(i)).map(|i| i - start);
+                for (i, rr) in kit::segments(p, pal, key, sr, labels, sel, hv).into_iter().enumerate() { self.hits.push((Hit::Sub(start + i), rr)); }
+                y = sr.bottom() + 4.0;
+            }
+            bottom = y + 4.0;
         }
         Rect::new(head.x, head.y, head.w, bottom - head.y)
     }
@@ -1692,7 +1717,7 @@ mod tests {
             assert_eq!(Nav::Dash(t).side_id(), "monitoring");
             assert_eq!(Nav::Dash(t).title(), "Monitoring");
         }
-        assert_eq!(Nav::Dash(0).title(), "Dashboard");
+        assert_eq!(Nav::Dash(0).title(), "Overview", "Bulwark's label");
         assert_eq!(side_label("queue"), "Delivery queue");
         // every page has a description line
         for (_, ids) in admin::GROUPS { for id in ids { assert!(!admin::page_info(id).0.is_empty(), "{id}"); } }
@@ -1751,11 +1776,38 @@ mod tests {
     #[test]
     fn a_refused_key_offers_its_place_in_settings() {
         let mut p = Page::new();
-        p.set_error("HTTP 401 Unauthorized".into());
-        assert!(p.key_refused());
+        for e in [admin::KEY_REJECTED.to_string(), admin::KEY_NO_PERMISSION.to_string(), crate::jmap::NO_PERMISSION.to_string(), admin::missing_key()] {
+            p.set_error(e.clone());
+            assert!(p.key_refused(), "{e}");
+        }
         assert_eq!(p.activate(Hit::KeyLink, 1), Act::KeySettings);
-        p.set_error("connection reset".into());
-        assert!(!p.key_refused());
+        for e in ["connection reset", "Admin request failed (401).", "HTTP 403 Forbidden"] {
+            p.set_error(e.into());
+            assert!(!p.key_refused(), "{e}");
+        }
+    }
+
+    /// Monitoring's ten chips wrap instead of squeezing: each keeps its width, none is lost.
+    #[test]
+    fn chips_wrap_so_every_one_is_reachable() {
+        let w = [80.0; 10];
+        assert_eq!(chip_rows(&w, 2000.0), vec![(0, 10)]);
+        assert_eq!(chip_rows(&w, 400.0), vec![(0, 5), (5, 10)]);
+        assert_eq!(chip_rows(&w, 50.0).len(), 10, "a chip wider than the room has its own row");
+        assert!(chip_rows(&[], 100.0).is_empty());
+    }
+
+    /// The sidebar losing the keyboard (F6, Shift+Tab, the rail) takes it from the search box,
+    /// so letters and Enter go to the page again.
+    #[test]
+    fn the_search_box_lets_go_when_the_sidebar_loses_the_keyboard() {
+        let mut p = Page::new();
+        p.search_focus = true;
+        p.side_on = true;
+        p.side_left();
+        assert!(!p.search_focus && !p.side_on);
+        use crate::ui::textin::Fields;
+        assert_eq!(p.text_focus(), None);
     }
 
     fn queue_page() -> Page {

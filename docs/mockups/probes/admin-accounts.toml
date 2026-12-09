@@ -24,7 +24,7 @@ tol = 4
 id = "AD.nav-on"
 pkg = "AD"
 kind = "color"
-at = [160, 498]
+at = [160, 202]
 token = "--on"
 tol = 4
 
@@ -34,11 +34,11 @@ pkg = "AD"
 kind = "edge"
 axis = "y"
 line = 700
-from = 95
-to = 130
+from = 111
+to = 146
 token = "--line"
 ctol = 6
-expect = 122
+expect = 138
 tol = 1
 
 [[probe]]

@@ -287,7 +287,7 @@ impl Shell {
         let Some(page) = self.admin.page.as_mut() else { return false };
         // the sidebar's search box: its menu, drags and Shift+F10 (`ui::textin`), then its typing
         if !modal && !folded {
-            let keyed = (keys_here || side_keys) && page.search_focus;
+            let keyed = side_keys && page.search_focus;
             if crate::ui::textin::before(cx, page, keyed, event) { cx.request_redraw_all(); return true; }
             if keyed && matches!(event, Event::Key(_) | Event::Text(_)) {
                 let r = page.search_rect;
@@ -337,8 +337,10 @@ impl Shell {
                 a
             }
             // a right press on an action form's field: its edit menu
-            Event::Press { x, y, button: Button::Right, .. } if modal && crate::ui::textin::Fields::text_at(&*page, x, y).is_some() => {
+            Event::Press { x, y, button: Button::Right, .. } if (modal || !folded) && crate::ui::textin::Fields::text_at(&*page, x, y).is_some() => {
                 let at = crate::ui::textin::Fields::text_at(&*page, x, y);
+                // the search box's edit menu: the box takes the keyboard first
+                if !modal { self.focus.focus(Fid::AdminSide); self.focus.pointer_used(); }
                 let a = page.press(x, y, 1);
                 crate::ui::textin::after_press(cx, page, at, true, event);
                 a
@@ -396,8 +398,9 @@ impl Shell {
         let side_on = focused && self.focus.is_focused(Fid::AdminSide);
         let col = self.col;
         if let Some(page) = self.admin.page.as_mut() {
-            if !side_on { page.side_on = false; }
-            page.draw(p, &col, side, f.content, &m, focused && self.focus.is_focused(Fid::Admin));
+            // the sidebar lost the keyboard (F6, Shift+Tab, the rail, the page): its row mark and the search box's go
+            if !side_on { page.side_left(); }
+            page.draw(p, &col, side, f.content, &m, side_on);
         }
     }
 

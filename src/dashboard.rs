@@ -707,7 +707,7 @@ fn fetch(a: &Admin, names: &[&str], from: i64, to: i64) -> Result<Vec<Sample>, S
 /// status says why. Blocking: call off the UI thread.
 pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) -> (Vec<DashRow>, String) {
     let res = (|| -> Result<Data, String> {
-        let a = Admin::new(c).ok_or_else(|| format!("Add a Stalwart admin API key in {}.", crate::settings::admin_key_place()))?;
+        let a = Admin::new(c).ok_or_else(crate::admin::missing_key)?;
         let to = chrono::Utc::now().timestamp();
         let (span, buckets) = match range { 0 => (3600, 60), 2 => (7 * 86400, 56), 3 => (30 * 86400, 60), _ => (86400, 48) };
         let from = to - span;
@@ -736,9 +736,9 @@ pub fn load_tab(c: &crate::jmap::Client, tab: usize, range: usize, h12: bool) ->
 }
 
 /// The dashboard's pages (tab index order of [`load_tab`]). The first is the admin's Dashboard
-/// (the Overview cards); the others are the sub-pages of Monitoring, Bulwark's name for them.
+/// page, "Overview" as Bulwark names it (sidebar id "dashboard"); the others are the sub-pages of Monitoring, Bulwark's name for them.
 /// "Task manager" is the WebUI's "Tasks" metrics, named apart from the Tasks list beside it.
-pub const TABS: [&str; 11] = ["Dashboard", "Network", "Delivery", "Security", "Message authentication", "Encryption",
+pub const TABS: [&str; 11] = ["Overview", "Network", "Delivery", "Security", "Message authentication", "Encryption",
     "Performance", "Storage", "Search index", "Task manager", "Cache"];
 
 /// The sidebar name of the metric pages (`TABS[1..]`), Bulwark's.

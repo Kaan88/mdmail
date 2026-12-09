@@ -3,13 +3,13 @@
 mock = "admin"
 demo = "mockups"
 theme = "dark"
-steps = ["admin open overview", "sleep 0.4", "hover 640 400", "sleep 0.5"]
+steps = ["admin open overview", "sleep 0.4", "hover 640 416", "sleep 0.5"]
 
 [[probe]]
 id = "AD.tip-chart-frame"
 pkg = "AD"
 kind = "present"
-rect = [560, 300, 860, 345]
+rect = [560, 316, 860, 361]
 token = "--popup-line"
 ctol = 3
 min = 40
