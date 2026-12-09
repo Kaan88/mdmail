@@ -485,6 +485,49 @@ fn the_pages_are_few_and_none_is_empty() {
     assert!(!p.rows.iter().any(|r| r.key == "admin.key"));
 }
 
+/// Lane 1 of the reorganisation (settings-plan.md §7, F67): every page and every id the later
+/// lanes move pages to is a `settings::page` constant, so a rename changes one place.
+#[test]
+fn page_ids_are_constants_and_labels_follow_bulwark() {
+    use settings::page;
+    use crate::ui::settings_page::{subtitle, tab_icon};
+    let current = [page::ACCOUNT, page::ADDRESSES, page::PRIVACY, page::GENERAL, page::APPEARANCE, page::NOTIFICATIONS,
+        page::ACCESSIBILITY, page::MESSAGE_LIST, page::READING, page::COMPOSING, page::RETENTION, page::RULES, page::FOLDERS,
+        page::CALENDAR, page::CONTACTS, page::FILES, page::AI, page::SYNC, page::BACKUP];
+    let ids: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
+    assert_eq!(ids.len(), current.len());
+    for id in current { assert!(ids.contains(&id), "{id} is a page"); }
+    for id in &ids {
+        assert!(!subtitle(id).is_empty(), "{id} has a subtitle");
+        assert!(*id == page::GENERAL || tab_icon(id) != crate::ui::icons::GEAR, "{id} has its own icon");
+    }
+    // the target ids are not pages yet; the ones that exist as aliases still open their page
+    for (future, today) in [(page::SECURITY, Some(page::PRIVACY)), (page::DESKTOP, Some(page::GENERAL)), (page::ORGANIZE, Some(page::FOLDERS)),
+        (page::FILTERS, Some(page::RULES)), (page::VACATION, Some(page::RULES)), (page::ABOUT, Some(page::BACKUP)),
+        (page::TROUBLESHOOTING, Some(page::BACKUP)), (page::RECOVERY, None)] {
+        assert!(!ids.contains(&future), "{future} is not a page yet");
+        assert_eq!(settings::page_def(future).map(|p| p.id), today, "{future}");
+    }
+    let label = |id| settings::page_def(id).unwrap().label;
+    assert_eq!(label(page::ACCOUNT), "Account");
+    assert_eq!(label(page::PRIVACY), "Password & sign-in");
+    assert_eq!(label(page::SYNC), "Backup & sync");
+    // no earlier name is a current label
+    for p in &settings::PAGES {
+        for name in p.earlier_names { assert!(!settings::PAGES.iter().any(|q| q.label == *name), "{name}"); }
+    }
+    // nav headings: none / Mail / Apps / none
+    let tabs = Settings::with_prefs(Default::default()).tab_models();
+    let heads: Vec<&str> = tabs.iter().map(|t| t.header.as_str()).filter(|h| !h.is_empty()).collect();
+    assert_eq!(heads, ["Mail", "Apps"]);
+    // search still finds pages by the names they had
+    let mut p = crate::ui::settings_page::Page::new(false, acc());
+    for (q, id) in [("accounts", page::ACCOUNT), ("security", page::PRIVACY), ("sync & backup", page::SYNC), ("password", page::PRIVACY)] {
+        p.search(q);
+        assert!(p.shown().iter().any(|&i| p.tabs[i].id == id), "{q} finds {id}");
+    }
+}
+
 #[test]
 fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     for (old, new) in [("message_list", "message_list"), ("security", "privacy"), ("vacation", "rules"), ("filters", "rules"), ("organize", "folders"),

@@ -142,7 +142,7 @@ Accessibility features for now.
 
 Lanes, in order (S about half a day, M one to two days; detail in settings-plan.md §7):
 
-1. Page ids and labels, no moves (S).
+1. Page ids and labels, no moves (S). Done 2026-12-09, with F67 (page id constants).
 2. Swap `privacy`→`security` and `backup`→`about`, split out Troubleshooting (M).
 3. Privacy & security page (S).
 4. Account absorbs Addresses (M).

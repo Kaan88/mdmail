@@ -23,16 +23,16 @@ fn index() -> &'static [PageEntry] {
 // or an open editor. Keep the field aliases here so search can route before any of them are drawn.
 fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
     match page {
-        "account" => &[
+        settings::page::ACCOUNT => &[
             ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts"),
             ("Account", "storage usage quota"),
             ("All mail", "All mail view All mail folder selection Show Hide Include Exclude Use defaults"),
         ],
-        "addresses" => &[
+        settings::page::ADDRESSES => &[
             ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version"),
             ("My other addresses", "personal addresses new address remove address"),
         ],
-        "privacy" => &[
+        settings::page::PRIVACY => &[
             ("Change password", "current password new password confirm new password verification code"),
             ("Two-step sign-in", "two-factor 2FA TOTP authenticator verification code secret key setup link copy link"),
             ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
@@ -42,7 +42,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again"),
             ("Create masked address", "new masked address website (optional) domain description (optional) refresh"),
         ],
-        "rules" => &[
+        settings::page::RULES => &[
             ("Out of office", "vacation automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
             ("Message", "subject message HTML unsaved message save message discard edits"),
             ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
@@ -50,15 +50,15 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Script", "Sieve active script edit the mail filter script"),
             ("Filter options", "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter"),
         ],
-        "folders" => &[
+        settings::page::FOLDERS => &[
             ("Email tags", "new tag tag name rename tag colour color delete tag"),
             ("Your folders", "new folder create rename delete folder folder subscription counter folder message count folder icon"),
             ("Standard folder roles", "inbox drafts sent trash archive spam junk"),
         ],
-        "retention" => &[("Recover deleted items", "restore recoverable messages deleted mail")],
-        "calendar" => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
-        "contacts" => &[("Address books", "new address book create address book name default address book set as default delete address book")],
-        "ai" => &[
+        settings::page::RETENTION => &[("Recover deleted items", "restore recoverable messages deleted mail")],
+        settings::page::CALENDAR => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
+        settings::page::CONTACTS => &[("Address books", "new address book create address book name default address book set as default delete address book")],
+        settings::page::AI => &[
             ("Connections", "show save API key test connection base URL endpoint local Claude connections menu"),
             ("Assistant memory", "memory & history saved note delete note"),
             ("Chat history", "view transcript saved chat"),
@@ -70,18 +70,14 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
 fn contains(text: &str, q: &str) -> bool { text.to_lowercase().contains(q) }
 
 pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
-    if id == "privacy" && q == "privacy" { return false; }
+    if id == settings::page::PRIVACY && q == "privacy" { return false; }
     contains(label, q)
         || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
             page.aliases.iter().any(|alias| contains(&alias.replace('_', " "), q))
         }))
-        || (q.len() > 1 && match id {
-            "account" => contains("Account & addresses", q),
-            "privacy" => contains("Privacy & security; Password & sign-in", q),
-            "rules" => contains("Filters & out of office", q),
-            "sync" | "backup" => contains("About & backup; Backup & reset", q),
-            _ => false,
-        })
+        || (q.len() > 1 && settings::page_def(id).is_some_and(|page| {
+            page.earlier_names.iter().any(|name| contains(name, q))
+        }))
 }
 
 pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
@@ -166,10 +162,10 @@ pub(super) fn parent_off(rows: &[SettingRow], parent: &str) -> bool {
 
 pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     let fixed = match key {
-        "all-mail:all:" => Some(("account", "All mail view")),
-        "externalContentPolicy" => Some(("reading", "Remote content")),
-        "trustedSenders" | "trustedSendersText" => Some(("reading", "Trusted senders")),
-        "recover-deleted-items" => Some(("retention", "Recover deleted items")),
+        "all-mail:all:" => Some((settings::page::ACCOUNT, "All mail view")),
+        "externalContentPolicy" => Some((settings::page::READING, "Remote content")),
+        "trustedSenders" | "trustedSendersText" => Some((settings::page::READING, "Trusted senders")),
+        "recover-deleted-items" => Some((settings::page::RETENTION, "Recover deleted items")),
         _ => None,
     };
     if let Some((page, label)) = fixed { return Some((page, label.into())); }
@@ -179,7 +175,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn account_page(id: &str) -> bool { matches!(id, "addresses" | "privacy" | "folders" | "rules") }
+pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::ADDRESSES | settings::page::PRIVACY | settings::page::FOLDERS | settings::page::RULES) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }

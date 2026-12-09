@@ -682,6 +682,8 @@ pub struct PageDef {
     pub group: &'static str,
     pub parts: &'static [Part],
     pub aliases: &'static [&'static str],
+    /// Labels the page had before, so search still finds it by them.
+    pub earlier_names: &'static [&'static str],
 }
 
 /// The page ids, once: a page is named by these everywhere, never by a string typed again.
@@ -703,29 +705,42 @@ pub mod page {
     pub const ADDRESSES: &str = "addresses";
     pub const SYNC: &str = "sync";
     pub const BACKUP: &str = "backup";
+    pub const MESSAGE_LIST: &str = "message_list";
+    pub const RETENTION: &str = "retention";
+    // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Not
+    // pages yet: today `security`, `desktop`, `organize`, `filters`, `vacation` and `about` are
+    // aliases of the current pages.
+    pub const SECURITY: &str = "security";
+    pub const DESKTOP: &str = "desktop";
+    pub const ORGANIZE: &str = "organize";
+    pub const FILTERS: &str = "filters";
+    pub const VACATION: &str = "vacation";
+    pub const RECOVERY: &str = "recovery";
+    pub const TROUBLESHOOTING: &str = "troubleshooting";
+    pub const ABOUT: &str = "about";
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
 pub const PAGES: [PageDef; 19] = [
-    PageDef { id: page::ACCOUNT, label: "Accounts", group: "accounts", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[] },
-    PageDef { id: page::ADDRESSES, label: "Addresses & signatures", group: "accounts", parts: &[all("addresses")], aliases: &["identities"] },
-    PageDef { id: page::PRIVACY, label: "Security", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["security", "admin"] },
-    PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &["desktop"] },
-    PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[] },
-    PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[] },
-    PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[] },
-    PageDef { id: "message_list", label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[] },
-    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("privacy"), all("spam")], aliases: &["spam"] },
-    PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[] },
-    PageDef { id: "retention", label: "Deleting & retention", group: "mail", parts: &[all("retention"), all("recover")], aliases: &["recover"] },
-    PageDef { id: page::RULES, label: "Rules & auto-reply", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &["vacation", "filters"] },
-    PageDef { id: page::FOLDERS, label: "Folders & tags", group: "mail", parts: &[all("organize")], aliases: &["organize"] },
-    PageDef { id: page::CALENDAR, label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"] },
-    PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"] },
-    PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[] },
-    PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[] },
-    PageDef { id: page::SYNC, label: "Sync & backup", group: "bottom", parts: &[all("sync")], aliases: &["backup & reset"] },
-    PageDef { id: page::BACKUP, label: "About & updates", group: "bottom", parts: &[all("backup")], aliases: &["about", "troubleshooting"] },
+    PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[], earlier_names: &["Accounts", "Account & addresses"] },
+    PageDef { id: page::ADDRESSES, label: "Addresses & signatures", group: "accounts", parts: &[all("addresses")], aliases: &["identities"], earlier_names: &[] },
+    PageDef { id: page::PRIVACY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &[page::SECURITY, "admin"], earlier_names: &["Security", "Privacy & security"] },
+    PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &[page::DESKTOP], earlier_names: &[] },
+    PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("privacy"), all("spam")], aliases: &["spam"], earlier_names: &[] },
+    PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::RETENTION, label: "Deleting & retention", group: "mail", parts: &[all("retention"), all("recover")], aliases: &["recover"], earlier_names: &[] },
+    PageDef { id: page::RULES, label: "Rules & auto-reply", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &[page::VACATION, page::FILTERS], earlier_names: &["Filters & out of office"] },
+    PageDef { id: page::FOLDERS, label: "Folders & tags", group: "mail", parts: &[all("organize")], aliases: &[page::ORGANIZE], earlier_names: &[] },
+    PageDef { id: page::CALENDAR, label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"], earlier_names: &[] },
+    PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"], earlier_names: &[] },
+    PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[], earlier_names: &[] },
+    PageDef { id: page::SYNC, label: "Backup & sync", group: "bottom", parts: &[all("sync")], aliases: &["backup & reset"], earlier_names: &["Sync & backup", "About & backup", "Backup & reset"] },
+    PageDef { id: page::BACKUP, label: "About & updates", group: "bottom", parts: &[all("backup")], aliases: &[page::ABOUT, page::TROUBLESHOOTING], earlier_names: &["About & backup", "Backup & reset"] },
 ];
 
 /// The page `id` names, by its own id or one of the old ones it took in.
@@ -1242,7 +1257,7 @@ impl Settings {
         let mut last = String::new();
         for (id, label, group, icon, indent) in self.tab_list() {
             let header = if group != last {
-                let h = match group.as_str() { "accounts" => "Accounts", "top" => "App", "mail" => "Mail", "apps" => "Apps", "bottom" => "Maintenance", _ => "" };
+                let h = match group.as_str() { "mail" => "Mail", "apps" => "Apps", _ => "" };
                 last = group.clone();
                 h.to_string()
             } else { String::new() };

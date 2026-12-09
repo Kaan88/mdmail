@@ -306,24 +306,25 @@ fn lines_preview(text: &str, desc: &str) -> String {
 /// The line under a page's title (`docs/mockups/settings-*.html`).
 pub fn subtitle(id: &str) -> &'static str {
     match id {
-        "account" => "Manage sign-ins and mail across accounts.",
-        "addresses" => "Choose the addresses and signatures you send from.",
-        "privacy" => "Passwords, sign-in and access to your mail account.",
-        "notifications" => "New mail, reminders and the sound they make.",
-        "general" => "Dates, times, startup and links.",
-        "appearance" => "Customise the look and feel of mdmail.",
-        "accessibility" => "Reading, contrast, motion and the keyboard.",
-        "reading" => "Opening messages, attachments and remote content.",
-        "composing" => "Writing, replying and sending.",
-        "rules" => "The automatic reply while you are away, and the filters the server runs on new mail.",
-        "folders" => "Organise mail with folders and tags.",
-        "calendar" => "Views, working days, calendars and tasks.",
-        "contacts" => "The contact list, import and export, and your address books.",
-        "files" => "How files show, and how messages saved as files are named.",
-        "ai" => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
-        "retention" => "Choose how mail is archived, deleted and recovered.",
-        "sync" => "Sync settings between devices and back them up.",
-        "backup" => "Check for updates, refresh cached data or reset settings.",
+        settings::page::ACCOUNT => "Manage sign-ins and mail across accounts.",
+        settings::page::ADDRESSES => "Choose the addresses and signatures you send from.",
+        settings::page::PRIVACY => "Passwords, sign-in and access to your mail account.",
+        settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
+        settings::page::GENERAL => "Dates, times, startup and links.",
+        settings::page::APPEARANCE => "Customise the look and feel of mdmail.",
+        settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
+        settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
+        settings::page::READING => "Opening messages, attachments and remote content.",
+        settings::page::COMPOSING => "Writing, replying and sending.",
+        settings::page::RULES => "The automatic reply while you are away, and the filters the server runs on new mail.",
+        settings::page::FOLDERS => "Organise mail with folders and tags.",
+        settings::page::CALENDAR => "Views, working days, calendars and tasks.",
+        settings::page::CONTACTS => "The contact list, import and export, and your address books.",
+        settings::page::FILES => "How files show, and how messages saved as files are named.",
+        settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
+        settings::page::RETENTION => "Choose how mail is archived, deleted and recovered.",
+        settings::page::SYNC => "Sync settings between devices and back them up.",
+        settings::page::BACKUP => "Check for updates, refresh cached data or reset settings.",
         _ => "",
     }
 }
@@ -332,20 +333,20 @@ pub fn subtitle(id: &str) -> &'static str {
 pub fn tab_icon(id: &str) -> &'static str {
     use crate::ui::icons as i;
     match id {
-        "account" | "addresses" => i::USER,
-        "privacy" => i::SHIELD,
-        "notifications" => i::BELL,
-        "accessibility" => i::EYE,
-        "reading" | "message_list" => i::MAIL,
-        "composing" => i::EDIT,
-        "rules" => i::FILTER,
-        "folders" => i::FOLDER,
-        "files" => i::FOLDER_OPEN,
-        "calendar" => i::CALENDAR,
-        "contacts" => i::CONTACTS,
-        "backup" | "retention" | "sync" => i::ARCHIVE,
-        "appearance" => i::PALETTE,
-        "ai" => i::STAR,
+        settings::page::ACCOUNT | settings::page::ADDRESSES => i::USER,
+        settings::page::PRIVACY => i::SHIELD,
+        settings::page::NOTIFICATIONS => i::BELL,
+        settings::page::ACCESSIBILITY => i::EYE,
+        settings::page::READING | settings::page::MESSAGE_LIST => i::MAIL,
+        settings::page::COMPOSING => i::EDIT,
+        settings::page::RULES => i::FILTER,
+        settings::page::FOLDERS => i::FOLDER,
+        settings::page::FILES => i::FOLDER_OPEN,
+        settings::page::CALENDAR => i::CALENDAR,
+        settings::page::CONTACTS => i::CONTACTS,
+        settings::page::BACKUP | settings::page::RETENTION | settings::page::SYNC => i::ARCHIVE,
+        settings::page::APPEARANCE => i::PALETTE,
+        settings::page::AI => i::STAR,
         _ => i::GEAR,
     }
 }
@@ -559,7 +560,7 @@ impl Page {
     /// The page pinned under the list (Backup & reset) while no search is on.
     fn pinned_tab(&self) -> Option<usize> {
         if !self.query.is_empty() { return None; }
-        self.tabs.iter().position(|t| t.id == "backup")
+        self.tabs.iter().position(|t| t.id == settings::page::BACKUP)
     }
 
     /// The form row under `x, y` (inside the scrolling body), as the index `row_rect` takes.
@@ -619,7 +620,7 @@ impl Page {
             let t = &self.tabs[i];
             self.query.is_empty() || catalog::page_hit(&t.id, &t.label, &self.query)
                 || (!self.accounts_only && catalog::page_has_rows(&t.id, &self.query, self.store))
-                || (t.id == "account" && self.managed_accounts.iter().any(|r| catalog::row_hit(r, &self.query)))
+                || (t.id == settings::page::ACCOUNT && self.managed_accounts.iter().any(|r| catalog::row_hit(r, &self.query)))
         }).collect();
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
@@ -675,7 +676,7 @@ impl Page {
     pub fn load(&mut self) {
         let s = Settings::load();
         let id = self.tab_id().to_string();
-        if id == "ai" && self.ai_form.is_none() {
+        if id == settings::page::AI && self.ai_form.is_none() {
             self.ai_form = Some(if self.store { crate::assistant::config::Settings::load() } else { ai::for_file() });
             self.ai_saved = self.ai_form.clone();
         }
@@ -955,7 +956,7 @@ impl Page {
     fn rows_of(&self, s: &Settings, id: &str, cfg: &crate::ai::Config) -> Vec<SettingRow> {
         if self.accounts_only { return self.managed_accounts.clone(); }
         let srv = self.srv.clone();
-        let mut rows = if id == "ai" {
+        let mut rows = if id == settings::page::AI {
             // Search can read these rows before the AI page is opened. Never read keys for search.
             let scratch;
             let draft = if let Some(draft) = &self.ai_form { draft } else { scratch = ai::for_file(); &scratch };
@@ -967,18 +968,18 @@ impl Page {
             })
         };
         // the tags are mdmail's own rows, inside the Email tags section after its tree switch
-        if id == "folders" && !self.accounts_only {
+        if id == settings::page::FOLDERS && !self.accounts_only {
             let login = self.login.clone().unwrap_or_else(crate::mail::view_login);
             let tags = s.tag_rows(&login, &self.tag_name, &self.tag_colour);
             let at = rows.iter().position(|r| r.key == "nestedTags").map_or(0, |i| i + 1);
             rows.splice(at..at, tags);
         }
         let memory_tab = { let view = self.ai_view_now(); view.all || view.tab == ai::Tab::Memory };
-        if id == "ai" && memory_tab && (self.login.is_none() || !self.store) {
+        if id == settings::page::AI && memory_tab && (self.login.is_none() || !self.store) {
             rows.push(row_of("section", String::new(), "Assistant memory", "", ""));
             rows.push(row_of("value", String::new(), "Sign in to see the notes and chats kept for an account.", "", ""));
         }
-        if let Some(account) = self.login.as_deref().filter(|_| id == "ai" && self.store && memory_tab) {
+        if let Some(account) = self.login.as_deref().filter(|_| id == settings::page::AI && self.store && memory_tab) {
             let store = crate::assistant::memory::Store::profile();
             let row = |kind: &str, key: String, label: &str, desc: &str, text: &str| SettingRow {
                 kind: kind.into(), key, label: label.into(), desc: desc.into(), text: text.into(), ..Default::default()
@@ -1001,14 +1002,14 @@ impl Page {
                 }
             }
         }
-        if id == "addresses" {
+        if id == settings::page::ADDRESSES {
             if let Some(login) = &self.login { rows.extend(self.other_address_rows(s, login)); }
         }
-        if id == "account" {
+        if id == settings::page::ACCOUNT {
             rows.splice(0..0, self.managed_accounts.iter().cloned());
             rows.extend(crate::shared_mail::settings_rows(s));
         }
-        if id == "ai" && self.store && crate::device_sync::status().keys_locked {
+        if id == settings::page::AI && self.store && crate::device_sync::status().keys_locked {
             for row in rows.iter_mut().filter(|row| row.kind == "password" && row.key.starts_with("ai.c.")) {
                 row.desc.push_str(" Synced keys are locked on this device.");
             }
@@ -1051,7 +1052,7 @@ impl Page {
         if self.tab_id() != "folders" || self.login.clone().unwrap_or_else(crate::mail::view_login) != login {
             return Act::None;
         }
-        if self.row_by_key("folders", &format!("tag.rename:{tag}")).is_none() { return Act::None; }
+        if self.row_by_key(settings::page::FOLDERS, &format!("tag.rename:{tag}")).is_none() { return Act::None; }
         if choice == usize::MAX { return Act::Button(format!("tag.delete:{tag}")); }
         let row = row_of("select", format!("tag.colour:{tag}"), "Colour", "", "");
         self.tag_apply(&row, FormValue::Choice(choice))
@@ -1284,7 +1285,7 @@ impl Page {
     }
 
     fn form_row_index(&self, id: u32) -> Option<usize> {
-        if id == AI_MODEL { (self.tab_id() == "ai").then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
+        if id == AI_MODEL { (self.tab_id() == settings::page::AI).then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
         else { let index = (id & !CHILD_ID) as usize; self.rows.get(index).map(|_| index) }
     }
 
@@ -2067,10 +2068,10 @@ impl Page {
     pub fn reveal_nav(&mut self, i: usize) {
         if self.nav_area.h <= 0.0 || !self.query.is_empty() { self.nav_reveal = true; return; }
         self.nav_reveal = false;
-        if self.tabs.get(i).is_some_and(|t| t.id == "backup") { return; }
+        if self.tabs.get(i).is_some_and(|t| t.id == settings::page::BACKUP) { return; }
         let mut y = 10.0;
         for &j in &self.shown {
-            if self.tabs[j].id == "backup" { continue; }
+            if self.tabs[j].id == settings::page::BACKUP { continue; }
             y += self.nav_gap(j, false);
             if j == i { break; }
             y += NAV_ROW;
@@ -2211,7 +2212,7 @@ impl Page {
         // a search shows the matching pages without the group headings
         let filtered = !self.query.is_empty();
         // Backup & reset is pinned under the list (the mockup), unless a search is on
-        let pinned = (!filtered).then(|| self.tabs.iter().position(|t| t.id == "backup")).flatten();
+        let pinned = (!filtered).then(|| self.tabs.iter().position(|t| t.id == settings::page::BACKUP)).flatten();
         let nav = match pinned {
             Some(_) => Rect::new(nav.x, nav.y, nav.w, (nav.h - NAV_ROW - 13.0).max(0.0)),
             None => nav,
