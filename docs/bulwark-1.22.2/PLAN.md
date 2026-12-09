@@ -192,7 +192,7 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
 13. Admin layout (M, can run any time after lane 1). Done 2026-12-09 (branch `settings/lane13-admin`): Bulwark's
     groups (Dashboard; Server; Operations; System with Monitoring and Logs), a search box, a description line and chips.
 14. Clean-up and CHANGELOG (S). Done 2026-12-09 (branch `settings/lane14-cleanup`): the eleven Accessibility pointer rows are out of the schema (never drawn, so users see no change; search aliases for their words are left to another lane), a test checks no page keeps an empty heading, the CHANGELOG has the Settings entry.
-15. Optional: section chips under the page title (S–M).
+15. ~~Section chips under the page title~~ — **scrapped by the owner (2026-12-09): no SectionNav jump chips in Settings. Do not propose again.**
 
 ## Suggested order of work
 

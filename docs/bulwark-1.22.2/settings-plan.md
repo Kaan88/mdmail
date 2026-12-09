@@ -14,7 +14,7 @@ Scope: one person on their own Stalwart accounts. The team and organisation feat
 - Route `/[locale]/settings/[[...segments]]`, which is `/settings/<tab>[/<section>]`. Component: `components/settings/settings-app.tsx`.
 - Left nav in four groups (`components/settings/settings-tab-icons.ts` `SETTINGS_NAV_GROUPS`). Only **Mail** and **Apps** have headings. A rule separates each group.
 - Under the nav sit the **Show advanced settings** switch and Sign out. On the phone the nav is a screen of its own with Back.
-- Each page starts with a **SectionNav** jump row: one chip per section, shown when the page has 2 or more sections.
+- Each page starts with a **SectionNav** jump row: one chip per section, shown when the page has 2 or more sections. (Bulwark only; mdmail scrapped this, owner 2026-12-09.)
 
 | # | Group | id | Label (en) | Shown when (capability gate) |
 |---|---|---|---|---|
@@ -607,7 +607,7 @@ Flagged only, not designed. Items marked cut or archived are noted as such.
   | About & updates | "About & backup" |
 
 - **Row aliases** (`row_aliases`): add Bulwark's synonyms for moved rows: "dark mode", "tray", "autostart", "default app", "2FA", "password", "vacation", "DSN", "block images", "threads", "reading pane".
-- **SectionNav**: optional. The form could show jump chips under the title when a page has 3 or more sections. Account, Composing, Accessibility and Message list get long after the merges. This is an S lane in the toolkit or the page.
+- **SectionNav**: scrapped by the owner (2026-12-09). mdmail Settings has no jump chips; do not propose them again.
 
 ### 5.2 Scope labels
 
@@ -698,7 +698,7 @@ Each lane builds and passes tests on its own. S is about half a day, M one to tw
 | L12 | **Done 2026-12-09 (branch `settings/lane12-search`).** `catalog.rs` ports Bulwark's `searchWords`/`matchesAllWords`/`matchesSubResult` (`lib/settings-search.ts:610-657`): every query word must start a word (CJK/Thai by substring), all in one row (name + choices/button text, description, aliases); a single word under 6 letters ignores the description. `page_hit` matches label, id, aliases and earlier names as one text (`settings-app.tsx:846`); `sections` treats heading + terms as one row; section headings in `matching_rows` and `page_matches` use the same rule. Bulwark's en synonyms (`uxs_structure.search`, `uxp2_settings.search`) added to `row_aliases` or `extra` terms where mdmail has the row. **Search matcher**: Bulwark's word-prefix, all-words-in-one-row rule; Bulwark synonyms as `row_aliases`. | M | `catalog.rs` (`row_hit`, `page_hit`, `page_has_rows`, `sections`), `settings_page.rs` search tests (~3230, 3622), wiring test |
 | L13 | **Done 2026-12-09 (branch `settings/lane13-admin`).** Sidebar in `admin::GROUPS` (Dashboard; Server: Accounts, Domains, Delivery queue, DMARC reports, Cluster; Operations: Tasks, Actions; System: Monitoring, Logs) with plain headings (the Dashboard/Management expanders are gone); Overview keeps Bulwark's label "Overview" (sidebar id `dashboard`), the ten metric pages are Monitoring with chips under the header (it opens on the last one shown, or the one a search names). Search box over pages (settings matcher, `admin::page_info` keywords). Header has a description line; Tasks/Cluster sub-pages moved from the title row to the chips row. Old ids (`overview`, `network`…) still parse. A refused key (401/403) shows an "Admin key" button that opens Password & sign-in. **Admin shell alignment** (§3.1): grouped sidebar with headings, Monitoring split from Dashboard, admin search box, page header line. The key stays in Password & sign-in; the Admin empty state links there. | M | `src/admin.rs` (`SECTIONS` → groups + keywords), `src/dashboard.rs` (`TABS`), `src/ui/admin_page.rs`, `src/ui/window/admin_view.rs` |
 | L14 | **Done 2026-12-09 (branch `settings/lane14-cleanup`).** The eleven keyless Accessibility "info" rows are removed from `ui/settings-schema.json` (they were already skipped by `schema_rows_in`); `tidy()` re-checked after all moves, test `no_page_has_an_empty_heading_and_accessibility_has_no_pointer_rows` added; CHANGELOG entry written. Not regenerated: the hand-drawn `docs/mockups/settings-*.html` and probes (no Settings dump files are stored in the repo; the demo `settings rows` dump needs a running window). **Clean-up**: drop the Accessibility info rows; re-check the `tidy()` empty-heading rule after all moves; regenerate the mockup and automation Settings dumps; CHANGELOG entry ("Existing page links and names still resolve" plus the earlier-names list). | S | `settings.rs` (`schema_rows_in` "info" handling), `docs/mockups/*`, `CHANGELOG.md` |
-| L15 (opt.) | **SectionNav chips** under the page title for pages with 3+ sections. | S–M | `settings_page.rs` (`draw_page`), maybe `markdown-shared-rs` `settings::Form` |
+| L15 | **Scrapped by the owner (2026-12-09).** No SectionNav jump chips under page titles. Do not propose again. | — | `settings_page.rs` (`draw_page`), maybe `markdown-shared-rs` `settings::Form` |
 
 Ordering:
 
