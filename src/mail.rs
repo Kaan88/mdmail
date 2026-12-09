@@ -1101,7 +1101,7 @@ fn plain((emails, total, threads): (Vec<Value>, usize, HashMap<String, usize>)) 
     crate::jmap::ListPage { emails, total, threads, ..Default::default() }
 }
 
-/// Bulwark's unread-first Inbox (Settings > Reading > Inbox type, `settings::inbox_type`): the
+/// Bulwark's unread-first Inbox (Settings > Message list > Inbox type, `settings::inbox_type`): the
 /// newest `mvUnreadSectionSize` unread messages on top, then the read ones. UI thread only.
 pub fn unread_first_size(filter: &Value) -> Option<usize> {
     let p = crate::settings::Settings::load();

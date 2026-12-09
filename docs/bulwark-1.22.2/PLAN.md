@@ -150,7 +150,7 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
 6. Desktop app page (S). Done 2026-12-09 (branch `settings/lane6-desktop`).
 7. Message list absorbs Deleting & retention (S). Done 2026-12-09 (branch `settings/lane7-messagelist`).
 8. Reading › Downloads (S). Done 2026-12-09 (branch `settings/lane8-reading`).
-9. Notifications in Bulwark's order (S).
+9. Notifications regroup (S). Done 2026-12-09 (branch `settings/lane9-notifications`).
 10. Accessibility homes, as Bulwark (M).
 11. Capability gating (M). Recover deleted items also needs a password or app-password session: no
     OAuth scope except `full` (which mdmail never asks for) allows `x:ArchivedItem` on v1.2.4.

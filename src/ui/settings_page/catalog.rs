@@ -94,6 +94,7 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "notificationSoundChoice" => &["Tone"],
         "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
         "filenameSpaceReplacement" => &["Spaces"],
+        "spam.showClean" => &["Show for clean mail too"],
         "ai.effort" => &["Effort"],
         "senderFavicons" => &["Sender pictures from the web"],
         "showAvatarsInJunk" => &["Show avatars in Spam"],
@@ -123,7 +124,7 @@ pub(super) fn sections<'a>(id: &str, q: &'a str) -> impl Iterator<Item = &'stati
 
 // The reason doubles as enabled help, so switching a parent does not change row height.
 pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
-    use crate::notify::{DEVICE_KEY, PREVIEW_KEY, TONE_KEY};
+    use crate::notify::{DEVICE_KEY, PREVIEW_KEY};
     Some(match key {
         "desktop.startMinimized" => ("desktop.startAtLogin", "Available when the app starts at sign-in."),
         "calendarDayEndHour" => ("calendarLimitHours", "Available when Limit visible hours is on."),
@@ -136,7 +137,7 @@ pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
         "unreadBadgeAllAccounts" => ("faviconUnreadBadge", "Available when the taskbar unread count is on."),
         "emailNotificationSound" | "pushNotifyInboxOnly" => ("emailNotificationsEnabled", "Available when mail notifications are on."),
         "calendarNotificationSound" => ("calendarNotificationsEnabled", "Available when event notifications are on."),
-        TONE_KEY | PREVIEW_KEY => (DEVICE_KEY, "Available when system notifications are on."),
+        PREVIEW_KEY => (DEVICE_KEY, "Available when system notifications are on."),
         "mvUnreadSectionSize" => ("mvInboxType", "Available when Inbox type is Unread first."),
         "hoverActionsCorner" => ("hoverActionsMode", "Available when actions float in a corner."),
         "accentCustom" => ("accent", "Available when you choose a custom accent colour."),

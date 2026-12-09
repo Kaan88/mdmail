@@ -76,7 +76,7 @@ pub enum Cmd {
     BlockSender,
     AddSender,
     DownloadAll,
-    /// Save the open message as .eml, then what Settings > Files > After export says.
+    /// Save the open message as .eml, then what Settings > Reading > Downloads > After export says.
     SaveEml,
     /// Save the open message as one of the user's templates.
     SaveTemplate,
@@ -2201,7 +2201,7 @@ impl Shell {
     }
 
     /// Saves the open message as .eml where the user says (Bulwark useEmailExport: the name by
-    /// the file name settings), then archives or deletes it as Settings > Files > After export
+    /// the file name settings), then archives or deletes it as Settings > Reading > Downloads > After export
     /// says (`dlnames::post_export`); a failed or cancelled save does neither.
     pub(super) fn save_eml(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some((m, id)) = self.rx.eml_export_source() else { return };

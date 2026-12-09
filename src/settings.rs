@@ -794,13 +794,12 @@ const COMPOSING: [Group; 3] = [
     ("Replying", "", &["defaultReplyMode", "replyUnderMessage", "quickReplyEnabled", "autoSelectReplyIdentity", "replyIdentityMatch", "signatureNewMailEnabled", "signatureReplyForwardEnabled", "signaturePosition", "signatureSeparatorEnabled"]),
     ("Before sending", "", &["sendDelaySeconds", "sendConfirmation", "attachmentReminderEnabled", "emptySubjectWarningEnabled", "placeholderWarningEnabled"]),
 ];
-const NOTIFICATIONS: [Group; 7] = [
-    ("Notifications", "", &[crate::notify::DEVICE_KEY]),
-    ("New mail", "", &["emailNotificationsEnabled", "pushNotifyInboxOnly", "emailNotificationSound"]),
-    ("Calendar reminders", "", &["calendarNotificationsEnabled", "calendarNotificationSound"]),
-    ("Sound and previews", "", &[crate::notify::TONE_KEY, crate::notify::PREVIEW_KEY]),
+const NOTIFICATIONS: [Group; 6] = [
     ("Do not disturb", "", &["doNotDisturb"]),
-    ("Taskbar badge", "", &["faviconUnreadBadge", "unreadBadgeAllAccounts"]),
+    ("New mail", "", &["emailNotificationsEnabled", "pushNotifyInboxOnly", "emailNotificationSound", "faviconUnreadBadge", "unreadBadgeAllAccounts"]),
+    ("Calendar notifications", "", &["calendarNotificationsEnabled", "calendarNotificationSound"]),
+    ("Sound", "", &[crate::notify::TONE_KEY]),
+    ("On this computer", "", &[crate::notify::DEVICE_KEY, crate::notify::PREVIEW_KEY]),
     ("In-app notices", "", &["toastDuration"]),
 ];
 const CALENDAR: [Group; 3] = [
