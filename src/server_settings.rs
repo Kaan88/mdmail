@@ -571,6 +571,7 @@ pub fn set_account(cache: &Shared, key: &str) {
     clear_tpl_form(&mut k);
     (k.templates, k.tpl_state) = (vec![], 0);
     (k.archived, k.archived_pos, k.archived_more, k.archived_oauth) = (vec![], 0, false, false);
+    k.archive_unlicensed = None;
     clear_vacation(&mut k);
 }
 
@@ -854,6 +855,8 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
                 if k.account != key { return Ok(()); }
                 k.archived_oauth = false;
+                // the archive answered: a licence was added since, Recover is listed again
+                k.archive_unlicensed = None;
                 (k.archived, k.archived_pos) = (vec![], 0);
                 absorb_archived(&mut k, all);
             }
@@ -2368,7 +2371,10 @@ mod tests {
         });
         let cache = Shared::default();
         set_account(&cache, &c.state_key());
+        // a licence answer from before goes once the archive answers
+        cache.lock().unwrap().archive_unlicensed = Some(c.state_key());
         load("recover", &c, &cache);
+        assert_eq!(cache.lock().unwrap().archive_unlicensed, None);
         let n = |cache: &Shared| { let k = cache.lock().unwrap(); (k.archived.len(), k.archived_more) };
         assert_eq!(n(&cache), (100, true));
         // Load more, then the reload every Settings job ends with

@@ -242,8 +242,11 @@ pub struct Caps {
 }
 
 impl Caps {
-    pub fn from_session(session: &serde_json::Value, oauth: bool) -> Caps {
-        let has = |cap: &str| session["capabilities"].get(cap).is_some();
+    /// Read from the shown account's `accountCapabilities` (Stalwart v1.2.4 lists
+    /// `urn:stalwart:jmap` only there, never in the session-level capabilities).
+    pub fn from_session(session: &serde_json::Value, account: &str, oauth: bool) -> Caps {
+        let has = |cap: &str| crate::jmap::account_supports(session, cap, account)
+            || (cap == "urn:stalwart:jmap" && crate::security::management_capability(session, account).is_some());
         Caps {
             sieve: has("urn:ietf:params:jmap:sieve"),
             vacation: has("urn:ietf:params:jmap:vacationresponse"),
@@ -1059,7 +1062,11 @@ impl Page {
             let draft = if let Some(draft) = &self.ai_form { draft } else { scratch = ai::for_file(); &scratch };
             ai::rows(draft, &self.ai_view_now())
         } else {
+            // a page this session lacks is not read from the server (Recover aside: its licence
+            // answer is read again each time it opens), so its server parts show nothing under the note
+            let unread = id != settings::page::RECOVERY && self.hidden_reason(id).is_some();
             s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
+                Some(_) if unread => rows,
                 Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
                 None => crate::app::with_offline_rows(part, rows),
             })
@@ -3866,10 +3873,18 @@ b@x.org
     fn pages_the_session_lacks_leave_the_list_and_a_search_still_opens_them() {
         use crate::settings::page;
         let listed = |p: &Page| p.shown().iter().map(|&i| p.tabs[i].id.clone()).collect::<Vec<_>>();
-        let bare = Caps::from_session(&json!({"capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {}}}), false);
+        // Stalwart v1.2.4's shape: the session lists no urn:stalwart:jmap; the account does
+        let session = |caps: serde_json::Value| json!({"capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"}, "accounts": {"a": {"accountCapabilities": caps}}});
+        let bare = Caps::from_session(&session(json!({"urn:ietf:params:jmap:mail": {}})), "a", false);
         assert_eq!(bare, Caps::default());
-        let full = Caps::from_session(&json!({"capabilities": {"urn:ietf:params:jmap:sieve": {}, "urn:ietf:params:jmap:vacationresponse": {},
-            "urn:ietf:params:jmap:calendars": {}, "urn:ietf:params:jmap:contacts": {}, "urn:ietf:params:jmap:filenode": {}, "urn:stalwart:jmap": {}}}), false);
+        let full = Caps::from_session(&session(json!({"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:sieve": {}, "urn:ietf:params:jmap:vacationresponse": {},
+            "urn:ietf:params:jmap:calendars": {}, "urn:ietf:params:jmap:contacts": {}, "urn:ietf:params:jmap:filenode": {}, "urn:stalwart:jmap": {}})), "a", false);
+        assert!(full.stalwart && full.sieve && full.files);
+        // a password session on such a server keeps Recover listed
+        assert!(full.hidden_reason(page::RECOVERY, false).is_none());
+        // another account's capabilities do not count for this one
+        assert_eq!(Caps::from_session(&session(json!({"urn:stalwart:jmap": {}})), "b", false), Caps::default());
         for id in [page::FILTERS, page::VACATION, page::CALENDAR, page::CONTACTS, page::FILES, page::RECOVERY, page::SECURITY] {
             assert!(full.hidden_reason(id, false).is_none(), "{id}");
         }
@@ -3903,6 +3918,11 @@ b@x.org
         assert!(p.open_id(page::FILTERS));
         assert_eq!(p.tab_id(), page::FILTERS);
         assert_eq!(p.rows[0].label, "Not available on this server");
+        // with a server cache, nothing of the unread server part (no endless Loading…)
+        p.srv = Some(Default::default());
+        p.load();
+        assert!(!p.rows.iter().any(|r| r.key.starts_with("server.") || r.label.starts_with("Loading")), "{:?}", p.rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+        p.srv = None;
         // a link opens it too, listed while open, and it goes once left
         p.search("");
         assert!(p.open_id(page::CALENDAR));
