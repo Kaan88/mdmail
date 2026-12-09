@@ -28,6 +28,7 @@ static ACTIVE: Mutex<Option<Arc<Client>>> = Mutex::new(None);
 /// The last sync found its previously synced document gone (F21); Settings offers a re-upload.
 static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const MISSING_NOTE: &str = "The previously synced Files document is missing. Use “Upload again” to recreate it from this device’s settings.";
+const CHAT_NOTE: &str = "Only recent AI chats sync (about 1 MiB); older chats stay on each device.";
 static STATUS: Mutex<Status> = Mutex::new(Status {
     note: String::new(),
     devices: Vec::new(),
@@ -816,7 +817,7 @@ fn sync_inner(
         .and_then(|handoff| handoff.flush_error.clone())
         .into_iter()
         .collect();
-    migration_warnings.extend(snapshot.notes.iter().cloned());
+    let mut chat_note = false;
     let mut edits = Blocks::new();
     let connections_first_contact = !checkpoint.applied.contains_key(local::CONNECTION_ITEMS);
     for (block, values) in &snapshot.values {
@@ -912,6 +913,10 @@ fn sync_inner(
         }
         snapshot.merge_pending_inbox(&pending_inbox, &mut merged.items, &stamp);
         snapshot.compact(&mut merged.items);
+        if local::cap_chat(&mut merged.items) > 0 && !chat_note {
+            chat_note = true;
+            migration_warnings.push(CHAT_NOTE.into());
+        }
         snapshot.publish_connections(&mut merged.items);
         let revived = local::revived_connections(
             remote_connections.as_ref(),

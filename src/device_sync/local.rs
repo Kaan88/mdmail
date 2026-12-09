@@ -21,7 +21,7 @@ pub(crate) const SECTIONS: &[(&str, &str)] = &[
     ("mail", "Mail and Files preferences"),
     ("calendar", "Calendar preferences"),
     ("assistant", "Assistant providers and preferences"),
-    ("history", "Assistant chat and memory"),
+    ("history", "Assistant memory and recent chats"),
     ("search", "Search history"),
     ("compose", "Compose style"),
     ("mcp", "MCP server list"),
@@ -494,8 +494,6 @@ struct Block {
 pub(super) struct Snapshot {
     blocks: BTreeMap<String, Block>,
     pub(super) values: Blocks<Value>,
-    /// Things the user should know about this read (e.g. chat history trimmed to fit).
-    pub(super) notes: Vec<String>,
 }
 
 fn read_file(path: &Path) -> Result<Value, String> {
@@ -504,13 +502,14 @@ fn read_file(path: &Path) -> Result<Value, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
         Err(error) => return Err(error.to_string()),
     };
+    let limit = if is_chat(path) { CHAT_READ_BYTES } else { MAX_BYTES };
     let mut bytes = Vec::new();
     (&mut file)
-        .take(MAX_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > MAX_BYTES {
-        return Err(format!("{} is larger than 4 MiB, so it cannot sync.", file_label(path)));
+    if bytes.len() > limit {
+        return Err(format!("{} is larger than {} MiB, so it cannot sync.", file_label(path), limit >> 20));
     }
     serde_json::from_slice(&bytes)
         .map_err(|_| format!("{} contains invalid JSON, so it cannot sync.", file_label(path)))
@@ -520,31 +519,50 @@ fn file_label(path: &Path) -> String {
     path.file_name().map_or_else(|| "A local sync file".into(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Chat history, trimmed to [`chat_archive::MAX_BYTES`] (oldest conversations first) so a long
-/// history cannot stop sync (F20). The trimmed file is written back; the caller holds `FILES`.
-fn read_chat(path: &Path, notes: &mut Vec<String>) -> Result<Value, String> {
-    use crate::assistant::chat_archive;
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
-        Err(error) => return Err(error.to_string()),
-    };
-    if bytes.len() <= chat_archive::MAX_BYTES {
-        return serde_json::from_slice(&bytes)
-            .map_err(|_| format!("{} contains invalid JSON, so it cannot sync.", file_label(path)));
+/// Chat history: device sync uploads only the newest conversations up to this size (F20). Older
+/// ones stay in each device's own `chat.json`; they are left out of the document, never removed.
+pub(super) const CHAT_SYNC_BYTES: usize = 1024 * 1024;
+/// A local chat history is read up to this size; it is never trimmed on disk.
+const CHAT_READ_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_chat(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "chat.json")
+}
+
+fn is_chat_block(name: &str) -> bool {
+    name == "history/chat.json" || name.starts_with("history/chat.json/")
+}
+
+/// Leaves only the newest chat conversations (by `updated`) within [`CHAT_SYNC_BYTES`] in each
+/// chat block. Dropped records simply leave the document: no tombstone, so no device deletes
+/// them (`resolved` keeps local conversations the document has no record of). Returns how many
+/// were left out.
+pub(super) fn cap_chat(items: &mut Blocks<Record>) -> usize {
+    let size = |r: &Record| serde_json::to_vec(r).map_or(0, |b| b.len() + 1);
+    let mut dropped = 0;
+    for (_, records) in items.iter_mut().filter(|(name, _)| is_chat_block(name)) {
+        let mut total: usize = records.values().map(size).sum();
+        if total <= CHAT_SYNC_BYTES {
+            continue;
+        }
+        let mut live: Vec<(i64, String)> = records
+            .iter()
+            .filter_map(|(id, r)| {
+                Some((r.value.as_ref()?["updated"].as_i64().unwrap_or_default(), id.clone()))
+            })
+            .collect();
+        live.sort();
+        for (_, id) in live {
+            if total <= CHAT_SYNC_BYTES {
+                break;
+            }
+            if let Some(record) = records.remove(&id) {
+                total -= size(&record);
+                dropped += 1;
+            }
+        }
     }
-    let Ok(mut records) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
-        return Err(format!("{} contains invalid JSON, so it cannot sync.", file_label(path)));
-    };
-    let dropped = chat_archive::cap(&mut records);
-    if dropped > 0 {
-        let text = serde_json::to_string(&records).map_err(|e| e.to_string())?;
-        crate::settings::write_text(path, &text).map_err(|e| e.to_string())?;
-        notes.push(format!(
-            "AI chat history passed 1 MiB; the {dropped} oldest conversation(s) were removed so sync can continue."
-        ));
-    }
-    Ok(Value::Array(records))
+    dropped
 }
 
 fn public_mcp_url(value: &Value) -> Option<reqwest::Url> {
@@ -762,7 +780,6 @@ impl Snapshot {
         let prefs = Settings::load();
         let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
         let mut blocks = BTreeMap::new();
-        let mut notes = Vec::new();
         let mut keys: Vec<&str> = prefs.prefs.keys().map(String::as_str).collect();
         for key in pref_kinds()
             .keys()
@@ -869,11 +886,7 @@ impl Snapshot {
                     continue;
                 }
                 let path = dir.join(name);
-                let mut value = if name == "chat.json" {
-                    read_chat(&path, &mut notes)?
-                } else {
-                    read_file(&path)?
-                };
+                let mut value = read_file(&path)?;
                 if name == "files.json" {
                     value = value["filesFavorites"].clone();
                 }
@@ -890,7 +903,7 @@ impl Snapshot {
         }
         if !blocked(&prefs, "history") {
             let path = crate::config_dir().join("chat.json");
-            let value = read_chat(&path, &mut notes)?;
+            let value = read_file(&path)?;
             add(
                 &mut blocks,
                 &prefs,
@@ -918,7 +931,7 @@ impl Snapshot {
             .iter()
             .map(|(name, block)| (name.clone(), split(&block.shape, &block.value)))
             .collect();
-        Ok(Self { blocks, values, notes })
+        Ok(Self { blocks, values })
     }
 
     pub(super) fn landing(&self, items: &Blocks<Record>) -> Blocks<String> {
@@ -1360,7 +1373,17 @@ fn resolved(name: &str, block: &Block, items: &Blocks<Record>) -> Value {
     let Some(records) = items.get(name).filter(|items| !items.is_empty()) else {
         return block.value.clone();
     };
-    let candidate = assemble(&block.shape, records, &block.value);
+    let mut candidate = assemble(&block.shape, records, &block.value);
+    // chat conversations the document left out (see `cap_chat`) stay on this device
+    if matches!(&block.source, Source::File(path) if is_chat(path)) {
+        if let Some(list) = candidate.as_array_mut() {
+            let kept: Vec<Value> = block.value.as_array().into_iter().flatten()
+                .filter(|item| !records.contains_key(&item_id(&block.shape, item)))
+                .cloned()
+                .collect();
+            list.extend(kept);
+        }
+    }
     if matches!(block.source, Source::Mcp(_)) {
         return mcp_list(&json!({"mcpServers": candidate}));
     }
@@ -1558,7 +1581,6 @@ fn an_older_cloud_document_cannot_restore_reply_pane_geometry() {
     let snapshot = Snapshot {
         blocks: BTreeMap::new(),
         values: Blocks::new(),
-        notes: Vec::new(),
     };
     let mut wire = Blocks::from([(
         "preferences/replyDockShare".into(),
@@ -1978,7 +2000,6 @@ mod connection_merge_tests {
                 },
             )]),
             values: Blocks::new(),
-            notes: Vec::new(),
         };
         let mut unchanged = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &value))]);
         snapshot.carry_connection_baseline(&mut unchanged, &Blocks::new(), None);
@@ -2020,4 +2041,36 @@ mod connection_merge_tests {
         assert_eq!(key_connection("ai-ca-key"), Some(id));
         assert_eq!(key_connection("device-sync-passphrase/x"), None);
     }
+}
+
+#[test]
+fn chat_upload_keeps_the_newest_and_local_history_stays_whole() {
+    let big = "x".repeat(CHAT_SYNC_BYTES / 3);
+    let chat = |i: i64| json!({"id": format!("c{i}"), "updated": i, "messages": [big]});
+    let name = "history/chat.json/s";
+    let record = |i: i64| Record { stamp: Stamp(i, "d".into()), value: Some(chat(i)) };
+    let mut items = Blocks::from([(
+        name.to_string(),
+        (0..5).map(|i| (item_id(&Shape::Set, &chat(i)), record(i))).collect::<Items>(),
+    )]);
+    let dropped = cap_chat(&mut items);
+    assert!(dropped >= 3, "{dropped}");
+    assert!(items[name].contains_key(&item_id(&Shape::Set, &chat(4))));
+    assert!(!items[name].contains_key(&item_id(&Shape::Set, &chat(0))));
+    assert!(items[name].values().all(|r| r.value.is_some()), "no tombstones");
+    // this device's older conversations, absent from the document, are kept on apply
+    let block = Block {
+        source: Source::File(PathBuf::from("login/chat.json")),
+        shape: Shape::Set,
+        value: Value::Array((0..5).map(chat).collect()),
+    };
+    let next = resolved(name, &block, &items);
+    let mut ids: Vec<_> = next.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 5);
+    // a real removal (a tombstone) still removes
+    items.get_mut(name).unwrap().insert(item_id(&Shape::Set, &chat(0)), Record { stamp: Stamp(9, "d".into()), value: None });
+    let next = resolved(name, &block, &items);
+    assert!(next.as_array().unwrap().iter().all(|c| c["id"] != "c0"));
 }
