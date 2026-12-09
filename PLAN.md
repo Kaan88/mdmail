@@ -3452,6 +3452,14 @@ Three rounds tried to guarantee "what is copied = what shows" by judging a messa
   removal-made key tombstone never deletes a live connection's key; a key cleared on a named
   connection still goes out. `keep_live_connection_keys` keeps the strict `>`: a key cleared and
   its connection edited in one save share a stamp, and `>=` would send the cleared key back.
+- Clock skew (`real_sync_tests`, a test clock per installation): an older build an hour behind
+  still lands per connection after a normal sync; a device an hour ahead wins only against edits
+  made before the other device synced its record; equal readings order by installation ID. No
+  code change was needed.
+- Also (external review): a browser sign-in keeps the Stalwart scopes it asked for
+  (`Tokens::scopes_requested`, saved as `scopesRequested`; absent in an older saved session,
+  which keeps the `scopesOffered` rule), and "sign in again" shows only for a scope asked for
+  and not granted (`oauth::lacks_requested_scope`).
 - Also: `claude_process::spawn` retries while Linux answers ExecutableFileBusy (the flaky
   `settings_tests_the_fake_cli_and_reports_its_version`).
 - Unlikely, not handled: a removal that loses while keys are locked on every device that has the

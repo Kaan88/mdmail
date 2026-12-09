@@ -38,6 +38,9 @@ pub struct Tokens {
     pub scope: String,
     /// The sign-in asked for the Stalwart security and settings scopes because the server's `scopes_supported` offered them.
     pub scopes_offered: bool,
+    /// The Stalwart scopes the sign-in asked for (space-separated, empty when none); None for a
+    /// session saved before this was kept, which falls back to `scopes_offered`.
+    pub scopes_requested: Option<String>,
     /// Remembered account this session belongs to (empty before it is stored).
     pub user: String,
 }
@@ -133,6 +136,22 @@ fn random(n: usize) -> String {
 }
 
 fn has_stalwart_scope(scope: &str) -> bool { scope.split_whitespace().any(|w| STALWART_SCOPES.contains(&w)) }
+
+/// The Stalwart scopes in `scope`, space-separated.
+fn stalwart_scopes(scope: &str) -> String {
+    scope.split_whitespace().filter(|w| STALWART_SCOPES.contains(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a browser sign-in asked for a Stalwart scope the server did not grant (signing in again
+/// may grant it). A session saved before the requested scopes were kept: it was offered them and
+/// lacks one, or no scope was recorded at all.
+pub fn lacks_requested_scope(t: &Tokens) -> bool {
+    let granted = |n: &str| t.scope.split_whitespace().any(|g| g == n);
+    match &t.scopes_requested {
+        Some(requested) => requested.split_whitespace().any(|n| STALWART_SCOPES.contains(&n) && !granted(n)),
+        None => STALWART_SCOPES.iter().any(|n| !granted(n)) && (t.scope.is_empty() || t.scopes_offered),
+    }
+}
 
 fn without_stalwart_scopes(scope: &str) -> String {
     scope.split_whitespace().filter(|w| !STALWART_SCOPES.contains(w)).collect::<Vec<_>>().join(" ")
@@ -278,6 +297,7 @@ fn parse_tokens(r: reqwest::blocking::Response, endpoint: &str, client: &str, re
         client_id: client.to_string(),
         scope: v["scope"].as_str().map(String::from).unwrap_or_else(|| requested.to_string()),
         scopes_offered: has_stalwart_scope(requested),
+        scopes_requested: Some(stalwart_scopes(requested)),
         user: String::new(),
     })
 }
@@ -384,6 +404,7 @@ fn refresh_with(srv: &dyn TokenServer, t: &Tokens, rt: &str) -> Result<Tokens, S
         client_id: t.client_id.clone(),
         scope: t.scope.clone(),
         scopes_offered: t.scopes_offered,
+        scopes_requested: t.scopes_requested.clone(),
         user: t.user.clone(),
     })
 }
@@ -675,7 +696,7 @@ fn forget_with_tokens(store: &crate::login_store::Store<'_>, id: &LoginId) -> (L
             let refresh = entry["refresh"].as_str().filter(|value| !value.is_empty())?.to_owned();
             let rotation = ROTATIONS.lock().unwrap().get(&id.key).filter(|r| r.previous == refresh).map(|r| r.current.clone());
             Some(Tokens { access: String::new(), refresh: Some(rotation.unwrap_or(refresh)), expires: None,
-                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), scope: entry["scope"].as_str().unwrap_or("").into(), scopes_offered: entry["scopesOffered"].as_bool().unwrap_or(false), user: id.key.clone() })
+                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), scope: entry["scope"].as_str().unwrap_or("").into(), scopes_offered: entry["scopesOffered"].as_bool().unwrap_or(false), scopes_requested: entry["scopesRequested"].as_str().map(String::from), user: id.key.clone() })
         })
     } else { None };
     let removal = forget_with(store, id);
@@ -956,7 +977,7 @@ mod tests {
         let saved = json!({"kind":"oauth","server":"https://mail.example.test","user":"fixture","accountIds":["one"],"refresh":"current","endpoint":EP,"client":"c"});
         let login = store.save(&LoginId::from_entry(&saved), &saved).unwrap();
         let t = Tokens { access: String::new(), refresh: Some("current".into()), expires: None,
-            token_endpoint: EP.into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, user: login.key.clone() };
+            token_endpoint: EP.into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, scopes_requested: None, user: login.key.clone() };
         let server = FakeServer::new(true, &[]);
         // A failed save retains the newest refresh token in memory.
         b.fail_writes.set(true);
@@ -1002,7 +1023,7 @@ mod tests {
             let row = store.read().unwrap().unwrap().rows.remove(0);
             let entry = store.entry(&row).unwrap();
             let tokens = Tokens { access: String::new(), refresh: entry["refresh"].as_str().map(str::to_owned), expires: None,
-                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, user: row.key };
+                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, scopes_requested: None, user: row.key };
             let _ = crate::jmap::Client::connect_oauth_with(&row.server, tokens, |tokens| {
                 refresh_saved(&store, &HttpServer, tokens).map(|(tokens, _)| tokens)
             });

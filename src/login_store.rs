@@ -261,7 +261,7 @@ impl<'a> Store<'a> {
 
     fn credential(v: &Value) -> Value {
         let mut secret = serde_json::Map::new();
-        for key in ["pass", "refresh", "endpoint", "client", "scope", "scopesOffered", "authUser"] {
+        for key in ["pass", "refresh", "endpoint", "client", "scope", "scopesOffered", "scopesRequested", "authUser"] {
             if let Some(value) = v.get(key) { secret.insert(key.into(), value.clone()); }
         }
         Value::Object(secret)
@@ -713,6 +713,15 @@ fn legacy_namespace(profile: &str, dir: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_saved_browser_sign_in_keeps_the_scopes_it_asked_for() {
+        let entry = serde_json::json!({"refresh": "r", "scope": "openid", "scopesOffered": true,
+            "scopesRequested": "urn:stalwart:oauth:scope:security", "other": 1});
+        let credential = super::Store::credential(&entry);
+        assert_eq!(credential["scopesRequested"], "urn:stalwart:oauth:scope:security");
+        assert!(credential.get("other").is_none());
+    }
+
     use super::*;
     use crate::secrets::testkit::Fake;
 
