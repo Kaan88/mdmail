@@ -1447,6 +1447,9 @@ impl Settings {
                     let mut labels: Vec<_> = logins.iter().map(|(_, label)| label.as_str()).collect();
                     if labels.is_empty() { labels.push("No account available"); }
                     out.push(select(crate::device_sync::ACCOUNT, "Sync account", "The file lives in this account’s personal Files.", &labels, index));
+                    if indexing || crate::device_sync::document_missing() {
+                        out.push(text("button", "deviceSync.reupload", "Upload again", "The synced file is gone from Files. Recreate it from this device’s settings.", "Upload again"));
+                    }
                     out.push(text("button", "deviceSync.refresh", "Sync now", "Check for changes in the selected account’s Files.", "Sync now"));
                     out.push(text("password", "deviceSync.passphrase", "Sync passphrase", "Enter your current passphrase, or use at least 12 characters to create one.", ""));
                     out.push(text("button", "deviceSync.unlock", "Set or enter passphrase", "Remember the passphrase in this device’s OS secret store.", "Set or unlock"));

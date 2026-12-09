@@ -139,7 +139,9 @@ fn write_named(
         }}}),
     };
     args["ifInState"] = json!(copy.state);
-    let response = client.call(json!([["FileNode/set", args, "set"]]))?;
+    // `request`, not `call`: a method-level `stateMismatch` must reach the losing-writer branch
+    // below instead of failing the sync (H6)
+    let response = client.request(json!([["FileNode/set", args, "set"]]))?;
     let item = response.first().ok_or("Files returned no write result.")?;
     let result = &item[1];
     if item[0] == "FileNode/set" {

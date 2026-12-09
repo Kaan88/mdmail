@@ -75,6 +75,7 @@ pub enum Ask {
     CancelSend { row: String, submission: String },
     A11yReset,
     SettingsImport,
+    DeviceSyncReupload,
     ClaudeExecutable(String),
     OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
@@ -122,7 +123,7 @@ impl Ask {
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
-            | Ask::SettingsReset | Ask::A11yReset | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
+            | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
             | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } => Careful,
         }
     }
@@ -741,6 +742,8 @@ impl Shell {
                 "Every setting returns to its default.\nSettings sync turns back on and sends the defaults\nto your other devices.".into(), "Reset"),
             Ask::A11yReset => ("Reset accessibility settings?".into(),
                 "The settings on the Accessibility page return to their defaults. Text size, conversation view, delete and archive confirmations and Do not disturb are not changed.".into(), "Reset"),
+            Ask::DeviceSyncReupload => ("Upload sync settings again?".into(),
+                "The synced file is missing from Files. This device’s settings become the new copy, and your other devices take it on their next sync.".into(), "Upload again"),
             Ask::SettingsImport => ("Import settings?".into(),
                 "The settings in the file are added to yours: each one in the file replaces the same setting here, and the settings it does not name stay as they are.".into(), "Choose file"),
             Ask::OpenLink(url) => {
@@ -901,6 +904,7 @@ impl Shell {
             Ask::SettingsReset => self.settings_reset(cx),
             Ask::A11yReset => self.a11y_reset(cx),
             Ask::SettingsImport => self.settings_import(cx),
+            Ask::DeviceSyncReupload => crate::device_sync::reupload(),
             Ask::ClaudeExecutable(_) => {}
             Ask::OpenLink(url) => self.open_protocol(cx, &url),
             Ask::FolderRole { role, target, assignments, .. } => self.set_folder_role(cx, role, target, assignments),
@@ -1529,6 +1533,7 @@ mod careful_tests {
             (Ask::CancelSend { row: "r".into(), submission: "s".into() }, Tone::Careful),
             (Ask::A11yReset, Tone::Careful),
             (Ask::SettingsImport, Tone::Plain),
+            (Ask::DeviceSyncReupload, Tone::Careful),
             (Ask::ClaudeExecutable("claude.exe".into()), Tone::Careful),
             (Ask::OpenLink("mailto:bob@example.com".into()), Tone::Careful),
             (Ask::FolderRole { role: "inbox".into(), target: None, assignments: vec![], label: "Inbox".into() }, Tone::Careful),

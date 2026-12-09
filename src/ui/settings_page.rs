@@ -1403,6 +1403,13 @@ impl Page {
             if let FormValue::Text(value) = v { self.sync_passphrase = zeroize::Zeroizing::new(value); }
             return Act::Redraw;
         }
+        // turning sync on pins the account shown in the dropdown, so a later login change
+        // cannot move sync to another account (F21)
+        if r.key == crate::device_sync::ENABLED && v == FormValue::Bool(true) && settings::str_pref(crate::device_sync::ACCOUNT, "").is_empty() {
+            if let Some((key, _)) = crate::device_sync::account_choices().into_iter().next() {
+                Settings::put(crate::device_sync::ACCOUNT, Some(json!(key)));
+            }
+        }
         if r.key == crate::device_sync::ACCOUNT {
             if let FormValue::Choice(index) = v {
                 if let Some((key, _)) = crate::device_sync::account_choices().get(index as usize) {

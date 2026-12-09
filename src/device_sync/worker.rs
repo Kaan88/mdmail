@@ -25,6 +25,9 @@ const KEY_BLOCK: &str = "keys";
 type Callback = Box<dyn Fn(Vec<String>) + Send + Sync>;
 static SENDER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
 static ACTIVE: Mutex<Option<Arc<Client>>> = Mutex::new(None);
+/// The last sync found its previously synced document gone (F21); Settings offers a re-upload.
+static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const MISSING_NOTE: &str = "The previously synced Files document is missing. Use “Upload again” to recreate it from this device’s settings.";
 static STATUS: Mutex<Status> = Mutex::new(Status {
     note: String::new(),
     devices: Vec::new(),
@@ -47,8 +50,11 @@ enum Request {
     Pull,
     Passphrase(Passphrase),
     Flush(mpsc::SyncSender<()>),
+    /// The user confirmed uploading this device's settings again after the document went missing.
+    Reupload,
 }
 
+#[derive(Clone)]
 enum Passphrase {
     Enter(Zeroizing<String>),
     Change(Zeroizing<String>),
@@ -184,6 +190,16 @@ pub(crate) fn change_passphrase(passphrase: String) {
     ))));
 }
 
+/// The synced document is missing and Settings should offer to upload it again.
+pub(crate) fn document_missing() -> bool {
+    MISSING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Upload this device's settings as a new document, after the user confirmed (F21).
+pub(crate) fn reupload() {
+    send(Request::Reupload);
+}
+
 pub(crate) fn flush(timeout: Duration) {
     if SENDER.get().is_none() || !settings::bool_pref(ENABLED, false) {
         return;
@@ -215,6 +231,10 @@ fn connection(background: &mut Option<Background>) -> Result<Option<Arc<Client>>
         return Ok(None);
     };
     let key = selected(&visible);
+    // pin the account sync runs against, so removing or reordering logins cannot move it (F21)
+    if settings::str_pref(ACCOUNT, "").is_empty() {
+        Settings::put(ACCOUNT, Some(json!(key)));
+    }
     if key == visible.login_key() {
         *background = None;
         return Ok(Some(visible));
@@ -284,6 +304,8 @@ fn connection(background: &mut Option<Background>) -> Result<Option<Arc<Client>>
 fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
     let mut background = None;
     let mut deadline = None::<Instant>;
+    // a passphrase whose sync failed is retried on the next sync, not lost (H6)
+    let mut held: Option<Passphrase> = None;
     loop {
         let request = if let Some(at) = deadline {
             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -302,17 +324,21 @@ fn run(rx: mpsc::Receiver<Request>, on_update: Callback) {
             continue;
         }
         deadline = None;
-        let passphrase = match &request {
-            Some(Request::Passphrase(operation)) => Some(operation),
-            _ => None,
-        };
+        if let Some(Request::Passphrase(operation)) = &request {
+            held = Some(operation.clone());
+        }
+        let passphrase = held.as_ref();
+        let reupload = matches!(request, Some(Request::Reupload));
         let result = connection(&mut background).and_then(|client| match client {
-            Some(client) => sync(&client, passphrase).map(Some),
+            Some(client) => sync(&client, passphrase, reupload).map(Some),
             None if passphrase.is_some() => {
                 Err("Enable sync and sign in to the sync account first.".into())
             }
             None => Ok(None),
         });
+        if result.is_ok() {
+            held = None;
+        }
         let (status, changes) = match result {
             Ok(Some(value)) => value,
             Ok(None) => (
@@ -737,7 +763,24 @@ fn keep_live_connection_keys(
     }
 }
 
-fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<String>), String> {
+fn sync(
+    client: &Client,
+    operation: Option<&Passphrase>,
+    reupload: bool,
+) -> Result<(Status, Vec<String>), String> {
+    let result = sync_inner(client, operation, reupload);
+    MISSING.store(
+        matches!(&result, Err(note) if note == MISSING_NOTE),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    result
+}
+
+fn sync_inner(
+    client: &Client,
+    operation: Option<&Passphrase>,
+    reupload: bool,
+) -> Result<(Status, Vec<String>), String> {
     if !is_selected(client) {
         return Err("The sync account changed.".into());
     }
@@ -747,6 +790,10 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
     let dir = crate::login_data_dir(client.login_key())
         .ok_or("The sync account has no local data folder.")?;
     let path = dir.join("device-sync-checkpoint.json");
+    if reupload && remote::read(client)?.is_some_and(|copy| copy.document.is_none()) {
+        // confirmed: start over as a first contact, so every local value is uploaded
+        let _ = std::fs::remove_file(&path);
+    }
     let mut checkpoint = read_checkpoint(&path)?;
     let device = device_id()?;
     let stamp = Stamp(
@@ -769,6 +816,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         .and_then(|handoff| handoff.flush_error.clone())
         .into_iter()
         .collect();
+    migration_warnings.extend(snapshot.notes.iter().cloned());
     let mut edits = Blocks::new();
     let connections_first_contact = !checkpoint.applied.contains_key(local::CONNECTION_ITEMS);
     for (block, values) in &snapshot.values {
@@ -808,7 +856,7 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         let mut merged = copy.document.clone().unwrap_or_default();
         if copy.document.is_none() {
             if !checkpoint.applied.is_empty() {
-                return Err("The previously synced Files document is missing.".into());
+                return Err(MISSING_NOTE.into());
             }
             if imported.is_none() {
                 imported = Some(match &handoff {
@@ -1181,7 +1229,7 @@ fn inbox_handoff_carries_pending_edits_when_disabled_or_rejected() {
         settings::sync_saved(&prefs.prefs);
         inbox_changed.store(true, std::sync::atomic::Ordering::Relaxed);
 
-        let (status, _) = sync(&client, None).unwrap_or_else(|error| panic!("Files migration failed: {error}"));
+        let (status, _) = sync(&client, None, false).unwrap_or_else(|error| panic!("Files migration failed: {error}"));
         assert_eq!(status.note.contains("Namespace values must be objects."), !disabled);
         let document = stored
             .lock()
@@ -1397,6 +1445,9 @@ mod real_sync_tests {
         upload: Option<String>,
         /// Runs once when the next write arrives: an edit made during a sync.
         during_write: Option<Box<dyn FnOnce() + Send>>,
+        /// The next write is refused with a method-level `stateMismatch`, as Stalwart does when
+        /// another Files write landed first (H6).
+        refuse_next: bool,
     }
 
     pub(super) struct World {
@@ -1431,6 +1482,11 @@ mod real_sync_tests {
                         "blob/upload" => {
                             cloud.upload = Some(call[1]["text"].as_str().unwrap().into());
                             json!({"blobId": "uploaded"})
+                        }
+                        "FileNode/set" if cloud.refuse_next => {
+                            cloud.refuse_next = false;
+                            cloud.state += 1;
+                            return json!(["error", {"type": "stateMismatch"}, call[2]]);
                         }
                         "FileNode/set" => {
                             if let Some(edit) = cloud.during_write.take() {
@@ -1563,7 +1619,7 @@ mod real_sync_tests {
 
         pub(super) fn sync(&mut self, world: &World) -> Status {
             let client = world.client.clone();
-            self.with(world, || sync(&client, None)).unwrap_or_else(|e| panic!("sync failed: {e}")).0
+            self.with(world, || sync(&client, None, false)).unwrap_or_else(|e| panic!("sync failed: {e}")).0
         }
 
         /// The connections' ids and names, sorted.
@@ -1608,6 +1664,34 @@ mod real_sync_tests {
 
     fn rename(id: &'static str, name: &'static str) -> impl FnOnce(&mut config::Settings) {
         move |settings| settings.conn_mut(id).unwrap().name = name.into()
+    }
+
+    #[test]
+    fn a_refused_write_reads_and_merges_again() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        world.cloud.lock().unwrap().refuse_next = true;
+        let mut a = Device::new(&[conn("ca", "A")]);
+        let status = a.sync(&world);
+        assert_eq!(status.note, "Synced with your Files.");
+        assert!(world.document().items.contains_key(local::CONNECTION_ITEMS));
+    }
+
+    #[test]
+    fn a_missing_document_is_uploaded_again_once_confirmed() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let mut a = Device::new(&[conn("ca", "A")]);
+        a.sync(&world);
+        world.cloud.lock().unwrap().text = None;
+        let client = world.client.clone();
+        let refused = a.with(&world, || sync(&client, None, false));
+        assert_eq!(refused.err().as_deref(), Some(MISSING_NOTE));
+        assert!(document_missing());
+        let status = a.with(&world, || sync(&client, None, true)).unwrap().0;
+        assert_eq!(status.note, "Synced with your Files.");
+        assert!(!document_missing());
+        assert!(world.document().items.contains_key(local::CONNECTION_ITEMS));
     }
 
     /// Two installations that synced `ca` and `cb`, keys included.

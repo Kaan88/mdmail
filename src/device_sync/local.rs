@@ -494,6 +494,8 @@ struct Block {
 pub(super) struct Snapshot {
     blocks: BTreeMap<String, Block>,
     pub(super) values: Blocks<Value>,
+    /// Things the user should know about this read (e.g. chat history trimmed to fit).
+    pub(super) notes: Vec<String>,
 }
 
 fn read_file(path: &Path) -> Result<Value, String> {
@@ -508,9 +510,41 @@ fn read_file(path: &Path) -> Result<Value, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > MAX_BYTES {
-        return Err("A local sync file exceeds 4 MiB.".into());
+        return Err(format!("{} is larger than 4 MiB, so it cannot sync.", file_label(path)));
     }
-    serde_json::from_slice(&bytes).map_err(|_| "A local sync file contains invalid JSON.".into())
+    serde_json::from_slice(&bytes)
+        .map_err(|_| format!("{} contains invalid JSON, so it cannot sync.", file_label(path)))
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name().map_or_else(|| "A local sync file".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Chat history, trimmed to [`chat_archive::MAX_BYTES`] (oldest conversations first) so a long
+/// history cannot stop sync (F20). The trimmed file is written back; the caller holds `FILES`.
+fn read_chat(path: &Path, notes: &mut Vec<String>) -> Result<Value, String> {
+    use crate::assistant::chat_archive;
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(error) => return Err(error.to_string()),
+    };
+    if bytes.len() <= chat_archive::MAX_BYTES {
+        return serde_json::from_slice(&bytes)
+            .map_err(|_| format!("{} contains invalid JSON, so it cannot sync.", file_label(path)));
+    }
+    let Ok(mut records) = serde_json::from_slice::<Vec<Value>>(&bytes) else {
+        return Err(format!("{} contains invalid JSON, so it cannot sync.", file_label(path)));
+    };
+    let dropped = chat_archive::cap(&mut records);
+    if dropped > 0 {
+        let text = serde_json::to_string(&records).map_err(|e| e.to_string())?;
+        crate::settings::write_text(path, &text).map_err(|e| e.to_string())?;
+        notes.push(format!(
+            "AI chat history passed 1 MiB; the {dropped} oldest conversation(s) were removed so sync can continue."
+        ));
+    }
+    Ok(Value::Array(records))
 }
 
 fn public_mcp_url(value: &Value) -> Option<reqwest::Url> {
@@ -728,6 +762,7 @@ impl Snapshot {
         let prefs = Settings::load();
         let _guard = FILES.lock().unwrap_or_else(|e| e.into_inner());
         let mut blocks = BTreeMap::new();
+        let mut notes = Vec::new();
         let mut keys: Vec<&str> = prefs.prefs.keys().map(String::as_str).collect();
         for key in pref_kinds()
             .keys()
@@ -834,7 +869,11 @@ impl Snapshot {
                     continue;
                 }
                 let path = dir.join(name);
-                let mut value = read_file(&path)?;
+                let mut value = if name == "chat.json" {
+                    read_chat(&path, &mut notes)?
+                } else {
+                    read_file(&path)?
+                };
                 if name == "files.json" {
                     value = value["filesFavorites"].clone();
                 }
@@ -851,7 +890,7 @@ impl Snapshot {
         }
         if !blocked(&prefs, "history") {
             let path = crate::config_dir().join("chat.json");
-            let value = read_file(&path)?;
+            let value = read_chat(&path, &mut notes)?;
             add(
                 &mut blocks,
                 &prefs,
@@ -879,7 +918,7 @@ impl Snapshot {
             .iter()
             .map(|(name, block)| (name.clone(), split(&block.shape, &block.value)))
             .collect();
-        Ok(Self { blocks, values })
+        Ok(Self { blocks, values, notes })
     }
 
     pub(super) fn landing(&self, items: &Blocks<Record>) -> Blocks<String> {
@@ -1519,6 +1558,7 @@ fn an_older_cloud_document_cannot_restore_reply_pane_geometry() {
     let snapshot = Snapshot {
         blocks: BTreeMap::new(),
         values: Blocks::new(),
+        notes: Vec::new(),
     };
     let mut wire = Blocks::from([(
         "preferences/replyDockShare".into(),
@@ -1938,6 +1978,7 @@ mod connection_merge_tests {
                 },
             )]),
             values: Blocks::new(),
+            notes: Vec::new(),
         };
         let mut unchanged = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &value))]);
         snapshot.carry_connection_baseline(&mut unchanged, &Blocks::new(), None);
