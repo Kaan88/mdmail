@@ -51,10 +51,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # The window, its widgets and painter (U4, docs/UI-TOOLKIT-EVAL.md): the owner's toolkit, pinned
 # by commit (K10 IME, F6 focus groups, outline, splitter strips, L18 Cx::gfx, K8 drag and drop).
 # mdshared-app at the same commit for the backdrop type the host takes.
-mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "da081a345df1202ff314a5dab053928326d32b91", features = ["host", "host-shadow", "client-margin", "a11y"] }
-mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "da081a345df1202ff314a5dab053928326d32b91" }
+mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "aca46821daa68039835cb2403abad836d39018b4", features = ["host", "host-shadow", "client-margin", "a11y"] }
+mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "aca46821daa68039835cb2403abad836d39018b4" }
 # the picture type the toolkit's tray takes (mdshared-ui does not re-export it); same commit
-mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "da081a345df1202ff314a5dab053928326d32b91" }
+mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "aca46821daa68039835cb2403abad836d39018b4" }
 # The window's own type for a size asked for and a move seen (src/ui/window.rs): the version and
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
