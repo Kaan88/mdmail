@@ -172,6 +172,8 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         key if super::ai::key_test(key).is_some() => &["Test connection"],
         key if matches!(super::ai::conn_field(key), Some((_, "base"))) => &["Base URL", "Endpoint"],
         key if key.starts_with("folder.subscribe:") => &["Subscription"],
+        key if key.starts_with("server.ident.offer:") => &["Reply-only addresses", "Replies only", "New mail"],
+        "hideUnsubscribedFolders" => &["Hide from sidebar", "Unsubscribed folders", "Subscriptions"],
         key if key.starts_with("folder.counter:") => &["Counter"],
         // Bulwark's synonyms (`tabSearchEntries` `synonyms`, en locale), on the matching mdmail rows
         "desktop.closeToTray" | "desktop.startMinimized" => &[BW_TRAY],

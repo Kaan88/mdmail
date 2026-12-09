@@ -50,6 +50,7 @@ const SCOPED: &[&str] = &[
     "notificationMutes",
     "trustedSendersFrom",
     crate::shared_mail::ALL_FOLDERS,
+    crate::identities::KEY_REPLY_ONLY,
 ];
 const EXTRA_PREFS: &[&str] = &[
     "spellingDictionary",
@@ -284,7 +285,8 @@ fn pref_shape(key: &str) -> Shape {
         | "trustedSendersFrom"
         | "notificationMutes"
         | "preferredIdentityIds"
-        | crate::shared_mail::ALL_FOLDERS => Shape::Map,
+        | crate::shared_mail::ALL_FOLDERS
+        | crate::identities::KEY_REPLY_ONLY => Shape::Map,
         _ => Shape::Value,
     }
 }
@@ -370,7 +372,7 @@ fn scoped_read(prefs: &Map<String, Value>, key: &str, login: &LoginId) -> Value 
                     let scope = local_scope(local, account);
                     let v = if matches!(
                         key,
-                        "preferredIdentityIds" | crate::shared_mail::ALL_FOLDERS
+                        "preferredIdentityIds" | crate::shared_mail::ALL_FOLDERS | crate::identities::KEY_REPLY_ONLY
                     ) {
                         value?.get(scope)
                     } else {
@@ -455,7 +457,8 @@ fn scoped_write(prefs: &mut Map<String, Value>, key: &str, login: &LoginId, valu
                 }
                 Value::Object(all)
             }
-            crate::shared_mail::ALL_FOLDERS => {
+            // both a list of ids per account
+            crate::shared_mail::ALL_FOLDERS | crate::identities::KEY_REPLY_ONLY => {
                 let mut all = old.and_then(Value::as_object).cloned().unwrap_or_default();
                 for account in &login.accounts {
                     let scope = local_scope(local, account);
@@ -1676,6 +1679,30 @@ fn mail_preferences_survive_different_local_login_ids() {
         folders::appearance_map(remote.get("folderIcons"), &scope_b),
         Some(&json!({"in": "Star"}))
     );
+}
+
+#[test]
+fn reply_only_addresses_travel_per_account_across_local_login_ids() {
+    let login = |id| {
+        LoginId::from_entry(
+            &json!({"loginId": id, "user": "alice@example.test", "server": "https://mail.example.test", "accountIds": ["b"], "kind": "password"}),
+        )
+    };
+    let a = login("11111111-1111-4111-8111-111111111111");
+    let b = login("22222222-2222-4222-8222-222222222222");
+    let key = crate::identities::KEY_REPLY_ONLY;
+    assert!(SCOPED.contains(&key));
+    let (scope_a, scope_b) = (local_scope(&a.key, "b"), local_scope(&b.key, "b"));
+    let prefs = Map::from_iter([(key.to_string(), json!({ (scope_a.clone()): ["team"], "account:other
+x": ["y"] }))]);
+    let portable = scoped_read(&prefs, key, &a);
+    assert_eq!(portable, json!({"b": ["team"]}), "no local login id, no other login");
+    let mut remote = Map::from_iter([(key.to_string(), json!({"account:other
+x": ["keep"]}))]);
+    scoped_write(&mut remote, key, &b, portable);
+    assert_eq!(crate::identities::reply_only_ids(remote.get(key), &scope_b), ["team"]);
+    assert_eq!(remote[key]["account:other
+x"], json!(["keep"]), "another login's entry stays");
 }
 
 #[test]

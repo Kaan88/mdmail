@@ -1443,6 +1443,12 @@
      "desc": "Click a folder icon to customise it"
     },
     {
+     "kind": "toggle",
+     "label": "Hide unsubscribed folders",
+     "desc": "Folders you unsubscribe from here or in another app, such as Thunderbird, leave the sidebar. Their mail stays on the server.",
+     "key": "hideUnsubscribedFolders"
+    },
+    {
      "kind": "section",
      "label": "Standard folder roles",
      "desc": "Assign which folders are used for standard mailbox roles like Inbox, Sent, Trash, etc."

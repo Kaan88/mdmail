@@ -397,11 +397,15 @@ pub fn role_confirm_label(list: &[Value], fid: &str, role: Option<&str>, account
     Some(text)
 }
 
-/// Pin or unpin folder `fid` in the folder list.
-pub fn toggle_pin(fid: &str) {
+/// Add folder `fid` to the end of the favourites or take it out (toggleFavoriteFolder). False
+/// when the favourites are full (`folders::MAX_FAVOURITES`) and nothing changed.
+pub fn toggle_pin(fid: &str) -> bool {
     let pin = !mail::is_pinned(fid);
     let key = mail::pin_key_of(fid);
+    let full = crate::folders::decode_pinned(crate::settings::Settings::load().prefs.get(crate::folders::KEY_PINNED)).len() >= crate::folders::MAX_FAVOURITES;
+    if pin && full { return false; }
     crate::settings::update_pref(crate::folders::KEY_PINNED, |v| crate::folders::encode_pin(v, &key, pin));
+    true
 }
 
 /// Mute or unmute new-mail notifications of folder `fid`: the toast.

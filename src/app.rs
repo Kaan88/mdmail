@@ -691,6 +691,12 @@ pub fn with_server_rows(p: &settings::Settings, srv: &server_settings::Shared, t
             // tags section, which holds Show tags as a tree) and stand at the page's top, where
             // they are found above a long folder list
             let mut keep = own_rows(tab, rows);
+            // Hide unsubscribed folders stands under the server's Your folders heading (Bulwark folder-settings)
+            let mut extra = extra;
+            if let (Some(t), Some(at)) = (keep.iter().position(|r| r.key == crate::folders::KEY_HIDE_UNSUBSCRIBED),
+                                          extra.iter().position(|r| r.kind == "section" && r.label == "Your folders")) {
+                extra.insert(at + 1, keep.remove(t));
+            }
             keep.extend(extra);
             rows = keep;
         }
@@ -723,7 +729,7 @@ pub fn with_offline_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> V
 fn own_rows(tab: &str, rows: Vec<crate::ui_types::SettingRow>) -> Vec<crate::ui_types::SettingRow> {
     if tab == "addresses" { return rows; }
     if tab != "organize" { return vec![]; }
-    rows.into_iter().filter(|r| r.key == "nestedTags" || (r.kind == "section" && r.label == "Email tags")).collect()
+    rows.into_iter().filter(|r| r.key == "nestedTags" || r.key == crate::folders::KEY_HIDE_UNSUBSCRIBED || (r.kind == "section" && r.label == "Email tags")).collect()
 }
 
 /// Load a server-backed settings page for the signed-in account (blocking); then rebuild it with

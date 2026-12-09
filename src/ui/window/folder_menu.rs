@@ -41,7 +41,12 @@ pub enum FCmd {
     TagColours(String),
     TagColour(String, String),
     TagDelete(String),
+    /// Add to / Remove from Favourites.
     Pin(String),
+    /// Move a favourite up (true) or down past the one next to it.
+    FavMove(String, bool),
+    /// Hide from sidebar: unsubscribe (Hide unsubscribed folders on).
+    Hide(String),
     Mute(String),
     Icon(String, String),
     Counter(String, String),
@@ -237,9 +242,12 @@ impl Shell {
         let items: Vec<MarkedItem<Pick>> = match &key {
             // tags: the tags part of the Folders page (there is no tag editor of its own yet)
             Key::Section(Section::Tags) | Key::TagGroup(_) => vec![Item::new(Pick::Do(reading::Cmd::ManageTags), "&Manage tags").icon(icons::EDIT).into()],
+            Key::Section(Section::Favourites) => return,
             Key::Section(Section::Folders) => vec![Item::new(f(FCmd::NewFolder(None)), "&New folder\u{2026}").icon(icons::PLUS).into()],
-            Key::Folder(id) if id == PENDING || mail::is_virtual_folder(id) => return,
-            Key::Folder(id) => {
+            Key::Folder(id) | Key::Favourite(id) if id == PENDING || mail::is_virtual_folder(id) => return,
+            Key::Folder(id) | Key::Favourite(id) => {
+                // the favourite's own row can move among the favourites (Bulwark 1.22.2)
+                let fav_row = matches!(key, Key::Favourite(_));
                 let role = mail::mailbox_role(id);
                 let system = !role.is_empty();
                 let boxes = mail::mailboxes();
@@ -248,9 +256,16 @@ impl Shell {
                 let unread = m["unreadEmails"].as_i64().unwrap_or(0);
                 let can_read = m["myRights"]["maySetSeen"] != false;
                 let trash_or_spam = matches!(role.as_str(), "trash" | "junk");
-                let mut v: Vec<MarkedItem<Pick>> = vec![
+                let mut v: Vec<MarkedItem<Pick>> = Vec::new();
+                if fav_row {
+                    let favs = self.tree.favourites();
+                    let at = favs.iter().position(|x| x == id).unwrap_or(0);
+                    if at > 0 { v.push(Item::new(f(FCmd::FavMove(id.clone(), true)), "Move up").icon(icons::UP).into()); }
+                    if at + 1 < favs.len() { v.push(Item::new(f(FCmd::FavMove(id.clone(), false)), "Move down").icon(icons::DOWN).into()); }
+                }
+                v.extend([
                     Item::new(f(FCmd::MarkRead(id.clone(), false)), "Mark all as &read").icon(icons::UNREAD).enabled(can_read && unread > 0).into(),
-                ];
+                ]);
                 if crate::folders::has_children(&boxes, id) {
                     v.push(Item::new(f(FCmd::MarkRead(id.clone(), true)), "Mark folder and subfolders as read").icon(icons::UNREAD)
                         .enabled(can_read && crate::folders::subtree_unread(&boxes, id) > 0).into());
@@ -262,10 +277,15 @@ impl Shell {
                     v.push(Item::new(f(FCmd::Rename(id.clone())), "Rena&me").icon(icons::EDIT).hint("F2").into());
                     v.push(Item::new(f(FCmd::Move(id.clone())), "M&ove to\u{2026}").icon(icons::MOVE_TO).into());
                 }
-                v.push(Item::new(f(FCmd::Pin(id.clone())), if mail::is_pinned(id) { "Unpin folder" } else { "Pin folder" }).icon(mdshared_ui::glyph::PIN).into());
+                v.push(Item::new(f(FCmd::Pin(id.clone())), if mail::is_pinned(id) { "Remove from Favourites" } else { "Add to Favourites" }).icon(icons::STAR).into());
                 if !crate::folders::mute_hidden(&role) && role != "scheduled" {
                     let muted = mail::is_muted(id);
                     v.push(Item::new(f(FCmd::Mute(id.clone())), if muted { "Unmute notifications" } else { "Mute notifications" }).icon(icons::BELL).into());
+                }
+                // Hide from sidebar: only while unsubscribed folders are hidden, for a folder without a role
+                if settings::Settings::load().bool(crate::folders::KEY_HIDE_UNSUBSCRIBED, false) && crate::folders::can_hide(m)
+                    && !crate::shared_mail::is_shared(id) && m["isSubscribed"] != false {
+                    v.push(Item::new(f(FCmd::Hide(id.clone())), "Hide from sidebar").icon(icons::EYE_OFF).into());
                 }
                 // Import and Export open their formats beside them (a cascade); disabled, they open nothing
                 if !trash_or_spam {
@@ -381,8 +401,27 @@ impl Shell {
             FCmd::Delete(id) => self.ask_open(Ask::Delete(id)),
             FCmd::TagDelete(id) => self.ask_open(Ask::TagDelete(id)),
             FCmd::Pin(id) => {
-                crate::ctxmenu::toggle_pin(&id);
+                if !crate::ctxmenu::toggle_pin(&id) { self.status = format!("Favourites hold at most {} folders.", crate::folders::MAX_FAVOURITES).as_warning(); }
                 self.folders_changed(cx);
+            }
+            FCmd::FavMove(id, up) => {
+                let favs = self.tree.favourites();
+                if let Some(at) = favs.iter().position(|x| *x == id) {
+                    let other = if up { at.checked_sub(1) } else { Some(at + 1) };
+                    if let Some(other) = other.and_then(|o| favs.get(o)) {
+                        let (a, b) = (mail::pin_key_of(&id), mail::pin_key_of(other));
+                        crate::settings::update_pref(crate::folders::KEY_PINNED, |v| crate::folders::swap_pins(v, &a, &b));
+                    }
+                }
+                self.folders_changed(cx);
+            }
+            FCmd::Hide(id) => {
+                if self.demo {
+                    mail::patch_mailboxes(|boxes| for m in boxes { if m["id"] == id.as_str() { m["isSubscribed"] = json!(false); } });
+                    self.folders_changed(cx);
+                }
+                let name = self.tree.label(&Key::Folder(id.clone()));
+                self.folder_write(move |c| c.set_mailbox_subscribed(&id, false), format!("{name} is hidden from the sidebar"));
             }
             FCmd::Mute(id) => {
                 self.status = crate::ctxmenu::toggle_mute(&id).into();
@@ -1231,7 +1270,7 @@ impl Shell {
         };
         let open = self.open.clone().unwrap_or_default();
         match &key {
-            Key::Folder(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
+            Key::Folder(f) | Key::Favourite(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
             Key::Section(_) | Key::TagGroup(_) => None,
         }
@@ -1306,7 +1345,7 @@ impl Shell {
         if self.fm.reorder.target().is_some_and(|t| t.zone == "inside" && matches!(key, Key::Folder(id) if *id == t.id)) { return true; }
         match (self.fm.drag.target(), key) {
             // another account's messages are not dropped into this account's folders: none lights
-            (Some(MailDrop::Folder(f)), Key::Folder(k)) => f == k && !self.fm.drag.source().is_some_and(|ids| ids.iter().any(|i| mail::foreign(i))),
+            (Some(MailDrop::Folder(f)), Key::Folder(k) | Key::Favourite(k)) => f == k && !self.fm.drag.source().is_some_and(|ids| ids.iter().any(|i| mail::foreign(i))),
             (Some(MailDrop::Tag(t)), Key::Tag(k)) => t == k,
             _ => false,
         }
@@ -1459,12 +1498,9 @@ fn conversation_count(n: usize) -> String {
     if n == 1 { "this conversation".into() } else { format!("{n} conversations") }
 }
 
-fn pinned_ids(boxes: &[Value]) -> HashSet<String> {
-    let prefs = settings::Settings::load();
-    let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
-    boxes.iter().filter_map(|m| m["id"].as_str())
-        .filter(|id| pins.contains(&mail::pin_key_of(id))).map(String::from).collect()
-}
+/// The folders that keep a place of their own in the sibling order: none since favourites
+/// (Bulwark 1.22.2) stay where they are in the tree and are listed again under Favourites.
+fn pinned_ids(_boxes: &[Value]) -> HashSet<String> { HashSet::new() }
 
 /// Each folder a plan changes, with the `parentId` and `sortOrder` it has now (only the keys the plan sets):
 /// the patches that put it back.

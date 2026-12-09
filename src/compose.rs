@@ -478,6 +478,11 @@ pub struct ReplyFrom {
 }
 
 impl ReplyFrom {
+    /// A new message: no original to answer or forward and no draft's own sender. Reply-only
+    /// addresses are not offered for it.
+    pub(crate) fn is_new_mail(&self) -> bool {
+        self.self_sent.is_none() && self.recipients.is_empty() && self.delivered.is_empty() && !self.forward && self.draft_from.is_none()
+    }
     pub(crate) fn draft_sender(&self) -> Option<&str> {
         self.draft_from.as_ref().map(|(_, address)| address.as_str())
     }
