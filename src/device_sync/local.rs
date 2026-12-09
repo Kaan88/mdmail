@@ -663,25 +663,44 @@ impl Snapshot {
         }
     }
 
-    /// The first sync of a profile an older build synced: its whole-list baseline becomes the
-    /// per-connection one, so connections not edited since are not sent as edits. A list changed
-    /// since that sync counts as edited in full, as the older build would have sent it.
-    pub(super) fn carry_connection_baseline(&self, applied: &mut Blocks<String>) {
-        let Some(block) = self.blocks.get(CONNECTION_ITEMS) else {
-            return;
-        };
-        if applied.contains_key(CONNECTION_ITEMS) {
+    /// The first sync of a profile an older build synced still needs its per-connection baseline,
+    /// from `carry_connection_baseline` once the document is read.
+    pub(super) fn needs_connection_baseline(&self, applied: &Blocks<String>) -> bool {
+        self.syncs_connections()
+            && !applied.contains_key(CONNECTION_ITEMS)
+            && applied.contains_key(CONNECTIONS)
+    }
+
+    /// The per-connection baseline of a profile an older build synced, from its whole-list one:
+    /// the local list when it is unchanged since, else the document's list when that is the one
+    /// last applied here (an exact three-way base: only what changed here becomes an edit). When
+    /// neither matches, the local list counts as edited in full, as the older build would have
+    /// sent it.
+    pub(super) fn carry_connection_baseline(
+        &self,
+        applied: &mut Blocks<String>,
+        document: Option<&Value>,
+    ) {
+        if !self.needs_connection_baseline(applied) {
             return;
         }
-        let Some(whole) = applied.get(CONNECTIONS) else {
-            return;
-        };
-        let items = if *whole == hashes(&Shape::Value, &block.value) {
-            hashes(&Shape::Set, &block.value)
+        let local = &self.blocks[CONNECTION_ITEMS].value;
+        let whole = &applied[CONNECTIONS];
+        let items = if *whole == hashes(&Shape::Value, local) {
+            hashes(&Shape::Set, local)
+        } else if let Some(document) =
+            document.filter(|document| *whole == hashes(&Shape::Value, document))
+        {
+            hashes(&Shape::Set, document)
         } else {
             BTreeMap::new()
         };
         applied.insert(CONNECTION_ITEMS.into(), items);
+    }
+
+    /// The whole list as the document holds it.
+    pub(super) fn document_connections(items: &Blocks<Record>) -> Option<&Value> {
+        items.get(CONNECTIONS)?.get("")?.value.as_ref()
     }
 
     pub(super) fn read(client: &Client) -> Result<Self, String> {
@@ -1835,15 +1854,20 @@ mod connection_merge_tests {
             values: Blocks::new(),
         };
         let mut unchanged = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &value))]);
-        snapshot.carry_connection_baseline(&mut unchanged);
+        snapshot.carry_connection_baseline(&mut unchanged, None);
         assert_eq!(unchanged[CONNECTION_ITEMS], hashes(&Shape::Set, &value));
-        // edited before the upgrade and not synced: every connection here counts as edited
+        // edited here since the last sync, which applied the document's list: exact base
+        let last = json!([conn("ca", "A"), conn("cb", "B"), conn("cc", "C")]);
+        let mut edited = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &last))]);
+        snapshot.carry_connection_baseline(&mut edited, Some(&last));
+        assert_eq!(edited[CONNECTION_ITEMS], hashes(&Shape::Set, &last));
+        // the document changed too: every connection here counts as edited
         let mut edited = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &json!([])))]);
-        snapshot.carry_connection_baseline(&mut edited);
+        snapshot.carry_connection_baseline(&mut edited, Some(&last));
         assert!(edited[CONNECTION_ITEMS].is_empty());
         // never synced: first contact, no baseline
         let mut fresh = Blocks::new();
-        snapshot.carry_connection_baseline(&mut fresh);
+        snapshot.carry_connection_baseline(&mut fresh, Some(&last));
         assert!(fresh.is_empty());
     }
 

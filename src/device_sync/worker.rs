@@ -653,7 +653,8 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         config::ensure_sync_v2()?;
     }
     let snapshot = local::Snapshot::read(client)?;
-    snapshot.carry_connection_baseline(&mut checkpoint.applied);
+    // without its baseline the connections' edits wait for the document (see the loop)
+    let mut carry = snapshot.needs_connection_baseline(&checkpoint.applied);
     let pending_inbox = handoff
         .as_ref()
         .map_or_else(Vec::new, |handoff| handoff.pending_local(client));
@@ -664,6 +665,9 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
         .collect();
     let mut edits = Blocks::new();
     for (block, values) in &snapshot.values {
+        if carry && block == local::CONNECTION_ITEMS {
+            continue;
+        }
         let edited = match snapshot.search_order(block) {
             Some(order) => checkpoint.search_edits(block, values, &order, &stamp),
             None => checkpoint.edits(block, values, &stamp, &value_digest),
@@ -721,6 +725,21 @@ fn sync(client: &Client, operation: Option<&Passphrase>) -> Result<(Status, Vec<
                 });
             }
             merged.items = imported.clone().unwrap_or_default();
+        }
+        if std::mem::take(&mut carry) {
+            snapshot.carry_connection_baseline(
+                &mut checkpoint.applied,
+                local::Snapshot::document_connections(&merged.items),
+            );
+            let edited = checkpoint.edits(
+                local::CONNECTION_ITEMS,
+                &snapshot.values[local::CONNECTION_ITEMS],
+                &stamp,
+                &value_digest,
+            );
+            if !edited.is_empty() {
+                edits.insert(local::CONNECTION_ITEMS.into(), edited);
+            }
         }
         snapshot.reconcile_connections(&mut merged.items);
         let remote_connections = merged.items.get(local::CONNECTION_ITEMS).cloned();
@@ -1171,5 +1190,267 @@ mod connection_key_tests {
         keep_revived_keys(&mut items, &envelope, &Values::new(), &revived, &stamp);
         assert_eq!(items[gone].value, None);
         secrets::delete(kept);
+    }
+}
+
+/// Two or three installations of this build taking turns against one fake Files account, each
+/// with its own settings.json, connection keys, checkpoint and device ID: `sync` end to end.
+#[cfg(test)]
+mod real_sync_tests {
+    use super::*;
+    use crate::{device_sync::Document, files::CAP};
+
+    const SLOTS: [&str; 4] = ["ai-ca-key", "ai-cb-key", "ai-cc-key", "ai-cd-key"];
+    const SECTIONS_OFF: [&str; 7] = ["preferences", "mail", "calendar", "history", "search", "compose", "mcp"];
+
+    #[derive(Default)]
+    struct Cloud {
+        state: u64,
+        text: Option<String>,
+        upload: Option<String>,
+    }
+
+    pub(super) struct World {
+        pub(super) client: Arc<Client>,
+        cloud: Arc<Mutex<Cloud>>,
+        prior: Option<Arc<Client>>,
+        _scope: settings::CacheScope,
+    }
+
+    impl World {
+        pub(super) fn new() -> World {
+            let scope = settings::CacheScope::new();
+            let cloud = Arc::new(Mutex::new(Cloud::default()));
+            let files = cloud.clone();
+            let mut client = Client::fake("https://files.example.test", "personal", &[CAP], move |calls| {
+                let mut cloud = files.lock().unwrap();
+                Ok(calls.as_array().unwrap().iter().map(|call| {
+                    let method = call[0].as_str().unwrap();
+                    let exists = cloud.text.is_some();
+                    let answer = match method {
+                        "FileNode/get" => {
+                            let list = match &cloud.text {
+                                Some(text) if call[1]["ids"] == json!(["sync"]) => json!([{"id": "sync", "name": remote::NAME,
+                                    "parentId": null, "@type": "File", "blobId": "current", "size": text.len()}]),
+                                _ => json!([]),
+                            };
+                            json!({"accountId": "personal", "state": format!("s{}", cloud.state), "list": list})
+                        }
+                        "FileNode/query" if exists => json!({"ids": ["sync"], "total": 1}),
+                        "FileNode/query" => json!({"ids": [], "total": 0}),
+                        "blob/download" => json!({"text": cloud.text.clone().unwrap()}),
+                        "blob/upload" => {
+                            cloud.upload = Some(call[1]["text"].as_str().unwrap().into());
+                            json!({"blobId": "uploaded"})
+                        }
+                        "FileNode/set" => {
+                            assert_eq!(call[1]["ifInState"], format!("s{}", cloud.state));
+                            cloud.text = cloud.upload.take();
+                            cloud.state += 1;
+                            if exists { json!({"updated": {"sync": null}}) } else { json!({"created": {"sync": {"id": "sync"}}}) }
+                        }
+                        _ => panic!("unexpected {method}"),
+                    };
+                    json!([method, answer, call[2]])
+                }).collect())
+            });
+            client.bind_login(client.login_descriptor("https://files.example.test", "").new(), false);
+            let mut session = client.session_snapshot();
+            session["primaryAccounts"][CAP] = json!("personal");
+            session["accounts"]["personal"] = json!({"isPersonal": true, "isReadOnly": false,
+                "accountCapabilities": {CAP: {"supportedNodeTypes": ["File"]}}});
+            client.set_live_session(session);
+            let client = Arc::new(client);
+            let mut prefs = json!({"deviceSync.enabled": true, "deviceSync.migrated": true, (ACCOUNT): client.login_key()});
+            for section in SECTIONS_OFF {
+                prefs[format!("deviceSync.only.{section}")] = json!(true);
+            }
+            let prefs = Settings::with_prefs(prefs.as_object().unwrap().clone());
+            prefs.save();
+            assert!(secrets::set(&format!("device-sync-passphrase/{}", client.login_key()), "a long test passphrase"));
+            let prior = ACTIVE.lock().unwrap().replace(client.clone());
+            World { client, cloud, prior, _scope: scope }
+        }
+
+        pub(super) fn document(&self) -> Document {
+            Document::decode(self.cloud.lock().unwrap().text.as_ref().unwrap().as_bytes()).unwrap()
+        }
+
+        pub(super) fn set_document(&self, document: &Document) {
+            let mut cloud = self.cloud.lock().unwrap();
+            cloud.text = Some(String::from_utf8(document.encode().unwrap()).unwrap());
+            cloud.state += 1;
+        }
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            *ACTIVE.lock().unwrap() = self.prior.take();
+            secrets::delete(&format!("device-sync-passphrase/{}", self.client.login_key()));
+            secrets::delete(&format!("device-sync-key-fingerprints/{}", self.client.login_key()));
+            for slot in SLOTS {
+                secrets::delete(slot);
+            }
+        }
+    }
+
+    pub(super) fn conn(id: &str, name: &str) -> Value {
+        json!({"id": id, "type": "openai", "name": name, "model": "m", "enabled": true,
+            "preset": "custom", "baseUrl": "https://ai.example.test/v1"})
+    }
+
+    pub(super) fn key(id: &str) -> String {
+        json!({"key": format!("sk-test-{id}-0123456789abcdef"), "origin": "https://ai.example.test"}).to_string()
+    }
+
+    /// One installation: what it keeps on disk and in its keystore between turns.
+    pub(super) struct Device {
+        id: String,
+        settings: Value,
+        checkpoint: Option<String>,
+        keys: BTreeMap<String, String>,
+    }
+
+    use std::collections::BTreeMap;
+
+    impl Device {
+        /// An installation with these connections and a key for each.
+        pub(super) fn new(connections: &[Value]) -> Device {
+            let keys = connections
+                .iter()
+                .map(|c| { let id = c["id"].as_str().unwrap(); (config::secret_name(id), key(id)) })
+                .collect();
+            Device {
+                id: crate::login_store::new_id(),
+                settings: json!({"assistant": {"version": 3, "connections": connections}}),
+                checkpoint: None,
+                keys,
+            }
+        }
+
+        fn checkpoint_path(world: &World) -> std::path::PathBuf {
+            crate::login_data_dir(world.client.login_key()).unwrap().join("device-sync-checkpoint.json")
+        }
+
+        /// Runs `f` as this installation, then keeps what it changed.
+        pub(super) fn with<T>(&mut self, world: &World, f: impl FnOnce() -> T) -> T {
+            let settings_path = crate::config_dir().join("settings.json");
+            std::fs::write(&settings_path, self.settings.to_string()).unwrap();
+            let checkpoint = Self::checkpoint_path(world);
+            std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
+            match &self.checkpoint {
+                Some(text) => std::fs::write(&checkpoint, text).unwrap(),
+                None => { let _ = std::fs::remove_file(&checkpoint); }
+            }
+            std::fs::create_dir_all(crate::account_data_dir()).unwrap();
+            std::fs::write(crate::account_data_dir().join("device-sync-id"), &self.id).unwrap();
+            for slot in SLOTS {
+                secrets::delete(slot);
+            }
+            for (slot, raw) in &self.keys {
+                assert!(secrets::set(slot, raw));
+            }
+            let result = f();
+            self.settings = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+            self.checkpoint = std::fs::read_to_string(&checkpoint).ok();
+            self.keys = SLOTS.iter().filter_map(|slot| Some((slot.to_string(), secrets::get(slot)?))).collect();
+            result
+        }
+
+        pub(super) fn sync(&mut self, world: &World) -> Status {
+            let client = world.client.clone();
+            self.with(world, || sync(&client, None)).unwrap_or_else(|e| panic!("sync failed: {e}")).0
+        }
+
+        /// The connections' ids and names, sorted.
+        pub(super) fn names(&self) -> Vec<(String, String)> {
+            let mut names: Vec<_> = self.settings["assistant"]["connections"].as_array().unwrap().iter()
+                .map(|c| (c["id"].as_str().unwrap().to_string(), c["name"].as_str().unwrap().to_string()))
+                .collect();
+            names.sort();
+            names
+        }
+
+        pub(super) fn has_key(&self, id: &str) -> bool {
+            self.keys.contains_key(&config::secret_name(id))
+        }
+
+        /// Edits the connections as the settings page does (a removal deletes the key).
+        pub(super) fn edit(&mut self, world: &World, f: impl FnOnce(&mut config::Settings)) {
+            self.with(world, || {
+                let mut settings = config::Settings::load();
+                f(&mut settings);
+                settings.save().unwrap();
+            });
+        }
+
+        pub(super) fn edit_checkpoint(&mut self, f: impl FnOnce(&mut Checkpoint)) {
+            let mut checkpoint: Checkpoint = serde_json::from_str(self.checkpoint.as_ref().unwrap()).unwrap();
+            f(&mut checkpoint);
+            self.checkpoint = Some(serde_json::to_string(&checkpoint).unwrap());
+        }
+    }
+
+    pub(super) fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect()
+    }
+
+    fn rename(id: &'static str, name: &'static str) -> impl FnOnce(&mut config::Settings) {
+        move |settings| settings.conn_mut(id).unwrap().name = name.into()
+    }
+
+    /// Two installations that synced `ca` and `cb`, keys included.
+    pub(super) fn pair(world: &World) -> (Device, Device) {
+        let mut a = Device::new(&[conn("ca", "A"), conn("cb", "B")]);
+        let mut b = Device::new(&[]);
+        assert!(a.sync(world).keys_ready);
+        b.sync(world);
+        assert_eq!(b.names(), pairs(&[("ca", "A"), ("cb", "B")]));
+        assert!(b.has_key("ca") && b.has_key("cb"));
+        (a, b)
+    }
+
+    #[test]
+    fn devices_merge_connection_edits_through_sync() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        a.edit(&world, rename("ca", "A on a"));
+        b.edit(&world, rename("cb", "B on b"));
+        a.sync(&world);
+        b.sync(&world);
+        a.sync(&world);
+        let both = pairs(&[("ca", "A on a"), ("cb", "B on b")]);
+        assert_eq!((a.names(), b.names()), (both.clone(), both));
+        let document = world.document();
+        let whole = document.items[local::CONNECTIONS][""].value.clone().unwrap();
+        assert_eq!(whole.as_array().unwrap().len(), 2);
+    }
+
+    /// Assistant sync paused on `b` ("this device only"), a connection removed there, the profile
+    /// upgraded from a build that synced the list whole, sync resumed: the removal goes out as a
+    /// removal, and the connection and its key stay gone everywhere.
+    #[test]
+    fn an_upgraded_profile_edited_while_paused_merges_by_connection() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let (mut a, mut b) = pair(&world);
+        // b's checkpoint as the older build left it: the list as one value, the document's
+        let whole = world.document().items[local::CONNECTIONS][""].value.clone().unwrap();
+        b.edit_checkpoint(|checkpoint| {
+            checkpoint.applied.remove(local::CONNECTION_ITEMS);
+            checkpoint.applied.insert(local::CONNECTIONS.into(), [(String::new(), value_digest(&whole))].into());
+        });
+        Settings::put("deviceSync.only.assistant", Some(json!(true)));
+        b.edit(&world, |settings| settings.remove_connection("cb"));
+        assert!(!b.has_key("cb"));
+        Settings::put("deviceSync.only.assistant", None);
+        b.sync(&world);
+        a.sync(&world);
+        b.sync(&world);
+        for device in [&a, &b] {
+            assert_eq!(device.names(), pairs(&[("ca", "A")]));
+            assert!(device.has_key("ca") && !device.has_key("cb"));
+        }
     }
 }
