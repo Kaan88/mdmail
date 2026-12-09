@@ -1201,12 +1201,16 @@ fn reconcile_connections(items: &mut Blocks<Record>) {
     let Some(whole) = items.get(CONNECTIONS).and_then(|block| block.get("")).cloned() else {
         return;
     };
+    // only a list is a list: a tombstone or another value says nothing about the connections
+    let Some(written) = whole.value.as_ref().filter(|value| value.is_array()) else {
+        return;
+    };
+    let written = split(&Shape::Set, written);
     let current = items.entry(CONNECTION_ITEMS.into()).or_default();
     if current.values().any(|record| record.stamp >= whole.stamp) {
         return;
     }
     let base = live_connections(current);
-    let written = split(&Shape::Set, whole.value.as_ref().unwrap_or(&Value::Null));
     let removal = Stamp(whole.stamp.0, format!("{}{LIST_REMOVAL}", whole.stamp.1));
     let changes: Items = base
         .keys()
@@ -1835,6 +1839,23 @@ mod connection_merge_tests {
         let cc = &doc[CONNECTION_ITEMS][&item_id(&Shape::Set, &conn("cc", ""))];
         assert_eq!((cc.value.as_ref(), cc.stamp.0), (None, 50));
         assert!(!removes_key(cc), "a removal from a whole list keeps the key");
+    }
+
+    #[test]
+    fn a_whole_record_that_is_no_list_changes_no_connection() {
+        for odd in [None, Some(json!({})), Some(json!("connections"))] {
+            let mut doc = Blocks::new();
+            let (mut a, mut b) = pair(&mut doc);
+            doc.get_mut(CONNECTIONS).unwrap().insert(
+                String::new(),
+                Record { stamp: Stamp(30, "older".into()), value: odd.clone() },
+            );
+            a.sync(&mut doc, 40);
+            b.sync(&mut doc, 41);
+            for device in [&a, &b] {
+                assert_eq!(names(&device.list), list(&[("ca", "A"), ("cb", "B")]), "{odd:?}");
+            }
+        }
     }
 
     #[test]
