@@ -25,7 +25,7 @@
 //!   blocks it, except `drain`, which runs after the window has closed.
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,11 +40,14 @@ pub const NOT_SENT_SIGNED_OUT: &str = "The account signed out; the change was no
 pub struct Write {
     run: Box<dyn FnOnce() -> Res + Send>,
     done: Box<dyn FnOnce(Res) + Send>,
+    /// Its place in its lane (from 1), set when it is queued: a failure fails only the writes
+    /// queued before it was seen, never one made after.
+    seq: u64,
 }
 
 impl Write {
     pub fn new(run: impl FnOnce() -> Res + Send + 'static, done: impl FnOnce(Res) + Send + 'static) -> Write {
-        Write { run: Box::new(run), done: Box::new(done) }
+        Write { run: Box::new(run), done: Box::new(done), seq: 0 }
     }
 }
 
@@ -74,6 +77,8 @@ struct Lane {
     pending: Arc<std::sync::atomic::AtomicUsize>,
     /// The account signed out: what waits is not sent.
     cancel: Arc<AtomicBool>,
+    /// The last `seq` given out in this lane.
+    queued: Arc<AtomicU64>,
 }
 
 /// The lanes. One per process ([`global`]); tests make their own.
@@ -102,10 +107,12 @@ fn finish(done: Box<dyn FnOnce(Res) + Send>, res: Res, count: &Count) {
     count.sub();
 }
 
-fn work(rx: mpsc::Receiver<Write>, cancel: Arc<AtomicBool>, stop: Arc<AtomicBool>, count: Arc<Count>) {
+fn work(rx: mpsc::Receiver<Write>, cancel: Arc<AtomicBool>, stop: Arc<AtomicBool>, count: Arc<Count>, queued: Arc<AtomicU64>) {
     // the last write timed out without an answer
     let mut unanswered = false;
-    while let Ok(w) = rx.recv() {
+    // a write taken off the channel while failing what waited, but queued after the failure
+    let mut held: Option<Write> = None;
+    while let Some(w) = held.take().or_else(|| rx.recv().ok()) {
         if stop.load(Ordering::SeqCst) { finish(w.done, Err(NOT_SENT_QUIT.into()), &count); continue; }
         if cancel.load(Ordering::SeqCst) { finish(w.done, Err(NOT_SENT_SIGNED_OUT.into()), &count); continue; }
         let res = catch_unwind(AssertUnwindSafe(w.run)).unwrap_or_else(|_| Err("The change failed (an internal error).".into()));
@@ -116,10 +123,17 @@ fn work(rx: mpsc::Receiver<Write>, cancel: Arc<AtomicBool>, stop: Arc<AtomicBool
             _ => None,
         };
         unanswered = matches!(&res, Err(e) if unreachable(e)) && down.is_none();
+        // what waits now: read before `done` runs, so a write made once `done` has told of the
+        // failure is past it
+        let cut = queued.load(Ordering::SeqCst);
         finish(w.done, res, &count);
         if let Some(e) = down {
-            // the server is not there: what already waits fails now, each on its own
-            while let Ok(w) = rx.try_recv() { finish(w.done, Err(e.clone()), &count); }
+            // the server is not there: what already waited fails now, each on its own; a write
+            // queued after that (once a `done` here told of the failure) tries the server again
+            while let Ok(w) = rx.try_recv() {
+                if w.seq > cut { held = Some(w); break; }
+                finish(w.done, Err(e.clone()), &count);
+            }
         }
     }
 }
@@ -134,16 +148,19 @@ impl Queues {
             if !lanes.contains_key(key) {
                 let (tx, rx) = mpsc::channel::<Write>();
                 let cancel = Arc::new(AtomicBool::new(false));
-                let (c, s, n) = (cancel.clone(), self.stop.clone(), self.count.clone());
-                let made = std::thread::Builder::new().name("mail-writes".into()).spawn(move || work(rx, c, s, n));
+                let queued = Arc::new(AtomicU64::new(0));
+                let (c, s, n, q) = (cancel.clone(), self.stop.clone(), self.count.clone(), queued.clone());
+                let made = std::thread::Builder::new().name("mail-writes".into()).spawn(move || work(rx, c, s, n, q));
                 if made.is_err() { drop(lanes); return (w.done)(Err("Could not start the server writes.".into())); }
-                lanes.insert(key.to_string(), Lane { tx, cancel, pending: Default::default() });
+                lanes.insert(key.to_string(), Lane { tx, cancel, pending: Default::default(), queued });
             }
             self.count.add();
             let n = lanes[key].pending.clone();
             n.fetch_add(1, Ordering::SeqCst);
-            let Write { run, done } = w;
-            let w = Write { run, done: Box::new(move |r| { n.fetch_sub(1, Ordering::SeqCst); done(r) }) };
+            let Write { run, done, .. } = w;
+            // under the lanes lock: seqs reach the channel in order
+            let seq = lanes[key].queued.fetch_add(1, Ordering::SeqCst) + 1;
+            let w = Write { run, done: Box::new(move |r| { n.fetch_sub(1, Ordering::SeqCst); done(r) }), seq };
             lanes[key].tx.send(w).err()
         };
         if let Some(mpsc::SendError(w)) = refused {
@@ -371,6 +388,28 @@ mod tests {
         let t = Instant::now();
         while q.pending() > 0 && t.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); }
         assert_eq!(q.pending(), 0);
+    }
+
+    #[test]
+    fn a_write_made_while_the_waiting_ones_fail_is_still_tried() {
+        let q = Arc::new(Queues::default());
+        let (tx, rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        let err = "Could not connect to the server (error sending request for url (http://127.0.0.1:9/jmap/)).";
+        q.push("a", Write::new(move || { go_rx.recv().unwrap(); Err(err.into()) }, noted(&tx, "w0")));
+        // w1 fails with the rest; its `done` makes a new write at once, while the lane is still
+        // failing what waited (before, that new write was failed with the old error too)
+        let (q2, tx2, tx3) = (q.clone(), tx.clone(), tx.clone());
+        q.push("a", Write::new(|| Ok(()), move |r| {
+            let _ = tx2.send(("w1".to_string(), r));
+            q2.push("a", Write::new(|| Ok(()), noted(&tx3, "new")));
+        }));
+        q.push("a", Write::new(|| Ok(()), noted(&tx, "w2")));
+        go_tx.send(()).unwrap();
+        let mut done = wait(&rx, 4);
+        done.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(done[0], ("new".to_string(), Ok(())));
+        for (name, r) in &done[1..] { assert_eq!(r.as_ref().unwrap_err(), err, "{name}"); }
     }
 
     #[test]
