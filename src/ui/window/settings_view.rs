@@ -508,7 +508,7 @@ impl Shell {
                 Act::Server(key, value) => self.settings_server_edit(&key, value),
                 Act::Say(t) => notice = Some(if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }),
                 Act::Applied(key) if key.starts_with("tag.rename:") => {
-                    let rows = mail::folder_rows();
+                    let rows = mail::sidebar_folder_rows();
                     let tags = mail::tag_rows();
                     self.tree.set_favourites(mail::favourite_ids());
                     self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());

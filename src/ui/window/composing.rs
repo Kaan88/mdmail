@@ -1197,9 +1197,9 @@ impl Shell {
         match name {
             KeyName::Enter if k.mods.ctrl && k.mods.shift && !k.mods.alt => { if !k.repeat { self.composer_act(cx, CPart::Schedule); } true }
             KeyName::Char('s' | 'S') if k.mods.ctrl && !k.mods.shift && !k.mods.alt => {
-                if !k.repeat && self.composer.as_ref().is_some_and(|c| c.busy.is_none() && !composer::modal_open(c)) {
+                // an untouched composer has nothing to save; the note says "Draft saved" once the server has it (`saved`)
+                if !k.repeat && self.composer.as_ref().is_some_and(|c| c.busy.is_none() && !composer::modal_open(c) && !c.is_blank()) {
                     self.compose_save(cx, false);
-                    if let Some(c) = self.composer.as_mut() { if c.note.is_empty() { c.note = "Draft saved".into(); c.note_error = false; } }
                 }
                 true
             }

@@ -103,6 +103,8 @@ const FIELD_IDS: [&str; N_FIELDS] = [
     "mdmail.field.filters-before", "mdmail.field.filters-larger", "mdmail.field.filters-smaller", "mdmail.field.filters-words",
     "mdmail.field.filters-name",
 ];
+/// The labels the panel draws over the operator fields (`FIELD_OPS` order).
+const FIELD_LABELS: [&str; N_OPS] = ["From", "To", "Subject", "Body", "Before", "Larger than (KB)", "Smaller than (KB)"];
 const FIELD_HINTS: [&str; N_FIELDS] = [
     "Name or address", "Name or address", "Words in the subject", "Words in the body",
     "YYYY-MM-DD", "KB", "KB", "Words in the message", "Name it to save this search",
@@ -201,6 +203,11 @@ impl SearchUi {
 #[allow(clippy::too_many_arguments)]
 fn draw_panel_field(p: &mut Painter, pal: &mdshared_ui::theme::Palette, small: f32, x: f32, y: f32, w: f32, label: &str, field: &mut FramedField, focused: bool, ring: bool) -> Rect {
     p.text(Face::Ui, small, x, y + 8.0, label, pal.muted, w);
+    // a Before or size value the search cannot use says so (it is left out of the search)
+    let which = FIELD_LABELS.iter().position(|l| *l == label);
+    if which.is_some_and(|i| !field.text().trim().is_empty() && !op_value_ok(i, field.text())) {
+        p.text_right(Face::Ui, small, x + w, y + 8.0, "Not valid", pal.danger);
+    }
     let r = Rect::new(x, y + 20.0, w, 28.0);
     let look = FieldLook { focused, ..FieldLook::default() };
     super::super::fieldstyle::draw_blinking(p, pal, r, field, look, ring);

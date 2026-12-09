@@ -83,7 +83,8 @@ pub fn size_bytes(v: &str) -> Option<u64> {
         else if let Some(n) = l.strip_suffix("kb").or_else(|| l.strip_suffix('k')) { (n, 1024.0) }
         else { (l.as_str(), 1024.0) };
     let n: f64 = num.trim().parse().ok()?;
-    (n.is_finite() && n > 0.0).then(|| (n * mult).round() as u64)
+    // JMAP's UnsignedInt sizes: a huge term is clamped, not wrapped
+    (n.is_finite() && n > 0.0).then(|| (n * mult).round().min(u32::MAX as f64) as u64)
 }
 
 /// `YYYY-MM-DD` that names a real day.
@@ -331,7 +332,8 @@ pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
 pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     let p = parse(text);
     let mut c = mail_conditions(&p);
-    if c.is_empty() && !p.include_trash_and_junk { c.push(json!({"text": text.trim()})); }
+    // `is:untagged` with no tags defined leaves nothing out: every message matches
+    if c.is_empty() && !p.include_trash_and_junk && !p.mail.untagged { c.push(json!({"text": text.trim()})); }
     if let Some(id) = p.mailbox_role.and_then(&role_id) {
         c.insert(0, json!({"inMailbox": id}));
     } else if let Some(folder) = folder.filter(|f| !f.is_empty()) {

@@ -223,14 +223,21 @@ pub(crate) fn count_text(role: &str, unread: i64, total: i64) -> String {
 
 /// The sidebar's folder rows: the tree of the loaded folders (folded ones without their
 /// children), "All inboxes" when the unified inbox is on and "Scheduled" after Drafts.
-pub fn folder_rows() -> Vec<Folder> {
+pub fn folder_rows() -> Vec<Folder> { folder_rows_hiding(false) }
+
+/// The rows of the sidebar's tree: with Settings > Folders > Hide unsubscribed folders on,
+/// without them (Bulwark trims only the sidebar; pickers and search still list every folder).
+pub fn sidebar_folder_rows() -> Vec<Folder> {
+    folder_rows_hiding(crate::settings::Settings::load().bool(crate::folders::KEY_HIDE_UNSUBSCRIBED, false))
+}
+
+fn folder_rows_hiding(hide_unsubscribed: bool) -> Vec<Folder> {
     let prefs = crate::settings::Settings::load();
     let colorful = prefs.bool("colorfulSidebarIcons", false);
     let totals = prefs.bool("showFolderTotalCount", false);
     let style = crate::a11y::A11y::from(&prefs.prefs, crate::a11y::System::default()).unread_style;
     let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
     let mutes = crate::folders::Mutes::decode(prefs.prefs.get(crate::folders::KEY_MUTES));
-    let hide_unsubscribed = prefs.bool(crate::folders::KEY_HIDE_UNSUBSCRIBED, false);
     BOXES.with(|b| {
         let b = b.borrow();
         let scope = b.scope.as_str();

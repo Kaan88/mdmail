@@ -1636,7 +1636,7 @@ impl Shell {
     /// The folders were (re)loaded: the tree, the counts, the title.
     fn folders_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.show_head = crate::settings::Settings::load().bool(HEAD_KEY, false);
-        let rows = mail::folder_rows();
+        let rows = mail::sidebar_folder_rows();
         let inbox = rows.iter().find(|f| mail::mailbox_role(&f.id) == "inbox");
         let inbox_id = inbox.map(|f| f.id.clone());
         let inbox = inbox.map_or(0, |f| f.unread as i64);
@@ -1682,9 +1682,11 @@ impl Shell {
         // runs it again in the folder opened (the same folder, or an emptied search, still clears)
         let keep_search = changed && !self.search.text().trim().is_empty() && self.searching.is_some()
             && !settings::Settings::load().bool("clearSearchOnFolderChange", false);
-        self.tree.select_folder(id);
+        // opened from its Favourites row: that row keeps the selection, the tree is not unfolded
+        let from_favourite = matches!(self.tree.outline.selected(), Some(Key::Favourite(f)) if f == id);
+        if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
-        self.reveal_selection(cx);
+        if !from_favourite { self.reveal_selection(cx); }
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
             let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
@@ -3000,7 +3002,8 @@ impl Shell {
         match &row.id {
             Key::Section(_) | Key::TagGroup(_) => { self.tree.outline.toggle(&row.id); }
             _ if on_chev || (clicks == 2 && row.has_children) => { self.tree.outline.toggle(&row.id); }
-            Key::Folder(id) | Key::Favourite(id) => { let id = id.clone(); self.open_folder(cx, &id); }
+            Key::Folder(id) => { let id = id.clone(); self.open_folder(cx, &id); }
+            Key::Favourite(id) => { let id = id.clone(); self.tree.outline.select(&row.id); self.open_folder(cx, &id); }
             Key::Tag(_) => { self.tree.outline.select(&row.id); }
         }
         self.finish_tree_press(cx);
@@ -3272,7 +3275,8 @@ impl Shell {
             self.reveal_selection(cx);
             // moving the selection opens the folder, as Bulwark's sidebar does on a click
             if self.tree.outline.selected() != before.as_ref() {
-                if let Some(id) = self.tree.selected_folder().map(String::from) { self.open_folder(cx, &id); }
+                let id = match self.tree.outline.selected() { Some(Key::Folder(id) | Key::Favourite(id)) => Some(id.clone()), _ => None };
+                if let Some(id) = id { self.open_folder(cx, &id); }
             }
         }
     }
@@ -3341,8 +3345,17 @@ impl Shell {
     /// `n`: the next unread message below the current one is selected and opened (Bulwark
     /// onNextUnread); nothing happens when there is none.
     fn next_unread(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(r) = self.mlist.next_unread() else { return };
+        let Some(r) = self.mlist.next_unread() else {
+            self.status = "No more unread messages".as_info();
+            return cx.request_redraw_all();
+        };
         let Some(id) = self.mlist.rows.get(r).map(|m| m.id.clone()) else { return };
+        // in check mode the ticks stay: only the cursor moves (as the arrows there)
+        if self.mlist.checks() {
+            self.mlist.sel.set_cursor(r);
+            self.mlist.reveal(r);
+            return cx.request_redraw_all();
+        }
         self.mlist.select_id(&id);
         self.open_message(cx, &id);
         self.more_if_near_end(cx);
