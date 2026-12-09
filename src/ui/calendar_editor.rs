@@ -20,6 +20,7 @@ use super::icons;
 use super::metrics::Metrics;
 use crate::cal_editor::{self as ce, Form, Person};
 use crate::recurrence::Rule;
+use super::repeat_dialog::{RepeatDialog, RepeatOut, RText};
 use crate::recipients::{Sources, Suggestion};
 use crate::reminders::{self, EdRow, Row};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
@@ -52,12 +53,8 @@ const W: f32 = 760.0;
 const ROW: f32 = 32.0;
 const GAP: f32 = 16.0;
 const NOTES_H: f32 = 56.0;
-const CUST_W: f32 = 440.0;
 
 const REPEATS: [&str; 5] = ["Does not repeat", "Daily", "Weekly", "Monthly", "Yearly"];
-const UNITS: [&str; 4] = ["days", "weeks", "months", "years"];
-const ENDS: [&str; 3] = ["Never", "On a date", "After"];
-const DAY_LETTERS: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
 /// The reminder choices: (amount, unit) as `reminders::Row` reads them.
 const PRESETS: [(i64, i32); 10] = [(0, 0), (5, 1), (10, 1), (15, 1), (30, 1), (1, 2), (2, 2), (1, 3), (2, 3), (1, 4)];
 
@@ -93,100 +90,12 @@ enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Location, Guests
 enum EHit {
     Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, AddReminderButton, Location, Guests, Notes, Send,
     Delete, FreeBusy, Cancel, Save, Backdrop, Sugg(usize),
-    // the custom repeat dialog
-    CustBackdrop, CustCard, CN, CUnit, CDay(usize), CMonth, CEnds, CUntil, CCount, CCancel, CDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { Calendar, Repeat, Reminder(Option<usize>), AddReminderButton, FreeBusy, CUnit, CMonth, CEnds }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CFoc { None, N, Count, Until }
-
-/// The custom repeat dialog's fields (what `Rule` holds, as the person sets it).
-struct Cust {
-    n: FramedField,
-    unit: usize,
-    /// Monday first.
-    days: [bool; 7],
-    /// Monthly: on the nth weekday of the month instead of the day number.
-    nth: bool,
-    ends: usize,
-    until: DatePicker,
-    count: FramedField,
-    /// The pointer's editing of `n` and `count` (`ui::textin`).
-    n_in: FieldInput,
-    count_in: FieldInput,
-    focus: CFoc,
-    start: NaiveDateTime,
-}
-
-impl Cust {
-    fn new(rule: Option<&Rule>, start: NaiveDateTime) -> Cust {
-        let wd = start.weekday().num_days_from_monday() as usize;
-        let mut days = [false; 7];
-        let mut c = Cust {
-            n: plain("1", "1"), unit: 1, days, nth: false, ends: 0, until: DatePicker::new(Some(date_of(start.date() + Duration::days(30)))),
-            count: plain("1", "10"), n_in: textin::input("mdmail.field.cal-repeat-n"), count_in: textin::input("mdmail.field.cal-repeat-count"), focus: CFoc::N, start,
-        };
-        if let Some(r) = rule {
-            c.n.field_mut().set_text(&r.interval.to_string());
-            c.unit = match r.freq.as_str() { "daily" => 0, "weekly" => 1, "monthly" => 2, "yearly" => 3, _ => 1 };
-            for (d, _) in &r.by_day { days[d.num_days_from_monday() as usize] = true; }
-            c.nth = r.nth_day().is_some();
-            if let Some(n) = r.count { c.ends = 2; c.count.field_mut().set_text(&n.to_string()); }
-            else if let Some(u) = r.until { c.ends = 1; c.until = DatePicker::new(Some(date_of(u.date()))); }
-        }
-        if c.unit == 1 && !days.iter().any(|d| *d) { days[wd] = true; }
-        c.days = days;
-        c
-    }
-
-    fn number(f: &FramedField, max: i64) -> i64 { f.text().trim().parse::<i64>().unwrap_or(1).clamp(1, max) }
-
-    /// The rule the fields give (Bulwark's custom recurrence editor).
-    fn rule(&self) -> Rule {
-        let mut r = Rule::simple(["daily", "weekly", "monthly", "yearly"][self.unit.min(3)]);
-        r.interval = Self::number(&self.n, 999);
-        let wd = self.start.weekday();
-        match self.unit {
-            1 => {
-                let mut d: Vec<(chrono::Weekday, Option<i64>)> = (0..7).filter(|i| self.days[*i]).map(|i| (weekday_at(i), None)).collect();
-                if d.is_empty() { d.push((wd, None)); }
-                r.by_day = d;
-            }
-            2 => {
-                if self.nth { r.by_day = vec![(wd, Some(nth_of(self.start.date())))]; } else { r.by_month_day = vec![self.start.day() as i64]; }
-            }
-            _ => {}
-        }
-        match self.ends {
-            1 => { r.until = self.until.date().map(|d| naive_date(d).and_time(self.start.time())); }
-            2 => r.count = Some(Self::number(&self.count, 9999)),
-            _ => {}
-        }
-        r
-    }
-}
-
-fn weekday_at(i: usize) -> chrono::Weekday { [chrono::Weekday::Mon, chrono::Weekday::Tue, chrono::Weekday::Wed, chrono::Weekday::Thu, chrono::Weekday::Fri, chrono::Weekday::Sat, chrono::Weekday::Sun][i.min(6)] }
-
-/// Which of its weekday in the month a date is: 1 to 4, or -1 for the last (the fifth).
-fn nth_of(d: NaiveDate) -> i64 { let n = (d.day() as i64 - 1) / 7 + 1; if n >= 5 || d.day() + 7 > days_in_month(d) { -1 } else { n } }
-fn days_in_month(d: NaiveDate) -> u32 {
-    let (y, m) = if d.month() == 12 { (d.year() + 1, 1) } else { (d.year(), d.month() + 1) };
-    NaiveDate::from_ymd_opt(y, m, 1).map(|n| (n - Duration::days(1)).day()).unwrap_or(28)
-}
-fn nth_name(n: i64) -> &'static str { match n { -1 => "last", 1 => "first", 2 => "second", 3 => "third", _ => "fourth" } }
+enum DropKind { Calendar, Repeat, Reminder(Option<usize>), AddReminderButton, FreeBusy }
 
 pub(super) const GRANT_REVOKED: &str = "You no longer have access to this shared calendar. Your edits are still here.";
-
-/// "Custom repeat" over the editor: an ordinary question, Cancel then Done in the accent, under
-/// the lighter scrim of a dialog over a dialog.
-pub(super) fn custom_repeat_dialog(rows: usize) -> super::dialog::Dialog {
-    super::dialog::Dialog::new("Custom repeat", "").width(CUST_W).nested().content(rows as f32 * (ROW + GAP) + 4.0)
-        .button(super::dialog::Role::Cancel, "Cancel").button(super::dialog::Role::Primary, "Done")
-}
 
 /// The event editor: no title of its own (its first row is the title field), Cancel then Save in
 /// the accent; Delete, Show as busy and the rest of the footer are the editor's own, at its left.
@@ -218,7 +127,8 @@ pub struct Editor {
     sug: Vec<Suggestion>,
     sug_at: usize,
     sug_for: String,
-    cust: Option<Box<Cust>>,
+    /// The custom repeat dialog, open over the editor.
+    cust: Option<Box<RepeatDialog>>,
     organizer: bool,
     organizer_email: String,
     cals: Vec<(String, String, Rgb)>,
@@ -246,7 +156,6 @@ pub struct Editor {
     pressed: Option<EHit>,
     start_r: Rect,
     end_r: Rect,
-    until_r: Rect,
     area: Rect,
     ptr: (f32, f32),
     pub error: Option<String>,
@@ -295,7 +204,7 @@ impl Editor {
             cals: list, cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()).with_time_list(time_list()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()).with_time_list(time_list()),
             tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None,
-            me, first_weekday: 0, focus: Foc::Title, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(), until_r: Rect::default(),
+            me, first_weekday: 0, focus: Foc::Title, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(),
             area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, grant_revoked: false, pending: None,
             today: NaiveDate::default(), act: EdAct::None,
         }
@@ -593,7 +502,7 @@ impl Editor {
     fn open_cust(&mut self) {
         self.focus = Foc::None;
         let start = self.start_dt();
-        self.cust = Some(Box::new(Cust::new(self.custom.as_ref(), start)));
+        self.cust = Some(Box::new(RepeatDialog::new(self.custom.as_ref(), start, self.first_weekday)));
         self.drop = None;
     }
 
@@ -611,155 +520,14 @@ impl Editor {
     /// The rule the open dialog gives (for the automation channel and the tests).
     pub fn custom_rule(&self) -> Option<Rule> { self.cust.as_ref().map(|c| c.rule()) }
 
-    fn cust_press(&mut self, x: f32, y: f32) -> Act {
-        let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
-        let today = Self::today_date(self.area_today());
-        let labels = self.labels();
-        let (ur, area) = (self.until_r, self.area);
-        let Some(c) = self.cust.as_mut() else { return Act::Redraw };
-        if c.until.is_open() {
-            let o = c.until.press(ur, area, x, y, today, &labels);
-            if o != Outcome::ClosedOutside { return Act::Redraw; }
-        }
-        self.pressed = h.clone();
-        match h {
-            Some(EHit::CN) => c.focus = CFoc::N,
-            Some(EHit::CCount) => c.focus = CFoc::Count,
-            Some(EHit::CUntil) => { c.focus = CFoc::Until; c.until.press(ur, area, x, y, today, &labels); }
-            Some(EHit::CDay(i)) => { c.days[i] = !c.days[i]; }
-            _ => {}
+    /// What the dialog's answer does to the editor.
+    fn cust_out(&mut self, o: RepeatOut) -> Act {
+        match o {
+            RepeatOut::Open => {}
+            RepeatOut::Cancel => self.close_cust(false),
+            RepeatOut::Done(_) => self.close_cust(true),
         }
         Act::Redraw
-    }
-
-    fn cust_release(&mut self, x: f32, y: f32) -> Act {
-        let ur = self.until_r;
-        if let Some(c) = self.cust.as_mut() { c.until.release(ur, x, y); }
-        let Some(p) = self.pressed.take() else { return Act::Redraw };
-        let over = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
-        if over.as_ref() != Some(&p) { return Act::Redraw; }
-        match p {
-            EHit::CCancel => self.close_cust(false),
-            EHit::CDone => self.close_cust(true),
-            _ => {}
-        }
-        Act::Redraw
-    }
-
-    fn cust_key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>, today: NaiveDate) -> Act {
-        let labels = self.labels();
-        let (ur, area) = (self.until_r, self.area);
-        let Some(c) = self.cust.as_mut() else { return Act::Redraw };
-        if c.until.is_open() { c.until.key(name, mods, ur, area, date_of(today), &labels); return Act::Redraw; }
-        match name {
-            KeyName::Escape => { self.close_cust(false); return Act::Redraw; }
-            KeyName::Enter => { if c.focus == CFoc::Until { c.until.key(name, mods, ur, area, date_of(today), &labels); } else { self.close_cust(true); } return Act::Redraw; }
-            KeyName::Tab if calendar_dropdown::tab_key(name, mods) => {
-                self.cust_tab(self.drop.as_ref().map(|d| d.kind), mods.shift);
-                return Act::Redraw;
-            }
-            _ => {}
-        }
-        let digits = typed.is_none_or(|t| t.chars().all(|ch| ch.is_ascii_digit()));
-        match c.focus {
-            CFoc::N => { if digits { let _ = c.n.key_pass(name, mods, typed); } }
-            CFoc::Count => { if digits { let _ = c.count.key_pass(name, mods, typed); } }
-            CFoc::Until => { c.until.key(name, mods, ur, area, date_of(today), &labels); }
-            CFoc::None => {}
-        }
-        Act::Redraw
-    }
-
-    fn cust_tab(&mut self, from: Option<DropKind>, back: bool) {
-        let Some(c) = self.cust.as_mut() else { return };
-        let mut order = vec![Stop::Field(CFoc::N), Stop::Dropdown(DropKind::CUnit)];
-        if c.unit == 2 { order.push(Stop::Dropdown(DropKind::CMonth)); }
-        order.push(Stop::Dropdown(DropKind::CEnds));
-        match c.ends {
-            1 => order.push(Stop::Field(CFoc::Until)),
-            2 => order.push(Stop::Field(CFoc::Count)),
-            _ => {}
-        }
-        let current = from.map_or(Stop::Field(c.focus), Stop::Dropdown);
-        let kind = match calendar_dropdown::next_stop(&order, current, back) {
-            Stop::Field(focus) => { c.focus = focus; None }
-            Stop::Dropdown(kind) => { c.focus = CFoc::None; Some(kind) }
-        };
-        self.drop = kind.and_then(|kind| self.dropdown_stop(kind));
-    }
-
-    /// The custom dialog, over the editor.
-    fn draw_cust(&mut self, p: &mut Painter, pal: &Palette, win: Rect, focused: bool) {
-        let labels = self.labels();
-        let Some(mut c) = self.cust.take() else { return };
-        let rows = 2 + usize::from(c.unit == 1 || c.unit == 2);
-        let dlg = custom_repeat_dialog(rows);
-        let at = |a: EHit, b: EHit| if self.hover == Some(a) { Some(0) } else if self.hover == Some(b) { Some(1) } else { None };
-        let look = super::dialog::Look { disabled: 0, hover: at(EHit::CCancel, EHit::CDone), pressed: if self.pressed == Some(EHit::CCancel) { Some(0) } else if self.pressed == Some(EHit::CDone) { Some(1) } else { None }, focus: None };
-        let (fr, _) = dlg.frame(p, pal, win, super::metrics::Metrics::DEFAULT.text, look, 1.0, super::kit::key("cal-custom-repeat"));
-        let card = fr.card;
-        self.hits.push((EHit::CustBackdrop, win));
-        self.hits.push((EHit::CustCard, card));
-        let x0 = fr.content.x;
-        let mut y = fr.content.y + 4.0;
-        // every N unit
-        p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "Repeat every", pal.text, 100.0);
-        let nr = Rect::new(x0 + 96.0, y, 64.0, ROW);
-        crate::ui::fieldstyle::draw_framed(p, pal, nr, &mut c.n, field::Look { focused: c.focus == CFoc::N, ..Default::default() }, crate::ui::caret::on(c.focus == CFoc::N && focused, nr));
-        self.hits.push((EHit::CN, nr));
-        let n = Cust::number(&c.n, 999);
-        let unit_label = if n == 1 { UNITS[c.unit.min(3)].trim_end_matches('s').to_string() } else { UNITS[c.unit.min(3)].to_string() };
-        self.dropdown(p, pal, Rect::new(nr.right() + 8.0, y, 130.0, ROW), &unit_label, EHit::CUnit, None);
-        y += ROW + GAP;
-        if c.unit == 1 {
-            p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "On", pal.text, 90.0);
-            for i in 0..7 {
-                let r = Rect::new(x0 + 96.0 + i as f32 * 36.0, y, 32.0, ROW);
-                let on = c.days[i];
-                let hit = EHit::CDay(i);
-                let ix = super::kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit));
-                if on {
-                    p.rbox(r, r.h / 2.0, pal.accent);
-                } else {
-                    let fill = super::kit::tint(super::kit::key(("event-editor", hit)), r, pal.field, pal.hover, pal.press, ix);
-                    p.frame(r, r.h / 2.0, fill, mix(pal.line, pal.text, 0.3));
-                }
-                p.text_center(Face::Semibold, tk::TEXT_SMALL, r, DAY_LETTERS[i], if on { pal.on_accent } else { pal.text });
-                self.hits.push((EHit::CDay(i), r));
-            }
-            y += ROW + GAP;
-        } else if c.unit == 2 {
-            p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "On", pal.text, 90.0);
-            let d = c.start.date();
-            let label = if c.nth { format!("The {} {}", nth_name(nth_of(d)), d.format("%A")) } else { format!("Day {}", d.day()) };
-            self.dropdown(p, pal, Rect::new(x0 + 96.0, y, 220.0, ROW), &label, EHit::CMonth, None);
-            y += ROW + GAP;
-        }
-        // ends
-        p.text(Face::Ui, tk::TEXT, x0, y + ROW / 2.0, "Ends", pal.text, 90.0);
-        self.dropdown(p, pal, Rect::new(x0 + 96.0, y, 130.0, ROW), ENDS[c.ends.min(2)], EHit::CEnds, None);
-        let ex = x0 + 96.0 + 130.0 + 8.0;
-        if c.ends == 1 {
-            self.until_r = Rect::new(ex, y, 150.0, ROW);
-            datepicker::draw(p, pal, self.until_r, &mut c.until, &labels, datepicker::Look { date_focused: c.focus == CFoc::Until && focused, ring: true, ..Default::default() });
-            self.hits.push((EHit::CUntil, self.until_r));
-        } else if c.ends == 2 {
-            let count_r = Rect::new(ex, y, 64.0, ROW);
-            crate::ui::fieldstyle::draw_framed(p, pal, count_r, &mut c.count, field::Look { focused: c.focus == CFoc::Count, ..Default::default() }, crate::ui::caret::on(c.focus == CFoc::Count && focused, count_r));
-            self.hits.push((EHit::CCount, count_r));
-            let k = Cust::number(&c.count, 9999);
-            p.text(Face::Ui, tk::TEXT, count_r.right() + 8.0, y + ROW / 2.0, if k == 1 { "time" } else { "times" }, pal.text, 60.0);
-        }
-        dlg.finish(p, pal, &fr);
-        let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
-        self.hits.push((EHit::CCancel, cancel));
-        self.hits.push((EHit::CDone, save));
-        if c.until.is_open() && c.ends == 1 {
-            let td = date_of(self.today);
-            let hov = c.until.calendar_layout().zip(c.until.calendar()).and_then(|(l, cc)| l.hit(cc, if labels.first_weekday < 7 { labels.first_weekday } else { 0 }, self.ptr.0, self.ptr.1));
-            datepicker::draw_popup(p, pal, &c.until, &labels, td, hov.filter(|h| matches!(h, CalendarHit::Day(_) | CalendarHit::Previous | CalendarHit::Next)), false);
-        }
-        self.cust = Some(c);
     }
 
     fn deletable(&self) -> bool { self.event.is_some() && !self.grant_revoked }
@@ -776,6 +544,7 @@ impl Editor {
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.ptr = (x, y);
+        if let Some(c) = self.cust.as_mut() { return c.pointer_move(x, y); }
         let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
         let open = self.start.is_open() || self.end.is_open();
         let listed = self.start.time_list_pointer(x, y) | self.end.time_list_pointer(x, y);
@@ -796,7 +565,7 @@ impl Editor {
     pub fn press(&mut self, x: f32, y: f32, clicks: u8) -> Act {
         let _ = clicks;
         self.ptr = (x, y);
-        if self.cust.is_some() { return self.cust_press(x, y); }
+        if let Some(c) = self.cust.as_mut() { c.press(x, y); return Act::Redraw; }
         if let Some(EHit::Sugg(i)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone()) {
             self.pick_suggestion(i);
             return Act::Redraw;
@@ -842,7 +611,7 @@ impl Editor {
 
     pub fn release(&mut self, x: f32, y: f32) -> Act {
         self.ptr = (x, y);
-        if self.cust.is_some() { return self.cust_release(x, y); }
+        if let Some(c) = self.cust.as_mut() { let o = c.release(x, y); return self.cust_out(o); }
         self.start.release(self.start_r, x, y);
         self.end.release(self.end_r, x, y);
         let l = self.guest_layout.clone();
@@ -901,9 +670,6 @@ impl Editor {
             EHit::Reminder(i) => DropKind::Reminder(Some(i)),
             EHit::AddReminder => DropKind::Reminder(None),
             EHit::AddReminderButton => DropKind::AddReminderButton,
-            EHit::CUnit => DropKind::CUnit,
-            EHit::CMonth => DropKind::CMonth,
-            EHit::CEnds => DropKind::CEnds,
             _ => return None,
         })
     }
@@ -917,12 +683,6 @@ impl Editor {
                 (v, self.repeat as usize)
             }
             DropKind::FreeBusy => (vec!["Show as busy".into(), "Show as free".into()], self.freebusy as usize),
-            DropKind::CUnit => (UNITS.iter().map(|s| s.to_string()).collect(), self.cust.as_ref().map_or(0, |c| c.unit)),
-            DropKind::CEnds => (ENDS.iter().map(|s| s.to_string()).collect(), self.cust.as_ref().map_or(0, |c| c.ends)),
-            DropKind::CMonth => {
-                let d = self.cust.as_ref().map_or(self.start_dt().date(), |c| c.start.date());
-                (vec![format!("Day {}", d.day()), format!("The {} {}", nth_name(nth_of(d)), d.format("%A"))], usize::from(self.cust.as_ref().is_some_and(|c| c.nth)))
-            }
             DropKind::Reminder(None) | DropKind::AddReminderButton => (
                 PRESETS.iter().map(|&(value, unit)| reminders::row_label(&Row { value, unit, action: 0 })).collect(), 0,
             ),
@@ -947,7 +707,7 @@ impl Editor {
         let drop = Drop::new(kind, anchor, options, sel);
         match kind {
             DropKind::Reminder(None) | DropKind::AddReminderButton => drop.reselect().with_placeholder(self.reminder_placeholder()),
-            DropKind::Repeat | DropKind::Reminder(Some(_)) | DropKind::CEnds => drop.reselect(),
+            DropKind::Repeat | DropKind::Reminder(Some(_)) => drop.reselect(),
             _ => drop,
         }
     }
@@ -965,19 +725,19 @@ impl Editor {
 
     fn dropdown_at(&self, x: f32, y: f32) -> Option<(DropKind, Rect)> {
         let (hit, anchor) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
-        let kind = Self::drop_kind(hit)?;
-        let custom = matches!(kind, DropKind::CUnit | DropKind::CMonth | DropKind::CEnds);
-        (self.cust.is_some() == custom).then_some((kind, *anchor))
+        if self.cust.is_some() { return None; }
+        Some((Self::drop_kind(hit)?, *anchor))
     }
 
     pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        if let Some(c) = self.cust.as_mut() { c.observe_dropdown(event); return; }
         Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
     }
 
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, keyed: bool, event: &Event) -> bool {
-        if self.busy || self.start.is_open() || self.end.is_open() || self.cust.as_ref().is_some_and(|c| c.until.is_open()) {
-            return false;
-        }
+        if self.busy { return false; }
+        if let Some(c) = self.cust.as_mut() { return c.dropdown_event(cx, keyed, event); }
+        if self.start.is_open() || self.end.is_open() { return false; }
         if self.drop.as_ref().is_some_and(|d| calendar_dropdown::leaves(d, event)) {
             self.drop = None;
             cx.request_redraw_all();
@@ -990,17 +750,12 @@ impl Editor {
         }
         let (kind, out) = match Drop::route(&mut self.drop, &mut self.dismissed_drop, cx, keyed, event) {
             Some(Route::Input(kind, out)) => (kind, out),
-            Some(Route::Traverse(kind, back)) => {
-                if self.cust.is_some() { self.cust_tab(Some(kind), back); }
-                else { self.tab_from(Some(kind), back); }
-                return true;
-            }
+            Some(Route::Traverse(kind, back)) => { self.tab_from(Some(kind), back); return true; }
             None => return false,
         };
         if out == InputOutcome::Focus {
             self.pressed = None;
-            if let Some(cust) = self.cust.as_mut() { cust.focus = CFoc::None; }
-            else { self.focus = Foc::None; }
+            self.focus = Foc::None;
         }
         if let InputOutcome::Chosen(i) = out {
             self.dropdown_choice(kind, i);
@@ -1029,15 +784,6 @@ impl Editor {
                 if i < self.cals.len() { self.cal = i; }
             }
             DropKind::Repeat => { if i < 5 { self.repeat = i as i32; self.custom = None; } else { self.open_cust(); } }
-            DropKind::CUnit => { if let Some(c) = self.cust.as_mut() { c.unit = i.min(3); if i == 1 && !c.days.iter().any(|d| *d) { c.days[c.start.weekday().num_days_from_monday() as usize] = true; } } }
-            DropKind::CEnds => {
-                if let Some(c) = self.cust.as_mut() {
-                    c.ends = i.min(2);
-                    c.focus = match c.ends { 1 => CFoc::Until, 2 => CFoc::Count, _ => CFoc::N };
-                    self.drop = None;
-                }
-            }
-            DropKind::CMonth => { if let Some(c) = self.cust.as_mut() { c.nth = i == 1; } }
             DropKind::FreeBusy => self.freebusy = i as i32,
             DropKind::Reminder(None) | DropKind::AddReminderButton => {
                 if let Some(&(value, unit)) = PRESETS.get(i) {
@@ -1083,7 +829,7 @@ impl Editor {
     pub fn key(&mut self, name: &KeyName, mods: Mods, typed: Option<&str>, today: NaiveDate) -> Act {
         self.today = today;
         if self.busy { return Act::None; }
-        if self.cust.is_some() { return self.cust_key(name, mods, typed, today); }
+        if let Some(c) = self.cust.as_mut() { let o = c.key(name, mods, typed, today); return self.cust_out(o); }
         let labels = self.labels();
         let td = date_of(today);
         // a calendar open takes the keys
@@ -1372,7 +1118,7 @@ impl Editor {
                 self.hits.push((EHit::Sugg(i), row));
             }
         }
-        if self.cust.is_some() { self.draw_cust(p, pal, win, focused); }
+        if let Some(c) = self.cust.as_mut() { c.draw(p, pal, win, focused, today); }
         if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, self.area); }
         if self.focus == Foc::Notes || self.focus == Foc::Location { let _ = draw_ring; }
     }
@@ -1381,6 +1127,8 @@ impl Editor {
 /// The editor's single-line fields, for the pointer's editing (`ui::textin`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextKey { Title, Location, Guests, N, Count }
+
+fn text_key(k: RText) -> TextKey { match k { RText::N => TextKey::N, RText::Count => TextKey::Count } }
 
 impl Editor {
     /// Field `k` takes the keyboard, as a left press on it would, but nothing else of a press
@@ -1391,7 +1139,7 @@ impl Editor {
             TextKey::Title => self.focus = Foc::Title,
             TextKey::Location => self.focus = Foc::Location,
             TextKey::Guests => { self.focus = Foc::Guests; self.guest_tf.focus_text(); }
-            TextKey::N | TextKey::Count => if let Some(c) = self.cust.as_deref_mut() { c.focus = if k == TextKey::N { CFoc::N } else { CFoc::Count }; },
+            TextKey::N | TextKey::Count => if let Some(c) = self.cust.as_deref_mut() { c.focus_text(if k == TextKey::N { RText::N } else { RText::Count }); },
         }
     }
 
@@ -1406,11 +1154,8 @@ impl textin::Fields for Editor {
         // a list, a calendar or the custom dialog's until date open takes the press first
         if self.busy || self.drop.as_ref().is_some_and(Drop::is_open) || self.start.is_open() || self.end.is_open() { return None; }
         let top = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h);
+        if let Some(c) = self.cust.as_ref() { return c.text_at(x, y).map(text_key); }
         match (self.cust.as_ref(), top) {
-            (Some(c), _) if c.until.is_open() => None,
-            (Some(_), Some(EHit::CN)) => Some(TextKey::N),
-            (Some(_), Some(EHit::CCount)) => Some(TextKey::Count),
-            (Some(_), _) => None,
             (None, Some(EHit::Title)) => Some(TextKey::Title),
             (None, Some(EHit::Location)) => Some(TextKey::Location),
             (None, Some(EHit::Guests)) => Some(TextKey::Guests),
@@ -1422,7 +1167,7 @@ impl textin::Fields for Editor {
         // while it saves, nothing edits (a menu's Paste included)
         if self.busy { return None; }
         if let Some(c) = self.cust.as_ref() {
-            return match c.focus { CFoc::N => Some(TextKey::N), CFoc::Count => Some(TextKey::Count), CFoc::None | CFoc::Until => None };
+            return c.text_focus().map(text_key);
         }
         match self.focus {
             Foc::Title => Some(TextKey::Title),
@@ -1433,16 +1178,13 @@ impl textin::Fields for Editor {
     }
 
     fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
-        let (tr, lr, nr, cr) = (self.hit_rect(&EHit::Title), self.hit_rect(&EHit::Location), self.hit_rect(&EHit::CN), self.hit_rect(&EHit::CCount));
+        let (tr, lr) = (self.hit_rect(&EHit::Title), self.hit_rect(&EHit::Location));
         let mut v = vec![
             Slot { key: TextKey::Title, field: Field::Framed(&mut self.title), input: &mut self.title_in, r: tr },
             Slot { key: TextKey::Location, field: Field::Framed(&mut self.location), input: &mut self.location_in, r: lr },
             Slot { key: TextKey::Guests, field: Field::Token(&mut self.guest_tf, self.guest_layout.clone()), input: &mut self.guest_in, r: self.guest_frame },
         ];
-        if let Some(c) = self.cust.as_deref_mut() {
-            v.push(Slot { key: TextKey::N, field: Field::Framed(&mut c.n), input: &mut c.n_in, r: nr });
-            if c.ends == 2 { v.push(Slot { key: TextKey::Count, field: Field::Framed(&mut c.count), input: &mut c.count_in, r: cr }); }
-        }
+        if let Some(c) = self.cust.as_deref_mut() { v.extend(c.text_slots(text_key)); }
         v
     }
 
@@ -1455,11 +1197,7 @@ impl textin::Fields for Editor {
             }
             // the repeat's numbers take digits only, pasted or typed
             TextKey::N | TextKey::Count => {
-                if let Some(c) = self.cust.as_deref_mut() {
-                    let f = if k == TextKey::N { &mut c.n } else { &mut c.count };
-                    let digits: String = f.text().chars().filter(|ch| ch.is_ascii_digit()).collect();
-                    if digits != f.text() { f.field_mut().set_text(&digits); }
-                }
+                if let Some(c) = self.cust.as_deref_mut() { c.text_edited(if k == TextKey::N { RText::N } else { RText::Count }); }
             }
             TextKey::Title | TextKey::Location => {}
         }
@@ -1467,7 +1205,7 @@ impl textin::Fields for Editor {
 
     fn text_menu_open(&self) -> bool {
         self.title_in.menu_open() || self.location_in.menu_open() || self.guest_in.menu_open()
-            || self.cust.as_ref().is_some_and(|c| c.n_in.menu_open() || c.count_in.menu_open())
+            || self.cust.as_ref().is_some_and(|c| c.text_menu_open())
     }
 }
 
@@ -1522,12 +1260,16 @@ mod tests {
         e.open_cust();
         assert!(e.dropdown_at(editor.cx(), editor.cy()).is_none(), "one frame behind the new dialog");
         drawn(&mut e, &mut gfx);
-        let unit = e.hit_rect(&EHit::CUnit);
-        let card = e.hit_rect(&EHit::CustCard);
-        let backdrop = e.hit_rect(&EHit::CustBackdrop);
+        use super::super::repeat_dialog::{RHit, RKind};
+        let c = e.cust.as_ref().unwrap();
+        let unit = c.hit_rect(RHit::Unit);
+        let card = c.hit_rect(RHit::Card);
+        let backdrop = c.hit_rect(RHit::Backdrop);
         assert!(backdrop.contains(editor.cx(), editor.cy()));
         assert!(card.contains(unit.cx(), unit.cy()));
-        assert_eq!(e.dropdown_at(unit.cx(), unit.cy()).map(|d| d.0), Some(DropKind::CUnit));
+        assert_eq!(c.dropdown_at(unit.cx(), unit.cy()).map(|d| d.0), Some(RKind::Unit));
+        assert!(e.dropdown_at(unit.cx(), unit.cy()).is_none(), "the editor leaves the dialog's dropdowns to it");
+        assert!(c.dropdown_at(card.x + 3.0, card.y + 3.0).is_none());
         assert!(e.dropdown_at(editor.cx(), editor.cy()).is_none());
         assert!(e.dropdown_at(card.x + 3.0, card.y + 3.0).is_none());
         e.press(editor.cx(), editor.cy(), 1);
@@ -1548,7 +1290,7 @@ mod tests {
         assert!(matches!(e.take_act(), EdAct::Save));
         e.open_cust();
         let cust = e.cust.as_mut().unwrap();
-        cust.focus = CFoc::None;
+        cust.focus = super::super::repeat_dialog::CFoc::None;
         cust.unit = 0;
         e.key(&KeyName::Enter, Mods::default(), None, today);
         assert!(e.custom_rule().is_none());
@@ -1642,7 +1384,7 @@ mod tests {
         drawn(&mut e, &mut gfx);
         assert_eq!(e.text_at(r.cx(), r.cy()), None);
         assert_eq!(e.text_focus(), Some(TextKey::N));
-        let n = e.hit_rect(&EHit::CN);
+        let n = e.cust.as_ref().unwrap().hit_rect(super::super::repeat_dialog::RHit::N);
         assert_eq!(e.text_at(n.cx(), n.cy()), Some(TextKey::N));
         // a pasted word in a number box leaves its digits
         if let Some(c) = e.cust.as_deref_mut() { c.n.field_mut().set_text("1x2"); }
