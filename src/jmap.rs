@@ -1764,6 +1764,11 @@ impl Client {
             .min(self.hold_limit.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Whether the submission account offers DSN (Bulwark `supportsSubmissionExtension("DSN")`).
+    pub fn offers_dsn(&self) -> bool {
+        submission_extension_offered(&self.account_cap("urn:ietf:params:jmap:submission")["submissionExtensions"], "DSN")
+    }
+
     pub fn supports_delayed_send(&self) -> bool {
         self.max_delayed_send() > 0
     }
@@ -2775,7 +2780,8 @@ impl Client {
         let mail_from = o.from_override.as_ref().map(|f| f.1.trim().to_string()).filter(|e| e.contains('@')).unwrap_or_else(|| identity_mail_from.clone());
         let submission = |email_id: &str, mail_from: &str| -> Value {
             let mut sub = json!({"emailId": email_id, "identityId": ident_id});
-            if let Some(env) = send_envelope(mail_from, &identity_mail_from, hold, &rcpts, &extra) { sub["envelope"] = env; }
+            let env = send_envelope(mail_from, &identity_mail_from, hold, &rcpts, &extra);
+            if let Some(env) = with_dsn(env, mail_from, &rcpts, &extra, o.request_dsn && self.offers_dsn()) { sub["envelope"] = env; }
             sub
         };
         let on_success = json!({"#s": {
@@ -3477,6 +3483,8 @@ pub struct Outgoing {
     /// Scheduled send: release time (Unix ms). The hold is worked out right before the request.
     pub send_at: Option<i64>,
     pub read_receipt: bool,
+    /// Delivery notification (DSN, Bulwark `requestDsn`): NOTIFY on each recipient, only sent when the server offers DSN.
+    pub request_dsn: bool,
     /// Importance (G-077): 1 high, -1 low, 0 normal (no header at all, as Bulwark).
     pub priority: i8,
     pub classification: Option<crate::classification::Label>,
@@ -3649,6 +3657,35 @@ pub fn send_envelope(mail_from: &str, identity_mail_from: &str, hold: Option<u64
     let all: Vec<String> = rcpts.iter().chain(extra).cloned().collect();
     // "" never equals a MAIL FROM, so the envelope is always made
     submission_envelope(mail_from, "", hold, &all)
+}
+
+/// The envelope with a delivery notification asked for (Bulwark `submissionEnvelopeParameters`,
+/// RFC 3461): MAIL FROM gets RET=HDRS and every RCPT TO NOTIFY=SUCCESS,FAILURE,DELAY. An envelope
+/// is made when there is none yet. Without `dsn` the envelope is returned as it is.
+pub fn with_dsn(env: Option<Value>, mail_from: &str, rcpts: &[String], extra: &[String], dsn: bool) -> Option<Value> {
+    if !dsn { return env; }
+    let mut env = env.unwrap_or_else(|| json!({
+        "mailFrom": {"email": mail_from},
+        "rcptTo": rcpts.iter().chain(extra).map(|r| json!({"email": r})).collect::<Vec<_>>(),
+    }));
+    if !env["mailFrom"]["parameters"].is_object() { env["mailFrom"]["parameters"] = json!({}); }
+    env["mailFrom"]["parameters"]["RET"] = json!("HDRS");
+    for r in env["rcptTo"].as_array_mut().into_iter().flatten() {
+        if !r["parameters"].is_object() { r["parameters"] = json!({}); }
+        r["parameters"]["NOTIFY"] = json!("SUCCESS,FAILURE,DELAY");
+    }
+    Some(env)
+}
+
+/// Whether a submission extension (RFC 8621 §1.3 `submissionExtensions`, an object of names or a
+/// list) is offered, as Bulwark `hasSubmissionExtension`: names compare without case, and a
+/// `false` or null value is not an offer.
+pub fn submission_extension_offered(extensions: &Value, name: &str) -> bool {
+    match extensions {
+        Value::Array(a) => a.iter().any(|v| v.as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))),
+        Value::Object(o) => o.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_null() && *v != json!(false)),
+        _ => false,
+    }
 }
 
 /// A submission refused for its MAIL FROM (forbiddenMailFrom, or Stalwart's forbiddenFrom).
@@ -6030,6 +6067,58 @@ mod tests {
         assert_eq!(calls, ["get", "cancel", "create", "check", "check", "create", "check", "check-get", "destroy"]);
         assert!(!calls.contains(&"restore".to_string()));
         assert!(nearer_new_time(Some(1_000), 1_100, 5_000) && !nearer_new_time(Some(4_900), 1_100, 5_000) && nearer_new_time(None, 0, 1));
+    }
+
+    /// Bulwark `submissionEnvelopeParameters`: a delivery notification is RET=HDRS on MAIL FROM and
+    /// NOTIFY=SUCCESS,FAILURE,DELAY on every RCPT TO; nothing at all without it.
+    #[test]
+    fn a_delivery_notification_adds_ret_and_notify_to_the_envelope() {
+        let rcpts = vec!["bob@example.test".to_string(), "cy@example.test".to_string()];
+        // off: the envelope is as it was (none when MAIL FROM is the identity's own)
+        let plain = send_envelope("ann@example.test", "ann@example.test", None, &rcpts, &[]);
+        assert!(plain.is_none() && with_dsn(plain, "ann@example.test", &rcpts, &[], false).is_none());
+        // on, with no envelope yet: made from every recipient, each with NOTIFY
+        let env = with_dsn(None, "ann@example.test", &rcpts, &[], true).unwrap();
+        assert_eq!(env, json!({
+            "mailFrom": {"email": "ann@example.test", "parameters": {"RET": "HDRS"}},
+            "rcptTo": [
+                {"email": "bob@example.test", "parameters": {"NOTIFY": "SUCCESS,FAILURE,DELAY"}},
+                {"email": "cy@example.test", "parameters": {"NOTIFY": "SUCCESS,FAILURE,DELAY"}},
+            ]}));
+        // with a hold (undo send) and an identity Bcc: both stay, the Bcc address is asked too
+        let extra = vec!["archive@example.test".to_string()];
+        let held = send_envelope("ann@example.test", "ann@example.test", Some(30), &rcpts, &extra);
+        let env = with_dsn(held, "ann@example.test", &rcpts, &extra, true).unwrap();
+        assert_eq!(env["mailFrom"]["parameters"], json!({"HOLDFOR": "30", "RET": "HDRS"}));
+        let to = env["rcptTo"].as_array().unwrap();
+        assert_eq!(to.len(), 3);
+        assert!(to.iter().all(|r| r["parameters"]["NOTIFY"] == "SUCCESS,FAILURE,DELAY"));
+        // with a different MAIL FROM (From override) it is the one asked for
+        let other = send_envelope("me@alias.test", "ann@example.test", None, &rcpts, &[]);
+        let env = with_dsn(other, "me@alias.test", &rcpts, &[], true).unwrap();
+        assert_eq!((env["mailFrom"]["email"].as_str(), env["mailFrom"]["parameters"]["RET"].as_str()), (Some("me@alias.test"), Some("HDRS")));
+    }
+
+    /// The composer's request is sent only where the submission account lists DSN (RFC 8621 §1.3,
+    /// as Bulwark `supportsSubmissionExtension("DSN")`): names without case, an object or a list.
+    #[test]
+    fn a_delivery_notification_needs_the_server_to_offer_dsn() {
+        assert!(submission_extension_offered(&json!({"DSN": [], "SIZE": []}), "DSN"));
+        assert!(submission_extension_offered(&json!({"dsn": []}), "DSN"));
+        assert!(submission_extension_offered(&json!(["FUTURERELEASE", "dsn"]), "DSN"));
+        assert!(!submission_extension_offered(&json!({"DSN": false}), "DSN"));
+        assert!(!submission_extension_offered(&json!({"DSN": null}), "DSN"));
+        assert!(!submission_extension_offered(&json!({"FUTURERELEASE": [], "SIZE": []}), "DSN"));
+        assert!(!submission_extension_offered(&json!(null), "DSN"));
+        assert!(!submission_extension_offered(&json!("DSN"), "DSN"));
+        let with = |ext: Value| {
+            let c = Client::fake("https://dsn.example.test", "a", &[], |_| unreachable!());
+            *c.live.write().unwrap() = json!({"primaryAccounts": {"urn:ietf:params:jmap:submission": "a"},
+                "accounts": {"a": {"accountCapabilities": {"urn:ietf:params:jmap:submission": {"maxDelayedSend": 600, "submissionExtensions": ext}}}}});
+            c.offers_dsn()
+        };
+        assert!(with(json!({"FUTURERELEASE": [], "DSN": []})));
+        assert!(!with(json!({"FUTURERELEASE": []})));
     }
 
     #[test]

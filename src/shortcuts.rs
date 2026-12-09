@@ -341,6 +341,8 @@ pub const MAIL_HELP: &[Section] = &[
         Entry("Ctrl + Shift + Enter", "Schedule send"),
         Entry("Ctrl + S", "Save draft"),
         Entry("Ctrl + K", "Insert link"),
+        Entry("Ctrl + Shift + C", "Show Cc"),
+        Entry("Ctrl + Shift + B", "Show Bcc"),
         Entry("Ctrl + F", "Find in the message"),
         Entry("Esc", "Close the composer"),
     ]),
@@ -595,6 +597,11 @@ mod tests {
         // Ctrl+Shift+C / B are the composer's own (it shows Cc and Bcc itself)
         assert_eq!(resolve(Place::Composer, ctx(), "C", true, true, false), Action::Pass);
         assert_eq!(resolve(Place::Composer, ctx(), "b", false, true, false), Action::Pass);
+        // and the help sheet says so, as Bulwark's composer list does ("Show Cc", "Show Bcc")
+        let composer = MAIL_HELP.iter().find(|s| s.0 == "Composer").expect("a Composer section");
+        for (key, label) in [("Ctrl + Shift + C", "Show Cc"), ("Ctrl + Shift + B", "Show Bcc")] {
+            assert!(composer.1.iter().any(|e| e.0 == key && e.1 == label), "{key}");
+        }
         // Ctrl+1..4 leave the composer for another app (the draft stays); typed digits stay text
         assert_eq!(resolve(Place::Composer, ctx(), "2", false, true, false), Action::GoApp(1));
         assert_eq!(resolve(Place::Composer, ctx(), "4", false, true, false), Action::GoApp(3));
@@ -721,7 +728,7 @@ mod tests {
         // (focus), Shift+F10 (the menus), Alt+Left / Cmd+[ (window.rs reader_back_chord), the
         // composer's own keys, Files' Alt+Up and Backspace (files_page.rs)
         let elsewhere = ["n", "p", ";", ":", "\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}",
-            "Ctrl + Enter", "Ctrl + Shift + Enter", "Ctrl + S", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "F2", "PageDown", "PageUp",
+            "Ctrl + Enter", "Ctrl + Shift + Enter", "Ctrl + S", "Ctrl + F", "Ctrl + Shift + C", "Ctrl + Shift + B", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "F2", "PageDown", "PageUp",
             "Space", "Home", "End", "F5", "Alt + \u{2190}", "Ctrl + [", "F6", "Shift + F6", "Tab", "Shift + Tab", "Shift + F10", "Alt + \u{2191}"];
         for mac in [false, true] {
             let c = Ctx { single_keys: true, has_mail: true, tasks_enabled: true, mac, ..Default::default() };

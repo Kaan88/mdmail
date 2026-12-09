@@ -1001,3 +1001,61 @@ fn the_accessibility_reset_says_what_it_resets_and_text_size_reads_old_values() 
         assert_eq!(r.options[r.index as usize], shown, "{stored}");
     }
 }
+
+/// wave4/parity-smalls: Notifications comes before General (Bulwark, settings-plan.md §3 rows 4 and 5).
+#[test]
+fn notifications_comes_before_general_in_the_top_group() {
+    use settings::page;
+    let top: Vec<&str> = settings::PAGES.iter().filter(|p| p.group == "top").map(|p| p.id).collect();
+    assert_eq!(top, [page::NOTIFICATIONS, page::GENERAL, page::DESKTOP, page::APPEARANCE, page::ACCESSIBILITY]);
+    let all: Vec<&str> = settings::PAGES.iter().map(|p| p.id).collect();
+    assert_eq!(&all[..5], [page::ACCOUNT, page::SECURITY, page::PRIVACY, page::NOTIFICATIONS, page::GENERAL]);
+    // the page list the window shows follows the same order
+    let tabs: Vec<String> = Settings::with_prefs(Default::default()).tab_models().into_iter().map(|t| t.id).collect();
+    let at = |id: &str| tabs.iter().position(|t| t == id).unwrap();
+    assert!(at(page::NOTIFICATIONS) + 1 == at(page::GENERAL));
+}
+
+/// wave4/parity-smalls: Composing has Proofreading (spell check, Writing language) after Writing,
+/// and the old words still find those rows.
+#[test]
+fn composing_has_a_proofreading_section_and_the_old_names_still_find_its_rows() {
+    let s = Settings::with_prefs(Default::default());
+    let rows = page_rows(&s, settings::page::COMPOSING);
+    let heads: Vec<&str> = rows.iter().filter(|r| r.kind == "section").map(|r| r.label.as_str()).collect();
+    assert_eq!(&heads[..2], ["Writing", "Proofreading"], "{heads:?}");
+    let section_of = |key: &str| {
+        let at = rows.iter().position(|r| r.key == key).unwrap_or_else(|| panic!("no {key}"));
+        rows[..at].iter().rev().find(|r| r.kind == "section").map(|r| r.label.clone()).unwrap()
+    };
+    assert_eq!(section_of("spellCheck"), "Proofreading");
+    assert_eq!(section_of("writingLanguage"), "Proofreading");
+    assert_eq!(section_of("plainTextMode"), "Writing");
+    assert_eq!(section_of("smartGreetingsEnabled"), "Writing");
+    assert!(rows.iter().find(|r| r.key == "spellCheck").is_some_and(|r| r.label == "Underline misspelled words"));
+    let mut p = crate::ui::settings_page::Page::new(false, acc());
+    for q in ["underline misspelled words", "writing language", "spell check", "proofreading"] {
+        p.search(q);
+        assert!(p.shown().iter().any(|&i| p.tabs[i].id == settings::page::COMPOSING), "{q}");
+        assert!(p.rows.iter().any(|r| r.key == "spellCheck" || r.key == "writingLanguage"), "{q}");
+    }
+}
+
+/// wave4/parity-smalls: "Request delivery notifications by default" sits in Read receipts next to
+/// the read-receipt default, is never synced, and is a switch that saves.
+#[test]
+fn the_delivery_notification_default_is_in_read_receipts_and_stays_on_this_device() {
+    let s = Settings::with_prefs(Default::default());
+    let rows = page_rows(&s, settings::page::PRIVACY);
+    let key_at = |k: &str| rows.iter().position(|r| r.key == k).unwrap_or_else(|| panic!("no {k}"));
+    let head = rows.iter().position(|r| r.kind == "section" && r.label == "Read receipts").unwrap();
+    assert!(head < key_at("requestReadReceiptDefault") && key_at("requestReadReceiptDefault") + 1 == key_at("requestDsnDefault"));
+    assert!(key_at("requestDsnDefault") < key_at("readReceiptResponse"));
+    let r = &rows[key_at("requestDsnDefault")];
+    assert_eq!((r.kind.as_str(), r.label.as_str()), ("toggle", "Request delivery notifications by default"));
+    assert!(!r.on);
+    let on = Settings::with_prefs(json!({"requestDsnDefault": true}).as_object().unwrap().clone());
+    assert!(page_rows(&on, settings::page::PRIVACY).into_iter().find(|r| r.key == "requestDsnDefault").unwrap().on);
+    // it makes this computer ask other servers for reports: like the read-receipt default, never synced
+    assert!(!crate::settings_sync::is_synced("requestDsnDefault"));
+}

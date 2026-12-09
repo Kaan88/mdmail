@@ -319,6 +319,7 @@ impl Shell {
             CPartTip::SpellingPrev => "Previous spelling issue".into(),
             CPartTip::SpellingNext => "Next spelling issue".into(),
             CPartTip::Priority => format!("Priority: {} (click to change)", match k.priority_label() { "" => "Normal", l => l }),
+            CPartTip::Options => "Options: read receipt, delivery notification".into(),
             CPartTip::FileIn => format!("{}: once sent, your message and the one you're answering go to this folder", k.file_in_label()),
             CPartTip::Discard => "Discard the draft".into(),
             CPartTip::Close => tip::keyed("Close (the draft is kept)", Cmd::CloseComposer),

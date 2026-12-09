@@ -89,6 +89,17 @@ pub(super) fn inline_blocks_key(focus: Option<Fid>, name: &KeyName) -> bool {
 /// wherever the list now puts it; when no identity has that address any more the choice is let
 /// go (the caller applies the reply's own pick) and the From row says so. A choice made before
 /// any address was known keeps its place.
+/// Ctrl+Shift+C shows and focuses Cc, Ctrl+Shift+B Bcc (Bulwark `lib/keyboard-shortcuts/mail.ts`;
+/// Cmd+Shift on a Mac): the part to act on. Alt does not count.
+pub(super) fn show_cc_bcc_key(k: &KeyPress) -> Option<CPart> {
+    if !k.mods.ctrl || !k.mods.shift || k.mods.alt { return None; }
+    match k.name {
+        Some(KeyName::Char('c' | 'C')) => Some(CPart::CcBcc),
+        Some(KeyName::Char('b' | 'B')) => Some(CPart::BccLink),
+        _ => None,
+    }
+}
+
 pub(super) fn keep_chosen_from(k: &mut Composer, fallback: usize) {
     if !k.from_chosen || (k.from_addr.is_empty() && k.from_id.is_empty()) { return; }
     match compose::identity_by(&k.from_id, &k.from_addr) {
@@ -1029,6 +1040,12 @@ impl Shell {
         if self.composer.as_ref().is_some_and(composer::modal_open) { return self.warn_event(cx, event); }
         // the recipient fields' and the find bar's own keys, before the fields edit with them
         if let Event::Key(kp) = event {
+            // Ctrl+Shift+C / Ctrl+Shift+B show and focus Cc / Bcc, from any field or the body, plain or rich
+            // (Bulwark lib/keyboard-shortcuts/mail.ts "Show Cc", "Show Bcc"); a held key acts once
+            if let Some(part) = show_cc_bcc_key(kp).filter(|_| focused.is_some()) {
+                if !busy && !kp.repeat { self.focus.key_used(); self.composer_act(cx, part); }
+                return true;
+            }
             if !busy && self.composer_field_key(cx, focused, kp) { return true; }
         }
         // a pointer over the open suggestion list is the list's, not the field or body under it
@@ -1415,6 +1432,7 @@ impl Shell {
                 k.step_inline_image(part == CPart::ImageNext);
             },
             CPart::Priority => if let Some(k) = self.composer.as_mut() { k.cycle_priority(); },
+            CPart::Options => self.options_menu(cx),
             CPart::FileIn => self.file_in_menu(cx),
             CPart::FromFiles => self.open_file_picker(cx),
             CPart::AttMore => if let Some(k) = self.composer.as_mut() { k.atts_open = !k.atts_open; },
@@ -1513,6 +1531,35 @@ impl Shell {
         let current = chosen.map(|id| pick(Some(id)));
         self.open_folder_popup(cx, Item::new(pick(None), "File in folder"), super::reading::folder_picker(rows, current.as_ref()),
             anchor, super::winmenu::PickerOwner::Other);
+    }
+
+    /// The composer's Options menu (Bulwark composer-options-menu): Request read receipt, and
+    /// Delivery notification where the server offers DSN.
+    fn options_menu(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(k) = self.composer.as_ref() else { return };
+        let Some(anchor) = k.rect(CPart::Options) else { return };
+        let dsn_offered = match &self.session {
+            Session::Live { client, .. } => client.offers_dsn(),
+            Session::Demo { .. } => true,
+            _ => false,
+        };
+        let mut items = vec![Item::new(Pick::ComposeOption(false), "Request read receipt").hint("Ask the recipient to confirm they opened it").checked(k.read_receipt)];
+        // one already ticked stays visible to untick
+        if dsn_offered || k.request_dsn {
+            items.push(Item::new(Pick::ComposeOption(true), "Delivery notification").hint("Get a report when the server delivers it").checked(k.request_dsn));
+        }
+        let mut menu = Menu::new_marked(items.into_iter().map(Into::into).collect::<Vec<_>>(), anchor.x, anchor.y, false).around(anchor).above().min_width(260.0);
+        menu.set_high_contrast(cx.high_contrast());
+        self.menu = Some(menu.into());
+        cx.request_redraw_all();
+    }
+
+    /// The Options menu's choice.
+    pub(super) fn compose_option(&mut self, cx: &mut Cx<'_, Msg>, dsn: bool) {
+        let Some(k) = self.composer.as_mut() else { return };
+        if dsn { k.request_dsn = !k.request_dsn; } else { k.read_receipt = !k.read_receipt; }
+        k.note.clear();
+        cx.request_redraw_all();
     }
 
     /// The File in menu's choice: `folder` ("" for Don't file).
@@ -3201,6 +3248,34 @@ mod tests {
         assert!(!inline_blocks_key(Some(Fid::Comp(CPart::Send)), &KeyName::Enter));
         assert!(inline_blocks_key(Some(Fid::Comp(CPart::Send)), &KeyName::Char('/')), "/ would take the keyboard to the search");
         assert!(!inline_blocks_key(Some(Fid::Comp(CPart::Body)), &KeyName::Char('/')), "typed in the reply");
+    }
+
+    fn chord(ch: char, ctrl: bool, shift: bool, alt: bool) -> KeyPress {
+        KeyPress { name: Some(KeyName::Char(ch)), mods: Mods { ctrl, shift, alt, ..Mods::default() }, text: None, repeat: false }
+    }
+
+    /// Bulwark's composer list: Mod+Shift+C shows Cc and Mod+Shift+B shows Bcc. The window reads the
+    /// key before the fields and the body (`composer_event`), so a plain body and the formatting
+    /// body behave alike; the keys are the same with either capital or small letter.
+    #[test]
+    fn ctrl_shift_c_and_b_show_cc_and_bcc() {
+        assert_eq!(show_cc_bcc_key(&chord('c', true, true, false)), Some(CPart::CcBcc));
+        assert_eq!(show_cc_bcc_key(&chord('C', true, true, false)), Some(CPart::CcBcc));
+        assert_eq!(show_cc_bcc_key(&chord('b', true, true, false)), Some(CPart::BccLink));
+        assert_eq!(show_cc_bcc_key(&chord('B', true, true, false)), Some(CPart::BccLink));
+        // not Ctrl+C (copy), Ctrl+B (bold), Ctrl+Shift+Alt+C, Shift+C (a capital typed)
+        for key in [chord('c', true, false, false), chord('b', true, false, false), chord('c', true, true, true), chord('C', false, true, false), chord('x', true, true, false)] {
+            assert_eq!(show_cc_bcc_key(&key), None);
+        }
+        // the formatting body's own chords never claim these two
+        for key in [chord('c', true, true, false), chord('b', true, true, false)] {
+            assert!(Format::shortcut(&key, false).is_none());
+        }
+        // what the keys do is what clicking "Cc" and "Bcc" does: show the row, focus its field
+        let mut c = Composer::new("New", "", &compose::Opening::default());
+        assert!(!c.show_cc);
+        c.show_cc = true;
+        assert!(c.shown_fields().contains(&Fld::Cc) && c.shown_fields().contains(&Fld::Bcc));
     }
 
     #[test]

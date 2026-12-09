@@ -55,7 +55,7 @@ fn draft_fields(o: &Outgoing) -> Value {
         "identity": o.identity_id, "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject,
         "text": o.text, "html": o.html, "attachments": attachments, "inline": inline,
         "inReplyTo": o.in_reply_to, "references": o.references, "answering": o.answering,
-        "forwarding": o.forwarding, "receipt": o.read_receipt, "priority": o.priority,
+        "forwarding": o.forwarding, "receipt": o.read_receipt, "dsn": o.request_dsn, "priority": o.priority,
         "classification": o.classification.map(|label| label.name()), "keywords": o.keywords,
         "missing": o.missing_attachments, "signature": o.draft_signature
     });

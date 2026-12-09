@@ -253,6 +253,8 @@ pub enum Part {
     PopOut,
     /// The footer's priority button: Normal, High, Low.
     Priority,
+    /// The footer's Options button (Bulwark's composer Options menu): Request read receipt, Delivery notification.
+    Options,
     /// A reply or forward's "File in folder" (Bulwark 1.22.2 composer-file-in-menu): once sent,
     /// the message and the one it answers go to the folder picked.
     FileIn,
@@ -308,7 +310,10 @@ pub struct Composer {
     pub priority: i8,
     /// "File in folder": the folder (id, name) the reply and its original go to once sent.
     pub file_in: Option<(String, String)>,
-    pub recovered_read_receipt: bool,
+    /// Asks the recipient for a read receipt (Bulwark `requestReadReceipt`): starts as "Request read receipts by default".
+    pub read_receipt: bool,
+    /// Asks for a delivery notification (DSN, Bulwark `requestDsn`): starts as "Request delivery notifications by default".
+    pub request_dsn: bool,
     pub recovered_html: bool,
     pub recovered_keywords: Vec<String>,
     pub classification: Option<crate::classification::Label>,
@@ -488,7 +493,8 @@ impl Composer {
             quiet: Vec::new(),
             priority: 0,
             file_in: None,
-            recovered_read_receipt: false,
+            read_receipt: crate::settings::bool_pref("requestReadReceiptDefault", false),
+            request_dsn: crate::settings::bool_pref("requestDsnDefault", false),
             recovered_html: false,
             recovered_keywords: Vec::new(),
             classification: None,
@@ -1270,7 +1276,8 @@ impl Composer {
             from_name: self.from_override.as_ref().map(|o| o.0.clone()).unwrap_or_default(),
             from_email: self.from_override.as_ref().map(|o| o.1.clone()).unwrap_or_default(),
             priority: self.priority,
-            read_receipt: self.recovered_read_receipt,
+            read_receipt: self.read_receipt,
+            request_dsn: self.request_dsn,
             tag_ids: self.recovered_keywords.iter().filter_map(|tag| tag.strip_prefix("$label:").map(str::to_owned)).collect(),
             tag_on: vec![true; self.recovered_keywords.iter().filter(|tag| tag.starts_with("$label:")).count()],
             classification: self.classification,
@@ -2092,7 +2099,7 @@ impl Composer {
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::ImagePrev | Part::ImageNext)).map(|(p, _)| *p));
         // the attachments drawn (a hidden card is reached through "+N more")
         v.extend(self.parts.iter().filter(|(p, _)| matches!(p, Part::AttRemove(_) | Part::AttMore)).map(|(p, _)| *p));
-        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority]);
+        v.extend([Part::Send, Part::Schedule, Part::Attach, Part::FromFiles, Part::Templates, Part::Priority, Part::Options]);
         if self.offers_file_in() { v.push(Part::FileIn); }
         v.extend([Part::Proofread, Part::Discard]);
         v
@@ -3244,6 +3251,14 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         p.icon(FLAG, 16.0, r.x + ICON_BTN / 2.0, r.cy(), ink);
         if lw > 0.0 { p.text(Face::Ui, m.text, r.x + ICON_BTN - 2.0, r.cy(), label, ink, lw); }
         c.parts.push((Part::Priority, r));
+        bx += r.w + 4.0;
+    }
+    // Options (Bulwark composer-options-menu): lit while a receipt or delivery notification is asked for
+    {
+        let r = Rect::new(bx, by, ICON_BTN, ICON_BTN);
+        button::draw(p, pal, r, "", button::Kind::Subtle, lk(Part::Options));
+        p.icon(icons::SLIDERS, 16.0, r.cx(), r.cy(), if c.read_receipt || c.request_dsn { pal.accent } else { tool_ink });
+        c.parts.push((Part::Options, r));
         bx += r.w + 4.0;
     }
     // File in folder (Bulwark composer-file-in-menu): the folder's name once one is picked
@@ -6329,6 +6344,41 @@ mod tests {
         // the inline reply has the pop out right after Close in the tab order
         assert_eq!(c.stops()[..2], [Part::Close, Part::PopOut]);
         assert!(!opened_reply(&reply_msg()).stops().contains(&Part::PopOut));
+    }
+
+    /// "Request read receipts by default" and "Request delivery notifications by default" start the
+    /// composer's two Options ticked (Bulwark `requestDsn` state starts as the default); either can be
+    /// unticked for one message, and what is ticked goes out with the message and is an edit worth saving.
+    #[test]
+    fn the_receipt_and_delivery_notification_defaults_start_the_options_and_can_be_unticked() {
+        let _scope = crate::settings::CacheScope::new();
+        let fresh = || Composer::new("New", "", &compose::Opening::default());
+        let c = fresh();
+        assert!(!c.read_receipt && !c.request_dsn);
+        assert!(!c.form().read_receipt && !c.form().request_dsn);
+        crate::settings::set_pref("requestDsnDefault", serde_json::json!(true));
+        let mut c = fresh();
+        assert!(c.request_dsn && !c.read_receipt);
+        assert!(compose::outgoing(&c.form()).request_dsn, "a ticked delivery notification goes out");
+        // unticked for this message: the default does not come back at send time
+        c.request_dsn = false;
+        assert!(!compose::outgoing(&c.form()).request_dsn);
+        crate::settings::set_pref("requestReadReceiptDefault", serde_json::json!(true));
+        let mut c = fresh();
+        assert!(c.read_receipt && c.request_dsn);
+        c.read_receipt = false;
+        assert!(!compose::outgoing(&c.form()).read_receipt);
+        // ticking one is an edit
+        let before = compose::content_key(&c.form());
+        c.request_dsn = !c.request_dsn;
+        assert_ne!(before, compose::content_key(&c.form()));
+        let before = compose::content_key(&c.form());
+        c.read_receipt = !c.read_receipt;
+        assert_ne!(before, compose::content_key(&c.form()));
+        // the Options button is a stop of its own, right after Priority
+        let stops = c.stops();
+        let at = stops.iter().position(|p| *p == Part::Priority).unwrap();
+        assert_eq!(stops[at + 1], Part::Options);
     }
 
     #[test]

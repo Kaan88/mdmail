@@ -39,6 +39,8 @@ pub enum Pick {
     Folder(String, super::folder_menu::FCmd),
     /// The composer's File in folder menu: a folder ("" for Don't file); None is its title row.
     FileIn(Option<String>),
+    /// The composer's Options menu: Request read receipt (false), Delivery notification (true).
+    ComposeOption(bool),
     /// An entry of the message body's menu (`window/body_ctx.rs`).
     Body(crate::ui::body_menu::BodyCmd),
     /// An entry of a settings text row's edit menu (Cut, Copy, Paste, Select all).
@@ -100,6 +102,9 @@ pub enum Cmd {
     /// A mail action from a conversation card's menu (acts from the card's own mailbox).
     CardMail(String),
 }
+
+/// The message menu's "Delete conversation" (a `Cmd::Mail` action that is no mail action of its own).
+pub(super) const DELETE_CONVERSATION: &str = "delete-conversation";
 
 /// Why the page's own picture was asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1495,6 +1500,10 @@ impl Shell {
         }
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").enabled(enabled(if junk { "notspam" } else { "spam" })).into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").enabled(enabled("delete")).danger());
+        // right under Delete, in the reader: the whole conversation (Bulwark 1.22.1 delete_conversation)
+        if let Some(label) = self.delete_conversation_label(ids, from_list) {
+            items.push(Item::new(d(Cmd::Mail(DELETE_CONVERSATION.into())), label).icon(icons::DELETE).enabled(enabled("delete")).danger());
+        }
         // "Find emails from <sender>": the search box with from:
         if let Some(addr) = first["from"][0]["email"].as_str().filter(|_| one) {
             let who = first["from"][0]["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(addr).to_string();
@@ -1514,6 +1523,16 @@ impl Shell {
             let node = MarkedNode::submenu(it, kids);
             if i == tag_row { node.with_filter("Tag as…") } else { node }
         }).collect())
+    }
+
+    /// "Delete conversation" for the open message's menu: only in the reader, for one message
+    /// whose conversation the list holds with more than one message ("forever" where Delete would
+    /// destroy, as Bulwark's `bulkDeleteIsPermanent`).
+    pub(super) fn delete_conversation_label(&self, ids: &[String], from_list: bool) -> Option<&'static str> {
+        if from_list || ids.len() != 1 { return None; }
+        mail::conversation_row_of(&ids[0])?;
+        let role = mail::acting_role(self.open.as_deref().unwrap_or(mail::CONV), ids);
+        Some(if mail::delete_destroys(&role) { "Delete conversation &forever" } else { "Delete &conversation" })
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
@@ -1546,6 +1565,10 @@ impl Shell {
             let item = Item::new(d(cmd), label).icon(t.icon()).enabled(self.shared_tool_error(t).is_none());
             if t == Tool::Move { move_row = Some((items.len(), item.clone())); }
             items.push(if t == Tool::Delete { item.danger() } else { item.into() });
+        }
+        // after the tools, where Delete is when the toolbar has no room for it (Bulwark: right under Delete)
+        if let Some(label) = self.delete_conversation_label(&ids, false) {
+            items.push(Item::new(d(Cmd::Mail(DELETE_CONVERSATION.into())), label).icon(icons::DELETE).enabled(enabled("delete")).danger());
         }
         let base_items = items.len();
         if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
@@ -1760,6 +1783,12 @@ impl Shell {
             Cmd::Mail(a) if a.starts_with("find-from:") => {
                 self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
                 self.run_search(cx, true);
+            }
+            // what ticking the conversation's row in the list and pressing Delete does (its question, its Undo)
+            Cmd::Mail(a) if a == DELETE_CONVERSATION => {
+                if open.as_deref() == Some(reader_id) {
+                    if let Some(row) = mail::conversation_row_of(reader_id) { self.act(cx, vec![row], "delete", true); }
+                }
             }
             Cmd::Mail(a) => { if let Some(ids) = live { self.act(cx, ids, &a, expand); } }
             Cmd::Assistant => self.ai_toggle(cx),
@@ -2935,5 +2964,36 @@ mod switch_gate_tests {
         }
         assert_eq!(switch_gate(true, &key(KeyName::Escape, false)), SwitchGate::Cancel);
         assert_eq!(switch_gate(true, &WebEvent::Input), SwitchGate::Pass);
+    }
+}
+
+#[cfg(test)]
+mod delete_conversation_tests {
+    use super::*;
+
+    /// Bulwark 1.22.1: the reader's menus have "Delete conversation" under Delete, for a message
+    /// whose conversation the list holds with more than one message; "forever" where Delete destroys.
+    #[test]
+    fn the_readers_menus_offer_delete_conversation_for_a_conversation_of_several_messages() {
+        let _prefs = crate::settings::CacheScope::new();
+        let msg = |id: &str| json!({"id": id, "threadId": "t1", "mailboxIds": {"inbox": true}});
+        let mut thread = msg("a");
+        crate::thread_rows::attach(&mut thread, vec![msg("b")], "a");
+        mail::set_rows_for_test(true, vec![thread, json!({"id": "solo", "threadId": "t2"})]);
+        let sh = Shell::new(true);
+        let one = |id: &str| vec![id.to_string()];
+        assert_eq!(sh.delete_conversation_label(&one("a"), false), Some("Delete &conversation"));
+        assert_eq!(sh.delete_conversation_label(&one("b"), false), Some("Delete &conversation"));
+        // not for a lone message, a list row's own menu (it deletes the row's conversation already), or a selection
+        assert_eq!(sh.delete_conversation_label(&one("solo"), false), None);
+        assert_eq!(sh.delete_conversation_label(&one("a"), true), None);
+        assert_eq!(sh.delete_conversation_label(&["a".to_string(), "solo".to_string()], false), None);
+        // where Delete destroys, the label says so
+        crate::settings::set_pref("deleteAction", json!("permanent"));
+        assert_eq!(sh.delete_conversation_label(&one("a"), false), Some("Delete conversation &forever"));
+        // threading off: no conversation rows
+        mail::set_rows_for_test(false, vec![json!({"id": "a", "threadId": "t1"})]);
+        assert_eq!(sh.delete_conversation_label(&one("a"), false), None);
+        mail::set_rows_for_test(false, vec![]);
     }
 }

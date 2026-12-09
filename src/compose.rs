@@ -130,6 +130,8 @@ pub struct Fields {
     pub from_index: i32,
     pub plain: bool,
     pub read_receipt: bool,
+    /// Delivery notification (DSN), asked for this message.
+    pub request_dsn: bool,
     /// Importance (G-077): 1 high, -1 low, 0 normal (no header).
     pub priority: i8,
     pub classification: Option<crate::classification::Label>,
@@ -1286,6 +1288,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             hold_seconds: 0,
             send_at: None,
             read_receipt: f.read_receipt,
+            request_dsn: f.request_dsn,
             priority: f.priority.clamp(-1, 1),
             classification: f.classification,
             // the composer's tag menu lists the sidebar's tags, in that order
@@ -1313,7 +1316,7 @@ pub fn cheap_key(f: &Fields) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     rte::with(|e| e.version).hash(&mut h);
     (&f.to, &f.cc, &f.bcc, &f.subject).hash(&mut h);
-    (f.from_index, f.plain, f.read_receipt, f.priority, f.classification).hash(&mut h);
+    (f.from_index, f.plain, f.read_receipt, f.request_dsn, f.priority, f.classification).hash(&mut h);
     (f.from_custom, &f.from_name, &f.from_email).hash(&mut h);
     ST.with(|s| { let s = s.borrow(); (&s.sub_tag, &s.recovered_sub_address).hash(&mut h); });
     (&f.tag_on, &f.missing_attachments, &f.missing_files).hash(&mut h);
@@ -1339,7 +1342,7 @@ pub fn content_key(f: &Fields) -> u64 {
         for (_, attachment) in &o.inline { (&attachment.name, &attachment.mime, attachment.size).hash(&mut h); }
         o.forward_cid_attachments.hash(&mut h);
     }
-    (&o.keywords, o.read_receipt, o.priority, o.classification, &o.missing_attachments, &o.missing_files, o.draft_signature).hash(&mut h);
+    (&o.keywords, (o.read_receipt, o.request_dsn), o.priority, o.classification, &o.missing_attachments, &o.missing_files, o.draft_signature).hash(&mut h);
     h.finish()
 }
 
@@ -1703,7 +1706,7 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
         CONFIRM_ASKED.with(|c| c.set(Some(fp)));
         return SendCheck::Stop("Press Send again to send.".into());
     }
-    o.read_receipt = o.read_receipt || prefs.bool("requestReadReceiptDefault", false);
+    // the composer starts with the "by default" settings ticked (`Composer::new`), so a message unticked stays unticked
     if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
     if !warned {
         if let Some(warning) = pre_send_warning(&o, prefs, intent) {
