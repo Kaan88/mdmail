@@ -65,6 +65,7 @@ Todo:
 - **M1 (macOS).** Moving from one message to the next shows the previous message for a moment before the new one (`src/ui/webview/macos.rs`, `reading.rs`). Hide or blank the web view until the new page has loaded.
 - **M2 (macOS, maybe Linux).** Broken pictures in a message take up a lot of room: WebKit draws a bordered box with its `?` glyph at the picture's full given size, and a picture's alt text (even raw `<p>…</p>`) shows in it in dark text. Seen in a DxO newsletter. `BLOCKED_IMG_CSS` / `blocked_images` (`mailview.rs:456`) cover only blocked remote pictures; pictures that fail to load (or aren't remote, such as a `cid:` part that's missing) still get the engine's glyph and border. Draw them as the quiet placeholder too, or collapse them.
 - **L1 (Linux).** The mail web view shows a dark rectangle and no content, and right-click doesn't work in it (`src/ui/webview/linux.rs`).
+- **L2 (Linux, 0.9.0, owner 2026-12-09).** Opening the window from the tray while it is windowed (not maximized) draws the shadow margin as an opaque black band, about 40 px on every side, instead of a transparent shadow. Likely the transparent visual or the margin's redraw is lost when the hidden window is shown again (toolkit `host-shadow`/`client-margin` with `run_gtk`; mdmail's tray show path in `src/ui/linux_host.rs`). Check whether `MD_SHADOW=none` avoids it, and whether a fix belongs in the toolkit.
 
 **Appearance settings (owner, 2026-12-08)**
 
