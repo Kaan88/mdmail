@@ -29,6 +29,7 @@
          "conditions": [
            {"field": "size", "comparator": "greater_than", "value": "100K"},
            {"field": "body", "comparator": "contains", "value": "unsubscribe"},
+           {"field": "body", "comparator": "not_contains", "value": "invoice"},
            {"field": "attachment", "comparator": "has_any", "value": ""},
            {"field": "subject", "comparator": "ends_with", "value": "[list]"},
            {"field": "from", "comparator": "matches", "value": "*@news.*"}],

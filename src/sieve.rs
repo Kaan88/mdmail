@@ -350,8 +350,8 @@ fn condition(c: &Value, req: &mut Vec<&'static str>) -> String {
     let vals = values(&c["value"]);
     if field == "body" {
         req.push("body");
-        let m = match cmp { "is" => ":is", "regex" => ":regex", _ => ":contains" };
-        return format!("body {m} {}", arg(&vals, |s| s.into()));
+        let (neg, m) = match cmp { "is" => ("", ":is"), "not_is" => ("not ", ":is"), "regex" => ("", ":regex"), "not_contains" => ("not ", ":contains"), _ => ("", ":contains") };
+        return format!("{neg}body {m} {}", arg(&vals, |s| s.into()));
     }
     if field == "attachment" {
         req.push("mime");
@@ -743,6 +743,21 @@ mod tests {
         let again = super::generate_meta(&p.metadata, &p.external, &[]);
         assert_eq!(again.matches("# mine").count(), 1);
         assert_eq!(super::parse(&again).external, p.external);
+    }
+
+    #[test]
+    fn body_not_contains_is_negated() {
+        let g = super::generate_meta(&json!({"version": 1, "rules": [super::rule("B", "body", "not_contains", "invoice", "discard", "", false)]}), "", &[]);
+        assert!(g.contains("if not body :contains \"invoice\" {"), "{g}");
+        let g = super::generate_meta(&json!({"version": 1, "rules": [super::rule("B", "body", "contains", "invoice", "discard", "", false)]}), "", &[]);
+        assert!(g.contains("if body :contains \"invoice\" {") && !g.contains("not body"), "{g}");
+        let g = super::generate_meta(&json!({"version": 1, "rules": [super::rule("B", "body", "not_is", "x", "discard", "", false)]}), "", &[]);
+        assert!(g.contains("not body :is \"x\""), "{g}");
+        // editing keeps the comparator
+        assert!(crate::filters_x::comparators("body").contains(&"not_contains"));
+        let c = crate::filters_x::Cond { field: "body".into(), cmp: "not_contains".into(), value: "invoice".into(), header: String::new() };
+        let r = crate::filters_x::build_rule(&json!({}), None, "B", false, &[c], &[crate::filters_x::Act { kind: "keep".into(), ..Default::default() }], &[], false, false, "", "").unwrap();
+        assert_eq!(r["conditions"][0]["comparator"], "not_contains");
     }
 
     #[test]
