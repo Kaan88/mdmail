@@ -2693,9 +2693,9 @@ impl Client {
                     if let Ok(Some(found)) = late {
                         self.finish_submission_backup(&op, &email, scope);
                         return match found {
-                            LateSend::Submission(id) => self.finish_confirmed_send(op, o, id, true),
+                            LateSend::Submission(id) => self.finish_confirmed_send(op, o, id, true, adopted),
                             // no submission to undo: the copy already went out
-                            LateSend::Delivered(copy) => self.finish_confirmed_send(op, o, copy, false),
+                            LateSend::Delivered(copy) => self.finish_confirmed_send(op, o, copy, false, adopted),
                         };
                     }
                     *adopted = self.unconfirmed_submission(&mut op, &email, scope)?;
@@ -2716,7 +2716,7 @@ impl Client {
             },
             _ => None,
         };
-        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid, true); }
+        if let Some(sid) = confirmed_submission { return self.finish_confirmed_send(op, o, sid, true, adopted); }
         if let Some(Phase::Saved(id)) = op.phase.clone() {
             let explicit_original = o.replaces_draft.as_deref();
             if explicit_original != Some(id.as_str()) && (explicit_original.is_some() || o.operation_scope.is_none()) {
@@ -2851,6 +2851,7 @@ impl Client {
             op.missing_since = Some(chrono::Utc::now().timestamp());
             let _ = op.record(Phase::Submit(draft_copy.clone()));
         }
+        let created_reply = response.as_ref().ok().and_then(Option::as_ref).map(|r| r["created"]["s"].clone());
         let submission = match response {
             Ok(None) => match self.resolve_submission(&mut op, &sub_acc, &draft_copy, o.operation_scope.as_deref()) {
                 Ok(Some(id)) => {
@@ -2879,6 +2880,9 @@ impl Client {
                 return Err(error);
             }
         };
+        // Stalwart refuses recipients at RCPT yet still creates a final submission whose
+        // deliveryStatus says `delivered: "no"` (F11): read it rather than report a plain send.
+        self.check_refused(&mut op, o, &sub_acc, &sid, Some(&draft_copy), created_reply.as_ref().unwrap_or(&Value::Null), adopted)?;
         self.retire_journaled_draft(&op, &draft_copy);
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
         else { op.clear(); }
@@ -2889,9 +2893,58 @@ impl Client {
         Ok(hold.is_some_and(|h| h > 0).then_some(sid))
     }
 
+    /// After an accepted submit `sid`: when every recipient was refused at RCPT, nothing went
+    /// out, so the copy `email` (if known) goes back to Drafts, the record is destroyed once it
+    /// is back, and the send is an error naming them; when some were, a warning
+    /// ([`take_send_warning`]).
+    #[allow(clippy::too_many_arguments)]
+    fn check_refused(&self, op: &mut Operation, o: &Outgoing, sub_acc: &str, sid: &str, email: Option<&str>,
+        created: &Value, adopted: &mut Option<String>) -> R<()>
+    {
+        match self.refused_recipients(sub_acc, sid, created) {
+            Some((list, true)) => {
+                let refused = format!("the server refused every recipient: {}.", refused_list(&list));
+                let Some(email) = email else {
+                    op.clear();
+                    return Err(format!("{refused} The message is in Sent."));
+                };
+                if self.restore_draft_in(&self.account, email) {
+                    let _ = self.call(json!([["EmailSubmission/set", {"accountId": sub_acc, "destroy": [sid]}, "d"]]));
+                }
+                *adopted = self.refused_send_copy(op, email, o)?;
+                Err(refused)
+            }
+            Some((list, false)) => {
+                SEND_WARNING.with(|w| *w.borrow_mut() = Some(format!("Not delivered to {}.", refused_list(&list))));
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The recipients a submission's `deliveryStatus` marks `delivered: "no"` (refused at RCPT),
+    /// each with the server's SMTP reply, and whether that is every recipient. Reads the status
+    /// from the create answer `created`, else from EmailSubmission/get; `None` when nothing was
+    /// refused or the status cannot be read.
+    fn refused_recipients(&self, acc: &str, sid: &str, created: &Value) -> Option<(Vec<(String, String)>, bool)> {
+        let status = if created["deliveryStatus"].is_object() { created["deliveryStatus"].clone() } else {
+            let r = self.call(json!([["EmailSubmission/get", {"accountId": acc, "ids": [sid],
+                "properties": ["id", "deliveryStatus"]}, "ds"]])).ok()?;
+            r[0][1]["list"].as_array()?.iter().find(|s| s["id"] == sid)?["deliveryStatus"].clone()
+        };
+        refused_in(&status)
+    }
+
     /// The journaled submit `sid` turned out to be accepted: the send is done. `undo`: `sid` is a
     /// submission that a held send can still cancel.
-    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String, undo: bool) -> R<Option<String>> {
+    fn finish_confirmed_send(&self, mut op: Operation, o: &Outgoing, sid: String, undo: bool,
+        adopted: &mut Option<String>) -> R<Option<String>>
+    {
+        if undo {
+            let email = match &op.phase { Some(Phase::Submit(email)) => Some(email.clone()), _ => None };
+            let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
+            self.check_refused(&mut op, o, &sub_acc, &sid, email.as_deref(), &Value::Null, adopted)?;
+        }
         if let Some(Phase::Submit(email)) = &op.phase { self.retire_journaled_draft(&op, email); }
         if !op.same_content { return Err("The earlier version was sent. Review your changes before sending again.".into()); }
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
@@ -3733,6 +3786,29 @@ pub fn set_error(err: &Value) -> String {
     }
 }
 
+thread_local! {
+    static SEND_WARNING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The warning the last send on this thread left (some recipients refused), taken once.
+pub(crate) fn take_send_warning() -> Option<String> { SEND_WARNING.with(|w| w.borrow_mut().take()) }
+
+/// Refused recipients in a `deliveryStatus` map, and whether every recipient was refused.
+fn refused_in(status: &Value) -> Option<(Vec<(String, String)>, bool)> {
+    let map = status.as_object().filter(|m| !m.is_empty())?;
+    let mut refused: Vec<(String, String)> = map.iter().filter(|(_, d)| d["delivered"] == "no")
+        .map(|(a, d)| (a.clone(), d["smtpReply"].as_str().unwrap_or("").trim().to_string())).collect();
+    if refused.is_empty() { return None; }
+    refused.sort();
+    let all = refused.len() == map.len();
+    Some((refused, all))
+}
+
+fn refused_list(list: &[(String, String)]) -> String {
+    list.iter().map(|(a, reply)| if reply.is_empty() { a.clone() } else { format!("{a} ({reply})") })
+        .collect::<Vec<_>>().join(", ")
+}
+
 pub(crate) fn created_id(resp: &Value, key: &str) -> R<String> {
     if let Some(id) = resp["created"][key]["id"].as_str() { return Ok(id.to_string()); }
     match resp["notCreated"].get(key) {
@@ -4226,8 +4302,88 @@ mod tests {
                 {"id": "drafts", "role": "drafts"}, {"id": "sent", "role": "sent"}
             ]}, tag])),
             "Identity/get" => Some(json!([method, {"list": [{"id": "identity", "email": "ann@example.test"}]}, tag])),
+            // the delivery status read after a create (F11): nothing refused
+            "EmailSubmission/get" if tag == "ds" => Some(json!([method, {"state": "initial", "list": []}, tag])),
             _ => None,
         }
+    }
+
+    #[test]
+    fn refused_in_reads_rcpt_refusals_from_delivery_status() {
+        assert_eq!(refused_in(&json!({})), None);
+        assert_eq!(refused_in(&json!({"a@x.test": {"delivered": "unknown"}})), None);
+        let (list, all) = refused_in(&json!({
+            "a@x.test": {"delivered": "unknown", "smtpReply": "250 2.1.5 OK"},
+            "b@x.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"}})).unwrap();
+        assert!(!all);
+        assert_eq!(refused_list(&list), "b@x.test (550 5.1.1 Mailbox does not exist)");
+        assert!(refused_in(&json!({"b@x.test": {"delivered": "no"}})).unwrap().1);
+    }
+
+    /// F11: Stalwart creates a final submission even when RCPT refuses everyone.
+    fn send_with_delivery(status: Value, in_create: bool, hold: u64) -> (R<Option<String>>, Option<String>, Vec<Value>) {
+        let calls_seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls_seen.clone();
+        let refused = status.as_object().map_or(0, |m| m.values().filter(|d| d["delivered"] == "no").count());
+        let account = format!("f11-{in_create}-{hold}-{refused}");
+        let c = Client::fake("https://rcpt-refused.example.test", &account, &[], move |calls| {
+            let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+            seen.lock().unwrap().push(calls[0].clone());
+            Ok(vec![match method {
+                "Email/set" if args["create"].is_object() => json!([method, {"created":{"d":{"id":"send-copy"}}}, tag]),
+                "Email/set" if args["update"].is_object() => json!([method, {"updated": {"send-copy": null}}, tag]),
+                "Email/set" => json!([method, {"destroyed": args["destroy"]}, tag]),
+                "Email/get" if tag != "state" => json!([method, {"state":"fresh","list":[
+                    {"id":"send-copy","mailboxIds":{"drafts":true},"keywords":{"$draft":true}}
+                ]}, tag]),
+                "EmailSubmission/set" if args["create"].is_object() => {
+                    let mut created = json!({"id": "submitted", "undoStatus": "final"});
+                    if in_create { created["deliveryStatus"] = status.clone(); }
+                    json!([method, {"created":{"s": created}}, tag])
+                }
+                "EmailSubmission/set" => json!([method, {"destroyed": args["destroy"]}, tag]),
+                "EmailSubmission/get" if tag == "ds" => json!([method, {"list":[{"id":"submitted","deliveryStatus": status}]}, tag]),
+                _ => composition_reply(method, tag).unwrap(),
+            }])
+        });
+        let o = Outgoing { to: "typo@example.test, bob@example.test".into(), hold_seconds: hold, ..Default::default() };
+        let _ = take_send_warning();
+        let result = c.send_message(&o);
+        let calls = calls_seen.lock().unwrap().clone();
+        (result, take_send_warning(), calls)
+    }
+
+    #[test]
+    fn a_send_refused_for_every_recipient_is_not_reported_sent_and_goes_back_to_drafts() {
+        let status = json!({
+            "typo@example.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"},
+            "bob@example.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"}});
+        for in_create in [true, false] {
+            for hold in [0, 10] {
+                let (result, warning, calls) = send_with_delivery(status.clone(), in_create, hold);
+                let error = result.unwrap_err();
+                assert!(error.contains("refused every recipient") && error.contains("typo@example.test (550 5.1.1"), "{error}");
+                assert_eq!(warning, None);
+                assert!(calls.iter().any(|c| c[0] == "Email/set" && c[1]["update"]["send-copy"]["mailboxIds/drafts"] == true
+                    && c[1]["update"]["send-copy"]["keywords/$draft"] == true), "the copy goes back to Drafts");
+                assert!(calls.iter().any(|c| c[0] == "EmailSubmission/set" && c[1]["destroy"] == json!(["submitted"])));
+                assert_eq!(calls.iter().any(|c| c[0] == "EmailSubmission/get" && c[2] == "ds"), !in_create);
+            }
+        }
+    }
+
+    #[test]
+    fn a_send_refused_for_some_recipients_warns_with_their_names() {
+        let status = json!({
+            "typo@example.test": {"delivered": "no", "smtpReply": "550 5.1.1 Mailbox does not exist"},
+            "bob@example.test": {"delivered": "queued", "smtpReply": "250 2.1.5 Queued"}});
+        let (result, warning, calls) = send_with_delivery(status, true, 0);
+        assert_eq!(result.unwrap(), None, "the send itself succeeds");
+        assert_eq!(warning.unwrap(), "Not delivered to typo@example.test (550 5.1.1 Mailbox does not exist).");
+        assert!(!calls.iter().any(|c| c[0] == "EmailSubmission/set" && c[1]["destroy"].is_array()));
+        let (result, warning, _) = send_with_delivery(json!({"bob@example.test": {"delivered": "yes"}}), false, 0);
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(warning, None);
     }
 
     fn submitted_email(o: &Outgoing) -> Value {
