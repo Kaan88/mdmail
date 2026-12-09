@@ -33,6 +33,13 @@ pub struct MailFilters {
     pub starred: Option<bool>,
     pub after: Option<String>,
     pub before: Option<String>,
+    /// `body:` (the panel's Body field).
+    pub body: Option<String>,
+    /// `larger:` / `smaller:` in bytes (the panel's size in KB; RFC 8621 minSize / maxSize).
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    /// `is:untagged` / `has:notag` (Bulwark's "No tags").
+    pub untagged: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -66,7 +73,18 @@ fn scope_alias(s: &str) -> Option<Scope> {
     })
 }
 
-const OPERATORS: [&str; 9] = ["in", "account", "from", "to", "subject", "has", "is", "after", "before"];
+pub const OPERATORS: [&str; 12] = ["in", "account", "from", "to", "subject", "has", "is", "after", "before", "body", "larger", "smaller"];
+
+/// A size term in KB as bytes (sizeFilterBytes): `500`, `500k`, `500kb`, `2m`, `2mb`; None when
+/// it is not a positive number.
+pub fn size_bytes(v: &str) -> Option<u64> {
+    let l = v.trim().to_lowercase();
+    let (num, mult) = if let Some(n) = l.strip_suffix("mb").or_else(|| l.strip_suffix('m')) { (n, 1024.0 * 1024.0) }
+        else if let Some(n) = l.strip_suffix("kb").or_else(|| l.strip_suffix('k')) { (n, 1024.0) }
+        else { (l.as_str(), 1024.0) };
+    let n: f64 = num.trim().parse().ok()?;
+    (n.is_finite() && n > 0.0).then(|| (n * mult).round() as u64)
+}
 
 /// `YYYY-MM-DD` that names a real day.
 pub fn valid_date(v: &str) -> bool {
@@ -158,13 +176,21 @@ pub fn parse(raw: &str) -> Parsed {
             "from" => if value.is_empty() { used = false } else { p.mail.from = Some(value) },
             "to" => if value.is_empty() { used = false } else { p.mail.to = Some(value) },
             "subject" => if value.is_empty() { used = false } else { p.mail.subject = Some(value) },
-            "has" => if matches!(lower.as_str(), "attachment" | "attachments" | "file") { p.mail.has_attachment = Some(true) } else { used = false },
+            "body" => if value.is_empty() { used = false } else { p.mail.body = Some(value) },
+            "larger" => match size_bytes(&value) { Some(b) => p.mail.min_size = Some(b), None => used = false },
+            "smaller" => match size_bytes(&value) { Some(b) => p.mail.max_size = Some(b), None => used = false },
+            "has" => match lower.as_str() {
+                "attachment" | "attachments" | "file" => p.mail.has_attachment = Some(true),
+                "notag" | "notags" => p.mail.untagged = true,
+                _ => used = false,
+            },
             "is" => match lower.as_str() {
                 "unread" => p.mail.unread = Some(true),
                 "read" => p.mail.unread = Some(false),
                 "starred" | "flagged" => p.mail.starred = Some(true),
                 "unstarred" => p.mail.starred = Some(false),
                 "anything" | "any" => p.include_trash_and_junk = true,
+                "untagged" => p.mail.untagged = true,
                 _ => used = false,
             },
             "after" => if valid_date(&value) { p.mail.after = Some(value) } else { used = false },
@@ -262,19 +288,40 @@ fn day_bound(d: &str, end: bool) -> Option<String> {
     Some(local.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// The mail conditions of a parsed query (buildJMAPFilter), without the folder scope.
+/// The keyword prefixes a tag is stored under (TAG_KEYWORD_PREFIXES).
+const TAG_KEYWORD_PREFIXES: [&str; 2] = ["$label:", "$color:"];
+
+/// "No tags": one `notKeyword` per known tag and prefix (untaggedConditions); JMAP cannot ask
+/// for "no keyword starting with".
+pub fn untagged_conditions(tag_ids: &[String]) -> Vec<Value> {
+    tag_ids.iter().flat_map(|id| TAG_KEYWORD_PREFIXES.iter().map(move |pre| json!({"notKeyword": format!("{pre}{id}")}))).collect()
+}
+
+/// The mail conditions of a parsed query (buildJMAPFilter), without the folder scope; the
+/// user's tags give `is:untagged` its conditions.
 pub fn mail_conditions(p: &Parsed) -> Vec<Value> {
+    let ids: Vec<String> = if p.mail.untagged { crate::tags::defs().into_iter().map(|t| t.id).collect() } else { vec![] };
+    mail_conditions_with(p, &ids)
+}
+
+/// `mail_conditions` with the tag ids `is:untagged` leaves out.
+pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
     let mut c: Vec<Value> = vec![];
     if !p.text.trim().is_empty() { c.extend(text_conditions(&p.text, "text")); }
     let m = &p.mail;
     if let Some(v) = &m.from { c.extend(text_conditions(v, "from")); }
     if let Some(v) = &m.to { c.extend(text_conditions(v, "to")); }
     if let Some(v) = &m.subject { c.extend(text_conditions(v, "subject")); }
+    if let Some(v) = &m.body { c.extend(text_conditions(v, "body")); }
     if let Some(a) = m.has_attachment { c.push(json!({"hasAttachment": a})); }
     if let Some(d) = m.after.as_deref().and_then(|d| day_bound(d, false)) { c.push(json!({"after": d})); }
     if let Some(d) = m.before.as_deref().and_then(|d| day_bound(d, true)) { c.push(json!({"before": d})); }
     match m.unread { Some(true) => c.push(json!({"notKeyword": "$seen"})), Some(false) => c.push(json!({"hasKeyword": "$seen"})), None => {} }
     match m.starred { Some(true) => c.push(json!({"hasKeyword": "$flagged"})), Some(false) => c.push(json!({"notKeyword": "$flagged"})), None => {} }
+    // minSize is inclusive, maxSize exclusive (RFC 8621 §4.4.1)
+    if let Some(b) = m.min_size { c.push(json!({"minSize": b})); }
+    if let Some(b) = m.max_size { c.push(json!({"maxSize": b})); }
+    if m.untagged { c.extend(untagged_conditions(tag_ids)); }
     c
 }
 
@@ -326,13 +373,23 @@ pub fn chips(p: &Parsed) -> Vec<(&'static str, String, String)> {
     if let Some(x) = &m.from { v.push(("from", "From".into(), x.clone())); }
     if let Some(x) = &m.to { v.push(("to", "To".into(), x.clone())); }
     if let Some(x) = &m.subject { v.push(("subject", "Subject".into(), x.clone())); }
+    if let Some(x) = &m.body { v.push(("body", "Body".into(), x.clone())); }
     if m.has_attachment == Some(true) { v.push(("has", "Attachments".into(), "Yes".into())); }
     if let Some(x) = &m.after { v.push(("after", "After".into(), x.clone())); }
     if let Some(x) = &m.before { v.push(("before", "Before".into(), x.clone())); }
     match m.unread { Some(true) => v.push(("is", "Unread".into(), String::new())), Some(false) => v.push(("is", "Read".into(), String::new())), None => {} }
     match m.starred { Some(s) => v.push(("is", "Starred".into(), if s { "Yes".into() } else { "No".into() })), None => {} }
+    if let Some(b) = m.min_size { v.push(("larger", "Larger than".into(), kb_label(b))); }
+    if let Some(b) = m.max_size { v.push(("smaller", "Smaller than".into(), kb_label(b))); }
+    if m.untagged { v.push(("is", "No tags".into(), String::new())); }
     if let Some(r) = p.mailbox_role { v.push(("in", "In".into(), if r == "trash" { "Trash".into() } else { "Spam".into() })); }
     v
+}
+
+/// Bytes as the KB a chip shows (`512 KB`).
+fn kb_label(b: u64) -> String {
+    let kb = b as f64 / 1024.0;
+    if kb.fract() == 0.0 { format!("{kb} KB") } else { format!("{kb:.1} KB") }
 }
 
 // ---------------- SearchSnippet/get (search-snippet.ts) ----------------
@@ -656,6 +713,33 @@ mod tests {
         assert_eq!(hit_folder(&m, &["".into(), "".into()]), "cur");
         assert_eq!(hit_folder(&json!({"mailboxIds": {"b": true, "a": true}}), &[]), "a");
         assert_eq!(hit_folder(&json!({}), &["x".into()]), "");
+    }
+
+    #[test]
+    fn body_size_and_untagged_operators() {
+        let p = parse("body:\"wire transfer\" larger:500 smaller:2mb is:untagged invoice");
+        assert_eq!(p.mail.body.as_deref(), Some("wire transfer"));
+        assert_eq!(p.mail.min_size, Some(500 * 1024));
+        assert_eq!(p.mail.max_size, Some(2 * 1024 * 1024));
+        assert!(p.mail.untagged);
+        assert_eq!(p.text, "invoice");
+        assert!(parse("has:notag").mail.untagged);
+        // a size that is not a positive number stays free text
+        let bad = parse("larger:big smaller:0");
+        assert_eq!((bad.mail.min_size, bad.mail.max_size), (None, None));
+        assert_eq!(bad.text, "larger:big smaller:0");
+        let c = mail_conditions_with(&p, &["red".to_string()]);
+        assert!(c.contains(&json!({"body": "wire transfer"})));
+        assert!(c.contains(&json!({"minSize": 512000})));
+        assert!(c.contains(&json!({"maxSize": 2097152})));
+        assert!(c.contains(&json!({"notKeyword": "$label:red"})));
+        assert!(c.contains(&json!({"notKeyword": "$color:red"})));
+        let labels: Vec<String> = chips(&p).into_iter().map(|(_, l, v)| format!("{l} {v}")).collect();
+        assert!(labels.contains(&"Body wire transfer".to_string()));
+        assert!(labels.contains(&"Larger than 500 KB".to_string()));
+        assert!(labels.contains(&"Smaller than 2048 KB".to_string()));
+        assert!(labels.contains(&"No tags ".to_string()));
+        assert_eq!(size_bytes("1.5k"), Some(1536));
     }
 
     #[test]

@@ -107,6 +107,25 @@ export event as .ics and Files copy/paste/duplicate (code exists, no UI); reply-
 Admin domain DNS records and queue failure details; the Admin dashboard's message when the server
 has no valid licence (fallback); OS high contrast and reduced motion on Linux and macOS.
 
+Done on `wave3/folders-search` (2026-12-09):
+- **Favourites and hiding unsubscribed folders**: a Favourites section at the top of the sidebar
+  (Add to / Remove from Favourites replaces Pin folder; Move up / Move down on a favourite's row;
+  at most 50), the folder stays in its tree place. Settings > Folders & tags > Hide unsubscribed
+  folders (`hideUnsubscribedFolders`, synced), and "Hide from sidebar" in a folder's menu while it
+  is on. Favourites keep mdmail's `pinnedFolders` key (old pins become favourites).
+- **Search filters and syntax**: `body:`, `larger:` / `smaller:` (KB; `k`/`m` suffixes),
+  `is:untagged` / `has:notag`; the Filters panel has From, To, Subject, Body, Has the words, Date,
+  Read, Before, Larger/Smaller than (KB), Has attachment, Starred and No tags. Bulwark's own query
+  syntax has no `body:` or size operators (only its panel does); mdmail's panel writes into the
+  query, so it needs them.
+- **Composer shortcuts**: Ctrl+S saves the draft, Ctrl+Shift+Enter opens Schedule send (Bulwark's
+  meaning, not Send), Ctrl+K inserts a link in the rich body (it was already bound there; outside
+  the body it stays the palette), `n` opens the next unread message (Bulwark's meaning; in an
+  open conversation `n` stays Next message).
+- **Reply-only addresses**: Account > Your addresses > "Offer for new mail" on each address but
+  the default (`replyOnlyIdentities`, per account, synced); a new message's From leaves them out,
+  replies, forwards and drafts still use them; making one the default clears its mark.
+
 ## Settings reorganisation
 
 Bulwark's order and names, adapted for a desktop app. The nav has no headings except **Mail** and

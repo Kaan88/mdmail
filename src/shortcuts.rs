@@ -149,7 +149,7 @@ pub fn resolve(place: Place, ctx: Ctx, t: &str, shift: bool, ctrl: bool, alt: bo
     // ---- composer (Bulwark email-composer.tsx capture handler) ----
     if place == Place::Composer {
         // the app keeps going around a draft: the palette and Ctrl+1..4 work from the composer too
-        // (the plain-text composer has no link to insert, so Ctrl+K is free)
+        // (the rich body takes Ctrl+K first, as Insert link: `composer_format_key`)
         if ctrl && !shift && !alt && l == "k" { return Palette; }
         if ctrl && !shift && !alt { if let Some(n) = go_digit(l) { return GoApp(n); } }
         // a new message beside the one being written (that one is parked, not lost)
@@ -280,14 +280,15 @@ pub struct Section(pub &'static str, pub &'static [Entry]);
 /// The keys mdmail handles, per app, in Bulwark's sections and words. The Windows desktop
 /// key comes first, then the page key (lib/keyboard-shortcuts shortcutKeyFor, host "windows").
 /// Only keys the window really acts on are listed (`tests::every_help_key_is_a_real_binding`
-/// holds the single keys and chords to `resolve`); rows mdmail has no feature for (schedule
-/// send, agenda, task list, proofreading, next unread) are left out.
+/// holds the single keys and chords to `resolve`); rows mdmail has no feature for (agenda,
+/// task list, proofreading) are left out.
 pub const MAIL_HELP: &[Section] = &[
     Section("Navigation", &[
         Entry("j / \u{2193}", "Next email"),
         Entry("k / \u{2191}", "Previous email"),
         Entry("Enter / o", "Open email"),
         Entry("Esc", "Close / Deselect"),
+        Entry("n", "Next unread email"),
         Entry("g \u{2192} i", "Go to Inbox"),
         Entry("g \u{2192} s", "Go to Starred"),
         Entry("g \u{2192} t", "Go to Sent"),
@@ -337,6 +338,9 @@ pub const MAIL_HELP: &[Section] = &[
     ]),
     Section("Composer", &[
         Entry("Ctrl + Enter", "Send email"),
+        Entry("Ctrl + Shift + Enter", "Schedule send"),
+        Entry("Ctrl + S", "Save draft"),
+        Entry("Ctrl + K", "Insert link"),
         Entry("Ctrl + F", "Find in the message"),
         Entry("Esc", "Close the composer"),
     ]),
@@ -717,7 +721,7 @@ mod tests {
         // (focus), Shift+F10 (the menus), Alt+Left / Cmd+[ (window.rs reader_back_chord), the
         // composer's own keys, Files' Alt+Up and Backspace (files_page.rs)
         let elsewhere = ["n", "p", ";", ":", "\u{2193}", "\u{2191}", "Esc", "Ctrl + A", "Shift + \u{2193}", "Shift + \u{2191}",
-            "Ctrl + Enter", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "F2", "PageDown", "PageUp",
+            "Ctrl + Enter", "Ctrl + Shift + Enter", "Ctrl + S", "Ctrl + F", "Del", "Enter", "Backspace", "\u{2190}", "\u{2192}", "Ctrl + N", "F2", "PageDown", "PageUp",
             "Space", "Home", "End", "F5", "Alt + \u{2190}", "Ctrl + [", "F6", "Shift + F6", "Tab", "Shift + Tab", "Shift + F10", "Alt + \u{2191}"];
         for mac in [false, true] {
             let c = Ctx { single_keys: true, has_mail: true, tasks_enabled: true, mac, ..Default::default() };

@@ -230,19 +230,22 @@ pub fn folder_rows() -> Vec<Folder> {
     let style = crate::a11y::A11y::from(&prefs.prefs, crate::a11y::System::default()).unread_style;
     let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
     let mutes = crate::folders::Mutes::decode(prefs.prefs.get(crate::folders::KEY_MUTES));
+    let hide_unsubscribed = prefs.bool(crate::folders::KEY_HIDE_UNSUBSCRIBED, false);
     BOXES.with(|b| {
         let b = b.borrow();
         let scope = b.scope.as_str();
         let map = |key| crate::folders::appearance_map(prefs.prefs.get(key), scope);
+        // Settings > Folders > Hide unsubscribed folders: they leave the sidebar (a way to a shown subfolder stays)
+        let hidden = if hide_unsubscribed { crate::folders::hidden_unsubscribed(&b.list) } else { HashSet::new() };
         let modes = crate::folders::decode_count_modes(map(crate::folders::KEY_COUNT_MODES));
         let icons = crate::folders::decode_icons(map(crate::folders::KEY_ICONS));
         let mut children: HashMap<String, Vec<&Value>> = HashMap::new();
-        for m in &b.list {
+        for m in b.list.iter().filter(|m| !hidden.contains(m["id"].as_str().unwrap_or(""))) {
             children.entry(m["parentId"].as_str().unwrap_or("").to_string()).or_default().push(m);
         }
-        let is_pinned = |m: &Value| pins.contains(&crate::folders::pin_key(scope, m["id"].as_str().unwrap_or("")));
+        // a favourite stays where it is in the tree (Bulwark 1.22.2); the Favourites section lists it again
         for v in children.values_mut() {
-            v.sort_by_key(|m| crate::folders::sibling_key(m, is_pinned(m)));
+            v.sort_by_key(|m| crate::folders::sibling_key(m, false));
         }
         struct Look<'a> { modes: &'a HashMap<String, crate::folders::CountMode>, icons: &'a HashMap<String, String>, pins: &'a [String], mutes: &'a crate::folders::Mutes, scope: &'a str }
         fn walk(p: &str, d: i32, ch: &HashMap<String, Vec<&Value>>, col: &HashSet<String>, out: &mut Vec<Folder>, colorful: bool, totals: bool, look: &Look) {
@@ -383,6 +386,16 @@ pub fn pinned_ids() -> HashSet<String> {
     let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
     BOXES.with(|b| { let b = b.borrow(); b.list.iter().filter_map(|m| m["id"].as_str())
         .filter(|id| pins.contains(&crate::folders::pin_key(&b.scope, id))).map(String::from).collect() })
+}
+/// The active account's favourite folders, in the order the Favourites section lists them.
+pub fn favourite_ids() -> Vec<String> {
+    let prefs = crate::settings::Settings::load();
+    let pins = crate::folders::decode_pinned(prefs.prefs.get(crate::folders::KEY_PINNED));
+    BOXES.with(|b| {
+        let b = b.borrow();
+        pins.iter().filter_map(|k| b.list.iter().filter_map(|m| m["id"].as_str())
+            .find(|id| crate::folders::pin_key(&b.scope, id) == *k).map(String::from)).collect()
+    })
 }
 /// The pin key of one of the active account's folders.
 pub fn pin_key_of(id: &str) -> String { BOXES.with(|b| crate::folders::pin_key(&b.borrow().scope, id)) }

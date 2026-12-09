@@ -1155,7 +1155,7 @@ impl Settings {
                 else { Err("No setting in this file could be used.".into()) };
         }
         for key in [crate::shared_mail::ALL_FOLDERS,
-            crate::identities::KEY_PREFERRED, "sharedCalendarColors"] {
+            crate::identities::KEY_PREFERRED, crate::identities::KEY_REPLY_ONLY, "sharedCalendarColors"] {
             if let Some(Value::Object(imported)) = kept.get_mut(key) {
                 if let Some(existing) = self.prefs.get(key).and_then(Value::as_object) {
                     let mut by_login = existing.clone();
@@ -1228,6 +1228,7 @@ impl Settings {
                 _ if crate::folders::APPEARANCE_KEYS.contains(&k.as_str()) => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
                 _ if k == "sharedCalendarColors" => v.is_object(),
                 _ if k == crate::identities::KEY_PREFERRED => v.as_object().is_some_and(|m| m.values().all(Value::is_string)),
+                _ if k == crate::identities::KEY_REPLY_ONLY => v.as_object().is_some_and(|m| m.values().all(|ids| ids.as_array().is_some_and(|a| a.iter().all(Value::is_string)))),
                 _ if k == "birthdayCalendarColor" => v.is_string(),
                 // no row any more; only its Mountain View value still means something (`inbox_type`)
                 _ if k == INTERFACE_LAYOUT => v.is_string(),
@@ -2303,8 +2304,10 @@ impl Settings {
             changed |= *value != next;
             *value = next;
         }
-        if let Some(map) = self.prefs.get_mut(crate::identities::KEY_PREFERRED).and_then(Value::as_object_mut) {
-            changed |= map.remove(scope).is_some();
+        for key in [crate::identities::KEY_PREFERRED, crate::identities::KEY_REPLY_ONLY] {
+            if let Some(map) = self.prefs.get_mut(key).and_then(Value::as_object_mut) {
+                changed |= map.remove(scope).is_some();
+            }
         }
         for key in crate::folders::APPEARANCE_KEYS {
             if crate::folders::appearance_map(self.prefs.get(key), scope).is_some() {
