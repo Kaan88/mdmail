@@ -8,7 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Linux: the mail window has a soft shadow and rounded corners, drawn by mdmail itself (on Wayland, and under XWayland where the window manager supports it, as KDE's does). `MD_SHADOW=none` turns it off.
-- Linux: HTML messages show again instead of a dark box, and right-click in a message opens its menu (before it did nothing, and under XWayland a click into the message could close mdmail).
+- Linux: HTML messages show again instead of a dark box, and right-click in a message opens its menu (before it did nothing, and under XWayland a click into the message could close mdmail). Messages are now drawn without the graphics card; `MDMAIL_WEBKIT_GPU=1` brings back WebKit's own choice.
 - Sending again after mdmail could not confirm a send now first checks the server once more, a few seconds later, for the earlier send. If it went out after all, it counts as sent and no second copy goes; if the server cannot be checked, nothing is sent again.
 - Signing in with the browser now also asks Stalwart to let mdmail manage app passwords, API keys, passkeys, your password and account settings, when the server offers it. If one of those is refused after an earlier browser sign-in, mdmail says to sign in again to allow it.
 - Windows no longer offers the Mica and Acrylic window backdrop (Settings > Appearance > Window backdrop is gone): the title bar, rail and folder pane are a plain colour on every system. An old choice in your settings or a backup is ignored.
