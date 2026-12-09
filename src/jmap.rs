@@ -2168,6 +2168,23 @@ impl Client {
             }
         }
     }
+    /// The message a reopened reply draft answers: the one in this account whose Message-ID is
+    /// `message_id` (the draft's In-Reply-To) and that is not itself a draft; None when there is
+    /// none or more than one could be meant.
+    pub fn answered_original(&self, message_id: &str) -> R<Option<String>> {
+        let id = message_id.trim().trim_start_matches('<').trim_end_matches('>');
+        if id.is_empty() { return Ok(None); }
+        let r = self.call(json!([
+            ["Email/query", {"accountId": self.account, "filter": {"header": ["Message-ID", id]}, "limit": 10}, "q"],
+            ["Email/get", {"accountId": self.account, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
+                "properties": ["id", "messageId", "keywords"]}, "g"]]))?;
+        let found: Vec<String> = r[1][1]["list"].as_array().into_iter().flatten()
+            .filter(|m| m["keywords"]["$draft"] != true
+                && m["messageId"].as_array().is_some_and(|ids| ids.iter().any(|x| x == id)))
+            .filter_map(|m| m["id"].as_str().map(String::from)).collect();
+        Ok(if found.len() == 1 { found.into_iter().next() } else { None })
+    }
+
     pub(crate) fn operation_email(&self, message_id: &str) -> R<Option<String>> {
         self.operation_email_lookup(message_id, false)
     }
@@ -4257,6 +4274,26 @@ impl SseParser {
 /// The types (with their new state) a StateChange reports for one account.
 pub fn changed_types(change: &Value, account: &str) -> HashMap<String, String> {
     change["changed"][account].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+#[test]
+fn answered_original_finds_the_one_non_draft_with_that_message_id() {
+    let c = Client::fake("https://answered-original.example.test", "acc", &[], |calls| {
+        assert_eq!(calls[0][1]["filter"]["header"], json!(["Message-ID", "m1@x"]));
+        assert_eq!(calls[0][1]["accountId"], "acc");
+        Ok(vec![json!(["Email/query", {"ids": ["o1", "d1"]}, "q"]),
+            json!(["Email/get", {"list": [
+                {"id": "o1", "messageId": ["m1@x"], "keywords": {"$seen": true}},
+                {"id": "d1", "messageId": ["m1@x"], "keywords": {"$draft": true}}]}, "g"])])
+    });
+    assert_eq!(c.answered_original("<m1@x>").unwrap().as_deref(), Some("o1"));
+    assert_eq!(c.answered_original("  ").unwrap(), None);
+    let two = Client::fake("https://answered-original2.example.test", "acc", &[], |_| {
+        Ok(vec![json!(["Email/query", {"ids": ["a", "b"]}, "q"]),
+            json!(["Email/get", {"list": [{"id": "a", "messageId": ["m@x"]}, {"id": "b", "messageId": ["m@x"]}]}, "g"])])
+    });
+    assert_eq!(two.answered_original("m@x").unwrap(), None);
 }
 
 #[cfg(test)]

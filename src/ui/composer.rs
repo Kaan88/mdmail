@@ -3650,13 +3650,30 @@ mod tests {
     }
 
     #[test]
-    fn quick_save_drops_a_reply_quote_but_keeps_a_forwarded_original() {
+    fn quick_save_drops_the_quoted_original_and_its_intro() {
         use crate::rte::{self, model::{Block, Doc, Kind}};
         let q = |cite| Block::new(Kind::Quoted { html: "<p>Orig</p>".into(), text: "Orig".into(), open: false, cite });
-        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(true)] });
-        assert!(!crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
-        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(false)] });
-        assert!(crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), Block::para("On Mon, 1 Dec 2026, Ann wrote:"), q(true)] });
+        let body = crate::tplflow::draft_fields(false, "S", "n").0.body;
+        assert!(body.contains("Mine") && !body.contains("Orig") && !body.contains("wrote"), "{body}");
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), Block::para("---------- Forwarded message ----------"),
+            Block::para("From: Ann <ann@x.test>\nDate: Mon\nSubject: Plan"), q(false)] });
+        let body = crate::tplflow::draft_fields(true, "S", "n").0.body;
+        assert_eq!(body.trim(), "Mine");
+        // the user's own "Label: value" lines and a signature right above the intro stay
+        rte::set_doc(Doc { blocks: vec![Block::para("Order: 1234"), Block::para("PS: call me"),
+            Block::para("Here are the details:"), Block::para("Tel: +1 555"), Block::para("On Mon, Ann wrote:"), q(true)] });
+        let body = crate::tplflow::draft_fields(true, "S", "n").0.body;
+        for l in ["Order: 1234", "PS: call me", "Here are the details:", "Tel: +1 555"] { assert!(body.contains(l), "{body}"); }
+        assert!(!body.contains("wrote") && !body.contains("Orig"), "{body}");
+        // a forward without its forward line: only the original goes
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), Block::para("Tel: +1 555"), q(false)] });
+        let body = crate::tplflow::draft_fields(true, "S", "n").0.body;
+        assert!(body.contains("Tel: +1 555") && !body.contains("Orig"), "{body}");
+        // headers split into their own paragraphs (a reopened draft), the user's line above stays
+        rte::set_doc(Doc { blocks: vec![Block::para("Order: 1234"), Block::para("---------- Forwarded message ----------"),
+            Block::para("From: Ann <ann@x.test>"), Block::para("Date: Mon"), Block::para("Subject: Plan"), q(false)] });
+        assert_eq!(crate::tplflow::draft_fields(true, "S", "n").0.body.trim(), "Order: 1234");
     }
 
     #[test]
