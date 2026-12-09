@@ -1,0 +1,114 @@
+{
+  "about": "Rule sets for Bulwark's Sieve generator (generate.mjs). mdmail must read each script and write it back unchanged (sieve::tests::bulwark_generated_scripts_round_trip). knownFailure marks a difference mdmail already has; the test reports it and fails once it is fixed, so the mark gets removed. settings-review is also the MDMAIL_TEST_BULWARK_SCRIPT of the live settings test, which renames r1.",
+  "extensions": ["body", "comparator-i;ascii-casemap", "comparator-i;ascii-numeric", "comparator-i;octet", "copy", "date", "duplicate", "editheader", "envelope", "fileinto", "ihave", "imap4flags", "include", "mailbox", "mailboxid", "mime", "regex", "reject", "relational", "spamtest", "spamtestplus", "special-use", "subaddress", "vacation", "variables"],
+  "cases": [
+    {
+      "name": "settings-review",
+      "rules": [
+        {"id": "r1", "name": "Original review rule", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "review fixture"}],
+         "actions": [{"type": "mark_read"}]},
+        {"id": "r2", "name": "Second review rule", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "from", "comparator": "contains", "value": "bob"}],
+         "actions": [{"type": "star"}]}
+      ]
+    },
+    {
+      "name": "conditions",
+      "rules": [
+        {"id": "c1", "name": "Address and text tests", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [
+           {"field": "from", "comparator": "domain_is", "value": "example.com"},
+           {"field": "to", "comparator": "address_is", "value": "alice@example.com"},
+           {"field": "cc", "comparator": "contains", "value": ["review", "team"]},
+           {"field": "subject", "comparator": "starts_with", "value": "Invoice"},
+           {"field": "subject", "comparator": "not_contains", "value": "draft"},
+           {"field": "header", "headerName": "X-Mailer", "comparator": "is", "value": "Robot"}],
+         "actions": [{"type": "add_label", "value": "review"}]},
+        {"id": "c2", "name": "Size, body and attachments", "enabled": true, "matchType": "any", "stopProcessing": true,
+         "conditions": [
+           {"field": "size", "comparator": "greater_than", "value": "100K"},
+           {"field": "body", "comparator": "contains", "value": "unsubscribe"},
+           {"field": "attachment", "comparator": "has_any", "value": ""},
+           {"field": "subject", "comparator": "ends_with", "value": "[list]"},
+           {"field": "from", "comparator": "matches", "value": "*@news.*"}],
+         "actions": [{"type": "move", "value": "Archive"}]},
+        {"id": "c3", "name": "Everything", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "all", "comparator": "any", "value": ""}],
+         "actions": [{"type": "keep"}]}
+      ]
+    },
+    {
+      "name": "actions",
+      "rules": [
+        {"id": "a1", "name": "Move by id", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "a1"}],
+         "actions": [{"type": "move", "value": "Projects/Review", "mailboxId": "b"}]},
+        {"id": "a2", "name": "Copy, read and star", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "a2"}],
+         "actions": [{"type": "copy", "value": "INBOX"}, {"type": "mark_read"}, {"type": "star"}]},
+        {"id": "a3", "name": "Forward with a copy", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "a3"}],
+         "actions": [{"type": "forward", "value": "bob@example.com", "keepCopy": true}]},
+        {"id": "a4", "name": "Reject", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "a4"}],
+         "actions": [{"type": "reject", "value": "Not here"}]},
+        {"id": "a5", "name": "Discard and stop", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "a5"}],
+         "actions": [{"type": "discard"}, {"type": "stop"}]},
+        {"id": "a6", "name": "Switched off", "enabled": false, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "a6"}],
+         "actions": [{"type": "discard"}]}
+      ]
+    },
+    {
+      "name": "quoting",
+      "rules": [
+        {"id": "q1", "name": "Quote \" backslash \\ and */ end", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "header", "headerName": "X-Review", "comparator": "contains", "value": "quoted \"value\" \\ */"}],
+         "actions": [{"type": "add_label", "value": "odd \"label\""}]}
+      ]
+    },
+    {
+      "name": "vacation-include",
+      "vacation": {"isEnabled": true, "subject": "Away", "textBody": "Back on Monday."},
+      "options": {"includeVacation": true},
+      "rules": [
+        {"id": "v1", "name": "Rule beside the auto-reply", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "v1"}],
+         "actions": [{"type": "mark_read"}]}
+      ]
+    },
+    {
+      "name": "period-and-regex",
+      "rules": [
+        {"id": "p1", "name": "Only in December", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "activeFrom": "2026-12-01T00:00:00Z", "activeUntil": "2027-01-01T00:00:00Z",
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "p1"}],
+         "actions": [{"type": "star"}]},
+        {"id": "p2", "name": "Ticket numbers", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "regex", "value": "^TICKET-[0-9]+$"}],
+         "actions": [{"type": "add_label", "value": "tickets"}]}
+      ]
+    },
+    {
+      "name": "server-rules",
+      "knownFailure": "mdmail drops Bulwark's \"Server rules (managed outside Bulwark)\" region (lib/sieve/server-rules.ts, Bulwark 1.22) on save: the host's include no longer runs",
+      "options": {"serverRules": "include :personal :optional \"host-rules\";"},
+      "rules": [
+        {"id": "s1", "name": "Rule after the host's region", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "subject", "comparator": "contains", "value": "s1"}],
+         "actions": [{"type": "mark_read"}]}
+      ]
+    },
+    {
+      "name": "delivered-to",
+      "knownFailure": "mdmail writes a Delivered to condition back as header \"X-Unknown\" (src/sieve.rs header_name) and keeps version 1",
+      "rules": [
+        {"id": "d1", "name": "Sent to my alias", "enabled": true, "matchType": "all", "stopProcessing": false,
+         "conditions": [{"field": "delivered_to", "comparator": "address_is", "value": "alias@example.com"}],
+         "actions": [{"type": "add_label", "value": "alias"}]}
+      ]
+    }
+  ]
+}

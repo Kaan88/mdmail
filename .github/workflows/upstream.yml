@@ -1,0 +1,198 @@
+# Check mdmail against new upstream releases (docs/UPSTREAM.md). Not on push or pull requests.
+#   watch          an issue for each Stalwart or Bulwark release newer than spec/upstream.toml
+#   stalwart-live  the live tests against a disposable Stalwart in Docker, for the recorded
+#                  version and the latest release (or the version asked for by hand)
+#   bulwark        Bulwark's own Sieve generator (latest release) on tools/bulwark-sieve, read and
+#                  written back by mdmail unchanged
+#   report         on the daily run, an issue (or a comment on the open one) for each failure
+name: Upstream
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      stalwart_version:
+        description: "Stalwart release to test instead of the latest (e.g. v1.2.5)"
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: upstream
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      versions: ${{ steps.plan.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OVERRIDE: ${{ inputs.stalwart_version }}
+        run: python3 tools/upstream_watch.py plan "$OVERRIDE"
+
+  watch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/upstream_watch.py watch
+
+  stalwart-live:
+    needs: plan
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
+    env:
+      STALWART_VERSION: ${{ matrix.version }}
+      RESULTS: ${{ github.workspace }}/upstream-results/live-${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: upstream-debug
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev
+      - name: Build the tests
+        run: cargo test --locked --bin mdmail --no-run
+      - name: Bulwark script for the settings test (recorded Bulwark)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python3 tools/upstream_watch.py recorded bulwark)
+          git clone -q --depth 1 --branch "$tag" https://github.com/bulwarkmail/webmail "$RUNNER_TEMP/bulwark"
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tools/bulwark-sieve/generate.mjs "$RUNNER_TEMP/bulwark" "$RUNNER_TEMP/bulwark-out"
+          echo "MDMAIL_TEST_BULWARK_SCRIPT=$RUNNER_TEMP/bulwark-out/settings-review.sieve" >> "$GITHUB_ENV"
+      - name: Start Stalwart
+        id: fixture
+        run: tools/stalwart-fixture.sh up "$STALWART_VERSION"
+      - name: Live tests
+        id: live
+        run: tools/stalwart-live-run.sh "$RESULTS"
+      - name: Record the result
+        if: always()
+        env:
+          FIXTURE: ${{ steps.fixture.outcome }}
+          LIVE: ${{ steps.live.outcome }}
+        run: |
+          mkdir -p "$RESULTS"
+          echo "Live tests fail against Stalwart $STALWART_VERSION" > "$RESULTS/title"
+          if [ "$LIVE" = success ]; then echo pass
+          elif [ "$FIXTURE" != success ]; then echo "the Stalwart $STALWART_VERSION fixture did not start ($FIXTURE)"
+          else echo "live tests: $LIVE"; fi > "$RESULTS/status"
+          [ "$FIXTURE" = success ] || docker logs "mdmail-stalwart-18090" > "$RESULTS/stalwart.log" 2>&1 || true
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-live-${{ matrix.version }}
+          path: upstream-results
+          retention-days: 14
+      - name: Remove Stalwart
+        if: always()
+        run: tools/stalwart-fixture.sh down
+
+  bulwark:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      RESULTS: ${{ github.workspace }}/upstream-results/bulwark
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: upstream-debug
+          save-if: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev
+      - name: Scripts from Bulwark's latest release
+        id: generate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python3 tools/upstream_watch.py latest bulwark)
+          echo "BULWARK_TAG=$tag" >> "$GITHUB_ENV"
+          git clone -q --depth 1 --branch "$tag" https://github.com/bulwarkmail/webmail "$RUNNER_TEMP/bulwark"
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tools/bulwark-sieve/generate.mjs "$RUNNER_TEMP/bulwark" "$RUNNER_TEMP/bulwark-out"
+      - name: mdmail reads and writes them back
+        id: roundtrip
+        env:
+          MDMAIL_TEST_BULWARK_DIR: ${{ runner.temp }}/bulwark-out
+        run: |
+          mkdir -p "$RESULTS"
+          set -o pipefail
+          cargo test --locked --bin mdmail -- --ignored --exact sieve::tests::bulwark_generated_scripts_round_trip --nocapture 2>&1 | tee "$RESULTS/roundtrip.log"
+      - name: Summary and result
+        if: always()
+        env:
+          GENERATE: ${{ steps.generate.outcome }}
+          ROUNDTRIP: ${{ steps.roundtrip.outcome }}
+        run: |
+          mkdir -p "$RESULTS"
+          echo "Bulwark ${BULWARK_TAG:-latest} scripts change in an mdmail round trip" > "$RESULTS/title"
+          if [ "$ROUNDTRIP" = success ]; then echo pass
+          elif [ "$GENERATE" != success ]; then echo "Bulwark's generator did not run ($GENERATE)"
+          else echo "round trip: $ROUNDTRIP"; fi > "$RESULTS/status"
+          { echo "Bulwark ${BULWARK_TAG:-?} Sieve round trip"; echo; echo '```'
+            grep -E '^(PASS|FAIL|FIXED|KNOWN FAILURE) ' "$RESULTS/roundtrip.log" || true; echo '```'; } > "$RESULTS/summary.md"
+          grep -E '^(FAIL|FIXED) ' "$RESULTS/roundtrip.log" > "$RESULTS/failures.txt" || true
+          cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-bulwark
+          path: upstream-results
+          retention-days: 14
+
+  report:
+    needs: [stalwart-live, bulwark]
+    if: ${{ always() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: downloaded
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ -d downloaded ] || { echo "no results (the test jobs did not start)"; exit 1; }
+          python3 tools/upstream_watch.py report-live downloaded
