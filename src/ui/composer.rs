@@ -716,28 +716,59 @@ impl Composer {
         }
     }
 
-    /// At an image boundary, printable input starts its own paragraph. The text area's
-    /// grapheme navigation and undo handle the image token itself as one character.
-    /// Whether the body is the rich editor with formatting on (templates keep their formatting then).
-    pub(super) fn rich_format_active(&self) -> bool { self.format_allowed() }
+    /// Whether the draft goes out with formatting ("Plain text only" is off): templates then keep
+    /// theirs, on every surface (Bulwark: isHTML = !plainTextMode).
+    pub(super) fn rich_format_active(&self) -> bool { !crate::settings::bool_pref("plainTextMode", false) }
 
-    /// Put a template's body in at the caret (replacing the selection): the formatted body into
-    /// the rich editor, its text anywhere else. Returns what was inserted.
+    /// Put a template's body in at the caret (replacing the selection). With formatting on, its
+    /// blocks go in whole: into the opt-in rich editor, else into the document the text area
+    /// shows (signature and quoted original stay). Plain-text mode inserts its text.
     pub(super) fn insert_template_body(&mut self, template: &serde_json::Value, values: &std::collections::HashMap<String, String>) -> crate::tplflow::Rendered {
         let rich = self.rich_format_active();
         let content = crate::tplflow::render(template, values, !rich);
-        if rich && content.html {
-            let blocks = crate::rte::html::import(&content.body);
-            self.format_edit(|e| e.insert_blocks(blocks));
-        } else if rich {
-            let blocks = crate::rte::html::import_text(&content.body);
-            self.format_edit(|e| e.insert_blocks(blocks));
-        } else {
+        let text = || if content.html { crate::rte::html::html_text(&content.body) } else { content.body.clone() };
+        if !rich {
             self.body_dirty |= self.insert_body_text(&content.body);
+            return content;
+        }
+        let blocks = if content.html { crate::rte::html::import(&content.body) } else { crate::rte::html::import_text(&content.body) };
+        for b in &blocks { if let crate::rte::model::Kind::Image(img) = &b.kind { crate::rte::register_image(img); } }
+        if self.rich_body.is_some() {
+            self.format_edit(|e| e.insert_template_blocks(blocks));
+            // blocks the opt-in editor cannot show (tables, images, rules, code) go out all the same:
+            // the text area takes over
+            let doc = self.rich_body.as_ref().map(|r| r.editor.doc.clone());
+            if doc.is_some_and(|d| !RichBody::supported(&d)) {
+                self.body_dirty = true;
+                self.sync_body();
+                self.reload_body();
+            }
+            return content;
+        }
+        self.body_dirty = true;
+        self.sync_body();
+        let (body, sel) = (self.body.text().to_string(), self.body.selection());
+        let doc = crate::rte::doc();
+        let projected = self.writing_projection(&doc, &body);
+        let range = crate::rte::projected_pos(&doc, &projected, &body, sel.start)
+            .zip(crate::rte::projected_pos(&doc, &projected, &body, sel.end));
+        match range {
+            Some((a, b)) => {
+                crate::rte::insert_template_at(a, b, blocks);
+                self.reload_body();
+                let grown = (self.body.text().len() + (sel.end - sel.start)).saturating_sub(body.len());
+                let mut at = (sel.start + grown).min(self.body.text().len());
+                while !self.body.text().is_char_boundary(at) { at -= 1; }
+                self.body.set_caret(at);
+                self.body_dirty = false;
+            }
+            None => self.body_dirty |= self.insert_body_text(&text()),
         }
         content
     }
 
+    /// At an image boundary, printable input starts its own paragraph. The text area's
+    /// grapheme navigation and undo handle the image token itself as one character.
     pub fn insert_body_text(&mut self, text: &str) -> bool {
         if self.rich_body.is_some() { return self.replace_preview(self.body.selection(), text); }
         if self.reject_partial_link_edit(self.body.selection()) { return false; }
@@ -3261,6 +3292,103 @@ mod tests {
         crate::settings::set_pref("plainTextMode", json!(true));
         let r = c.insert_template_body(&t, &values);
         assert!(!r.html && !r.body.contains("<strong") && !r.body.contains("<li") && r.body.contains("Hi A<b>"), "{}", r.body);
+    }
+
+    fn reply_with_signature_composer(rich_mode: bool) -> Composer {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        let mut sig = rte::html::import("<p><b>Robin</b></p>").remove(0);
+        sig.signature = true;
+        rte::set_doc(Doc { blocks: vec![Block::para("My reply"),
+            Block::new(Kind::Quoted { html: "<p>Original quote</p>".into(), text: "Original quote".into(), open: false, cite: true }), sig] });
+        let _ = rich_mode;
+        Composer::new("Reply", "", &compose::Opening::default())
+    }
+
+    #[test]
+    fn template_insert_on_the_standard_surface_keeps_formatting_signature_and_quote() {
+        use serde_json::json;
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        let t = json!({"subject": "", "isHTML": true, "body": "<p>Hi <strong>{{name}}</strong></p><ul><li>one</li></ul>"});
+        let values: std::collections::HashMap<String, String> = [("name".to_string(), "Ann".to_string())].into();
+        for rich in [false, true] {
+            let _mode = compose::RichEditorScope::for_mode(rich);
+            compose::reset();
+            let mut c = reply_with_signature_composer(rich);
+            assert!(!c.rich_body_active());
+            c.body.set_caret(0);
+            let r = c.insert_template_body(&t, &values);
+            assert!(r.html);
+            c.sync_body();
+            let html = crate::rte::to_html();
+            assert!(html.contains("<strong>Ann</strong>") && html.contains("<li"), "{rich} {html}");
+            assert_eq!(html.matches("Robin").count(), 1, "{rich} {html}");
+            assert_eq!(html.matches("Original quote").count(), 1, "{rich} {html}");
+            assert!(html.find("Ann").unwrap() < html.find("My reply").unwrap(), "{html}");
+            let doc = crate::rte::doc();
+            assert!(doc.blocks.iter().any(|b| b.signature) && doc.blocks.iter().any(|b| matches!(b.kind, crate::rte::model::Kind::Quoted { .. })));
+            // caret at the end of the reply text: after "My reply", whole blocks, not merged into it
+            let mut c = reply_with_signature_composer(rich);
+            let end = "My reply".len();
+            c.body.set_caret(end);
+            c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<p>Regards</p>"}), &Default::default());
+            c.sync_body();
+            let doc = crate::rte::doc();
+            let texts: Vec<String> = doc.blocks.iter().map(|b| b.text()).collect();
+            assert_eq!(&texts[..2], ["My reply", "Regards"], "{rich} {texts:?}");
+        }
+    }
+
+    #[test]
+    fn template_blocks_go_in_whole_at_the_caret() {
+        use crate::rte::model::{Block, Doc, Pos};
+        use crate::rte::html::import;
+        // caret at the start of a heading: the heading keeps its text and kind
+        let mut d = Doc { blocks: import("<h2>Title</h2><p>Body</p>") };
+        d.insert_whole(Pos::new(0, 0), import("<p>Hello Ann,</p><p>Regards</p>"));
+        let t: Vec<String> = d.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(t, ["Hello Ann,", "Regards", "Title", "Body"]);
+        assert!(matches!(d.blocks[2].kind, crate::rte::model::Kind::Heading(2)));
+        // inside a block it is split; one block keeps its kind
+        let mut d = Doc { blocks: vec![Block::para("abcd")] };
+        d.insert_whole(Pos::new(0, 2), import("<h2>X</h2>"));
+        let t: Vec<String> = d.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(t, ["ab", "X", "cd"]);
+        assert!(matches!(d.blocks[1].kind, crate::rte::model::Kind::Heading(2)));
+        // an empty block is replaced
+        let mut d = Doc { blocks: vec![Block::para("")] };
+        d.insert_whole(Pos::new(0, 0), import("<p>One</p><p>Two</p>"));
+        assert_eq!(d.blocks.iter().map(|b| b.text()).collect::<Vec<_>>(), ["One", "Two"]);
+    }
+
+    #[test]
+    fn rich_editor_template_at_caret_zero_keeps_the_draft_and_unsupported_blocks_fall_back() {
+        use serde_json::json;
+        let _rich = compose::RichEditorScope::enabled();
+        let _prefs = crate::settings::CacheScope::new();
+        crate::settings::set_pref("plainTextMode", json!(false));
+        compose::reset();
+        let mut c = formatted_draft_composer();
+        c.rich_body.as_mut().unwrap().select(0..0);
+        c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<p>Hello</p><p>Regards</p>"}), &Default::default());
+        let texts: Vec<String> = c.rich_body.as_ref().unwrap().editor.doc.blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(texts[..3], ["Hello", "Regards", "Draft"], "{texts:?}");
+        assert!(c.rich_body_active());
+        // a table is not shown by the opt-in editor: the text area takes over, the table is kept
+        c.rich_body.as_mut().unwrap().select(0..0);
+        c.insert_template_body(&json!({"subject": "", "isHTML": true, "body": "<table><tr><td>cell</td></tr></table>"}), &Default::default());
+        assert!(!c.rich_body_active());
+        assert!(crate::rte::to_html().contains("cell"));
+    }
+
+    #[test]
+    fn quick_save_drops_a_reply_quote_but_keeps_a_forwarded_original() {
+        use crate::rte::{self, model::{Block, Doc, Kind}};
+        let q = |cite| Block::new(Kind::Quoted { html: "<p>Orig</p>".into(), text: "Orig".into(), open: false, cite });
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(true)] });
+        assert!(!crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
+        rte::set_doc(Doc { blocks: vec![Block::para("Mine"), q(false)] });
+        assert!(crate::tplflow::draft_fields(false, "S", "n").0.body.contains("Orig"));
     }
 
     #[test]

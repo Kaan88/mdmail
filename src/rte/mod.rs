@@ -68,6 +68,46 @@ pub fn insert_blocks(blocks: Vec<Block>) {
     with(|e| e.insert_blocks(blocks));
 }
 
+/// Insert a template's blocks whole over the range `from..to` of the document (the caret of the
+/// composer's text area mapped into it), as one undo step; images are registered for drawing.
+pub fn insert_template_at(from: Pos, to: Pos, blocks: Vec<Block>) {
+    for b in &blocks { if let Kind::Image(img) = &b.kind { register_image(img); } }
+    with(|e| { e.select(from, to); e.insert_template_blocks(blocks); });
+}
+
+/// The document position of byte `point` of the composer's text `body`, which shows `projected`
+/// (the document with inline images as markers). `None` where the text is not editable text
+/// (an image, the folded quote, a table cell).
+pub(crate) fn projected_pos(doc: &Doc, projected: &Doc, body: &str, point: usize) -> Option<Pos> {
+    if crate::compose::rich_editor_enabled() {
+        for (index, span) in quote::visible_blocks(projected, body) {
+            let block = &doc.blocks[index];
+            if !(span.start..=span.end).contains(&point) || block.kind.is_atomic() || block.kind.is_cell() { continue; }
+            let (byte, _) = html::projected_offset(projected, index, point - span.start)?;
+            return block.text().is_char_boundary(byte).then(|| Pos::new(index, byte));
+        }
+        return None;
+    }
+    let mut offset = 0;
+    for (index, part) in html::text_parts(projected) {
+        let part = quote::clean(&part);
+        let block = &doc.blocks[index];
+        let last = offset + part.len();
+        if body.get(offset..last) != Some(part.as_str()) { return None; }
+        if (offset..=last).contains(&point) {
+            if block.kind.is_atomic() || block.kind.is_cell() { return None; }
+            let raw = block.text();
+            let from = point - offset;
+            if from == 0 { return Some(Pos::new(index, 0)); }
+            if from == part.len() { return Some(Pos::new(index, raw.len())); }
+            let byte = from.checked_sub(part.strip_suffix(&raw)?.len())?;
+            return raw.is_char_boundary(byte).then(|| Pos::new(index, byte));
+        }
+        offset = last + 1;
+    }
+    None
+}
+
 /// Text for the AI: the selection if any, else the editable body (without the quote).
 pub fn ai_source() -> (String, bool) {
     with(|e| {

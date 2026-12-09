@@ -52,7 +52,8 @@ pub struct Applied {
 pub fn apply(t: &Value, values: &HashMap<String, String>, plain_draft: bool, subject_empty: bool) -> Applied {
     let r = render(t, values, plain_draft);
     let blocks = if r.html { rte::html::import(&r.body) } else { rte::html::import_text(&r.body) };
-    rte::insert_blocks(blocks);
+    let at = rte::with(|e| e.sel.focus);
+    rte::insert_template_at(at, at, blocks);
     applied(t, &r, subject_empty)
 }
 
@@ -93,8 +94,8 @@ pub fn fill_values(t: &Value, sender_name: &str) -> (Vec<String>, HashMap<String
 pub fn draft_fields(plain: bool, subject: &str, name: &str) -> (templates::Fields, bool) {
     let html = !plain;
     let mut d = rte::doc();
-    // the quoted original of a reply is not part of what the user wrote
-    d.blocks.retain(|b| !matches!(b.kind, rte::model::Kind::Quoted { .. }));
+    // the quoted original of a reply is not part of what the user wrote; a forward's original is
+    d.blocks.retain(|b| !matches!(b.kind, rte::model::Kind::Quoted { cite: true, .. }));
     let before = d.blocks.len();
     d.blocks.retain(|b| !matches!(&b.kind, rte::model::Kind::Image(i) if i.cid.is_some()));
     let dropped = d.blocks.len() != before;
