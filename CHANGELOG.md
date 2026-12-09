@@ -7,6 +7,10 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.9.0 — 2026-12-09
+
+Linux window shadow and a working message view, no double send when you send again, AI connections that merge across devices, and Settings that no longer lose unsaved changes.
+
 - Linux: the mail window has a soft shadow and rounded corners, drawn by mdmail itself (on Wayland, and under XWayland where the window manager supports it, as KDE's does). `MD_SHADOW=none` turns it off.
 - Linux: HTML messages show again instead of a dark box, and right-click in a message opens its menu (before it did nothing, and under XWayland a click into the message could close mdmail). Messages are now drawn without the graphics card; `MDMAIL_WEBKIT_GPU=1` brings back WebKit's own choice.
 - Sending again after mdmail could not confirm a send now first checks the server once more, a few seconds later, for the earlier send. If it went out after all, it counts as sent and no second copy goes; if the server cannot be checked, nothing is sent again.
