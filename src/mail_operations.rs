@@ -45,7 +45,7 @@ pub(crate) struct Operation {
     pub phase: Option<Phase>,
 }
 
-fn digest(value: impl AsRef<[u8]>) -> String { format!("{:x}", Sha256::digest(value)) }
+fn digest(value: impl AsRef<[u8]>) -> String { crate::hex_lower(Sha256::digest(value)) }
 
 fn draft_fields(o: &Outgoing) -> Value {
     let attachments = o.attachments.iter().map(|a| json!([a.blob_id, a.name, a.mime, a.size])).collect::<Vec<_>>();
@@ -135,7 +135,7 @@ impl Operation {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut random = [0u8; 16];
-                getrandom::getrandom(&mut random).map_err(|_| "Could not generate a mail operation ID.")?;
+                getrandom::fill(&mut random).map_err(|_| "Could not generate a mail operation ID.")?;
                 let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
                 op.message_id = format!("{token}@mdmail.invalid");
             }

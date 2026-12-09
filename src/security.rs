@@ -336,7 +336,7 @@ pub struct Totp { pub secret: Vec<u8>, pub uri: String }
 impl Totp {
     pub fn generate(label: &str, issuer: &str) -> Result<Totp, String> {
         let mut secret = vec![0u8; 20];
-        getrandom::getrandom(&mut secret).map_err(|_| "Could not get random numbers for the secret.".to_string())?;
+        getrandom::fill(&mut secret).map_err(|_| "Could not get random numbers for the secret.".to_string())?;
         let uri = Self::uri(&secret, label, issuer);
         Ok(Totp { secret, uri })
     }

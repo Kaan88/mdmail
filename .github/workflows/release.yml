@@ -27,7 +27,7 @@ jobs:
     # Fails in seconds, before any build, when the tag has no CHANGELOG.md entry.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Entry for the tag, and the release tools' tests
@@ -44,7 +44,7 @@ jobs:
     needs: changelog
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -105,7 +105,7 @@ jobs:
           Copy-Item target\release\mdmail.exe $d
           Set-Content -NoNewline -Encoding ascii "$d\install-kind" "zip"
           Compress-Archive -Path "$d\*" -DestinationPath "dist\mdmail-$v-windows-x86_64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist/*
@@ -114,7 +114,7 @@ jobs:
     needs: changelog
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -137,7 +137,7 @@ jobs:
           cargo deb --no-build --output dist/
       - name: AppImage
         run: bash packaging/linux/make-appimage.sh dist "${GITHUB_REF_NAME#v}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: dist/*
@@ -146,7 +146,7 @@ jobs:
     needs: changelog
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -161,7 +161,7 @@ jobs:
         run: cargo build --release -j 4
       - name: App bundle, ZIP and DMG
         run: bash packaging/macos/make-bundle.sh target/release/mdmail dist "${GITHUB_REF_NAME#v}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist/*
@@ -173,10 +173,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

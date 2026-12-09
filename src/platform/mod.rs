@@ -60,7 +60,7 @@ fn test_root() -> &'static PathBuf {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
         let mut nonce = [0; 8];
-        getrandom::getrandom(&mut nonce).expect("generate test directory suffix");
+        getrandom::fill(&mut nonce).expect("generate test directory suffix");
         let suffix = u64::from_ne_bytes(nonce);
         std::env::temp_dir().join(format!("mdmail-test-{}-{suffix:016x}", std::process::id()))
     })

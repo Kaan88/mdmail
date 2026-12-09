@@ -63,7 +63,7 @@ impl LoginId {
 
 pub fn new_id() -> String {
     let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).expect("random login id");
+    getrandom::fill(&mut bytes).expect("random login id");
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -122,7 +122,7 @@ impl Index {
 
     fn digest(&self) -> String {
         use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(self.data().to_string().as_bytes()))
+        crate::hex_lower(sha2::Sha256::digest(self.data().to_string().as_bytes()))
     }
 }
 
@@ -274,7 +274,7 @@ impl<'a> Store<'a> {
     fn binding(row: &LoginId) -> String {
         use sha2::Digest;
         let data = json!([row.key, row.server, row.principal(), row.user, row.kind]);
-        format!("{:x}", sha2::Sha256::digest(data.to_string().as_bytes()))
+        crate::hex_lower(sha2::Sha256::digest(data.to_string().as_bytes()))
     }
 
     fn blob(&self, key: &str, digest: &str) -> String { self.name(&format!("login-blobs/{key}/{digest}")) }
@@ -304,7 +304,7 @@ impl<'a> Store<'a> {
             let credential = payload.as_object_mut().unwrap().remove("credential").ok_or(Error::Write)?.to_string();
             if credential.len() > 2560 { return Err(Error::Write); }
             use sha2::Digest;
-            let digest = format!("{:x}", sha2::Sha256::digest(credential.as_bytes()));
+            let digest = crate::hex_lower(sha2::Sha256::digest(credential.as_bytes()));
             intent["blob"] = json!(digest);
             payload["blob"] = json!(digest);
             oversized = Some((digest, credential));
@@ -325,7 +325,7 @@ impl<'a> Store<'a> {
             use sha2::Digest;
             if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(Error::Read); }
             let text = self.raw(&self.blob(&row.key, digest))?.ok_or(Error::Read)?;
-            if format!("{:x}", sha2::Sha256::digest(text.as_bytes())) != digest { return Err(Error::Read); }
+            if crate::hex_lower(sha2::Sha256::digest(text.as_bytes())) != digest { return Err(Error::Read); }
             credential = serde_json::from_str(&text).map_err(|_| Error::Read)?;
         }
         if !credential.is_object() { return Err(Error::Read); }
@@ -693,7 +693,7 @@ pub fn profile_namespace(profile: &str, dir: &Path) -> std::io::Result<String> {
         .is_some_and(|text| text.lines().nth(2).is_some_and(valid_id));
     let id = if index_matches || rebuild { legacy } else {
         let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
+        getrandom::fill(&mut bytes).map_err(|error| std::io::Error::other(error.to_string()))?;
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     };
     crate::settings::write_text(&file, &id)?;
@@ -707,7 +707,7 @@ fn legacy_namespace(profile: &str, dir: &Path) -> String {
     #[cfg(windows)]
     let path = path.replace('/', "\\").to_lowercase();
     let digest = sha2::Sha256::digest(format!("{profile}\n{path}"));
-    format!("{digest:x}")
+    crate::hex_lower(digest)
 }
 
 

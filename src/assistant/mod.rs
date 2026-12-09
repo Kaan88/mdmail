@@ -90,7 +90,7 @@ pub(crate) fn block_on<F: std::future::Future>(f: F) -> Result<F::Output, Provid
 /// `"call_" + crypto.randomUUID().replace(/-/g, "").slice(0, 24)`.
 pub fn new_id() -> String {
     let mut b = [0u8; 16];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     // a version 4 UUID, as randomUUID makes (the version nibble falls inside the 24 characters)
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;

@@ -157,7 +157,7 @@ impl MailWeb {
             .as_raw();
         let pdf = file_kind == Some(true);
         let mut nonce = [0; 16];
-        getrandom::getrandom(&mut nonce).map_err(|e| e.to_string())?;
+        getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
         let nonce: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
         let shell = crate::mailview::gtk_shell_html(&nonce);
         let file: Option<FileResource> = file_kind.map(|_| Arc::new(Mutex::new(None)));

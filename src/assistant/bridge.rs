@@ -40,7 +40,7 @@ fn same_token(expected: &str, actual: &str) -> bool {
 impl Server {
     pub fn start(ctx: &Ctx, defs: &[ToolDef], step: mpsc::Sender<(ToolCall, Outcome)>) -> io::Result<Self> {
         let mut random = [0u8; TOKEN_LENGTH / 2];
-        getrandom::getrandom(&mut random).map_err(|_| io::Error::other("Could not create an MCP token."))?;
+        getrandom::fill(&mut random).map_err(|_| io::Error::other("Could not create an MCP token."))?;
         let token: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let expected = token.clone();
         let tools = defs.to_vec();

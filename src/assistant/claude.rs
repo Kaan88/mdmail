@@ -112,7 +112,7 @@ impl Scratch {
         builder.recursive(false);
         for _ in 0..4 {
             let mut random = [0u8; 16];
-            getrandom::getrandom(&mut random).map_err(|_| io::Error::other("Could not create a private temporary folder."))?;
+            getrandom::fill(&mut random).map_err(|_| io::Error::other("Could not create a private temporary folder."))?;
             let key: String = random.iter().map(|b| format!("{b:02x}")).collect();
             let path = temp.join(format!("{SCRATCH_PREFIX}{key}"));
             match builder.create(&path) {
@@ -350,8 +350,8 @@ fn sweep(temp: &Path, home: Option<&Path>) {
     let Ok(temp) = temp.canonicalize().map(ordinary_path) else { return };
     let Ok(_claim) = scratch_guard(&temp) else { return };
     use sha2::{Digest, Sha256};
-    let scope = Sha256::digest(temp.as_os_str().as_encoded_bytes());
-    let migration = sweep_root(&temp).join(format!("{LEGACY_PROJECT_SWEEP}-{scope:x}"));
+    let scope = crate::hex_lower(Sha256::digest(temp.as_os_str().as_encoded_bytes()));
+    let migration = sweep_root(&temp).join(format!("{LEGACY_PROJECT_SWEEP}-{scope}"));
     let migrate = !migration.exists();
     let mut deferred = false;
     let mut names = std::collections::HashSet::new();
@@ -492,8 +492,13 @@ fn lock_executable(path: &Path) -> io::Result<fs::File> {
 fn digest(file: &mut fs::File) -> io::Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    io::copy(file, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = io::Read::read(file, &mut buf)?;
+        if n == 0 { break; }
+        hash.update(&buf[..n]);
+    }
+    Ok(crate::hex_lower(hash.finalize()))
 }
 
 fn cached_digest(path: &Path, file: &mut fs::File) -> io::Result<String> {
@@ -563,8 +568,8 @@ impl Executable {
 
     fn marker(&self, root: &Path) -> PathBuf {
         use sha2::{Digest, Sha256};
-        let path = Sha256::digest(self.path.as_os_str().as_encoded_bytes());
-        root.join(format!("{path:x}-{}", self.digest))
+        let path = crate::hex_lower(Sha256::digest(self.path.as_os_str().as_encoded_bytes()));
+        root.join(format!("{path}-{}", self.digest))
     }
 }
 

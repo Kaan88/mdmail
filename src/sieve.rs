@@ -761,7 +761,7 @@ fn collapse_ws(s: &str) -> String {
 /// A Bulwark-shaped rule from the simple form.
 pub fn rule(name: &str, field: &str, cmp: &str, value: &str, action: &str, action_value: &str, stop: bool) -> Value {
     let mut b = [0u8; 6];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let (cmp, value) = if field == "attachment" { ("has_any", String::new()) } else if field == "all" { ("any", String::new()) } else { (cmp, value.to_string()) };
     let act = if action_value.trim().is_empty() { json!({"type": action}) } else { json!({"type": action, "value": action_value.trim()}) };

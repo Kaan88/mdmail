@@ -149,7 +149,7 @@ pub fn fields_of(c: &Value) -> Vec<Field> {
 
 fn rand_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 

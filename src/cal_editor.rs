@@ -615,13 +615,13 @@ static SPLIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn split_journals(c: &Client) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
-    let owner = Sha256::digest(c.key_for(&c.account_for(calendar::CAL)));
-    crate::account_data_dir().join("calendar-splits").join(c.login_key()).join(format!("{owner:x}"))
+    let owner = crate::hex_lower(Sha256::digest(c.key_for(&c.account_for(calendar::CAL))));
+    crate::account_data_dir().join("calendar-splits").join(c.login_key()).join(format!("{owner}"))
 }
 
 pub(crate) fn split_journal(c: &Client, id: &str) -> std::path::PathBuf {
     use sha2::{Digest, Sha256};
-    split_journals(c).join(format!("{:x}.json", Sha256::digest(id)))
+    split_journals(c).join(format!("{}.json", crate::hex_lower(Sha256::digest(id))))
 }
 
 pub(crate) fn split_schedule(event: &Value) -> Value {

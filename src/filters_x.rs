@@ -154,7 +154,7 @@ pub fn build_rule(base: &Value, id: Option<&str>, name: &str, any: bool, conds: 
     let mut r = if base.is_object() { base.clone() } else { json!({}) };
     let id = id.map(String::from).or_else(|| base["id"].as_str().map(String::from)).unwrap_or_else(|| {
         let mut b = [0u8; 6];
-        let _ = getrandom::getrandom(&mut b);
+        let _ = getrandom::fill(&mut b);
         format!("bw-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
     });
     r["id"] = json!(id);

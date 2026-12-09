@@ -1207,3 +1207,9 @@ mod draft_marks_tests {
         assert!(!h.contains("bb-") && h.contains("<p>a</p>") && h.contains("<p>b</p>"), "{h}");
     }
 }
+
+/// Lowercase hex of a digest (sha2 0.11 digests no longer implement `LowerHex`).
+pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    bytes.as_ref().iter().fold(String::new(), |mut s, b| { let _ = write!(s, "{b:02x}"); s })
+}

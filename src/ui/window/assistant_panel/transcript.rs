@@ -2,7 +2,7 @@
 use super::*;
 use mdshared_ui::gfx::Brush;
 use mdshared_ui::seltext::rich::{self, Flow, Piece, Scroller};
-use parley_panel::Layout;
+use parley::Layout;
 use std::{collections::BTreeMap, rc::Rc};
 
 pub(super) const TIMER: &str = "mdmail.assistant.rich";

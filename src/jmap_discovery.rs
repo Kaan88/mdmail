@@ -37,7 +37,7 @@ fn random_below(upper: u64) -> u64 {
     let limit = u64::MAX - u64::MAX % upper;
     loop {
         let mut bytes = [0; 8];
-        if getrandom::getrandom(&mut bytes).is_err() { return 0; }
+        if getrandom::fill(&mut bytes).is_err() { return 0; }
         let value = u64::from_ne_bytes(bytes);
         if value < limit { return value % upper; }
     }

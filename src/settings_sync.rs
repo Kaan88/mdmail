@@ -860,7 +860,7 @@ pub fn fetch(c: &Client) -> Result<Fetched, String> {
 
 fn new_gen() -> String {
     let mut b = [0u8; 4];
-    let _ = getrandom::getrandom(&mut b);
+    let _ = getrandom::fill(&mut b);
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
