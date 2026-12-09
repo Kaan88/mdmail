@@ -880,6 +880,7 @@ impl Snapshot {
                 ("search", "search-history.json", Shape::Search),
                 ("compose", "compose-style.json", Shape::Tree),
                 ("mail", "files.json", Shape::Set),
+                ("mail", crate::saved_searches::FILE, Shape::Set),
                 ("history", "chat.json", Shape::Set),
             ] {
                 if blocked(&prefs, section) {

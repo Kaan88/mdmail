@@ -59,6 +59,10 @@ pub(super) enum PopItem {
     Sugg(usize),
     /// The cross on a recent search.
     Remove(usize),
+    /// A saved search, by its place in `SearchUi::saved`; its pencil and its cross.
+    Saved(usize),
+    SavedEdit(usize),
+    SavedDelete(usize),
     Advanced,
 }
 
@@ -74,7 +78,7 @@ pub(super) struct PopGeo {
 /// The Filters panel's size: its padding, the title line, two text fields, the Date and Read row,
 /// two choices and the buttons (all as `draw_filters` steps through them).
 const PANEL_W: f32 = 360.0;
-const PANEL_H: f32 = 1.0 + 16.0 + (20.0 + 12.0) + 2.0 * 60.0 + 60.0 + 2.0 * 42.0 + 28.0 + 16.0 + 1.0;
+const PANEL_H: f32 = 1.0 + 16.0 + (20.0 + 12.0) + 3.0 * 60.0 + 60.0 + 2.0 * 42.0 + 28.0 + 16.0 + 1.0;
 
 /// Where the Filters panel's top left goes: just under `btn`, its right edge level with the
 /// button's, kept inside the `win` window (flipped above the button when it does not fit below).
@@ -89,7 +93,7 @@ fn filters_panel_origin(btn: Rect, win: (f32, f32), size: (f32, f32)) -> (f32, f
 
 /// A part of the Filters panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum PHit { From, Words, Date, Read(u8), Attach, Starred, Clear, Cancel, Search }
+pub(super) enum PHit { From, Words, Name, Date, Read(u8), Attach, Starred, Clear, Cancel, Save, Search }
 
 /// The Filters panel's state.
 pub(super) struct Panel {
@@ -97,7 +101,11 @@ pub(super) struct Panel {
     from_in: FieldInput,
     words: FramedField,
     words_in: FieldInput,
-    /// 0 From, 1 Has the words.
+    /// The name a search is saved under, and the saved search the panel edits (its id).
+    name: FramedField,
+    name_in: FieldInput,
+    editing: Option<String>,
+    /// 0 From, 1 Has the words, 2 Name.
     focus: Option<u8>,
     /// 0 any time (or `custom`), 1 past week, 2 past month, 3 past year.
     date: u8,
@@ -127,6 +135,8 @@ pub(super) struct SearchUi {
     /// The row under the pointer: lit, but never the Enter target (only the arrow keys make one).
     hover: Option<PopItem>,
     rows: Vec<Suggestion>,
+    /// The saved searches the dropdown lists (all when the box is empty, else those matching).
+    saved: Vec<crate::saved_searches::Saved>,
     rows_for: Option<String>,
     pub geo: Option<PopGeo>,
     /// A press landed on the dropdown: its release is the dropdown's too.
@@ -148,14 +158,14 @@ impl SearchUi {
     }
 
     pub fn panel_menu_open(&self) -> bool {
-        self.panel.as_ref().is_some_and(|p| p.from_in.menu_open() || p.words_in.menu_open())
+        self.panel.as_ref().is_some_and(|p| p.from_in.menu_open() || p.words_in.menu_open() || p.name_in.menu_open())
     }
 
     pub(super) fn edit_menu_rects(&self) -> impl Iterator<Item = Rect> + '_ {
-        self.panel.iter().flat_map(|p| [p.from_in.edit_menu_bounds(), p.words_in.edit_menu_bounds()].into_iter().flatten())
+        self.panel.iter().flat_map(|p| [p.from_in.edit_menu_bounds(), p.words_in.edit_menu_bounds(), p.name_in.edit_menu_bounds()].into_iter().flatten())
     }
     /// Sources changed under the rows (a recent search removed).
-    fn stale(&mut self) { self.rows_for = None; }
+    pub(super) fn stale(&mut self) { self.rows_for = None; }
 }
 
 fn quoted(v: &str) -> String { if v.contains(char::is_whitespace) { format!("\"{v}\"") } else { v.to_string() } }
@@ -320,11 +330,20 @@ impl Panel {
         words.field_mut().set_text(&init.words);
         Panel {
             from, from_in: crate::ui::textin::input("mdmail.field.filters-from"), words, words_in: crate::ui::textin::input("mdmail.field.filters-words"), focus: Some(1),
+            name: FramedField::new().with_undo().with_placeholder("Name it to save this search"), name_in: crate::ui::textin::input("mdmail.field.filters-name"), editing: None,
             date: 0, custom_after: p.mail.after.clone(),
             read: match p.mail.unread { Some(true) => 1, Some(false) => 2, None => 0 },
             attach: p.mail.has_attachment == Some(true), starred: p.mail.starred == Some(true),
             raw: raw.to_string(), init, rect: Rect::default(), geo: Vec::new(), hover: None, ring: false, press: Default::default(),
         }
+    }
+
+    /// The panel for editing the saved search `id`: its search fills the controls, its name the name field.
+    fn saved(raw: &str, id: &str, name: &str) -> Panel {
+        let mut p = Panel::new(raw);
+        p.name.field_mut().set_text(name);
+        p.editing = Some(id.to_string());
+        p
     }
 
     fn date_label(&self) -> String {
@@ -361,7 +380,11 @@ impl Panel {
     }
 
     fn focused_field(&mut self) -> Option<(&mut FramedField, &mut FieldInput, Rect)> {
-        let (hit, f, i) = match self.focus? { 0 => (PHit::From, &mut self.from, &mut self.from_in), _ => (PHit::Words, &mut self.words, &mut self.words_in) };
+        let (hit, f, i) = match self.focus? {
+            0 => (PHit::From, &mut self.from, &mut self.from_in),
+            1 => (PHit::Words, &mut self.words, &mut self.words_in),
+            _ => (PHit::Name, &mut self.name, &mut self.name_in),
+        };
         let r = self.geo.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r)?;
         Some((f, i, r))
     }
@@ -394,6 +417,7 @@ impl Shell {
         let mut cands = crate::contacts::people();
         cands.extend(mail::senders());
         self.sx.rows = search_ui::suggestions(&self.rec_account(), &text, &cands);
+        self.sx.saved = crate::saved_searches::matching(&crate::saved_searches::load(&self.rec_account()), &text);
         self.sx.rows_for = Some(text);
     }
 
@@ -433,6 +457,16 @@ impl Shell {
         let mut lay: Vec<Layout> = Vec::new();
         let mut nav: Vec<PopItem> = Vec::new();
         lay.push(Layout::Sep(y)); y += SEP;
+        if !self.sx.saved.is_empty() {
+            lay.push(Layout::Head("Saved searches", y)); y += HEAD;
+            for i in 0..self.sx.saved.len() {
+                let r = Rect::new(ix + PAD, y, iw - 2.0 * PAD, ROW);
+                let x_r = Some(Rect::new(r.right() - 36.0, r.y, 36.0, ROW));
+                lay.push(Layout::Row(RowAt { item: PopItem::Saved(i), r, x_r }));
+                nav.push(PopItem::Saved(i));
+                y += ROW;
+            }
+        }
         for (title, group) in [("People", &people), ("Recent searches", &recent)] {
             if group.is_empty() { continue; }
             lay.push(Layout::Head(title, y)); y += HEAD;
@@ -486,6 +520,14 @@ impl Shell {
                                 p.text(Face::Ui, m.text, tx, cy, q, pal.text, r.right() - tx - 40.0);
                             }
                         },
+                        PopItem::Saved(i) => {
+                            let s = &self.sx.saved[i];
+                            p.icon(icons::SEARCH, 16.0, lead.cx(), lead.cy(), pal.muted);
+                            // the cross and the pencil sit at the right end
+                            let room = r.right() - tx - 36.0 - 32.0 - 12.0;
+                            let used = p.text(Face::Semibold, m.text, tx, cy, &s.name, pal.text, room * 0.6);
+                            p.text(Face::Ui, m.text_small, tx + used + 8.0, cy, &s.query, pal.faint, (room - used - 8.0).max(0.0));
+                        }
                         _ => {
                             p.icon(icons::SLIDERS, 16.0, lead.cx(), lead.cy(), pal.muted);
                             p.text(Face::Ui, m.text, tx, cy, "Search filters\u{2026}", pal.text, 300.0);
@@ -495,7 +537,17 @@ impl Shell {
                     if let Some(xr) = row.x_r {
                         let lit = xr.contains(self.pointer.0, self.pointer.1);
                         p.icon(icons::CROSS, 10.0, xr.right() - 18.0, xr.cy(), if lit { pal.text } else { pal.faint });
-                        if let PopItem::Sugg(i) = row.item { items.push((PopItem::Remove(i), xr)); }
+                        match row.item {
+                            PopItem::Sugg(i) => items.push((PopItem::Remove(i), xr)),
+                            PopItem::Saved(i) => {
+                                items.push((PopItem::SavedDelete(i), xr));
+                                let er = Rect::new(xr.x - 32.0, xr.y, 32.0, xr.h);
+                                let lit = er.contains(self.pointer.0, self.pointer.1);
+                                p.icon(icons::EDIT, 14.0, er.cx(), er.cy(), if lit { pal.text } else { pal.faint });
+                                items.push((PopItem::SavedEdit(i), er));
+                            }
+                            _ => {}
+                        }
                     }
                     if !hint.is_empty() { p.text_right(Face::Ui, m.text_small, r.right() - 12.0, cy, &hint, pal.faint); }
                     // (the cross goes first in `items` so it wins the hit test over its row)
@@ -504,7 +556,7 @@ impl Shell {
             }
         }
         // crosses before rows: the hit test takes the first match
-        items.sort_by_key(|(i, _)| match i { PopItem::Remove(_) => 0, PopItem::Chip(_) => 1, _ => 2 });
+        items.sort_by_key(|(i, _)| match i { PopItem::Remove(_) | PopItem::SavedDelete(_) | PopItem::SavedEdit(_) => 0, PopItem::Chip(_) => 1, _ => 2 });
         self.sx.geo = Some(PopGeo { rect, items, nav });
     }
 
@@ -536,7 +588,7 @@ impl Shell {
             }
             Event::PointerMove { x, y } => {
                 if !geo.rect.contains(*x, *y) { return false; }
-                self.sx.hover = geo.items.iter().find(|(_, r)| r.contains(*x, *y)).map(|(it, _)| *it).filter(|it| !matches!(it, PopItem::Remove(_) | PopItem::Chip(_)));
+                self.sx.hover = geo.items.iter().find(|(_, r)| r.contains(*x, *y)).map(|(it, _)| *it).filter(|it| !matches!(it, PopItem::Remove(_) | PopItem::Chip(_) | PopItem::SavedDelete(_) | PopItem::SavedEdit(_)));
                 cx.set_cursor(Cursor::Default);
                 self.drop_hover(cx);
                 cx.request_redraw_all();
@@ -544,12 +596,12 @@ impl Shell {
             }
             // a row is chosen on release over the one the press was on
             Event::Press { x, y, button: Button::Left, .. } if geo.rect.contains(*x, *y) => {
-                self.sx.press.event_with(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it), |it| matches!(it, PopItem::Remove(_)));
+                self.sx.press.event_with(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it), |it| matches!(it, PopItem::Remove(_) | PopItem::SavedDelete(_) | PopItem::SavedEdit(_)));
                 cx.request_redraw_all();
                 true
             }
             Event::Release { .. } | Event::PressLost { .. } | Event::Focus(false) if self.sx.press.armed().is_some() => {
-                if let Some(Pressed::Fire(it)) = self.sx.press.event_with(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it), |it| matches!(it, PopItem::Remove(_))) { self.pop_pick(cx, it); }
+                if let Some(Pressed::Fire(it)) = self.sx.press.event_with(event, |x, y| geo.items.iter().find(|(_, r)| r.contains(x, y)).map(|(it, _)| *it), |it| matches!(it, PopItem::Remove(_) | PopItem::SavedDelete(_) | PopItem::SavedEdit(_))) { self.pop_pick(cx, it); }
                 cx.request_redraw_all();
                 true
             }
@@ -584,6 +636,26 @@ impl Shell {
                     self.sx.rows.remove(i);
                     self.sx.stale();
                 }
+            }
+            PopItem::Saved(i) => {
+                let Some(s) = self.sx.saved.get(i).cloned() else { return };
+                self.search.field_mut().set_text(&s.query);
+                self.sx.closed = true;
+                self.sx.active = -1;
+                self.run_search(cx, true);
+            }
+            PopItem::SavedEdit(i) => {
+                let Some(s) = self.sx.saved.get(i).cloned() else { return };
+                self.sx.panel = Some(Panel::saved(&s.query, &s.id, &s.name));
+                self.sx.closed = true;
+                self.sx.geo = None;
+                self.focus.blur();
+            }
+            PopItem::SavedDelete(i) => {
+                let Some(s) = self.sx.saved.get(i).cloned() else { return };
+                self.sx.closed = true;
+                self.sx.geo = None;
+                self.ask_open(super::folder_menu::Ask::SavedSearchDelete { login: self.rec_account(), id: s.id, name: s.name });
             }
             PopItem::Advanced => self.open_filters(cx),
         }
@@ -626,9 +698,31 @@ impl Shell {
             PHit::Clear => panel.clear(),
             PHit::Cancel => { self.sx.panel = None; }
             PHit::Search => { self.apply_filters(cx); }
-            PHit::From | PHit::Words => {}
+            PHit::Save => { self.save_panel_search(cx); return; }
+            PHit::From | PHit::Words | PHit::Name => {}
         }
         cx.request_redraw_all();
+    }
+
+    /// The panel's Save search (or Update saved search): its search text under the name, then it runs.
+    fn save_panel_search(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(panel) = self.sx.panel.as_ref() else { return };
+        let now = if self.demo { self.demo_now } else { chrono::Utc::now().timestamp() };
+        let (query, name, editing) = (panel.query(now), panel.name.text().to_string(), panel.editing.clone());
+        if self.demo { self.status = "Saved searches are not kept in the demo.".as_info(); return cx.request_redraw_all(); }
+        let login = self.rec_account();
+        let done = match &editing {
+            Some(id) => crate::saved_searches::update(&login, id, &name, &query),
+            None => crate::saved_searches::add(&login, &name, &query),
+        };
+        match done {
+            Ok(()) => {
+                self.status = if editing.is_some() { "Saved search updated" } else { "Search saved" }.into();
+                self.sx.stale();
+                self.apply_filters(cx);
+            }
+            Err(e) => { self.status = e.as_warning(); cx.request_redraw_all(); }
+        }
     }
 
     fn panel_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
@@ -653,8 +747,8 @@ impl Shell {
                 }
                 let hit = panel.at(*x, *y);
                 if *button != Button::Left {
-                    if matches!(hit, Some(PHit::From | PHit::Words)) {
-                        let which = if hit == Some(PHit::From) { 0 } else { 1 };
+                    if matches!(hit, Some(PHit::From | PHit::Words | PHit::Name)) {
+                        let which = match hit { Some(PHit::From) => 0, Some(PHit::Words) => 1, _ => 2 };
                         panel.focus = Some(which);
                         if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
                     }
@@ -662,8 +756,8 @@ impl Shell {
                 }
                 let _ = clicks;
                 match hit {
-                    Some(h @ (PHit::From | PHit::Words)) => {
-                        panel.focus = Some(if h == PHit::From { 0 } else { 1 });
+                    Some(h @ (PHit::From | PHit::Words | PHit::Name)) => {
+                        panel.focus = Some(match h { PHit::From => 0, PHit::Words => 1, _ => 2 });
                         panel.ring = false;
                         if let Some((f, i, r)) = panel.focused_field() { f.on_event_pass(cx, i, r, true, event); }
                     }
@@ -702,7 +796,7 @@ impl Shell {
                     Some(KeyName::Escape) => { if !panel.press.cancel() { self.sx.panel = None; } }
                     Some(KeyName::Enter) if !k.repeat => return { self.apply_filters(cx); true },
                     Some(KeyName::Tab) => {
-                        let order = [None, Some(0u8), Some(1u8)];
+                        let order = [None, Some(0u8), Some(1u8), Some(2u8)];
                         let at = order.iter().position(|o| *o == panel.focus).unwrap_or(0);
                         let n = if k.mods.shift { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() };
                         panel.focus = order[n];
@@ -786,11 +880,23 @@ impl Shell {
             checkbox::draw(p, &pal, r, label, if on { checkbox::State::Checked } else { checkbox::State::Unchecked }, look);
             cy += 30.0 + 12.0;
         }
-        // Cancel and Search
+        // the name a search is saved under
+        p.text(Face::Ui, m.text_small, ix, cy + 8.0, "Save as", pal.muted, iw);
+        let nr = Rect::new(ix, cy + 20.0, iw, 28.0);
+        geo.push((PHit::Name, nr));
+        let look = FieldLook { focused: fp.0 == Some(2), ..FieldLook::default() };
+        super::super::fieldstyle::draw_blinking(p, &pal, nr, &mut panel.name, look, fp.1);
+        cy += 48.0 + 12.0;
+        // Save search, Cancel and Search
+        let save_label = if panel.editing.is_some() { "Update saved search" } else { "Save search" };
+        let vw = button::width(p, save_label, button::Kind::Secondary);
         let sw = button::width(p, "Search", button::Kind::Primary);
         let cw = button::width(p, "Cancel", button::Kind::Secondary);
         let search = Rect::new(ix + iw - sw, cy, sw, 28.0);
         let cancel = Rect::new(search.x - 8.0 - cw, cy, cw, tk::BTN_H_SMALL);
+        let save = Rect::new(ix, cy, vw, tk::BTN_H_SMALL);
+        geo.push((PHit::Save, save));
+        button::draw(p, &pal, save, save_label, button::Kind::Secondary, button::Look { hovered: save.contains(px, py), pressed: save.contains(px, py) && panel.press.is(&PHit::Save), ..Default::default() });
         geo.push((PHit::Search, search));
         geo.push((PHit::Cancel, cancel));
         button::draw(p, &pal, cancel, "Cancel", button::Kind::Secondary, button::Look { hovered: cancel.contains(px, py), pressed: cancel.contains(px, py) && panel.press.is(&PHit::Cancel), ..Default::default() });
@@ -800,16 +906,17 @@ impl Shell {
         let full = Rect::new(0.0, 0.0, w, h);
         panel.from_in.draw_menu(p, &pal, full);
         panel.words_in.draw_menu(p, &pal, full);
+        panel.name_in.draw_menu(p, &pal, full);
     }
 
     /// The panel's fields' timers (caret blink, double click).
     pub(super) fn panel_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
         let Some(panel) = self.sx.panel.as_mut() else { return false };
         let mut taken = false;
-        for which in [0u8, 1u8] {
-            let hit = if which == 0 { PHit::From } else { PHit::Words };
+        for which in [0u8, 1u8, 2u8] {
+            let hit = match which { 0 => PHit::From, 1 => PHit::Words, _ => PHit::Name };
             let Some(r) = panel.geo.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r) else { continue };
-            let (f, i) = if which == 0 { (&mut panel.from, &mut panel.from_in) } else { (&mut panel.words, &mut panel.words_in) };
+            let (f, i) = match which { 0 => (&mut panel.from, &mut panel.from_in), 1 => (&mut panel.words, &mut panel.words_in), _ => (&mut panel.name, &mut panel.name_in) };
             if f.on_timer(cx, i, r, name).taken() { taken = true; }
         }
         taken
