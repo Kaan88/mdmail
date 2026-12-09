@@ -362,9 +362,10 @@ pub enum FormEntry {
     Nothing,
 }
 
-/// Persist a successful password sign-in when Remember is selected and it works without a code.
-pub fn form_sign_in_entry(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> FormEntry {
-    if !remember || !totp.trim().is_empty() || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
+/// Persist a successful password sign-in when Remember is selected and the password works on its
+/// own (not one with a code stuck to its end).
+pub fn form_sign_in_entry(server: &str, user: &str, pass: &str, remember: bool) -> FormEntry {
+    if !remember || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
     FormEntry::Remember(json!({"kind": "password", "server": server, "user": user, "pass": pass}))
 }
 
@@ -1199,12 +1200,11 @@ mod tests {
     fn a_form_password_is_only_stored_when_remembered_and_reusable() {
         let base = "https://mail.example.test";
         let user = "ann@example.test";
-        assert_eq!(form_sign_in_entry(base, user, "pw", "", true),
+        assert_eq!(form_sign_in_entry(base, user, "pw", true),
             FormEntry::Remember(json!({"kind": "password", "server": base, "user": user, "pass": "pw"})));
-        assert_eq!(form_sign_in_entry(base, user, "pw", "", false), FormEntry::Nothing);
-        assert_eq!(form_sign_in_entry(base, user, "pw", "123456", true), FormEntry::Nothing);
+        assert_eq!(form_sign_in_entry(base, user, "pw", false), FormEntry::Nothing);
         for p in ["pw$123456", "pw$1234567", "pw$12345678"] {
-            assert_eq!(form_sign_in_entry(base, user, p, "", true), FormEntry::Nothing);
+            assert_eq!(form_sign_in_entry(base, user, p, true), FormEntry::Nothing);
         }
     }
 
