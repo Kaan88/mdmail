@@ -955,6 +955,15 @@ pub fn load(c: &Client, cache: &Shared) -> Result<(), String> {
     load_page(c, cache).map_err(|e| explain(e, c.tokens().as_ref()))
 }
 
+/// Keeps what the server said about other mail apps (`None`: nothing) and marks it read, unless
+/// the page was reset since the load began.
+fn store_mail_apps(cache: &Shared, epoch: u64, apps: Option<crate::mail_apps::MailApps>) {
+    let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if g.sec.epoch != epoch { return; }
+    g.sec.mail_apps = apps;
+    g.sec.mail_apps_read = true;
+}
+
 fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     let cap = management_capability(&c.session, &c.account);
     let password_session = c.tokens().is_none();
@@ -970,12 +979,19 @@ fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
         g.sec.owner = key;
         g.sec.epoch
     };
-    let Some(cap) = cap else { return Ok(()) };
+    let Some(cap) = cap else {
+        store_mail_apps(cache, epoch, None);
+        return Ok(());
+    };
     let u = using(cap);
     // the server's names for other mail apps: a courtesy, never an error of the page
     let address = if c.username.contains('@') { c.username.clone() } else {
         c.identities().ok().and_then(|l| l.iter().find_map(|i| i["email"].as_str().map(String::from))).unwrap_or_default() };
-    let mail_apps = crate::mail_apps::fetch(&c.base, &address);
+    // read beside the security data, never in front of it: a slow endpoint delays nothing, and
+    // the panel's line stops saying "Reading" whatever happens to the rest of the load
+    let base = c.base.clone();
+    let shared = cache.clone();
+    std::thread::spawn(move || store_mail_apps(&shared, epoch, crate::mail_apps::fetch(&base, &address)));
     let r = c.request_using(&u, auth_info_calls(&c.account))?;
     let info = parse_auth_info(&r)?;
     let mut apps = vec![];
@@ -999,8 +1015,6 @@ fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     })();
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if g.sec.epoch != epoch { return Ok(()); }
-    g.sec.mail_apps = mail_apps;
-    g.sec.mail_apps_read = true;
     g.sec.otp_enabled = info.otp_enabled;
     g.sec.app_passwords = apps;
     g.sec.api_keys = keys;
@@ -1364,6 +1378,19 @@ mod tests {
         assert!(qr_modules(&"x".repeat(8000)).is_none());
         st.totp = None;
         assert!(!rows(&st).unwrap().iter().any(|x| x.key == QR_KEY));
+    }
+
+    #[test]
+    fn the_mail_apps_line_stops_reading_whatever_happens_to_the_rest_of_the_load() {
+        let cache: Shared = Default::default();
+        let epoch = cache.lock().unwrap().sec.epoch;
+        assert!(!cache.lock().unwrap().sec.mail_apps_read);
+        store_mail_apps(&cache, epoch, None);
+        assert!(cache.lock().unwrap().sec.mail_apps_read);
+        // a load that began before a reset does not write into the new page
+        cache.lock().unwrap().sec.reset();
+        store_mail_apps(&cache, epoch, None);
+        assert!(!cache.lock().unwrap().sec.mail_apps_read);
     }
 
     #[test]

@@ -102,7 +102,7 @@ pub fn config_url(base: &str, address: &str) -> String {
 pub fn fetch(base: &str, address: &str) -> Option<MailApps> {
     if !address.contains('@') { return None; }
     let http = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10)).build().ok()?;
+        .timeout(std::time::Duration::from_secs(4)).build().ok()?;
     let resp = crate::redirect::send(&config_url(base, address), true, |url| http.get(url)).ok()?;
     if !resp.status().is_success() { return None; }
     parse(&resp.text().ok()?, address)
