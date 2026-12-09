@@ -305,7 +305,9 @@ pub struct Composer {
     pub(crate) writing_enabled: bool,
     writing_base: Option<StepId>,
     writing_edits: Vec<RichSnapshot>,
-    /// A formatted template went into the text area's document: the draft goes out as HTML.
+    /// A formatted template went into the text area's document: the draft goes out as HTML (unless
+    /// "Plain text only" is on). Not derived from the document: with the rich editor off, a
+    /// document's own formatting (a signature's, say) is sent as text, the flag-off contract.
     template_html: bool,
     body_doc_step: Option<StepId>,
     body_step_before: Option<RichSnapshot>,
@@ -1198,9 +1200,9 @@ impl Composer {
                     && !self.template_html
             }
         } else {
-            let required = self.template_html || inline_images || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
+            let required = inline_images || crate::rte::with(|e| compose::draft_has_retained_inline(&e.doc));
             !required && (crate::settings::bool_pref("plainTextMode", false)
-                || (self.quote.is_none() && !self.authored_formatting()))
+                || (self.quote.is_none() && !self.authored_formatting() && !self.template_html))
         };
         Fields {
             to: self.recip[0].clone(),
@@ -3387,6 +3389,11 @@ mod tests {
                 let out = compose::outgoing(&form);
                 assert!(out.html.as_deref().is_some_and(|h| h.contains("<strong>Ann</strong>")), "{rich} {:?}", out.html);
             }
+            // "Plain text only" wins, in both branches
+            crate::settings::set_pref("plainTextMode", json!(true));
+            let form = c.form();
+            assert!(form.plain && compose::outgoing(&form).html.is_none(), "{rich}");
+            crate::settings::set_pref("plainTextMode", json!(false));
         }
     }
 

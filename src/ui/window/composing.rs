@@ -161,6 +161,8 @@ pub struct CompState {
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
     pub rcpt: Option<Rc<Sources>>,
     template_request: u64,
+    /// Template images being uploaded (their cids), so a retry does not start a second upload.
+    template_uploads: Vec<String>,
     /// The identities were asked for with this reply; kept until they arrive (a send before
     /// then asks again instead of letting the server pick the sender).
     pub ids_pending: Option<compose::ReplyFrom>,
@@ -1420,25 +1422,37 @@ impl Shell {
         }
     }
 
-    /// The images a template brought in are uploaded so they go out as inline parts (Bulwark
-    /// embedTemplateImages); the send waits for them, and one that fails is taken out again.
-    fn upload_template_images(&mut self, cx: &mut Cx<'_, Msg>) {
-        let pending = crate::rte::pending_inline_images();
+    /// The images a template brought in are uploaded (into the draft's account) so they go out as
+    /// inline parts (Bulwark embedTemplateImages); the send waits for them. A result for a
+    /// composer that is no longer the open one is dropped: the image stays pending and is
+    /// uploaded again when that draft comes back (`resume`) or on the next send. One that fails
+    /// is taken out of the draft, with a note.
+    pub(super) fn upload_template_images(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(gen) = self.composer.as_ref().map(|k| k.gen) else { return };
+        let pending: Vec<_> = crate::rte::pending_inline_images().into_iter()
+            .filter(|(cid, ..)| !self.comp.template_uploads.contains(cid)).collect();
         if pending.is_empty() { return; }
         match &self.session {
-            Session::Live { client, .. } => {
+            Session::Live { client } => {
+                let (c, account) = (client.clone(), compose::draft_account());
                 for (cid, bytes, mime) in pending {
-                    let c = client.clone();
-                    let guard = client.clone();
+                    self.comp.template_uploads.push(cid.clone());
+                    let (c, guard) = (c.in_account(account.as_deref()), client.clone());
                     std::thread::spawn(move || {
                         let result = c.upload(bytes, &mime).map(|(blob, _)| blob);
                         post::hop(move |sh, cx| {
+                            sh.comp.template_uploads.retain(|id| *id != cid);
                             if !sh.is_live(&guard) { return; }
+                            if sh.composer.as_ref().map(|k| k.gen) != Some(gen) { return; }
                             match result {
                                 Ok(blob) => crate::rte::set_image_blob(&cid, &blob),
                                 Err(error) => {
                                     crate::rte::remove_inline_image(&cid);
-                                    if let Some(k) = sh.composer.as_mut() { k.note = format!("A template image could not be uploaded and was left out: {error}"); k.note_error = true; }
+                                    if let Some(k) = sh.composer.as_mut() {
+                                        k.reload_body();
+                                        k.note = format!("A template image could not be uploaded and was left out: {error}");
+                                        k.note_error = true;
+                                    }
                                 }
                             }
                             if let Some(k) = sh.composer.as_mut() { k.body_dirty = true; }
@@ -1447,7 +1461,8 @@ impl Shell {
                     });
                 }
             }
-            _ => for (cid, ..) in pending { crate::rte::set_image_blob(&cid, "demo-blob"); },
+            Session::Demo { .. } => for (cid, ..) in pending { crate::rte::set_image_blob(&cid, "demo-blob"); },
+            _ => {}
         }
         cx.request_redraw_all();
     }
@@ -1840,6 +1855,7 @@ impl Shell {
             return cx.request_redraw_all();
         }
         if self.compose_offline() { return cx.request_redraw_all(); }
+        self.upload_template_images(cx);
         // the answered message's attachments are still being carried in from its own account
         if self.carrying_now() {
             if let Some(k) = self.composer.as_mut() { k.note = CARRYING.into(); k.note_error = true; }
