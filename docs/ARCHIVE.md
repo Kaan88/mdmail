@@ -24,6 +24,9 @@ Parity rows: `G-014-C`, `G-043-C`. Restore with `git revert 79c01f3` and reconci
 
 ### D. Meeting invitations
 
+**Restored 2026-12-09** (owner yes; branch `wave2/invitations`). The JMAP transport no longer forces `sendSchedulingMessages: false`; Stalwart v1.2.4 defaults it to false, so only the invitation, RSVP and guest paths send scheduling mail. The `calendarInvitationParsingEnabled` switch is back in Settings > Calendar. Phishing parts of the old reader code (group I) stayed out.
+
+
 Remove the reader’s invitation actions, editor guest controls, RSVP and scheduling mail. Drop `src/invite.rs`. CalendarEvent writes suppress scheduling mail at the JMAP transport. Edits to imported or existing events preserve participants.
 
 Parity rows: `G-001`, `G-002`, `G-098`, `G-099-D`, `S-calendarInvitationParsingEnabled`, `S-keyless-050`. Restore with `git revert 9246149` and reconcile later edits in the affected files.

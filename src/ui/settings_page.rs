@@ -317,7 +317,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "composing" => "Writing, replying and sending.",
         "rules" => "The automatic reply while you are away, and the filters the server runs on new mail.",
         "folders" => "Organise mail with folders and tags.",
-        "calendar" => "Views, working days, calendars and tasks.",
+        "calendar" => "Views, working days, invitations, calendars and tasks.",
         "contacts" => "The contact list, import and export, and your address books.",
         "files" => "How files show, and how messages saved as files are named.",
         "ai" => "When you ask, the assistant sends your request and relevant mail data to the selected service.",

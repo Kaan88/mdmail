@@ -694,6 +694,7 @@ impl Shell {
                     post::hop(move |sh, _| {
                         if !sh.is_live(&c) { return; }
                         let src = Rc::new(src);
+                        sh.cal_sources_arrived(&src);
                         sh.comp.rcpt = Some(src);
                     });
                 });

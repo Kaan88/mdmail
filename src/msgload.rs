@@ -23,7 +23,7 @@ const PREFETCH_INLINE_MAX: u64 = 4_000_000;
 
 /// The reader's settings, read afresh by each stage that needs them: when a message is opened
 /// (what shapes the fetch: threading, the read delay), when its body arrives (the page), and
-/// when the page is ready (the banners: read receipts). Nothing is carried from one
+/// when the page is ready (the banners: read receipts, invitations). Nothing is carried from one
 /// stage to the next, so a setting changed while a message loads — "never send read receipts"
 /// during a slow fetch — is honoured by the stage that follows. Still one snapshot per stage,
 /// never one per field.
@@ -66,7 +66,7 @@ pub fn opening_step(empty: bool, loading: bool) -> Opening {
     else { Opening { clear: false, header: false, fade: true } }
 }
 
-/// The settings the ready stage decides the banners from (read receipts): read when
+/// The settings the ready stage decides the banners from (read receipts, invitations): read when
 /// the page is ready, not when the message was opened, so a setting changed during a slow fetch
 /// counts. It takes the handle, so no snapshot taken at the open can be passed here instead.
 pub(crate) fn ready_prefs(p: &Prefs) -> settings::Snapshot { p.now() }
@@ -461,7 +461,8 @@ mod tests {
         // the page takes its own read when the body arrives
         assert_eq!(settings::get_str(&p.now(), "readReceiptResponse", "ask"), "never");
         assert_eq!(reads(), 2);
-        // and the banners theirs when the page is ready (reader::loaded's readReceiptResponse): a copy carried from the open would still say
+        // and the banners theirs when the page is ready (reader::loaded's readReceiptResponse and
+        // calendarInvitationParsingEnabled): a copy carried from the open would still say
         // "always" and send the receipt
         assert_eq!(settings::get_str(&ready_prefs(&p), "readReceiptResponse", "ask"), "never");
         assert_eq!(reads(), 3, "no snapshot is kept between stages");

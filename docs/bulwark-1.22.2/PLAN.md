@@ -65,7 +65,7 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
    user's rules on save (`src/sieve.rs:10`). Keep it where it is.
 3. **Guest list with no way to answer (F73).** The Accept, Maybe and Decline buttons are never
    drawn; the guest list says "waiting" with no way to answer and no explanation. Explain it now
-   (or hide the "waiting" wording); answering invitations is wave 2.
+   (or hide the "waiting" wording); answering invitations is wave 2. Done 2026-12-09: the buttons are drawn (group D restored).
 4. **Admin**:
    - the Accounts Quota column is always empty (`src/admin.rs:215` reads `quota`; v1.2.4 has
      `quotas.maxDiskQuota`);
@@ -87,7 +87,7 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 | --- | --- | --- |
 | Rich composer on by default (now behind `MDMAIL_RICH_COMPOSE=1`, `src/compose.rs:917`) | L | ROADMAP #1 |
 | Sender check shown: forged/unverified From warning and an SPF/DKIM/DMARC details panel (verdict already in `auth.rs`, `trust.rs`) | M | audit-mail |
-| Answer invitations you receive: restore archived group D (owner: yes, 2026-12-09) | M | audit-other, ARCHIVE.md |
+| Answer invitations you receive: restore archived group D (owner: yes, 2026-12-09). Done 2026-12-09 (wave2/invitations): reader banner, Accept/Maybe/Decline in the calendar, guests in the editor (F73 fixed) | M | audit-other, ARCHIVE.md |
 | Templates, with 1.22.2's "Save as template": restore archived group P (owner: yes, 2026-12-09) | M | audit-mail, ARCHIVE.md |
 | Two-step sign-in setup QR code (`src/security.rs:500-503` shows only the secret) | S | audit-other |
 | Saved searches (1.22.2) | M | audit-mail |

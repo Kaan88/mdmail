@@ -137,6 +137,8 @@ enum Op {
     NewTask(String, String),
     /// Changes to a task: its id and the update.
     TaskPatch(String, serde_json::Map<String, Value>),
+    /// An answer to an invitation: the event, the user's participant id, the status, the note.
+    Rsvp { id: String, pid: String, status: String, note: Option<String> },
     /// Changes to an event as a whole (another calendar, a colour of its own), no messages sent.
     EventPatch(String, serde_json::Map<String, Value>),
 }
@@ -522,8 +524,11 @@ impl Shell {
         let mut cpf = self.cal.prefs.clone().unwrap_or_else(calendar::cal_prefs);
         // the mockups' grid shows events only
         if demo::mockups() { cpf.tasks_on_calendar = false; }
+        let me = self.cal_me();
         let has_events = self.cal.has_events();
         let Some(page) = self.cal.page.as_mut() else { return };
+        // the user's answers to invitations and the events' own colours (the menu and the views)
+        page.rsvp_of = self.cal.events.iter().filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)?.1))).collect();
         if !has_events {
             self.cal.expansion = None;
             self.cal.next_expansion = None;
@@ -630,8 +635,21 @@ impl Shell {
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| c["id"] == cal.as_str() || !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
         let mut ed = Editor::edit(merged, id.to_string(), occ, &own, self.cal_me());
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
+    }
+
+    /// The guest suggestions of an editor: the contacts and the people written to, read once per
+    /// session (the composer's sources); an editor opened before they arrive gets them then.
+    fn cal_sources(&mut self, ed: &mut Editor) {
+        if self.comp.rcpt.is_none() { self.load_recipients(); }
+        if let Some(s) = self.comp.rcpt.clone() { ed.set_sources(s); }
+    }
+
+    /// The sources came in: an editor already open takes them.
+    pub(super) fn cal_sources_arrived(&mut self, s: &std::rc::Rc<crate::recipients::Sources>) {
+        if let Some(ed) = self.cal.page.as_mut().and_then(|p| p.editor.as_mut()) { ed.set_sources(s.clone()); }
     }
 
     /// Opens the editor on a copy of an occurrence (a new event; nothing is written before Save).
@@ -643,6 +661,7 @@ impl Shell {
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
         let mut ed = Editor::duplicate(merged, occ, &own, self.cal_me());
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
     }
@@ -652,6 +671,7 @@ impl Shell {
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
         let mut ed = Editor::new_event(start, end, all_day, &own, self.cal_me(), crate::platform::local_tz(), None);
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
+        self.cal_sources(&mut ed);
         if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
         Ok(())
     }
@@ -678,14 +698,17 @@ impl Shell {
         }
         // an organiser does not answer their own event
         let waiting_me = calendar::participation_in(master, &me).is_some_and(|(_, st)| st == "needs-action");
-        let guests_note = if waiting_me { "You have not answered this invitation. Answering from mdmail is not available yet: reply to the organiser by email.".to_string() } else { String::new() };
         let line = [(counts[0], "accepted"), (counts[1], "maybe"), (counts[2], "waiting")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect::<Vec<_>>().join(", ");
         let repeat = recurrence::rules(&master).first().map(|r| recurrence::Rule::parse(r).summary()).unwrap_or_default();
+        let mine = if o.kind == 0 { calendar::rsvp_in(master, &self.cal.cals, &self.cal.subs, &me) } else { None };
+        // the Accept, Maybe and Decline buttons answer; without them (a calendar that does not let
+        // the user answer) the organiser is reached by email
+        let guests_note = if waiting_me && mine.is_none() { "You have not answered this invitation. This calendar does not let you answer here: reply to the organiser by email.".to_string() } else { String::new() };
         Some(Details {
             id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat, location: o.location.to_string(),
             calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color: page.ev_colors.get(&o.base).copied().unwrap_or_else(|| page.color_for(&o.calendar)),
             guests, guests_line: line, guests_note, notes: cal_editor::description_text(master), editable: o.kind == 0 && page.writable(&o.calendar),
-            rsvp_note: String::new(), rsvp: None,
+            rsvp_note: mine.as_ref().map(|m| m.2.clone()).unwrap_or_default(), rsvp: mine.map(|m| m.1),
         })
     }
 
@@ -793,7 +816,20 @@ impl Shell {
                 if let Some(pending) = self.cal.page.as_mut().map(Page::begin_task) { self.cal_act(cx, pending); }
                 self.cal_expand();
             }
-            Act::Rsvp(..) => {}
+            Act::Rsvp(id, status, note) => {
+                let me = self.cal_me();
+                let base = calendar::base_id(&id).to_string();
+                match self.cal.events.iter().find(|e| e["id"] == base.as_str()).and_then(|e| calendar::rsvp_in(e, &self.cal.cals, &self.cal.subs, &me)) {
+                    Some((pid, _, _)) => {
+                        // the answer shows at once; the server sends the reply to the organizer
+                        calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &base, &pid, &status, note.as_deref());
+                        self.cal_expand();
+                        let said = match status.as_str() { "accepted" => "You accepted.", "tentative" => "You answered maybe.", _ => "You declined." };
+                        self.cal_write(Op::Rsvp { id: base, pid, status, note }, format!("{said} The organiser is told."));
+                    }
+                    None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
+                }
+            }
             Act::Duplicate(id) => if let Err(t) = self.cal_open_duplicate(&id) { self.status = t.as_warning(); },
             Act::SetCalendar(id, cal) => {
                 let id = calendar::base_id(&id);
@@ -917,7 +953,7 @@ impl Shell {
         // only the editor's own save closes the editor (an answer, a colour or a move landing
         // while it is open leaves it alone)
         let save = matches!(op, Op::Save(..));
-        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::EventPatch(..) = op {
+        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::Rsvp { .. } | Op::EventPatch(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
         let me = self.cal_me();
@@ -1009,7 +1045,7 @@ impl Shell {
             }
             Op::Delete { id, scope } => {
                 let m = find(&id).ok_or("That event is gone.")?;
-                let send = false;
+                let send = cal_editor::delete_sends(&m, me);
                 match calendar::rid_of(&id) {
                     Some(r) => cal_editor::delete_scoped(c, &m, r, send, scope),
                     None => cal_editor::destroy(c, m["id"].as_str().unwrap_or(""), send),
@@ -1038,6 +1074,7 @@ impl Shell {
                 let _ = today;
                 calendar::create_in(c, &list, t)
             }
+            Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
         }.map(|_| 0)
     }
@@ -1466,6 +1503,8 @@ impl Shell {
                 Arc::make_mut(&mut self.cal.events).push(t);
                 Ok(0)
             }
+            // the loaded copy has the answer already (Act::Rsvp)
+            Op::Rsvp { id, pid, status, note } => { calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &id, &pid, &status, note.as_deref()); Ok(0) }
             Op::EventPatch(id, patch) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
                 apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
@@ -1656,7 +1695,7 @@ impl Shell {
     }
 
     /// `cal open|state|events|view V|goto DATE|today|prev|next|new START END TITLE|edit ID|title T|
-    /// location T|notes T|allday on|off|repeat N|calendar NAME|save [SCOPE]|cancel|
+    /// location T|notes T|guest A|allday on|off|repeat N|calendar NAME|save [SCOPE]|cancel|
     /// delete ID [SCOPE]|move ID START [SCOPE]|answer N|click ID|task TEXT|done ID` for the
     /// automation channel (dates `YYYY-MM-DD`, times `YYYY-MM-DDTHH:MM`).
     pub(super) fn cal_command(&mut self, cx: &mut Cx<'_, Msg>, rest: &str) -> String {
@@ -1711,12 +1750,13 @@ impl Shell {
                 if let Some(ed) = self.cal.page.as_mut().and_then(|p| p.editor.as_mut()) { ed.set_title(title); }
                 Act::Redraw
             }
-            "title" | "location" | "notes" | "allday" | "repeat" | "calendar" | "reminder" | "times" => {
+            "title" | "location" | "notes" | "guest" | "allday" | "repeat" | "calendar" | "reminder" | "times" => {
                 let Some(ed) = self.cal.page.as_mut().and_then(|p| p.editor.as_mut()) else { return "error no editor is open".into() };
                 match sub {
                     "title" => ed.set_title(arg),
                     "location" => ed.set_location(arg),
                     "notes" => ed.set_notes(arg),
+                    "guest" => if let Err(e) = ed.add_guest_text(arg) { return format!("error {e}"); },
                     "allday" => ed.set_all_day_on(arg != "off"),
                     "repeat" => ed.set_repeat(arg.parse().unwrap_or(0)),
                     "calendar" => if !ed.set_calendar_named(arg) { return "error no such calendar".into(); },
@@ -1734,6 +1774,7 @@ impl Shell {
                     (a, _) => a,
                 }
             }
+            "answer" => match arg.parse::<i32>() { Ok(n) => self.cal.page.as_mut().unwrap().answer(n), Err(_) => return "usage: cal answer 0|1|2".into() },
             "cancel" => { let p = self.cal.page.as_mut().unwrap(); p.editor = None; p.cancel_ask(); Act::Redraw }
             "delete" => match id_of(self, word(0)) {
                 Some(id) => {
@@ -1918,11 +1959,21 @@ impl Shell {
                 None => return "error no such row in an open menu".into(),
             },
             "ctxclose" => { self.cal.page.as_mut().unwrap().close_ctx(); Act::Redraw }
+            // `cal rsvp ID accepted|tentative|declined [note]`: as the details' buttons answer
+            "rsvp" => match id_of(self, word(0)) {
+                Some(id) => {
+                    let st = word(1).to_string();
+                    if !["accepted", "tentative", "declined"].contains(&st.as_str()) { return "usage: cal rsvp ID accepted|tentative|declined [note]".into(); }
+                    let note = arg.splitn(3, ' ').nth(2).map(String::from);
+                    Act::Rsvp(id, st, note)
+                }
+                None => return "error no such event".into(),
+            },
             "dup" => match id_of(self, arg) { Some(id) => Act::Duplicate(id), None => return "error no such event".into() },
             "tasklist" => { let page = self.cal.page.as_mut().unwrap(); if let Some(i) = page.task_lists.iter().position(|l| l.0 == arg || l.1 == arg) { page.task_list = Some(page.task_lists[i].0.clone()); } else { page.task_list = None; } Act::Range }
             "task" => Act::NewTask(arg.to_string()),
             "done" => { let done = !self.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == arg).is_some_and(|t| t.done); Act::TaskDone(arg.to_string(), done) }
-            _ => return "usage: cal open|state|events|view V|goto D|today|prev|next|select ID|click ID|edit ID|new S E T|title|location|notes|allday|repeat|calendar|reminder|times|save|cancel|delete|move|resize|task|done|more|import|subscribe|dialog|subref|subedit|unsub|demo allday|dense|large-import|waiting-import".into(),
+            _ => return "usage: cal open|state|events|view V|goto D|today|prev|next|select ID|click ID|edit ID|new S E T|title|location|notes|guest|allday|repeat|calendar|reminder|times|save|answer|cancel|delete|move|resize|task|done|more|import|subscribe|dialog|subref|subedit|unsub|demo allday|dense|large-import|waiting-import".into(),
         };
         self.cal_act(cx, act);
         cx.request_redraw_all();
@@ -2133,6 +2184,41 @@ mod tests {
         check(back["duration"] == "PT1H30M" && back["start"] == "2030-06-11T10:00:00", &format!("resize: now {} for {}", back["start"], back["duration"]));
         clean(&alice);
 
+        // G-002: a cancellation from the organiser (alice) removes bob's copy, telling nobody
+        let bacc = bob.account_for(calendar::CAL);
+        let bcal = calendar::server_ref(&bob, &default_cal(&bob)).1;
+        let uid = format!("{tag}cancel");
+        let people = json!({"a": {"@type": "Participant", "name": "Alice", "email": "alice@barbican.test", "calendarAddress": "mailto:alice@barbican.test", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "b": {"@type": "Participant", "name": "Bob", "email": "bob@barbican.test", "calendarAddress": "mailto:bob@barbican.test", "roles": {"attendee": true}, "participationStatus": "needs-action"}});
+        let made = cal_editor::create(&bob, &bacc, json!({"@type": "Event", "uid": uid, "title": "Cancel probe", "start": "2030-06-12T10:00:00", "duration": "PT1H", "timeZone": tz,
+            "calendarIds": {bcal.clone(): true}, "participants": people, "organizerCalendarAddress": "mailto:alice@barbican.test"}), false);
+        eprintln!("  bob's copy: {made:?}");
+        let cancel = json!({"uid": uid, "title": "Cancel probe", "start": "2030-06-12T10:00:00", "sequence": 1, "method": "cancel"});
+        let wrong = crate::invite::remove_cancelled(&bob, &cancel, Some("mallory@barbican.test"));
+        check(wrong.is_err() && !mine(&bob).is_empty(), &format!("cancel: not from the organiser is refused ({wrong:?})"));
+        let r = crate::invite::remove_cancelled(&bob, &cancel, Some("alice@barbican.test"));
+        check(r.is_ok() && mine(&bob).is_empty(), &format!("cancel: removed from bob's calendar ({r:?})"));
+        let again = crate::invite::remove_cancelled(&bob, &cancel, Some("alice@barbican.test"));
+        check(again.as_ref().err().map(String::as_str) == Some(crate::invite::ERR_GONE), &format!("cancel: a second removal says it is gone ({again:?})"));
+        clean(&bob);
+
+        // G-001: bob proposes another time for alice's meeting; alice applies it
+        let uid = format!("{tag}counter");
+        cal_editor::create(&alice, &acc, json!({"@type": "Event", "uid": uid, "title": "Counter probe", "start": "2030-06-13T10:00:00", "duration": "PT1H", "timeZone": tz,
+            "calendarIds": {calendar::server_ref(&alice, &target).1: true}, "participants": people}), false).expect("alice's meeting");
+        // a proposal that also renames the meeting: only its time is taken
+        let counter = json!({"uid": uid, "title": "Renamed by the proposal", "start": "2030-06-13T14:00:00", "duration": "PT1H", "timeZone": tz, "participants": people});
+        let forged = crate::invite::apply_proposal(&alice, &counter, Some("alice@barbican.test"), &["alice@barbican.test".into()], &tz);
+        check(forged.is_err() && mine(&alice).first().is_some_and(|e| e["start"] == "2030-06-13T10:00:00"), &format!("counter: From the organiser's own address is refused ({forged:?})"));
+        let r = crate::invite::apply_proposal(&alice, &counter, Some("bob@barbican.test"), &["alice@barbican.test".into()], &tz);
+        let back = mine(&alice);
+        check(r.is_ok() && back.first().is_some_and(|e| e["start"] == "2030-06-13T14:00:00" && e["title"] == "Counter probe"),
+            &format!("counter: the time applied, the title not ({r:?}): {:?} {:?}", back.first().map(|e| e["start"].clone()), back.first().map(|e| e["title"].clone())));
+        let r = crate::invite::apply_proposal(&alice, &counter, Some("bob@barbican.test"), &["alice@barbican.test".into()], &tz);
+        check(r.is_err(), &format!("counter: applying again has nothing to change ({r:?})"));
+        clean(&alice);
+        clean(&bob);
+
         // G-006: local and LAN feeds are refused before anything is made or fetched
         let cals_before = calendar::fetch_all(&alice).unwrap().cals.len();
         let local = format!("{}/feed.ics", alice.base);
@@ -2149,8 +2235,6 @@ mod tests {
         // G-100: bob's reminders ring while alice is the session (bob's own runner)
         let now = chrono::Utc::now().timestamp_millis();
         let start = chrono::Local::now().naive_local() + chrono::Duration::minutes(10);
-        let bacc = bob.account_for(calendar::CAL);
-        let bcal = calendar::server_ref(&bob, &default_cal(&bob)).1;
         cal_editor::create(&bob, &bacc, json!({"@type": "Event", "uid": format!("{tag}remind"), "title": "Reminder probe", "start": start.format("%Y-%m-%dT%H:%M:00").to_string(), "duration": "PT30M",
             "timeZone": tz, "calendarIds": {bcal: true}, "alerts": {"r1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT11M"}, "action": "display"}}}), false).expect("bob's event");
         let mut runner = crate::reminders::Runner::start(&bob).expect("bob has calendars");

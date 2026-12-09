@@ -2,7 +2,7 @@
 mock = "cal-day"
 demo = "mockups"
 theme = "light"
-steps = ["cal open", "cal view day", "cal goto 2026-11-26", "cal select e-q3", "sleep 1"]
+steps = ["cal open", "cal view day", "cal goto 2026-11-26", "cal select e-q3", "cal rsvp e-q3 accepted ?? You accepted", "sleep 1"]
 
 [[probe]]
 id = "CAL.head-bottom"
@@ -74,3 +74,15 @@ kind = "present"
 rect = [900, 55, 945, 80]
 token = "--accent"
 min = 100
+
+# v28-cal: the details answer an invitation (Accept / Maybe / Decline); after "Accept" its button
+# is the filled one. The mock has no answer row, so on the mock this looks at the New event
+# button's accent; the probe is the app's.
+[[probe]]
+id = "CAL.rsvp-accepted"
+pkg = "CAL"
+kind = "present"
+rect = [982, 316, 1056, 338]
+token = "--accent"
+min = 300
+on_mock = { rect = [70, 52, 170, 72] }

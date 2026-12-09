@@ -450,6 +450,18 @@ fn special_html(m: &Value, k: usize, me: &str) -> Option<String> {
     })
 }
 
+/// The invitation of the demo's invite message (the event as the server would read it).
+pub fn invite_event(id: &str, now: i64) -> Option<Value> {
+    let (mailbox, k) = id.rsplit_once("-m")?;
+    if !mailbox.ends_with("-inbox") || ((k != "2" || mockups()) && !(k == "0" && mockup_banners())) { return None; }
+    let at = chrono::DateTime::from_timestamp(now + 3 * 24 * 3600, 0)?.format("%Y-%m-%dT10:00:00").to_string();
+    Some(json!({"title": "Design review", "start": at, "duration": "PT1H", "timeZone": "Etc/UTC",
+        "locations": {"l1": {"name": "Room 3.14, third floor"}},
+        "participants": {
+            "o": {"name": "Delia Marsh", "email": "delia@example.org", "roles": {"owner": true, "attendee": true}, "participationStatus": "accepted"},
+            "me": {"name": "Robin Ashgrove", "email": "robin@example.com", "roles": {"attendee": true}, "participationStatus": "needs-action"}}}))
+}
+
 /// A made-up picture for a demo blob (no download): sky over water, as PNG bytes.
 pub fn image_bytes(w: u32, h: u32) -> Vec<u8> {
     let img = image::RgbaImage::from_fn(w, h, |x, y| {

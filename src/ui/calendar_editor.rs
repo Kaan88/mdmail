@@ -24,6 +24,8 @@ use crate::recipients::{Sources, Suggestion};
 use crate::reminders::{self, EdRow, Row};
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use mdshared_ui::controls::button;
+use mdshared_ui::controls::checkbox::{self, State};
+use mdshared_ui::controls::ChoiceLook;
 use mdshared_ui::controls::field::{self, FramedField};
 use super::calendar_dropdown::{self, Drop, Route, Stop};
 use mdshared_ui::dropdown::InputOutcome;
@@ -760,7 +762,7 @@ impl Editor {
 
     fn deletable(&self) -> bool { self.event.is_some() && !self.grant_revoked }
 
-    fn send_label(&self) -> &'static str { "Save" }
+    fn send_label(&self) -> &'static str { if self.organizer && !self.guests.is_empty() { "Save and send" } else { "Save" } }
 
     // ---------------- input ----------------
 
@@ -1130,7 +1132,7 @@ impl Editor {
         v.push(Dropdown(DropKind::Repeat));
         v.extend((0..self.rows.len()).map(|i| Dropdown(DropKind::Reminder(Some(i)))));
         v.push(Dropdown(if self.rows.is_empty() { DropKind::Reminder(None) } else { DropKind::AddReminderButton }));
-        v.extend([Field(Foc::Location), Field(Foc::Notes), Dropdown(DropKind::FreeBusy)]);
+        v.extend([Field(Foc::Location), Field(Foc::Guests), Field(Foc::Notes), Dropdown(DropKind::FreeBusy)]);
         v
     }
 
@@ -1190,8 +1192,13 @@ impl Editor {
         let labels = self.labels();
         let td = date_of(today);
         let n_rows = self.rows.len().max(1);
-        // the rows under the (absent) title: the title field, when, repeat and reminders, where, notes
-        let content_h = 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + NOTES_H
+        // the rows under the (absent) title: the title field, when, repeat and reminders, where, guests, notes
+        // the guest field is as high as its chips need at the card's width
+        let card_w = W.min(win.w - 32.0).max(200.0);
+        let guest_lay = self.guest_tf.layout(p, Rect::new(0.0, 0.0, card_w - 2.0 * overlay::DIALOG_PAD - 32.0, ROW));
+        let guest_h = guest_lay.height.max(ROW);
+        let content_h = 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + guest_h + GAP + NOTES_H
+            + if self.organizer && !self.guests.is_empty() { 30.0 } else { 0.0 }
             + if self.grant_revoked || self.error.is_some() { 24.0 } else { 0.0 };
         let can_save = self.can_save();
         let label = if !can_save && self.busy { "Saving\u{2026}" } else { self.send_label() };
@@ -1273,6 +1280,25 @@ impl Editor {
         crate::ui::fieldstyle::draw_framed(p, pal, lr, &mut self.location, field::Look { focused: self.focus == Foc::Location, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Location && focused, lr));
         self.hits.push((EHit::Location, lr));
         y += ROW + GAP;
+        // guests
+        self.icon_row(p, pal, x0, y, icons::PEOPLE);
+        let gr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
+        // the chips stand inside the field's frame (the toolkit's token field), wrapping when they do not fit
+        let lay = self.guest_tf.layout(p, gr);
+        let gf = Rect::new(gr.x, gr.y, gr.w, lay.height.max(ROW));
+        let hov_rm = match lay.hit(&self.guest_tf, gf, self.ptr.0, self.ptr.1) { tokenfield::Hit::Remove(i) => Some(i), _ => None };
+        tokenfield::draw(p, pal, gf, &mut self.guest_tf, &lay, tokenfield::Look { focused: self.focus == Foc::Guests && focused, hovered_remove: hov_rm, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Guests && focused, gf));
+        self.hits.push((EHit::Guests, gf));
+        self.guest_frame = gf;
+        self.guest_layout = lay;
+        y = gf.bottom() + GAP;
+        if self.organizer && !self.guests.is_empty() {
+            let rr = checkbox::rect(p, Rect::new(x0 + 28.0, y - 4.0, iw - 28.0, 28.0), "Send invitations to participants");
+            let cl = ChoiceLook { hovered: self.hover == Some(EHit::Send), ..Default::default() };
+            checkbox::draw(p, pal, rr, "Send invitations to participants", if self.send { State::Checked } else { State::Unchecked }, cl);
+            self.hits.push((EHit::Send, rr));
+            y += 30.0;
+        }
         // notes
         self.icon_row(p, pal, x0, y, icons::DOC);
         let nr = Rect::new(x0 + 32.0, y, iw - 32.0, NOTES_H);
@@ -1556,6 +1582,32 @@ mod tests {
     }
 
     #[test]
+    fn a_right_press_on_a_guest_chip_holds_nothing_and_a_saving_editor_edits_nothing() {
+        use crate::ui::textin::Fields;
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "UTC".into(), None);
+        e.add_guest_text("ada@example.org").unwrap();
+        drawn(&mut e, &mut gfx);
+        let (f, lay) = (e.guest_frame, e.guest_layout.clone());
+        // a point on the chip's remove button
+        let at = (0..f.w as i32).flat_map(|i| (0..f.h as i32).map(move |j| (f.x + i as f32, f.y + j as f32)))
+            .find(|&(x, y)| matches!(lay.hit(&e.guest_tf, f, x, y), tokenfield::Hit::Remove(0))).expect("the chip's remove button");
+        assert_eq!(e.text_at(at.0, at.1), Some(TextKey::Guests));
+        // a right press only gives the guests the keyboard: the later release removes nothing
+        e.focus_text(TextKey::Guests);
+        e.release(at.0, at.1);
+        assert_eq!(e.guests.len(), 1, "a right press holds no remove button");
+        assert_eq!(e.text_focus(), Some(TextKey::Guests));
+        // (a left press there does remove it on release, as before)
+        e.press(at.0, at.1, 1);
+        e.release(at.0, at.1);
+        assert!(e.guests.is_empty());
+        // while it saves, no field has the keyboard (Shift+F10 and a menu's Paste reach nothing)
+        e.busy = true;
+        assert_eq!(e.text_focus(), None);
+    }
+
+    #[test]
     fn leaving_the_page_closes_a_fields_edit_menu() {
         use crate::ui::textin::{self, Field, Fields};
         let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -1665,6 +1717,7 @@ mod tests {
         let mut e = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.com".into()], "Europe/Berlin".into(), None);
         e.title.field_mut().set_text("  Review  ");
         e.location.field_mut().set_text("Room 2");
+        e.guest_tf.field_mut().set_text("bob@example.org");
         assert!(e.save_out().is_some());
         let out = e.out();
         assert_eq!(out.form.calendar, "c1", "the default calendar, not the read-only one");
@@ -1675,9 +1728,9 @@ mod tests {
         assert_eq!(d["duration"], "PT1H");
         assert_eq!(d["timeZone"], "Europe/Berlin");
         assert_eq!(d["locations"]["l1"]["name"], "Room 2");
-        assert!(!send);
-        assert!(d.get("participants").is_none());
-        assert_eq!(e.send_label(), "Save");
+        assert!(send, "an organizer with a guest sends the invitation");
+        assert!(d["participants"].is_object());
+        assert_eq!(e.send_label(), "Save and send");
     }
 
     #[test]
