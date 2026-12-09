@@ -124,21 +124,37 @@ pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
     for text in row.options.iter().chain(matches!(row.kind.as_str(), "button" | "value").then_some(&row.text)) {
         name.push(' '); name.push_str(text);
     }
+    // An account row keeps its email and server in `desc`; they name the account.
+    if row.key.starts_with("accounts.remove.") { name.push(' '); name.push_str(&row.desc); }
     row_matches(&name, &row.desc, &row_aliases(&row.key).join(" "), q)
 }
 
 fn row_aliases(key: &str) -> &'static [&'static str] {
     match key {
-        "theme" => &["Light or dark", "Theme", BW_DARK_MODE],
+        "theme" => &["Light or dark", "Theme", "Theme and colour mode", "Colour mode", BW_DARK_MODE],
         "hoverActionsMode" => &["Hover and swipe actions", "Message row hover actions"],
-        "notificationSoundChoice" => &["Tone"],
+        "notificationSoundChoice" => &["Tone", "Sounds"],
         "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
         "filenameSpaceReplacement" => &["Spaces"],
         "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge", BW_TASKBAR],
         crate::notify::PREVIEW_KEY => &["Previews", "Preview"],
         "spam.showClean" => &["Show for clean mail too"],
         "ai.effort" => &["Effort"],
-        "senderFavicons" => &["Sender pictures from the web"],
+        "senderFavicons" => &["Sender pictures from the web", "logos", "BIMI", "DNS", "favicon"],
+        // short technical words that were only in the description (the matcher skips descriptions for one short word)
+        "contacts.import" => &["vCard", "VCF", "CSV"],
+        "contacts.export" => &["vCard", "VCF"],
+        "emailNotificationSound" | "calendarNotificationSound" => &["Audio", "Beep", "Chime", "Sounds"],
+        "signatureSeparatorEnabled" => &["RFC", "dashes", "separator"],
+        "placeholderWarningEnabled" => &["TODO", "TBD", WARNINGS],
+        "singleKeyShortcuts" => &["Ctrl", "Alt", "hotkeys"],
+        "sendDelaySeconds" => &["Undo", WARNINGS],
+        "attachmentReminderEnabled" | "emptySubjectWarningEnabled" => &[WARNINGS],
+        "emailAlwaysLightMode" => &["Light background for messages"],
+        "calendarHoverPreview" => &["Event previews in the calendar"],
+        "showPreview" => &["Conversations and preview lines", "Preview lines"],
+        "markAsReadDelay" => &["Marking mail as read"],
+        "confirmBulkDelete" => &["Asking before deleting several messages"],
         "showAvatarsInJunk" => &["Show avatars in Spam"],
         "tintListRowsByTag" => &["Tint list rows by tag color"],
         "calendarTintedEvents" => &["Light event colors"],
@@ -146,9 +162,9 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         "admin.key" => &["Stalwart admin key", "admin access token"],
         "backup.mail.eml" | "backup.mail.mbox" => &["Mail files", "Export all mail", "Download all mail", "Mail backup", "mbox eml export mail"],
         // lane 10 moved these to Accessibility; the words of their old places still find them
-        "fontSize" => &["Text & layout", "Font size", BW_TEXT_SIZE],
-        "plainTextFont" => &["Font for plain text mail"],
-        "toastDuration" => &["In-app notices", "Toast duration"],
+        "fontSize" => &["Text & layout", "Font size", "Fonts", BW_TEXT_SIZE],
+        "plainTextFont" => &["Font for plain text mail", "Fonts"],
+        "toastDuration" => &["In-app notices", "Toast duration", "Undo"],
         "showRowActionButton" => &["Row action button"],
         "unreadCountStyle" => &["Unread count style"],
         key if super::ai::key_test(key).is_some() => &["Test connection"],
@@ -170,6 +186,8 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         _ => &[],
     }
 }
+
+const WARNINGS: &str = "Warnings before sending";
 
 // Bulwark 1.22.2 `locales/en/common.json` `uxs_structure.search` and `uxp2_settings.search`.
 // The sign-out, password, two-factor, encryption and vacation synonyms are in `extra` terms.
@@ -362,6 +380,25 @@ impl<'a> Scopes<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_technical_words_and_account_details_still_find_their_rows() {
+        let row = |key: &str, label: &str, desc: &str| SettingRow { kind: "button".into(), key: key.into(), label: label.into(), desc: desc.into(), ..Default::default() };
+        for (key, label, q) in [("contacts.import", "Import contacts", "vcf"), ("contacts.export", "Export contacts", "vcard"),
+            ("senderFavicons", "Show sender logos", "bimi"), ("senderFavicons", "Show sender logos", "dns"),
+            ("plainTextFont", "Plain text mail font", "fonts"), ("emailNotificationSound", "Sound for new mail", "audio")] {
+            assert!(row_hit(&row(key, label, "x"), q), "{q} should find {label}");
+        }
+        let account = row("accounts.remove.0", "Work", "Current account · me@gmail.com · mail.example.org");
+        assert!(row_hit(&account, "gmail") && row_hit(&account, "mail.ex"));
+        for (key, q) in [("placeholderWarningEnabled", "warnings before sending"), ("emptySubjectWarningEnabled", "warnings"), ("theme", "colour mode"),
+            ("theme", "theme and colour mode"), ("emailAlwaysLightMode", "light background"), ("calendarHoverPreview", "event previews"),
+            ("showPreview", "preview lines"), ("markAsReadDelay", "marking mail as read"), ("confirmBulkDelete", "asking before deleting"),
+            ("emailNotificationSound", "sounds"), ("calendarNotificationSound", "sounds"), ("notificationSoundChoice", "sounds")] {
+            assert!(row_hit(&row(key, "Label", ""), q), "{q} should find {key}");
+        }
+        assert!(!row_hit(&row("accounts.add", "Add another account", "me@gmail.com"), "gmail"));
+    }
 
     #[test]
     fn search_follows_bulwarks_word_prefix_rule_within_one_row() {

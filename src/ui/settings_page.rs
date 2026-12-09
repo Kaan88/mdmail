@@ -421,7 +421,7 @@ pub fn tab_icon(id: &str) -> &'static str {
 /// Whether `q` (lower case) names a page: by its label, or by an older name people still search
 /// for (Filters were Rules).
 pub fn page_matches(label: &str, q: &str) -> bool {
-    catalog::matches_all_words(label, q) || (catalog::matches_all_words(label, "filters") && catalog::matches_all_words("rules", q))
+    catalog::matches_all_words(label, q) || (q.len() > 1 && catalog::matches_all_words(label, "filters") && catalog::matches_all_words("rules", q))
 }
 
 /// The rows of a page that match `q` (lower case), each with the section it is in; all of
@@ -3819,6 +3819,7 @@ mod tests {
         assert!(page_matches("Filters & out of office", "rules"));
         assert!(page_matches("Filters & out of office", "rule"));
         assert!(!page_matches("Folders", "rules"));
+        assert!(!page_matches("Filters & out of office", "r"));
     }
 
     #[test]
