@@ -177,7 +177,7 @@ impl RichBody {
     // The current stable composer handles atomic images, reply/forward islands, and signature
     // boundaries. Enable this surface only where every displayed block has direct RTE offsets.
     pub(super) fn supported(doc: &Doc) -> bool {
-        crate::rte::model::rich_compose_supported(doc)
+        crate::rte::model::rich_surface_supported(doc)
     }
 
     pub(super) fn new(doc: Doc) -> Self {

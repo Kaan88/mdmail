@@ -84,6 +84,8 @@ pub enum Cmd {
     SaveTemplate,
     /// A sent message as a new one (Bulwark 1.22.2 "Edit as new").
     EditAsNew,
+    /// "Create event…": a new calendar event filled in from the open message.
+    CreateEvent,
     OpenAtt(usize),
     SaveAtt(usize),
     /// The list's Select all (the list head's menu).
@@ -1568,6 +1570,13 @@ impl Shell {
                 items.push(Item::new(d(Cmd::Files(None)), "Save to Files…").icon(icons::FOLDER).into());
             }
         }
+        // Bulwark 1.22.0 "Create event…": where there is a calendar to put it in
+        let has_calendar = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has(crate::calendar::CAL));
+        // only for the open message: the menu also serves a list row's More and selections
+        let open_one = ids.len() == 1 && self.rx.msg.is_some() && self.rx.shown_row.as_deref() == Some(ids[0].as_str());
+        if has_calendar && open_one {
+            items.push(Item::new(d(Cmd::CreateEvent), "Create event\u{2026}").icon(icons::CALENDAR).into());
+        }
         let can_rules = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"));
         if can_rules && ids.first().is_some_and(|id| self.draft_is_ours(id))
             && (self.demo || crate::reader::rule_subject().is_some_and(|s| !s.senders.is_empty())) {
@@ -1785,6 +1794,7 @@ impl Shell {
             Cmd::SaveEml => self.save_eml(cx),
             Cmd::SaveTemplate => self.save_message_as_template(cx),
             Cmd::EditAsNew => if live.is_some() { self.edit_as_new(cx, reader_id) },
+            Cmd::CreateEvent => { self.create_event_from_message(); cx.request_redraw_all(); }
             Cmd::OpenAtt(i) => self.open_att(cx, i),
             Cmd::SaveAtt(i) => self.save_att(cx, i),
             Cmd::MarkAllRead => self.mark_all_read(cx),

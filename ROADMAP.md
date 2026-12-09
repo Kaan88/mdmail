@@ -38,7 +38,7 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 
 **Before the polish pass**
 
-1. **Rich compose and draft reopen (L).** Toolkit rich editing, formatting, links, image insertion and paste, and editing rich external drafts with CID parts. Waits for the toolkit IME part. [N-004, G-058]
+1. **Rich compose and draft reopen (L).** Toolkit rich editing, formatting, links, image insertion and paste, and editing rich external drafts with CID parts. Waits for the toolkit IME part. [N-004, G-058] The rich editor is the default since 2026-12-09 (off with "Plain text only").
 2. **AI panel rich transcript (M).** The selectable rich transcript on toolkit K-sel (#252, #255, #257). The panel's chat, cards and approvals are built. [AI-M13]
 
 **Future todos (owner decisions, 2026-12-05)**

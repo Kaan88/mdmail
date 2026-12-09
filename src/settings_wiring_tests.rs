@@ -492,6 +492,28 @@ fn accessibility_and_appearance_sections_follow_bulwark() {
     }
 }
 
+/// After every move (lanes 1-13): no page ends on a heading or shows two headings in a row unless the
+/// heading carries its own line (a note), and the Accessibility schema keeps no keyless "info" row that
+/// only points to another page.
+#[test]
+fn no_page_has_an_empty_heading_and_accessibility_has_no_pointer_rows() {
+    let s = Settings::with_prefs(Map::new());
+    for (id, ..) in s.tab_list() {
+        let rows = page_rows(&s, &id);
+        for (i, r) in rows.iter().enumerate() {
+            if r.kind == "section" && r.desc.is_empty() {
+                assert!(rows.get(i + 1).is_some_and(|n| n.kind != "section"), "{id}: heading {:?} has no rows", r.label);
+            }
+        }
+    }
+    let schema = settings::schema_value();
+    let tab = schema["tabs"].as_array().unwrap().iter().find(|t| t["id"] == "accessibility").unwrap();
+    let pointers: Vec<&str> = tab["rows"].as_array().unwrap().iter()
+        .filter(|r| r["kind"] == "info" && r["key"].as_str().unwrap_or("").is_empty() && r["label"] != "Keyboard shortcuts")
+        .filter_map(|r| r["label"].as_str()).collect();
+    assert!(pointers.is_empty(), "pointer rows left: {pointers:?}");
+}
+
 #[test]
 fn the_pages_are_few_and_none_is_empty() {
     // the target structure has 22 pages here (settings-plan.md §3; lane 6 added Desktop app, lane 7 merged Deleting & retention into Message list)
@@ -669,6 +691,8 @@ enum CalDo {
     Wheel(f32, f32),
     /// Nothing, and the page is left in the view its settings open it in (Calendar opens in).
     Opened,
+    /// The page's New event: the editor it asks for opens on these times (Default event length).
+    NewEvent,
 }
 
 /// The calendar page with the mockups' demo calendars, given settings `s` the way the window
@@ -716,9 +740,12 @@ fn cal_picture(s: &Settings, view: crate::ui::calendar_page::View, act: CalDo) -
             if page.take_peek_arm().is_some() && wait { page.peek_fire(); }
         }
         CalDo::Wheel(dx, dy) => { page.wheel(dx, dy); }
+        CalDo::NewEvent => {}
     }
     expand(&mut page);
-    let px = draw(&mut page);
+    let mut px = draw(&mut page);
+    // the new event's length is what the page hands the editor: it counts as what the page shows
+    if let (CalDo::NewEvent, cp::Act::New(start, end, _)) = (act, page.new_event()) { px.extend((end - start).num_minutes().to_le_bytes()); }
     (px, page.state_json())
 }
 
@@ -751,6 +778,7 @@ fn every_calendar_view_row_changes_the_calendar_page() {
         ("calendarFreeScroll", json!(false), vec![], View::Week, CalDo::Wheel(48.0, 0.0)),
         ("calendarHoverPreview", json!("off"), vec![], View::Week, CalDo::Hover { wait: true }),
         ("calendarHoverPreview", json!("instant"), vec![], View::Week, CalDo::Hover { wait: false }),
+        ("defaultEventLength", json!(30), vec![], View::Week, CalDo::NewEvent),
     ];
     let _scope = settings::CacheScope::new();
     let mut cfg = crate::ai::Config::default();
@@ -762,7 +790,7 @@ fn every_calendar_view_row_changes_the_calendar_page() {
         if r.kind == "section" { group = r.label.clone(); continue; }
         if (group == "Views" || group == "Working days") && !r.key.is_empty() { rows.push(r); }
     }
-    for want in ["calendarLimitHours", "calendarDayStartHour", "calendarDayEndHour", "calendarHideNonWorkingDays", "calendarTintedEvents", "calendarMonthTimedEvents", "calendarFreeScroll", "calendarHoverPreview", "workday:1"] {
+    for want in ["defaultEventLength", "calendarLimitHours", "calendarDayStartHour", "calendarDayEndHour", "calendarHideNonWorkingDays", "calendarTintedEvents", "calendarMonthTimedEvents", "calendarFreeScroll", "calendarHoverPreview", "workday:1"] {
         assert!(rows.iter().any(|r| r.key == want), "{want} is not shown under Calendar > Views / Working days");
     }
     let mut dead = vec![];
