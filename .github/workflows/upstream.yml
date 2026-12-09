@@ -107,7 +107,7 @@ jobs:
             [ -f "$stage/$which/cases.json" ] && [ -f "$stage/$which/settings-review.sieve" ] \
               || { echo "the generator wrote no cases.json or settings-review.sieve for $which" >&2; exit 1; }
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: bulwark-scripts
           path: ${{ runner.temp }}/bulwark-scripts
@@ -182,7 +182,7 @@ jobs:
           fi
       - name: Keep the logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: results-live-${{ matrix.version }}
           path: upstream-results
@@ -251,7 +251,7 @@ jobs:
           cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: results-bulwark
           path: upstream-results
