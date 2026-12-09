@@ -142,15 +142,6 @@ pub fn iso_minutes(m: i64) -> String {
     match (h, mm) { (0, mm) => format!("PT{mm}M"), (h, 0) => format!("PT{h}H"), (h, mm) => format!("PT{h}H{mm}M") }
 }
 
-/// CalendarEvent/set arguments for a moved event: with attendees the server sends them the
-/// new time (RFC 8984 / JMAP Calendars sendSchedulingMessages), like the answer path does.
-pub fn update_args(id: &str, patch: Value, e: &Value) -> Value {
-    let attendees = e["participants"].as_object().is_some_and(|p| !p.is_empty());
-    let mut a = json!({"update": {id: patch}});
-    if attendees { a["sendSchedulingMessages"] = json!(true); }
-    a
-}
-
 // ---------------- panes ----------------
 
 /// 0 = no width saved: the pane takes the width of the current style (Bento/Nordic).
@@ -228,17 +219,6 @@ mod tests {
         assert_eq!(moved_event(s, d, 0, 5, false), (s, d));
         assert_eq!(moved_event(s, d, 0, -7, true), (s, d));
         assert_ne!(moved_event(s, d, 0, 8, false), (s, d));
-    }
-
-    #[test]
-    fn move_notifies_attendees_only_when_there_are_some() {
-        let p = json!({"start": "2026-01-05T10:00:00"});
-        let a = update_args("e1", p.clone(), &json!({"participants": {"x": {"email": "a@b"}}}));
-        assert_eq!(a["sendSchedulingMessages"], true);
-        assert_eq!(a["update"]["e1"], p);
-        let a = update_args("e1", p.clone(), &json!({"participants": {}}));
-        assert!(a.get("sendSchedulingMessages").is_none());
-        assert!(update_args("e1", p, &json!({})).get("sendSchedulingMessages").is_none());
     }
 
     fn tree() -> Vec<Value> {

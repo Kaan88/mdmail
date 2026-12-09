@@ -621,6 +621,14 @@ impl Shell {
         match &self.session { Session::Live { client, .. } => cal_editor::me(client), _ => self.me() }
     }
 
+    /// A drag or resize of this event sends its guests the new time: the user organizes it and
+    /// it has guests (the save path then asks the server to send scheduling mail).
+    fn cal_tells_guests(&self, id: &str) -> bool {
+        let base = calendar::base_id(id);
+        let me = self.cal_me();
+        self.cal.events.iter().find(|e| e["id"] == base).is_some_and(|e| cal_editor::delete_sends(e, &me))
+    }
+
     /// Opens the editor on an occurrence (a plain event: its own times).
     fn cal_open_editor(&mut self, id: &str) -> Result<(), String> {
         if let (Some((account, _)), Some(client)) = (id.split_once('~'), self.cal_live()) {
@@ -799,8 +807,14 @@ impl Shell {
                 }
             }
             Act::Delete(id, scope) => self.cal_write(Op::Delete { id, scope }, "Event deleted.".into()),
-            Act::Move(id, to, all_day, scope) => self.cal_write(Op::Move { id, to, all_day, scope }, "Event moved.".into()),
-            Act::Resize(id, start, end, scope) => self.cal_write(Op::Resize { id, start, end, scope }, "Event changed.".into()),
+            Act::Move(id, to, all_day, scope) => {
+                let said = if self.cal_tells_guests(&id) { "Event moved. Guests are told." } else { "Event moved." };
+                self.cal_write(Op::Move { id, to, all_day, scope }, said.into())
+            }
+            Act::Resize(id, start, end, scope) => {
+                let said = if self.cal_tells_guests(&id) { "Event changed. Guests are told." } else { "Event changed." };
+                self.cal_write(Op::Resize { id, start, end, scope }, said.into())
+            }
             Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewTaskButton
                 if !self.cal.page.as_ref().is_some_and(|p| p.tasks_enabled) => {}
             Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),

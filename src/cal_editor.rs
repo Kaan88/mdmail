@@ -85,14 +85,14 @@ pub fn attendees_of(e: &Value) -> Vec<Person> {
 /// attendee once. Known addresses keep their participant id and answer, unless the user as the
 /// organizer moved the event (`ask_again`): then attendees answer anew, but the user's own stays.
 pub fn build_participant_map(organizer: &Person, attendees: &[Person], existing: Option<&Value>, ask_again: bool, me: &[String]) -> Map<String, Value> {
-    let mut known: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut known: HashMap<String, (String, Option<String>, Value)> = HashMap::new();
     if let Some(ps) = existing.and_then(|v| v.as_object()) {
         for (id, p) in ps {
             let key = calendar::participant_email(p).to_lowercase();
             if key.is_empty() { continue; }
             let st = p["participationStatus"].as_str().map(String::from);
             match known.get_mut(&key) {
-                None => { known.insert(key, (id.clone(), st)); }
+                None => { known.insert(key, (id.clone(), st, p.clone())); }
                 Some(seen) => if seen.1.as_deref().is_none_or(|s| s == "needs-action") && st.is_some() { seen.1 = st; },
             }
         }
@@ -120,6 +120,12 @@ pub fn build_participant_map(organizer: &Person, attendees: &[Person], existing:
         let mut p = json!({"@type": "Participant", "email": email, "calendarAddress": format!("mailto:{email}"), "roles": {"attendee": true},
             "participationStatus": status, "scheduleAgent": "server", "expectReply": true, "kind": "individual"});
         named(&mut p, &a.name);
+        // what the attendee already had stays: an optional role, a room or group, their note
+        if let Some(old) = known.get(&key).map(|k| &k.2) {
+            if old["roles"].as_object().is_some_and(|r| !r.is_empty() && r.get("owner") != Some(&json!(true))) { p["roles"] = old["roles"].clone(); }
+            if let Some(kind) = old["kind"].as_str() { p["kind"] = json!(kind); }
+            if old["participationComment"].is_string() { p["participationComment"] = old["participationComment"].clone(); }
+        }
         out.insert(id, p);
     }
     out
@@ -1460,6 +1466,25 @@ mod tests {
             assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), usize::from(case == "unchanged"));
             std::fs::remove_dir(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn rebuilding_participants_keeps_an_attendees_own_fields() {
+        let me = vec!["me@example.com".to_string()];
+        let existing = json!({"o": {"email": "me@example.com", "roles": {"owner": true}},
+            "r": {"email": "room@y.org", "roles": {"attendee": true, "optional": true}, "kind": "resource",
+                "participationStatus": "accepted", "participationComment": "Projector booked"}});
+        let organizer = Person { name: String::new(), email: "me@example.com".into() };
+        let guests = [Person { name: String::new(), email: "room@y.org".into() }, Person { name: String::new(), email: "new@y.org".into() }];
+        let map = build_participant_map(&organizer, &guests, Some(&existing), false, &me);
+        let room = &map["r"];
+        assert_eq!(room["roles"], json!({"attendee": true, "optional": true}));
+        assert_eq!(room["kind"], "resource");
+        assert_eq!(room["participationComment"], "Projector booked");
+        assert_eq!(room["participationStatus"], "accepted");
+        let new = map.values().find(|p| p["email"] == "new@y.org").unwrap();
+        assert_eq!(new["roles"], json!({"attendee": true}));
+        assert_eq!(new["kind"], "individual");
     }
 
     #[test]

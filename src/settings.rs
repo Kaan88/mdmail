@@ -917,7 +917,7 @@ pub(crate) fn retired_key(key: &str) -> bool {
     matches!(key,
         "showSharedMailAccounts" | "compactSharedMailboxes" | "includeGroupInUnified"
         | "hiddenSharedMailAccounts" | "sharedMailAccountOrder" | "hiddenCompanyCalendars"
-        | "calendarInvitationParsingEnabled" | "externalSenderLabel" | "externalRecipientConfirm"
+        | "externalSenderLabel" | "externalRecipientConfirm"
         | "phishingReportAddress" | "phishingReportFormat" | "recipientMentionsEnabled"
         | "mentionAddsRecipientTo" | "vacationBlockCalendar" | "pushRelayUrl"
         | "lineSpacing" | "letterSpacing" | "wordSpacing" | "paragraphSpacing"
@@ -1827,7 +1827,7 @@ mod tests {
     #[test]
     fn a_backup_with_only_retired_keys_reports_skips_without_applying_settings() {
         let mut s = Settings::with_prefs(json!({"theme":"dark"}).as_object().unwrap().clone());
-        let retired = json!({"wordSpacing":"wide","calendarInvitationParsingEnabled":false, "explicitSettings":["wordSpacing"]});
+        let retired = json!({"wordSpacing":"wide","printTheme":"dark", "explicitSettings":["wordSpacing"]});
         for backup in [retired.clone(), json!({"app":"mdmail","settings":retired})] {
             let result = s.import_backup(&backup).unwrap();
             assert_eq!(result.message(), "2 retired settings skipped.");

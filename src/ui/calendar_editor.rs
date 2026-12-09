@@ -346,7 +346,9 @@ impl Editor {
         e.repeat = rep;
         e.custom = custom;
         e.series = !crate::recurrence::rules(&event).is_empty() || occ.as_ref().is_some_and(|o| !o.0.is_empty());
-        e.organizer = ce::user_organizes(&event, &e.me) || event["participants"].as_object().is_none_or(|p| p.len() <= 1);
+        // an event with no organizer at all is the user's (Bulwark event-modal.tsx); one with a
+        // foreign organizer (an imported booking) keeps its organizer and guests untouched
+        e.organizer = ce::user_organizes(&event, &e.me);
         e.guests = ce::attendees_of(&event);
         e.sync_tokens();
         e.organizer_email = ce::event_organizer(&event).map(|p| p.email).unwrap_or_else(|| e.me.first().cloned().unwrap_or_default());
@@ -1775,6 +1777,41 @@ mod tests {
         let mut e = e;
         e.notes.set_text("New notes");
         assert_eq!(e.form().description, "New notes");
+    }
+
+    #[test]
+    fn a_booking_with_only_a_foreign_organizer_keeps_it_on_save_and_move() {
+        // an imported booking .ics: its organizer is someone else and it lists nobody else
+        let ev = json!({"id": "b1", "title": "Haircut", "start": "2026-11-26T09:30:00", "duration": "PT30M", "timeZone": "Europe/Berlin",
+            "calendarIds": {"c1": true}, "organizerCalendarAddress": "mailto:bookings@salon.example",
+            "participants": {"o": {"@type": "Participant", "email": "bookings@salon.example", "roles": {"owner": true}}}});
+        let me = vec!["me@example.com".to_string()];
+        let e = Editor::edit(ev.clone(), "b1".into(), None, &cals(), me.clone());
+        assert!(!e.organizer, "a foreign organizer is not the user");
+        let (d, send) = ce::build_data(&e.form(), Some(&ev), None);
+        assert!(!send);
+        assert!(d.get("participants").is_none() && d.get("organizerCalendarAddress").is_none(), "save keeps the organizer: {d:?}");
+        let out = e.moved(dt("2026-11-27T10:00:00"));
+        let (d, send) = ce::build_data(&out.form, out.event.as_ref(), None);
+        assert!(!send);
+        assert_eq!(d["start"], "2026-11-27T10:00:00");
+        assert!(d.get("participants").is_none() && d.get("organizerCalendarAddress").is_none(), "a move keeps the organizer: {d:?}");
+        // with no organizer at all the event is the user's
+        let mine = json!({"id": "m1", "title": "Focus", "start": "2026-11-26T09:30:00", "duration": "PT30M", "calendarIds": {"c1": true}});
+        assert!(Editor::edit(mine, "m1".into(), None, &cals(), me).organizer);
+    }
+
+    #[test]
+    fn an_invited_guest_saving_sends_nothing_and_writes_no_participants() {
+        let ev = json!({"id": "i1", "title": "Review", "start": "2026-11-26T09:30:00", "duration": "PT1H", "timeZone": "Europe/Berlin",
+            "calendarIds": {"c1": true}, "organizerCalendarAddress": "mailto:boss@y.org",
+            "participants": {"o": {"email": "boss@y.org", "roles": {"owner": true}}, "a": {"email": "me@example.com", "roles": {"attendee": true}},
+                "b": {"email": "ann@y.org", "roles": {"attendee": true}}}});
+        let e = Editor::edit(ev.clone(), "i1".into(), None, &cals(), vec!["me@example.com".into()]);
+        let out = e.moved(dt("2026-11-26T11:00:00"));
+        let (d, send) = ce::build_data(&out.form, out.event.as_ref(), None);
+        assert!(!send, "only the organizer sends");
+        assert!(d.get("participants").is_none() && d.get("organizerCalendarAddress").is_none(), "{d:?}");
     }
 
     #[test]
