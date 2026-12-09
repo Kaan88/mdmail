@@ -328,7 +328,6 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::CONTACTS => "The contact list, import and export, and your address books.",
         settings::page::FILES => "How files show, and how messages saved as files are named.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
-        settings::page::RETENTION => "Choose how mail is archived and deleted.",
         settings::page::BACKUP => "Sync settings between devices and back them up.",
         settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
         settings::page::ABOUT => "The version you run, and updates.",
@@ -354,7 +353,7 @@ pub fn tab_icon(id: &str) -> &'static str {
         settings::page::FILES => i::FOLDER_OPEN,
         settings::page::CALENDAR => i::CALENDAR,
         settings::page::CONTACTS => i::CONTACTS,
-        settings::page::BACKUP | settings::page::RETENTION => i::ARCHIVE,
+        settings::page::BACKUP => i::ARCHIVE,
         settings::page::TROUBLESHOOTING => i::RELOAD,
         settings::page::ABOUT => i::INFO,
         settings::page::APPEARANCE => i::PALETTE,
@@ -3356,7 +3355,8 @@ mod tests {
             ("composing/signaturePosition", settings::page::COMPOSING, "signaturePosition"),
             ("addresses/signaturePosition", settings::page::COMPOSING, "signaturePosition"),
             ("addresses/subAddressDelimiter", settings::page::ACCOUNT, "subAddressDelimiter"),
-            ("message_list/confirmDelete", "retention", "confirmDelete"),
+            ("retention/confirmDelete", settings::page::MESSAGE_LIST, "confirmDelete"),
+            ("message_list/confirmDelete", settings::page::MESSAGE_LIST, "confirmDelete"),
             ("privacy/externalContentPolicy", settings::page::PRIVACY, "externalContentPolicy"),
         ] {
             assert!(page.open_id(link), "{link}");
@@ -3687,7 +3687,7 @@ mod tests {
         assert_eq!(server_parts(settings::page::FILTERS), ["filters"]);
         assert_eq!(server_parts(settings::page::VACATION), ["vacation"]);
         assert_eq!(server_parts(settings::page::RECOVERY), ["recover"]);
-        assert!(server_parts(settings::page::RETENTION).is_empty());
+        assert!(server_parts(settings::page::MESSAGE_LIST).is_empty());
         // the old page's name still finds both halves
         p.search("rules & auto-reply");
         let shown: Vec<String> = p.shown().iter().map(|&i| p.tabs[i].id.clone()).collect();

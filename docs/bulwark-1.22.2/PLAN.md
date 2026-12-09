@@ -148,7 +148,7 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
 4. Account absorbs Addresses (M). Done 2026-12-09 (branch `settings/lane4-account`).
 5. Filters, Out of office and Recover deleted items as their own pages (M). Done 2026-12-09 (branch `settings/lane5-rules`).
 6. Desktop app page (S). Done 2026-12-09 (branch `settings/lane6-desktop`).
-7. Message list absorbs Deleting & retention (S).
+7. Message list absorbs Deleting & retention (S). Done 2026-12-09 (branch `settings/lane7-messagelist`).
 8. Reading › Downloads (S).
 9. Notifications in Bulwark's order (S).
 10. Accessibility homes, as Bulwark (M).
