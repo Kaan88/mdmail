@@ -697,7 +697,6 @@ pub mod page {
     pub const SECURITY: &str = "security";
     pub const READING: &str = "reading";
     pub const COMPOSING: &str = "composing";
-    pub const RULES: &str = "rules";
     pub const FOLDERS: &str = "folders";
     pub const CALENDAR: &str = "calendar";
     pub const CONTACTS: &str = "contacts";
@@ -713,31 +712,37 @@ pub mod page {
     // was Addresses & signatures' (Account took it in, lane 4).
     pub const SYNC: &str = "sync";
     pub const ADDRESSES: &str = "addresses";
-    // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Not
-    // pages yet: today `desktop`, `organize`, `filters` and `vacation` are aliases of the current
-    // pages, and `recovery` is not an id at all.
-    pub const DESKTOP: &str = "desktop";
-    pub const ORGANIZE: &str = "organize";
+    // Lane 5: Rules & auto-reply split into Filters and Out of office (`rules` stays an alias of
+    // Filters), and Recover deleted items left Deleting & retention (`recover` is its alias).
     pub const FILTERS: &str = "filters";
     pub const VACATION: &str = "vacation";
     pub const RECOVERY: &str = "recovery";
+    // The ids the reorganisation (docs/bulwark-1.22.2/settings-plan.md §7) moves pages to. Lane 6
+    // made `desktop` a page; `organize` is still an alias of Folders & tags.
+    pub const DESKTOP: &str = "desktop";
+    pub const ORGANIZE: &str = "organize";
 }
 
 /// The pages, grouped as current mail apps group them (v28-settings: 23 pages became these).
-pub const PAGES: [PageDef; 20] = [
+pub const PAGES: [PageDef; 23] = [
     PageDef { id: page::ACCOUNT, label: "Account", group: "accounts", parts: &[all("account"), all("addresses"), Part { tab: "appearance", only: &["Multiple accounts"], except: &[] }], aliases: &[page::ADDRESSES, "identities"], earlier_names: &["Accounts", "Account & addresses", "Addresses & signatures", "Addresses"] },
     PageDef { id: page::SECURITY, label: "Password & sign-in", group: "accounts", parts: &[all("security"), all("admin")], aliases: &["admin"], earlier_names: &["Security"] },
     PageDef { id: page::PRIVACY, label: "Privacy & security", group: "accounts", parts: &[all("privacy")], aliases: &[], earlier_names: &["Remote content"] },
-    PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general"), all("desktop"), all("mailapp")], aliases: &[page::DESKTOP], earlier_names: &[] },
+    PageDef { id: page::GENERAL, label: "General", group: "top", parts: &[all("general")], aliases: &[], earlier_names: &[] },
+    // always shown: the app is always the desktop app, and every row works on each platform. "General" is not an earlier name: the lane-1 test forbids an earlier name equal to a current label.
+    PageDef { id: page::DESKTOP, label: "Desktop app", group: "top", parts: &[all("desktop"), all("mailapp")], aliases: &[], earlier_names: &["Default mail app", "Startup", "Link handling"] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("spam")], aliases: &["spam"], earlier_names: &[] },
     PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::RETENTION, label: "Deleting & retention", group: "mail", parts: &[all("retention"), all("recover")], aliases: &["recover"], earlier_names: &[] },
-    PageDef { id: page::RULES, label: "Rules & auto-reply", group: "mail", parts: &[all("vacation"), all("filters")], aliases: &[page::VACATION, page::FILTERS], earlier_names: &["Filters & out of office"] },
+    PageDef { id: page::RETENTION, label: "Deleting & retention", group: "mail", parts: &[all("retention")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::FOLDERS, label: "Folders & tags", group: "mail", parts: &[all("organize")], aliases: &[page::ORGANIZE], earlier_names: &[] },
+    // `rules` was Rules & auto-reply's id: a bare old link opens Filters, a keyed one routes by key
+    PageDef { id: page::FILTERS, label: "Filters", group: "mail", parts: &[all("filters")], aliases: &["rules"], earlier_names: &["Rules & auto-reply", "Filters & out of office", "Rules"] },
+    PageDef { id: page::VACATION, label: "Out of office", group: "mail", parts: &[all("vacation")], aliases: &[], earlier_names: &["Rules & auto-reply", "Filters & out of office", "auto-reply"] },
+    PageDef { id: page::RECOVERY, label: "Recover deleted items", group: "mail", parts: &[all("recover")], aliases: &["recover", "recover-deleted-items"], earlier_names: &[] },
     PageDef { id: page::CALENDAR, label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"], earlier_names: &[] },
     PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"], earlier_names: &[] },
     PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[], earlier_names: &[] },
@@ -1517,9 +1522,9 @@ impl Settings {
                 out.push(row("section", "", "Stalwart admin", &format!("Enter an administrator API key (or admin access token) to open the Stalwart admin tab: dashboard, accounts, domains, delivery queue, logs and DMARC reports.{why}")));
                 out.push(text("password", "admin.key", "Admin API key", &format!("Kept in {}. Leave empty to hide the admin tab.", crate::platform::keystore_name()), &if indexing { String::new() } else { crate::admin::key() }));
             }
-            // General > Default mail app (Bulwark protocol-handler-settings / desktop "Default mail app")
+            // Desktop app > Mail links and files (Bulwark protocol-handler-settings / desktop "Default mail app")
             "mailapp" => {
-                out.push(row("section", "", "Link handling", "Open mail and calendar links in mdmail."));
+                out.push(row("section", "", "Mail links and files", "Open mail and calendar links in mdmail."));
                 let choices = option_override("protocolOpenMode").unwrap_or_default();
                 let open = self.str("protocolOpenMode", "active-session");
                 let selected = usize::from(open == "new-tab") as i32;

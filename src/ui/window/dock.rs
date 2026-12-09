@@ -404,6 +404,7 @@ impl Shell {
         self.rx.draft = None; self.rx.draft_press.cancel();
         self.load_recipients();
         self.load_inline_previews();
+        self.upload_template_images(cx);
         // parked before its identities came (or recovered): read them again; a From the user
         // picked stays (`identities_loaded` keeps a chosen one)
         if matches!(self.session, Session::Live { .. } | Session::Demo { .. }) && compose::from_list().is_empty() {

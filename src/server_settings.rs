@@ -1019,7 +1019,6 @@ pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
 /// settings the caller holds: nothing here takes their lock again.
 pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Option<Vec<SettingRow>> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if tab == "vacation" && k.rule_editor.is_some() { return Some(vec![]); }
     // The demo shows read-only snapshots of empty Rules and Recovery.
     if k.demo {
         match tab {
@@ -1871,13 +1870,13 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     if vac_current(&k) && vacation_draft_dirty(&k) {
         // the reply switched while the message was typed: its Save confirms both, as on the page
         let save = if vac_switch_pending(&k) { "server.vacation.saveAndSwitch" } else { "server.vacation.saveMessage" };
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save, label: "Out-of-office message" });
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save, label: "Out-of-office message" });
     } else if vac_current(&k) && k.vac_reply_dirty && k.vac_reply_waits {
         // a reply change not written (refused, or its write failed): written again with the rest
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.vacation.retry", label: "Automatic reply" });
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save: "server.vacation.retry", label: "Automatic reply" });
     }
     if !k.rules_locked && k.rule_editor.as_ref().is_some_and(|e| e.dirty()) {
-        out.push(UnsavedForm { page: crate::settings::page::RULES, save: "server.rule.save", label: "Filter" });
+        out.push(UnsavedForm { page: crate::settings::page::FILTERS, save: "server.rule.save", label: "Filter" });
     }
     if !k.id_busy && form_dirty(&k) {
         out.push(UnsavedForm { page: crate::settings::page::ACCOUNT, save: "server.ident.save", label: "Address" });
@@ -2205,6 +2204,8 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
             let mut k = shared.lock().unwrap_or_else(|e| e.into_inner());
             if same_vacation(&k, &key, epoch) {
                 k.vac_saved = Some(plan.after.clone());
+                // the filters script was rewritten: the Filters page reads it again when shown
+                if plan.touches_filters { k.filters_loaded = false; }
                 // only a write of the filters part speaks for it (a failed one is written again next);
                 // a failed one whose script could not be read again keeps what was known
                 if plan.after.is_enabled || (plan.touches_filters && (filters.is_some() || res.is_ok())) { k.vac_off_failed = still_running; }
@@ -2949,6 +2950,19 @@ mod tests {
     }
 
     #[test]
+    fn out_of_office_shows_its_rows_while_a_filter_editor_is_open() {
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Away until Monday")));
+        {
+            let mut k = shared.lock().unwrap();
+            k.filters_loaded = true;
+            crate::rule_settings::press(&mut k, "new", vec![]);
+            assert!(k.rule_editor.is_some());
+        }
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(rows("vacation", &shared, &prefs).unwrap().iter().any(|r| r.key.as_str() == "server.vacation.textBody"));
+    }
+
+    #[test]
     fn another_accounts_reply_is_never_shown_edited_or_sent() {
         let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "Away until Monday")));
         let prefs = crate::settings::Settings::with_prefs(Default::default());
@@ -3094,7 +3108,7 @@ mod tests {
         assert!(edit("server.vacation.subject", &json!("Back Monday"), &shared).is_none(), "the message waits for its Save");
         assert!(edit("server.vacation.textBody", &json!("Back on Monday"), &shared).is_none());
         let forms = unsaved_forms(&shared);
-        assert_eq!(forms.iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::RULES, "server.vacation.saveMessage")]);
+        assert_eq!(forms.iter().map(|f| (f.page, f.save)).collect::<Vec<_>>(), [(crate::settings::page::VACATION, "server.vacation.saveMessage")]);
         let log = Log::default();
         let c = fake("A", &log, server(json!({})));
         button(forms[0].save, &shared).expect("the message's Save")(&c, &shared).unwrap();
