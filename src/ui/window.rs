@@ -1444,7 +1444,7 @@ impl Shell {
             self.finish_account_transition();
             let res = match &a {
                 Attempt::Form { pass, .. } if pass == "demo" => Ok(()),
-                Attempt::Form { .. } => Err("Wrong username, password or 2FA code (the demo's password is \"demo\").".to_string()),
+                Attempt::Form { .. } => Err("Wrong username or password (the demo's password is \"demo\").".to_string()),
                 Attempt::Sso { .. } => Err("Single sign-on is not available in the demo.".to_string()),
             };
             let ok = res.is_ok();
@@ -1472,8 +1472,8 @@ impl Shell {
                 });
             };
             let (server, user, res) = match a {
-                Attempt::Form { server, user, pass, totp, remember } => {
-                    let r = app::sign_in_form(&server, &user, &pass, &totp, remember);
+                Attempt::Form { server, user, pass, remember } => {
+                    let r = app::sign_in_form(&server, &user, &pass, remember);
                     (server, user, r)
                 }
                 Attempt::Sso { server, user, remember } => { let note = move |m: &str| {
@@ -3401,11 +3401,6 @@ impl Shell {
             Part::Field(f) => { self.focus.focus(Fid::Sign(Part::Field(f))); }
             Part::ShowPassword => self.signin.toggle_password(),
             Part::Remember => self.signin.remember = !self.signin.remember,
-            Part::CodeLink => {
-                self.signin.show_code = !self.signin.show_code;
-                let to = if self.signin.show_code { Part::Field(signin::Field::Code) } else { Part::Field(signin::Field::Password) };
-                self.focus.focus(Fid::Sign(to));
-            }
             Part::SignIn => self.submit_signin(cx, signin::Method::Password),
             Part::Sso => self.submit_signin(cx, signin::Method::Sso),
         }
@@ -4061,7 +4056,7 @@ impl Shell {
                     "close": rect(self.reader.part_rect(rp::Part::BannerClose(i as u8))),
                 })
             }).collect::<Vec<_>>(),
-            "signin": self.signed_out().then(|| json!({"busy": self.signin.busy, "status": self.signin.status, "error": self.signin.error, "code": self.signin.show_code})),
+            "signin": self.signed_out().then(|| json!({"busy": self.signin.busy, "status": self.signin.status, "error": self.signin.error })),
         });
         if let (Some(a), Value::Object(b)) = (v.as_object_mut(), more) { a.extend(b); }
         v
@@ -4114,7 +4109,7 @@ impl Shell {
                 if fld == signin::Field::Password { v.push(signin::Part::ShowPassword); }
             }
             if self.signin.retry { v.insert(0, signin::Part::Retry); }
-            v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }, signin::Part::CodeLink]);
+            v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }]);
             if self.signin.manage_accounts && !self.signin.busy { v.push(signin::Part::Manage); }
             v
         } else { Vec::new() };

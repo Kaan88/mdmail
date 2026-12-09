@@ -21,15 +21,15 @@ use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 /// The form's fields, in Tab order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Field { Email, Server, Password, Code }
+pub enum Field { Email, Server, Password }
 
 impl Field {
-    pub const ALL: [Field; 4] = [Field::Email, Field::Server, Field::Password, Field::Code];
+    pub const ALL: [Field; 3] = [Field::Email, Field::Server, Field::Password];
 }
 
 /// The other things on the form that take a press or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, CodeLink, Cancel, Retry, Manage }
+pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, Cancel, Retry, Manage }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method { Password, Sso }
@@ -46,7 +46,7 @@ enum Discovery {
 /// What a press of Sign in (or single sign-on) asks the transport for.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Attempt {
-    Form { server: String, user: String, pass: String, totp: String, remember: bool },
+    Form { server: String, user: String, pass: String, remember: bool },
     Sso { server: String, user: String, remember: bool },
 }
 
@@ -55,7 +55,7 @@ impl std::fmt::Debug for Attempt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Attempt::Form { server, user, remember, .. } => f.debug_struct("Form")
-                .field("server", server).field("user", user).field("pass", &"<hidden>").field("totp", &"<hidden>")
+                .field("server", server).field("user", user).field("pass", &"<hidden>")
                 .field("remember", remember).finish(),
             Attempt::Sso { server, user, remember } => f.debug_struct("Sso").field("server", server).field("user", user).field("remember", remember).finish(),
         }
@@ -65,9 +65,8 @@ impl std::fmt::Debug for Attempt {
 use crate::restore::{address_domain, check_server as check_secure, valid_username};
 
 pub struct SignIn {
-    pub fields: [(FramedField, FieldInput); 4],
+    pub fields: [(FramedField, FieldInput); 3],
     pub show_password: bool,
-    pub show_code: bool,
     pub remember: bool,
     pub busy: bool,
     /// The number of the attempt that is running (or ran last): an answer lands only for it.
@@ -124,21 +123,19 @@ impl SignIn {
     pub fn new(server: &str, user: &str) -> SignIn {
         // Hidden passwords clear undo, while explicitly revealed text supports undo.
         let mk = |ph: &str, timer: &'static str| (FramedField::new().with_undo().with_placeholder(ph), crate::ui::textin::input(timer));
-        let mut fields = [mk("you@example.com", "mdmail.field.signin-email"), mk("mail.example.com", "mdmail.field.signin-server"), mk("Password", "mdmail.field.signin-password"), mk("6-digit code", "mdmail.field.signin-code")];
+        let mut fields = [mk("you@example.com", "mdmail.field.signin-email"), mk("mail.example.com", "mdmail.field.signin-server"), mk("Password", "mdmail.field.signin-password")];
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, show_code: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
+        SignIn { fields, show_password: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
 
     pub fn set_text(&mut self, f: Field, t: &str) { self.fields[f as usize].0.field_mut().set_text(t); }
 
-    /// The fields shown (the code only after "I have a code from my authenticator app").
-    pub fn shown(&self) -> Vec<Field> {
-        Field::ALL.into_iter().filter(|f| *f != Field::Code || self.show_code).collect()
-    }
+    /// The fields shown.
+    pub fn shown(&self) -> Vec<Field> { Field::ALL.to_vec() }
 
     pub fn toggle_password(&mut self) {
         self.show_password = !self.show_password;
@@ -192,14 +189,12 @@ impl SignIn {
         } else {
             self.status = "Signing in…".into();
             let pass = self.text(Field::Password).to_string();
-            let totp = if self.show_code { self.text(Field::Code).trim().into() } else { String::new() };
-            Attempt::Form { server, user, pass, totp, remember }
+            Attempt::Form { server, user, pass, remember }
         };
         Ok(Some(attempt))
     }
 
-    /// The attempt's answer. A failure shows its message and keeps what was typed, but a code
-    /// from an authenticator app is single-use and is emptied.
+    /// The attempt's answer. A failure shows its message and keeps what was typed.
     pub fn landed(&mut self, res: Result<(), String>) {
         self.busy = false;
         self.sso_busy = false;
@@ -208,7 +203,6 @@ impl SignIn {
             Ok(()) => { self.status.clear(); self.error = false; self.set_text(Field::Password, ""); }
             Err(e) => { self.status = e; self.error = true; }
         }
-        self.set_text(Field::Code, "");
     }
 
     /// Cancel pressed while single sign-on waits in the browser.
@@ -345,10 +339,10 @@ fn no_server(domain: &str) -> String {
     format!("Couldn't find a mail server for {domain}. Enter your server's address.")
 }
 
-/// What the card's height stands on before anything is measured: the mockup's, with the code row
-/// and the "Manage accounts" line added in.
-fn base_height(code: bool, manage: bool) -> f32 {
-    576.0 + if code { 62.0 } else { 0.0 } + if manage { 24.0 } else { 0.0 }
+/// What the card's height stands on before anything is measured: the mockup's, with the
+/// "Manage accounts" line added in.
+fn base_height(manage: bool) -> f32 {
+    576.0 + if manage { 24.0 } else { 0.0 }
 }
 
 /// How the form is drawn just now.
@@ -380,8 +374,6 @@ struct Plan {
     or_y: f32,
     sso: Rect,
     sso_size: f32,
-    link: Rect,
-    link_size: f32,
     manage: Option<Rect>,
     /// The bottom of the last thing.
     end: f32,
@@ -398,7 +390,6 @@ impl Plan {
         v.push((Part::Remember, self.remember));
         v.push((Part::SignIn, self.signin));
         v.push((if sso_busy { Part::Cancel } else { Part::Sso }, self.sso));
-        v.push((Part::CodeLink, self.link));
         if let Some(r) = self.manage { v.push((Part::Manage, r)); }
         v
     }
@@ -432,7 +423,7 @@ fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bo
         r
     });
     let fh = 28.0;
-    let labels = [(Field::Email, "Email or username"), (Field::Server, "Server"), (Field::Password, "Password"), (Field::Code, "Code from your authenticator app")];
+    let labels = [(Field::Email, "Email or username"), (Field::Server, "Server"), (Field::Password, "Password")];
     let shown = f.shown();
     let mut fields = Vec::new();
     let (mut eye, mut hint) = (None, 0.0);
@@ -463,18 +454,14 @@ fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bo
     let sso = Rect::new(0.0, y, w, 32.0 * s);
     let sso_size = fit(p, Face::Ui, m.text, "Sign in with single sign-on", w - 16.0 - 24.0);
     y += 32.0 * s + 14.0;
-    let label = if f.show_code { "Sign in without a code" } else { "I have a code from my authenticator app" };
-    let link_size = fit(p, Face::Ui, m.text_small, label, w - 8.0);
-    let lw = p.measure(Face::Ui, link_size, label);
-    let link = Rect::new(w / 2.0 - lw / 2.0 - 4.0, y, lw + 8.0, 20.0 * s);
-    let mut end = link.bottom();
+    let mut end = y + 20.0 * s;
     let manage = f.manage_accounts.then(|| {
         let mw = p.measure(Face::Ui, m.text_small, "Manage accounts") + 8.0;
-        let r = Rect::new(w / 2.0 - mw / 2.0, y + 24.0 * s, mw, 20.0 * s);
+        let r = Rect::new(w / 2.0 - mw / 2.0, y + 4.0 * s, mw, 20.0 * s);
         end = r.bottom();
         r
     });
-    Plan { logo, title, status, retry, fields, eye, hint, remember, signin, or_y, sso, sso_size, link, link_size, manage, end }
+    Plan { logo, title, status, retry, fields, eye, hint, remember, signin, or_y, sso, sso_size, manage, end }
 }
 
 /// The line under the title before anything has been tried: plain words, no protocol names.
@@ -498,7 +485,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     // the mockup's card
     let mut plan = layout(p, m, f, w, &line, false);
     let manage = if f.manage_accounts { 24.0 } else { 0.0 };
-    let full_h = base_height(f.show_code, f.manage_accounts).max(plan.end + 34.0);
+    let full_h = base_height(f.manage_accounts).max(plan.end + 34.0);
     let top = (area.y + (area.h - manage) / 2.0 - (full_h - manage) / 2.0).round().max(area.y + 12.0);
     let mut c = Rect::new(cx, top, cw, full_h);
     let (mut content_h, mut scrolls) = (full_h, false);
@@ -619,10 +606,6 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         p.icon(icons::BUILDING, 16.0, left + 8.0, sr.cy(), if f.busy { pal.faint } else { pal.muted });
         p.text(Face::Ui, plan.sso_size, left + 24.0, sr.cy(), label, if f.busy { pal.faint } else { pal.text }, tw + 2.0);
     }
-    let link = if f.show_code { "Sign in without a code" } else { "I have a code from my authenticator app" };
-    let lr = at(plan.link);
-    p.text_center(Face::Ui, plan.link_size, lr, link, if look.hover == Some(Part::CodeLink) { pal.text } else { pal.accent });
-    if focused(Part::CodeLink) && look.ring { mdshared_ui::focus::draw_ring(p, pal, lr, 4.0); }
     if let Some(r) = plan.manage.map(at) {
         let ink = if f.busy { pal.faint } else if look.hover == Some(Part::Manage) { pal.text } else { pal.accent };
         p.text_center(Face::Ui, m.text_small, r, "Manage accounts", ink);
@@ -679,7 +662,7 @@ mod tests {
     fn fake(a: &Attempt) -> Result<(), String> {
         match a {
             Attempt::Form { pass, .. } if pass == "right" => Ok(()),
-            Attempt::Form { .. } => Err("Wrong username, password or 2FA code".into()),
+            Attempt::Form { .. } => Err(crate::jmap::PASSWORD_REJECTED.into()),
             Attempt::Sso { server, .. } if server.ends_with("example.com") => Ok(()),
             Attempt::Sso { .. } => Err("The server has no single sign-on.".into()),
         }
@@ -701,9 +684,10 @@ mod tests {
     fn states() -> Vec<(&'static str, SignIn)> {
         let mut v = Vec::new();
         v.push(("plain", SignIn::new("mail.example.com", "robin@example.com")));
-        let mut code = SignIn::new("", "");
-        code.show_code = true;
-        v.push(("code", code));
+        let mut rejected = SignIn::new("mail.example.com", "robin@example.com");
+        rejected.status = crate::jmap::PASSWORD_REJECTED.into();
+        rejected.error = true;
+        v.push(("password rejected", rejected));
         let mut err = SignIn::new("http://mail.example.com", "robin@example.com");
         err.status = "Sign in over https: an address starting with http:// is only allowed for localhost.".into();
         err.error = true;
@@ -712,11 +696,10 @@ mod tests {
         add.status = "Sign in to another account. Your other accounts stay signed in. Esc goes back.".into();
         v.push(("add account", add));
         let mut all = SignIn::new("mail.example.com", "robin@example.com");
-        all.show_code = true;
         all.retry = true;
         all.manage_accounts = true;
         all.status = "No network. Try again when you are online, or open Manage accounts.".into();
-        v.push(("code, retry and manage", all));
+        v.push(("retry and manage", all));
         v
     }
 
@@ -734,7 +717,7 @@ mod tests {
                     order.push(Part::Field(fld));
                     if fld == Field::Password { order.push(Part::ShowPassword); }
                 }
-                order.extend([Part::Remember, Part::SignIn, Part::Sso, Part::CodeLink]);
+                order.extend([Part::Remember, Part::SignIn, Part::Sso]);
                 if f.retry { order.insert(0, Part::Retry); }
                 if f.manage_accounts { order.push(Part::Manage); }
                 // forward, then back: the card follows the focus each way
@@ -757,14 +740,14 @@ mod tests {
         let mut f = SignIn::new("mail.example.com", "robin@example.com");
         drawn(&mut f, &mut gfx, area, 1.0, None);
         assert!(f.max_scroll > 0.0 && f.scroll == 0.0);
-        assert!(f.rect(Part::CodeLink).is_none(), "the link starts below the window");
+        assert!(f.rect(Part::Manage).is_none() && f.rect(Part::Sso).is_none(), "the buttons start below the window");
         assert!(!f.wheel(50.0), "no further up than the top");
         assert!(f.wheel(-10_000.0));
         assert_eq!(f.scroll, f.max_scroll);
         assert!(!f.wheel(-50.0), "no further down than the end");
         drawn(&mut f, &mut gfx, area, 1.0, None);
-        assert!(f.rect(Part::CodeLink).is_some() && f.rect(Part::Sso).is_some());
-        f.status = "Wrong username, password or 2FA code".into();
+        assert!(f.rect(Part::Sso).is_some());
+        f.status = crate::jmap::PASSWORD_REJECTED.into();
         f.error = true;
         drawn(&mut f, &mut gfx, area, 1.0, None);
         assert_eq!(f.scroll, 0.0, "the message is under the title");
@@ -806,11 +789,11 @@ mod tests {
         let _ = at(&f);
         // the focus in view through a taller window and a larger text size
         let mut f = SignIn::new("mail.example.com", "robin@example.com");
-        drawn(&mut f, &mut gfx, area, 1.0, Some(Part::CodeLink));
+        drawn(&mut f, &mut gfx, area, 1.0, Some(Part::Sso));
         for (h, scale) in [(560.0, 1.0), (440.0, 2.0), (330.0, 1.0), (440.0, 1.0)] {
             let a = Rect::new(0.0, 40.0, 520.0, h);
-            drawn(&mut f, &mut gfx, a, scale, Some(Part::CodeLink));
-            let r = f.rect(Part::CodeLink).unwrap_or_else(|| panic!("{h} at {scale}: not shown"));
+            drawn(&mut f, &mut gfx, a, scale, Some(Part::Sso));
+            let r = f.rect(Part::Sso).unwrap_or_else(|| panic!("{h} at {scale}: not shown"));
             assert!(r.y >= a.y + 4.0 && r.bottom() <= a.bottom() - 4.0, "{h} at {scale}: {r:?}");
         }
     }
@@ -823,7 +806,7 @@ mod tests {
         for (name, mut f) in states() {
             drawn(&mut f, &mut gfx, area, 1.0, None);
             assert_eq!(f.max_scroll, 0.0, "{name}");
-            for part in [Part::SignIn, Part::Sso, Part::CodeLink] {
+            for part in [Part::SignIn, Part::Sso] {
                 let r = f.rect(part).unwrap_or_else(|| panic!("{name}: {part:?}"));
                 assert!(r.bottom() <= area.bottom(), "{name}: {part:?}");
             }
@@ -833,9 +816,9 @@ mod tests {
         // mockup's 576 high (a longer message or hint, in another font, makes it taller)
         let mut f = SignIn::new("mail.example.com", "robin@example.com");
         drawn(&mut f, &mut gfx, area, 1.0, None);
-        let (b, o, l) = (f.rect(Part::SignIn).unwrap(), f.rect(Part::Sso).unwrap(), f.rect(Part::CodeLink).unwrap());
+        let (b, o) = (f.rect(Part::SignIn).unwrap(), f.rect(Part::Sso).unwrap());
         assert!((b.h - 36.0).abs() < 0.01 && (o.h - 32.0).abs() < 0.01);
-        assert!((o.y - b.y - 81.0).abs() < 0.01 && (l.y - o.y - 46.0).abs() < 0.01, "{b:?} {o:?} {l:?}");
+        assert!((o.y - b.y - 81.0).abs() < 0.01, "{b:?} {o:?}");
         assert!(f.card.h >= 576.0 - 0.01, "{:?}", f.card);
         assert!((f.card.cy() - area.cy()).abs() <= 1.0, "centred: {:?} in {area:?}", f.card);
         for (name, mut f) in states() {
@@ -894,21 +877,18 @@ mod tests {
         let a = f.submit(Method::Password).unwrap().unwrap();
         assert!(f.busy);
         assert!(f.submit(Method::Password).is_err(), "one sign-in at a time");
-        assert_eq!(a, Attempt::Form { server: "example.com".into(), user: "robin@example.com".into(), pass: "wrong".into(), totp: String::new(), remember: true });
+        assert_eq!(a, Attempt::Form { server: "example.com".into(), user: "robin@example.com".into(), pass: "wrong".into(), remember: true });
         f.landed(fake(&a));
         assert!(!f.busy && f.error);
-        assert_eq!(f.status, "Wrong username, password or 2FA code");
+        assert_eq!(f.status, crate::jmap::PASSWORD_REJECTED);
+        assert!(f.status.contains("single sign-on") && f.status.contains("app password"), "a failed password points a 2FA account to the browser and app passwords");
         assert_eq!(f.text(Field::Password), "wrong", "what was typed stays for another try");
-        // with a code: it goes along, and is emptied after the try (single-use)
-        f.show_code = true;
-        f.set_text(Field::Code, " 123456 ");
         f.set_text(Field::Password, "right");
         f.remember = false;
         let a = f.submit(Method::Password).unwrap().unwrap();
-        assert!(matches!(&a, Attempt::Form { totp, remember: false, .. } if totp == "123456"));
+        assert!(matches!(&a, Attempt::Form { remember: false, .. }));
         f.landed(fake(&a));
         assert!(!f.error && f.status.is_empty());
-        assert_eq!(f.text(Field::Code), "");
         assert_eq!(f.text(Field::Password), "", "a password is not kept after it worked");
     }
 
@@ -1035,9 +1015,9 @@ mod tests {
 
     #[test]
     fn the_password_is_not_in_the_debug_text() {
-        let a = Attempt::Form { server: "s".into(), user: "u".into(), pass: "hunter2".into(), totp: "123456".into(), remember: true };
+        let a = Attempt::Form { server: "s".into(), user: "u".into(), pass: "hunter2".into(), remember: true };
         let t = format!("{a:?}");
-        assert!(!t.contains("hunter2") && !t.contains("123456"));
+        assert!(!t.contains("hunter2"));
     }
 
     #[test]
@@ -1088,15 +1068,13 @@ mod tests {
     }
 
     #[test]
-    fn the_password_shows_on_request_and_the_code_field_on_the_link() {
+    fn the_password_shows_on_request_and_there_is_no_code_field() {
         let mut f = SignIn::new("mail.example.org", "robin@example.org");
         assert_eq!(f.text(Field::Server), "mail.example.org");
         assert!(f.fields[Field::Password as usize].0.field().is_secret());
         f.toggle_password();
         assert!(!f.fields[Field::Password as usize].0.field().is_secret());
         assert_eq!(f.shown(), vec![Field::Email, Field::Server, Field::Password]);
-        f.show_code = true;
-        assert_eq!(f.shown().len(), 4);
     }
 }
 

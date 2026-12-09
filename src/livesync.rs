@@ -944,7 +944,7 @@ mod tests {
         assert!(!retry_without_more(true, false, Some("Push failed (503 Service Unavailable)")), "a server error keeps the types");
         assert!(!retry_without_more(true, true, Some("Push stream closed.")), "it opened: the types were taken");
         assert!(!retry_without_more(false, false, Some("Push failed (400 Bad Request)")), "already without them");
-        assert!(!retry_without_more(true, false, Some("Wrong username, password or 2FA code.")));
+        assert!(!retry_without_more(true, false, Some("Wrong username or password.")));
         assert!(!retry_without_more(true, false, None));
     }
 

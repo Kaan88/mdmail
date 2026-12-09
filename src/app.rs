@@ -69,12 +69,11 @@ pub fn initials(s: &str) -> String {
 // ---------------- sign-in ----------------
 
 /// A sign-in from the form (blocking: run it off the UI thread). Returns the connection and what
-/// to remember of it; a 2FA code is single-use, so only the password itself can be remembered, and
-/// a saved sign-in whose password was cleared gets back one that worked on its own.
-pub fn sign_in_form(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
+/// to remember of it; a saved sign-in whose password was cleared gets back one that worked on its own.
+pub fn sign_in_form(server: &str, user: &str, pass: &str, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
     restore::check_login(server, user)?;
-    let client = jmap::Client::connect(server, user, pass, totp)?;
-    let entry = security::form_sign_in_entry(server, user, pass, totp, remember);
+    let client = jmap::Client::connect(server, user, pass)?;
+    let entry = security::form_sign_in_entry(server, user, pass, remember);
     Ok((client, entry))
 }
 
@@ -754,7 +753,8 @@ mod tests {
 
         let complete = r#"{"apiUrl":"/api","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"},"username":"mail"}"#;
         for (status, body, expected_error) in [
-            ("401 Unauthorized", "{}", Some("Wrong username, password or 2FA code")),
+            ("401 Unauthorized", "{}", Some(jmap::PASSWORD_REJECTED)),
+            ("402 Payment Required", "{}", Some(jmap::MFA_REQUIRED)),
             ("200 OK", r#"{"apiUrl":"/api","username":"mail"}"#, Some("Account has no mail capability")),
             ("200 OK", r#"{"apiUrl":"","primaryAccounts":{"urn:ietf:params:jmap:mail":"a1"}}"#, Some("The server's API address is not valid.")),
             ("200 OK", complete, None),
@@ -769,7 +769,7 @@ mod tests {
                 assert!(request.take_while(|l| !l.is_empty()).any(|l| l.eq_ignore_ascii_case("authorization: Basic bWFpbDpmaXh0dXJl")));
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             });
-            let result = sign_in_form(&base, "mail", "fixture", "", true);
+            let result = sign_in_form(&base, "mail", "fixture", true);
             server.join().unwrap();
             match (result, expected_error) {
                 (Err(actual), Some(expected)) => assert_eq!(actual, expected),

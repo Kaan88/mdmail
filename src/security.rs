@@ -362,13 +362,15 @@ pub enum FormEntry {
     Nothing,
 }
 
-/// Persist a successful password sign-in when Remember is selected and it works without a code.
-pub fn form_sign_in_entry(server: &str, user: &str, pass: &str, totp: &str, remember: bool) -> FormEntry {
-    if !remember || !totp.trim().is_empty() || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
+/// Persist a successful password sign-in when Remember is selected and the password works on its
+/// own (not one with a code stuck to its end).
+pub fn form_sign_in_entry(server: &str, user: &str, pass: &str, remember: bool) -> FormEntry {
+    if !remember || pass.is_empty() || ends_with_code(pass) { return FormEntry::Nothing; }
     FormEntry::Remember(json!({"kind": "password", "server": server, "user": user, "pass": pass}))
 }
 
-/// Whether `pass` ends in `$` and a 6 to 8 digit code (how a code is sent with the password).
+/// Whether `pass` ends in `$` and a 6 to 8 digit code (a code pasted onto a password: Stalwart does
+/// not split it, so such a password is never remembered).
 pub fn ends_with_code(pass: &str) -> bool {
     pass.rsplit_once('$').is_some_and(|(_, code)| (6..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_digit()))
 }
@@ -691,14 +693,14 @@ impl Drop for BusyGuard<'_> {
 fn owns(st: &State, epoch: u64, owner: &str, key: &str) -> bool { st.epoch == epoch && !owner.is_empty() && st.owner == owner && owner == key }
 
 /// What to do with the running session after the password changed (`header_pass` is the password
-/// the session signs in with: the typed one, `typed$code` for a session started with a two-step
-/// code, or something else, such as an app password).
+/// the session signs in with: the typed one, `typed$code` (an old session from before the code field
+/// was removed), or something else, such as an app password or a browser token).
 #[derive(Debug, PartialEq)]
 pub enum Followup { Switch, EndSession, Keep }
 
 pub fn classify_session(header_pass: &str, typed_current: &str, otp_on: bool) -> Followup {
     if header_pass == typed_current { return if otp_on { Followup::EndSession } else { Followup::Switch }; }
-    // a session signed in with "password$code": there is no code to send with the new password
+    // an old session signed in with "password$code": there is no code to send with the new password
     if header_pass.strip_prefix(typed_current).is_some_and(|rest| rest.starts_with('$')) { return Followup::EndSession; }
     Followup::Keep
 }
@@ -787,11 +789,11 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             run(st, move |c| {
                 let r = send(c, enable_totp_calls(&c.account, &pw, &url, &code))?;
                 check_singleton_set(&r, "x:AccountPassword/set", "Failed to enable 2FA")?;
-                // a remembered password has no code: every start would fail and count as a bad login
+                // a remembered password cannot sign in once 2FA is on (402): every start would fail and count as a bad login
                 let forgot = clear_remembered_password(c, &pw);
                 Ok(Box::new(move |s: &mut State| {
                     s.totp = None; s.totp_pw.clear(); s.totp_code.clear(); s.otp_enabled = true;
-                    s.status = if forgot { "Two-step sign-in is on. Your remembered password was cleared: next time, sign in with your password and a code.".into() }
+                    s.status = if forgot { "Two-step sign-in is on. Your remembered password was cleared: next time, sign in with single sign-on in your browser or with an app password.".into() }
                         else { "Two-step sign-in is on.".into() };
                 }) as Update)
             })
@@ -1199,12 +1201,11 @@ mod tests {
     fn a_form_password_is_only_stored_when_remembered_and_reusable() {
         let base = "https://mail.example.test";
         let user = "ann@example.test";
-        assert_eq!(form_sign_in_entry(base, user, "pw", "", true),
+        assert_eq!(form_sign_in_entry(base, user, "pw", true),
             FormEntry::Remember(json!({"kind": "password", "server": base, "user": user, "pass": "pw"})));
-        assert_eq!(form_sign_in_entry(base, user, "pw", "", false), FormEntry::Nothing);
-        assert_eq!(form_sign_in_entry(base, user, "pw", "123456", true), FormEntry::Nothing);
+        assert_eq!(form_sign_in_entry(base, user, "pw", false), FormEntry::Nothing);
         for p in ["pw$123456", "pw$1234567", "pw$12345678"] {
-            assert_eq!(form_sign_in_entry(base, user, p, "", true), FormEntry::Nothing);
+            assert_eq!(form_sign_in_entry(base, user, p, true), FormEntry::Nothing);
         }
     }
 

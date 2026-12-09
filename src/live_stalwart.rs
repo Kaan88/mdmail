@@ -24,9 +24,9 @@ pub fn settings_port() -> u16 { configured_port(DEFAULT_SETTINGS_PORT) }
 pub fn connect(user: &str, password: &str) -> Client { connect_at(configured_port(DEFAULT_PORT), user, password) }
 
 pub fn connect_at(port: u16, user: &str, password: &str) -> Client {
-    let mut client = match Client::connect(&endpoint(port), user, password, "") {
+    let mut client = match Client::connect(&endpoint(port), user, password) {
         Err(error) if error.contains("API address is not the server's own (localhost)") =>
-            Client::connect(&format!("http://localhost:{port}"), user, password, ""),
+            Client::connect(&format!("http://localhost:{port}"), user, password),
         result => result,
     }.expect("loopback fixture sign-in");
     point_to_fixture(&mut client.session, &client.base).expect("loopback fixture session endpoints");

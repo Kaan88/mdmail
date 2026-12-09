@@ -337,7 +337,7 @@ fn verify_security(alice: &jmap::Client, bob: &jmap::Client) {
         alice_cache.lock().unwrap().sec.forget_secrets();
         assert!(alice_cache.lock().unwrap().sec.shown.is_none());
         let authenticates = || {
-            if kind == "app" { return jmap::Client::connect(&alice.base, ALICE, &secret, "").is_ok(); }
+            if kind == "app" { return jmap::Client::connect(&alice.base, ALICE, &secret).is_ok(); }
             let request = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
             request.get(format!("{}/jmap/session", alice.base)).bearer_auth(&secret).send().unwrap().status().is_success()
         };

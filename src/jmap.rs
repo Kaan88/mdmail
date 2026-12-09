@@ -207,7 +207,7 @@ pub const SESSION_EXPIRED: &str = "Session expired; sign in again.";
 /// A sign-in the server turned down (wrong or revoked credentials), as opposed to a network
 /// or server error that may pass: only the first kind is final and never retried.
 pub fn auth_rejected(e: &str) -> bool {
-    e.starts_with("The server did not accept the sign-in token") || e.starts_with("Wrong username, password")
+    e.starts_with("The server did not accept the sign-in token") || e.starts_with("Wrong username or password") || e.starts_with(MFA_REQUIRED)
         || e.starts_with("Session expired")
         || (e.starts_with("Token request failed (4") && ["invalid_grant", "invalid_client", "unauthorized_client"].iter().any(|k| e.contains(k)))
 }
@@ -345,7 +345,14 @@ pub fn cleared_password_rejection(v: &Value) -> Option<String> {
 /// `auth_rejected` treats it as one), then says the server was not asked and what to do. It does
 /// not name a cause: turning two-step sign-in on and a password change that ended the session
 /// both clear the saved password.
-pub const CLEARED_PASSWORD: &str = "Wrong username, password or 2FA code: the saved password for this account was cleared because it can no longer sign in on its own, so it was not sent to the server. Sign in with your password (and a verification code if two-step sign-in is on), or with an app password.";
+/// What the server's 402 "MFA code required" says: the password was right, but it cannot sign in
+/// on its own (Stalwart does not take `password$code`). Final, like a rejection: nothing to retry.
+pub const MFA_REQUIRED: &str = "This account uses two-step sign-in (2FA): sign in with single sign-on in your browser, or with an app password.";
+
+/// What a rejected password sign-in says: also the way out for an account with 2FA.
+pub const PASSWORD_REJECTED: &str = "Wrong username or password. If this account uses two-step sign-in (2FA), a password alone cannot sign in here: use Sign in with single sign-on to sign in in your browser, or sign in with an app password.";
+
+pub const CLEARED_PASSWORD: &str = "Wrong username or password: the saved password for this account was cleared because it can no longer sign in on its own, so it was not sent to the server. Sign in with your password, in your browser (single sign-on) or with an app password; an account with two-step sign-in (2FA) needs the browser or an app password.";
 
 /// A 401 for a request sent with `sent` is worth one more try when the session's header has changed
 /// since (a password change switched it while the request was in flight).
@@ -401,9 +408,9 @@ fn fake_login_id(base: &str, account: &str) -> String {
 pub(crate) const DEFAULT_MAX_UPLOAD: usize = 50_000_000;
 
 impl Client {
-    /// Password (or app password) sign-in. `totp` is appended Stalwart-style as `password$code`.
-    pub fn connect(server: &str, user: &str, pass: &str, totp: &str) -> R<Client> {
-        let pass = if totp.trim().is_empty() { pass.to_string() } else { format!("{pass}${}", totp.trim()) };
+    /// Password (or app password) sign-in. There is no code argument: Stalwart does not split
+    /// `password$code`, so an account with 2FA signs in through the browser or an app password.
+    pub fn connect(server: &str, user: &str, pass: &str) -> R<Client> {
         let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
         Self::open(&normalize_base(server), auth, None, user)
     }
@@ -425,8 +432,9 @@ impl Client {
         let http = http_client(Some(std::time::Duration::from_secs(30)))?;
         let (status, s) = fetch_session(&http, base, &auth)?;
         if status == 401 {
-            return Err(if oauth.is_some() { "The server did not accept the sign-in token.".into() } else { "Wrong username, password or 2FA code".into() });
+            return Err(if oauth.is_some() { "The server did not accept the sign-in token.".into() } else { PASSWORD_REJECTED.into() });
         }
+        if status == 402 && oauth.is_none() { return Err(MFA_REQUIRED.into()); }
         if s.is_null() {
             return Err(format!("Server returned {status}"));
         }
@@ -5439,7 +5447,7 @@ mod tests {
     fn a_cleared_password_is_rejected_without_a_request() {
         let e = cleared_password_rejection(&json!({"kind": "password", "user": "a", "pass": ""})).unwrap();
         assert!(auth_rejected(&e));
-        assert!(e.starts_with("Wrong username, password or 2FA code"), "{e}");
+        assert!(e.starts_with("Wrong username or password"), "{e}");
         assert!(e.contains("can no longer sign in on its own") && e.contains("app password"), "{e}");
         assert!(!e.contains("when two-step sign-in was turned on"), "the cause is not named: {e}");
         assert!(cleared_password_rejection(&json!({"kind": "password", "pass": "x"})).is_none());
@@ -6065,7 +6073,7 @@ mod tests {
     fn rejection_messages_are_final() {
         assert!(auth_rejected("Session expired; sign in again."));
         assert!(auth_rejected("Session expired; sign in again. (Token request failed (400 Bad Request): invalid_grant )"));
-        assert!(auth_rejected("Wrong username, password or 2FA code"));
+        assert!(auth_rejected(PASSWORD_REJECTED) && auth_rejected("Wrong username or password"));
         assert!(auth_rejected("The server did not accept the sign-in token."));
         assert!(auth_rejected("Token request failed (401 Unauthorized): invalid_client "));
         // trouble that may pass is not final
@@ -6102,7 +6110,7 @@ mod tests {
                 let _ = sock.write_all(reply.as_bytes());
             }
         });
-        let c = Client::connect(&format!("http://127.0.0.1:{port}"), "u@example.test", "pw", "").unwrap();
+        let c = Client::connect(&format!("http://127.0.0.1:{port}"), "u@example.test", "pw").unwrap();
         assert_eq!(gets.load(Ordering::SeqCst), 2, "the session came through the redirect");
         assert!(!c.is_rejected());
         let e1 = c.request(json!([["Core/echo", {}, "0"]])).unwrap_err();
