@@ -50,16 +50,18 @@ pub enum TAct {
     Delete(String),
     /// Write these changes to the task.
     Patch(String, Map<String, Value>),
+    /// Make a subtask of the task (its id) with this title (Bulwark "Add subtask…", #1048).
+    NewSubtask(String, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PFoc { None, Title, Due, DueTime, Step, Notes, RetryNotes }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, StepField, Notes, RetryNotes }
+enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, AddSubtask, Parent, StepField, Notes, RetryNotes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { List, Repeat, Reminder, Status }
+enum DropKind { List, Repeat, Reminder, Status, Parent }
 
 pub struct TaskPanel {
     pub id: String,
@@ -80,6 +82,16 @@ pub struct TaskPanel {
     cust: Option<Box<RepeatDialog>>,
     steps: Vec<(String, bool)>,
     adding: bool,
+    /// The step field takes a subtask's title instead of a step (Enter makes the subtask).
+    sub_mode: bool,
+    /// The uid of the task this one is a subtask of (empty: none), and the tasks it may be one
+    /// of (uid, title: its own list, no loop; set by the page).
+    parent: String,
+    parents: Vec<(String, String)>,
+    /// The parent's title when it is not one of `parents` (another list, hidden).
+    parent_title: String,
+    /// A subtask title typed and left (the field lost the keyboard): made by the page.
+    pending_sub: Option<String>,
     step_field: FramedField,
     /// The pointer's editing of the title and the step being added (`ui::textin`).
     title_in: FieldInput,
@@ -130,7 +142,7 @@ impl TaskPanel {
         step_field.set_escape_clears(true);
         TaskPanel {
             id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
-            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
+            repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
         }
@@ -141,6 +153,18 @@ impl TaskPanel {
     /// The state last written.
     pub fn written(&self) -> &TaskForm { &self.base }
     pub fn set_locked(&mut self, on: bool) { self.locked = on; }
+    /// The tasks the "Subtask of" list offers (uid, title).
+    pub fn set_parents(&mut self, v: Vec<(String, String)>, parent_title: String) { self.parents = v; self.parent_title = parent_title; }
+    /// A subtask title left in the field, to be made (the task's id and the title).
+    pub fn take_subtask(&mut self) -> Option<(String, String)> { self.pending_sub.take().map(|t| (self.id.clone(), t)) }
+    /// Make the task a subtask of `uid` (empty: none); only a task the list offers.
+    pub fn set_parent(&mut self, uid: &str) { if uid.is_empty() || self.parents.iter().any(|p| p.0 == uid) { self.parent = uid.to_string(); } }
+    /// Ask for a subtask titled `title` (the automation channel and the tests).
+    pub fn add_subtask(&mut self, title: &str) -> TAct {
+        let t = title.trim();
+        if self.locked || t.is_empty() { return TAct::None; }
+        TAct::NewSubtask(self.id.clone(), t.to_string())
+    }
     pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
         super::kit::scroll::Extent::vertical(self.body, self.content_h, self.scroll)
     }
@@ -183,6 +207,7 @@ impl TaskPanel {
             priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
             rule: self.rule.clone().filter(|_| self.repeat == 5), alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts, start: self.base.start.clone(), due_raw: self.base.due_raw.clone(),
             steps: self.steps.clone(), list: self.list.clone(),
+            uid: self.base.uid.clone(), parent: self.parent.clone(), related: self.base.related.clone(),
         }
     }
 
@@ -190,7 +215,7 @@ impl TaskPanel {
     pub fn summary(&self) -> Value {
         let f = self.form();
         serde_json::json!({"id": self.id, "title": f.title, "done": self.done, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
-            "list": f.list, "repeat": f.repeat, "reminder": f.alert, "progress": f.progress, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
+            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": f.progress, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
     }
 
     // ---- the automation channel and tests set the fields as hands would ----
@@ -275,6 +300,7 @@ impl TaskPanel {
         // what the server now holds, so a start keeps following the due date
         if let Some(s) = patch.get("start") { self.base.start = s.as_str().unwrap_or("").into(); }
         if let Some(d) = patch.get("due") { self.base.due_raw = d.as_str().unwrap_or("").into(); }
+        if let Some(rel) = patch.get("relatedTo") { self.base.related = rel.clone(); }
         TAct::Patch(self.id.clone(), patch)
     }
 
@@ -361,7 +387,8 @@ impl TaskPanel {
             PHit::Prio(i) => { let level = [3, 2, 1][i.min(2)]; self.priority = if self.priority == level { 0 } else { level }; }
             PHit::Step(i) => self.toggle_step(i),
             PHit::StepRemove(i) => self.remove_step(i),
-            PHit::AddStep => { self.adding = true; self.focus = PFoc::Step; return TAct::Redraw; }
+            PHit::AddStep => { self.start_adding(false); return TAct::Redraw; }
+            PHit::AddSubtask => { if !self.locked { self.start_adding(true); } return TAct::Redraw; }
             _ => return TAct::Redraw,
         }
         self.flush_idle()
@@ -379,6 +406,15 @@ impl TaskPanel {
         changed
     }
 
+    /// Opens the field under the steps for a step, or for a subtask's title.
+    fn start_adding(&mut self, sub: bool) {
+        if self.sub_mode != sub { self.step_field.field_mut().set_text(""); }
+        self.sub_mode = sub;
+        self.step_field.set_placeholder(if sub { "Subtask title, then Enter" } else { "Add a step" });
+        self.adding = true;
+        self.focus = PFoc::Step;
+    }
+
     fn labels(&self) -> Labels {
         let mut l = Labels::english();
         l.first_weekday = self.first_weekday;
@@ -389,7 +425,7 @@ impl TaskPanel {
     fn drop_kind(hit: &PHit) -> Option<DropKind> {
         match hit {
             PHit::List => Some(DropKind::List), PHit::Repeat => Some(DropKind::Repeat),
-            PHit::Reminder => Some(DropKind::Reminder), PHit::Status => Some(DropKind::Status), _ => None,
+            PHit::Reminder => Some(DropKind::Reminder), PHit::Status => Some(DropKind::Status), PHit::Parent => Some(DropKind::Parent), _ => None,
         }
     }
 
@@ -409,11 +445,19 @@ impl TaskPanel {
                 (items, self.alert.max(0) as usize)
             }
             DropKind::Status => (STATUSES.iter().map(|s| (s.to_string(), None)).collect(), self.status() as usize),
+            DropKind::Parent => {
+                let mut items = vec![("None".to_string(), None)];
+                items.extend(self.parents.iter().map(|p| (if p.1.is_empty() { "(untitled task)".to_string() } else { p.1.clone() }, None)));
+                (items, self.parents.iter().position(|p| p.0 == self.parent).map_or(0, |i| i + 1))
+            }
         };
         let drop = Drop::new(kind, anchor, items, selected);
         // choosing the selected "Custom: ..." again opens the dialog on that rule
         if kind == DropKind::Repeat { drop.reselect() } else { drop }
     }
+
+    /// The "Subtask of" row: it has a parent, or a task of its list could be one.
+    fn shows_parent(&self) -> bool { !self.parent.is_empty() || (!self.locked && !self.parents.is_empty()) }
 
     /// A custom rule can be made: the panel writes, and the task has a due date or a start.
     fn can_repeat_custom(&self) -> bool { !self.locked && (self.due.date().is_some() || !self.base.start.is_empty()) }
@@ -463,6 +507,7 @@ impl TaskPanel {
                     DropKind::Repeat => return Some(self.choose_repeat(i)),
                     DropKind::Reminder => self.set_alert(i as i32),
                     DropKind::Status => self.set_progress(i as i32),
+                    DropKind::Parent => { let uid = if i == 0 { String::new() } else { self.parents.get(i - 1).map(|p| p.0.clone()).unwrap_or_default() }; self.set_parent(&uid); }
                 }
                 Some(self.flush_idle())
             }
@@ -475,6 +520,17 @@ impl TaskPanel {
     fn status(&self) -> i32 { if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress } }
 
     fn commit_step_text(&mut self) {
+        // a subtask's title left in the field is made (never a step); the field closes
+        if self.sub_mode {
+            let t = self.step_field.text().trim().to_string();
+            if !t.is_empty() && !self.locked { self.pending_sub = Some(t); }
+            if self.focus != PFoc::Step {
+                self.step_field.field_mut().set_text("");
+                self.sub_mode = false;
+                self.adding = false;
+            }
+            return;
+        }
         let t = self.step_field.text().trim().to_string();
         if self.adding && !t.is_empty() { self.steps.push((t, false)); self.step_field.field_mut().set_text(""); }
     }
@@ -490,6 +546,7 @@ impl TaskPanel {
         order.extend([(Dropdown(DropKind::List), PHit::List), (Dropdown(DropKind::Repeat), PHit::Repeat)]);
         if self.due.date().is_some() { order.push((Dropdown(DropKind::Reminder), PHit::Reminder)); }
         order.push((Dropdown(DropKind::Status), PHit::Status));
+        if self.shows_parent() { order.push((Dropdown(DropKind::Parent), PHit::Parent)); }
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
         if self.notes_failed && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
@@ -538,8 +595,13 @@ impl TaskPanel {
                 _ => { let _ = self.title.key_pass(name, mods, typed); }
             },
             PFoc::Step => match name {
+                KeyName::Enter if self.sub_mode => {
+                    let t = self.step_field.text().to_string();
+                    self.step_field.field_mut().set_text("");
+                    return match self.add_subtask(&t) { TAct::None => TAct::Redraw, a => a };
+                }
                 KeyName::Enter => { self.adding = true; self.commit_step_text(); return match self.flush() { TAct::None => TAct::Redraw, a => a }; }
-                KeyName::Escape => { self.adding = false; self.step_field.field_mut().set_text(""); self.focus = PFoc::None; }
+                KeyName::Escape => { self.adding = false; self.sub_mode = false; self.step_field.field_mut().set_text(""); self.focus = PFoc::None; }
                 _ => { let _ = self.step_field.key_pass(name, mods, typed); }
             },
             PFoc::Due => { let o = self.due.key(name, mods, r, area, td, &labels); if o == Outcome::Changed { return self.flush_idle(); } if *name == KeyName::Escape { self.focus = PFoc::None; } }
@@ -656,7 +718,15 @@ impl TaskPanel {
         p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Status", pal.muted, LABEL_W);
         let st = STATUSES[self.status().clamp(0, 3) as usize];
         self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), st, PHit::Status, None);
-        y += ROW + 16.0;
+        y += ROW + 8.0;
+        // subtask of (Bulwark "Subtask of {title}", #1048): a task of the same list
+        if self.shows_parent() {
+            p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Subtask of", pal.muted, LABEL_W);
+            let cur = self.parents.iter().find(|q| q.0 == self.parent).map(|q| q.1.clone()).unwrap_or_else(|| if self.parent.is_empty() { "None".into() } else if self.parent_title.is_empty() { "A task not loaded".into() } else { self.parent_title.clone() });
+            self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), &cur, PHit::Parent, None);
+            y += ROW + 8.0;
+        }
+        y += 8.0;
         // steps
         let done_n = self.steps.iter().filter(|s| s.1).count();
         let head = if self.steps.is_empty() { "Steps".to_string() } else { format!("Steps  \u{b7}  {done_n} of {}", self.steps.len()) };
@@ -689,6 +759,13 @@ impl TaskPanel {
             p.icon(icons::PLUS, 12.0, lr.x + 8.0, lr.cy(), if hot { pal.text } else { pal.accent });
             p.text(Face::Ui, m.text_small, lr.x + 22.0, lr.cy(), "Add a step", if hot { pal.text } else { pal.accent }, 100.0);
             self.hits.push((PHit::AddStep, lr));
+            if !self.locked {
+                let sr = Rect::new(lr.right() + 8.0, y, 140.0, 26.0);
+                let hot = self.hover == Some(PHit::AddSubtask);
+                p.icon(icons::PLUS, 12.0, sr.x + 8.0, sr.cy(), if hot { pal.text } else { pal.accent });
+                p.text(Face::Ui, m.text_small, sr.x + 22.0, sr.cy(), "Add subtask\u{2026}", if hot { pal.text } else { pal.accent }, 110.0);
+                self.hits.push((PHit::AddSubtask, sr));
+            }
             y += 30.0;
         }
         y += 8.0;
@@ -982,5 +1059,89 @@ mod tests {
         assert_eq!(patch["title"], "Book the cabin");
         p.set_title("   ");
         assert_eq!(p.flush(), TAct::None);
+    }
+
+    #[test]
+    fn the_panel_sets_and_clears_the_parent_and_asks_for_subtasks() {
+        let t = serde_json::json!({"@type": "Task", "id": "t1", "uid": "uid-t1", "title": "Child", "calendarIds": {"c1": true}});
+        let it = TaskItem { id: "t1".into(), title: "Child".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
+        let mut p = TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1);
+        p.set_parents(vec![("uid-p".into(), "Parent".into())], String::new());
+        // only an offered task
+        p.set_parent("uid-nope");
+        assert_eq!(p.flush(), TAct::None);
+        p.set_parent("uid-p");
+        let TAct::Patch(id, patch) = p.flush() else { panic!("no write") };
+        assert_eq!(id, "t1");
+        assert_eq!(patch["relatedTo"], serde_json::json!({"uid-p": {"@type": "Relation", "relation": {"parent": true}}}));
+        assert!(p.is_clean());
+        p.set_parent("");
+        let TAct::Patch(_, patch) = p.flush() else { panic!("no write") };
+        assert_eq!(patch["relatedTo"], Value::Null);
+        assert_eq!(p.add_subtask("  Book the van "), TAct::NewSubtask("t1".into(), "Book the van".into()));
+        assert_eq!(p.add_subtask("  "), TAct::None);
+        p.set_locked(true);
+        assert_eq!(p.add_subtask("x"), TAct::None);
+    }
+
+    fn sub_panel() -> TaskPanel {
+        let t = serde_json::json!({"@type": "Task", "id": "t1", "uid": "uid-t1", "title": "Parent", "calendarIds": {"c1": true}});
+        let it = TaskItem { id: "t1".into(), title: "Parent".into(), form: cal_extra::task_form(Some(&t)), ..Default::default() };
+        TaskPanel::new(&it, vec![("c1".into(), "My tasks".into(), [1, 2, 3])], NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(), 1)
+    }
+
+    #[test]
+    fn enter_in_subtask_mode_makes_a_subtask_never_a_step() {
+        let mut p = sub_panel();
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Book the van");
+        assert_eq!(p.key(&KeyName::Enter, Mods::default(), None), TAct::NewSubtask("t1".into(), "Book the van".into()));
+        assert!(p.steps.is_empty() && p.step_field.text().is_empty());
+        assert_eq!(p.take_subtask(), None);
+    }
+
+    #[test]
+    fn leaving_a_typed_subtask_title_makes_it() {
+        // blur (a press elsewhere, another task picked, the panel closed)
+        let mut p = sub_panel();
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Pack");
+        p.blur();
+        assert!(p.steps.is_empty() && !p.sub_mode && !p.adding);
+        assert_eq!(p.take_subtask(), Some(("t1".into(), "Pack".into())));
+        assert_eq!(p.take_subtask(), None);
+        // Tab out of the field
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Label boxes");
+        p.key(&KeyName::Tab, Mods::default(), None);
+        assert!(p.steps.is_empty() && !p.sub_mode);
+        assert_eq!(p.take_subtask(), Some(("t1".into(), "Label boxes".into())));
+        // Escape drops it
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Nope");
+        p.key(&KeyName::Escape, Mods::default(), None);
+        assert_eq!(p.take_subtask(), None);
+        // a read-only list makes none
+        p.set_locked(true);
+        p.start_adding(true);
+        p.step_field.field_mut().set_text("Nope");
+        p.blur();
+        assert_eq!(p.take_subtask(), None);
+    }
+
+    #[test]
+    fn switching_between_step_and_subtask_clears_the_field() {
+        let mut p = sub_panel();
+        p.start_adding(false);
+        p.step_field.field_mut().set_text("a step");
+        p.start_adding(true);
+        assert!(p.step_field.text().is_empty() && p.sub_mode);
+        p.step_field.field_mut().set_text("a subtask");
+        p.start_adding(false);
+        assert!(p.step_field.text().is_empty() && !p.sub_mode);
+        p.step_field.field_mut().set_text("a step");
+        p.key(&KeyName::Enter, Mods::default(), None);
+        assert_eq!(p.steps, vec![("a step".to_string(), false)]);
+        assert_eq!(p.take_subtask(), None);
     }
 }
