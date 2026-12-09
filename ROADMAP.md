@@ -76,7 +76,7 @@ mdmail already runs on Stalwart 1.x (x: objects, managed vacation script, photo 
 
 Todo: see [docs/bulwark-1.22.2/PLAN.md](docs/bulwark-1.22.2/PLAN.md). Wave 1 fixes what is wrong
 today (rules losing Delivered-to, masked addresses hidden without a word, the guest list that says "waiting" with no way to answer
-and no explanation (F73; the Accept, Maybe and Decline buttons are never drawn), Admin on Community); then the Settings lanes in Bulwark's order.
+and no explanation (F73, fixed 2026-12-09 by restoring group D), Admin on Community); then the Settings lanes in Bulwark's order.
 
 Owner decisions (2026-12-09):
 - A Settings page that signing in again would fix stays visible, with a reason and a "Sign in again" button; it is not hidden (F65, Z63).

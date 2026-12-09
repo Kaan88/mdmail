@@ -318,7 +318,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::RULES => "The automatic reply while you are away, and the filters the server runs on new mail.",
         settings::page::FOLDERS => "Organise mail with folders and tags.",
-        settings::page::CALENDAR => "Views, working days, calendars and tasks.",
+        settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
         settings::page::CONTACTS => "The contact list, import and export, and your address books.",
         settings::page::FILES => "How files show, and how messages saved as files are named.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",

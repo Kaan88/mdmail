@@ -106,6 +106,7 @@ mod protocol_links;
 mod recipients;
 mod schedule;
 mod dark_mail;
+mod invite;
 mod mdn;
 mod quick_rules;
 mod reader;
