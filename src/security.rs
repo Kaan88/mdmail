@@ -658,6 +658,12 @@ fn run(st: &mut State, work: impl FnOnce(&Client) -> Result<Update, String> + Se
     }))
 }
 
+/// The key of a Settings button that signs the account out and opens the sign-in form again (the
+/// saved browser login is forgotten, the server and user stay filled in), for a page that needs a
+/// password or app-password sign-in. The window handles it (`Window::sign_in_again`); any page
+/// may use it as `row("button", SIGN_IN_AGAIN_KEY, ...)`.
+pub const SIGN_IN_AGAIN_KEY: &str = "server.sign-in-again";
+
 /// How the app signs out on the event loop (set by main): the password change ended this session,
 /// and the user is asked to sign in again with the message shown on the sign-in page. The hook is
 /// given the `state_key` of the account whose session ended and the message.

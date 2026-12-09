@@ -1368,7 +1368,14 @@ impl Shell {
 
     /// Sign out of the account shown: the server path wipes it (`app::sign_out`); the demo
     /// just shows the form.
-    fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn sign_out(&mut self, cx: &mut Cx<'_, Msg>) { self.sign_out_saying(cx, None); }
+
+    /// Sign out as the menu does (the saved login is forgotten) and open the sign-in form with the
+    /// server and user filled in, `why` added to its line. For a page that needs a password or
+    /// app-password sign-in while this session is a browser one.
+    pub(super) fn sign_in_again(&mut self, cx: &mut Cx<'_, Msg>, why: &str) { self.sign_out_saying(cx, Some(why.to_string())); }
+
+    fn sign_out_saying(&mut self, cx: &mut Cx<'_, Msg>, why: Option<String>) {
         if !self.guard_editor_change(cx, dock::AccountChange::SignOut) { return; }
         if !self.prepare_account_change(cx) { return; }
         self.drop_settings_drafts();
@@ -1388,7 +1395,7 @@ impl Shell {
                         sh.signing_out = false;
                         match out {
                             Some(status) if sh.shared.lock().unwrap_or_else(|e| e.into_inner()).is_some() => sh.status = status.as_warning(),
-                            Some(status) => sh.sign_in_needed(cx, status),
+                            Some(status) => sh.sign_in_needed(cx, match why { Some(w) => format!("{status} {w}"), None => status }),
                             None => sh.status = "The sign-out did not apply: the session changed meanwhile.".as_warning(),
                         }
                         cx.request_redraw_all();
