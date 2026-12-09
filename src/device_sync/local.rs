@@ -1,4 +1,4 @@
-use super::{digest, value_digest, Blocks, Items, Record, Values, MAX_BYTES};
+use super::{digest, value_digest, Blocks, Items, Record, Stamp, Values, MAX_BYTES};
 use crate::{
     assistant::config,
     folders,
@@ -1171,11 +1171,24 @@ fn live_connections(items: &Items) -> Values {
         .collect()
 }
 
+/// Marks the stamp of a removal read from an older build's whole list (see `removes_key`). Old
+/// builds keep item records as they are, so the mark lasts.
+const LIST_REMOVAL: &str = "/list";
+
+/// Whether a connection record removes the connection's key: a tombstone, unless an older
+/// build's whole list made it. Such a list may only be stale (written before that build saw the
+/// connection); a real removal on an older build deletes the key there and sends its own key
+/// tombstone.
+pub(super) fn removes_key(record: &Record) -> bool {
+    record.value.is_none() && !record.stamp.1.ends_with(LIST_REMOVAL)
+}
+
 /// When the whole-list record is newer than every per-connection record, an older build wrote
 /// it (this build stamps it with the newest item's stamp), or the document has no items yet. It
 /// replaced a list equal to the items, so the items are the base of a three-way diff: each
 /// connection it changed, added or removed gets a record with its stamp. A connection edited on
-/// this device since is not in the document yet, so it is not reverted.
+/// this device since is not in the document yet, so it is not reverted. A removed connection (a
+/// tombstone) is never restored by it: ids are random, so only a stale list names one.
 fn reconcile_connections(items: &mut Blocks<Record>) {
     let Some(whole) = items.get(CONNECTIONS).and_then(|block| block.get("")).cloned() else {
         return;
@@ -1186,18 +1199,16 @@ fn reconcile_connections(items: &mut Blocks<Record>) {
     }
     let base = live_connections(current);
     let written = split(&Shape::Set, whole.value.as_ref().unwrap_or(&Value::Null));
+    let removal = Stamp(whole.stamp.0, format!("{}{LIST_REMOVAL}", whole.stamp.1));
     let changes: Items = base
         .keys()
         .chain(written.keys())
         .filter(|id| base.get(*id) != written.get(*id))
+        .filter(|id| !current.get(*id).is_some_and(|record| record.value.is_none()))
         .map(|id| {
-            (
-                id.clone(),
-                Record {
-                    stamp: whole.stamp.clone(),
-                    value: written.get(id).cloned(),
-                },
-            )
+            let value = written.get(id).cloned();
+            let stamp = if value.is_some() { whole.stamp.clone() } else { removal.clone() };
+            (id.clone(), Record { stamp, value })
         })
         .collect();
     super::merge_items(current, &changes);
@@ -1815,6 +1826,31 @@ mod connection_merge_tests {
         assert_eq!(names(&a.list), list(&[("ca", "A on older"), ("cb", "B on a")]));
         let cc = &doc[CONNECTION_ITEMS][&item_id(&Shape::Set, &conn("cc", ""))];
         assert_eq!((cc.value.as_ref(), cc.stamp.0), (None, 50));
+        assert!(!removes_key(cc), "a removal from a whole list keeps the key");
+    }
+
+    #[test]
+    fn a_stale_whole_list_cannot_restore_a_removed_connection() {
+        let mut doc = Blocks::new();
+        let (mut a, mut b) = pair(&mut doc);
+        let mut older = OlderBuild { checkpoint: Checkpoint::default(), list: json!([]) };
+        older.sync(&mut doc, 12);
+        let stale = older.list.clone();
+        a.remove("cb");
+        a.sync(&mut doc, 20);
+        let cb = item_id(&Shape::Set, &conn("cb", ""));
+        assert!(removes_key(&doc[CONNECTION_ITEMS][&cb]), "a removal here removes the key");
+        // the older build renames ca on its stale copy, which still names cb
+        older.list = stale;
+        for c in older.list.as_array_mut().unwrap() {
+            if c["id"] == "ca" {
+                c["name"] = json!("A on older");
+            }
+        }
+        older.sync(&mut doc, 30);
+        b.sync(&mut doc, 31);
+        assert_eq!(names(&b.list), list(&[("ca", "A on older")]));
+        assert_eq!(doc[CONNECTION_ITEMS][&cb].value, None);
     }
 
     #[test]
