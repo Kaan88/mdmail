@@ -674,12 +674,16 @@ impl Snapshot {
     /// The per-connection baseline of a profile an older build synced, from its whole-list one:
     /// the local list when it is unchanged since, else the document's list when that is the one
     /// last applied here (an exact three-way base: only what changed here becomes an edit). When
-    /// neither matches, the local list counts as edited in full, as the older build would have
-    /// sent it.
+    /// both changed, the document's records and this device's last check-in (`last_sync`) decide
+    /// per connection: one not changed since that check-in is compared with the local list (a
+    /// local edit goes out, and one missing here was removed here: a tombstone goes out); one
+    /// changed since keeps the document's version. Without records or a check-in, the local
+    /// list counts as edited in full, as the older build would have sent it.
     pub(super) fn carry_connection_baseline(
         &self,
         applied: &mut Blocks<String>,
-        document: Option<&Value>,
+        document: &Blocks<Record>,
+        last_sync: Option<i64>,
     ) {
         if !self.needs_connection_baseline(applied) {
             return;
@@ -688,10 +692,24 @@ impl Snapshot {
         let whole = &applied[CONNECTIONS];
         let items = if *whole == hashes(&Shape::Value, local) {
             hashes(&Shape::Set, local)
-        } else if let Some(document) =
-            document.filter(|document| *whole == hashes(&Shape::Value, document))
+        } else if let Some(list) = Self::document_connections(document)
+            .filter(|list| *whole == hashes(&Shape::Value, list))
         {
-            hashes(&Shape::Set, document)
+            hashes(&Shape::Set, list)
+        } else if let (Some(records), Some(since)) = (document.get(CONNECTION_ITEMS), last_sync) {
+            let here = split(&Shape::Set, local);
+            records
+                .iter()
+                .filter_map(|(id, record)| {
+                    let base = match (&record.value, here.get(id)) {
+                        (Some(value), _) if record.stamp.0 <= since => value,
+                        (_, Some(value)) => value,
+                        // changed elsewhere since and not here: the document's comes in
+                        _ => return None,
+                    };
+                    Some((id.clone(), value_digest(base)))
+                })
+                .collect()
         } else {
             BTreeMap::new()
         };
@@ -699,7 +717,7 @@ impl Snapshot {
     }
 
     /// The whole list as the document holds it.
-    pub(super) fn document_connections(items: &Blocks<Record>) -> Option<&Value> {
+    fn document_connections(items: &Blocks<Record>) -> Option<&Value> {
         items.get(CONNECTIONS)?.get("")?.value.as_ref()
     }
 
@@ -1919,20 +1937,24 @@ mod connection_merge_tests {
             values: Blocks::new(),
         };
         let mut unchanged = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &value))]);
-        snapshot.carry_connection_baseline(&mut unchanged, None);
+        snapshot.carry_connection_baseline(&mut unchanged, &Blocks::new(), None);
         assert_eq!(unchanged[CONNECTION_ITEMS], hashes(&Shape::Set, &value));
         // edited here since the last sync, which applied the document's list: exact base
         let last = json!([conn("ca", "A"), conn("cb", "B"), conn("cc", "C")]);
         let mut edited = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &last))]);
-        snapshot.carry_connection_baseline(&mut edited, Some(&last));
+        let document = Blocks::from([(
+            CONNECTIONS.into(),
+            Items::from([(String::new(), Record { stamp: Stamp(5, "x".into()), value: Some(last.clone()) })]),
+        )]);
+        snapshot.carry_connection_baseline(&mut edited, &document, None);
         assert_eq!(edited[CONNECTION_ITEMS], hashes(&Shape::Set, &last));
         // the document changed too: every connection here counts as edited
         let mut edited = Blocks::from([(CONNECTIONS.into(), hashes(&Shape::Value, &json!([])))]);
-        snapshot.carry_connection_baseline(&mut edited, Some(&last));
-        assert!(edited[CONNECTION_ITEMS].is_empty());
+        snapshot.carry_connection_baseline(&mut edited, &document, Some(10));
+        assert!(edited[CONNECTION_ITEMS].is_empty(), "no records: edited in full");
         // never synced: first contact, no baseline
         let mut fresh = Blocks::new();
-        snapshot.carry_connection_baseline(&mut fresh, Some(&last));
+        snapshot.carry_connection_baseline(&mut fresh, &document, None);
         assert!(fresh.is_empty());
     }
 
