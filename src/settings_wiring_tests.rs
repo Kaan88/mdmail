@@ -509,7 +509,7 @@ fn no_page_has_an_empty_heading_and_accessibility_has_no_pointer_rows() {
     let schema = settings::schema_value();
     let tab = schema["tabs"].as_array().unwrap().iter().find(|t| t["id"] == "accessibility").unwrap();
     let pointers: Vec<&str> = tab["rows"].as_array().unwrap().iter()
-        .filter(|r| r["kind"] == "info" && r["key"].as_str().unwrap_or("").is_empty() && r["label"] != "Keyboard shortcuts" && r["label"] != "Text size and motion")
+        .filter(|r| r["kind"] == "info" && r["key"].as_str().unwrap_or("").is_empty() && r["label"] != "Keyboard shortcuts")
         .filter_map(|r| r["label"].as_str()).collect();
     assert!(pointers.is_empty(), "pointer rows left: {pointers:?}");
 }

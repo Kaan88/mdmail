@@ -490,7 +490,7 @@ What changes, to mirror Bulwark's admin shell:
 | Accessibility | `singleKeyShortcuts` | Accessibility › Keyboard and focus | |
 | Accessibility | `mailMinFontSize`, `mailOverrideStyles`, `mailFitWidth` | Accessibility › Mail | |
 | Accessibility | `a11y.reset` | Accessibility › Reset | `a11y::reset_keys()` must match the new page contents (it is page-scoped since 0.7.0) |
-| Accessibility | info rows ("Density and toolbar labels", …) | drop | "link rows not built" rule (ROADMAP); search aliases cover them |
+| Accessibility | info rows ("Density and toolbar labels", …) | drop | "link rows not built" rule (ROADMAP); never drawn; search aliases for their words are a separate task |
 | Message list › Message list | `disableThreading`, `groupListByDate`, `showPreview`, `tintListRowsByTag`, `showVerificationCodes`, `showAttachmentChips`, `showTagChips`, `mvInboxType`, `mvUnreadSectionSize` | Message list › Display | |
 | Message list › Message list | `emailsPerPage` | Message list › Loading & search | as Bulwark |
 | Message list › Quick actions | `hoverAction:*`, `hoverActionsMode`, `hoverActionsCorner` | Message list › Quick actions | |
