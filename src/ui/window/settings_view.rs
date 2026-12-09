@@ -545,13 +545,13 @@ impl Shell {
     pub(super) fn settings_filters_refresh(&mut self) {
         if self.view != RailItem::Settings { return; }
         let Session::Live { client, .. } = &self.session else { return };
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES && p.server_ready) else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::FILTERS && p.server_ready) else { return };
         // not under typed text, an open editor, or more often than once a minute
         if page.busy_typing() || page.refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) { return; }
         let Some(srv) = page.srv.clone() else { return };
         if srv.lock().unwrap_or_else(|e| e.into_inner()).rule_editor.is_some() { return; }
         page.refreshed = Some(std::time::Instant::now());
-        let (c, parts) = (client.clone(), sp::server_parts(crate::settings::page::RULES));
+        let (c, parts) = (client.clone(), sp::server_parts(crate::settings::page::FILTERS));
         server_queue(Box::new(move || {
             let was = srv.lock().unwrap_or_else(|e| e.into_inner()).filters_loaded;
             let ok = load_parts(&parts, &c, &srv);
@@ -564,7 +564,7 @@ impl Shell {
             }
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
-                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES && !p.busy_typing()) { p.load(); }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::FILTERS && !p.busy_typing()) { p.load(); }
                 cx.request_redraw_all();
             });
         }));
@@ -638,7 +638,7 @@ impl Shell {
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
                     // Restore and Load more are not saves
-                    Ok(()) if tab == "recover" => String::new().as_info(),
+                    Ok(()) if tab == crate::settings::page::RECOVERY => String::new().as_info(),
                     Ok(()) => Status::success("Saved."),
                     Err(e) if e.starts_with("Not saved:") => Status::error(e),
                     Err(e) => Status::error(format!("Not saved: {e}")),
@@ -896,7 +896,7 @@ impl Shell {
 
     pub(super) fn settings_rule_folder(&mut self, cx: &mut Cx<'_, Msg>, key: &str, editor: &Arc<()>, folder: &str) {
         if self.view != RailItem::Settings { return; }
-        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::RULES) else { return };
+        let Some(page) = self.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::FILTERS) else { return };
         let changed = page.srv.as_ref().and_then(|cache| cache.lock().ok())
             .is_some_and(|mut cache| crate::rule_settings::choose_folder(&mut cache, key, editor, folder));
         if changed { page.load(); cx.request_redraw_all(); }
@@ -1918,7 +1918,7 @@ mod tests {
         assert!(shell.leave_settings_notice().is_none(), "the notice is consumed once");
     }
 
-    /// A shell in Settings on Rules & auto-reply, the reply read into the server cache.
+    /// A shell in Settings on Out of office, the reply read into the server cache.
     fn shell_on_the_reply() -> super::Shell {
         use super::*;
         let mut shell = Shell::new(true);
@@ -1934,7 +1934,7 @@ mod tests {
         let mut page = sp::Page::new(false, settings::Account::default());
         page.login = Some(shell.rec_account());
         page.srv = Some(srv);
-        assert!(page.open_id(settings::page::RULES));
+        assert!(page.open_id(settings::page::VACATION));
         page.server_ready = true;
         page.load();
         shell.settings_page = Some(page);
@@ -2009,7 +2009,7 @@ mod tests {
         // the reply's subject typed, the keyboard still in it, then a search for another page
         let mut shell = shell_on_the_reply();
         let page = shell.settings_page.as_mut().unwrap();
-        let id = page.row_by_key(settings::page::RULES, "server.vacation.subject").expect("the subject") as u32;
+        let id = page.row_by_key(settings::page::VACATION, "server.vacation.subject").expect("the subject") as u32;
         let mut bmp = mdshared_text::Bitmap::new(1280, 1600);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         page.form.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &crate::ui::metrics::Colours::new(false).pal,
@@ -2017,7 +2017,7 @@ mod tests {
         assert!(page.form.focus_row(id));
         page.key(&KeyName::Char('B'), Mods::default(), Some("Back Monday"));
         page.search("appearance");
-        assert_ne!(page.tab_id(), settings::page::RULES, "the search took the page away");
+        assert_ne!(page.tab_id(), settings::page::VACATION, "the search took the page away");
         // the page keeps what it did for the window: the search's handler must run it now
         let acts = page.take_deferred();
         assert!(matches!(acts.as_slice(), [Act::Server(key, _)] if key == "server.vacation.subject"), "{acts:?}");

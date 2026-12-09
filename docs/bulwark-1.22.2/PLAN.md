@@ -146,7 +146,8 @@ Lanes, in order (S about half a day, M one to two days; detail in settings-plan.
 2. Swap `privacy`→`security` and `backup`→`about`, split out Troubleshooting (M). Done 2026-12-09 (branch `settings/lane2-ids`).
 3. Privacy & security page (S). Done 2026-12-09 (branch `settings/lane3-privacy`).
 4. Account absorbs Addresses (M). Done 2026-12-09 (branch `settings/lane4-account`).
-5. Filters, Out of office and Recover deleted items as their own pages (M), with 6. Desktop app page (S).
+5. Filters, Out of office and Recover deleted items as their own pages (M). Done 2026-12-09 (branch `settings/lane5-rules`).
+6. Desktop app page (S).
 7. Message list absorbs Deleting & retention (S).
 8. Reading › Downloads (S).
 9. Notifications in Bulwark's order (S).
