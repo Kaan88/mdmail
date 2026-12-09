@@ -104,14 +104,14 @@ var a=near.call(t,'a,area');if(!a)return;
 var tag=gTN.call(a),url=tag==='AREA'?hrefArea.call(a):tag==='A'?hrefA.call(a):attr.call(a,'href')||attr.call(a,'xlink:href');
 if(!url)return;e.preventDefault();if(cur===f)post('link:'+f._s+':'+url)}catch(x){}}
 // the web link under `t` and its visible text, or null
-var gTC=Object.getOwnPropertyDescriptor(Node.prototype,'textContent').get,SL2=['co','com','net','org','gov','ac','edu','or','ne','go','gob','nic'];
-function webLink(t){try{if(t&&gNT.call(t)!==1)t=gPE.call(t);if(!t)return null;var a=near.call(t,'a[href],area[href]');if(!a)return null;
-var url=gTN.call(a)==='AREA'?hrefArea.call(a):hrefA.call(a);if(!/^https?:\/\//i.test(url||''))return null;
+var gDoc=Object.getOwnPropertyDescriptor(Node.prototype,'ownerDocument').get,gTC=Object.getOwnPropertyDescriptor(Node.prototype,'textContent').get,SL2=['co','com','net','org','gov','ac','edu','or','ne','go','gob','nic'];
+function webLink(t){try{if(t&&gNT.call(t)!==1)t=gPE.call(t);if(!t)return null;var a=near.call(t,'a,area');if(!a)return null;
+var tn=gTN.call(a),url=tn==='AREA'?hrefArea.call(a):tn==='A'?hrefA.call(a):new URL(attr.call(a,'href')||attr.call(a,'xlink:href')||'',gURL.call(gDoc.call(a))).href;if(!/^https?:\/\//i.test(url||''))return null;
 return [url,(gTC.call(a)||'').replace(/\s+/g,' ').trim().slice(0,300)]}catch(x){return null}}
 // worth asking the app about (it decides: webview::link_warning): a user name or `xn--` in the
 // address, or text that looks like an address at all
 function suspect(l){var m=/^https?:\/\/([^\/?#]*)/i.exec(l[0]),au=m?m[1]:'';
-return au.indexOf('@')>=0||/(^|\.)xn--/i.test(au)||/^(https?:\/\/)?[^\s\/@]+\.[a-z¡-￿]{2,}([\/?#:]\S*)?$/i.test(l[1])}
+return au.indexOf('@')>=0||/(^|\.)xn--/i.test(au)||(l[1].indexOf('.')>=0&&!/\s/.test(l[1]))}
 function riskLink(e,f,button){try{if(!e.isTrusted||e.defaultPrevented||e.button!==button)return;var l=webLink(e.target);if(!l||!suspect(l))return;
 e.preventDefault();e.stopImmediatePropagation();if(cur===f)post('riskylink:'+f._s+':'+JSON.stringify(l))}catch(x){}}
 // the status bubble in the shell's own corner (outside the message): the host, its registered
@@ -120,9 +120,12 @@ var tip=null;
 function tipHide(){if(tip)tip.style.display='none'}
 function tipFor(t){try{var l=webLink(t);if(!l){tipHide();return}var u=new URL(l[0]),h=u.hostname,lab=h.split('.'),n=lab.length,
 k=/^[\d.]+$|:/.test(h)?n:(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
-if(!tip){tip=document.createElement('div');tip.style.cssText='position:fixed;left:4px;bottom:4px;max-width:calc(100% - 8px);box-sizing:border-box;padding:2px 8px;font:12px/18px system-ui,sans-serif;background:#2b2b2b;color:#e8e8e8;border:1px solid #555;border-radius:4px;z-index:2147483647;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none';document.body.appendChild(tip)}
+if(!tip){tip=document.createElement('div');tip.style.cssText='position:fixed;left:4px;bottom:4px;max-width:calc(100% - 8px);box-sizing:border-box;padding:2px 8px;font:12px/18px system-ui,sans-serif;background:#2b2b2b;color:#e8e8e8;border:1px solid #555;border-radius:4px;z-index:2147483647;pointer-events:none;white-space:nowrap;overflow:hidden;display:none;direction:ltr';document.body.appendChild(tip)}
 tip.textContent='';var pre=(u.username?u.username+'@':'')+lab.slice(0,n-k).join('.')+(n>k?'.':''),b=document.createElement('b');b.textContent=lab.slice(n-k).join('.');
-tip.appendChild(document.createTextNode(u.protocol+'//'+pre));tip.appendChild(b);var rest=document.createElement('span');rest.style.opacity='0.7';rest.textContent=(u.port?':'+u.port:'')+u.pathname+u.search;tip.appendChild(rest);tip.style.display='block'}catch(x){tipHide()}}
+// the prefix gives way on the left (an ellipsis), the registered name always shows whole, the path last
+var pv=document.createElement('span');pv.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap';
+pv.appendChild(document.createTextNode('\u2066'+u.protocol+'//'+pre+'\u2069'));tip.appendChild(pv);tip.appendChild(b);
+var rest=document.createElement('span');rest.style.opacity='0.7';rest.textContent=(u.port?':'+u.port:'')+u.pathname+u.search;tip.appendChild(rest);tip.style.display='block'}catch(x){tipHide()}}
 function readerTools(d,f){
  // Mail cannot run its own script. Only the shell's own Copy code buttons post code text (for the app's preview).
  var style=mkEl.call(d,'style');

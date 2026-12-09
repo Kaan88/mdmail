@@ -415,7 +415,9 @@ impl Shell {
             BodyCmd::OpenLink | BodyCmd::ComposeTo => {
                 if let Some(u) = link_url(link.as_ref()) {
                     self.body.last = format!("link {u}{}", if links_off { " (links off)" } else { "" });
-                    self.follow_link_with(cx, &u, links_off);
+                    // a web link is asked about as a click on it is (`follow_checked_link`)
+                    if matches!(c, BodyCmd::OpenLink) { self.follow_checked_link(cx, &u, &hit.link_text, links_off); }
+                    else { self.follow_link_with(cx, &u, links_off); }
                 }
             }
             BodyCmd::CopyLink => if let Some(Link::Web(u)) = &link {

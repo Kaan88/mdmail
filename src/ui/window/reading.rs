@@ -1890,7 +1890,7 @@ impl Shell {
         dlg.finish(p, &pal, &fr);
         let c = fr.content;
         if let Some((_, why)) = &q.link {
-            p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &format!("It goes to {}", q.name), pal.text, c.w);
+            p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &format!("It goes to {}", crate::ui::body_menu::host_hint(&q.name, 48)), pal.text, c.w);
             p.text(Face::Ui, m.text, c.x, c.y + 32.0, why, pal.text, c.w);
             p.text(Face::Ui, m.text_small, c.x, c.y + 54.0, "Open it only when you trust where it goes.", pal.muted, c.w);
             return;
@@ -2796,7 +2796,7 @@ pub(super) fn switch_gate(active: bool, ev: &WebEvent) -> SwitchGate {
     if !active { return SwitchGate::Pass; }
     match ev {
         WebEvent::Key { name: KeyName::Escape, repeat: false, .. } => SwitchGate::Cancel,
-        WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::CopyCode(..) | WebEvent::Wheel(_) => SwitchGate::Drop,
+        WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..) | WebEvent::Wheel(_) => SwitchGate::Drop,
         _ => SwitchGate::Pass,
     }
 }

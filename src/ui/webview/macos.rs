@@ -253,7 +253,7 @@ impl MailWeb {
                     None => return,
                 };
                 let body = req.body();
-                if let Some((source, _)) = body.strip_prefix("link:").and_then(super::page_input) {
+                if let Some((source, _)) = body.strip_prefix("link:").or_else(|| body.strip_prefix("riskylink:")).and_then(super::page_input) {
                     if source == 0 || source != show.get().1 {
                         return;
                     }
