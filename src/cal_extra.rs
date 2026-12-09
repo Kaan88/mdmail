@@ -371,6 +371,11 @@ pub fn quick_task(t: &str, today: NaiveDate) -> Option<(String, String)> {
 }
 
 const TASK_ALERT_MIN: [i64; 7] = [-1, 0, 5, 15, 30, 60, 1440];
+/// The reminder choices of the task editor, by [`TaskForm::alert`] (Bulwark task-modal).
+pub const TASK_ALERTS: [&str; 7] = ["None", "When due", "5 minutes before", "15 minutes before", "30 minutes before", "1 hour before", "1 day before"];
+/// [`TaskForm::alert`] of a first reminder the choices can't show (another offset, a set time):
+/// kept as it is until another choice is made.
+pub const TASK_ALERT_CUSTOM: i32 = 7;
 
 /// The lists a task can go in: the user's own calendars, not subscriptions (`subs`).
 pub fn own_lists<'a>(cals: &'a [Value], subs: &[String]) -> Vec<&'a Value> {
@@ -391,8 +396,12 @@ pub struct TaskForm {
     pub progress: i32,
     /// 0 none, 1 daily, 2 weekly, 3 monthly, 4 yearly, 5 a custom rule (kept as it is)
     pub repeat: i32,
-    /// index into the reminder choices (0 none)
+    /// index into the reminder choices (0 none), [`TASK_ALERT_CUSTOM`] one they can't show
     pub alert: i32,
+    /// The alerts the task carried when read (the editor changes the first one and keeps the
+    /// others, Bulwark #504), and whether they were the calendar's defaults.
+    pub alerts: Value,
+    pub default_alerts: bool,
     /// The steps (a checklist): title and done.
     pub steps: Vec<(String, bool)>,
     /// The task list (calendar id, namespaced).
@@ -409,7 +418,11 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
     let Some(t) = t else { return TaskForm { due_time: "09:00".into(), ..Default::default() } };
     let due = t["due"].as_str().and_then(parse_local);
     let timed = due.is_some() && t["showWithoutTime"] != true && due.is_some_and(|d| d.time() != NaiveTime::MIN || t["showWithoutTime"] == false);
-    let alert = t["alerts"].as_object().and_then(|m| m.values().next()).and_then(|a| a["trigger"]["offset"].as_str()).and_then(crate::reminders::offset_ms);
+    let first = t["alerts"].as_object().and_then(|m| m.values().next());
+    let alert = first.map(|a| {
+        let ms = (a["trigger"]["@type"] != "AbsoluteTrigger").then(|| a["trigger"]["offset"].as_str().and_then(crate::reminders::offset_ms)).flatten();
+        ms.and_then(|ms| TASK_ALERT_MIN.iter().position(|m| *m >= 0 && *m * 60_000 == -ms)).map_or(TASK_ALERT_CUSTOM, |i| i as i32)
+    });
     TaskForm {
         title: t["title"].as_str().unwrap_or("").into(),
         notes: t["description"].as_str().unwrap_or("").into(),
@@ -423,7 +436,9 @@ pub fn task_form(t: Option<&Value>) -> TaskForm {
             Some(r) if r.is_simple() => match r.freq.as_str() { "daily" => 1, "weekly" => 2, "monthly" => 3, _ => 4 },
             Some(_) => 5,
         },
-        alert: alert.and_then(|ms| TASK_ALERT_MIN.iter().position(|m| *m >= 0 && *m * 60_000 == -ms)).unwrap_or(0) as i32,
+        alert: alert.unwrap_or(0),
+        alerts: t["alerts"].as_object().filter(|m| !m.is_empty()).map_or(Value::Null, |m| Value::Object(m.clone())),
+        default_alerts: t["useDefaultAlerts"] == true,
         steps: task_steps(t),
         list: calendar::first_calendar(t),
     }
@@ -446,6 +461,24 @@ pub fn task_patch(old: &TaskForm, new: &TaskForm, tz: &str) -> Map<String, Value
         b.insert("checklist".into(), if new.steps.is_empty() { Value::Null } else { Value::Array(new.steps.iter().map(|(t, d)| json!({"title": t, "done": d})).collect()) });
     }
     if new.list != old.list && !new.list.is_empty() { b.insert("calendarIds".into(), json!({ new.list.clone(): true })); }
+    if let (Some(edited), Some(had)) = (b.get("alerts").cloned(), old.alerts.as_object()) {
+        // the choice changes the first alert (the one shown); the others stay (Bulwark #504);
+        // a cleared due date takes them all off (nothing to be relative to)
+        let mut merged: Vec<(String, Value)> = had.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        match edited.as_object().and_then(|m| m.values().next()).cloned() {
+            Some(a) => merged[0].1 = a,
+            None if new.due_date.trim().is_empty() => merged.clear(),
+            None => { merged.remove(0); }
+        }
+        // the calendar's defaults become the task's own, under ids Stalwart does not drop
+        if old.default_alerts {
+            b.insert("useDefaultAlerts".into(), json!(false));
+            for (i, kv) in merged.iter_mut().enumerate() { kv.0 = format!("own-{}", i + 1); }
+        }
+        b.insert("alerts".into(), if merged.is_empty() { Value::Null } else { Value::Object(merged.into_iter().collect()) });
+    } else if old.default_alerts && b.contains_key("alerts") {
+        b.insert("useDefaultAlerts".into(), json!(false));
+    }
     b
 }
 
@@ -477,6 +510,8 @@ pub fn task_fields(title: &str, notes: &str, due: &str, time: Option<&str>, prio
     m.insert("progress".into(), json!(["needs-action", "in-process", "completed", "cancelled"][progress.clamp(0, 3) as usize]));
     // 5 is a custom rule the editor does not hold: it stays out
     if repeat != 5 { m.insert("recurrenceRules".into(), match repeat { 1..=4 => json!([Rule::simple(["daily", "weekly", "monthly", "yearly"][repeat as usize - 1]).to_json()]), _ => Value::Null }); }
+    // a reminder the choices can't show stays as it is
+    if alert == TASK_ALERT_CUSTOM { return Ok(m); }
     let mins = TASK_ALERT_MIN[alert.clamp(0, 6) as usize];
     m.insert("alerts".into(), if mins < 0 || due.is_empty() { Value::Null } else {
         json!({"alert1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": if mins == 0 { "PT0S".to_string() } else { format!("-PT{mins}M") }, "relativeTo": "end"}, "action": "display"}})
@@ -1624,6 +1659,88 @@ mod tests {
         assert!(f["due"].is_null() && f["alerts"].is_null());
         assert_eq!(f["progress"], "completed");
         assert!(task_fields("x", "", "20-11", None, 0, 0, 0, 0, "UTC").is_err());
+    }
+
+    #[test]
+    fn task_reminders_round_trip_and_merge() {
+        let base = json!({"id": "t1", "@type": "Task", "title": "Pay rent", "due": "2026-12-01T09:00:00", "timeZone": "UTC", "showWithoutTime": false, "calendarIds": {"c1": true}});
+        // every choice reads back as itself
+        for i in 1..TASK_ALERTS.len() as i32 {
+            let f = task_fields("Pay rent", "", "2026-12-01", Some("09:00"), 0, 0, 0, i, "UTC").unwrap();
+            let mut t = base.clone();
+            t["alerts"] = f["alerts"].clone();
+            assert_eq!(task_form(Some(&t)).alert, i, "choice {i}");
+            assert_eq!(f["alerts"]["alert1"]["trigger"]["relativeTo"], "end", "before the due date");
+        }
+        // hours and days read as the matching choice
+        let mut t = base.clone();
+        t["alerts"] = json!({"a": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT1H", "relativeTo": "end"}}});
+        assert_eq!(task_form(Some(&t)).alert, 5);
+        // none set, then one chosen: a new map
+        let old = task_form(Some(&base));
+        assert_eq!(old.alert, 0);
+        let mut f = old.clone();
+        f.alert = 3;
+        let p = task_patch(&old, &f, "UTC");
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["alerts"]);
+        assert_eq!(p["alerts"]["alert1"]["trigger"]["offset"], "-PT15M");
+        // an offset the choices can't show is kept untouched, and an untouched one sends nothing
+        let mut t = base.clone();
+        t["alerts"] = json!({"x": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT2H", "relativeTo": "end"}},
+            "y": {"@type": "Alert", "trigger": {"@type": "AbsoluteTrigger", "when": "2026-11-30T08:00:00Z"}}});
+        let old = task_form(Some(&t));
+        assert_eq!(old.alert, TASK_ALERT_CUSTOM);
+        let mut f = old.clone();
+        f.priority = 1;
+        assert!(!task_patch(&old, &f, "UTC").contains_key("alerts"));
+        // changing it changes the first alert only; the second stays
+        let mut f = old.clone();
+        f.alert = 6;
+        let p = task_patch(&old, &f, "UTC");
+        assert_eq!(p["alerts"]["x"]["trigger"]["offset"], "-PT1440M");
+        assert_eq!(p["alerts"]["y"], t["alerts"]["y"]);
+        // None takes the first away and keeps the second
+        let mut f = old.clone();
+        f.alert = 0;
+        let p = task_patch(&old, &f, "UTC");
+        assert_eq!(p["alerts"].as_object().unwrap().keys().collect::<Vec<_>>(), ["y"]);
+        // the due date cleared takes them all off
+        let mut f = old.clone();
+        f.due_date.clear();
+        f.alert = 0;
+        assert!(task_patch(&old, &f, "UTC")["alerts"].is_null());
+        // the calendar's defaults become the task's own under new ids
+        let mut t = base.clone();
+        t["useDefaultAlerts"] = json!(true);
+        t["alerts"] = json!({"default-1": {"@type": "Alert", "trigger": {"@type": "OffsetTrigger", "offset": "-PT5M", "relativeTo": "end"}}});
+        let old = task_form(Some(&t));
+        assert!(old.default_alerts && old.alert == 2);
+        let mut f = old.clone();
+        f.alert = 4;
+        let p = task_patch(&old, &f, "UTC");
+        assert_eq!(p["useDefaultAlerts"], false);
+        assert_eq!(p["alerts"]["own-1"]["trigger"]["offset"], "-PT30M");
+        assert!(p["alerts"].get("default-1").is_none());
+        // a task saved with a reminder fires through the reminders path
+        let mut t = base.clone();
+        t["id"] = json!("t9");
+        t["alerts"] = task_fields("Pay rent", "", "2026-12-01", Some("09:00"), 0, 0, 0, 3, "UTC").unwrap()["alerts"].clone();
+        let due = crate::reminders::due_between(&[t], &[], 0, i64::MAX, true);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].task);
+        assert_eq!(due[0].fire_ms, due[0].start_ms.unwrap() - 15 * 60_000);
+    }
+
+    #[test]
+    fn task_status_round_trips() {
+        let t = json!({"id": "t1", "@type": "Task", "title": "x", "progress": "in-process", "calendarIds": {"c1": true}});
+        let old = task_form(Some(&t));
+        assert_eq!(old.progress, 1);
+        for (i, name) in ["needs-action", "completed", "cancelled"].iter().enumerate() {
+            let mut f = old.clone();
+            f.progress = [0, 2, 3][i];
+            assert_eq!(task_patch(&old, &f, "UTC")["progress"], *name);
+        }
     }
 
     #[test]

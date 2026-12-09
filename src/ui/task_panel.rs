@@ -1,5 +1,5 @@
 //! The Tasks view's side panel (mockup `cal-tasks.html`, Bulwark task-modal.tsx): the title, done,
-//! due date and time, priority, list, repeat, the steps (a checklist) and the notes of one task.
+//! due date and time, priority, list, repeat, reminder, status, the steps (a checklist) and the notes of one task.
 //! It edits a [`TaskForm`]; what goes to the server is [`cal_extra::task_patch`] of the form
 //! against the last one written, so only what changed is sent. Choices write at once; text
 //! (title, a step, notes) writes when it is left (Enter, another place pressed, the panel closed).
@@ -31,6 +31,9 @@ const TIME_W_24H: f32 = 76.0;
 const TIME_W_12H: f32 = 96.0;
 const NOTES_H: f32 = 84.0;
 const REPEATS: [&str; 5] = ["Never", "Daily", "Weekly", "Monthly", "Yearly"];
+/// The task's progress, by [`TaskForm::progress`] (Bulwark task-modal's Progress).
+const STATUSES: [&str; 4] = ["Not started", "In progress", "Completed", "Cancelled"];
+const CUSTOM_REMINDER: &str = "Custom reminder";
 
 /// What the panel asks of the page.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,10 +54,10 @@ pub enum TAct {
 enum PFoc { None, Title, Due, DueTime, Step, Notes, RetryNotes }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Step(usize), StepRemove(usize), AddStep, StepField, Notes, RetryNotes }
+enum PHit { Close, Delete, Done, Title, Due, Time, Prio(usize), List, Repeat, Reminder, Status, Step(usize), StepRemove(usize), AddStep, StepField, Notes, RetryNotes }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { List, Repeat }
+enum DropKind { List, Repeat, Reminder, Status }
 
 pub struct TaskPanel {
     pub id: String,
@@ -170,6 +173,7 @@ impl TaskPanel {
             due_date: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             has_time: time.is_some(), due_time: time.map(|t| format!("{:02}:{:02}", t.hour(), t.minute())).unwrap_or_else(|| "09:00".into()),
             priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
+            alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts,
             steps: self.steps.clone(), list: self.list.clone(),
         }
     }
@@ -178,7 +182,7 @@ impl TaskPanel {
     pub fn summary(&self) -> Value {
         let f = self.form();
         serde_json::json!({"id": self.id, "title": f.title, "done": self.done, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
-            "list": f.list, "repeat": f.repeat, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
+            "list": f.list, "repeat": f.repeat, "reminder": f.alert, "progress": f.progress, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
     }
 
     // ---- the automation channel and tests set the fields as hands would ----
@@ -186,6 +190,10 @@ impl TaskPanel {
     pub fn set_notes(&mut self, t: &str) { self.notes.set_text(t); }
     pub fn set_priority(&mut self, level: i32) { self.priority = level.clamp(0, 3); }
     pub fn set_done(&mut self, on: bool) { self.done = on; }
+    /// A reminder choice ([`cal_extra::TASK_ALERTS`]).
+    pub fn set_alert(&mut self, n: i32) { if (0..cal_extra::TASK_ALERTS.len() as i32).contains(&n) { self.alert = n; } }
+    /// A status ([`STATUSES`]): Completed is the done box.
+    pub fn set_progress(&mut self, n: i32) { if (0..=3).contains(&n) { self.progress = n; self.done = n == 2; } }
     pub fn set_repeat(&mut self, n: i32) { if (0..=4).contains(&n) { self.repeat = n; self.repeat_text.clear(); } }
     pub fn set_due(&mut self, d: Option<NaiveDate>, time: Option<(u8, u8)>) {
         self.due.set_date(d.map(date_of));
@@ -331,7 +339,10 @@ impl TaskPanel {
     }
 
     fn drop_kind(hit: &PHit) -> Option<DropKind> {
-        match hit { PHit::List => Some(DropKind::List), PHit::Repeat => Some(DropKind::Repeat), _ => None }
+        match hit {
+            PHit::List => Some(DropKind::List), PHit::Repeat => Some(DropKind::Repeat),
+            PHit::Reminder => Some(DropKind::Reminder), PHit::Status => Some(DropKind::Status), _ => None,
+        }
     }
 
     fn dropdown_for(&self, kind: DropKind, anchor: Rect) -> Drop<DropKind> {
@@ -342,6 +353,12 @@ impl TaskPanel {
                 if self.repeat == 5 { items.push((format!("Custom: {}", self.repeat_text), None)); }
                 (items, self.repeat as usize)
             }
+            DropKind::Reminder => {
+                let mut items: Vec<_> = cal_extra::TASK_ALERTS.iter().map(|s| (s.to_string(), None)).collect();
+                if self.alert == cal_extra::TASK_ALERT_CUSTOM { items.push((CUSTOM_REMINDER.to_string(), None)); }
+                (items, self.alert.max(0) as usize)
+            }
+            DropKind::Status => (STATUSES.iter().map(|s| (s.to_string(), None)).collect(), self.status() as usize),
         };
         Drop::new(kind, anchor, items, selected)
     }
@@ -380,6 +397,8 @@ impl TaskPanel {
                 match kind {
                     DropKind::List => { if let Some(list) = self.lists.get(i) { self.list.clone_from(&list.0); } }
                     DropKind::Repeat => { if i < REPEATS.len() { self.repeat = i as i32; } }
+                    DropKind::Reminder => self.set_alert(i as i32),
+                    DropKind::Status => self.set_progress(i as i32),
                 }
                 Some(self.flush_idle())
             }
@@ -387,6 +406,9 @@ impl TaskPanel {
             _ => None,
         }
     }
+
+    /// The status the panel shows: the done box decides Completed.
+    fn status(&self) -> i32 { if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress } }
 
     fn commit_step_text(&mut self) {
         let t = self.step_field.text().trim().to_string();
@@ -402,6 +424,8 @@ impl TaskPanel {
         let mut order = vec![(Field(PFoc::Title), PHit::Title), (Field(PFoc::Due), PHit::Due)];
         if self.due.time().is_some() { order.push((Field(PFoc::DueTime), PHit::Due)); }
         order.extend([(Dropdown(DropKind::List), PHit::List), (Dropdown(DropKind::Repeat), PHit::Repeat)]);
+        if self.due.date().is_some() { order.push((Dropdown(DropKind::Reminder), PHit::Reminder)); }
+        order.push((Dropdown(DropKind::Status), PHit::Status));
         if self.adding { order.push((Field(PFoc::Step), PHit::StepField)); }
         order.push((Field(PFoc::Notes), PHit::Notes));
         if self.notes_failed && !self.locked { order.push((Field(PFoc::RetryNotes), PHit::RetryNotes)); }
@@ -554,6 +578,18 @@ impl TaskPanel {
         p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Repeat", pal.muted, LABEL_W);
         let rep = if self.repeat == 5 { self.repeat_text.clone() } else { REPEATS[(self.repeat as usize).min(4)].to_string() };
         self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), &rep, PHit::Repeat, None);
+        y += ROW + 8.0;
+        // reminder: relative to the due date, so only with one
+        if self.due.date().is_some() {
+            p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Reminder", pal.muted, LABEL_W);
+            let rem = cal_extra::TASK_ALERTS.get(self.alert.max(0) as usize).copied().unwrap_or(CUSTOM_REMINDER);
+            self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), rem, PHit::Reminder, None);
+            y += ROW + 8.0;
+        }
+        // status
+        p.text(Face::Ui, m.text_small, x0, y + ROW / 2.0, "Status", pal.muted, LABEL_W);
+        let st = STATUSES[self.status().clamp(0, 3) as usize];
+        self.dropdown(p, pal, Rect::new(cx, y, iw - LABEL_W, ROW), st, PHit::Status, None);
         y += ROW + 16.0;
         // steps
         let done_n = self.steps.iter().filter(|s| s.1).count();
@@ -744,6 +780,30 @@ mod tests {
         p.remove_step(0);
         let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
         assert_eq!(patch["checklist"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reminder_and_status_go_through() {
+        let mut p = panel();
+        p.set_alert(5);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch.keys().collect::<Vec<_>>(), ["alerts"]);
+        assert_eq!(patch["alerts"]["alert1"]["trigger"]["offset"], "-PT60M");
+        p.set_progress(1);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["progress"], "in-process");
+        assert!(!p.done);
+        p.set_progress(2);
+        assert!(p.done, "Completed ticks the box");
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["progress"], "completed");
+        p.set_progress(3);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert_eq!(patch["progress"], "cancelled");
+        p.set_alert(0);
+        let TAct::Patch(_, patch) = p.flush() else { panic!("a patch") };
+        assert!(patch["alerts"].is_null());
+        assert_eq!(p.dropdown_for(DropKind::Reminder, Rect::default()).kind, DropKind::Reminder);
     }
 
     #[test]
