@@ -72,7 +72,7 @@ planned, or delete it:
   sharing, meeting invitations and RSVP, server change notices, contact groups and mailing lists,
   organisation classification labels, the External sender chip and external-recipient warnings,
   outbound phishing reports, composer @mentions, calendar out-of-office blocks, the push relay URL,
-  fine text spacing, the colour-blind palette and contrast, printing leftovers, email templates and
+  fine text spacing, the colour-blind palette and contrast, printing leftovers and
   contact activity: [docs/ARCHIVE.md](docs/ARCHIVE.md) lists one group each (A-Q) with its parity
   rows and the revert commit.
 - **Kept from those groups.** A message marked `$phishing` keeps its warning and blocked links

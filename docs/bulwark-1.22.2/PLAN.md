@@ -88,7 +88,7 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 | Rich composer on by default (now behind `MDMAIL_RICH_COMPOSE=1`, `src/compose.rs:917`) | L | ROADMAP #1 |
 | Sender check shown: forged/unverified From warning and an SPF/DKIM/DMARC details panel (verdict already in `auth.rs`, `trust.rs`) | M | audit-mail |
 | Answer invitations you receive: restore archived group D (owner: yes, 2026-12-09) | M | audit-other, ARCHIVE.md |
-| Templates, with 1.22.2's "Save as template": restore archived group P (owner: yes, 2026-12-09) | M | audit-mail, ARCHIVE.md |
+| Templates, with 1.22.2's "Save as template": restore archived group P (owner: yes, 2026-12-09). **Done on `wave2/templates` (2026-12-09)**: group P reverted and reconciled; "Save as template…" in the reader's More menu | M | audit-mail, ARCHIVE.md |
 | Two-step sign-in setup QR code (`src/security.rs:500-503` shows only the secret) | S | audit-other |
 | Saved searches (1.22.2) | M | audit-mail |
 | Whole-account mail backup (`mailexport::export_account`, no entry point) | S | audit-other |

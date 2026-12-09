@@ -314,7 +314,7 @@ pub fn subtitle(id: &str) -> &'static str {
         "appearance" => "Customise the look and feel of mdmail.",
         "accessibility" => "Reading, contrast, motion and the keyboard.",
         "reading" => "Opening messages, attachments and remote content.",
-        "composing" => "Writing, replying and sending.",
+        "composing" => "Writing, replying, sending and templates.",
         "rules" => "The automatic reply while you are away, and the filters the server runs on new mail.",
         "folders" => "Organise mail with folders and tags.",
         "calendar" => "Views, working days, calendars and tasks.",

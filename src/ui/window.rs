@@ -25,6 +25,7 @@ mod overlays;
 mod reading;
 mod page_scroll;
 mod scheduled;
+mod msgtemplate;
 mod body_ctx;
 mod searching;
 mod settings_view;
@@ -425,6 +426,7 @@ pub struct Shell {
     fm: folder_menu::FolderUi,
     /// The Reschedule picker of a scheduled send and its write (`window/scheduled.rs`).
     sched: scheduled::SchedUi,
+    tpl: Option<msgtemplate::TplUi>,
     /// The demo's outbox (nothing goes out).
     demo_out: composing::DemoOut,
     /// What the composer keeps between composers (suggestion sources, quitting, the Undo link).
@@ -632,6 +634,7 @@ impl Shell {
             undo_stack: Default::default(),
             fm: Default::default(),
             sched: Default::default(),
+            tpl: None,
             demo_out: composing::DemoOut::default(),
             comp: composing::CompState::default(),
             desk: Shell::desk_new(),
@@ -3481,11 +3484,11 @@ impl Shell {
     }
 
     fn modal_beside_ask(&self) -> bool {
-        self.ov.modal() || self.admin_modal() || self.sched_modal()
+        self.ov.modal() || self.admin_modal() || self.sched_modal() || self.tpl_modal()
             || self.menu.as_ref().and_then(winmenu::WinMenu::picker_owner) == Some(winmenu::PickerOwner::Other)
     }
 
-    fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() || self.sched_modal() }
+    fn modal_open(&self) -> bool { self.popups().modal || self.composer_modal() || self.sched_modal() || self.tpl_modal() }
 
     /// The composer's send warnings dialog is up: it takes every key and press first
     /// (`warn_event`), and the title row's search, the menus, the list, the reader, the sidebar
@@ -5133,7 +5136,7 @@ impl App for Shell {
         if self.writing_event(cx, &event) || self.ai_settings_popover_event(cx, &event) { self.after(cx); return; }
         // a press (the focus moving, another pane, leaving the list) drops a pending `g`
         if matches!(event, Event::Press { .. }) { self.go_armed = None; }
-        if self.sched_event(cx, &event) { self.after(cx); return; }
+        if self.sched_event(cx, &event) || self.tpl_event(cx, &event) { self.after(cx); return; }
         if self.fm.ask.is_some() && self.folder_ui_event(cx, &event) { self.after(cx); return; }
         if self.files_overlay_event(cx, &event) { self.after(cx); return; }
         // the page-tools stop's arrows and Enter (the pages' icon buttons from the keyboard)
@@ -5867,6 +5870,7 @@ impl App for Shell {
         self.search_input.draw_menu(p, &pal, Rect::new(0.0, 0.0, w, h));
         if let Some(k) = self.composer.as_mut() { super::composer::draw_menus(p, &pal, Rect::new(0.0, 0.0, w, h), k); }
         self.draw_sched(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
+        self.draw_tpl(p, &pal, Rect::new(0.0, 0.0, w, h), cx.high_contrast());
         if self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
         self.draw_text_menus(p, w, h);
         let faded_popup = self.motion_end(cx, p, &f);

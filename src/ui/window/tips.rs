@@ -311,6 +311,7 @@ impl Shell {
             CPartTip::FromFiles => "Attach from Files".into(),
             CPartTip::ImagePrev => "Previous inline image".into(),
             CPartTip::ImageNext => "Next inline image".into(),
+            CPartTip::Templates => "Templates".into(),
             CPartTip::Proofread => "Proofread spelling".into(),
             CPartTip::Ai => "AI writing help".into(),
             CPartTip::Format(command) if command.hint().is_empty() => command.label().into(),
