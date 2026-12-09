@@ -93,7 +93,7 @@ Status (branch fix/plan-wave1): items 2, 3, 4, 6 and 7 are done; item 1 was done
 | Saved searches (1.22.2) — done: `saved_searches.rs`, Filters panel "Save search"/"Update saved search", listed in the search dropdown, synced by device sync (mail section) | M | audit-mail |
 | Whole-account mail backup (`mailexport::export_account`, no entry point) | S | audit-other |
 | Mail-apps setup panel (IMAP/SMTP/DAV hosts and ports next to App passwords) | S | audit-other |
-| Stalwart 1.2 server-side mail rules (`x:MailRule`, where Outlook and WebUI rules live) shown read-only next to Filters; junk lists are ROADMAP S5 | S | audit-other, ROADMAP S5 |
+| Stalwart 1.2 server-side mail rules (`x:MailRule`, where Outlook and WebUI rules live) shown read-only next to Filters; junk lists are ROADMAP S5. Done 2026-12-09 (wave2/server-rules): Filters > Server rules, says why when the server has none | S | audit-other, ROADMAP S5 |
 
 ## Wave 3: small everyday gaps (S each)
 
@@ -104,7 +104,7 @@ unsubscribed folders; search filters and syntax (to, subject, before, `body:`, s
 composer shortcuts (Ctrl+S, Ctrl+Shift+Enter, Ctrl+K, `n`); create event from a message; event
 editor fields from 1.21.3 to 1.22.1 (status, meeting link, overlap warning, default length);
 export event as .ics and Files copy/paste/duplicate (code exists, no UI); reply-only addresses;
-Admin domain DNS records and queue failure details; the Admin dashboard's message when the server
+Admin domain DNS records and queue failure details (done 2026-12-09, wave2/server-rules: Enter or double-click a row); the Admin dashboard's message when the server
 has no valid licence (fallback); OS high contrast and reduced motion on Linux and macOS.
 
 ## Settings reorganisation

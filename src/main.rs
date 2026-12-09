@@ -58,6 +58,7 @@ mod dlnames;
 mod glance;
 mod identities;
 mod masked;
+mod server_rules;
 mod subaddr;
 mod jmap;
 #[cfg(test)]

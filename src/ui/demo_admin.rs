@@ -130,6 +130,23 @@ pub fn section(section: &str, sub: &str) -> AdminPage {
     }
 }
 
+/// The demo's row details (`admin::fetch_details`), made up like the rest.
+pub fn details(id: &str) -> Result<Vec<(String, String)>, String> {
+    if id.starts_with("dns:") {
+        return Ok(crate::admin::zone_records("example.org. IN MX 10 mail.example.org.\n\
+            example.org. IN TXT \"v=spf1 mx -all\"\n\
+            _dmarc.example.org. IN TXT \"v=DMARC1; p=reject; rua=mailto:postmaster@example.org\"\n\
+            202612e._domainkey.example.org. IN TXT \"v=DKIM1; k=ed25519; p=MCowBQYDK2VwAyEA\"\n\
+            mail.example.org. IN A 192.0.2.10\n\
+            _submissions._tcp.example.org. IN SRV 0 1 465 mail.example.org.\n\
+            _imaps._tcp.example.org. IN SRV 0 1 993 mail.example.org.\n"));
+    }
+    Ok(crate::admin::queue_details(&serde_json::json!({"returnPath": "robin.ashgrove@example.org", "recipients": {
+        "ops@partner.example.net": {"retryCount": 2, "retryDue": "2026-12-02T14:40:00Z", "status": {"@type": "TemporaryFailure",
+            "errorType": "unexpectedResponse", "responseCode": 451, "responseEnhanced": "4.7.1", "responseMessage": "Greylisted, try again later", "responseHostname": "mx.partner.example.net"}},
+    }})))
+}
+
 /// What the demo's actions answer (nothing runs).
 pub fn run_action(id: &str) -> Result<Vec<(String, String)>, String> {
     Ok(match id {

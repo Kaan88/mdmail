@@ -615,6 +615,93 @@ pub fn delete_queued(c: &crate::jmap::Client, id: &str) -> Result<(), String> {
     Admin::new(c).ok_or("No admin key".to_string()).and_then(|a| a.call("x:QueuedMessage/set", json!({"destroy": [id]}))).map(|_| ())
 }
 
+// ---------------------------------------------------------------- details
+
+/// The ids a row's details are read under: `dns:<domain id>` (Domains) and `queue:<message id>`
+/// (Queue).
+pub fn details_id(section: &str, id: &str) -> Option<String> {
+    match section { "domains" => Some(format!("dns:{id}")), "queue" => Some(format!("queue:{id}")), _ => None }
+}
+
+/// The details dialog's title.
+pub fn details_title(id: &str) -> &'static str {
+    if id.starts_with("dns:") { "DNS records" } else if id.starts_with("queue:") { "Delivery details" } else { "" }
+}
+
+/// The records of a BIND zone file (Stalwart's computed `dnsZoneFile` of an x:Domain,
+/// `stalwart/crates/jmap/src/registry/get.rs:425-432@v1.2.4`): each as ("TYPE name", value).
+/// Comments, directives and blank lines are left out.
+pub fn zone_records(zone: &str) -> Vec<(String, String)> {
+    zone.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(';') && !l.starts_with('$')).map(|l| {
+        let t: Vec<&str> = l.split_whitespace().collect();
+        match t.iter().position(|x| x.eq_ignore_ascii_case("IN")) {
+            Some(i) if i >= 1 && i + 2 < t.len() => (format!("{} {}", t[i + 1].to_uppercase(), t[0].trim_end_matches('.')), t[i + 2..].join(" ")),
+            _ => (String::new(), l.to_string()),
+        }
+    }).collect()
+}
+
+/// Why a queued message is waiting or failed, per recipient (x:QueuedMessage `recipients`,
+/// `stalwart/crates/registry/src/schema/structs.rs:5672-5728, 1457-1471@v1.2.4`).
+pub fn queue_details(x: &Value) -> Vec<(String, String)> {
+    let mut out = vec![("From".to_string(), s(&x["returnPath"]))];
+    if !x["nextRetry"].is_null() { out.push(("Next retry".into(), when(&x["nextRetry"]))); }
+    let Some(rc) = x["recipients"].as_object() else { return out };
+    for (addr, r) in rc {
+        let st = &r["status"];
+        let kind = st["@type"].as_str().unwrap_or("");
+        let mut parts: Vec<String> = vec![];
+        if let Some(t) = st["errorType"].as_str() { parts.push(error_type(t).to_string()); }
+        let code = [s(&st["responseCode"]), s(&st["responseEnhanced"])].into_iter().filter(|c| !c.is_empty()).collect::<Vec<_>>().join(" ");
+        if !code.is_empty() { parts.push(code); }
+        for k in ["responseMessage", "errorMessage"] { if let Some(m) = st[k].as_str().filter(|m| !m.is_empty()) { parts.push(m.to_string()); } }
+        if let Some(h) = st["responseHostname"].as_str().filter(|h| !h.is_empty()) { parts.push(format!("from {h}")); }
+        if let Some(c) = st["errorCommand"].as_str().filter(|c| !c.is_empty()) { parts.push(format!("after {c}")); }
+        let head = match kind {
+            "Scheduled" => "Waiting to be delivered",
+            "Completed" => "Delivered",
+            "TemporaryFailure" => "Temporary failure, will retry",
+            "PermanentFailure" => "Failed permanently",
+            other => other,
+        };
+        out.push((addr.clone(), std::iter::once(head.to_string()).chain(parts).collect::<Vec<_>>().join(" · ")));
+        let tries = r["retryCount"].as_u64().unwrap_or(0);
+        if tries > 0 && kind == "TemporaryFailure" {
+            out.push((String::new(), format!("{tries} attempt{} so far · next {}", if tries == 1 { "" } else { "s" }, when(&r["retryDue"]))));
+        }
+    }
+    out
+}
+
+fn error_type(t: &str) -> &str {
+    match t {
+        "dnsError" => "DNS error", "unexpectedResponse" => "Refused by the receiving server", "connectionError" => "Connection error",
+        "tlsError" => "TLS error", "daneError" => "DANE error", "mtaStsError" => "MTA-STS error", "rateLimited" => "Rate limited",
+        "concurrencyLimited" => "Too many connections", "io" => "I/O error", "encryptionError" => "Encryption error", other => other,
+    }
+}
+
+/// Read a row's details (see [`details_id`]). Blocking: call off the UI thread.
+pub fn fetch_details(c: &crate::jmap::Client, id: &str) -> Result<Vec<(String, String)>, String> {
+    let a = Admin::new(c).ok_or_else(missing_key)?;
+    if let Some(d) = id.strip_prefix("dns:") {
+        let r = a.call("x:Domain/get", json!({"ids": [d], "properties": ["name", "dnsZoneFile"]}))?;
+        let zone = r["list"][0]["dnsZoneFile"].as_str().ok_or("The server did not send the DNS records for this domain.")?;
+        let recs = zone_records(zone);
+        if recs.is_empty() { return Err("The server has no DNS records for this domain.".into()); }
+        Ok(recs)
+    } else if let Some(q) = id.strip_prefix("queue:") {
+        let r = a.call("x:QueuedMessage/get", json!({"ids": [q]}))?;
+        let x = r["list"].get(0).filter(|x| x.is_object()).ok_or("That message is no longer in the queue.")?;
+        Ok(queue_details(x))
+    } else { Err("Nothing to show.".into()) }
+}
+
+/// The text a details dialog's Copy puts on the clipboard, one line each.
+pub fn details_text(lines: &[(String, String)]) -> String {
+    lines.iter().map(|(k, v)| if k.is_empty() { v.clone() } else { format!("{k}\t{v}") }).collect::<Vec<_>>().join("\n")
+}
+
 fn short(v: &Value) -> String {
     let t = match v {
         Value::String(x) => x.clone(),
@@ -752,5 +839,37 @@ mod tests {
         let bad = json!({"notCreated": {"action-0": {"type": "forbidden", "description": "No"}}});
         assert_eq!(action_result(&bad), Err("No".to_string()));
         assert_eq!(action_result(&json!({"created": {"action-0": {"id": "1"}}})), Ok(vec![]));
+    }
+
+    #[test]
+    fn dns_records_from_the_zone_file() {
+        let zone = "; zone for example.test\n$ORIGIN example.test.\n\nexample.test. 3600 IN MX 10 mail.example.test.\n_dmarc.example.test. IN TXT \"v=DMARC1; p=reject\"\nodd line\n";
+        assert_eq!(zone_records(zone), vec![
+            ("MX example.test".to_string(), "10 mail.example.test.".to_string()),
+            ("TXT _dmarc.example.test".to_string(), "\"v=DMARC1; p=reject\"".to_string()),
+            (String::new(), "odd line".to_string()),
+        ]);
+        assert_eq!(details_id("domains", "d1").as_deref(), Some("dns:d1"));
+        assert_eq!(details_id("queue", "q1").as_deref(), Some("queue:q1"));
+        assert_eq!(details_id("accounts", "a"), None);
+        assert_eq!(details_title("dns:d1"), "DNS records");
+        assert_eq!(details_text(&[("MX a".into(), "10 b".into()), (String::new(), "x".into())]), "MX a\t10 b\nx");
+    }
+
+    #[test]
+    fn why_a_queued_message_failed() {
+        let x = json!({"returnPath": "me@example.test", "nextRetry": null, "recipients": {
+            "bob@example.org": {"retryCount": 3, "retryDue": "2026-12-09T10:00:00Z", "status": {"@type": "TemporaryFailure",
+                "errorType": "unexpectedResponse", "responseCode": 451, "responseEnhanced": "4.7.1", "responseMessage": "Greylisted", "responseHostname": "mx.example.org", "errorCommand": "RCPT TO"}},
+            "eve@example.org": {"retryCount": 0, "status": {"@type": "PermanentFailure", "errorType": "dnsError", "errorMessage": "no MX"}},
+            "amy@example.org": {"retryCount": 0, "status": {"@type": "Scheduled"}},
+        }});
+        let d = queue_details(&x);
+        assert_eq!(d[0], ("From".to_string(), "me@example.test".to_string()));
+        let line = |a: &str| d.iter().find(|(k, _)| k == a).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(line("bob@example.org"), "Temporary failure, will retry · Refused by the receiving server · 451 4.7.1 · Greylisted · from mx.example.org · after RCPT TO");
+        assert_eq!(line("eve@example.org"), "Failed permanently · DNS error · no MX");
+        assert_eq!(line("amy@example.org"), "Waiting to be delivered");
+        assert!(d.iter().any(|(k, v)| k.is_empty() && v.starts_with("3 attempts so far")));
     }
 }
