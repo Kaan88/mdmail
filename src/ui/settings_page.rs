@@ -223,6 +223,59 @@ pub fn shown_tabs(all: Vec<SettingTab>, store: bool) -> Vec<SettingTab> {
     all.into_iter().filter(|t| store || !matches!(t.id.as_str(), crate::settings::page::AI)).collect()
 }
 
+/// What the session Settings shows offers (settings-plan.md §3 gates, L11). Read from the
+/// account's JMAP session when Settings opens; `None` on the page (the demo, no session yet)
+/// keeps every page: a page is only hidden once the session says it is missing, so a late
+/// answer never takes a page away and puts it back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub sieve: bool,
+    pub vacation: bool,
+    pub calendars: bool,
+    pub contacts: bool,
+    pub files: bool,
+    /// Stalwart's management capability (`urn:stalwart:jmap`), which the archive is read through.
+    pub stalwart: bool,
+    /// A browser (OAuth) sign-in: a missing Stalwart capability may be its scope, which signing
+    /// in again with a password fixes, so Recover deleted items stays listed.
+    pub oauth: bool,
+}
+
+impl Caps {
+    /// Read from the shown account's `accountCapabilities` (Stalwart v1.2.4 lists
+    /// `urn:stalwart:jmap` only there, never in the session-level capabilities).
+    pub fn from_session(session: &serde_json::Value, account: &str, oauth: bool) -> Caps {
+        let has = |cap: &str| crate::jmap::account_supports(session, cap, account)
+            || (cap == "urn:stalwart:jmap" && crate::security::management_capability(session, account).is_some());
+        Caps {
+            sieve: has("urn:ietf:params:jmap:sieve"),
+            vacation: has("urn:ietf:params:jmap:vacationresponse"),
+            calendars: has(crate::calendar::CAL),
+            contacts: has("urn:ietf:params:jmap:contacts"),
+            files: has(crate::files::CAP),
+            stalwart: has("urn:stalwart:jmap"),
+            oauth,
+        }
+    }
+
+    /// Why page `id` is left out of the list, or None when it is listed. Password & sign-in is
+    /// never hidden (the admin key lives there; its own rows say why and offer to sign in again).
+    /// `unlicensed`: the server answered that the archive needs an Enterprise licence.
+    pub fn hidden_reason(&self, id: &str, unlicensed: bool) -> Option<&'static str> {
+        use crate::settings::page;
+        match id {
+            page::FILTERS if !self.sieve => Some("This server does not offer mail filters (Sieve) to this account."),
+            page::VACATION if !self.vacation && !self.sieve => Some("This server does not offer an automatic out-of-office reply to this account."),
+            page::CALENDAR if !self.calendars => Some("This server does not offer calendars to this account."),
+            page::CONTACTS if !self.contacts => Some("This server does not offer contacts to this account."),
+            page::FILES if !self.files => Some("This server does not offer file storage to this account."),
+            page::RECOVERY if unlicensed => Some(crate::server_settings::UNLICENSED),
+            page::RECOVERY if !self.stalwart && !self.oauth => Some("This server does not keep deleted items for recovery."),
+            _ => None,
+        }
+    }
+}
+
 /// The id bit of a note row and of a read-only value row (`form_row`): ids no control row has.
 pub const NOTE_ID: u32 = 1 << 20;
 pub const VALUE_ID: u32 = 1 << 21;
@@ -517,6 +570,8 @@ pub struct Page {
     shown: Vec<usize>,
     /// The server-backed rows' cache (a live session only; None in the demo and tests).
     pub srv: Option<crate::server_settings::Shared>,
+    /// The session's capabilities (L11); None keeps every page.
+    caps: Option<Caps>,
     /// The last input was the keyboard: a focus ring is shown.
     kb: bool,
     /// A multi-line row open for editing.
@@ -561,12 +616,40 @@ impl Page {
         }
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
-            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
+            find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
         p
+    }
+
+    /// The session's capabilities: pages it lacks leave the list (the one open stays until left).
+    pub fn set_caps(&mut self, caps: Option<Caps>) {
+        if self.caps == caps { return; }
+        self.caps = caps;
+        self.reshow();
+    }
+
+    /// Why page `id` is out of the list for this session, if it is.
+    pub fn hidden_reason(&self, id: &str) -> Option<&'static str> {
+        let caps = self.caps?;
+        let unlicensed = self.srv.as_ref().is_some_and(|srv| {
+            let k = srv.lock().unwrap_or_else(|e| e.into_inner());
+            k.archive_unlicensed.as_deref().is_some_and(|a| a == k.account)
+        });
+        caps.hidden_reason(id, unlicensed)
+    }
+
+    /// Whether page `i` is listed without a search: not hidden, or the one open.
+    fn listed(&self, i: usize) -> bool {
+        i == self.tab || self.hidden_reason(&self.tabs[i].id).is_none()
+    }
+
+    /// The list without a search, again (the gates changed).
+    fn reshow(&mut self) {
+        if !self.query.is_empty() { return; }
+        self.shown = (0..self.tabs.len()).filter(|&i| self.listed(i)).collect();
     }
 
     /// The page pinned under the list (About & updates) while no search is on.
@@ -630,7 +713,7 @@ impl Page {
         self.ai_reveal_focus = None;
         self.shown = (0..self.tabs.len()).filter(|&i| {
             let t = &self.tabs[i];
-            self.query.is_empty() || catalog::page_hit(&t.id, &t.label, &self.query)
+            (self.query.is_empty() && self.listed(i)) || (!self.query.is_empty() && catalog::page_hit(&t.id, &t.label, &self.query))
                 || (!self.accounts_only && catalog::page_has_rows(&t.id, &self.query, self.store))
                 || (t.id == settings::page::ACCOUNT && self.managed_accounts.iter().any(|r| catalog::row_hit(r, &self.query)))
         }).collect();
@@ -729,6 +812,10 @@ impl Page {
                 row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
             }
         }
+        // a page this session lacks, opened by a search hit or a link, says so first
+        if let Some(reason) = self.hidden_reason(&id).filter(|_| !self.accounts_only) {
+            rows.insert(0, crate::server_settings::unavailable_note(reason));
+        }
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
         let editor_changed = (is_editor(&self.rows) || is_editor(&rows))
             && !self.rows.iter().map(|r| (&r.key, &r.kind)).eq(rows.iter().map(|r| (&r.key, &r.kind)));
@@ -816,7 +903,7 @@ impl Page {
         self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![] });
         if !self.query.is_empty() {
             self.query.clear();
-            self.shown = (0..self.tabs.len()).collect();
+            self.reshow();
         }
     }
 
@@ -975,7 +1062,11 @@ impl Page {
             let draft = if let Some(draft) = &self.ai_form { draft } else { scratch = ai::for_file(); &scratch };
             ai::rows(draft, &self.ai_view_now())
         } else {
+            // a page this session lacks is not read from the server (Recover aside: its licence
+            // answer is read again each time it opens), so its server parts show nothing under the note
+            let unread = id != settings::page::RECOVERY && self.hidden_reason(id).is_some();
             s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
+                Some(_) if unread => rows,
                 Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
                 None => crate::app::with_offline_rows(part, rows),
             })
@@ -1247,11 +1338,13 @@ impl Page {
 
     /// Shows page `i` of the list.
     pub fn open(&mut self, i: usize) -> bool {
-        if i >= self.tabs.len() || !self.shown.contains(&i) { return false; }
+        // a hidden page opens too (a link, a search hit): it is listed while open, with its note
+        if i >= self.tabs.len() || !(self.shown.contains(&i) || self.query.is_empty() && self.hidden_reason(&self.tabs[i].id).is_some()) { return false; }
         self.flush_deferred();
         self.stash_lines();
         if i != self.tab { self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
         self.tab = i;
+        self.reshow();
         self.reveal_match = !self.query.is_empty();
         self.match_flash = None;
         self.ai_split.wide = false;
@@ -3772,5 +3865,86 @@ b@x.org
             assert!(!page.repeats_activation(&KeyName::Down));
             assert!(!page.repeats_activation(&KeyName::Tab));
         }
+    }
+
+    /// L11: the pages a session lacks leave the list; Password & sign-in never does; Recover
+    /// deleted items stays for a browser sign-in; a search hit opens a hidden page with its note.
+    #[test]
+    fn pages_the_session_lacks_leave_the_list_and_a_search_still_opens_them() {
+        use crate::settings::page;
+        let listed = |p: &Page| p.shown().iter().map(|&i| p.tabs[i].id.clone()).collect::<Vec<_>>();
+        // Stalwart v1.2.4's shape: the session lists no urn:stalwart:jmap; the account does
+        let session = |caps: serde_json::Value| json!({"capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {}},
+            "primaryAccounts": {"urn:ietf:params:jmap:mail": "a"}, "accounts": {"a": {"accountCapabilities": caps}}});
+        let bare = Caps::from_session(&session(json!({"urn:ietf:params:jmap:mail": {}})), "a", false);
+        assert_eq!(bare, Caps::default());
+        let full = Caps::from_session(&session(json!({"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:sieve": {}, "urn:ietf:params:jmap:vacationresponse": {},
+            "urn:ietf:params:jmap:calendars": {}, "urn:ietf:params:jmap:contacts": {}, "urn:ietf:params:jmap:filenode": {}, "urn:stalwart:jmap": {}})), "a", false);
+        assert!(full.stalwart && full.sieve && full.files);
+        // a password session on such a server keeps Recover listed
+        assert!(full.hidden_reason(page::RECOVERY, false).is_none());
+        // another account's capabilities do not count for this one
+        assert_eq!(Caps::from_session(&session(json!({"urn:stalwart:jmap": {}})), "b", false), Caps::default());
+        for id in [page::FILTERS, page::VACATION, page::CALENDAR, page::CONTACTS, page::FILES, page::RECOVERY, page::SECURITY] {
+            assert!(full.hidden_reason(id, false).is_none(), "{id}");
+        }
+        // the capability → page table
+        for id in [page::FILTERS, page::VACATION, page::CALENDAR, page::CONTACTS, page::FILES, page::RECOVERY] {
+            assert!(bare.hidden_reason(id, false).is_some(), "{id}");
+        }
+        assert!(bare.hidden_reason(page::SECURITY, false).is_none());
+        // out of office also runs on a Sieve vacation script
+        assert!(Caps { sieve: true, ..bare }.hidden_reason(page::VACATION, false).is_none());
+        // a browser sign-in without the Stalwart scope keeps Recover (its page offers Sign in again)
+        assert!(Caps { oauth: true, ..bare }.hidden_reason(page::RECOVERY, false).is_none());
+        // no Enterprise licence hides it, whatever the sign-in
+        assert!(full.hidden_reason(page::RECOVERY, true).is_some());
+
+        let mut p = Page::new(false, settings::Account::default());
+        let all = listed(&p);
+        // not known yet (still loading, or the demo): every page stays
+        p.set_caps(None);
+        assert_eq!(listed(&p), all);
+        p.set_caps(Some(bare));
+        let shown = listed(&p);
+        for id in [page::FILTERS, page::VACATION, page::CALENDAR, page::CONTACTS, page::FILES, page::RECOVERY] {
+            assert!(!shown.iter().any(|s| s == id), "{id} listed");
+        }
+        assert!(shown.iter().any(|s| s == page::SECURITY));
+        assert_eq!(shown.len(), all.len() - 6);
+        // a search finds a hidden page and opens it with why
+        p.search("filters");
+        assert!(listed(&p).iter().any(|s| s == page::FILTERS));
+        assert!(p.open_id(page::FILTERS));
+        assert_eq!(p.tab_id(), page::FILTERS);
+        assert_eq!(p.rows[0].label, "Not available on this server");
+        // with a server cache, nothing of the unread server part (no endless Loading…)
+        p.srv = Some(Default::default());
+        p.load();
+        assert!(!p.rows.iter().any(|r| r.key.starts_with("server.") || r.label.starts_with("Loading")), "{:?}", p.rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+        p.srv = None;
+        // a link opens it too, listed while open, and it goes once left
+        p.search("");
+        assert!(p.open_id(page::CALENDAR));
+        assert!(listed(&p).iter().any(|s| s == page::CALENDAR));
+        assert_eq!(p.rows[0].label, "Not available on this server");
+        assert!(p.open_id(page::GENERAL));
+        assert!(!listed(&p).iter().any(|s| s == page::CALENDAR));
+        // the same capabilities again change nothing; a full session lists everything
+        p.set_caps(Some(full));
+        assert_eq!(listed(&p), all);
+        // the licence answer arrives while Recover is open: it stays until left (no flash)
+        p.srv = Some(Default::default());
+        assert!(p.open_id(page::RECOVERY));
+        { let srv = p.srv.clone().unwrap(); let mut k = srv.lock().unwrap(); k.account = "a".into(); k.archive_unlicensed = Some("a".into()); }
+        p.load();
+        assert!(listed(&p).iter().any(|s| s == page::RECOVERY));
+        assert_eq!(p.rows[0].label, "Not available on this server");
+        assert!(p.open_id(page::GENERAL));
+        assert!(!listed(&p).iter().any(|s| s == page::RECOVERY));
+        // another account's answer does not hide it here
+        p.srv.clone().unwrap().lock().unwrap().account = "b".into();
+        assert!(p.open_id(page::GENERAL));
+        assert!(p.hidden_reason(page::RECOVERY).is_none());
     }
 }

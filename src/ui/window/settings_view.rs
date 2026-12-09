@@ -233,6 +233,10 @@ impl Shell {
             crate::server_settings::set_account(&self.srv, &client.state_key());
             crate::server_settings::claim_client(&self.srv, client);
             page.srv = Some(self.srv.clone());
+            // the pages this account's session offers (L11): the rest leave the list
+            if !page.accounts_only {
+                page.set_caps(Some(sp::Caps::from_session(&client.session_snapshot(), &client.account, client.tokens().is_some())));
+            }
             page.load();
         } else if demo::mockups() {
             // the mockups' addresses (Account > Your addresses) and the demo's folders, calendars and
@@ -586,6 +590,9 @@ impl Shell {
             });
         }
         let Session::Live { client, .. } = &self.session else { return };
+        // a page this session lacks is not read: it shows why instead
+        // (Recover is read anyway: a licence added since must bring it back)
+        if tab != crate::settings::page::RECOVERY && self.settings_page.as_ref().is_some_and(|p| p.hidden_reason(&tab).is_some()) { return; }
         let parts = sp::server_parts(&tab);
         if parts.is_empty() { return; }
         let (c, srv) = (client.clone(), self.srv.clone());
