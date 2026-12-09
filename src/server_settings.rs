@@ -108,6 +108,11 @@ pub struct Cache {
     pub masked_desc: String,
     pub masked_new_desc: String,
     pub masked_new_site: String,
+    /// The domain picked for the next new address ("" the server's default), the domains the
+    /// account has addresses on, and whether the session is a browser sign-in (a new one can cure a missing capability).
+    pub masked_domain: String,
+    pub masked_domains: Vec<String>,
+    pub masked_oauth: bool,
     pub masked_notice: String,
     pub masked_busy: bool,
     pub masked_no_create: bool,
@@ -172,6 +177,7 @@ fn reset_masked(k: &mut Cache) {
     (k.masked_state, k.masked_shown, k.masked_page, k.masked_busy) = (0, false, 0, false);
     (k.masked_no_create, k.masked_no_update, k.masked_no_delete, k.masked_needs_refresh) = (false, false, false, false);
     k.masked_open.clear(); k.masked_desc.clear(); k.masked_new_desc.clear(); k.masked_new_site.clear(); k.masked_notice.clear();
+    k.masked_domain.clear(); k.masked_domains.clear(); k.masked_oauth = false;
 }
 
 /// Make `c`'s account the one the page holds; another account's identities, form and masked
@@ -248,13 +254,29 @@ fn identity_form_rows(k: &Cache, out: &mut Vec<SettingRow>) {
 }
 
 /// The masked addresses section of the Password & sign-in page, once the server has them.
+/// Account security without the server's management capability: the reason, and for a browser
+/// sign-in the button that signs in again asking for the Stalwart scopes (Z58, F74, F75).
+pub(crate) fn security_missing_rows(oauth: bool) -> Vec<SettingRow> {
+    let mut out = vec![row("section", "", "Account security", "Two-step sign-in, app passwords, API keys and encryption at rest.", "", false)];
+    if oauth {
+        out.push(row("value", "", "Not available with this sign-in", "Your browser sign-in does not include the permission account security needs, or the server does not offer it. Sign in again to allow it. If this stays the same, your server or sign-in provider does not offer it.", "", false));
+        out.push(row("button", "server.signin.again.security", "", "Opens your browser to sign in with the account settings permission.", "Sign in again", false));
+    } else {
+        out.push(row("value", "", "Not available", "This account or server does not offer account security here.", "", false));
+    }
+    out
+}
+
 fn masked_rows(k: &Cache) -> Vec<SettingRow> {
     use crate::masked::PAGE_SIZE;
     let mut out = vec![row("section", "", "Masked addresses", "Receive mail without sharing your main address. Disabling an address rejects new mail to it. These addresses cannot be used to send mail.", "", false)];
     match k.masked_state {
         0 => out.push(row("value", "", "Loading masked addresses…", "", "", false)),
-        2 => out.push(row("value", "", "Not allowed", "Your current session is not allowed to list masked addresses.", "", false)),
-        3 => out.push(row("value", "", "Not available", "Masked addresses aren't available for this account or server.", "", false)),
+        2 | 3 => {
+            let (label, why, again) = crate::masked::why_missing(k.masked_oauth, k.masked_state == 2);
+            out.push(row("value", "", label, why, "", false));
+            if again { out.push(row("button", "server.signin.again.masked", "", "Opens your browser to sign in with the account settings permission.", "Sign in again", false)); }
+        }
         4 => out.push(row("value", "", "Could not load", "Could not load the complete address list. Refresh to try again.", "", false)),
         _ => {
             let n = k.masked.len();
@@ -297,6 +319,12 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
             } else {
                 out.push(row("text", "server.masked.newsite", "Website (optional)", "The site you will give the address to.", &k.masked_new_site, false));
                 out.push(row("text", "server.masked.newdesc", "Description (optional)", "", &k.masked_new_desc, false));
+                // one domain leaves nothing to choose; the server picks it
+                if k.masked_domains.len() > 1 {
+                    let opts: Vec<&str> = std::iter::once("Server default").chain(k.masked_domains.iter().map(String::as_str)).collect();
+                    let at = k.masked_domains.iter().position(|d| *d == k.masked_domain).map_or(0, |i| i + 1);
+                    out.push(sel("server.masked.newdomain", "Domain", &opts, at as i32));
+                }
                 let confirm = k.confirm_delete == "masked:create";
                 out.push(row("button", "server.masked.create", "", if confirm { "Mail sent to this new address will be delivered to your account." } else { "" },
                     if confirm { "Confirm masked address creation" } else { "Create masked address" }, false));
@@ -305,6 +333,7 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
     }
     if !k.masked_notice.is_empty() { out.push(row("value", "", &k.masked_notice, "", "", false)); }
     if k.masked_state != 0 && k.masked_state != 3 { out.push(row("button", "server.masked.refresh", "", "", "Refresh", false)); }
+    if k.masked_state == 4 && k.masked_oauth { out.push(row("button", "server.signin.again.masked", "", "", "Sign in again", false)); }
     out
 }
 
@@ -522,21 +551,38 @@ pub(crate) fn vac_current(k: &Cache) -> bool { k.vacation.is_some() && !k.vac_ac
 
 fn vac_dirty(k: &Cache) -> bool { k.vac_reply_dirty || k.vac_forward_dirty || k.vac_audience_dirty.is_some() || k.vac_sync_dirty }
 
-/// Settings > Password & sign-in's masked addresses (Bulwark masked-email-settings.tsx): hidden
-/// on an account without them. Its result is dropped when the page changed account or was reset.
+/// Stalwart keeps deleted items behind the OAuth `full` scope, which mdmail's browser sign-in does
+/// not ask for (Z55, H2): a refusal on a browser sign-in says what works instead of a bare
+/// "no permission". Signing in again cannot cure it, so no button.
+fn archive_hint(err: String, oauth: bool) -> String {
+    if oauth && err == crate::jmap::NO_PERMISSION {
+        format!("{err} Recovering deleted items needs more access than a browser sign-in gives mdmail. Sign in with your password or an app password to use it.")
+    } else { err }
+}
+
+/// Settings > Password & sign-in's masked addresses (Bulwark masked-email-settings.tsx). On an
+/// account without them the section says why (never hidden without a word). Its result is
+/// dropped when the page changed account or was reset.
 fn load_masked(c: &Client, cache: &Shared) {
     let owner = claim_client(cache, c);
     let epoch = cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch;
-    // no management capability on this account: no section (Bulwark returns null)
+    let oauth = c.tokens().is_some();
+    // no management capability on this account: Bulwark hides the section; mdmail says why
+    // (a browser sign-in without the Stalwart scopes is the usual cause on v1.2.4)
     if crate::masked::context(c).is_none() {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if k.owner == owner && k.sec.epoch == epoch { k.masked_shown = false; k.masked_state = 3; }
+        if k.owner == owner && k.sec.epoch == epoch { (k.masked_shown, k.masked_state, k.masked_oauth) = (true, 3, oauth); }
         return;
     }
     let r = crate::masked::list(c);
+    // the domains the new address may use: those of the account's own addresses (a courtesy)
+    let domains = c.identities().map(|ids| crate::masked::address_domains(ids.iter().filter_map(|i| i["email"].as_str()))).unwrap_or_default();
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
     // another account, or the page was reset (signed out, Settings closed) while it ran
     if k.owner != owner || k.sec.epoch != epoch { return; }
+    k.masked_oauth = oauth;
+    if !domains.contains(&k.masked_domain) { k.masked_domain.clear(); }
+    k.masked_domains = domains;
     match r {
         Ok(list) => {
             let pages = list.len().div_ceil(crate::masked::PAGE_SIZE).max(1);
@@ -548,7 +594,8 @@ fn load_masked(c: &Client, cache: &Shared) {
         Err(e) => {
             k.masked.clear();
             k.masked_state = if e.unavailable() { 3 } else if e.forbidden() { 2 } else { 4 };
-            if !e.unavailable() { k.masked_shown = true; }
+            // "not supported" shows too, with its reason (never a silent hide)
+            k.masked_shown = true;
         }
     }
 }
@@ -795,7 +842,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
     if k.account != key { return; }
     if matches!(tab, "account" | "addresses" | "composing" | "security") && k.owner != key { return; }
     if tab == "filters" && res.is_err() { k.filters_loaded = false; }
-    k.error = res.err().unwrap_or_default();
+    k.error = res.err().map(|e| if tab == "recover" { archive_hint(e, c.tokens().is_some()) } else { e }).unwrap_or_default();
 }
 
 /// Password & sign-in has nothing of the server's to show, and the server has said so: the
@@ -868,7 +915,13 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             let sec = crate::security::rows(&k.sec);
             let masked = k.masked_shown.then(|| masked_rows(&k));
             if sec.is_none() && masked.is_none() { return None; }
-            out.extend(sec.unwrap_or_default());
+            match sec {
+                Some(rows) => out.extend(rows),
+                // the server answered and the account has no management capability: say so
+                // (a browser sign-in without the Stalwart scopes is the usual cause on v1.2.4)
+                None if k.sec.checked => out.extend(security_missing_rows(!k.sec.password_session)),
+                None => {}
+            }
             out.extend(masked.unwrap_or_default());
             return Some(out);
         }
@@ -1108,6 +1161,11 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
     }
     match key {
         "server.masked.desc" => { k.masked_desc = value.as_str().unwrap_or("").into(); }
+        "server.masked.newdomain" => {
+            let i = value.as_u64().unwrap_or(0) as usize;
+            k.masked_domain = i.checked_sub(1).and_then(|i| k.masked_domains.get(i)).cloned().unwrap_or_default();
+            if k.confirm_delete == "masked:create" { k.confirm_delete.clear(); }
+        }
         "server.masked.newdesc" | "server.masked.newsite" => {
             let text = value.as_str().unwrap_or("");
             let field = if key.ends_with("newdesc") { &mut k.masked_new_desc } else { &mut k.masked_new_site };
@@ -1254,7 +1312,7 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         return Some(noop());
     }
     if key == "server.masked.create" {
-        let (desc, site) = {
+        let (desc, site, domain) = {
             let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
             if k.masked_no_create || k.masked_busy { return Some(None); }
             if k.confirm_delete != "masked:create" {
@@ -1262,9 +1320,9 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
                 return Some(noop());
             }
             k.confirm_delete.clear();
-            (k.masked_new_desc.clone(), k.masked_new_site.clone())
+            (k.masked_new_desc.clone(), k.masked_new_site.clone(), k.masked_domain.clone())
         };
-        return Some(masked_job(cache, "create", move |c| crate::masked::create(c, &desc, &site).map(|_| ())));
+        return Some(masked_job(cache, "create", move |c| crate::masked::create_in(c, &desc, &site, &domain).map(|_| ())));
     }
     for (prefix, kind) in [("server.masked.savedesc:", "update"), ("server.masked.toggle:", "update"), ("server.masked.delete:", "destroy")] {
         let Some(id) = key.strip_prefix(prefix) else { continue };
@@ -1990,6 +2048,54 @@ mod tests {
         cache.lock().unwrap().calendars[0]["isDefault"] = serde_json::json!(true);
         assert!(delete_prompt(key, &cache).is_none());
         assert!(confirmed_delete(key, &cache).is_none());
+    }
+
+    #[test]
+    fn a_missing_capability_says_why_and_offers_to_sign_in_again_for_a_browser_sign_in() {
+        use super::{rows, security_missing_rows, Shared};
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let page = |oauth: bool| {
+            let c = Shared::default();
+            {
+                let mut k = c.lock().unwrap();
+                (k.sec.checked, k.sec.password_session) = (true, !oauth);
+                (k.masked_state, k.masked_shown, k.masked_oauth) = (3, true, oauth);
+            }
+            rows("security", &c, &prefs).expect("the page is never hidden without a word")
+        };
+        let again = |r: &[crate::ui_types::SettingRow]| r.iter().filter(|x| x.key.starts_with("server.signin.again")).count();
+        let browser = page(true);
+        assert_eq!(again(&browser), 2, "account security and masked addresses each offer it");
+        assert!(browser.iter().any(|x| x.label.as_str() == "Not available with this sign-in"));
+        assert!(!browser.iter().any(|x| x.label.as_str() == "Nothing to manage on this server."));
+        let password = page(false);
+        assert_eq!(again(&password), 0, "a password sign-in has nothing to sign in again for");
+        assert!(password.iter().any(|x| x.label.as_str() == "Not available"));
+        assert_eq!(again(&security_missing_rows(true)), 1);
+        // refused by the server: said, and cured by signing in again only for a browser sign-in
+        let c = Shared::default();
+        { let mut k = c.lock().unwrap(); (k.sec.checked, k.sec.cap, k.masked_state, k.masked_shown, k.masked_oauth) = (true, Some("urn:stalwart:jmap"), 2, true, true); }
+        let r = rows("security", &c, &prefs).unwrap();
+        assert!(r.iter().any(|x| x.label.as_str() == "Not allowed with this sign-in") && again(&r) == 1);
+    }
+
+    #[test]
+    fn the_domain_picker_shows_with_two_domains_and_goes_into_the_create() {
+        use super::{button, edit, rows, Shared};
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        let c = Shared::default();
+        { let mut k = c.lock().unwrap(); (k.sec.checked, k.masked_state, k.masked_shown) = (true, 1, true); k.masked_domains = vec!["a.example".into()]; }
+        assert!(!rows("security", &c, &prefs).unwrap().iter().any(|x| x.key.as_str() == "server.masked.newdomain"), "one domain leaves nothing to choose");
+        c.lock().unwrap().masked_domains = vec!["a.example".into(), "b.example".into()];
+        let pick = |c: &Shared| rows("security", c, &prefs).unwrap().into_iter().find(|x| x.key.as_str() == "server.masked.newdomain").unwrap();
+        let p = pick(&c);
+        assert_eq!((p.options.len(), p.index), (3, 0));
+        edit("server.masked.newdomain", &serde_json::json!(2), &c);
+        assert_eq!(c.lock().unwrap().masked_domain, "b.example");
+        assert_eq!(pick(&c).index, 2);
+        edit("server.masked.newdomain", &serde_json::json!(0), &c);
+        assert_eq!(c.lock().unwrap().masked_domain, "");
+        let _ = button;
     }
 
     #[test]

@@ -1156,6 +1156,7 @@ impl Shell {
                 if let Err(e) = crate::updater::install_now() { self.status = e.as_error(); }
                 self.refresh_update_settings(cx);
             }
+            k if k.starts_with("server.signin.again") => self.sign_in_again_for_scopes(cx),
             k if k.starts_with("server.") => {
                 let waiting = self.settings_page.as_ref().is_some_and(|p| p.waits_for_key(k));
                 // Demo snapshots can show the confirmation even though there is no live write.
@@ -1186,6 +1187,19 @@ impl Shell {
         self.set_view(cx, RailItem::Mail);
         self.focus.focus(Fid::Sign(signin::Part::Field(signin::Field::Email)));
         cx.request_redraw_all();
+    }
+
+    /// Settings > Password & sign-in: the shown account's browser sign-in lacks the Stalwart
+    /// scopes. Starts the browser sign-in again for that account (it asks for the scopes) and
+    /// replaces its saved sign-in when it comes back.
+    fn sign_in_again_for_scopes(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(account) = self.accounts.get(self.active).cloned() else { return; };
+        if !matches!(self.session, Session::Live { .. }) { return; }
+        self.repair_account_row(cx, &account);
+        if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
+            self.signin.status = crate::security::sign_in_again("account settings and masked addresses");
+            self.submit_signin(cx, signin::Method::Sso);
+        }
     }
 
     pub(super) fn repair_account_row(&mut self, cx: &mut Cx<'_, Msg>, account: &Account) {

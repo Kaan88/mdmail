@@ -1586,7 +1586,16 @@ impl Shell {
                 let on = over.as_deref() == Some(email.to_lowercase().as_str());
                 items.push(Item::new(Pick::From(composer::from_masked(i)), menu::escape_access(desc)).hint(email.clone()).icon(icons::SHIELD).radio(on));
             }
-            items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into());
+            // a session that cannot make one says why instead of offering it (never a silent gap)
+            let gap = match &self.session {
+                Session::Live { client } if crate::masked::context(client).is_none() => Some(crate::masked::why_missing(client.tokens().is_some(), false)),
+                _ => None,
+            };
+            match gap {
+                Some((label, _, again)) => items.push(Item::new(Pick::From(composer::FROM_MASKED_GAP), format!("Masked addresses: {}", label.to_lowercase()))
+                    .hint(if again { "Sign in again in Settings" } else { "Open Settings" }).icon(icons::SHIELD).into()),
+                None => items.push(Item::new(Pick::From(composer::FROM_NEW_MASKED), "New masked address\u{2026}").icon(icons::PLUS).enabled(!self.comp.masked_making).into()),
+            }
         }
         items.push(Item::new(Pick::From(composer::FROM_OVERRIDE), "Send from another address\u{2026}").icon(icons::EDIT).sep().into());
         if k.is_some_and(|k| k.from_override.is_none() && crate::reader::valid_email(&compose::from_address(k.from_index as i32))) {
@@ -1611,6 +1620,12 @@ impl Shell {
             composer::FROM_CLEAR_SUB_ADDRESS => crate::subaddr::clear_tag(),
             composer::FROM_OVERRIDE => return self.composer_act(cx, CPart::Override),
             composer::FROM_NEW_MASKED => return self.new_masked(cx),
+            composer::FROM_MASKED_GAP => {
+                // the composer stays (its draft is kept); Security says why and offers to sign in again
+                self.open_settings(cx);
+                if let Some(pg) = self.settings_page.as_mut() { pg.open_id(crate::settings::page::PRIVACY); }
+                self.settings_server_load();
+            }
             composer::FROM_EDIT_IDS => {
                 // the composer stays (its draft is kept); the Account page lists the identities
                 self.open_settings(cx);

@@ -39,8 +39,8 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("API keys", "key name expires allowed IPs create API key revoke"),
             ("Encryption at rest", "encryption algorithm encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
             ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption"),
-            ("Masked addresses", "edit copy enable disable delete masked address description save description"),
-            ("Create masked address", "new masked address website (optional) description (optional) refresh"),
+            ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again"),
+            ("Create masked address", "new masked address website (optional) domain description (optional) refresh"),
         ],
         "rules" => &[
             ("Out of office", "vacation automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
