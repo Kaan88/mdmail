@@ -2894,8 +2894,8 @@ impl Client {
     /// went out after all. Its copies are the journaled send copy `email` and every message with
     /// its `message_id` (a message to yourself also lands in Inbox): one that is no longer a
     /// draft went out ([`LateSend::Delivered`]); else a held or sent submission of any of them
-    /// ([`LateSend::Submission`]). Stalwart does not check `ifInState` on EmailSubmission/set,
-    /// so a create it was still working on can land after a look that found nothing: this looks,
+    /// ([`LateSend::Submission`]). Stalwart checks `ifInState` on EmailSubmission/set since 1.2.0, but
+    /// older servers do not and an answer can be lost, so a create it was still working on can land after a look that found nothing: this looks,
     /// waits (`recheck_delay`: `RESEND_RECHECK_WAIT`, or until `SUBMIT_IN_FLIGHT` has passed
     /// since `dispatched`, Unix seconds), and looks again. Err when a look fails: then nothing
     /// may be sent again.
@@ -3032,8 +3032,8 @@ impl Client {
         res
     }
 
-    /// A reschedule create whose answer was lost: whether the server made it. Stalwart ignores
-    /// `ifInState` on EmailSubmission/set, so a create it is still working on could land after
+    /// A reschedule create whose answer was lost: whether the server made it. Stalwart honours
+    /// `ifInState` on EmailSubmission/set only from 1.2.0 on (and the answer can be lost), so a create it is still working on could land after
     /// one look; when the first finds none it looks again after `wait`. Made, Refused (none
     /// there either time) or Lost (it could not be checked).
     fn settle_lost_submission(&self, acc: &str, email: &str, except: &str, wait: std::time::Duration) -> Resubmit {

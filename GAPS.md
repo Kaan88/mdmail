@@ -39,7 +39,7 @@ trash (Files toolbar and palette, with the usual "Delete for good" question) and
 (palette). Each of the rest has code and tests but no entry point; wire one when its feature is
 planned, or delete it:
 
-- Startup crash guard and safe mode (`crashguard.rs`; only the avatar and favicon checks read it).
+- Startup crash guard and safe mode (`crashguard.rs`; nothing starts it, and only the avatar and favicon checks read it: review F56).
 - Sign-out leftover sweep, mailto registration repair, whole-account mail export, export an event
   as .ics, Files cut/copy/paste and Duplicate, Contacts category rename and delete, rename an
   attachment, at-a-glance tiles, system notices.

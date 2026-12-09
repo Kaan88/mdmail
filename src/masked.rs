@@ -5,7 +5,7 @@
 //! Every call names the signed-in account and checks the answer is for it; a record that names
 //! another owner, a list that changes while it is read, or an answer that does not say a change
 //! was made is an error, not a success. The section stays hidden until the server answers with
-//! anything but "not supported" (most servers, Stalwart Community among them, have none).
+//! anything but "not supported" (most servers have none; Stalwart v1.2.4 does, and does not gate it to Enterprise).
 use crate::jmap::Client;
 use serde_json::{json, Value};
 
@@ -40,7 +40,7 @@ impl MErr {
     pub fn http(status: Option<u16>, desc: &str) -> MErr {
         match status { Some(403) => MErr::new("forbidden", desc), Some(401) => MErr::new("unauthorized", desc), _ => MErr::new("transport", desc) }
     }
-    /// maskedEmailUnavailable: not supported, or Stalwart Community's enterprise-only answer.
+    /// maskedEmailUnavailable: not supported (on Stalwart v1.2.4 only ArchivedItem, Metric and Trace are Enterprise-gated).
     pub fn unavailable(&self) -> bool {
         matches!(self.kind.as_str(), "unknownMethod" | "unknownCapability" | "notImplemented" | "unsupported")
             || (self.kind == "forbidden" && self.desc.to_lowercase().contains("only available in the enterprise edition"))
@@ -79,7 +79,7 @@ pub fn verify_record(raw: &Value, account: &str, prop: &str) -> Result<Masked, M
 /// Reads the account's masked addresses through `send` (one request in, its method responses
 /// out): x:MaskedEmail/query pages filtered by the account, then /get in batches. Stops only at
 /// a verified complete result; an empty first page is confirmed with an empty /get, so a query
-/// that works where the objects do not (Stalwart Community) does not show an empty list.
+/// that works where the objects do not does not show an empty list.
 pub fn list_with(account: &str, prop: &str, max_get: usize, mut send: impl FnMut(Value) -> Result<Vec<Value>, MErr>) -> Result<Vec<Masked>, MErr> {
     let props = json!(["id", "accountId", "email", "forDomain", "description", prop]);
     let batch = max_get.clamp(1, 50);

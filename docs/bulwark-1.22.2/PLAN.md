@@ -61,9 +61,9 @@ search hits the same way, and add Bulwark 1.22.0's domain picker (#1703; v1.2.4 
    and saved as `header :contains "X-Unknown"` (`src/sieve.rs:330-335`), so it stops matching.
 2. **Server-managed rules block** (Bulwark 1.22.0 `lib/sieve/server-rules.ts`) is moved after the
    user's rules on save (`src/sieve.rs:10`). Keep it where it is.
-3. **Invitation buttons do nothing.** Accept, Maybe and Decline are drawn
-   (`src/ui/calendar_page.rs:3040`) and are a no-op (`src/ui/window/calendar_view.rs:793`). Hide
-   them now; answering invitations is wave 2.
+3. **Guest list with no way to answer (F73).** The Accept, Maybe and Decline buttons are never
+   drawn; the guest list says "waiting" with no way to answer and no explanation. Explain it now
+   (or hide the "waiting" wording); answering invitations is wave 2.
 4. **Admin**:
    - the Accounts Quota column is always empty (`src/admin.rs:215` reads `quota`; v1.2.4 has
      `quotas.maxDiskQuota`);
