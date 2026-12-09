@@ -7,7 +7,12 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- The composer has its formatting toolbar by default, as in Bulwark. Settings › Writing › "Plain text only" turns it off; a composer that is already open keeps the mode it opened with.
+- The composer has its formatting toolbar by default, as in Bulwark. Settings › Composing › "Plain text only" turns it off; a composer that is already open keeps the mode it opened with.
+- Settings is reorganised to follow Bulwark's layout. Pages now are: Account (with your email addresses), Password & sign-in, Privacy & security, General, Desktop app, Appearance, Notifications, Accessibility, Message list, Reading, Composing, Folders & tags, Filters, Out of office, Recover deleted items, Calendar, Contacts, Files, AI Assistant, Backup & sync, Troubleshooting and About & updates. Some pages are new (Privacy & security, Desktop app, Out of office, Recover deleted items, Troubleshooting); Addresses are now part of Account (the signature switches and reply identity moved to Composing), and Deleting & retention is part of Message list. Text size, message text size, confirmations and similar settings are together on Accessibility. Your saved settings are unchanged; only where you find them moved.
+- Existing page links and names still resolve, and Settings search finds a page or setting by its earlier name: Accounts, Account & addresses, Addresses & signatures, Security, Remote content, Default mail app, Startup, Link handling, Deleting & retention, Deleting & archiving, Rules, Rules & auto-reply, Filters & out of office, Sync & backup, Backup & import, Backup & reset and About & backup.
+- Settings search now works as in Bulwark: each word you type must start a word, and all of them must be in the same setting. Short single words (under six letters) match names and not descriptions.
+- Settings hides pages your server cannot use (Filters, Out of office, Calendar, Contacts, Files, Recover deleted items). If you open one from a search or a link, it says "Not available on this server" and why.
+- Admin follows Bulwark's layout: a sidebar with Overview first, then Server (Accounts, Domains, Delivery queue, DMARC reports, Cluster), Operations (Tasks, Actions) and System (Monitoring, Logs), a search box over the pages, and a description under each page title. The ten monitoring pages are now chips on Monitoring. If the server refuses your admin key, an Admin key button opens Password & sign-in, where the key is kept.
 - Linux (X11 and XWayland): with no saved size, the window now opens at its full size instead of about 70 px smaller (the room for its shadow was taken out of it).
 
 ## 0.9.0 — 2026-12-09
