@@ -41,7 +41,7 @@ pub(super) struct CalUi {
     search_event: Option<String>,
     pending_import: Option<std::path::PathBuf>,
     /// "Create event…" on a message: the event the editor opens on once the calendar is loaded.
-    pending_draft: Option<cal_editor::MailDraft>,
+    pending_draft: Option<(cal_editor::MailDraft, std::time::Instant)>,
     /// Demo ids of events made by the editor.
     demo_seq: u32,
     /// This login's webcal subscriptions as `cal_extra::subscriptions` keeps them (address,
@@ -330,7 +330,8 @@ impl Shell {
     fn cal_open_pending_file(&mut self) {
         if self.cal.loading { return; }
         if let Some(path) = self.cal.pending_import.take() { self.cal_import_path(path); }
-        if let Some(draft) = self.cal.pending_draft.take() { self.cal_open_draft(draft); }
+        // a draft older than five minutes is dropped (Bulwark DRAFT_TTL_MS)
+        if let Some((draft, at)) = self.cal.pending_draft.take() { if at.elapsed() < std::time::Duration::from_secs(300) { self.cal_open_draft(draft); } }
     }
 
     /// "Export as .ics" (Bulwark downloadEventICS): the event of occurrence `id`, the whole
@@ -359,7 +360,7 @@ impl Shell {
             self.status = "This account has no calendar support.".as_warning();
             return;
         }
-        self.cal.pending_draft = Some(draft);
+        self.cal.pending_draft = Some((draft, std::time::Instant::now()));
         self.cal_open_pending_file();
     }
 

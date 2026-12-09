@@ -315,6 +315,8 @@ impl Editor {
         if one { e.repeat = 0; e.custom = None; }
         e.organizer = true;
         e.organizer_email = e.me.first().cloned().unwrap_or_default();
+        // a copy starts confirmed, as in Bulwark
+        e.status = 0;
         // The copy is unsaved even before another field changes.
         e.initial = None;
         e
@@ -1133,11 +1135,12 @@ impl Editor {
         let fb = if self.freebusy == 1 { "Show as free" } else { "Show as busy" };
         self.dropdown(p, pal, Rect::new(fx, by + 2.0, 140.0, 28.0), fb, EHit::FreeBusy, None);
         // only the organizer sets an event's status: an invitation's is theirs (Bulwark #1909)
-        if self.organizer {
+        let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
+        // never over Cancel and Save on a narrow card
+        if self.organizer && fx + 148.0 + 124.0 + 8.0 <= cancel.x {
             let st = ce::STATUS_LABELS[self.status.clamp(0, 2) as usize];
             self.dropdown(p, pal, Rect::new(fx + 148.0, by + 2.0, 124.0, 28.0), st, EHit::Status, None);
         }
-        let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
         dlg.finish(p, pal, &fr);
         if can_save { self.hits.push((EHit::Save, save)); }
         self.hits.push((EHit::Cancel, cancel));

@@ -419,6 +419,7 @@ impl Shell {
             let res = files::paste(&c, &op);
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
+                if matches!(res, Ok(true)) { files::clear_cut(&op.keys); }
                 sh.files_done(cx, match res { Ok(true) => Status::success("Moved here"), Ok(false) => Status::success("Pasted"), Err(e) => Status::error(format!("Paste failed: {e}")) });
             });
         });

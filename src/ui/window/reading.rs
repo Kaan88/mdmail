@@ -1534,7 +1534,9 @@ impl Shell {
         }
         // Bulwark 1.22.0 "Create event…": where there is a calendar to put it in
         let has_calendar = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has(crate::calendar::CAL));
-        if has_calendar && self.rx.msg.is_some() {
+        // only for the open message: the menu also serves a list row's More and selections
+        let open_one = ids.len() == 1 && self.rx.msg.is_some() && self.rx.shown_row.as_deref() == Some(ids[0].as_str());
+        if has_calendar && open_one {
             items.push(Item::new(d(Cmd::CreateEvent), "Create event\u{2026}").icon(icons::CALENDAR).into());
         }
         let can_rules = self.demo || matches!(&self.session, Session::Live { client, .. } if client.has("urn:ietf:params:jmap:sieve"));

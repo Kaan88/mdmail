@@ -832,6 +832,11 @@ pub fn set_clipboard_keys(keys: Vec<String>, cut: bool) {
     ST.with(|s| s.borrow_mut().clipboard = Some((keys, cut)));
 }
 
+/// A cut of `keys` was pasted: the clipboard no longer holds it (a newer Cut or Copy stays).
+pub fn clear_cut(keys: &[String]) {
+    ST.with(|s| { let mut s = s.borrow_mut(); if s.clipboard.as_ref().is_some_and(|c| c.1 && c.0 == keys) { s.clipboard = None; } });
+}
+
 pub fn has_clipboard() -> bool { ST.with(|s| s.borrow().clipboard.as_ref().is_some_and(|c| !c.0.is_empty())) }
 
 /// Copy a node (a folder with everything below it) into `parent` under `name`: files reuse their blob.
@@ -865,12 +870,12 @@ pub struct PasteOp {
     pub parent: Option<String>,
 }
 
-/// The paste the clipboard asks for (UI thread); a cut empties the clipboard. None: nothing to paste.
+/// The paste the clipboard asks for (UI thread). A cut stays on the clipboard until its paste
+/// succeeds ([`clear_cut`]). None: nothing to paste.
 pub fn paste_op() -> Option<PasteOp> {
     let (keys, cut) = ST.with(|s| s.borrow().clipboard.clone()).filter(|c| !c.0.is_empty())?;
     let (cwd, draft, nodes) = ST.with(|s| { let s = s.borrow(); (s.cwd.clone(), s.draft18, s.nodes.clone()) });
     let (acc, parent) = target(&cwd);
-    if cut { ST.with(|s| s.borrow_mut().clipboard = None); }
     Some(PasteOp { keys, cut, cwd, draft, nodes, acc, parent })
 }
 
@@ -879,6 +884,7 @@ pub fn paste_op() -> Option<PasteOp> {
 pub fn paste(c: &Client, op: &PasteOp) -> Result<bool, String> {
     let PasteOp { keys, cut, cwd, draft, nodes, acc, parent } = op;
     let (cut, draft) = (*cut, *draft);
+    if !keys.iter().any(|k| nodes.iter().any(|n| key(n) == *k)) { return Err("The items you cut or copied are no longer there.".into()); }
     for k in keys {
         let Some(src) = nodes.iter().find(|n| key(n) == *k) else { continue };
         let name = src["name"].as_str().unwrap_or("file").to_string();
@@ -1099,7 +1105,9 @@ mod op_tests {
         set_clipboard("f1", true);
         let op = paste_op().unwrap();
         assert!(op.cut && op.keys == ["f1"] && op.nodes.len() == 3);
-        assert!(!has_clipboard(), "a cut takes the clipboard");
+        assert!(has_clipboard(), "a cut stays until its paste succeeds");
+        clear_cut(&op.keys);
+        assert!(!has_clipboard());
     }
 
     #[test]
