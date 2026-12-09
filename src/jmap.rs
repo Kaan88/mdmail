@@ -2977,10 +2977,11 @@ impl Client {
             // submission again before deciding, or the message would sit cancelled in Sent
             Err(e) => {
                 let Ok(r) = self.call(json!([["EmailSubmission/get", {"accountId": acc, "ids": [id], "properties": ["undoStatus"]}, "r"]])) else {
-                    return Err(RESCHEDULE_UNKNOWN.into());
+                    return Err(CANCEL_UNKNOWN.into());
                 };
                 match r[0][1]["list"][0]["undoStatus"].as_str() {
-                    Some("canceled") => None,
+                    // the state the read was made at: the creates name it, as after a cancel that was answered
+                    Some("canceled") => r[0][1]["state"].as_str().map(String::from),
                     Some("pending") => return Err(format!("Nothing was changed: {e}. The message is still scheduled.")),
                     Some("final") => return Err("This message was already sent.".into()),
                     _ => return Err("This message is no longer scheduled.".into()),
@@ -3068,6 +3069,13 @@ impl Client {
             }
         }
         Resubmit::Refused("the server did not confirm it".into())
+    }
+
+    /// The server's `undoStatus` of submission `id` (None when it is gone): after [`CANCEL_UNKNOWN`].
+    pub fn submission_undo_status(&self, id: &str) -> R<Option<String>> {
+        let acc = self.account_for("urn:ietf:params:jmap:submission");
+        let r = self.call(json!([["EmailSubmission/get", {"accountId": acc, "ids": [id], "properties": ["undoStatus"]}, "u"]]))?;
+        Ok(r[0][1]["list"][0]["undoStatus"].as_str().map(String::from))
     }
 
     /// Whether the server has a held or sent submission of scheduled message `email` other than
@@ -3840,6 +3848,7 @@ pub fn restore_retry_settled(error: &str) -> bool {
 }
 
 /// A reschedule whose new submission may or may not exist: nothing more was changed.
+pub const CANCEL_UNKNOWN: &str = "The server did not answer, and mdmail could not check whether the send was cancelled. Nothing else was changed. Refresh to check.";
 pub const RESCHEDULE_UNKNOWN: &str = "The server did not answer, and mdmail could not check whether the message is still scheduled. Nothing else was changed. Refresh to check before you try again.";
 
 /// How long a reschedule waits before it looks again for a create whose answer was lost.
@@ -5575,7 +5584,7 @@ mod tests {
             fn nth<T: Copy>(list: &[T], n: usize) -> T { list[n.min(list.len() - 1)] }
             Ok(vec![match kind {
                 "get" if cancel_done.load(Ordering::Relaxed) == 2 && matches!(cancel, CancelAnswer::LostUnreadable) => return Err("Connection lost.".into()),
-                "get" if cancel_done.load(Ordering::Relaxed) == 2 => json!([method, {"list": [{"id": "sub", "emailId": "mail",
+                "get" if cancel_done.load(Ordering::Relaxed) == 2 => json!([method, {"state": "reread", "list": [{"id": "sub", "emailId": "mail",
                     "undoStatus": if matches!(cancel, CancelAnswer::LostApplied) { "canceled" } else { "pending" }}]}, tag]),
                 "get" => json!([method, {"list": [{"id": "sub", "emailId": "mail", "identityId": "identity",
                     "undoStatus": "pending", "sendAt": (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
@@ -5584,7 +5593,7 @@ mod tests {
                 "cancel" => json!([method, {"updated": {"sub": null}, "newState": "after-cancel"}, tag]),
                 "create" => {
                     let state_ok = cancel_done.load(Ordering::Relaxed) == 2;
-                    if !state_ok { assert_eq!(args["ifInState"], "after-cancel", "every create names the state after the cancel"); }
+                    assert_eq!(args["ifInState"], if state_ok { "reread" } else { "after-cancel" }, "every create names the state after the cancel");
                     match nth(&creates, made.fetch_add(1, Ordering::Relaxed)) {
                         CreateAnswer::Made => json!([method, {"created": {"n": {"id": "again"}}}, tag]),
                         CreateAnswer::Lost => return Err("The request timed out.".into()),
@@ -5641,12 +5650,26 @@ mod tests {
         assert_eq!(calls, ["get", "cancel", "get"]);
         // cannot be read: unknown, nothing else changed
         let (res, calls) = reschedule_world(&[Create::Made], &[Check::None], CancelAnswer::LostUnreadable, true);
-        assert_eq!(res.unwrap_err(), RESCHEDULE_UNKNOWN);
+        assert_eq!(res.unwrap_err(), CANCEL_UNKNOWN);
         assert_eq!(calls, ["get", "cancel", "get"]);
         // applied, then refused and Drafts works: never stranded
         let (res, calls) = reschedule_world(&[Create::Refused], &[Check::None], CancelAnswer::LostApplied, true);
         assert!(res.unwrap_err().ends_with("back in Drafts."));
         assert!(calls.contains(&"restore".to_string()));
+    }
+
+    #[test]
+    fn the_check_after_an_unanswered_cancel_reports_the_old_sends_status() {
+        for (answer, want) in [(json!([{"id": "sub", "undoStatus": "pending"}]), Some("pending")),
+                               (json!([{"id": "sub", "undoStatus": "canceled"}]), Some("canceled")),
+                               (json!([{"id": "sub", "undoStatus": "final"}]), Some("final")),
+                               (json!([]), None)] {
+            let c = Client::fake("https://cancelcheck.example.test", "a", &[], move |calls| {
+                assert_eq!(calls[0][1]["ids"], json!(["sub"]));
+                Ok(vec![json!([calls[0][0], {"list": answer}, calls[0][2]])])
+            });
+            assert_eq!(c.submission_undo_status("sub").unwrap().as_deref(), want);
+        }
     }
 
     #[test]
