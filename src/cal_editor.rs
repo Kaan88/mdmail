@@ -760,6 +760,12 @@ fn write_split(path: &std::path::Path, pending: &Value) -> Result<(), String> {
     save().map_err(|e| format!("Could not record the calendar split: {e}"))
 }
 
+/// An event or task as the server holds it now (`id` as the app holds it).
+pub fn read_event(c: &Client, id: &str) -> Option<Value> {
+    let (acc, sid) = server_ref(c, id);
+    read_split_original(c, &acc, &sid).ok()?.0
+}
+
 fn read_split_original(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, String), String> {
     let r = c.call(json!([["CalendarEvent/get", {"accountId": account, "ids": [id]}, "g"]]))?;
     let body = &r[0][1];

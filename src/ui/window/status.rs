@@ -40,6 +40,8 @@ pub(super) enum StatusAction {
 pub(super) enum UndoOp {
     /// An event dragged to a new time: move occurrence `id` back to its old start.
     CalendarMove { id: String, to: chrono::NaiveDateTime, all_day: bool, scope: i32 },
+    /// An occurrence of a repeating task ticked off: open occurrence `rid` of task `id` again.
+    TaskReopen { id: String, rid: String },
     /// Folders reordered or moved in the tree: each folder's old `parentId` and `sortOrder`.
     FolderOrder(Vec<(String, serde_json::Value)>),
     /// Files moved: the `FileNode/set` of each (account, arguments) that puts it back.
