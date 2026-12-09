@@ -24,8 +24,8 @@ struct State {
     identities: Vec<String>,
     identity_ids: Vec<String>,
     identity_names: Vec<String>,
-    /// The selected identity survives a refresh of the identity list.
-    picked_identity: Option<String>,
+    /// The identity a template chose; it survives the identity list being fetched again.
+    template_identity: Option<String>,
     /// (text, html) signature per identity.
     signatures: Vec<(String, String)>,
     kind_new: bool,
@@ -200,7 +200,7 @@ fn text_quote_html(text: &str) -> String {
 }
 
 /// The quoted original of `m` as HTML (cleaned) and text.
-fn quoted_of(m: &Value) -> (String, String) {
+pub(crate) fn quoted_of(m: &Value) -> (String, String) {
     let (_, text) = crate::body_text(m);
     // an HTML-only message lists its HTML part as the text body too (RFC 8621 4.1.4): that
     // is markup, not text to quote
@@ -295,7 +295,7 @@ fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ComposeKind { New, Reply, ReplyAll, Forward }
 
-fn text_of(m: &Value) -> String {
+pub(crate) fn text_of(m: &Value) -> String {
     let (html, text) = crate::body_text(m);
     if text.trim().is_empty() { crate::html_to_text(&html) } else { text }
 }
@@ -560,7 +560,7 @@ pub fn set_ordered_identities(ids: &[Value], reply: &ReplyFrom) -> (usize, Optio
     let p = crate::settings::Settings::load();
     let resolved = resolve_reply_identity(ids, reply, p.bool("autoSelectReplyIdentity", false), &p.str("replyIdentityMatch", "domain"));
     let idx = resolved.as_ref().map(|r| r.0).unwrap_or(0);
-    let idx = ST.with(|s| s.borrow().picked_identity.clone()).and_then(|id| identity_position(&id)).unwrap_or(idx);
+    let idx = ST.with(|s| s.borrow().template_identity.clone()).and_then(|t| identity_position(&t)).unwrap_or(idx);
     // Bulwark: the catch-all rewrite (or a draft's own sender) turns From into a
     // name and an address to edit, sent through the anchor identity
     (idx, resolved.and_then(|r| r.1))
@@ -754,7 +754,7 @@ pub fn start_for_login(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[S
 fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
-    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); });
+    ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
     let mut o = Opening::default();
     // replies and forwards come from the identity the message reached (Bulwark)
     o.reply = match (&kind, m) {
@@ -2571,9 +2571,11 @@ pub fn sender_name(f: &Fields) -> String {
     ST.with(|s| s.borrow().identity_names.get(f.from_index.max(0) as usize).cloned()).unwrap_or_default().trim().to_string()
 }
 
-/// Select an identity through the draft opening flow, even before the From list is loaded.
+/// A template picked this identity: kept when the identities are fetched again. Returns its
+/// From position when the identities are known already.
 pub fn choose_identity(id: &str) -> Option<usize> {
-    ST.with(|s| s.borrow_mut().picked_identity = Some(id.to_string()));
+    // remembered even when the identities are not fetched yet: set_identities applies it then
+    ST.with(|s| s.borrow_mut().template_identity = Some(id.to_string()));
     identity_position(id)
 }
 

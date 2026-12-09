@@ -128,7 +128,7 @@ Later, unlikely:
 - **R13.** `kit::end_frame` keeps hovered interaction entries of closed Files/Contacts views (`kit/mod.rs:150`); only Calendar forgets them.
 - **R14.** The sign-in card's overflow thumb is painted only, not draggable (`signin.rs:632`).
 
-The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, groups, templates, phishing reports, the External chip, mentions, organisation labels and the rest, each as a revertable group; the parity file keeps their rows as `deferred` or `wont-do`. The owner cut the Contacts Schedule action and the server directory browser on 2026-12-03 (N-001, N-002). Messages marked `$phishing` keep their warning and blocked links (G-049).
+The archive (docs/ARCHIVE.md) covers shared mailboxes, sharing, invitations, groups, phishing reports, the External chip, mentions, organisation labels and the rest, each as a revertable group; the parity file keeps their rows as `deferred` or `wont-do`. The owner cut the Contacts Schedule action and the server directory browser on 2026-12-03 (N-001, N-002). Messages marked `$phishing` keep their warning and blocked links (G-049).
 
 **The polish gate.** When the lanes the owner wants before polish are merged, the owner checks the final results. On approval, a Fable high review covers polish and design consistency, followed by fix lanes. Open items from the 2026-12-01 design review include small windows (1.7), star state (2.4), the reader's shape between a message and a conversation (2.5), and editor details (2.10).
 
@@ -229,7 +229,7 @@ The repository is public, and every later phase builds on these.
   - Bcc;
   - rich signatures with a sanitiser;
   - identity order (`preferredIdentityIds`).
-- **Templates (S/M):** editing, rich body, filling placeholders, saving a draft as a template.
+- **Templates (S/M):** editing, rich body, filling placeholders, saving a draft as a template. Done 2026-12-09 (wave2/templates): group P restored, plus 1.22.2's "Save as template…" on a message.
 - **Vacation (S/M):**
   - choosing who gets the reply;
   - forwarding while away;

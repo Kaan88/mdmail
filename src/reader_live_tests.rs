@@ -1691,7 +1691,7 @@ fn live_composer_recheck() {
 #[test]
 #[ignore = "requires the loopback Stalwart alice/bob test accounts"]
 fn live_composer_parity() {
-    use crate::{classification::Label, compose, ui::composer::Composer};
+    use crate::{classification::Label, compose, tplflow, ui::composer::Composer};
     use crate::jmap::{Attachment, Outgoing};
     let alice = connect("alice@barbican.test", "MDMAIL_TEST_ALICE_PASSWORD");
     let bob = connect("bob@barbican.test", "MDMAIL_TEST_BOB_PASSWORD");
@@ -1826,8 +1826,25 @@ fn live_composer_parity() {
     let cancelled = alice.cancel_submission(&submission).expect("cancel the tagged submission");
     assert!(cancelled.is_some());
 
+    let roles = alice.role_ids().unwrap();
+    let inbox = roles["inbox"].clone();
+    let mut fields = crate::templates::Fields { name: tag.clone(), subject: "Hello {{name}}".into(), body: "Hi {{name}}".into(), ..Default::default() };
+    tplflow::save_fields(&alice, &fields, false).expect("save template");
+    let template = crate::templates::list(&alice).unwrap().into_iter().find(|t| t["name"] == tag).expect("read template");
+    let key = format!("metadata/org.bulwarkmail.template.{}", template["id"].as_str().unwrap());
+    let account = &alice;
+    cleanup.extra.push(Box::new(move || {
+        let (_, failed) = account.update("Mailbox/set", &account.account, vec![(inbox.clone(), json!({key.clone(): null}))]).unwrap();
+        assert!(failed.is_empty(), "cleanup test template");
+    }));
+    let (names, mut values) = tplflow::fill_values(&template, "Alice");
+    assert_eq!(names, ["name"]);
+    values.insert("name".into(), "Bob".into());
+    fields.body = tplflow::render(&template, &values, true).body;
+    assert_eq!(fields.body, "Hi Bob");
     drop(cleanup);
     assert!(matching(&alice, &tag).is_empty() && matching(&bob, &tag).is_empty());
+    assert!(crate::templates::list(&alice).unwrap().iter().all(|t| t["name"] != tag));
 }
 
 #[test]

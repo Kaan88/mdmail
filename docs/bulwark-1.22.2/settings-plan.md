@@ -121,7 +121,7 @@ Admin and team scoping: `managedAccountId` cuts the list to filters, vacation, c
   - Proofreading: check while typing, Writing language
   - Replying: Replies under the message, Quick reply, Quoted text in replies, Reply from the address it was sent to, Signature position / on new mail / on replies & forwards / delimiter ADV
   - Before sending: Undo send, Attachment reminder, Empty subject warning, Placeholder warning, Archive after replying
-  - Email templates
+  - Email templates (restored 2026-12-09: the list, editor and delete live in Settings > Composing > Email templates, `server_settings.rs` rows `server.tpl*`; the reorganising lane should keep that section under Composing. "Save as template…" on a message is in the reader's More menu, not in Settings.)
   - Signatures
 - **Out of office**:
   - Reply automatically, From (optional), Until (optional)
@@ -566,7 +566,7 @@ Flagged only, not designed. Items marked cut or archived are noted as such.
 - **Accessibility**: Presets, quick button, Font, fine spacing (archived M), Reading mask, Contrast and colour-blind (archived N), Pause animated images, Focus outline, Large targets and pointer, Open on hover, Wider scrollbars, Read aloud, compose font and size, Visual alerts, screen-reader announcements, Simple mode (most removed on 2026-12-02).
 - **Message list**: Message list order and Apply to all folders (cut); swipe (cut).
 - **Reading**: Mark as read after replying or forwarding; Always collapse quoted text; Double-click opens a window (cut).
-- **Composing**: Quoted text in replies (reply quote mode); Archive after replying; @mentions (archived J); Templates (archived P); grammar proofreading (deferred); RTL (cut).
+- **Composing**: Quoted text in replies (reply quote mode); Archive after replying; @mentions (archived J); Templates (restored from archived P, 2026-12-09); grammar proofreading (deferred); RTL (cut).
 - **Folders & tags**: Hide unsubscribed folders; Shared tags (team).
 - **Calendar**: Default event length; Show invitations from mail (archived D); free/busy (team); Import calendar and Subscribe to a calendar as Settings rows (they exist inside Calendar).
 - **Contacts**: Categories; Show the directory (archived R).

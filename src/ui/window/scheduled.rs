@@ -375,6 +375,7 @@ impl Shell {
             DialogAction::SendAt(at) => {
                 if let Some((_, row, submission)) = self.sched.dialog.take() { self.sched_reschedule(row, submission, at); }
             }
+            DialogAction::PickTemplate(_) | DialogAction::Insert(..) | DialogAction::Save(_) => {}
         }
         cx.request_redraw_all();
         true

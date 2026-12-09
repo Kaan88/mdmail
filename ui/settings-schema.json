@@ -1457,7 +1457,7 @@
     {
      "kind": "toggle",
      "label": "Placeholder warning",
-     "desc": "Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], or unfinished text like TODO or TBD.",
+     "desc": "Ask for confirmation before sending a message that still has placeholders like [TIME] or [Your Name], template fields left empty, or unfinished text like TODO or TBD.",
      "key": "placeholderWarningEnabled",
      "default": true
     },
@@ -1465,6 +1465,11 @@
      "kind": "section",
      "label": "Signatures",
      "desc": "Added at the end of the messages you write. Each address has its own."
+    },
+    {
+     "kind": "section",
+     "label": "Email templates",
+     "desc": "Create reusable email templates with placeholder variables"
     },
     {
      "kind": "section",

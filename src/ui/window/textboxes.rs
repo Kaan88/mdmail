@@ -76,6 +76,7 @@ impl Shell {
         if self.rx.tag_new.is_some() { return self.tag_new_ime(cx); }
         if let Some(s) = self.ov.sheet.as_mut() { return textin::ime_rect(s, scale); }
         if let Some(p) = self.sx.panel.as_mut() { return p.ime_rect(); }
+        if self.tpl.is_some() { return self.tpl_ime(); }
         let focused = self.focus.focused();
         if self.view == RailItem::Mail {
             if let Some(p) = self.files.picker.as_mut() { return textin::ime_rect(p, scale); }

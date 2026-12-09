@@ -871,6 +871,13 @@ fn privacy_rows_live_on_the_privacy_page_only() {
     let privacy = keys(&p);
     for key in moved { assert!(privacy.iter().any(|k| k == key), "{key} is on Privacy & security"); }
     assert!(p.rows.iter().any(|r| r.label == "Trusted senders"));
+    // the sections follow the plan: Images & external content, Read receipts, Sender pictures
+    let heads: Vec<&str> = p.rows.iter().filter(|r| r.kind == "section").map(|r| r.label.as_str()).collect();
+    let at = |name: &str| heads.iter().position(|h| *h == name).unwrap_or_else(|| panic!("{name} in {heads:?}"));
+    assert!(at("Images & external content") < at("Read receipts") && at("Read receipts") < at("Sender pictures"), "{heads:?}");
+    let keys_in_order: Vec<&str> = p.rows.iter().map(|r| r.key.as_str()).collect();
+    let key_at = |k: &str| keys_in_order.iter().position(|x| *x == k).unwrap();
+    assert!(key_at("requestReadReceiptDefault") < key_at("senderFavicons") && key_at("readReceiptResponse") < key_at("senderFavicons"));
     for other in [page::READING, page::COMPOSING] {
         assert!(p.open_id(other));
         let rows = keys(&p);
