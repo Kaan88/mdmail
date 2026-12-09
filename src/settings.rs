@@ -614,13 +614,15 @@ pub const TAG_NEW_CREATE: &str = "tag.new.create";
 pub const HOME: &[(&str, &str)] = &[
     ("fontSize", "appearance"), ("mailTextScale", "appearance"), ("plainTextFont", "reading"),
     ("sendConfirmation", "composing"), ("mailViewMode", "reading"), ("toastDuration", "notifications"),
-    ("showRowActionButton", page::MESSAGE_LIST), ("unreadCountStyle", page::MESSAGE_LIST),
+    ("filenameSpaceReplacement", "reading"), ("filenameLowercase", "reading"), ("filenameStripDiacritics", "reading"),
+    ("filenameCollapseSeparators", "reading"), ("postExportAction", "reading"),
+    ("showRowActionButton", "message_list"), ("unreadCountStyle", "message_list"),
     ("autoSelectReplyIdentity", "composing"), ("replyIdentityMatch", "composing"),
     ("signaturePosition", "composing"), ("signatureNewMailEnabled", "composing"),
     ("signatureReplyForwardEnabled", "composing"), ("signatureSeparatorEnabled", "composing"),
-    ("deleteAction", page::MESSAGE_LIST), ("archiveMode", page::MESSAGE_LIST), ("confirmDelete", page::MESSAGE_LIST),
-    ("confirmArchive", page::MESSAGE_LIST), ("confirmBulkDelete", page::MESSAGE_LIST), ("permanentlyDeleteJunk", page::MESSAGE_LIST),
-    ("retentionTrashDays", page::MESSAGE_LIST), ("retentionJunkDays", page::MESSAGE_LIST),
+    ("deleteAction", "message_list"), ("archiveMode", "message_list"), ("confirmDelete", "message_list"),
+    ("confirmArchive", "message_list"), ("confirmBulkDelete", "message_list"), ("permanentlyDeleteJunk", "message_list"),
+    ("retentionTrashDays", "message_list"), ("retentionJunkDays", "message_list"),
 ];
 
 fn home_elsewhere(key: &str, tab: &str) -> bool { HOME.iter().any(|(k, h)| *k == key && *h != tab) }
@@ -736,7 +738,7 @@ pub const PAGES: [PageDef; 22] = [
     PageDef { id: page::NOTIFICATIONS, label: "Notifications", group: "top", parts: &[all("notifications")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[page::RETENTION], earlier_names: &["Deleting & retention", "Deleting & archiving", "Retention"] },
-    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading"), all("spam")], aliases: &["spam"], earlier_names: &[] },
+    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading")], aliases: &["spam"], earlier_names: &[] },
     PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::FOLDERS, label: "Folders & tags", group: "mail", parts: &[all("organize")], aliases: &[page::ORGANIZE], earlier_names: &[] },
     // `rules` was Rules & auto-reply's id: a bare old link opens Filters, a keyed one routes by key
@@ -776,15 +778,16 @@ const APPEARANCE: [Group; 6] = [
     ("Multiple accounts", "", &["enableUnifiedMailbox", "unifiedCrossAccount", "tintListRowsByAccount"]),
 ];
 const MESSAGE_LIST: [Group; 4] = [
-    ("Message list", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
+    ("Display", "", &["disableThreading", "groupListByDate", "showPreview", "mvInboxType", "mvUnreadSectionSize", "tintListRowsByTag", "showVerificationCodes", "showAttachmentChips", "showTagChips"]),
     ("Quick actions", "Choose the buttons shown when you point at a message.", &["showRowActionButton", "hoverAction:", "hoverActionsMode", "hoverActionsCorner", "unreadCountStyle"]),
     ("Deleting & archiving", "", &["deleteAction", "archiveMode", "confirmDelete", "confirmArchive", "confirmBulkDelete", "permanentlyDeleteJunk", "retentionTrashDays", "retentionJunkDays"]),
     ("Loading & search", "", &["emailsPerPage", "searchDefaultScope", "clearSearchOnFolderChange"]),
 ];
-const READING: [Group; 3] = [
+const READING: [Group; 4] = [
     ("Opening messages", "", &["markAsReadDelay", "returnToListAfterAction"]),
-    ("Message display", "", &["mailViewMode", "messageSpacing", "plainTextFont", "emailAlwaysLightMode"]),
+    ("Message display", "", &["mailViewMode", "messageSpacing", "plainTextFont", "emailAlwaysLightMode", "spam.showClean"]),
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
+    ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
 ];
 const COMPOSING: [Group; 3] = [
     ("Writing", "", &["plainTextMode", "smartGreetingsEnabled", "writingLanguage", "spellCheck"]),
@@ -1420,7 +1423,7 @@ impl Settings {
     }
 
     /// The rows of one source: a tab of the schema with what mdmail adds to it, or a page mdmail
-    /// builds itself (account, ai, backup, spam, desktop, mailapp).
+    /// builds itself (account, ai, backup, desktop, mailapp).
     pub(crate) fn source_rows(&self, tab: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
         self.source_rows_for(tab, cfg, acc, false)
     }
@@ -1556,10 +1559,6 @@ impl Settings {
                     out.push(text("button", "mailapp.unregister", "Stop handling mailto: links", "Removes mdmail's registration for mailto: links from this account.", "Remove"));
                 }
             }
-            "spam" => {
-                out.push(row("section", "", "Spam score", "Shows the spam analysis of a message from its spam headers."));
-                out.push(toggle("spam.showClean", "Show for clean mail too", "Show a small spam score badge on clean mail. Spam and suspicious warnings still appear.", cfg.show_clean_spam));
-            }
             _ => {
                 out = self.schema_rows(tab);
                 let sel_pref = |key: &str, label: &str, desc: &str| -> SettingRow {
@@ -1652,12 +1651,9 @@ impl Settings {
                         r.desc = "mdmail is in English; the time zone follows your device.".into();
                     }
                 }
-                if tab == "files" {
-                    // Bulwark's "Downloads" names the files a message is saved as (dlnames.rs)
-                    for r in out.iter_mut().filter(|r| r.kind == "section" && r.label == "Downloads") {
-                        r.label = "Messages saved as files".into();
-                        r.desc = "How a message's file is named when you save or export it, and what happens to the message after an export.".into();
-                    }
+                if tab == "reading" {
+                    // Spam score sits under Message display (settings-plan.md §3); the row is mdmail's
+                    out.push(toggle("spam.showClean", "Show spam score on clean mail too", "Shows the spam analysis of a message from its spam headers. This also shows a small score badge on clean mail; spam and suspicious warnings always appear.", cfg.show_clean_spam));
                 }
                 out = self.arrange(tab, out);
             }

@@ -326,7 +326,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::FOLDERS => "Organise mail with folders and tags.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
         settings::page::CONTACTS => "The contact list, import and export, and your address books.",
-        settings::page::FILES => "How files show, and how messages saved as files are named.",
+        settings::page::FILES => "How files show, sort and look.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
         settings::page::BACKUP => "Sync settings between devices and back them up.",
         settings::page::TROUBLESHOOTING => "Refresh cached data or reset settings.",
@@ -3266,7 +3266,7 @@ mod tests {
             ("new address", settings::page::ACCOUNT, "My other addresses"),
             ("add address", settings::page::ACCOUNT, "Your addresses"),
             ("Notification duration", "notifications", "Notification duration"),
-            ("Spaces", "files", "Spaces in file names"),
+            ("Spaces", "reading", "Spaces in file names"),
         ] {
             let mut page = Page::new(false, settings::Account::default());
             page.search(query);
