@@ -84,6 +84,11 @@ try{if(!seen.has(d)){seen.add(d);var t=0,p=function(){if(t)return;t=1;requestAni
 INPUT.forEach(function(n){addL.call(d,n,input,{passive:true,capture:true})});
 addL.call(d,'error',function(e){var t=e.target;try{if(gTN.call(t)==='IMG'&&failed(t))markBroken(t,d)}catch(x){}},true);
 addL.call(d,'keydown',function(e){kd(e,f)},true);
+// a link's real destination: shown while hovered or focused, and a click that could deceive goes
+// to the app to be asked about (Z31/F39; registered before cardLink, which then sees it taken)
+addL.call(d,'mouseover',function(e){tipFor(e.target)},true);addL.call(d,'focusin',function(e){tipFor(e.target)},true);
+addL.call(d,'mouseout',function(e){if(!e.relatedTarget)tipHide()},true);addL.call(d,'focusout',function(){tipHide()},true);
+addL.call(d,'click',function(e){riskLink(e,f,0)},true);addL.call(d,'auxclick',function(e){riskLink(e,f,1)},true);
 if(card){addL.call(d,'click',function(e){cardLink(e,f,0)},true);addL.call(d,'auxclick',function(e){cardLink(e,f,1)},true)}
 addL.call(d,'wheel',wh,{passive:false,capture:true});addL.call(d,'scroll',p,true);addL.call(d,'load',p,true);addL.call(d,'selectionchange',p);addL.call(gView.call(d),'resize',p);
 // the body's own right-click menu (ui/body_menu.rs JS)
@@ -98,6 +103,29 @@ var t=e.target;if(gNT.call(t)!==1)t=gPE.call(t);if(!t)return;
 var a=near.call(t,'a,area');if(!a)return;
 var tag=gTN.call(a),url=tag==='AREA'?hrefArea.call(a):tag==='A'?hrefA.call(a):attr.call(a,'href')||attr.call(a,'xlink:href');
 if(!url)return;e.preventDefault();if(cur===f)post('link:'+f._s+':'+url)}catch(x){}}
+// the web link under `t` and its visible text, or null
+var gDoc=Object.getOwnPropertyDescriptor(Node.prototype,'ownerDocument').get,gTC=Object.getOwnPropertyDescriptor(Node.prototype,'textContent').get,SL2=['co','com','net','org','gov','ac','edu','or','ne','go','gob','nic'];
+function webLink(t){try{if(t&&gNT.call(t)!==1)t=gPE.call(t);if(!t)return null;var a=near.call(t,'a,area');if(!a)return null;
+var tn=gTN.call(a),url=tn==='AREA'?hrefArea.call(a):tn==='A'?hrefA.call(a):new URL(attr.call(a,'href')||attr.call(a,'xlink:href')||'',gURL.call(gDoc.call(a))).href;if(!/^https?:\/\//i.test(url||''))return null;
+return [url,(gTC.call(a)||'').replace(/\s+/g,' ').trim().slice(0,300)]}catch(x){return null}}
+// worth asking the app about (it decides: webview::link_warning): a user name or `xn--` in the
+// address, or text that looks like an address at all
+function suspect(l){var m=/^https?:\/\/([^\/?#]*)/i.exec(l[0]),au=m?m[1]:'';
+return au.indexOf('@')>=0||/(^|\.)xn--/i.test(au)||(l[1].indexOf('.')>=0&&!/\s/.test(l[1]))}
+function riskLink(e,f,button){try{if(!e.isTrusted||e.defaultPrevented||e.button!==button)return;var l=webLink(e.target);if(!l||!suspect(l))return;
+e.preventDefault();e.stopImmediatePropagation();if(cur===f)post('riskylink:'+f._s+':'+JSON.stringify(l))}catch(x){}}
+// the status bubble in the shell's own corner (outside the message): the host, its registered
+// name in bold (body_menu::registrable_labels), then the path
+var tip=null;
+function tipHide(){if(tip)tip.style.display='none'}
+function tipFor(t){try{var l=webLink(t);if(!l){tipHide();return}var u=new URL(l[0]),h=u.hostname,lab=h.split('.'),n=lab.length,
+k=/^[\d.]+$|:/.test(h)?n:(n>=3&&lab[n-1].length===2&&SL2.indexOf(lab[n-2])>=0)?3:Math.min(n,2);
+if(!tip){tip=document.createElement('div');tip.style.cssText='position:fixed;left:4px;bottom:4px;max-width:calc(100% - 8px);box-sizing:border-box;padding:2px 8px;font:12px/18px system-ui,sans-serif;background:#2b2b2b;color:#e8e8e8;border:1px solid #555;border-radius:4px;z-index:2147483647;pointer-events:none;white-space:nowrap;overflow:hidden;display:none;direction:ltr';document.body.appendChild(tip)}
+tip.textContent='';var pre=(u.username?u.username+'@':'')+lab.slice(0,n-k).join('.')+(n>k?'.':''),b=document.createElement('b');b.textContent=lab.slice(n-k).join('.');
+// the prefix gives way on the left (an ellipsis), the registered name always shows whole, the path last
+var pv=document.createElement('span');pv.style.cssText='display:inline-block;max-width:45%;overflow:hidden;direction:rtl;text-overflow:ellipsis;vertical-align:bottom;white-space:nowrap';
+pv.appendChild(document.createTextNode('\u2066'+u.protocol+'//'+pre+'\u2069'));tip.appendChild(pv);tip.appendChild(b);
+var rest=document.createElement('span');rest.style.opacity='0.7';rest.textContent=(u.port?':'+u.port:'')+u.pathname+u.search;tip.appendChild(rest);tip.style.display='block'}catch(x){tipHide()}}
 function readerTools(d,f){
  // Mail cannot run its own script. Only the shell's own Copy code buttons post code text (for the app's preview).
  var style=mkEl.call(d,'style');
@@ -229,7 +257,7 @@ function ready(){if(done||seq!==s)return;done=true;post('ready:'+s)}
 requestAnimationFrame(poll)})();},
 reveal:function(s,fade){if(s!==seq||!nxt)return;var f=nxt;nxt=null;document.documentElement.style.background=f._bg;
 if(f._keep&&cur){try{sST.call(gDE.call(f.contentDocument),gST.call(gDE.call(cur.contentDocument)))}catch(e){}}
-var old=cur;cur=f;ov(f);codeBuild();
+tipHide();var old=cur;cur=f;ov(f);codeBuild();
 if(fade){f.style.transition='opacity 120ms cubic-bezier(0,0,0,1)';f.style.visibility='visible';
 var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){requestAnimationFrame(function(){f.style.opacity='1'})});
 // each reveal removes only the frame it faded over: a quicker next reveal still has its own

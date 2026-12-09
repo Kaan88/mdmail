@@ -253,7 +253,7 @@ impl Shell {
         if self.page_event_in_switch(cx, &ev) { return; }
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
-        if matches!(&ev, WebEvent::Link(_) | WebEvent::CopyCode(..))
+        if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..))
             && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
         if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         match ev {
@@ -291,6 +291,7 @@ impl Shell {
                 self.event(cx, Event::Key(KeyPress { name: Some(name), mods, text, repeat }));
             }
             WebEvent::Link(url) => self.follow_link(cx, &url),
+            WebEvent::RiskyLink(url, text) => self.follow_checked_link(cx, &url, &text, crate::mailview::links_off()),
             WebEvent::Body(hit) => self.body_hit(cx, crate::ui::body_menu::BodyPage::Reader, hit),
             WebEvent::CopyCode(n, text, why) => {
                 if n == self.rx.seq && n == self.rx.revealed && self.reader.html && !self.rx.covered && self.reader.is_ready() {
@@ -345,6 +346,19 @@ impl Shell {
                 if off { self.status = "The links of this message are turned off.".as_warning(); }
             }
         }
+        cx.request_redraw_all();
+    }
+
+    /// A web link the page found worth a question: one that could deceive (`link_warning`) asks
+    /// "Open anyway?" first, naming its real host; any other goes as a click does.
+    pub(super) fn follow_checked_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str, text: &str, off: bool) {
+        let warning = if off { None } else { webview::link_warning(url, text) };
+        let Some((host, why)) = warning else { return self.follow_link_with(cx, url, off) };
+        self.rx.links.push(format!("asked {url}"));
+        self.rx.last = format!("asked: link {host}");
+        let msg = self.reader.guard.current().unwrap_or("").to_string();
+        self.rx.risky = Some(RiskyAsk { msg, index: 0, name: host, at: cx.now(), on_open: false, link: Some((url.to_string(), why)) });
+        self.timers.arm(Timer::Risky, cx.now());
         cx.request_redraw_all();
     }
 
@@ -1863,7 +1877,7 @@ impl Shell {
         let pal = self.col.pal;
         let m = self.m;
         let (w, h) = cx.size();
-        let dlg = risky_dialog(panel.w);
+        let dlg = if q.link.is_some() { risky_link_dialog(panel.w) } else { risky_dialog(panel.w) };
         let hot = |r: Rect| r.contains(self.pointer.0, self.pointer.1);
         let (cancel, open) = self.rx.risky_rects.get().unwrap_or_default();
         let look = Look { disabled: 0,
@@ -1875,6 +1889,12 @@ impl Shell {
         self.rx.risky_rects.set(Some((fr.buttons[0], fr.buttons[1])));
         dlg.finish(p, &pal, &fr);
         let c = fr.content;
+        if let Some((_, why)) = &q.link {
+            p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &format!("It goes to {}", crate::ui::body_menu::host_hint(&q.name, 48)), pal.text, c.w);
+            p.text(Face::Ui, m.text, c.x, c.y + 32.0, why, pal.text, c.w);
+            p.text(Face::Ui, m.text_small, c.x, c.y + 54.0, "Open it only when you trust where it goes.", pal.muted, c.w);
+            return;
+        }
         p.text(Face::Semibold, m.text, c.x, c.y + 6.0, &q.name, pal.text, c.w);
         p.text(Face::Ui, m.text, c.x, c.y + 32.0, "This kind of file can run a program on this computer.", pal.text, c.w);
         p.text(Face::Ui, m.text_small, c.x, c.y + 54.0, "Open it only when you know the sender and expected the file.", pal.muted, c.w);
@@ -1894,7 +1914,8 @@ impl Shell {
             RiskyPress::Expired => self.risky_close(),
             RiskyPress::Open => {
                 self.risky_close();
-                if self.reader.guard.is_open(&q.msg) { self.open_att_confirmed(cx, q.index); }
+                if let Some((url, _)) = &q.link { self.follow_link_with(cx, url, false); }
+                else if self.reader.guard.is_open(&q.msg) { self.open_att_confirmed(cx, q.index); }
             }
         }
         cx.request_redraw_all();
@@ -2053,7 +2074,7 @@ impl Shell {
         if !crate::platform::risky_attachment(&name) { return self.open_att_confirmed(cx, i); }
         self.rx.last = format!("asked: open {name}");
         let msg = self.reader.guard.current().unwrap_or("").to_string();
-        self.rx.risky = Some(RiskyAsk { msg, index: i, name, at: cx.now(), on_open: false });
+        self.rx.risky = Some(RiskyAsk { msg, index: i, name, at: cx.now(), on_open: false, link: None });
         self.timers.arm(Timer::Risky, cx.now());
         cx.request_redraw_all();
     }
@@ -2572,6 +2593,11 @@ fn update_reader_seen_row(items: &mut [Item<Pick>], seen: bool) {
 
 /// "Open this attachment?" as a dialog of the builder: a program may run, so Cancel is the accent
 /// and the default and Open anyway is a plain button.
+pub(super) fn risky_link_dialog(w: f32) -> crate::ui::dialog::Dialog {
+    use crate::ui::dialog::{Dialog, Role};
+    Dialog::new("Open this link?", "").width(w).content(70.0).button(Role::SafeDefault, "Cancel").button(Role::Secondary, "Open anyway")
+}
+
 pub(super) fn risky_dialog(w: f32) -> crate::ui::dialog::Dialog {
     use crate::ui::dialog::{Dialog, Role};
     Dialog::new("Open this attachment?", "").width(w).content(70.0).button(Role::SafeDefault, "Cancel").button(Role::Secondary, "Open anyway")
@@ -2770,7 +2796,7 @@ pub(super) fn switch_gate(active: bool, ev: &WebEvent) -> SwitchGate {
     if !active { return SwitchGate::Pass; }
     match ev {
         WebEvent::Key { name: KeyName::Escape, repeat: false, .. } => SwitchGate::Cancel,
-        WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::CopyCode(..) | WebEvent::Wheel(_) => SwitchGate::Drop,
+        WebEvent::Key { .. } | WebEvent::Body(_) | WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..) | WebEvent::Wheel(_) => SwitchGate::Drop,
         _ => SwitchGate::Pass,
     }
 }

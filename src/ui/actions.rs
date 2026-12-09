@@ -196,6 +196,9 @@ pub struct RiskyAsk {
     pub at: Instant,
     /// The keyboard is on "Open anyway" (else on Cancel).
     pub on_open: bool,
+    /// A web link that could deceive (`webview::link_warning`): its address and why it is asked
+    /// about; `name` is then its real host. None: an attachment.
+    pub link: Option<(String, &'static str)>,
 }
 
 /// What a press (or Enter) on "Open anyway" does.
@@ -496,7 +499,7 @@ mod tests {
     #[test]
     fn a_risky_open_needs_a_second_deliberate_press() {
         let t0 = Instant::now();
-        let q = RiskyAsk { msg: "m".into(), index: 0, name: "invoice.pdf.hta".into(), at: t0, on_open: false };
+        let q = RiskyAsk { msg: "m".into(), index: 0, name: "invoice.pdf.hta".into(), at: t0, on_open: false, link: None };
         let ms = |n| t0 + Duration::from_millis(n);
         assert_eq!(q.press(ms(100), 1), RiskyPress::Ignore, "too soon");
         assert_eq!(q.press(ms(900), 2), RiskyPress::Ignore, "the second click of a double click");

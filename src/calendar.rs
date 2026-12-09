@@ -1208,7 +1208,19 @@ pub fn event_ics(e: &Value) -> (String, String) {
     }
     l.extend(["END:VEVENT".into(), "END:VCALENDAR".into()]);
     let title = e["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("event");
-    (format!("{}.ics", crate::sanitize_name(title)), l.iter().map(|x| ics_fold(x)).collect())
+    // a raw value (UID, TZID, a name, a rule part) carries no line break or other control into
+    // the file: it cannot add lines of its own (Z52); text values are already escaped
+    (format!("{}.ics", crate::sanitize_name(title)), l.iter().map(|x| ics_fold(&x.chars().filter(|c| !c.is_control()).collect::<String>())).collect())
+}
+
+#[cfg(test)]
+#[test]
+fn an_exported_event_value_cannot_add_lines() {
+    let e = serde_json::json!({"id": "e1", "uid": "u1\r\nATTACH:http://x.example/", "title": "T", "start": "2026-01-01T10:00:00",
+        "timeZone": "Europe/Berlin\nX-INJ:1", "participants": {"p": {"email": "a@b.example", "name": "A\r\nX-CN:1", "roles": {"attendee": true}}}});
+    let (_, text) = event_ics(&e);
+    for bad in ["\r\nATTACH:", "\r\nX-INJ:", "\nX-INJ", "\r\nX-CN:"] { assert!(!text.contains(bad), "{bad}"); }
+    assert!(text.contains("UID:u1ATTACH:http://x.example/"));
 }
 
 // ---------------- mail glance (summary tiles, sender panel) ----------------

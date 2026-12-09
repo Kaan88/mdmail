@@ -226,7 +226,10 @@ pub struct AttRow {
 /// The attachments the reader lists (inline pictures left out when `hide_inline`).
 pub fn atts_of(m: &Value, hide_inline: bool) -> Vec<AttRow> {
     crate::tnef::shown_attachments(m).as_array().map(|a| a.iter().enumerate().filter(|(_, x)| !(hide_inline && crate::mail::is_inline_image(x))).map(|(index, x)| {
-        let name = x["name"].as_str().filter(|n| !n.is_empty()).unwrap_or("attachment").to_string();
+        // the chip shows the name without bidi controls, as it is saved (Z52: `exe.pdf` drawn
+        // from `\u{202e}fdp.exe` must not show)
+        let name: String = x["name"].as_str().unwrap_or("").chars().filter(|c| !crate::attachments::is_bidi_control(*c)).collect();
+        let name = if name.trim().is_empty() { "attachment".to_string() } else { name };
         let bytes = x["size"].as_u64().unwrap_or(0);
         let mime = x["type"].as_str().unwrap_or("").to_string();
         let blob = x["blobId"].as_str().unwrap_or("").to_string();

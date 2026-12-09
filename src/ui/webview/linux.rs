@@ -222,7 +222,7 @@ impl MailWeb {
                     }
                     None => return,
                 };
-                if let Some((show, _)) = message.strip_prefix("link:").and_then(super::page_input) {
+                if let Some((show, _)) = message.strip_prefix("link:").or_else(|| message.strip_prefix("riskylink:")).and_then(super::page_input) {
                     if show == 0 || show != input.revealed.get() {
                         return;
                     }
