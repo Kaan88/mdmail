@@ -7,6 +7,27 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.10.0 — 2026-12-09
+
+Bulwark 1.22.2 parity: Settings and Admin reorganised, formatting toolbar by default, templates, invitations, task editing, new mail actions, favourites and more search terms, and many fixes.
+
+- Mail actions: mark as read after replying or forwarding (on by default); in Trash, Archive becomes Restore (back to the folder the message came from); in Archive it becomes Move to Inbox; Edit as new on sent mail; "Archive after replying" (off by default) and a File in folder button in replies and forwards; Copy to another folder; Empty folder… and Run rules on a folder. A reply reopened from Drafts is still archived or filed when sent.
+- Replies and forwards open with the formatting toolbar. The quoted original is one block you can remove (Backspace, selection or "Remove quoted text", with Undo); "Edit quoted text as plain text" lets you edit inside it; your signature stays editable.
+- Templates: insert, save and Save as template on a message, keeping formatting and inline pictures. A template saved from a reply or forward leaves out the quoted original and its "On … wrote:" or forward header.
+- Invitations: answer from the reader and the calendar, guests in the event editor; scheduling mail is sent only when you ask for it.
+- Calendar: create an event from a message; event Status, Meeting link, an overlap warning and a default event length; export an event as .ics (repeat rule and exceptions included).
+- Tasks: reminders, Status, custom repeat, per-occurrence completion with Undo, every occurrence on the calendar grid, and subtasks (Add subtask, Subtask of).
+- Folders: Favourites at the top of the folder list (your pins became favourites), and a setting that hides unsubscribed folders from the list (they still appear in Move to and in search).
+- Search: `body:`, `larger:` and `smaller:` (KB), and No tags, with fields in the Filters panel; saved searches in the search dropdown and the Filters panel, synced between devices.
+- Reply-only addresses: keep an address out of the From list for new mail and still reply from it.
+- Keyboard as in Bulwark: Ctrl+Shift+Enter opens Schedule send, Ctrl+S saves the draft, `n` opens the next unread message.
+- Sender check: a warning for forged or unverified senders, with SPF, DKIM and DMARC details.
+- Reader safety: a link shows its real destination before it opens, and asks when the text and the destination disagree; no remote content for forged or Junk senders even if trusted.
+- Password & sign-in: a QR code for setting up two-step sign-in; a panel with your server's settings for other mail apps; export a whole account as EML or MBOX. Accounts with two-step sign-in are sent to single sign-on or an app password instead of a code field.
+- Filters shows Stalwart's server-side rules (from Outlook or Stalwart's web app) read-only. Admin › Domains shows each domain's DNS records with Copy; Admin › Delivery queue shows why each recipient failed; Admin explains a missing licence.
+- Files: cut, copy, paste and duplicate.
+- Stalwart is now detected correctly, which turns on its 7-day scheduled-send limit, a full reload when the server's sync state goes backwards, and faster conversation lookups.
+- Fixes: a send where every recipient is refused goes back to Drafts with the server's reason; auto-reply off keeps your other Sieve rules; "body does not contain" filters are no longer saved inverted; a lost cancel of a scheduled send is checked before rescheduling; a stale form or first sync no longer deletes a synced AI key; Recover deleted items loads more pages and labels item types.
 - The reader's menus have "Delete conversation" under Delete (for a message whose conversation has more than one message in the list), as in Bulwark 1.22.1. It does what ticking the conversation's row and pressing Delete does: the same question, the same Undo, and your Delete action setting.
 - In the composer, Ctrl+Shift+C shows and focuses Cc and Ctrl+Shift+B shows and focuses Bcc, in both the plain and the formatted composer; the shortcut list says so.
 - Delivery notifications (DSN), as in Bulwark: the composer's new Options button (the sliders at the foot) has "Request read receipt" and, where your server offers DSN, "Delivery notification". Settings > Privacy & security > Read receipts has "Request delivery notifications by default" next to "Ask for a read receipt"; both now start the composer ticked and can be unticked for one message. A delivery notification asks the next servers for a report (RET=HDRS, NOTIFY=SUCCESS,FAILURE,DELAY); a server that does not offer DSN is sent nothing.
