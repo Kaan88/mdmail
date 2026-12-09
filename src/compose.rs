@@ -10,6 +10,9 @@ use std::cell::RefCell;
 #[derive(Default, Clone)]
 struct State {
     recovery_mode: Option<bool>,
+    /// "Plain text only" as it was when this composer opened: changing the setting applies to
+    /// the next composer, never to a half-written one.
+    plain_text_at_open: Option<bool>,
     attachments: Vec<Attachment>,
     /// Prefix already in the opened or last confirmed draft. Only additions after it can
     /// satisfy a missing part, including when a draft has several files of the same name.
@@ -754,6 +757,7 @@ pub fn start_for_login(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[S
 fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mine: &[String], other_addresses: Vec<String>) -> Opening {
     let only = QUOTE_NEXT.with(|q| q.borrow_mut().take()).filter(|t| !t.trim().is_empty());
     reset();
+    pin_editor_mode(configured_editor_mode());
     ST.with(|s| { let mut s = s.borrow_mut(); s.kind_new = matches!(kind, ComposeKind::New); s.template_identity = None; });
     let mut o = Opening::default();
     // replies and forwards come from the identity the message reached (Bulwark)
@@ -1085,7 +1089,7 @@ pub fn draft_priority(m: &Value) -> i8 {
 pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     reset();
     let rich_attachments = crate::jmap::rich_draft_attachments(m);
-    if rich_attachments.is_some() { set_recovery_mode(true); }
+    pin_editor_mode(rich_attachments.is_some() || configured_editor_mode());
     let _mode = rich_attachments.as_ref().map(|_| RichEditorScope::for_mode(true));
     ST.with(|s| s.borrow_mut().sig_done = true);
     let from = &m["from"][0];
@@ -2570,8 +2574,21 @@ pub(crate) fn set_recovery_mode(rich: bool) {
     RECOVERY_MODE.with(|mode| mode.set(Some(rich)));
 }
 
+/// An opening composer keeps the editor and "Plain text only" it opened with until it closes.
+fn pin_editor_mode(rich: bool) {
+    set_recovery_mode(rich);
+    let plain = crate::settings::bool_pref("plainTextMode", false);
+    ST.with(|state| state.borrow_mut().plain_text_at_open = Some(plain));
+}
+
+/// "Plain text only" for the open composer (the live setting when none is open).
+pub(crate) fn plain_text_only() -> bool {
+    ST.with(|state| state.borrow().plain_text_at_open)
+        .unwrap_or_else(|| crate::settings::bool_pref("plainTextMode", false))
+}
+
 pub(crate) fn clear_recovery_mode() {
-    ST.with(|state| state.borrow_mut().recovery_mode = None);
+    ST.with(|state| { let mut state = state.borrow_mut(); state.recovery_mode = None; state.plain_text_at_open = None; });
     RECOVERY_MODE.with(|mode| mode.set(None));
 }
 

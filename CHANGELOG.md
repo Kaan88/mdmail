@@ -7,6 +7,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- The composer has its formatting toolbar by default, as in Bulwark. Settings › Writing › "Plain text only" turns it off; a composer that is already open keeps the mode it opened with.
 - Linux (X11 and XWayland): with no saved size, the window now opens at its full size instead of about 70 px smaller (the room for its shadow was taken out of it).
 
 ## 0.9.0 — 2026-12-09
