@@ -22,7 +22,7 @@ pub fn comparators(field: &str) -> Vec<&'static str> {
     match field {
         "from" | "to" | "cc" => vec!["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex", "address_is", "domain_is"],
         "subject" | "header" => vec!["contains", "not_contains", "is", "not_is", "starts_with", "ends_with", "matches", "regex"],
-        "body" => vec!["contains", "is", "regex"],
+        "body" => vec!["contains", "not_contains", "is", "regex"],
         "size" => vec!["greater_than", "less_than"],
         "attachment" => vec!["has_any", "has_type"],
         _ => vec![],
