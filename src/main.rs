@@ -247,9 +247,10 @@ mod reader_page_tests {
         // light: the page colour, white only under a mail that paints its own background
         assert_eq!(page("<p style=\"color:red\">x</p>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<body bgcolor=\"#fff\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
-        // a picture's or a cell's background is not the page's
+        // a picture's or a coloured cell's background is not the page's; a white box is: the mail was made on white
         assert_eq!(page("<p><img src=\"x.png\" style=\"background:#e8eef7\"></p>", false, true, &prefs, &a).2, "#fbfbfb");
-        assert_eq!(page("<table><tr><td bgcolor=\"#fff\">x</td></tr></table>", false, true, &prefs, &a).2, "#fbfbfb");
+        assert_eq!(page("<table><tr><td bgcolor=\"#fff\">x</td></tr></table>", false, true, &prefs, &a).2, "#ffffff");
+        assert_eq!(page("<table><tr><td bgcolor=\"#1a1a2e\">x</td></tr></table>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<style>body{background:#fff}</style><p>x</p>", false, true, &prefs, &a).2, "#ffffff");
         assert_eq!(page("<style>td.a{background:#eee}</style><p>x</p>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<body style=\"background:#eee\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
@@ -595,12 +596,14 @@ pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &sett
     (html, script, bg, blocked)
 }
 
-/// Whether a mail paints a background of its own (then it keeps the white it was made on).
+/// Whether a mail paints a background of its own (then it keeps the white it was made on): on the
+/// body or html, or a white or near-white one on any element (Outlook signatures and blocks are
+/// made on white; on the reader's cream they would show as white boxes).
 fn html_sets_background(h: &str) -> bool {
     let l = h.to_ascii_lowercase();
     // the page's own: a background on the body or html tag, or a rule for body, html or :root.
-    // A picture's or a table cell's background is the message's box on the reader's page colour,
-    // not a page that is white around it
+    // A picture's or a coloured box's background is the message's box on the reader's page colour;
+    // a white one comes from sets_white_box
     let tag_sets = |name: &str| {
         let mut from = 0;
         while let Some(at) = l[from..].find(name).map(|i| i + from) {
@@ -612,7 +615,7 @@ fn html_sets_background(h: &str) -> bool {
         }
         false
     };
-    if tag_sets("<body") || tag_sets("<html") { return true; }
+    if tag_sets("<body") || tag_sets("<html") || sets_white_box(&l) { return true; }
     let mut from = 0;
     while let Some(at) = l[from..].find("background").map(|i| i + from) {
         from = at + "background".len();
@@ -623,6 +626,73 @@ fn html_sets_background(h: &str) -> bool {
         let selector = &l[start..open];
         let word = |w: &str| selector.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == ':')).any(|x| x == w);
         if word("body") || word("html") || word(":root") || selector.trim() == "*" { return true; }
+    }
+    false
+}
+
+/// A white colour value (`white`, `#fff`, `#fefefe`, `rgb(255,255,255)`; every channel >= 0xF5).
+fn is_near_white(t: &str) -> bool {
+    let t = t.trim().trim_end_matches("!important").trim();
+    if t == "white" { return true; }
+    if let Some(h) = t.strip_prefix('#') {
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+        return match h.len() {
+            3 | 4 => h.as_bytes()[..3].iter().all(|&b| b == b'f'),
+            6 | 8 => (0..3).all(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).is_ok_and(|v| v >= 0xF5)),
+            _ => false,
+        };
+    }
+    if let Some(r) = t.strip_prefix("rgb(").or_else(|| t.strip_prefix("rgba(")) {
+        let inner = r.split(')').next().unwrap_or("");
+        let ch: Vec<f32> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|x| !x.is_empty()).take(3).filter_map(|x| x.parse().ok()).collect();
+        return ch.len() == 3 && ch.iter().all(|&v| v >= 245.0);
+    }
+    false
+}
+
+/// Whether a background value (a colour or a shorthand such as `#fff url(x) no-repeat`) has a white colour in it.
+fn value_has_white(v: &str) -> bool {
+    let (mut depth, mut start) = (0i32, 0);
+    let mut toks = Vec::new();
+    for (i, c) in v.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_whitespace() && depth <= 0 => { if i > start { toks.push(&v[start..i]); } start = i + 1; }
+            _ => {}
+        }
+    }
+    if start < v.len() { toks.push(&v[start..]); }
+    // "rgb(255, 255, 255)" with spaces inside the parens stays one token
+    toks.iter().any(|t| is_near_white(t))
+}
+
+/// A white or near-white background on any element: a `bgcolor` attribute or a `background` /
+/// `background-color` in a style attribute or a `<style>` rule (not `background-image`, not text).
+/// `l` is lower-case.
+fn sets_white_box(l: &str) -> bool {
+    for key in ["bgcolor", "background"] {
+        let mut from = 0;
+        while let Some(at) = l[from..].find(key).map(|i| i + from) {
+            from = at + key.len();
+            let mut rest = &l[from..];
+            if key == "background" {
+                if let Some(r) = rest.strip_prefix("-color") { rest = r; }
+                else if !rest.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace()) { continue; }
+            }
+            let rest = rest.trim_start();
+            let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) else { continue };
+            let before = &l[..at];
+            let in_tag = before.rfind('<') > before.rfind('>') && before.rfind('<').is_some();
+            let in_style = before.rfind("<style").is_some_and(|s| before[s..].rfind("</style").is_none())
+                && before.rfind('{').is_some_and(|o| !before[o..].contains('}'));
+            if !(in_tag || in_style) { continue; }
+            // bgcolor needs a tag; a colour value ends at a quote, `;`, `}` or `>`
+            if key == "bgcolor" && !in_tag { continue; }
+            let rest = rest.trim_start().trim_start_matches(['"', '\'']);
+            let end = rest.find(['"', '\'', ';', '}', '>']).unwrap_or(rest.len());
+            if value_has_white(&rest[..end]) { return true; }
+        }
     }
     false
 }
@@ -1225,4 +1295,42 @@ mod draft_marks_tests {
 pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
     bytes.as_ref().iter().fold(String::new(), |mut s, b| { let _ = write!(s, "{b:02x}"); s })
+}
+
+#[cfg(test)]
+mod page_background_tests {
+    use super::html_sets_background as sets;
+
+    #[test]
+    fn a_white_box_anywhere_keeps_the_mail_on_white() {
+        assert!(sets("<p>Hi</p><table bgcolor=\"#ffffff\"><tr><td>Regards</td></tr></table>"));
+        assert!(sets("<table BGCOLOR=white><tr><td>x</td></tr></table>"));
+        assert!(sets("<div style=\"background-color:#ffffff;padding:4px\">x</div>"));
+        assert!(sets("<div style='color:#000; background: #FEFEFE'>x</div>"));
+        assert!(sets("<table><tr><td style=\"background:rgb(255,255,255)\">x</td></tr></table>"));
+        assert!(sets("<td style=\"background-color: rgb( 255, 255, 255 ) !important\">x</td>"));
+        assert!(sets("<p style=\"background:#fff url(x.png) no-repeat\">x</p>"));
+        assert!(sets("<style>.sig{background-color:white}</style><p class=sig>x</p>"));
+        assert!(sets("<style>td { background: #fdfdfd; }</style><table><tr><td>x</td></tr></table>"));
+    }
+
+    #[test]
+    fn body_and_html_still_count() {
+        assert!(sets("<body bgcolor=\"#336699\"><p>x</p></body>"));
+        assert!(sets("<html style=\"background:#123456\"><body>x</body></html>"));
+        assert!(sets("<style>body{background:#123456}</style><p>x</p>"));
+        assert!(sets("<style>html,:root{background-color:#eee}</style><p>x</p>"));
+    }
+
+    #[test]
+    fn other_boxes_and_words_stay_on_the_page_colour() {
+        assert!(!sets("<table bgcolor=\"#1a1a2e\"><tr><td>Banner</td></tr></table>"));
+        assert!(!sets("<div style=\"background:#0b3d91\">x</div>"));
+        assert!(!sets("<blockquote style=\"background:#f0f0f0\">quote</blockquote>"));
+        assert!(!sets("<td bgcolor=\"#f4f4f4\">x</td>"));
+        assert!(!sets("<div style=\"background-image:url(white.png)\">x</div>"));
+        assert!(!sets("<div style=\"background:url(white.png)\">x</div>"));
+        assert!(!sets("<p>The background: white and bgcolor=#fff words</p>"));
+        assert!(!sets("<p>Hello</p><div>plain</div>"));
+    }
 }
