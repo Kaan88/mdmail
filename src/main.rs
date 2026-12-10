@@ -615,7 +615,7 @@ fn html_sets_background(h: &str) -> bool {
             // message's box on the reader's page colour)
             Css::Attr { tag: "body" | "html", name: "bgcolor" | "background", .. } => true,
             Css::Decl { tag: Some("body" | "html"), prop, .. } => prop.starts_with("background"),
-            Css::Decl { tag: None, selector: Some(sel), prop, .. } if prop.starts_with("background") && page_selector(sel) => true,
+            Css::Decl { tag: None, page_rule: true, prop, .. } if prop.starts_with("background") => true,
             // a white box anywhere: `background` / `background-color` (not `background-image`)
             Css::Decl { prop: "background" | "background-color", value, .. } => value_has_white(value, false),
             Css::Attr { name: "bgcolor", value, .. } => value_has_white(value.trim(), true),
@@ -680,8 +680,9 @@ enum Css<'a> {
     /// An attribute of a tag (`tag` its name): `name="value"` (quoted or not; empty without `=`).
     Attr { tag: &'a str, name: &'a str, value: &'a str },
     /// A CSS declaration `prop: value`: in a tag's `style` attribute (`tag`), or in a `<style>`
-    /// rule (`tag` None, `selector` the rule's).
-    Decl { tag: Option<&'a str>, selector: Option<&'a str>, prop: &'a str, value: &'a str },
+    /// rule (`tag` None; `page_rule`: the rule's selector is the page's own, [`page_selector`],
+    /// judged once per rule so a long selector with many declarations stays linear).
+    Decl { tag: Option<&'a str>, page_rule: bool, prop: &'a str, value: &'a str },
 }
 
 /// One forward pass over lower-case HTML: each tag's attributes and each CSS declaration (of a
@@ -742,7 +743,7 @@ fn css_scan<'a>(l: &'a str, mut seen: impl FnMut(Css<'a>) -> bool) {
             }
             if closing { continue; }
             if seen(Css::Attr { tag, name, value }) { return; }
-            if name == "style" && css_declarations(value, |prop, v| seen(Css::Decl { tag: Some(tag), selector: None, prop, value: v })) { return; }
+            if name == "style" && css_declarations(value, |prop, v| seen(Css::Decl { tag: Some(tag), page_rule: false, prop, value: v })) { return; }
         }
         if tag == "style" && !closing {
             let end = l[j..].find("</style").map_or(n, |e| j + e);
@@ -757,13 +758,14 @@ fn css_scan<'a>(l: &'a str, mut seen: impl FnMut(Css<'a>) -> bool) {
 /// The rules of a stylesheet: each block's declarations with the selector before its `{` (an
 /// `@media` block's rules each with their own). True when `seen` answered true.
 fn css_rules<'a>(css: &'a str, seen: &mut impl FnMut(Css<'a>) -> bool) -> bool {
-    let (mut start, mut selector) = (0, None);
+    // the open rule: whether its selector is the page's own (None: no rule open)
+    let (mut start, mut rule) = (0, None);
     for (i, c) in css.bytes().enumerate() {
         match c {
-            b'{' => { selector = Some(&css[start..i]); start = i + 1; }
+            b'{' => { rule = Some(page_selector(&css[start..i])); start = i + 1; }
             b'}' => {
-                if let Some(sel) = selector.take() {
-                    if css_declarations(&css[start..i], |prop, value| seen(Css::Decl { tag: None, selector: Some(sel), prop, value })) { return true; }
+                if let Some(page_rule) = rule.take() {
+                    if css_declarations(&css[start..i], |prop, value| seen(Css::Decl { tag: None, page_rule, prop, value })) { return true; }
                 }
                 start = i + 1;
             }
@@ -1453,6 +1455,12 @@ mod page_background_tests {
         let big = format!("<style>a{{{}}}</style>", "background:".repeat(190_000));
         assert!(!sets(&big));
         let big = "<p>background: white</p>".repeat(90_000);
+        assert!(!sets(&big));
+        assert!(t.elapsed().as_millis() < 15_000, "{:?}", t.elapsed());
+        // a long selector with many background declarations: the selector is judged once
+        let t = std::time::Instant::now();
+        let big = format!("<style>{}{{{}}}</style>", ".a ".repeat(170_000), "background:x;".repeat(50_000));
+        assert!(big.len() > 500_000 + 50_000 * 13);
         assert!(!sets(&big));
         assert!(t.elapsed().as_millis() < 15_000, "{:?}", t.elapsed());
     }

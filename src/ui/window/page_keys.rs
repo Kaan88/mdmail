@@ -58,7 +58,14 @@ impl<K: Clone> KeyGuard<K> {
 
 /// A page that can have the keyboard.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum KeyPage { Reader, Card(String), Files }
+pub(super) enum KeyPage {
+    Reader,
+    Card(String),
+    /// A card page of the pool with no card (by its tag): its keyboard is taken back, never given
+    /// back (it shows nothing).
+    Spare(u32),
+    Files,
+}
 
 /// A page that had the keyboard: the page, its show then, and the window's focus before the popup.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +81,7 @@ impl Shell {
         match page {
             KeyPage::Reader => self.web.as_ref(),
             KeyPage::Card(id) => self.card_page_web(id),
+            KeyPage::Spare(tag) => self.card_web_of(*tag),
             KeyPage::Files => self.files_web(),
         }
     }
@@ -84,6 +92,7 @@ impl Shell {
         match page {
             KeyPage::Reader => self.body_page_show(&BodyPage::Reader),
             KeyPage::Card(id) => self.body_page_show(&BodyPage::Card(id.clone())),
+            KeyPage::Spare(_) => None,
             KeyPage::Files => self.files_preview_shown_seq(),
         }
     }
@@ -91,7 +100,7 @@ impl Shell {
     /// The page with the keyboard now, if any.
     fn page_with_keyboard(&self) -> Option<KeyPage> {
         if self.web.as_ref().is_some_and(MailWeb::has_keyboard) { return Some(KeyPage::Reader); }
-        if let Some(id) = self.card_with_keyboard() { return Some(KeyPage::Card(id)); }
+        if let Some((tag, owner)) = self.card_with_keyboard() { return Some(owner.map_or(KeyPage::Spare(tag), KeyPage::Card)); }
         if self.files_web().is_some_and(MailWeb::has_keyboard) { return Some(KeyPage::Files); }
         None
     }

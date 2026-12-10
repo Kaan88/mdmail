@@ -67,7 +67,8 @@ Release 0.11 review (branch `fix/release-0.11-review`):
   assistant's edge or a selection of the window's text dragged over a page goes on and the page
   sees no move, wheel or leave. A press the window loses (`PressLost`) ends in the page with a
   button-up far outside it (`layer_input::AWAY`): a link held while switching windows is not
-  followed. While a popup or a dialog is open the wheel is the window's (a move beside an open
+  followed. The rest of a double click whose first press closed a popup is dropped (no lone
+  double click selects a word in the page). While a popup or a dialog is open the wheel is the window's (a move beside an open
   menu still reaches the page, as the window's own content still follows it there: S2).
 - A popup, a menu, the palette or a dialog that opens while a page has the keyboard takes the
   keyboard back to the window, and gives it back when they are gone if the same page still shows

@@ -158,6 +158,8 @@ pub enum PtrOut<P> {
 ///   move, no wheel, no leave) until the drag ends.
 /// - A held press the window lost ends in the page with a button-up far outside it, so it
 ///   completes no click (a link held while the user switched windows is not followed).
+/// - The rest of a double click whose first press was the window's (it closed a popup over
+///   the page) is dropped, release and all: no lone double click selects a word in the page.
 /// - While a popup or a dialog is open, the wheel is the window's (an open menu owns the wheel
 ///   anywhere: `ui::popup::Popups::owns`).
 #[derive(Debug)]
@@ -166,10 +168,15 @@ pub struct Route<P> {
     held: Option<P>,
     buttons: u32,
     win_buttons: u32,
+    /// The last press was the window's (a press beside the pages, or one that closed a popup).
+    window_pressed: bool,
+    /// Buttons whose press was dropped (the second press of a double click whose first was the
+    /// window's): their release is dropped too.
+    dropped: u32,
 }
 
 impl<P> Default for Route<P> {
-    fn default() -> Self { Self { over: None, held: None, buttons: 0, win_buttons: 0 } }
+    fn default() -> Self { Self { over: None, held: None, buttons: 0, win_buttons: 0, window_pressed: false, dropped: 0 } }
 }
 
 impl<P: Copy + PartialEq> Route<P> {
@@ -220,6 +227,7 @@ impl<P: Copy + PartialEq> Route<P> {
                 // a button pressed again was let go of unseen (its release never came): the
                 // window no longer holds it
                 self.win_buttons &= !bit;
+                self.dropped &= !bit;
                 if let Some(h) = self.held {
                     self.buttons |= bit;
                     out.push(send(h, kind, At::Here, self.buttons));
@@ -228,8 +236,17 @@ impl<P: Copy + PartialEq> Route<P> {
                     // a press while a popup is open is the window's (it closes the popup), and
                     // so is another button during the window's own drag
                     self.win_buttons |= bit;
+                    self.window_pressed = true;
                     false
                 } else if let Some(a) = at {
+                    if clicks >= 2 && self.window_pressed {
+                        // the rest of a double click whose first press was the window's (it
+                        // closed a popup over the page): not a lone double click in the page,
+                        // which would select a word; dropped, and its release with it
+                        self.dropped |= bit;
+                        return (true, out);
+                    }
+                    self.window_pressed = false;
                     self.held = Some(a);
                     self.buttons |= bit;
                     out.push(send(a, kind, At::Here, self.buttons));
@@ -237,12 +254,16 @@ impl<P: Copy + PartialEq> Route<P> {
                     true
                 } else {
                     self.win_buttons |= bit;
+                    self.window_pressed = true;
                     false
                 }
             }
             PtrIn::Release(button) => {
                 let bit = held_bit(btn(button));
-                if self.win_buttons & bit != 0 {
+                if self.dropped & bit != 0 {
+                    self.dropped &= !bit;
+                    true
+                } else if self.win_buttons & bit != 0 {
                     self.win_buttons &= !bit;
                     false
                 } else if let Some(h) = self.held {
@@ -277,6 +298,7 @@ impl<P: Copy + PartialEq> Route<P> {
             PtrIn::PressLost(button) => {
                 let bit = held_bit(btn(button));
                 self.win_buttons &= !bit;
+                self.dropped &= !bit;
                 if let Some(h) = self.held {
                     self.buttons &= !bit;
                     // the gesture is called off: the button-up lands outside the page (no click)
@@ -293,6 +315,7 @@ impl<P: Copy + PartialEq> Route<P> {
             PtrIn::FocusLost => {
                 // the host tells each lost press (`PressLost`); a drag of the window's ends here
                 self.win_buttons = 0;
+                self.dropped = 0;
                 false
             }
         };
@@ -487,6 +510,32 @@ mod tests {
         let (_, out) = r.route(PtrIn::PressLost(Button::Right), None, false);
         assert_eq!(sends(&out).first(), Some(&(Pg::Reader, MouseKind::Up(Btn::Right), At::Away)));
         assert_eq!(r.held(), None);
+    }
+
+    /// A double click whose first press closed a popup over the page: the second press is not a
+    /// lone double click in the page (no word selected), and its release goes nowhere.
+    #[test]
+    fn a_double_click_begun_on_a_popup_does_not_reach_the_page() {
+        let mut r = Route::default();
+        // the first press closes the menu over the page: the window's
+        assert!(!r.route(press(Button::Left), Some(Pg::Reader), true).0);
+        assert!(!r.route(PtrIn::Release(Button::Left), Some(Pg::Reader), false).0);
+        // the second, the menu gone: dropped, with its release
+        let (t, out) = r.route(PtrIn::Press { button: Button::Left, clicks: 2 }, Some(Pg::Reader), false);
+        assert!(t && out.is_empty(), "{out:?}");
+        assert_eq!(r.held(), None);
+        let (t, out) = r.route(PtrIn::Release(Button::Left), Some(Pg::Reader), false);
+        assert!(t && out.is_empty());
+        // a third press of the same run is dropped too; the next fresh click is the page's
+        assert!(r.route(PtrIn::Press { button: Button::Left, clicks: 3 }, Some(Pg::Reader), false).1.is_empty());
+        r.route(PtrIn::Release(Button::Left), Some(Pg::Reader), false);
+        let (t, out) = r.route(press(Button::Left), Some(Pg::Reader), false);
+        assert!(t);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Down(Btn::Left), At::Here)]);
+        r.route(PtrIn::Release(Button::Left), Some(Pg::Reader), false);
+        // a double click wholly in the page is one
+        let (_, out) = r.route(PtrIn::Press { button: Button::Left, clicks: 2 }, Some(Pg::Reader), false);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Double(Btn::Left), At::Here)]);
     }
 
     /// M5: an open menu owns the wheel anywhere, the page beside it included.

@@ -1049,9 +1049,10 @@ impl Shell {
         self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| &w.web)
     }
 
-    /// The card whose page has the keyboard now (`window/page_keys.rs`).
-    pub(super) fn card_with_keyboard(&self) -> Option<String> {
-        self.rx.cards.webs.iter().find(|w| w.web.has_keyboard()).and_then(|w| w.owner.clone())
+    /// The card page with the keyboard now (`window/page_keys.rs`): its tag, and its card (None:
+    /// a page of the pool with no card now, a spare or one just let go of).
+    pub(super) fn card_with_keyboard(&self) -> Option<(u32, Option<String>)> {
+        self.rx.cards.webs.iter().find(|w| w.web.has_keyboard()).map(|w| (w.tag, w.owner.clone()))
     }
 
     /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
@@ -1256,7 +1257,6 @@ impl Shell {
         self.rx.cards.webs.iter().filter_map(|w| Some((w.tag, w.web.page_slot()?))).collect()
     }
 
-    #[cfg(windows)]
     pub(super) fn card_web_of(&self, tag: u32) -> Option<&MailWeb> {
         self.rx.cards.webs.iter().find(|w| w.tag == tag).map(|w| &w.web)
     }

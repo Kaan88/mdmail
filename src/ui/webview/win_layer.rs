@@ -80,6 +80,9 @@ thread_local! {
     static CLAIMED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     static KEYBOARD_WAIT: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
     static FORCED: Cell<bool> = const { Cell::new(false) };
+    /// The pages made so far (each page's `serial`), and the one the keyboard was last moved into.
+    static SERIALS: Cell<u64> = const { Cell::new(0) };
+    static KEYED: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Whether the window should be made with layers (`Config::layers`): not with
@@ -298,6 +301,8 @@ pub struct LayerWeb {
     refused: Cell<bool>,
     slot: Cell<Option<Rect>>,
     cursor: Rc<Cell<Cursor>>,
+    /// This page among the pages made (never 0): `KEYED` names the one last given the keyboard.
+    serial: u64,
 }
 
 impl LayerWeb {
@@ -452,7 +457,7 @@ impl LayerWeb {
             ctl, comp, core, env, parent, layer,
             attached: Cell::new(None), focus: Cell::new(None), bounds: Cell::new((0, 0, 0, 0)), dev: Cell::new((0, 0, 0, 0)), pending: Cell::new(None),
             scale: Cell::new(cx.scale()), visible: Cell::new(false), put_now: Cell::new(false), refused: Cell::new(false),
-            slot: Cell::new(None), cursor,
+            slot: Cell::new(None), cursor, serial: SERIALS.with(|n| { n.set(n.get() + 1); n.get() }),
         };
         web.attach(cx)?;
         web.find_keyboard(cx, before);
@@ -611,16 +616,20 @@ impl LayerWeb {
     }
 
     /// Whether the keyboard is in the page: the thread's focus is its keyboard window or a
-    /// window in it. False when its keyboard window was not found (`find_keyboard`).
+    /// window in it. When its keyboard window was not found (`find_keyboard`): the keyboard is
+    /// in a window inside the host's that no other page claimed, and this page is the one it was
+    /// last moved into (a press in it).
     pub fn has_keyboard(&self) -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
         use windows::Win32::UI::WindowsAndMessaging::IsChild;
-        let Some((_, h)) = self.focus.get() else { return false };
-        let kb = HWND(h as *mut _);
         // SAFETY: queries of this thread's focus and windows.
         unsafe {
             let current = GetFocus();
-            !current.is_invalid() && (current == kb || IsChild(kb, current).as_bool())
+            if current.is_invalid() { return false; }
+            let inside = |h: isize| { let w = HWND(h as *mut _); current == w || IsChild(w, current).as_bool() };
+            if let Some((_, h)) = self.focus.get() { return inside(h); }
+            KEYED.with(Cell::get) == self.serial && current != self.parent && IsChild(self.parent, current).as_bool()
+                && !CLAIMED.with(|c| c.borrow().iter().any(|&h| inside(h)))
         }
     }
 
@@ -631,6 +640,7 @@ impl LayerWeb {
             if into { let _ = self.ctl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); }
             else { let _ = SetFocus(Some(self.parent)); }
         }
+        if into { KEYED.with(|k| k.set(self.serial)); } else { KEYED.with(|k| if k.get() == self.serial { k.set(0) }); }
     }
 
     /// The background shown where the page has drawn nothing.
