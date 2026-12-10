@@ -287,7 +287,9 @@ impl Shell {
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..))
-            && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
+            && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()
+                // layers: the page is never covered, so a dialog over it refuses its links itself
+                || (webview::layers_active() && self.modal_open())) { return; }
         if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         match ev {
             WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}

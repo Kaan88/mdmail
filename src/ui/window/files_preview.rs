@@ -403,7 +403,7 @@ impl Shell {
         if self.page_event_in_switch(cx, &event) { return; }
         if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
         if matches!(event, WebEvent::Input) && self.page_took_pointer(cx) { return; }
-        if matches!(event, WebEvent::Link(_)) && self.popups().any() { return; }
+        if matches!(event, WebEvent::Link(_)) && (self.popups().any() || (webview::layers_active() && self.modal_open())) { return; }
         match event {
             WebEvent::Key { name, mods, repeat: false }
                 if webview::preview_undo_key(&name, mods) && self.preview_undo_is_latest(self.files_undo_at()) => { self.undo_last(cx); }

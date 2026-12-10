@@ -16,6 +16,8 @@ on the window as the system composes it (Windows Graphics Capture) and over CDP 
   S6  a click in the page is the page's (the keyboard part needs a window in front: by hand);
   S7  the wheel over the page scrolls it;
   S10 the time from `open 2` to the page revealed, first (cold) and again (warm).
+  and the host's lost-device path (`layers rebuild`) and the fallback in the middle of a session
+  (`layers give-up`: the reader, a card and a Files preview back as windowed views).
 
 Pictures go to OUT/img/*.png, the table to OUT/report.md.
 
@@ -202,6 +204,8 @@ def main():
         web = reader(run)["web"]
         lay = web.get("layers") or {}
         ck.ok("setup", "pages are layers", lay.get("mode") == "layers" and lay.get("reader_layered"), json.dumps(lay)[:300])
+        kw = lay.get("keyboard_wait") or {}
+        ck.ok("S6", "the page's keyboard window is found at its make (exactly one new window)", kw.get("new_windows") == 1, f"{kw}")
         ck.ok("S10", "cold open to revealed", cold is not None, f"{cold and round(cold * 1000)} ms")
         slot = web.get("slot")
         img = grab(run, "s4-first-message", settle=0.6)
@@ -396,6 +400,47 @@ def main():
             run.s("menu"); time.sleep(0.6)
             grab(run, "s1-menu-over-pdf")
             run.s("key escape"); time.sleep(0.4)
+            run.s("files preview close"); time.sleep(0.5)
+        # the fallback in the middle of a session (a layer failed, a screen reader started):
+        # the layered pages go and come back windowed, next to the layers' WebView2 environment
+        run.s("key ctrl+1")   # back to Mail
+        time.sleep(0.8)
+        run.s("open 8")
+        time.sleep(2.5)
+        r = reader(run)
+        ids = [c["id"] for c in (r.get("conv") or {}).get("cards", [])]
+        cid = next((i for i in ids if i.endswith("-m104")), None)
+        if cid is not None:
+            run.s(f"thread {ids.index(cid)}")
+            time.sleep(2.0)
+        said = run.s("layers give-up")
+        time.sleep(3.0)
+        r = reader(run)
+        lay = r["web"]["layers"]
+        cards = [p for p in (r.get("conv") or {}).get("pages", []) if p.get("owner")]
+        shown_cards = [p for p in cards if p.get("place") == "Shown"]
+        grab(run, "fallback-conversation-windowed", settle=0.5)
+        ck.ok("fallback", "give-up mid-session: the conversation's card page is back, windowed",
+              said == "ok" and lay.get("mode", "").startswith("windowed") and shown_cards and (r.get("conv") or {}).get("page_error") is None,
+              f"mode {lay.get('mode')}, card pages {[(p.get('tag'), p.get('place'), p.get('shell')) for p in cards]}, error {(r.get('conv') or {}).get('page_error')}")
+        run.s("open 2")
+        back = wait_revealed(run)
+        time.sleep(0.6)
+        r = reader(run)
+        grab(run, "fallback-reader-windowed")
+        ck.ok("fallback", "give-up mid-session: the reader's page is back, windowed, and shows the mail",
+              back is not None and not r["web"]["layers"]["reader_layered"] and r["web"]["made"] and r["web"]["place"] == "Shown" and r["web"]["error"] is None,
+              f"revealed in {back and round(back * 1000)} ms, place {r['web']['place']}, error {r['web']['error']}")
+        run.s("files open"); time.sleep(1.5)
+        names = run.s("files rows").split(" | ")
+        pick = next((i for i, n in enumerate(names) if n.lower().endswith(".pdf")), None)
+        if pick is not None:
+            run.s(f"files select {pick}"); time.sleep(0.2)
+            run.s("files activate"); time.sleep(3.0)
+            st = run.s("files preview state")
+            grab(run, "fallback-files-windowed")
+            ok = '"web":true' in st.replace(" ", "") and '"placement":"Shown"' in st.replace(" ", "") and '"web_error":null' in st.replace(" ", "")
+            ck.ok("fallback", "give-up mid-session: a Files preview opens windowed", ok, st[:220])
             run.s("files preview close"); time.sleep(0.5)
     finally:
         if page is not None:

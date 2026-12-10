@@ -34,7 +34,13 @@ pub(super) struct PagePointer {
     leaving: bool,
     /// The host's layer work after each present (`Cx::last_layer_frame`), counted for the probe.
     frames: LayerFrames,
+    /// The screen reader's timer is armed.
+    reader_timer: bool,
 }
+
+/// How often the system's screen reader flag is read while the pages are layers (S9).
+const SCREEN_READER_TIMER: &str = "layers-screen-reader";
+const SCREEN_READER_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Default, Debug)]
 pub(super) struct LayerFrames { last: Option<u64>, committed: u64, whole: u64 }
@@ -166,6 +172,7 @@ impl Shell {
             "held": self.rx.page_ptr.held.map(|r| format!("{r:?}")),
             "covered_somewhere": !self.rx.layer_cover.is_empty(),
             "frames": { "committed": self.rx.page_ptr.frames.committed, "whole": self.rx.page_ptr.frames.whole },
+            "keyboard_wait": webview::win_layer::keyboard_wait().map(|(ms, n)| json!({"ms": ms, "new_windows": n})),
             "ground": self.web.as_ref().map(|w| { let g = w.ground(); format!("#{:02x}{:02x}{:02x}", g[0], g[1], g[2]) }),
         })
     }
@@ -180,7 +187,14 @@ impl Shell {
                 Ok(()) => "ok".into(),
                 Err(e) => format!("error {e}"),
             },
-            _ => "usage: layers state|rebuild".into(),
+            // the fallback in the middle of a session (a failed layer, a screen reader): every
+            // page that is a layer goes and is made again windowed
+            "give-up" => {
+                webview::win_layer::give_up("asked for (automation)");
+                self.layers_check(cx);
+                "ok".into()
+            }
+            _ => "usage: layers state|rebuild|give-up".into(),
         }
     }
 
@@ -194,6 +208,7 @@ impl Shell {
     /// pages where they lie (the Files preview's comes with its overlay, `put_files_layer`).
     pub(super) fn put_page_layers(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         if !webview::layers_active() { return; }
+        self.arm_screen_reader_timer(cx);
         if let Some(w) = self.web.as_ref().filter(|w| w.layered()) {
             let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && webview::placement(*s, true, false) == webview::Place::Shown);
             if let Some(s) = slot { w.put(cx, p, s); }
@@ -260,9 +275,26 @@ impl Shell {
     /// A screen reader started while the pages are layers: their text is out of its reach
     /// (S9), so the pages become windowed ones.
     pub(super) fn layers_screen_reader(&mut self, cx: &mut Cx<'_, Msg>) {
-        if webview::layers_active() && webview::win_layer::screen_reader() {
+        if webview::layers_active() && !webview::win_layer::forced() && webview::win_layer::screen_reader() {
             webview::win_layer::give_up("a screen reader started");
             self.layers_check(cx);
         }
+    }
+
+    /// The screen reader's timer: a reader started while the window has the keyboard sends the
+    /// window nothing (the toolkit passes no `WM_SETTINGCHANGE` on), so while the pages are
+    /// layers the system's flag is read every [`SCREEN_READER_EVERY`]. True when `name` is it.
+    pub(super) fn layers_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name != SCREEN_READER_TIMER { return false; }
+        self.rx.page_ptr.reader_timer = false;
+        self.layers_screen_reader(cx);
+        self.arm_screen_reader_timer(cx);
+        true
+    }
+
+    fn arm_screen_reader_timer(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.rx.page_ptr.reader_timer || !webview::layers_active() || webview::win_layer::forced() { return; }
+        self.rx.page_ptr.reader_timer = true;
+        cx.timer_at(SCREEN_READER_TIMER, cx.now() + SCREEN_READER_EVERY);
     }
 }

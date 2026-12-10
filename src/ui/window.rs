@@ -5546,6 +5546,9 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        // layers (Windows): the screen reader's check (S9)
+        #[cfg(windows)]
+        if self.layers_timer(cx, name) { return; }
         if self.scrollbars_timer(cx, name) { return; }
         if name == "centre-bar" { self.centre_bar_timer(cx, name); return; }
         if name == "files-preview-bar" { self.files_preview_bar_timer(cx, name); return; }

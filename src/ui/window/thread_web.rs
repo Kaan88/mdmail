@@ -954,7 +954,7 @@ impl Shell {
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..)) {
             let owner = self.rx.cards.webs.iter().find(|w| w.tag == tag).and_then(|w| w.owner.as_ref());
-            if self.rx.covered || self.popups().any() || owner.is_none_or(|id| {
+            if self.rx.covered || self.popups().any() || (webview::layers_active() && self.modal_open()) || owner.is_none_or(|id| {
                 self.body_page_slot(&crate::ui::body_menu::BodyPage::Card(id.clone())).is_none()
             }) { return; }
         }

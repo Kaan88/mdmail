@@ -46,7 +46,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
 };
 use webview2_com::{
-    take_pwstr, CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
+    take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
@@ -78,6 +78,8 @@ thread_local! {
     static ENV: RefCell<Option<ICoreWebView2Environment>> = const { RefCell::new(None) };
     /// The keyboard windows the pages' controllers made, so a new page finds its own.
     static CLAIMED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static KEYBOARD_WAIT: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
+    static FORCED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether the window should be made with layers (`Config::layers`): not with
@@ -86,10 +88,13 @@ thread_local! {
 pub fn wanted_at_start() -> bool {
     match std::env::var("MDMAIL_WEBVIEW").as_deref() {
         Ok("windowed") | Ok("child") => false,
-        Ok("layers") => true,
+        Ok("layers") => { FORCED.with(|f| f.set(true)); true }
         _ => !screen_reader(),
     }
 }
+
+/// `MDMAIL_WEBVIEW=layers`: layers whatever runs (a screen reader does not turn them off).
+pub fn forced() -> bool { FORCED.with(Cell::get) }
 
 /// The window was made with layers (`on`) or without: called once, before the window.
 pub fn configure(on: bool) {
@@ -200,6 +205,26 @@ fn controller(env: &ICoreWebView2Environment, parent: HWND, bg: Rgb) -> Result<I
     webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 composition controller: {e:?}"))?.map_err(|e| format!("WebView2 composition controller: {e}"))
 }
 
+/// This thread's messages pumped for about `d` (a thread posts a message to end the wait).
+fn pump_for(d: std::time::Duration) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+    // SAFETY: the id of this thread.
+    let me = unsafe { GetCurrentThreadId() };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(d);
+        let _ = tx.send(());
+        // SAFETY: a message with no window to the thread that waits; WM_NULL does nothing.
+        let _ = unsafe { PostThreadMessageW(me, WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+    });
+    let _ = webview2_com::wait_with_pump(rx);
+}
+
+/// For the probe: how long the last page's keyboard window was waited for, and how many new
+/// ones were seen (1: registered).
+pub fn keyboard_wait() -> Option<(u64, usize)> { KEYBOARD_WAIT.with(Cell::get) }
+
 /// The direct children of `parent` of class `Chrome_WidgetWin_0` (the controllers' keyboard windows).
 fn keyboard_windows(parent: HWND) -> Vec<HWND> {
     let mut out = Vec::new();
@@ -290,6 +315,21 @@ impl LayerWeb {
         let env = environment()?;
         let before = keyboard_windows(parent);
         let comp = controller(&env, parent, bg)?;
+        let made = Self::setup(cx, parent, layer, env, comp.clone(), hooks, &before);
+        if made.is_err() {
+            // a controller that is not kept is closed, not left to its last reference
+            // SAFETY: COM calls on the live controller just made.
+            unsafe {
+                let _ = comp.SetRootVisualTarget(None);
+                if let Ok(ctl) = comp.cast::<ICoreWebView2Controller>() { let _ = ctl.Close(); }
+            }
+        }
+        made
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn setup(cx: &mut Cx<'_, Msg>, parent: HWND, layer: LayerId, env: ICoreWebView2Environment, comp: ICoreWebView2CompositionController,
+        hooks: Hooks, before: &[HWND]) -> Result<LayerWeb, String> {
         let fail = |what: &str| { let what = what.to_string(); move |e: windows::core::Error| format!("WebView2 {what}: {e}") };
         // SAFETY: COM calls on live objects on the thread that made them; WebView2 keeps the
         // handlers for the life of the view.
@@ -316,10 +356,16 @@ impl LayerWeb {
             let _ = s.cast::<ICoreWebView2Settings3>();
             let mut token = 0i64;
             // window.ipc, as wry defines it
+            // (waited for, as wry waits: the shell page must not load before it is in place)
+            let (tx, rx) = mpsc::channel();
             core.AddScriptToExecuteOnDocumentCreated(
                 &HSTRING::from("Object.defineProperty(window, 'ipc', { value: Object.freeze({ postMessage: s => window.chrome.webview.postMessage(s) }) });"),
-                None,
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |err, _id| {
+                    let _ = tx.send(err);
+                    Ok(())
+                })),
             ).map_err(fail("script"))?;
+            webview2_com::wait_with_pump(rx).map_err(|e| format!("WebView2 script: {e:?}"))?.map_err(fail("script"))?;
             let ipc = hooks.ipc.clone();
             core.add_WebMessageReceived(&WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -333,18 +379,20 @@ impl LayerWeb {
             let nav = hooks.navigation.clone();
             core.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
+                // refused until the address is read and allowed: a failed read lets nothing through
+                args.SetCancel(true)?;
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
-                let allow = nav(take_pwstr(uri));
-                args.SetCancel(!allow)?;
+                if nav(take_pwstr(uri)) { args.SetCancel(false)?; }
                 Ok(())
             })), &mut token).map_err(fail("navigation"))?;
             let new_window = hooks.new_window.clone();
             core.add_NewWindowRequested(&NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
+                // never a window of WebView2's own, whatever the address read gives
+                args.SetHandled(true)?;
                 let mut uri = PWSTR::null();
                 args.Uri(&mut uri)?;
-                args.SetHandled(true)?;
                 new_window(take_pwstr(uri));
                 Ok(())
             })), &mut token).map_err(fail("new windows"))?;
@@ -397,7 +445,7 @@ impl LayerWeb {
             slot: Cell::new(None), cursor,
         };
         web.attach(cx)?;
-        web.find_keyboard(cx, &before);
+        web.find_keyboard(cx, before);
         Ok(web)
     }
 
@@ -423,14 +471,25 @@ impl LayerWeb {
         self.attach(cx)
     }
 
-    /// The controller's keyboard window: the one of the window's `Chrome_WidgetWin_0` children
-    /// that was not there before this page (and no other page claimed), registered as a focus
-    /// child. Asked again until it is found (WebView2 may make it after the controller).
+    /// The controller's keyboard window, registered as a focus child: the one `Chrome_WidgetWin_0`
+    /// child of the window that came with this controller. Pages are made one at a time (the
+    /// make waits for its controller), so a window that was not there before this make and that
+    /// no page claimed is this controller's; it is waited for (the messages pumped) for up to a
+    /// second. Two such windows, or none, register nothing: the page's keyboard then reads as
+    /// the window losing the keyboard, never as another page's.
     fn find_keyboard(&self, cx: &mut Cx<'_, Msg>, before: &[HWND]) {
-        if self.focus.get().is_some() { return; }
         let claimed = CLAIMED.with(|c| c.borrow().clone());
-        let Some(h) = keyboard_windows(self.parent).into_iter()
-            .find(|h| !before.contains(h) && !claimed.contains(&(h.0 as isize))) else { return };
+        let fresh = || -> Vec<HWND> {
+            keyboard_windows(self.parent).into_iter().filter(|h| !before.contains(h) && !claimed.contains(&(h.0 as isize))).collect()
+        };
+        let mut found = fresh();
+        let t0 = std::time::Instant::now();
+        while found.is_empty() && t0.elapsed() < std::time::Duration::from_secs(1) {
+            pump_for(std::time::Duration::from_millis(15));
+            found = fresh();
+        }
+        KEYBOARD_WAIT.with(|k| k.set(Some((t0.elapsed().as_millis() as u64, found.len()))));
+        let [h] = found[..] else { return };
         let Some(raw) = std::num::NonZeroIsize::new(h.0 as isize) else { return };
         let handle: RawWindowHandle = Win32WindowHandle::new(raw).into();
         if let Ok(id) = cx.register_focus_child(handle) {
@@ -468,7 +527,6 @@ impl LayerWeb {
         // that shrinks is cut by its slot and one that grows shows its own ground at the edge.
         if self.visible.get() { if self.bounds.get() != d { self.pending.set(Some(d)); } } else { self.set_bounds(d); }
         self.set_visible(true);
-        self.find_keyboard(cx, &[]);
         true
     }
 
