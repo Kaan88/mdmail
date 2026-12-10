@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Opening a message is quicker and cleaner: the message before no longer shows through while the next one fades in, the loading bars only appear when a message takes longer than a moment, and the messages next to the open one (and the one under the pointer) are fetched ahead, so moving through the list shows each at once.
+
 - Windows: HTML messages, conversation pages and file previews are now drawn inside the window instead of in a separate child window. Menus, tooltips, dialogs and notifications appear over the live message, which keeps running underneath, with no frozen picture or flicker when they open or close. While a screen reader is running, messages use the previous view so their text stays reachable.
 
 ## 0.10.0 — 2026-12-09
