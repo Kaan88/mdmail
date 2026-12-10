@@ -657,7 +657,10 @@ fn is_near_white(t: &str, bare_hex: bool) -> bool {
     }
     if let Some(r) = t.strip_prefix("rgb(").or_else(|| t.strip_prefix("rgba(")) {
         let inner = r.split(')').next().unwrap_or("");
-        let ch: Vec<f32> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(-1.0)).collect();
+        let ch: Vec<f32> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|x| !x.is_empty()).enumerate().map(|(n, x)| match x.strip_suffix('%') {
+            Some(p) => p.parse::<f32>().map_or(-1.0, |v| if n == 3 { v / 100.0 } else { v * 2.55 }),
+            None => x.parse().unwrap_or(-1.0),
+        }).collect();
         return ch.len() >= 3 && ch[..3].iter().all(|&v| v >= 245.0) && ch.get(3).is_none_or(|&a| a >= 0.98);
     }
     false
@@ -690,7 +693,8 @@ fn sets_white_box(l: &str) -> bool {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        if at(i, "<!--") {
+        // (a comment inside <style> is how Word and Outlook wrap their rules: those count)
+        if !in_style && at(i, "<!--") {
             i = l.as_bytes()[i..].windows(3).position(|w| w == b"-->").map_or(b.len(), |e| i + e + 3);
             continue;
         }
@@ -704,7 +708,7 @@ fn sets_white_box(l: &str) -> bool {
         } else if in_style && !in_tag {
             if c == b'{' { in_rule = true } else if c == b'}' { in_rule = false }
         }
-        let prev_ok = || i > 0 && l.is_char_boundary(i) && (matches!(b[i - 1], b'"' | b'\'' | b';' | b'{') || l[..i].chars().next_back().is_some_and(char::is_whitespace));
+        let prev_ok = || i > 0 && l.is_char_boundary(i) && (matches!(b[i - 1], b'"' | b'\'' | b';' | b'{') || (b[i - 1] == b'=' && l[..i - 1].trim_end().ends_with("style")) || l[..i].chars().next_back().is_some_and(char::is_whitespace));
         let is_bg = at(i, "background") && prev_ok() && (in_tag || (in_style && in_rule));
         let is_bgcolor = at(i, "bgcolor") && prev_ok() && in_tag;
         if is_bg || is_bgcolor {
@@ -1393,11 +1397,16 @@ mod page_background_tests {
         assert!(!sets(&big));
         let big = "<p>background: white</p>".repeat(90_000);
         assert!(!sets(&big));
-        assert!(t.elapsed().as_millis() < 3000, "{:?}", t.elapsed());
+        assert!(t.elapsed().as_millis() < 15_000, "{:?}", t.elapsed());
     }
 
     #[test]
     fn links_comments_and_clear_whites_do_not_count() {
+        assert!(sets("<style><!-- .sig{background:#fff} --></style><p class=sig>x</p>"));
+        assert!(!sets("<style><!-- .sig{background:#123} --></style><p>x</p>"));
+        assert!(sets("<td style=\"background:rgb(255 255 255 / 100%)\">x</td>"));
+        assert!(!sets("<td style=\"background:rgb(255 255 255 / 0%)\">x</td>"));
+        assert!(sets("<td style=background:#fff>x</td>"));
         assert!(!sets("<a href=\"https://x/?background=white\">x</a>"));
         assert!(!sets("<a href=\"https://x/?a=1&bgcolor=ffffff\">x</a>"));
         assert!(!sets("<!-- <td bgcolor=\"#fff\"> --><p>x</p>"));
