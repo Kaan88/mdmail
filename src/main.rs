@@ -610,89 +610,128 @@ fn html_sets_background(h: &str) -> bool {
             from = at + name.len();
             let boundary = l[from..].chars().next().is_some_and(|c| c == '>' || c.is_whitespace());
             if !boundary { continue; }
-            let tag = &l[from..l[from..].find('>').map_or(l.len(), |e| from + e)];
+            // the tag's end, looked for in a bounded window (a hostile mail of unclosed tags stays linear)
+            let mut cap = (from + 4096).min(l.len());
+            while !l.is_char_boundary(cap) { cap -= 1; }
+            let tag = &l[from..l[from..cap].find('>').map_or(cap, |e| from + e)];
             if tag.contains("bgcolor") || tag.contains("background") { return true; }
         }
         false
     };
     if tag_sets("<body") || tag_sets("<html") || sets_white_box(&l) { return true; }
-    let mut from = 0;
-    while let Some(at) = l[from..].find("background").map(|i| i + from) {
-        from = at + "background".len();
-        // inside a rule: the selector is the text before the nearest `{` back from here
-        let Some(open) = l[..at].rfind('{') else { continue };
-        if l[open..at].contains('}') { continue; }
-        let start = l[..open].rfind(['}', '{', ';', '>']).map_or(0, |i| i + 1);
-        let selector = &l[start..open];
-        let word = |w: &str| selector.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == ':')).any(|x| x == w);
-        if word("body") || word("html") || word(":root") || selector.trim() == "*" { return true; }
+    // a rule for body, html or :root: one pass, the selector of the open rule judged once at its `{`
+    let b = l.as_bytes();
+    let (mut bound, mut in_rule, mut sel_ok) = (0, false, false);
+    for (i, &c) in b.iter().enumerate() {
+        match c {
+            b'{' => {
+                let selector = &l[bound..i];
+                let word = |w: &str| selector.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == ':')).any(|x| x == w);
+                sel_ok = word("body") || word("html") || word(":root") || selector.trim() == "*";
+                in_rule = true;
+                bound = i + 1;
+            }
+            b'}' => { in_rule = false; bound = i + 1; }
+            b';' | b'>' => bound = i + 1,
+            b'b' if in_rule && sel_ok && b[i..].starts_with(b"background") => return true,
+            _ => {}
+        }
     }
     false
 }
 
-/// A white colour value (`white`, `#fff`, `#fefefe`, `rgb(255,255,255)`; every channel >= 0xF5).
-fn is_near_white(t: &str) -> bool {
+/// A white colour value (`white`, `#fff`, `#fefefe`, `rgb(255,255,255)`; every channel >= 0xF5,
+/// opaque). `bare_hex`: a `bgcolor` attribute may leave out the `#`.
+fn is_near_white(t: &str, bare_hex: bool) -> bool {
     let t = t.trim().trim_end_matches("!important").trim();
-    if t == "white" { return true; }
-    if let Some(h) = t.strip_prefix('#') {
+    if matches!(t, "white" | "whitesmoke" | "snow" | "ivory" | "ghostwhite" | "floralwhite" | "mintcream" | "seashell") { return true; }
+    let hex = t.strip_prefix('#').or_else(|| bare_hex.then_some(t).filter(|h| matches!(h.len(), 3 | 6)));
+    if let Some(h) = hex {
         if !h.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+        let b = h.as_bytes();
         return match h.len() {
-            3 | 4 => h.as_bytes()[..3].iter().all(|&b| b == b'f'),
-            6 | 8 => (0..3).all(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).is_ok_and(|v| v >= 0xF5)),
+            3 | 4 => b.iter().all(|&c| c == b'f'),
+            6 | 8 => (0..h.len() / 2).all(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).is_ok_and(|v| v >= if i == 3 { 0xFA } else { 0xF5 })),
             _ => false,
         };
     }
     if let Some(r) = t.strip_prefix("rgb(").or_else(|| t.strip_prefix("rgba(")) {
         let inner = r.split(')').next().unwrap_or("");
-        let ch: Vec<f32> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|x| !x.is_empty()).take(3).filter_map(|x| x.parse().ok()).collect();
-        return ch.len() == 3 && ch.iter().all(|&v| v >= 245.0);
+        let ch: Vec<f32> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(-1.0)).collect();
+        return ch.len() >= 3 && ch[..3].iter().all(|&v| v >= 245.0) && ch.get(3).is_none_or(|&a| a >= 0.98);
     }
     false
 }
 
 /// Whether a background value (a colour or a shorthand such as `#fff url(x) no-repeat`) has a white colour in it.
-fn value_has_white(v: &str) -> bool {
+fn value_has_white(v: &str, bare_hex: bool) -> bool {
     let (mut depth, mut start) = (0i32, 0);
     let mut toks = Vec::new();
     for (i, c) in v.char_indices() {
         match c {
             '(' => depth += 1,
             ')' => depth -= 1,
-            c if c.is_whitespace() && depth <= 0 => { if i > start { toks.push(&v[start..i]); } start = i + 1; }
+            c if c.is_whitespace() && depth <= 0 => { if i > start { toks.push(&v[start..i]); } start = i + c.len_utf8(); }
             _ => {}
         }
     }
     if start < v.len() { toks.push(&v[start..]); }
-    // "rgb(255, 255, 255)" with spaces inside the parens stays one token
-    toks.iter().any(|t| is_near_white(t))
+    toks.iter().any(|t| is_near_white(t, bare_hex))
 }
 
 /// A white or near-white background on any element: a `bgcolor` attribute or a `background` /
-/// `background-color` in a style attribute or a `<style>` rule (not `background-image`, not text).
-/// `l` is lower-case.
+/// `background-color` in a style attribute or a `<style>` rule (not `background-image`, not text,
+/// not a comment, not `?background=white` in a link). One forward pass over the bytes (every
+/// delimiter is ASCII, so the offsets it slices at are char boundaries); `l` is lower-case.
 fn sets_white_box(l: &str) -> bool {
-    for key in ["bgcolor", "background"] {
-        let mut from = 0;
-        while let Some(at) = l[from..].find(key).map(|i| i + from) {
-            from = at + key.len();
-            let mut rest = &l[from..];
-            if key == "background" {
-                if let Some(r) = rest.strip_prefix("-color") { rest = r; }
-                else if !rest.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace()) { continue; }
-            }
-            let rest = rest.trim_start();
-            let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) else { continue };
-            let before = &l[..at];
-            let in_tag = before.rfind('<') > before.rfind('>') && before.rfind('<').is_some();
-            let in_style = before.rfind("<style").is_some_and(|s| before[s..].rfind("</style").is_none())
-                && before.rfind('{').is_some_and(|o| !before[o..].contains('}'));
-            if !(in_tag || in_style) { continue; }
-            // bgcolor needs a tag; a colour value ends at a quote, `;`, `}` or `>`
-            if key == "bgcolor" && !in_tag { continue; }
-            let rest = rest.trim_start().trim_start_matches(['"', '\'']);
-            let end = rest.find(['"', '\'', ';', '}', '>']).unwrap_or(rest.len());
-            if value_has_white(&rest[..end]) { return true; }
+    let b = l.as_bytes();
+    let at = |i: usize, s: &str| b.get(i..).is_some_and(|r| r.starts_with(s.as_bytes()));
+    let (mut in_tag, mut in_style, mut in_rule, mut style_tag) = (false, false, false, false);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if at(i, "<!--") {
+            i = l.as_bytes()[i..].windows(3).position(|w| w == b"-->").map_or(b.len(), |e| i + e + 3);
+            continue;
         }
+        if in_style && !in_tag && at(i, "</style") { in_style = false; in_rule = false; }
+        if !in_tag && c == b'<' {
+            in_tag = true;
+            style_tag = at(i, "<style") && b.get(i + 6).is_some_and(|&n| n == b'>' || n.is_ascii_whitespace());
+        } else if in_tag && c == b'>' {
+            in_tag = false;
+            if style_tag { in_style = true; in_rule = false; style_tag = false; }
+        } else if in_style && !in_tag {
+            if c == b'{' { in_rule = true } else if c == b'}' { in_rule = false }
+        }
+        let prev_ok = || i > 0 && l.is_char_boundary(i) && (matches!(b[i - 1], b'"' | b'\'' | b';' | b'{') || l[..i].chars().next_back().is_some_and(char::is_whitespace));
+        let is_bg = at(i, "background") && prev_ok() && (in_tag || (in_style && in_rule));
+        let is_bgcolor = at(i, "bgcolor") && prev_ok() && in_tag;
+        if is_bg || is_bgcolor {
+            let mut j = i + if is_bg { 10 } else { 7 };
+            if is_bg && at(j, "-color") { j += 6; }
+            let sep = if is_bgcolor { b'=' } else { b':' };
+            while b.get(j).is_some_and(|x| x.is_ascii_whitespace()) { j += 1; }
+            if b.get(j) == Some(&sep) {
+                j += 1;
+                while b.get(j).is_some_and(|x| x.is_ascii_whitespace() || *x == b'"' || *x == b'\'') { j += 1; }
+                // the value: to `;`, `}`, `>` or a quote outside parentheses (url('a.png') stays), at most 200 bytes
+                let (mut depth, mut k) = (0i32, j);
+                while k < b.len() && k < j + 200 {
+                    match b[k] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b';' | b'}' | b'>' => break,
+                        b'"' | b'\'' if depth <= 0 => break,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                while !l.is_char_boundary(k) { k -= 1; }
+                if value_has_white(&l[j..k], is_bgcolor) { return true; }
+            }
+        }
+        i += 1;
     }
     false
 }
@@ -1332,5 +1371,46 @@ mod page_background_tests {
         assert!(!sets("<div style=\"background:url(white.png)\">x</div>"));
         assert!(!sets("<p>The background: white and bgcolor=#fff words</p>"));
         assert!(!sets("<p>Hello</p><div>plain</div>"));
+    }
+
+    #[test]
+    fn non_ascii_spaces_and_text_around_values_do_not_panic() {
+        assert!(!sets("<p style=\"background:#eee\u{a0}\">x</p>"));
+        assert!(sets("<p style=\"background:#fff\u{3000}url(x.png)\">x</p>"));
+        assert!(sets("<p style=\"background:url(x.png)\u{2003}#ffffff\u{2028}\">x</p>"));
+        let mixed = "<p>日本語\u{a0}テキスト</p><td style=\"color:#000;\u{3000}background:\u{a0}#fefefe\u{2003}\">é</td><div style='background:\u{a0}\u{a0}#123\u{3000}'>ß</div><td bgcolor=\"\u{a0}\u{3000}\">ü</td>";
+        assert!(sets(mixed));
+        assert!(!sets("<p>日本語\u{a0}x</p><td style=\"background:\u{a0}#123\u{3000}\">é</td><b>background:\u{3000}</b>"));
+        for cut in 0..mixed.len() { if mixed.is_char_boundary(cut) { let _ = sets(&mixed[..cut]); } }
+    }
+
+    #[test]
+    fn a_hostile_mail_is_scanned_in_linear_time() {
+        let big = format!("<p style=\"{}\">x</p>", "background:".repeat(190_000));
+        let t = std::time::Instant::now();
+        assert!(!sets(&big));
+        let big = format!("<style>a{{{}}}</style>", "background:".repeat(190_000));
+        assert!(!sets(&big));
+        let big = "<p>background: white</p>".repeat(90_000);
+        assert!(!sets(&big));
+        assert!(t.elapsed().as_millis() < 3000, "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn links_comments_and_clear_whites_do_not_count() {
+        assert!(!sets("<a href=\"https://x/?background=white\">x</a>"));
+        assert!(!sets("<a href=\"https://x/?a=1&bgcolor=ffffff\">x</a>"));
+        assert!(!sets("<!-- <td bgcolor=\"#fff\"> --><p>x</p>"));
+        assert!(sets("<!-- c --><td bgcolor=\"#fff\">x</td>"));
+        assert!(!sets("<td style=\"background:rgba(255,255,255,0)\">x</td>"));
+        assert!(!sets("<td style=\"background:#fff0\">x</td>"));
+        assert!(!sets("<td style=\"background:#ffffff00\">x</td>"));
+        assert!(sets("<td style=\"background:rgba(255,255,255,1)\">x</td>"));
+        assert!(sets("<td style=\"background:#ffff\">x</td>"));
+        assert!(sets("<td bgcolor=\"ffffff\">x</td>"));
+        assert!(sets("<td bgcolor=ffffff>x</td>"));
+        for c in ["whitesmoke", "snow", "ivory", "#fffafa", "#f5f5f5"] { assert!(sets(&format!("<td style=\"background:{c}\">x</td>")), "{c}"); }
+        assert!(sets("<td style=\"background:url('a.png') white\">x</td>"));
+        assert!(!sets("<td style=\"background:url('a.png') #123\">x</td>"));
     }
 }
