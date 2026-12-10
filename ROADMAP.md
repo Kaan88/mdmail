@@ -40,6 +40,7 @@ Reference documents: docs/FEATURE-CUT.md (cut, kept, later), docs/UI-TOOLKIT-EVA
 
 1. **Rich compose and draft reopen (L).** Toolkit rich editing, formatting, links, image insertion and paste, and editing rich external drafts with CID parts. Waits for the toolkit IME part. [N-004, G-058] The rich editor is the default since 2026-12-09 (off with "Plain text only").
 2. **AI panel rich transcript (M).** The selectable rich transcript on toolkit K-sel (#252, #255, #257). The panel's chat, cards and approvals are built. [AI-M13]
+3. **Reader pages as composition layers, Windows (L).** Built on `feat/reader-layers` (2026-12-10, toolkit pinned to main `745a0730`, with pull requests 348 and 350 merged): the reader, card and Files pages are WebView2 composition controllers in the toolkit's layers, so menus, tooltips, dialogs and toasts draw over the live page; the windowed view stays as the fallback (screen reader, `MDMAIL_WEBVIEW=windowed`, a failed layer). S1-S10 status in [docs/webview-seams.md](docs/webview-seams.md); open: S6 keys and S8 DPI by hand, S3's one-step lead during a stepped resize (toolkit), S9 needs a toolkit way to attach WebView2's UIA provider.
 
 **Future todos (owner decisions, 2026-12-05)**
 

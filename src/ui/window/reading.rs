@@ -125,6 +125,19 @@ pub(super) struct WebCover {
 impl WebCover {
     pub(super) fn is_empty(&self) -> bool { !self.scrim && self.rects.is_empty() }
 
+    #[cfg(windows)]
+    /// Whether the point lies under what was drawn over the pages (layers: not a page's point).
+    pub(super) fn covers_point(&self, x: f32, y: f32) -> bool {
+        self.scrim || self.rects.iter().any(|r| r.contains(x, y))
+    }
+
+    #[cfg(windows)]
+    /// The cover with more drawn over the pages (toasts, the tooltip, the dock).
+    pub(super) fn with(mut self, more: impl IntoIterator<Item = Rect>) -> WebCover {
+        self.rects.extend(more.into_iter().filter(|r| r.w > 0.0 && r.h > 0.0));
+        self
+    }
+
     pub(super) fn covers(&self, slot: Rect) -> bool {
         slot.w > 0.0 && slot.h > 0.0 && (self.scrim || self.rects.iter().any(|&r| meets(r, slot)))
     }
@@ -215,6 +228,12 @@ pub struct Rx {
     pub code: Option<crate::ui::code_dialog::CodeDialog>,
     /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
     pub cards: super::thread_web::Pool,
+    /// Layers (Windows): what the last frame drew over the pages (a point under it is the
+    /// window's, not a page's), and where the pointer is among the pages (`window/layers.rs`).
+    #[cfg(windows)]
+    pub(super) layer_cover: WebCover,
+    #[cfg(windows)]
+    pub(super) page_ptr: super::layers::PagePointer,
 }
 
 impl Rx {
@@ -241,7 +260,7 @@ impl Shell {
     // ---------------- the HTML view ----------------
 
     /// The view, made on first use. False: there is none here (the text shows).
-    fn web_ok(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+    pub(super) fn web_ok(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.web.is_none() && self.rx.web_error.is_none() {
             match MailWeb::create(cx) {
                 Ok(w) => { self.web = Some(w); self.rx.shell_ready = false; }
@@ -268,7 +287,9 @@ impl Shell {
         if matches!(ev, WebEvent::Key { .. } | WebEvent::Body(_)) && !self.reader_shown() { return; }
         if ev.blocked_by_code_preview(self.rx.code.is_some()) { return; }
         if matches!(&ev, WebEvent::Link(_) | WebEvent::RiskyLink(..) | WebEvent::CopyCode(..))
-            && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()) { return; }
+            && (self.rx.covered || self.popups().any() || self.body_page_slot(&crate::ui::body_menu::BodyPage::Reader).is_none()
+                // layers: the page is never covered, so a dialog over it refuses its links itself
+                || (webview::layers_active() && self.modal_open())) { return; }
         if matches!(ev, WebEvent::Input | WebEvent::Body(_)) && self.page_took_pointer(cx) { return; }
         match ev {
             WebEvent::Input | WebEvent::FileNavigationFailed(_) => {}
@@ -405,8 +426,16 @@ impl Shell {
         if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
     }
 
-    /// Native children need only yield the slots an in-window popup actually paints over.
+    /// Native children need only yield the slots an in-window popup actually paints over. Pages
+    /// shown as layers (Windows) yield nothing: what is drawn over them shows over them.
     fn web_overlays(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
+        if webview::layers_active() { return WebCover::default(); }
+        self.overlay_cover(p, w, h)
+    }
+
+    /// What the popups paint over (their rectangles with their shadows), or the whole window for
+    /// a modal one or one whose rectangle is not known yet.
+    pub(super) fn overlay_cover(&self, p: &mut Painter, w: f32, h: f32) -> WebCover {
         let popups = self.popups();
         let mut rects = self.menu.as_ref().map_or_else(Vec::new, WinMenu::panel_rects);
         rects.extend(self.sx.cover());
@@ -582,6 +611,29 @@ impl Shell {
         self.rx.covered = covered;
     }
 
+    /// The automation's view of the pages as layers (Windows; null elsewhere).
+    fn layers_probe(&self) -> Value {
+        #[cfg(windows)]
+        { self.layers_state() }
+        #[cfg(not(windows))]
+        { Value::Null }
+    }
+
+    /// Where the open message's page goes in this frame: None while it is not on screen.
+    pub(super) fn reader_page_slot(&self, f: &Frame) -> Option<Rect> {
+        let shown = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
+        // not on screen before its shell page loaded: until then the reader's own colour shows
+        // in the slot, not a native view that has drawn nothing yet (R4)
+        let on = shown && self.reader.html && self.reader.is_ready() && self.rx.shell_ready;
+        let mut slot = if on { self.reader.web_slot() } else { None };
+        // the status line over the foot of the content stays readable
+        if let (Some(s), false) = (slot.as_mut(), self.status.is_empty()) {
+            let top = f.content.bottom() - 48.0;
+            if s.bottom() > top { s.h = (top - s.y).max(0.0); }
+        }
+        slot
+    }
+
     /// After the frame: the view goes in its slot (shown, parked under a popup, or hidden).
     pub(super) fn place_web(&mut self, cx: &mut Cx<'_, Msg>, f: &Frame) {
         // parked after its popup closed (`web_before_draw`): the next frame brings the pages (the
@@ -595,17 +647,11 @@ impl Shell {
         self.apply_timers(cx);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
-        // not on screen before its shell page loaded: until then the reader's own colour shows
-        // in the slot, not a native view that has drawn nothing yet (R4)
-        let on = shown && self.reader.html && self.reader.is_ready() && self.rx.shell_ready;
-        let mut slot = if on { self.reader.web_slot() } else { None };
-        // the status line over the foot of the content stays readable
-        if let (Some(s), false) = (slot.as_mut(), self.status.is_empty()) {
-            let top = f.content.bottom() - 48.0;
-            if s.bottom() > top { s.h = (top - s.y).max(0.0); }
-        }
+        let slot = self.reader_page_slot(f);
+        // layers: a still shows only for a screenshot (the page is not in the frame's pixels)
         #[cfg(not(target_os = "macos"))]
-        let covered = self.rx.covered || slot.is_some_and(|slot| self.rx.web_cover.covers(slot));
+        let covered = self.rx.covered || slot.is_some_and(|slot| self.rx.web_cover.covers(slot))
+            || (webview::layers_active() && self.reader.show_still);
         #[cfg(target_os = "macos")]
         let covered = slot.is_some_and(|slot| self.rx.web_cover.covers(slot));
         let place = webview::placement(slot.unwrap_or_default(), slot.is_some(), covered);
@@ -2435,6 +2481,7 @@ impl Shell {
                 "waiting": self.reader.web_waiting, "theme_hold": self.rx.theme_hold.is_some(), "conv": self.reader.conv.is_some(), "place": self.rx.place.map(|p| format!("{p:?}")), "slot": self.reader.web_slot().map(|r| [r.x, r.y, r.w, r.h]),
                 "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "cover_captures": self.rx.cover_captures, "focus": self.rx.web_focus,
                 "cover": { "scrim": self.rx.web_cover.scrim, "rects": self.rx.web_cover.rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>(), "cards": self.reader.covered_cards },
+                "layers": self.layers_probe(),
             },
             "remote": st.map(|s| s.1), "images": st.map(|s| s.2), "links_off": st.map(|s| s.3),
             "banners": self.reader.banners.iter().map(|b| json!({"key": b.key, "severity": format!("{:?}", b.severity), "title": b.title, "message": b.message,

@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Windows: HTML messages, conversation pages and file previews are now drawn inside the window instead of in a separate child window. Menus, tooltips, dialogs and notifications appear over the live message, which keeps running underneath, with no frozen picture or flicker when they open or close. While a screen reader is running, messages use the previous view so their text stays reachable.
+
 ## 0.10.0 — 2026-12-09
 
 Bulwark 1.22.2 parity: Settings and Admin reorganised, formatting toolbar by default, templates, invitations, task editing, new mail actions, favourites and more search terms, and many fixes.

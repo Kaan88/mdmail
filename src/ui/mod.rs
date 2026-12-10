@@ -143,6 +143,14 @@ pub fn run(demo: bool) -> std::io::Result<()> {
         .native_children(cfg!(any(windows, target_os = "macos", feature = "linux-web")))
         // a test's window never takes the keyboard or comes to the front (`background`)
         .background(background::wanted());
+    // Windows: the message pages as composition layers (`webview/win_layer.rs`): menus,
+    // tooltips and dialogs draw over the live page. Not while a screen reader runs (S9).
+    #[cfg(windows)]
+    let config = {
+        let layers = webview::win_layer::wanted_at_start();
+        webview::win_layer::configure(layers);
+        config.layers(layers)
+    };
     #[cfg(all(target_os = "linux", feature = "linux-web"))]
     let res = linux_host::run(config, shell);
     #[cfg(not(all(target_os = "linux", feature = "linux-web")))]

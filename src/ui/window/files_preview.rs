@@ -403,7 +403,7 @@ impl Shell {
         if self.page_event_in_switch(cx, &event) { return; }
         if self.view != RailItem::Files || self.files.preview.as_ref().is_none_or(|p| crate::ui::webview::file_tag(p.seq) != tag) { return; }
         if matches!(event, WebEvent::Input) && self.page_took_pointer(cx) { return; }
-        if matches!(event, WebEvent::Link(_)) && self.popups().any() { return; }
+        if matches!(event, WebEvent::Link(_)) && (self.popups().any() || (webview::layers_active() && self.modal_open())) { return; }
         match event {
             WebEvent::Key { name, mods, repeat: false }
                 if webview::preview_undo_key(&name, mods) && self.preview_undo_is_latest(self.files_undo_at()) => { self.undo_last(cx); }
@@ -542,12 +542,40 @@ impl Shell {
             && self.files.preview.as_ref().is_some_and(|p| p.slot.x < r.right() && r.x < p.slot.right() && p.slot.y < r.bottom() && r.y < p.slot.bottom())
     }
 
+    /// Layers (Windows): during the draw, right after the preview's own overlay, its page where
+    /// it shows (the frames `files_place_preview` shows it in after the frame).
+    #[cfg(windows)]
+    pub(in crate::ui::window) fn put_files_layer(&self, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
+        let Some(web) = self.files.preview_web.as_ref().filter(|w| w.layered()) else { return };
+        let Some(preview) = self.files.preview.as_ref() else { return };
+        let use_web = !self.signing_out && web.file_clear_ready() && preview.use_web && preview.still.is_none();
+        let coming = self.files.preview_web_place == Place::Shown || preview.shell_presented;
+        if use_web && coming && webview::placement(preview.slot, true, false) == Place::Shown { web.put(cx, p, preview.slot); }
+    }
+
+    #[cfg(windows)]
+    pub(in crate::ui::window) fn files_web(&self) -> Option<&MailWeb> { self.files.preview_web.as_ref() }
+
+    /// Layers were turned off: a layered preview page goes (a windowed one is made for the next file).
+    #[cfg(windows)]
+    pub(in crate::ui::window) fn files_forget_layered(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
+        if !self.files.preview_web.as_ref().is_some_and(MailWeb::layered) { return false; }
+        self.files_discard_web(cx);
+        if let Some(p) = self.files.preview.as_mut().filter(|p| p.use_web) {
+            p.use_web = false;
+            p.web_error = Some("The preview stopped. Open the file again.".into());
+        }
+        true
+    }
+
     pub(in crate::ui::window) fn files_place_preview(&mut self, cx: &mut Cx<'_, Msg>, bmp: &mdshared_text::Bitmap, damage: Rect) {
         let slot = self.files.preview.as_ref().map_or(Rect::default(), |p| p.slot);
         let covered = self.files_preview_covered(slot);
         if covered { self.files_capture_cover(cx, true); }
         if let Some(web) = &self.files.preview_web {
             let use_web = !self.signing_out && web.file_clear_ready() && self.files.preview.as_ref().is_some_and(|p| p.use_web);
+            // layers: a still shows only for a screenshot (the page is not in the frame's pixels)
+            let covered = covered || (web.layered() && self.files.preview.as_ref().is_some_and(|p| p.still.is_some()));
             let mut place = webview::placement(slot, use_web, covered);
             // coming on screen: this frame's pixels under it first (`MailWeb::prime_show`), or the
             // Files list behind shows through the preview until WebView2 has drawn (v32-flicker).
@@ -561,7 +589,7 @@ impl Shell {
                     cx.request_redraw(slot);
                 }
             }
-            if cx.child_window_capabilities().reveal && place == Place::Shown && self.files.preview_web_place != Place::Shown {
+            if cx.child_window_capabilities().reveal && !web.layered() && place == Place::Shown && self.files.preview_web_place != Place::Shown {
                 let whole = damage.x <= slot.x + 0.5 && damage.y <= slot.y + 0.5 && damage.right() >= slot.right() - 0.5 && damage.bottom() >= slot.bottom() - 0.5;
                 if whole { web.prime_show(slot, cx.scale(), bmp); } else { place = self.files.preview_web_place; cx.request_redraw(slot); }
             }
