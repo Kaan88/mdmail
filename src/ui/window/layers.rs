@@ -12,7 +12,12 @@
 //! last frame's popups, toasts and tooltip: `Rx::layer_cover`), goes to that page and nowhere
 //! else; the window sees the pointer leave when it enters a page, as it did over a child window.
 //! A press started in a page keeps the pointer there until every button is up (a selection
-//! dragged out of it). A press while a popup is open stays the window's (it closes the popup).
+//! dragged out of it). A press while a popup is open stays the window's (it closes the popup),
+//! and so does every press outside the pages: until its buttons are up, a drag of the window's
+//! (a scrollbar's thumb, a divider, a selection of the window's text) goes on over a page and
+//! the page sees nothing of it. While a popup is open the wheel is the window's. A press the
+//! window loses ends in its page with a button-up far outside it (no click). The routing is
+//! `layer_input::Route`, tested on every system.
 //!
 //! Elsewhere (macOS, Linux, or Windows with windowed pages) every function here does nothing.
 use super::*;
@@ -25,11 +30,10 @@ pub(super) enum PageRef { Reader, Card(u32), Files }
 /// Where the pointer is among the pages.
 #[derive(Default, Debug)]
 pub(super) struct PagePointer {
-    /// The page under the pointer (it got the last move).
-    over: Option<PageRef>,
-    /// The page a press started in, while a button is held (`buttons`).
-    held: Option<PageRef>,
-    buttons: u32,
+    /// Which page is under the pointer, which one holds a press, which buttons the window holds.
+    route: li::Route<PageRef>,
+    /// The point of the event being routed (logical px of the window).
+    point: (f32, f32),
     /// A leave the window sends itself (the pointer went into a page): not a page's.
     leaving: bool,
     /// The host's layer work after each present (`Cx::last_layer_frame`), counted for the probe.
@@ -70,94 +74,60 @@ impl Shell {
         self.shown_pages().into_iter().find(|(_, s)| s.contains(x, y)).map(|(r, _)| r)
     }
 
-    fn send_page(&self, cx: &Cx<'_, Msg>, r: PageRef, kind: MouseKind, data: u32, at: (f32, f32)) {
+    fn send_page(&self, cx: &Cx<'_, Msg>, r: PageRef, kind: MouseKind, data: u32, at: li::At, held: u32) {
         let mods = cx.mods();
-        let keys = li::keys(self.rx.page_ptr.buttons, mods.ctrl, mods.shift && kind != MouseKind::HWheel);
-        if let Some(w) = self.page_web(r) { w.page_mouse(kind, keys, data, at); }
+        let keys = li::keys(held, mods.ctrl, mods.shift && kind != MouseKind::HWheel);
+        let Some(w) = self.page_web(r) else { return };
+        match at {
+            li::At::Here => w.page_mouse(kind, keys, data, self.rx.page_ptr.point),
+            li::At::Away => w.page_mouse_away(kind, keys, data),
+        }
     }
 
     /// The pointer for a page (layers): true when the event went to a page and the window is
-    /// to do nothing more with it.
+    /// to do nothing more with it. The routing itself is `layer_input::Route`.
     pub(super) fn page_pointer(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        if !webview::layers_active() { return false; }
-        match *event {
-            Event::PointerMove { x, y } => {
-                if let Some(h) = self.rx.page_ptr.held {
-                    self.send_page(cx, h, MouseKind::Move, 0, (x, y));
-                    if let Some(w) = self.page_web(h) { cx.set_cursor(w.page_cursor()); }
-                    return true;
+        let input = match *event {
+            Event::PointerMove { .. } => li::PtrIn::Move,
+            Event::Press { button, clicks, .. } => li::PtrIn::Press { button, clicks },
+            Event::Release { button, .. } => li::PtrIn::Release(button),
+            Event::Wheel { dx, dy, .. } => li::PtrIn::Wheel { dx, dy },
+            // the window's own leave as the pointer goes into a page is not a page's
+            Event::PointerLeave if !self.rx.page_ptr.leaving => li::PtrIn::Leave,
+            Event::PressLost { button } => li::PtrIn::PressLost(button),
+            Event::Focus(false) => li::PtrIn::FocusLost,
+            _ => return false,
+        };
+        let point = popup::event_point(event, self.pointer).unwrap_or(self.pointer);
+        // without layers the window's own buttons are still followed (a drag going on when the
+        // first page becomes a layer), and no page is ever under the pointer
+        let active = webview::layers_active();
+        let at = match input {
+            li::PtrIn::Move | li::PtrIn::Press { .. } | li::PtrIn::Wheel { .. } if active => self.page_at(point.0, point.1),
+            _ => None,
+        };
+        let popup = self.popups().any() || self.modal_open();
+        let (taken, out) = self.rx.page_ptr.route.route(input, at, popup);
+        if !active { return false; }
+        self.rx.page_ptr.point = point;
+        for o in out {
+            match o {
+                li::PtrOut::Send { page, kind, data, at, held } => self.send_page(cx, page, kind, data, at, held),
+                li::PtrOut::Cursor(page) => if let Some(w) = self.page_web(page) { cx.set_cursor(w.page_cursor()); },
+                // into a page from the window: the window's hovers and tooltip go, as when the
+                // pointer went into a child window
+                li::PtrOut::WindowLeave => {
+                    self.rx.page_ptr.leaving = true;
+                    self.event(cx, Event::PointerLeave);
+                    self.rx.page_ptr.leaving = false;
                 }
-                let at = self.page_at(x, y);
-                let was = self.rx.page_ptr.over;
-                if at != was {
-                    if let Some(o) = was { self.send_page(cx, o, MouseKind::Leave, 0, (x, y)); }
-                    self.rx.page_ptr.over = at;
-                    // into a page from the window: the window's hovers and tooltip go, as when
-                    // the pointer went into a child window
-                    if was.is_none() && at.is_some() {
-                        self.rx.page_ptr.leaving = true;
-                        self.event(cx, Event::PointerLeave);
-                        self.rx.page_ptr.leaving = false;
-                    }
-                }
-                let Some(a) = at else { return false };
-                self.send_page(cx, a, MouseKind::Move, 0, (x, y));
-                if let Some(w) = self.page_web(a) { cx.set_cursor(w.page_cursor()); }
-                true
-            }
-            Event::Press { x, y, button, clicks } => {
-                let kind = li::press_kind(button, clicks);
-                let bit = li::held_bit(li::btn(button));
-                if let Some(h) = self.rx.page_ptr.held {
-                    self.rx.page_ptr.buttons |= bit;
-                    self.send_page(cx, h, kind, li::x_data(kind), (x, y));
-                    return true;
-                }
-                // a press while a popup is open is the window's: it closes the popup
-                if self.popups().any() || self.modal_open() { return false; }
-                let Some(a) = self.page_at(x, y) else { return false };
-                self.rx.page_ptr.held = Some(a);
-                self.rx.page_ptr.buttons |= bit;
-                self.send_page(cx, a, kind, li::x_data(kind), (x, y));
                 // the keyboard goes into the page (never in a background test window)
-                if !self.background {
-                    if let Some(w) = self.page_web(a) { w.focus(true); }
-                }
-                true
+                li::PtrOut::Focus(page) => if !self.background {
+                    if let Some(w) = self.page_web(page) { w.focus(true); }
+                },
             }
-            Event::Release { x, y, button } => {
-                let Some(h) = self.rx.page_ptr.held else { return false };
-                let kind = MouseKind::Up(li::btn(button));
-                self.rx.page_ptr.buttons &= !li::held_bit(li::btn(button));
-                self.send_page(cx, h, kind, li::x_data(kind), (x, y));
-                if self.rx.page_ptr.buttons == 0 { self.rx.page_ptr.held = None; }
-                true
-            }
-            Event::Wheel { dx, dy, .. } => {
-                let (x, y) = self.pointer;
-                let Some(a) = self.rx.page_ptr.held.or_else(|| self.page_at(x, y)) else { return false };
-                for (kind, data) in li::wheel_events(dx, dy) { self.send_page(cx, a, kind, data, (x, y)); }
-                true
-            }
-            Event::PointerLeave if !self.rx.page_ptr.leaving => {
-                if let Some(o) = self.rx.page_ptr.over.take() {
-                    let at = self.pointer;
-                    self.send_page(cx, o, MouseKind::Leave, 0, at);
-                }
-                false
-            }
-            Event::PressLost { button } => {
-                if let Some(h) = self.rx.page_ptr.held {
-                    let kind = MouseKind::Up(li::btn(button));
-                    self.rx.page_ptr.buttons &= !li::held_bit(li::btn(button));
-                    let at = self.pointer;
-                    self.send_page(cx, h, kind, li::x_data(kind), at);
-                    if self.rx.page_ptr.buttons == 0 { self.rx.page_ptr.held = None; }
-                }
-                false
-            }
-            _ => false,
         }
+        taken
     }
 
     /// For the automation's `reader` probe: whether the pages are layers, the pages shown and
@@ -168,8 +138,9 @@ impl Shell {
             "mode": webview::win_layer::status(),
             "reader_layered": self.web.as_ref().is_some_and(MailWeb::layered),
             "pages": pages,
-            "over": self.rx.page_ptr.over.map(|r| format!("{r:?}")),
-            "held": self.rx.page_ptr.held.map(|r| format!("{r:?}")),
+            "over": self.rx.page_ptr.route.over().map(|r| format!("{r:?}")),
+            "held": self.rx.page_ptr.route.held().map(|r| format!("{r:?}")),
+            "window_buttons": self.rx.page_ptr.route.win_buttons(),
             "covered_somewhere": !self.rx.layer_cover.is_empty(),
             "frames": { "committed": self.rx.page_ptr.frames.committed, "whole": self.rx.page_ptr.frames.whole },
             "keyboard_wait": webview::win_layer::keyboard_wait().map(|(ms, n)| json!({"ms": ms, "new_windows": n})),
@@ -200,7 +171,7 @@ impl Shell {
 
     /// The page under the pointer asked for another cursor.
     pub(crate) fn page_cursor_changed(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(r) = self.rx.page_ptr.held.or(self.rx.page_ptr.over) else { return };
+        let Some(r) = self.rx.page_ptr.route.held().or(self.rx.page_ptr.route.over()) else { return };
         if let Some(w) = self.page_web(r) { cx.set_cursor(w.page_cursor()); }
     }
 
@@ -208,7 +179,6 @@ impl Shell {
     /// pages where they lie (the Files preview's comes with its overlay, `put_files_layer`).
     pub(super) fn put_page_layers(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         if !webview::layers_active() { return; }
-        self.arm_screen_reader_timer(cx);
         if let Some(w) = self.web.as_ref().filter(|w| w.layered()) {
             let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && webview::placement(*s, true, false) == webview::Place::Shown);
             if let Some(s) = slot { w.put(cx, p, s); }
@@ -228,6 +198,8 @@ impl Shell {
     pub(super) fn layers_presented(&mut self, cx: &mut Cx<'_, Msg>) {
         if !webview::layers_active() { return; }
         for w in self.web.iter().chain(self.card_webs()).chain(self.files_web()) { w.presented(); }
+        // a page is on screen: the screen reader's flag is read while it is (`layers_timer`)
+        self.arm_screen_reader_timer(cx);
         // for the probe: how many frames had layer work, and how many carried the whole frame
         if let Some(f) = cx.last_layer_frame().filter(|f| Some(f.frame) != self.rx.page_ptr.frames.last) {
             let n = &mut self.rx.page_ptr.frames;
@@ -292,9 +264,28 @@ impl Shell {
         true
     }
 
+    /// Armed only while a page shows in a window that is on screen: with no page shown (another
+    /// view, nothing open) or the window minimised or in the tray it stops, and the next frame
+    /// that shows a page arms it again. (A focus coming back reads the flag at once: `event`.)
     fn arm_screen_reader_timer(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.rx.page_ptr.reader_timer || !webview::layers_active() || webview::win_layer::forced() { return; }
+        if !screen_reader_watch(!self.shown_pages().is_empty(), cx.hidden(), cx.window().is_minimized() == Some(true)) { return; }
         self.rx.page_ptr.reader_timer = true;
         cx.timer_at(SCREEN_READER_TIMER, cx.now() + SCREEN_READER_EVERY);
+    }
+}
+
+/// Whether the screen reader's flag is read every [`SCREEN_READER_EVERY`]: while a page shows
+/// in a window on screen.
+fn screen_reader_watch(page_shown: bool, hidden: bool, minimised: bool) -> bool { page_shown && !hidden && !minimised }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_screen_reader_poll_runs_only_while_a_page_shows() {
+        assert!(super::screen_reader_watch(true, false, false));
+        assert!(!super::screen_reader_watch(false, false, false), "no page shown");
+        assert!(!super::screen_reader_watch(true, true, false), "in the tray");
+        assert!(!super::screen_reader_watch(true, false, true), "minimised");
     }
 }

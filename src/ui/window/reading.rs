@@ -204,6 +204,9 @@ pub struct Rx {
     pub shots: Vec<(PathBuf, Sender<String>)>,
     /// The page has the keyboard.
     pub web_focus: bool,
+    /// A popup took a page's keyboard (`window/page_keys.rs`), and the window's focus before it.
+    pub(super) page_keys: super::page_keys::KeyGuard<super::page_keys::Holder>,
+    pub(super) keys_focus: Option<super::Fid>,
     /// The messages the open mail menu acts on.
     pub menu_for: Vec<String>,
     pub menu_expand: bool,
@@ -263,7 +266,8 @@ impl Shell {
     pub(super) fn web_ok(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.web.is_none() && self.rx.web_error.is_none() {
             match MailWeb::create(cx) {
-                Ok(w) => { self.web = Some(w); self.rx.shell_ready = false; }
+                // a new page knows nothing of the conversation or its scroll: told again (M3)
+                Ok(w) => { self.web = Some(w); self.rx.shell_ready = false; self.rx.cards.main_page_replaced(); }
                 Err(e) => self.rx.web_error = Some(e),
             }
         }

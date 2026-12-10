@@ -59,6 +59,33 @@ check, which reads light icons on the dark toolbar, passed). Pictures: `review/i
 Also checked: `layers give-up` (the fallback in the middle of a session, as after a failed layer or a screen reader starting): with the layers' WebView2 environment alive, a conversation's card page, the reader's page and a new Files preview all come back as windowed views and show their mail (wry's second environment on the same folder and options is accepted; pictures `fallback-*.png`). And `layers rebuild` (the automation's way to the host's lost-device path,
 `Event::LayersRebuilt`): the page attaches to the new target and shows again in its slot.
 
+Release 0.11 review (branch `fix/release-0.11-review`):
+
+- The pointer among the pages is `layer_input::Route` (unit-tested on every system). A press the
+  window takes (no page under it, or a popup open) keeps the pointer the window's until its
+  buttons are up, so a list or conversation scrollbar thumb, the list/reader divider, the
+  assistant's edge or a selection of the window's text dragged over a page goes on and the page
+  sees no move, wheel or leave. A press the window loses (`PressLost`) ends in the page with a
+  button-up far outside it (`layer_input::AWAY`): a link held while switching windows is not
+  followed. The rest of a double click whose first press closed a popup is dropped (no lone
+  double click selects a word in the page). While a popup or a dialog is open the wheel is the window's (a move beside an open
+  menu still reaches the page, as the window's own content still follows it there: S2).
+- A popup, a menu, the palette or a dialog that opens while a page has the keyboard takes the
+  keyboard back to the window, and gives it back when they are gone if the same page still shows
+  and the window's focus is where it was (`window/page_keys.rs`). Windows only; never in the
+  background automation window, so it was not run end to end (the keyboard needs a window in front).
+- A fallback (`layers give-up`) replays the open message's conversation mode and scroll to its
+  new page, and an open Files preview (a PDF's bytes taken back from the old page, or a document)
+  starts again in the windowed page made in its place.
+- Checked in the background demo with `layers` (pointer injected over the automation channel,
+  the page read over CDP): a drag from the list over the message (no move reaches the page; after
+  the release the page gets the pointer again); the wheel beside an open row menu (none reaches
+  the page); a press on a link, then `press-lost` (the button-up arrives, the link is not
+  followed; a whole click still follows it); a conversation whose open message is a tall HTML page,
+  scrolled, then `give-up` (the windowed page follows the conversation's scroll again; without the
+  replay it stays at the top); a PDF open in Files, then `give-up` (the preview starts again,
+  windowed, with no error).
+
 Toolkit questions found here: no `layer_capabilities` (the fallback goes by `create_layer` and the
 controller failing); no `layer_at` (the window keeps the last frame's popups, toasts and tooltip
 to decide which points are a page's); `place_layer` takes no corner radius; no way to attach a

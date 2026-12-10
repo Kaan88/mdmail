@@ -114,6 +114,27 @@ impl CardReadMarks {
     fn next(&self) -> Option<std::time::Instant> { self.waiting.values().copied().min() }
 }
 
+/// What the open message's page was told: whether it is in a conversation, and how far the
+/// reader scrolled it. A page made again (a fallback from layers to a windowed page, a crashed
+/// view) starts with neither: [`MainPage::replaced`] makes the next frame tell it both again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct MainPage { conv: bool, at: f32 }
+
+impl MainPage {
+    /// For the reader's state (`conv`, the page's `top`): what to tell the page, (its
+    /// conversation mode, its scroll), each only when it changed.
+    pub(super) fn sync(&mut self, conv: bool, top: f32) -> (Option<bool>, Option<f32>) {
+        let mut out = (None, None);
+        if self.conv != conv { out.0 = Some(conv); self.conv = conv; self.at = 0.0; }
+        if conv && (top - self.at).abs() >= 0.5 { out.1 = Some(top); self.at = top; }
+        out
+    }
+
+    /// A new page took the old one's place: it was told nothing yet (out of a conversation, at
+    /// the top, as its shell starts).
+    pub(super) fn replaced(&mut self) { *self = MainPage::default(); }
+}
+
 /// The card pages, and what the conversation's cards need besides the pane's state.
 #[derive(Default)]
 pub struct Pool {
@@ -127,8 +148,7 @@ pub struct Pool {
     /// A card moves this frame (its height animates): the pane is drawn again.
     pub moving: bool,
     /// The open message's page: in a conversation (what was told) and its scroll.
-    main_conv: bool,
-    main_at: f32,
+    main: MainPage,
     /// Card pictures asked for a screenshot, keyed by (tag, request).
     shots: HashMap<(u32, u64), CardPreview>,
     /// What answering a card waits for: (message, kind) once its body lands.
@@ -1029,6 +1049,12 @@ impl Shell {
         self.rx.cards.webs.iter().find(|w| w.owner.as_deref() == Some(id)).map(|w| &w.web)
     }
 
+    /// The card page with the keyboard now (`window/page_keys.rs`): its tag, and its card (None:
+    /// a page of the pool with no card now, a spare or one just let go of).
+    pub(super) fn card_with_keyboard(&self) -> Option<(u32, Option<String>)> {
+        self.rx.cards.webs.iter().find(|w| w.web.has_keyboard()).map(|w| (w.tag, w.owner.clone()))
+    }
+
     /// Which expanded HTML cards can get a page. A full pool leaves the rest eligible
     /// for promotion when one of its owners closes.
     fn planned_card_pages(&self, open: &[String], embedding: bool) -> Vec<String> {
@@ -1174,9 +1200,9 @@ impl Shell {
         // the pages take the card's fill: a theme change shows the open page again in the new one
         if crate::mailview::set_conv_bg(conv.then(|| self.card_bg())) && conv && self.reader.html && self.reader.is_ready() { self.show_page(); }
         if let Some(w) = self.web.as_mut() {
-            if self.rx.cards.main_conv != conv { w.conv(conv); self.rx.cards.main_conv = conv; self.rx.cards.main_at = 0.0; }
-            let top = self.reader.page_top;
-            if conv && (top - self.rx.cards.main_at).abs() >= 0.5 { w.at(top); self.rx.cards.main_at = top; }
+            let (mode, at) = self.rx.cards.main.sync(conv, self.reader.page_top);
+            if let Some(on) = mode { w.conv(on); }
+            if let Some(top) = at { w.at(top); }
         }
         if on && conv { self.card_pages(cx); self.spare_card_web(cx); }
         // no conversation: the pages are blanked and freed (nothing of theirs keeps running)
@@ -1231,7 +1257,6 @@ impl Shell {
         self.rx.cards.webs.iter().filter_map(|w| Some((w.tag, w.web.page_slot()?))).collect()
     }
 
-    #[cfg(windows)]
     pub(super) fn card_web_of(&self, tag: u32) -> Option<&MailWeb> {
         self.rx.cards.webs.iter().find(|w| w.tag == tag).map(|w| &w.web)
     }
@@ -1448,9 +1473,32 @@ impl Shell {
     }
 }
 
+impl Pool {
+    /// The open message's page was made again (`Shell::web_ok`).
+    pub(super) fn main_page_replaced(&mut self) { self.main.replaced(); }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M3: a page made again after a fallback is told its conversation mode and scroll again.
+    #[test]
+    fn a_new_main_page_is_told_its_conversation_and_scroll_again() {
+        let mut m = MainPage::default();
+        assert_eq!(m.sync(true, 240.0), (Some(true), Some(240.0)));
+        assert_eq!(m.sync(true, 240.2), (None, None), "nothing new");
+        assert_eq!(m.sync(true, 300.0), (None, Some(300.0)));
+        // the controller is replaced: its shell starts out of a conversation, at the top
+        m.replaced();
+        assert_eq!(m.sync(true, 300.0), (Some(true), Some(300.0)));
+        // out of the conversation: the mode goes, no scroll is sent
+        assert_eq!(m.sync(false, 0.0), (Some(false), None));
+        m.replaced();
+        assert_eq!(m.sync(false, 0.0), (None, None), "a new page is out of a conversation already");
+        // back in at the top: the mode alone
+        assert_eq!(m.sync(true, 0.0), (Some(true), None));
+    }
 
     #[test]
     fn a_refused_mark_restores_the_card_and_clears_the_optimistic_merge_marker() {
