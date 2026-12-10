@@ -170,8 +170,8 @@ fn read_file(p: &std::path::Path) -> Read {
 }
 
 /// Tries of a prefs file that cannot be read when the session starts, and the pause between.
-const READ_TRIES: u32 = 3;
-const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const READ_TRIES: u32 = 3;
+pub(crate) const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The prefs in `cell` for the file `p`, read from it once, when the cache has nothing for it yet
 /// (under the cache's lock, so a save meanwhile is never replaced by the older file). That one
