@@ -323,10 +323,14 @@ def main():
                 short.append(i)
                 if len(short) <= 1:
                     save(run, f"s3-short-{i}", im)
-        ck.ok("S3", "resize: the page never draws past its slot's edge (composed frames)", seen > 0 and not over,
-              f"{len(imgs)} frames ({seen} with the page), past the edge: {over[:6]}")
-        ck.ok("S3", "resize: frames where the page lags its growing slot (its ground shows at the edge)", True,
-              f"{len(short)} of {seen} (informational: the ground is the page's own background on a real page); {host}")
+        if dark:
+            ck.ok("S3", "resize: the page never draws past its slot's edge (composed frames)", seen > 0 and not over,
+                  f"{len(imgs)} frames ({seen} with the page), past the edge: {over[:6]}")
+            ck.ok("S3", "resize: frames where the page's edge and the window's pixels are a step apart", True,
+                  f"{len(short)} of {seen} (informational: the gap shows the page's ground, its own background on a real page); {host}")
+        else:
+            # the edge's reference is the toolbar's light icons on the dark theme's toolbar
+            ck.ok("S3", "resize: edge check (dark theme only)", True, f"skipped in {a.theme}; {len(imgs)} frames pictured; {host}")
         frame_js(page, "w.document.documentElement.style.background='';w.document.body.style.background='';return 1")
         time.sleep(0.3)
 

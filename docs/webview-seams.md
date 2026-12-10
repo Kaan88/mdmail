@@ -40,7 +40,8 @@ a screen reader running at start or later (S9), or a layer or controller that fa
 `tools/flicker/layers_check.py EXE OUT` runs the demo in the background, drives it over the
 automation channel and CDP, and reads the window as the system composes it (Windows Graphics
 Capture). Run 2026-12-10, Windows 11 26300, one 3440x1440 monitor at 100 %, RTX 4070 Ti SUPER,
-dark theme, debug build. Pictures: `review/img/reader-layers/`.
+dark theme in debug and release builds, light theme once in release (every check but S3's edge
+check, which reads light icons on the dark toolbar, passed). Pictures: `review/img/reader-layers/`.
 
 | # | Windows, layers | How it was checked |
 |---|---|---|
@@ -53,7 +54,7 @@ dark theme, debug build. Pictures: `review/img/reader-layers/`.
 | S7 | pass | A wheel notch over the page scrolls it (a listener counts the wheel event; `scrollY` 0 -> 83). The wheel is sent as `WHEEL_DELTA` a notch, as a windowed page got it; a conversation page passes it on as before (`wheel:dy`), at the page's speed, not the list's. |
 | S8 | not run | One monitor at 100 %. On a scale change the page's rasterization scale follows the window's (`SetRasterizationScale`, bounds in raw pixels). |
 | S9 | fallback | WebView2's `AutomationProvider` cannot be put into the window's AccessKit tree (no API for a foreign UIA fragment). While a screen reader runs (`SPI_GETSCREENREADER`, at start and when the window gains the keyboard) the pages are windowed, as before. The windowed path was run with `MDMAIL_WEBVIEW=windowed`: pages park and show stills as before. |
-| S10 | pass | Cold (first HTML message after start, the WebView2 made then) 395-501 ms to revealed over four runs; warm 220-274 ms. The windowed view in the same build (`MDMAIL_WEBVIEW=windowed`, one run): 744 ms cold, 255 ms warm. |
+| S10 | pass | Debug build: cold (first HTML message after start, the WebView2 made then) 395-501 ms to revealed over four runs, warm 220-274 ms; the windowed view in the same build (`MDMAIL_WEBVIEW=windowed`, one run) 744 ms cold, 255 ms warm. Release build: cold 224-254 ms, warm 24-33 ms (two runs, light and dark). |
 
 Also checked: `layers rebuild` (the automation's way to the host's lost-device path,
 `Event::LayersRebuilt`): the page attaches to the new target and shows again in its slot.
