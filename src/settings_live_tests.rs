@@ -227,8 +227,12 @@ fn settings_live_review() {
     wait_mail(&bob, "inbox", "Review vacation reply");
     srv::load("vacation", &alice, &shared);
     srv::edit("server.vacation.isEnabled", &json!(false), &shared).unwrap()(&alice).unwrap();
-    assert!(!srv::read_filter_script(&alice).unwrap().text.contains(&include));
-    eprintln!("PASS 3 Bob received the auto-reply, Alice's rule ran, and disabling vacation removed its {vacation_script} include");
+    // "managed" also runs the server's own rules and sender lists and answers nobody while the reply is
+    // off, so its include stays (Bulwark filter-store H3, b57c9602); a standalone vacation script's goes
+    let after_off = srv::read_filter_script(&alice).unwrap().text;
+    if vacation_script == "managed" { assert_eq!(after_off.matches(&include).count(), 1, "{after_off}"); }
+    else { assert!(!after_off.contains(&include), "{after_off}"); }
+    eprintln!("PASS 3 Bob received the auto-reply, Alice's rule ran, and disabling vacation left the {vacation_script} include as the server's script needs it");
 
     for enabled in [false, true] {
         set_vacation(&alice, json!({"isEnabled":enabled,"subject":"Original reply", "textBody":"Kept until Save", "htmlBody":"<p>Original rich reply</p>"}));
