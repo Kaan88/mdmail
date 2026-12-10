@@ -492,13 +492,16 @@ impl Shell {
     /// Whether `r` meets a conversation card's page that was live in the last frame (WebView2's,
     /// not in the bitmap: a fade from the last frame's pixels over it would start from a blank
     /// card). A page parked under its still in the last frame is in the bitmap (v32-flicker).
+    /// A page shown as a layer (Windows) is under the frame's pixels, with the frame's own alpha
+    /// over it: a fade there fades over the live page, so it is no reason to skip one.
     fn over_card_page(&self, r: Rect) -> bool {
-        self.reader_shown() && self.view == RailItem::Mail && self.live_card_page_meets(r)
+        !crate::ui::webview::layers_active() && self.reader_shown() && self.view == RailItem::Mail && self.live_card_page_meets(r)
     }
 
     /// Whether `r` meets the open message's page, or the Files preview's, while it was live in
     /// the last frame (see [`Self::over_card_page`]).
     fn over_live_page(&self, r: Rect) -> bool {
+        if crate::ui::webview::layers_active() { return false; }
         self.reader.html && self.reader_shown() && self.view == RailItem::Mail
             && self.rx.place == Some(crate::ui::webview::Place::Shown)
             && self.reader.web_slot().is_some_and(|wr| meets(r, wr))

@@ -175,6 +175,10 @@ var over=content?0:gSH.call(de)-gCH.call(de);if(over>0)h=Math.max(h,Math.max(ask
 return Math.ceil(h)}catch(e){return 0}}
 // wider than the view (a fixed-width newsletter): the reader gives it its full width
 function wide(f){try{var e=gDE.call(f.contentDocument);return gSW.call(e)>gCW.call(e)+1?1:0}catch(e){return 0}}
+// the page's own background (posted with ready: the ground of a layer's slot, win_layer.rs): the
+// body's, else the root's, else the frame's own (the colour the app asked for)
+function pageBg(f){try{var d=f.contentDocument,o=function(c){return !!c&&c!=='transparent'&&!/^rgba\(.*,\s*0(\.0+)?\)$/.test(c)},
+c=gCS(gBody.call(d)).backgroundColor;if(!o(c))c=gCS(gDE.call(d)).backgroundColor;return o(c)?c:f._bg}catch(e){return f._bg}}
 function watch(f,s){var last=-1,hist=[],timer=0,bad={};
 // half a second after the last change the page is measured once more by its content alone: a
 // smaller height the clamp kept out is taken then, unless that same height already overflowed
@@ -250,7 +254,7 @@ window.__bb={
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;opacity:0;background:'+bg;
  f._bg=bg;f._s=s;f._terms=terms||[];nxt=f;var done=false,t0=0;
-function ready(){if(done||seq!==s)return;done=true;post('ready:'+s)}
+function ready(){if(done||seq!==s)return;done=true;post('ready:'+s+':'+pageBg(f))}
  addL.call(f,'load',function(){try{fix(f.contentDocument,f)}catch(e){}ready()});f.srcdoc=html;document.body.appendChild(f);
 (function poll(){if(done||seq!==s)return;var d=null;try{d=f.contentDocument}catch(e){}
  if(d&&laidOut(d)){fix(d,f);if(!t0)t0=Date.now();if(imgsDone(d)||Date.now()-t0>350){requestAnimationFrame(ready);return}}
@@ -793,7 +797,7 @@ pub(crate) mod tests {
         let page = format!(r#"<!doctype html><html><body style="margin:0"><script>window.__posted=[];window.ipc={{postMessage:function(m){{window.__posted.push(m)}}}};</script>
 <script>{shell}</script><script>
 __bb.show(1,{mail},'#ffffff',{sb},[]);
-(function wait(){{if(window.__posted.indexOf('ready:1')<0)return setTimeout(wait,20);__bb.reveal(1,false);
+(function wait(){{if(!window.__posted.some(function(m){{return m.indexOf('ready:1:')===0}}))return setTimeout(wait,20);__bb.reveal(1,false);
 setTimeout(function(){{{script}}},300)}})();
 </script></body></html>"#, shell = super::SHELL_JS, mail = serde_json::Value::from(mail), sb = serde_json::Value::from(super::sandbox(false)));
         static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -430,7 +430,8 @@ fn send_input(tag: u32, show: u64, ev: WebEvent) {
 #[cfg(any(windows, target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
 fn receive_page(tag: u32, b: &str, stamped_links: bool, revealed: impl Fn(u64)) {
     let ev = if b == "shell" { Some(WebEvent::Shell) }
-        else if let Some(n) = b.strip_prefix("ready:") { n.parse().ok().map(WebEvent::Ready) }
+        // `ready:n:colour`: the page's own background comes with it (a layer's ground, `win_layer.rs`)
+        else if let Some(n) = b.strip_prefix("ready:") { parse_ready(n).map(|(n, _)| WebEvent::Ready(n)) }
         else if let Some(n) = b.strip_prefix("revealed:") {
             n.parse().ok().map(|n| {
                 revealed(n);
@@ -482,15 +483,37 @@ mod linux;
 #[cfg(all(target_os = "linux", feature = "linux-web"))]
 pub use linux::MailWeb;
 
+pub mod layer_input;
+pub use layer_input::parse_ready;
+
+/// Windows: the pages as composition layers (`win_layer.rs`).
+#[cfg(windows)]
+pub mod win_layer;
+
+/// The Files preview's documents (Windows: wry's custom protocol, or the layer's own filter).
+#[cfg(windows)]
+const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
+
+/// Whether the pages are composition layers now (Windows; never elsewhere): menus and dialogs
+/// draw over them, nothing is parked, and the window gives them the pointer.
+pub fn layers_active() -> bool {
+    #[cfg(windows)]
+    { win_layer::active() }
+    #[cfg(not(windows))]
+    { false }
+}
+
 #[cfg(windows)]
 pub use imp::MailWeb;
 
 #[cfg(windows)]
 mod imp {
-    use super::{send_from, send_input, FileFailure, FILES_TAG, WebEvent};
+    use super::{send_from, send_input, FileFailure, FILES_TAG, FILE_ORIGIN, WebEvent};
+    use super::win_layer::{self, LayerWeb};
     use crate::ui::{post, window::file_drop::DropSource, Msg};
     use mdshared_ui::child_window::{CaptureSource, DeviceBounds, Id as ChildId, SetBounds, Visibility};
-    use mdshared_ui::gfx::Rect;
+    use mdshared_ui::cursor::Cursor;
+    use mdshared_ui::gfx::{Painter, Rect};
     use mdshared_ui::host::Cx;
     use std::cell::Cell;
     use std::num::NonZeroIsize;
@@ -504,6 +527,7 @@ mod imp {
         SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     };
     use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2, ICoreWebView2Environment,
         ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller, ICoreWebView2Settings2, ICoreWebView2_4, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
         COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
         COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
@@ -511,7 +535,7 @@ mod imp {
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     };
     use webview2_com::{take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler, WebResourceRequestedEventHandler};
-    use windows::core::{Interface, PWSTR};
+    use windows::core::{Interface, HSTRING, PWSTR};
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
@@ -550,8 +574,6 @@ mod imp {
             }
         }
     }
-
-    const FILE_ORIGIN: &str = "https://mdmail-file.localhost";
 
     #[derive(Clone)]
     enum FileSurface { Empty, Clearing(Instant), Failed(FileFailure), Document, Pdf(Arc<Vec<u8>>) }
@@ -690,11 +712,57 @@ mod imp {
         Response::builder().status(404).body(Cow::Borrowed(&[] as &[u8])).unwrap()
     }
 
+    /// [`file_response`] for a layer's page, which asks for `uri` itself (no custom protocol).
+    fn file_reply(file: &FileView, method: &str, uri: &str) -> win_layer::Reply {
+        let request = wry::http::Request::builder().method(method).uri(uri).body(Vec::new());
+        let Ok(request) = request else { return win_layer::Reply { status: 404, headers: Vec::new(), body: Vec::new() } };
+        let response = file_response(file, request);
+        let headers = response.headers().iter()
+            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
+        win_layer::Reply { status: response.status().as_u16(), headers, body: response.body().to_vec() }
+    }
+
+    /// The view itself: a wry child window, or a composition layer (`win_layer.rs`).
+    enum Engine {
+        Child { view: Rc<WebView>, adapter: Rc<WryBounds>, _ctx: WebContext, id: ChildId },
+        Layer(LayerWeb),
+    }
+
+    impl Engine {
+        fn core(&self) -> ICoreWebView2 {
+            match self { Engine::Child { view, .. } => view.webview(), Engine::Layer(l) => l.core().clone() }
+        }
+
+        fn controller(&self) -> ICoreWebView2Controller {
+            match self { Engine::Child { view, .. } => view.controller(), Engine::Layer(l) => l.controller().clone() }
+        }
+
+        fn eval(&self, js: &str) {
+            match self {
+                Engine::Child { view, .. } => { let _ = view.evaluate_script(js); }
+                // SAFETY: a COM call on the view's own thread; no completion handler.
+                Engine::Layer(l) => { let _ = unsafe { l.core().ExecuteScript(&HSTRING::from(js), None) }; }
+            }
+        }
+
+        fn navigate(&self, url: &str) -> Result<(), String> {
+            match self {
+                Engine::Child { view, .. } => view.load_url(url).map_err(|e| e.to_string()),
+                // SAFETY: as above.
+                Engine::Layer(l) => unsafe { l.core().Navigate(&HSTRING::from(url)) }.map_err(|e| e.to_string()),
+            }
+        }
+
+        fn set_background(&self, bg: [u8; 3]) {
+            match self {
+                Engine::Child { view, .. } => { let _ = view.set_background_color((bg[0], bg[1], bg[2], 255)); }
+                Engine::Layer(l) => l.set_background(bg),
+            }
+        }
+    }
+
     pub struct MailWeb {
-        view: Rc<WebView>,
-        _adapter: Rc<WryBounds>,
-        _ctx: WebContext,
-        id: ChildId,
+        engine: Engine,
         drop_source: DropSource,
         locked: Rc<Cell<bool>>,
         /// What waits for the shell page (a show asked for before it loaded), in order.
@@ -709,13 +777,16 @@ mod imp {
         file: Option<Arc<FileView>>,
         file_undo: Rc<Cell<bool>>,
         link_check_monitor: bool,
+        /// The page's own background (layers: the slot's ground): the show's colour the shell
+        /// posted with `ready:` once it is revealed, else the colour asked for.
+        ground: Rc<Cell<[u8; 3]>>,
+        asked_bg: Rc<Cell<(u64, [u8; 3])>>,
     }
 
     /// The page's restrictions: frames stay in their srcdoc, no downloads, no default context menu.
-    fn lock_down(view: &WebView) -> windows::core::Result<()> {
+    fn lock_down(core: &ICoreWebView2) -> windows::core::Result<()> {
         // SAFETY: COM calls on the UI thread that made the view; the handlers are COM objects the view keeps.
         unsafe {
-            let core = view.controller().CoreWebView2()?;
             // wry hooks only the top-level navigation: a frame (the message's own) must never leave its srcdoc
             let frames = NavigationStartingEventHandler::create(Box::new(|_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -744,7 +815,7 @@ mod imp {
         Ok(())
     }
 
-    fn lock_file(view: &WebView, file: &Arc<FileView>, ready: Rc<Cell<bool>>) -> windows::core::Result<()> {
+    fn lock_file(core: &ICoreWebView2, environment: &ICoreWebView2Environment, file: &Arc<FileView>, ready: Rc<Cell<bool>>) -> windows::core::Result<()> {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             ICoreWebView2Settings3, ICoreWebView2Settings7, ICoreWebView2_18,
             COREWEBVIEW2_PDF_TOOLBAR_ITEMS_BOOKMARKS, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_FULL_SCREEN, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_MORE_SETTINGS,
@@ -755,7 +826,6 @@ mod imp {
         use windows::core::{w, BOOL};
         // SAFETY: the view is owned by this UI thread and it retains the COM handlers.
         unsafe {
-            let core = view.webview();
             let settings = core.Settings()?;
             settings.SetIsScriptEnabled(false)?;
             settings.SetIsWebMessageEnabled(false)?;
@@ -774,7 +844,7 @@ mod imp {
                 Ok(())
             }));
             core.cast::<ICoreWebView2_18>()?.add_LaunchingExternalUriScheme(&external, &mut token)?;
-            let environment = view.environment();
+            let environment = environment.clone();
             let resource_file = file.clone();
             let resources = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -887,18 +957,125 @@ mod imp {
             let card_show = Rc::new(Cell::new((0u64, 0u64)));
             let ipc_show = card_show.clone();
             let key_show = card_show.clone();
-            let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
             let initial_bg = if file.is_some() { super::PDF_STAGE_BG.to_string() } else { crate::mailview::reader_bg() };
+            let ground = Rc::new(Cell::new(super::rgb_of(&initial_bg)));
+            let asked_bg = Rc::new(Cell::new((0u64, super::rgb_of(&initial_bg))));
+            let ready_bg = Rc::new(Cell::new((0u64, [0u8; 3])));
+            let (page_ground, page_asked) = (ground.clone(), asked_bg.clone());
+            // What the page says, the same for both kinds of view: `source` is the document that
+            // posted (a Files document must be the one asked for).
+            let ipc: win_layer::Ipc = Rc::new(move |source: &str, b: &str| {
+                let tag = if let Some(file) = &ipc_file {
+                    let file = content(file);
+                    if !file.document() || source != file.url { return; }
+                    file.tag()
+                } else { tag };
+                // the shown page's own background, for the layer's ground once it is revealed
+                if let Some((n, Some(rgb))) = b.strip_prefix("ready:").and_then(super::parse_ready) { ready_bg.set((n, rgb)); }
+                super::receive_page(tag, b, false, |n| {
+                    if ipc_show.get().0 == n { ipc_show.set((n, n)); }
+                    let (ready, asked) = (ready_bg.get(), page_asked.get());
+                    if ready.0 == n { page_ground.set(ready.1); } else if asked.0 == n { page_ground.set(asked.1); }
+                });
+            });
+            let navigation: win_layer::Navigation = Rc::new(move |url: String| {
+                // a card's page has its own message's switch (reported as phishing), not the open one's
+                if let Some(file) = &nav_file {
+                    return content(file).allows_navigation(&url);
+                }
+                let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
+                let (allow, link) = super::navigation(&url, lock.get(), off);
+                if let (0, Some(u)) = (tag, link) { send_from(tag, WebEvent::Link(u)); }
+                allow
+            });
+            let new_window: win_layer::NewWindow = Rc::new(move |url: String| {
+                // never a window of ours: the window applies the click-time policy
+                if let Some(file) = &popup_file {
+                    let file = content(file);
+                    if file.document() && popup_ready.get() { send_from(file.tag(), WebEvent::Link(url)); }
+                } else if tag == 0 { send_from(tag, WebEvent::Link(url)); }
+            });
+            static DROP_ID: super::AtomicU64 = super::AtomicU64::new(0);
+            let drop_source = DropSource::Web(DROP_ID.fetch_add(1, super::Ordering::Relaxed));
+            // a composition layer when the window has layers (drops on it reach the window's own
+            // drop target, as `DropSource::Host`); a windowed view else, or when the layer failed
+            let mut engine = None;
+            if win_layer::wanted() {
+                let hooks = win_layer::Hooks {
+                    html: file.is_none().then(crate::mailview::shell_html),
+                    ipc: ipc.clone(),
+                    navigation: navigation.clone(),
+                    new_window: new_window.clone(),
+                    file: file.clone().map(|f| Rc::new(move |method: &str, uri: &str| file_reply(&f, method, uri)) as win_layer::Serve),
+                };
+                match LayerWeb::create(cx, super::rgb_of(&initial_bg), hooks) {
+                    Ok(l) => engine = Some(Engine::Layer(l)),
+                    // the window lets go of the layered pages it has (`Shell::layers_check`)
+                    Err(e) => win_layer::give_up(&e),
+                }
+            }
+            let engine = match engine {
+                Some(e) => e,
+                None => Self::child(cx, file.as_ref(), &initial_bg, drop_source, ipc, navigation, new_window)?,
+            };
+            // the window's shortcuts while the page has the keyboard
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                let mut vk = 0u32;
+                // SAFETY: COM calls on the UI thread that made the view, writing two locals.
+                unsafe {
+                    args.KeyEventKind(&mut kind)?;
+                    args.VirtualKey(&mut vk)?;
+                }
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN { return Ok(()); }
+                let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
+                let key = if key_file.is_some() { super::file_accel_key(vk, ctrl, shift, alt, app_undo.get()) }
+                    else { super::accel_key(vk, ctrl, shift, alt) };
+                if let Some((name, mods)) = key {
+                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    // SAFETY: as above.
+                    unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
+                    let source = key_file.as_ref().map_or(tag, |file| content(file).tag());
+                    send_input(source, key_show.get().1, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            // the view is only used locked down: any step that fails refuses it (the text shows)
+            let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
+            let web = MailWeb { engine, drop_source, locked: locked.clone(), pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file: file.clone(), file_undo, link_check_monitor: false, ground, asked_bg };
+            let locking = (|| {
+                // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
+                unsafe { web.engine.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
+                let core = web.engine.core();
+                lock_down(&core).map_err(refused)?;
+                if let Some(file) = &file {
+                    let environment = match &web.engine {
+                        Engine::Child { view, .. } => view.environment(),
+                        Engine::Layer(l) => l.environment().clone(),
+                    };
+                    lock_file(&core, &environment, file, locked.clone()).map_err(refused)?;
+                }
+                Ok::<(), String>(())
+            })();
+            if let Err(e) = locking { web.forget(cx); return Err(e); }
+            Ok(web)
+        }
+
+        /// The windowed view (wry's WebView2 child), made hidden and registered with the host.
+        #[allow(clippy::too_many_arguments)]
+        fn child(cx: &mut Cx<'_, Msg>, file: Option<&Arc<FileView>>, initial_bg: &str, drop_source: DropSource,
+            ipc: win_layer::Ipc, navigation: win_layer::Navigation, new_window: win_layer::NewWindow) -> Result<Engine, String> {
+            let mut ctx = WebContext::new(Some(crate::platform::webview_dir()));
             let builder = WebViewBuilder::new_with_web_context(&mut ctx);
-            let builder = if let Some(content) = file.clone() {
+            let builder = if let Some(content) = file.cloned() {
                 builder.with_https_scheme(true).with_custom_protocol("mdmail-file".into(), move |_, req| file_response(&content, req))
             } else { builder.with_html(crate::mailview::shell_html()) };
             let hwnd = cx.window().window_handle().ok().and_then(|h| match h.as_raw() {
                 RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
                 _ => None,
             });
-            static DROP_ID: super::AtomicU64 = super::AtomicU64::new(0);
-            let drop_source = DropSource::Web(DROP_ID.fetch_add(1, super::Ordering::Relaxed));
             let drop_hwnd = Rc::new(Cell::new(HWND::default()));
             let child = drop_hwnd.clone();
             let view = builder
@@ -936,81 +1113,69 @@ mod imp {
                 .with_focused(false)
                 .with_devtools(false)
                 // until the page has drawn, WebView2 shows this (white otherwise: R4, R5)
-                .with_background_color(super::rgba_of(&initial_bg))
+                .with_background_color(super::rgba_of(initial_bg))
                 .with_bounds(wry::Rect { position: LogicalPosition::new(-4000.0, -4000.0).into(), size: LogicalSize::new(100.0, 100.0).into() })
-                .with_ipc_handler(move |req: wry::http::Request<String>| {
-                    let tag = if let Some(file) = &ipc_file {
-                        let file = content(file);
-                        if !file.document() || req.uri().to_string() != file.url { return; }
-                        file.tag()
-                    } else { tag };
-                    let b = req.body().as_str();
-                    super::receive_page(tag, b, false, |n| {
-                        if ipc_show.get().0 == n { ipc_show.set((n, n)); }
-                    });
-                })
-                .with_navigation_handler(move |url| {
-                    // a card's page has its own message's switch (reported as phishing), not the open one's
-                    if let Some(file) = &nav_file {
-                        return content(file).allows_navigation(&url);
-                    }
-                    let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
-                    let (allow, link) = super::navigation(&url, lock.get(), off);
-                    if let (0, Some(u)) = (tag, link) { send_from(tag, WebEvent::Link(u)); }
-                    allow
-                })
-                .with_new_window_req_handler(move |url, _| {
-                    // never a window of ours: the window applies the click-time policy
-                    if let Some(file) = &popup_file {
-                        let file = content(file);
-                        if file.document() && popup_ready.get() { send_from(file.tag(), WebEvent::Link(url)); }
-                    } else if tag == 0 { send_from(tag, WebEvent::Link(url)); }
-                    NewWindowResponse::Deny
-                })
+                .with_ipc_handler(move |req: wry::http::Request<String>| ipc(&req.uri().to_string(), req.body()))
+                .with_navigation_handler(move |url| navigation(url))
+                .with_new_window_req_handler(move |url, _| { new_window(url); NewWindowResponse::Deny })
                 .build_as_child(cx.window())
                 .map_err(|e| e.to_string())?;
             let view = Rc::new(view);
-            // the window's shortcuts while the page has the keyboard
-            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_c: Option<ICoreWebView2Controller>, args: Option<ICoreWebView2AcceleratorKeyPressedEventArgs>| {
-                let Some(args) = args else { return Ok(()) };
-                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
-                let mut vk = 0u32;
-                // SAFETY: COM calls on the UI thread that made the view, writing two locals.
-                unsafe {
-                    args.KeyEventKind(&mut kind)?;
-                    args.VirtualKey(&mut vk)?;
-                }
-                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN { return Ok(()); }
-                let (ctrl, shift, alt) = (held(VK_CONTROL), held(VK_SHIFT), held(VK_MENU));
-                let key = if key_file.is_some() { super::file_accel_key(vk, ctrl, shift, alt, app_undo.get()) }
-                    else { super::accel_key(vk, ctrl, shift, alt) };
-                if let Some((name, mods)) = key {
-                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                    // SAFETY: as above.
-                    unsafe { args.PhysicalKeyStatus(&mut status)?; args.SetHandled(true)?; }
-                    let source = key_file.as_ref().map_or(tag, |file| content(file).tag());
-                    send_input(source, key_show.get().1, WebEvent::Key { name, mods, repeat: status.WasKeyDown.as_bool() });
-                }
-                Ok(())
-            }));
-            let mut token = 0i64;
-            // the view is only used locked down: any step that fails refuses it (the text shows)
-            let refused = |e: windows::core::Error| format!("the HTML view could not be locked down: {e}");
-            // SAFETY: the controller lives as long as the view; the handler is a COM object it keeps.
-            unsafe { view.controller().add_AcceleratorKeyPressed(&handler, &mut token) }.map_err(refused)?;
-            lock_down(&view).map_err(refused)?;
-            if let Some(file) = &file { lock_file(&view, file, locked.clone()).map_err(refused)?; }
             let adapter = Rc::new(WryBounds { webview: Rc::downgrade(&view), file: file.is_some(), visible: Cell::new(false) });
             let hwnd = view.hwnd();
             drop_hwnd.set(HWND(hwnd.0 as _));
             let raw: RawWindowHandle = Win32WindowHandle::new(NonZeroIsize::new(hwnd.0 as isize).ok_or("no container window")?).into();
             let id = cx.register_child_with_bounds(raw, adapter.clone()).map_err(|e| format!("{e:?}"))?;
-            Ok(MailWeb { view, _adapter: adapter, _ctx: ctx, id, drop_source, locked, pending: Vec::new(), seq: 0, previews: 0, card_show, tag, links_off, file, file_undo, link_check_monitor: false })
+            Ok(Engine::Child { view, adapter, _ctx: ctx, id })
+        }
+
+        /// Whether the page is a composition layer.
+        pub fn layered(&self) -> bool { matches!(self.engine, Engine::Layer(_)) }
+
+        /// Layers: during the draw, where the page lies in the frame, the page in `slot` over
+        /// its own background. False when it is not shown (a windowed view, or the host refused).
+        pub fn put(&self, cx: &mut Cx<'_, Msg>, p: &mut Painter, slot: Rect) -> bool {
+            match &self.engine {
+                Engine::Layer(l) => l.put(cx, p, slot, self.ground.get()),
+                Engine::Child { .. } => false,
+            }
+        }
+
+        /// The page's own background: what its slot shows where the page has drawn nothing.
+        pub fn ground(&self) -> [u8; 3] { self.ground.get() }
+
+        /// Layers: the slot the page shows in now (logical px).
+        pub fn page_slot(&self) -> Option<Rect> {
+            match &self.engine { Engine::Layer(l) => l.slot(), Engine::Child { .. } => None }
+        }
+
+        /// Layers: one mouse event at the window's point `(x, y)` (logical px).
+        pub fn page_mouse(&self, kind: super::layer_input::MouseKind, keys: u32, data: u32, (x, y): (f32, f32)) {
+            if let Engine::Layer(l) = &self.engine {
+                l.mouse(kind, keys, data, super::layer_input::view_point(x, y, l.origin(), l.scale()));
+            }
+        }
+
+        /// Layers: the cursor the page asks for.
+        pub fn page_cursor(&self) -> Cursor {
+            match &self.engine { Engine::Layer(l) => l.cursor(), Engine::Child { .. } => Cursor::Default }
+        }
+
+        /// Layers: the host made its layers again (`Event::LayersRebuilt`): the page takes the new target.
+        /// Layers: the frame was presented (a new size of the page goes now).
+        pub fn presented(&self) {
+            if let Engine::Layer(l) = &self.engine { l.presented(); }
+        }
+
+        pub fn reattach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
+            match &self.engine { Engine::Layer(l) => l.reattach(cx), Engine::Child { .. } => Ok(()) }
         }
 
         pub fn set_file_undo(&self, enabled: bool) { self.file_undo.set(enabled); }
 
-        pub fn file_visible(&self) -> bool { self._adapter.visible.get() }
+        pub fn file_visible(&self) -> bool {
+            match &self.engine { Engine::Child { adapter, .. } => adapter.visible.get(), Engine::Layer(l) => l.visible() }
+        }
 
         pub fn file_clear_ready(&self) -> bool {
             self.file.as_ref().is_some_and(|file| !matches!(content(file).surface, FileSurface::Clearing(_) | FileSurface::Failed(_)))
@@ -1033,7 +1198,7 @@ mod imp {
             if !self.file_visible() || !self.file_clear_ready() { return Err("The Files view is not ready.".into()); }
             // SAFETY: COM calls stay on the UI thread that owns the WebView.
             unsafe {
-                let settings = self.view.webview().Settings().map_err(|e| e.to_string())?;
+                let settings = self.engine.core().Settings().map_err(|e| e.to_string())?;
                 settings.SetIsScriptEnabled(document).map_err(|e| e.to_string())?;
                 settings.SetIsWebMessageEnabled(document).map_err(|e| e.to_string())?;
             }
@@ -1045,7 +1210,7 @@ mod imp {
             *content(file) = FileContent { generation, surface, url: url.clone(), navigation: None };
             self.pending.clear();
             self.locked.set(false);
-            self.view.load_url(&url).map_err(|e| e.to_string())?;
+            self.engine.navigate(&url)?;
             if let Some(html) = html { self.show(html, false, crate::mailview::FILE_BG); }
             Ok(())
         }
@@ -1061,13 +1226,13 @@ mod imp {
             *content(file) = FileContent { surface: FileSurface::Clearing(deadline), url: url.clone(), ..FileContent::default() };
             self.pending.clear();
             self.locked.set(false);
-            unsafe { let _ = self.view.webview().Stop(); }
-            if self.view.load_url(&url).is_err() { content(file).abandon_clear(); }
+            unsafe { let _ = self.engine.core().Stop(); }
+            if self.engine.navigate(&url).is_err() { content(file).abandon_clear(); }
             true
         }
 
         fn run(&mut self, js: String) {
-            if self.locked.get() { let _ = self.view.evaluate_script(&js); } else {
+            if self.locked.get() { self.engine.eval(&js); } else {
                 // a later show replaces one that waited; the switches keep their order
                 if js.starts_with("window.__bb.show(") { self.pending.retain(|p| !p.starts_with("window.__bb.show(")); }
                 self.pending.push(js);
@@ -1077,7 +1242,7 @@ mod imp {
         /// The shell page loaded: the lock holds, and what waited goes now.
         pub fn shell_loaded(&mut self) {
             self.locked.set(true);
-            for js in std::mem::take(&mut self.pending) { let _ = self.view.evaluate_script(&js); }
+            for js in std::mem::take(&mut self.pending) { self.engine.eval(&js); }
         }
 
         /// In a conversation (v29-thread) the page is as tall as itself: it passes the wheel on and
@@ -1103,6 +1268,7 @@ mod imp {
         pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
             self.seq += 1;
             self.card_show.set((self.seq, 0));
+            self.asked_bg.set((self.seq, super::rgb_of(bg)));
             let js = format!("window.__bb.show({},{},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
             self.run(js);
@@ -1114,6 +1280,7 @@ mod imp {
         pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
             self.seq += 1;
             self.card_show.set((self.seq, 0));
+            self.asked_bg.set((self.seq, super::rgb_of(bg)));
             let js = format!("window.__bb.show({},{},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
                 serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
             self.run(js);
@@ -1124,48 +1291,65 @@ mod imp {
         /// Show `n` is laid out: swap it in (a later show wins); `fade`: it fades in over the
         /// page it replaces (motion on), so no blank frame and no jump sit between the two.
         pub fn reveal(&mut self, n: u64, fade: bool) {
-            if n == self.seq { let _ = self.view.evaluate_script(&format!("window.__bb.reveal({n},{fade})")); }
+            if n == self.seq { self.engine.eval(&format!("window.__bb.reveal({n},{fade})")); }
         }
 
         /// What the view shows before its page has drawn (a theme change: the new page colour).
-        pub fn set_background(&self, bg: &str) { let _ = self.view.set_background_color(super::rgba_of(bg)); }
+        pub fn set_background(&self, bg: &str) {
+            self.engine.set_background(super::rgb_of(bg));
+            if self.file.is_some() { self.ground.set(super::rgb_of(bg)); }
+        }
 
         /// The view shows nothing.
         pub fn blank(&mut self, bg: &str) {
             self.seq += 1;
             self.card_show.set((self.seq, 0));
+            self.ground.set(super::rgb_of(bg));
             if self.tag == 0 { super::shown(self.seq); }
             self.run(format!("window.__bb.blank({})", serde_json::Value::from(bg)));
         }
 
         /// Scrolls the message (a key of the reader while the native window has the keyboard).
         pub fn scroll(&self, key: &str) {
-            let _ = self.view.evaluate_script(&format!("window.__bb.scroll({})", serde_json::Value::from(key)));
+            self.engine.eval(&format!("window.__bb.scroll({})", serde_json::Value::from(key)));
         }
 
         pub fn seq(&self) -> u64 { self.seq }
 
         /// Runs one of the shell's own calls (`window.__bb...`, built by the app, never from a message).
         pub fn script(&self, js: &str) {
-            if self.locked.get() { let _ = self.view.evaluate_script(js); }
+            if self.locked.get() { self.engine.eval(js); }
         }
 
-        /// Places the view for this frame (draw only).
+        /// Places the view for this frame (draw only). A layer was put in the draw already
+        /// ([`Self::put`]); this hides or parks it, or sizes a parked page.
         pub fn place(&self, cx: &mut Cx<'_, Msg>, slot: Rect, place: super::Place) {
-            let vis = match place { super::Place::Shown => Visibility::Shown, super::Place::Parked => Visibility::Parked, super::Place::Hidden => Visibility::Hidden };
-            let _ = cx.place_child(self.id, slot, vis);
+            match &self.engine {
+                Engine::Child { id, .. } => {
+                    let vis = match place { super::Place::Shown => Visibility::Shown, super::Place::Parked => Visibility::Parked, super::Place::Hidden => Visibility::Hidden };
+                    let _ = cx.place_child(*id, slot, vis);
+                }
+                Engine::Layer(l) => l.place(cx, slot, place),
+            }
         }
 
         pub fn keep_order_this_frame(&self, cx: &mut Cx<'_, Msg>) {
-            let _ = cx.keep_child_order_this_frame(self.id);
+            if let Engine::Child { id, .. } = &self.engine { let _ = cx.keep_child_order_this_frame(*id); }
         }
 
         /// The page's picture as it is on screen now (before a popup covers it): RGBA, or None
-        /// when the host's capture gave nothing usable (then [`Self::preview`]).
+        /// when the host's capture gave nothing usable (then [`Self::preview`]). A layer is never
+        /// covered, so it has none.
         pub fn capture(&self, cx: &Cx<'_, Msg>) -> Option<(u32, u32, Vec<u8>)> {
-            let img = cx.capture_child(self.id, CaptureSource::Parent).ok()?;
+            let Engine::Child { id, .. } = &self.engine else { return None };
+            let img = cx.capture_child(*id, CaptureSource::Parent).ok()?;
             if img.width == 0 || img.height == 0 || super::all_black(&img.rgba) { return None; }
             Some((img.width, img.height, img.rgba))
+        }
+
+        /// The windowed view's container window.
+        fn child_hwnd(&self) -> Option<HWND> {
+            match &self.engine { Engine::Child { view, .. } => Some(HWND(view.hwnd().0 as _)), Engine::Layer(_) => None }
         }
 
         /// Writes `still` (RGBA, the view's size) into the window's own pixels under the view, just
@@ -1175,14 +1359,15 @@ mod imp {
         /// loaded. The host moves the view away before it copies the new frame, and the compositor
         /// can show those old pixels for a frame in between (a flash of an old menu or of a blank
         /// page under a new menu). With the still painted there first, that frame shows the page.
-        /// Nothing when the view's place on screen does not match the still's size.
+        /// Nothing when the view's place on screen does not match the still's size, and nothing
+        /// for a layer (never parked under a popup).
         pub fn prime(&self, still: &(u32, u32, Vec<u8>)) {
             use windows::Win32::Foundation::{POINT, RECT};
             use windows::Win32::Graphics::Gdi::MapWindowPoints;
             use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
             let (w, h, rgba) = still;
             if *w == 0 || *h == 0 || rgba.len() != *w as usize * *h as usize * 4 { return; }
-            let hwnd = HWND(self.view.hwnd().0 as _);
+            let Some(hwnd) = self.child_hwnd() else { return };
             // SAFETY: handle queries on this thread's windows.
             let at = unsafe {
                 let root = GetAncestor(hwnd, GA_ROOT);
@@ -1201,8 +1386,10 @@ mod imp {
         /// there (`bmp`, the painter's premultiplied BGRA) are written under it first. Until
         /// WebView2 has drawn its first frame the view shows what is under it, and the frame was
         /// copied to the screen with the view clipped out: without this, the window as it was
-        /// before (the Files list behind a new preview) shows through it for a few frames.
+        /// before (the Files list behind a new preview) shows through it for a few frames. A
+        /// layer needs none: its slot's ground is in the frame.
         pub fn prime_show(&self, slot: Rect, scale: f32, bmp: &mdshared_text::Bitmap) {
+            if self.layered() { return; }
             let edge = |v: f32| (v * scale).round() as i64;
             let (x0, y0) = (edge(slot.x).max(0), edge(slot.y).max(0));
             let (x1, y1) = (edge(slot.right()).min(bmp.width as i64), edge(slot.bottom()).min(bmp.height as i64));
@@ -1224,6 +1411,7 @@ mod imp {
             // tools/flicker's A/B switch (automation runs only): the build as it was without it
             if crate::automation::enabled() && std::env::var_os("MDMAIL_FLICKER_NO_PRIME").is_some() { return; }
             if w == 0 || h == 0 || bgra.len() != w as usize * h as usize * 4 { return; }
+            let Some(child) = self.child_hwnd() else { return };
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(h as i32), biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
                 ..Default::default()
@@ -1231,7 +1419,7 @@ mod imp {
             // SAFETY: handles of this thread's windows; the DIB rows are `w` x `h` 32-bit pixels we
             // own for the length of the call; the cache DC is released on every path.
             unsafe {
-                let root = GetAncestor(HWND(self.view.hwnd().0 as _), GA_ROOT);
+                let root = GetAncestor(child, GA_ROOT);
                 if root.is_invalid() { return; }
                 let dc = GetDCEx(Some(root), None, DCX_CACHE);
                 if dc.is_invalid() { return; }
@@ -1245,7 +1433,7 @@ mod imp {
         pub fn preview(&mut self) -> Result<u64, String> {
             self.previews += 1;
             let (n, tag) = (self.previews, self.file.as_ref().map_or(self.tag, |f| content(f).tag()));
-            let wv = self.view.webview();
+            let wv = self.engine.core();
             // SAFETY: COM calls on the thread that made the view; the stream frees its memory
             // when released, and WebView2 keeps the handler and stream until it answers.
             let stream: IStream = unsafe { CreateStreamOnHGlobal(Default::default(), true) }.map_err(|e| e.to_string())?;
@@ -1261,27 +1449,46 @@ mod imp {
 
         /// The keyboard into the page (F6, a click), or back to the window.
         pub fn focus(&self, into: bool) {
-            if self.file.is_some() {
-                let hwnd = HWND(self.view.hwnd().0 as _);
-                // SetFocus on an inactive app can activate it. Only hand an existing Files
-                // child focus back to mdmail when mdmail is already the foreground window.
-                let safe = unsafe {
-                    let active = GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT);
-                    let current = GetFocus();
-                    active && (into || current == hwnd || IsChild(hwnd, current).as_bool())
-                };
-                if !safe || crate::automation::enabled() { return; }
+            match &self.engine {
+                Engine::Child { view, .. } => {
+                    if self.file.is_some() {
+                        let hwnd = HWND(view.hwnd().0 as _);
+                        // SetFocus on an inactive app can activate it. Only hand an existing Files
+                        // child focus back to mdmail when mdmail is already the foreground window.
+                        let safe = unsafe {
+                            let active = GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT);
+                            let current = GetFocus();
+                            active && (into || current == hwnd || IsChild(hwnd, current).as_bool())
+                        };
+                        if !safe || crate::automation::enabled() { return; }
+                    }
+                    let _ = if into { view.focus() } else { view.focus_parent() };
+                }
+                Engine::Layer(l) => {
+                    // the same care for every layer: the keyboard moves only within the window
+                    // that is in front, and leaving takes it back only from the page itself
+                    let parent = l.parent();
+                    // SAFETY: queries of this thread's input state and windows.
+                    let (front, inside) = unsafe {
+                        let current = GetFocus();
+                        (GetForegroundWindow() == parent, current != parent && IsChild(parent, current).as_bool())
+                    };
+                    if into && front { l.focus(true); } else if !into && inside { l.focus(false); }
+                }
             }
-            let _ = if into { self.view.focus() } else { self.view.focus_parent() };
         }
 
         pub fn forget(self, cx: &mut Cx<'_, Msg>) {
             if self.file.is_some() { self.focus(false); }
-            cx.unregister_child(self.id);
+            match self.engine {
+                Engine::Child { id, .. } => { cx.unregister_child(id); }
+                Engine::Layer(l) => l.forget(cx),
+            }
             let source = self.drop_source;
             post::hop(move |sh, cx| sh.file_hover(cx, source, false));
         }
     }
+
 
     fn read_stream(stream: &IStream) -> windows::core::Result<Vec<u8>> {
         // SAFETY: COM calls on a live stream; `out` has `len` bytes of room and `read` is written.
@@ -1327,6 +1534,7 @@ impl MailWeb {
     pub fn blank(&mut self, _bg: &str) {}
     pub fn set_background(&self, _bg: &str) {}
     pub fn scroll(&self, _key: &str) {}
+    pub fn layered(&self) -> bool { false }
     pub fn seq(&self) -> u64 { 0 }
     pub fn script(&self, _js: &str) {}
     pub fn place(&self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>, _slot: Rect, _place: Place) {}

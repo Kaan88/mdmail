@@ -489,6 +489,10 @@ impl MailWeb {
     pub fn scroll(&self, key: &str) {
         self.script(&format!("window.__bb.scroll({})", serde_json::json!(key)));
     }
+
+    /// Whether the page is a composition layer (Windows only).
+    pub fn layered(&self) -> bool { false }
+
     pub fn seq(&self) -> u64 {
         self.input.requested.get()
     }
