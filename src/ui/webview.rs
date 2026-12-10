@@ -363,6 +363,33 @@ pub fn preview_undo_key(name: &KeyName, mods: Mods) -> bool {
     matches!(name, KeyName::Char('z' | 'Z')) && mods.ctrl && !mods.shift && !mods.alt
 }
 
+/// What a new show of the page has under it while it lays out and fades in (`mailview.rs`
+/// SHELL_JS `away`, `over`, `keep`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Under {
+    /// Another message: the one on screen goes from view at once, so the page's own ground shows
+    /// until the new one is laid out, and it fades in from that, never over the message before.
+    Ground,
+    /// The same message shown again (images allowed, a conversation's fill): it stays under the
+    /// new frame, which fades in over it.
+    Same,
+    /// The same message in new colours: as `Same`, and the new frame takes its scroll position.
+    Keep,
+}
+
+impl Under {
+    /// What the page needs on screen under a show of `next`, when it showed `shown` last: only the
+    /// same message (both known) may stay under it.
+    pub fn of(shown: Option<&str>, next: Option<&str>) -> Under {
+        match (shown, next) { (Some(a), Some(b)) if a == b => Under::Same, _ => Under::Ground }
+    }
+
+    /// The shell's call after `window.__bb.show(..)`, in the same script (no frame between them).
+    pub fn suffix(self) -> &'static str {
+        match self { Under::Ground => "", Under::Same => ";window.__bb.over()", Under::Keep => ";window.__bb.keep()" }
+    }
+}
+
 /// How the view is placed in a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place { Shown, Parked, Hidden }
@@ -1327,25 +1354,20 @@ mod imp {
         /// Scrolls the page to `y` CSS px (the part of a conversation's page the view shows).
         pub fn at(&mut self, y: f32) { self.run(format!("window.__bb.at({})", y.max(0.0).round())); }
 
-        /// Loads a message page (hidden until laid out). Answers its show number.
-        pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
-            self.seq += 1;
-            self.card_show.set((self.seq, 0));
-            self.asked_bg.set((self.seq, super::rgb_of(bg)));
-            let js = format!("window.__bb.show({},{},{},{},{})", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
-                serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
-            self.run(js);
-            if self.tag == 0 { super::shown(self.seq); }
-            self.seq
-        }
+        /// Loads a message page (hidden until laid out; the message before goes from view at
+        /// once). Answers its show number.
+        pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 { self.show_under(html, script, bg, super::Under::Ground) }
 
         /// Shows the open message again (new colours), at the scroll position it had.
-        pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
+        pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 { self.show_under(html, script, bg, super::Under::Keep) }
+
+        /// Loads a message page with `under` under it until it is laid out (see [`super::Under`]).
+        pub fn show_under(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
             self.seq += 1;
             self.card_show.set((self.seq, 0));
             self.asked_bg.set((self.seq, super::rgb_of(bg)));
-            let js = format!("window.__bb.show({},{},{},{},{});window.__bb.keep()", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
-                serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()));
+            let js = format!("window.__bb.show({},{},{},{},{}){}", self.seq, serde_json::Value::from(html), serde_json::Value::from(bg),
+                serde_json::Value::from(crate::mailview::mail_sandbox(script)), serde_json::json!(crate::search_ui::body_terms()), under.suffix());
             self.run(js);
             if self.tag == 0 { super::shown(self.seq); }
             self.seq
@@ -1394,6 +1416,16 @@ mod imp {
                 }
                 Engine::Layer(l) => l.place(cx, slot, place),
             }
+        }
+
+        /// Layers: keeps the page out of view, still laying out at its place (`win_layer::hold`).
+        pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
+            if let Engine::Layer(l) = &self.engine { l.hold(cx); }
+        }
+
+        /// A layer that was put in a slot before (a windowed page or a new layer cannot be held).
+        pub fn can_hold(&self) -> bool {
+            matches!(&self.engine, Engine::Layer(l) if l.can_hold())
         }
 
         pub fn keep_order_this_frame(&self, cx: &mut Cx<'_, Msg>) {
@@ -1606,6 +1638,7 @@ impl MailWeb {
     pub fn at(&mut self, _y: f32) {}
     pub fn show(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
     pub fn reshow(&mut self, _html: &str, _script: bool, _bg: &str) -> u64 { 0 }
+    pub fn show_under(&mut self, _html: &str, _script: bool, _bg: &str, _under: Under) -> u64 { 0 }
     pub fn reveal(&mut self, _n: u64, _fade: bool) {}
     pub fn blank(&mut self, _bg: &str) {}
     pub fn set_background(&self, _bg: &str) {}
@@ -1626,6 +1659,20 @@ impl MailWeb {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_the_same_message_stays_under_a_new_show() {
+        // another message (or none known): the one on screen goes from view at once
+        assert_eq!(Under::of(Some("a"), Some("b")), Under::Ground);
+        assert_eq!(Under::of(None, Some("b")), Under::Ground);
+        assert_eq!(Under::of(Some("a"), None), Under::Ground);
+        assert_eq!(Under::of(None, None), Under::Ground);
+        // the same message shown again: it stays under the new frame
+        assert_eq!(Under::of(Some("a"), Some("a")), Under::Same);
+        assert_eq!(Under::Ground.suffix(), "");
+        assert_eq!(Under::Same.suffix(), ";window.__bb.over()");
+        assert_eq!(Under::Keep.suffix(), ";window.__bb.keep()");
+    }
     use super::*;
 
     #[test]

@@ -54,6 +54,8 @@ pub(super) struct Fx {
     last: Option<Keys>,
     list_since: Option<Instant>,
     reader_since: Option<Instant>,
+    /// The message the reader's skeleton wait is for (`reader_gate`).
+    reader_for: Option<String>,
     /// The light popup's rectangle last frame (the search's, the centre).
     last_menu: Option<Rect>,
     /// Which window menu was drawn last frame (`WinMenu::identity`): another one enters afresh.
@@ -103,6 +105,7 @@ impl Fx {
             last: None,
             list_since: None,
             reader_since: None,
+            reader_for: None,
             last_menu: None,
             menu_at: None,
             menu_leaving: None,
@@ -222,6 +225,15 @@ fn merge_gaps(open: Vec<(String, f32)>, fresh: Vec<(String, f32)>, old: &[String
 }
 
 /// Whether two rectangles share any area.
+/// When the wait for the reader's skeleton began (`SHOW_AFTER` from then): kept while the same
+/// message's body (or page) is on its way, begun again at `now` when another message is opened,
+/// none while nothing is on its way. `open` is the message open now; `for_` the one the wait is for.
+fn reader_gate(since: Option<Instant>, for_: &mut Option<String>, on: bool, open: Option<String>, now: Instant) -> Option<Instant> {
+    if !on { *for_ = None; return None; }
+    if *for_ != open { *for_ = open; return Some(now); }
+    Some(since.unwrap_or(now))
+}
+
 fn meets(a: Rect, b: Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
 
 fn inflate(r: Rect, by: f32) -> Rect { Rect::new(r.x - by, r.y - by, r.w + 2.0 * by, r.h + 2.0 * by) }
@@ -326,7 +338,8 @@ impl Shell {
         // the skeletons: a load shows one once it has run `SHOW_AFTER`, so a fast one never does
         let (_, loading) = self.list_flags();
         let list_on = loading && self.list_shown();
-        let reader_on = self.reader_shown() && (self.reader.shown == rp::Shown::Loading || (self.reader.shown == rp::Shown::Ready && self.reader.web_waiting));
+        // (the body on its way, or its page laying out out of view: `page_held`)
+        let reader_on = self.reader_shown() && (self.reader.shown == rp::Shown::Loading || (self.reader.shown == rp::Shown::Ready && self.page_held()));
         // (an unread-first Inbox always has its heading on the first row)
         if list_on && self.fx.list_since.is_none() {
             let known = if self.searching.is_none() { self.fx.shapes.get(&self.shape_key()).cloned() } else { None };
@@ -337,12 +350,12 @@ impl Shell {
             // with (the first load) waits for `SHOW_AFTER`
             if self.fx.last.as_ref().is_some_and(|l| l.list >= 2) { self.fx.list_since = now.checked_sub(skeleton::SHOW_AFTER); }
         }
-        // likewise a reader that showed a message a moment ago (another message not yet loaded)
-        // gets its skeleton at once, so no blank body sits where the old message was
-        if reader_on && self.fx.reader_since.is_none() {
-            let was = self.fx.last.as_ref().is_some_and(|l| l.reader.0 == 2 && l.reader.1 != self.reader.guard.current().map(String::from));
-            if was { self.fx.reader_since = now.checked_sub(skeleton::SHOW_AFTER); }
-        }
+        // the reader's skeleton waits `SHOW_AFTER` from the open of the message it stands for, as
+        // a first list load does: a body that comes quickly (cached, prefetched) is never seen as
+        // a skeleton, the reader's plain ground shows until then (the message before went at the
+        // click: nothing of it stays). Another message opened meanwhile starts the wait again.
+        let open = self.reader.guard.current().map(String::from);
+        self.fx.reader_since = reader_gate(self.fx.reader_since.take(), &mut self.fx.reader_for, reader_on, open, now);
         let forced = self.forced == states::Forced::Loading;
         let due = |since: &mut Option<Instant>, on: bool, anim: &mut mdshared_ui::anim::Animator| -> bool {
             if !on { *since = None; return false; }
@@ -551,6 +564,28 @@ mod tests {
     use super::*;
 
     fn ids(s: &str) -> Vec<String> { s.split_whitespace().map(String::from).collect() }
+
+    #[test]
+    fn the_reader_skeleton_waits_from_the_open_of_its_own_message() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut for_ = None;
+        // nothing on its way: no wait
+        assert_eq!(reader_gate(None, &mut for_, false, Some("a".into()), t0), None);
+        // A opened: the wait begins now, not `SHOW_AFTER` ago (no skeleton at once for a message
+        // that follows one on screen: a quick body is never seen as a skeleton)
+        let since = reader_gate(None, &mut for_, true, Some("a".into()), ms(0));
+        assert_eq!(since, Some(ms(0)));
+        // A's body still on its way (or its page laying out): the same wait goes on
+        assert_eq!(reader_gate(since, &mut for_, true, Some("a".into()), ms(100)), Some(ms(0)));
+        // B opened before A came: B waits its own `SHOW_AFTER` from its click
+        let since = reader_gate(since, &mut for_, true, Some("b".into()), ms(120));
+        assert_eq!(since, Some(ms(120)));
+        assert!(ms(200).duration_since(since.unwrap()) < skeleton::SHOW_AFTER, "80 ms into B: no skeleton yet");
+        // B ready: the wait ends, and the next open of B again waits afresh
+        assert_eq!(reader_gate(since, &mut for_, false, Some("b".into()), ms(210)), None);
+        assert_eq!(reader_gate(None, &mut for_, true, Some("b".into()), ms(500)), Some(ms(500)));
+    }
     fn nh(n: usize) -> Vec<Option<String>> { vec![None; n] }
     fn hs(s: &str) -> Vec<Option<String>> { s.split_whitespace().map(|h| Some(h.to_string())).collect() }
 

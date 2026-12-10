@@ -104,30 +104,37 @@ pub fn fetch(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: b
     let acct = c.account_scope();
     let gen = bodycache::generation();
     let cached = bodycache::with(|b| b.get(&acct, id));
-    let m = match cached {
-        Some(m) => m,
-        None => {
-            let mut m = c.email_body(unified::real_id(id))?;
-            if prefetch && inline_bytes(&m) > PREFETCH_INLINE_MAX { return Err("large inline images".into()); }
-            // a winmail.dat costs a download and a parse: decoded when the message is opened
-            if prefetch && crate::tnef::has_tnef(&m) { return Err("winmail.dat".into()); }
-            inline_cid_images(c, &mut m);
-            crate::tnef::expand_message(c, &mut m);
-            // the body is prepared (joined once, sanitised) here, off the UI thread, and cached
-            // with it, so reopening the message skips the sanitisation
-            let prepared = std::sync::Arc::new(crate::prepare_message_body(&m));
-            bodycache::with(|b| {
-                let m = b.put_gen(gen, &acct, id, m);
-                b.put_prepared(&acct, id, prepared);
-                m
-            })
-        }
+    // a body not in the cache: its conversation is asked for at the same time (one round trip
+    // where there were two in a row); a conversation found cached after all is not used
+    let (m, early) = match cached {
+        Some(m) => (m, None),
+        None => std::thread::scope(|s| {
+            let early = want_thread.then(|| s.spawn(|| c.thread_emails(unified::real_id(id))));
+            let body = (|| {
+                let mut m = c.email_body(unified::real_id(id))?;
+                if prefetch && inline_bytes(&m) > PREFETCH_INLINE_MAX { return Err("large inline images".to_string()); }
+                // a winmail.dat costs a download and a parse: decoded when the message is opened
+                if prefetch && crate::tnef::has_tnef(&m) { return Err("winmail.dat".into()); }
+                inline_cid_images(c, &mut m);
+                crate::tnef::expand_message(c, &mut m);
+                // the body is prepared (joined once, sanitised) here, off the UI thread, and cached
+                // with it, so reopening the message skips the sanitisation
+                let prepared = std::sync::Arc::new(crate::prepare_message_body(&m));
+                Ok(bodycache::with(|b| {
+                    let m = b.put_gen(gen, &acct, id, m);
+                    b.put_prepared(&acct, id, prepared);
+                    m
+                }))
+            })();
+            let early = early.and_then(|h| h.join().ok()).and_then(Result::ok);
+            body.map(|m| (m, early))
+        })?,
     };
     if m["keywords"]["$draft"] == true { crate::assistant::draft_origins::warm(); }
     let thread = if want_thread {
         match m["threadId"].as_str().and_then(|t| bodycache::with(|b| b.thread(&acct, t))) {
             Some(t) => Some(t),
-            None => c.thread_emails(unified::real_id(id)).ok().map(|mut list| {
+            None => early.or_else(|| c.thread_emails(unified::real_id(id)).ok()).map(|mut list| {
                 list.sort_by_key(|x| x["receivedAt"].as_str().unwrap_or("").to_string());
                 let tid = m["threadId"].as_str().unwrap_or("").to_string();
                 bodycache::with(|b| b.put_thread_gen(gen, &acct, &tid, list))
@@ -292,7 +299,7 @@ pub fn prefetch(list: &[String], thread: &[ThreadMsg], id: &str, want_thread: bo
 }
 
 /// The ids [`prefetch`] warms (it notes the direction of travel).
-fn prefetch_ids(list: &[String], thread: &[ThreadMsg], id: &str) -> Vec<String> {
+pub(crate) fn prefetch_ids(list: &[String], thread: &[ThreadMsg], id: &str) -> Vec<String> {
     let n = list.len();
     let pos = list.iter().position(|r| r == id);
     let mut ids: Vec<String> = vec![];
@@ -323,6 +330,12 @@ fn prefetch_ids(list: &[String], thread: &[ThreadMsg], id: &str) -> Vec<String> 
 /// opening the top one (the usual first click) needs no round trip either.
 pub fn prefetch_top(list: &[String]) {
     fetch_ahead(list.iter().take(2).cloned().collect(), threading(&settings::snapshot()));
+}
+
+/// The pointer rests on a list row: its message is warmed too, so the click that likely follows
+/// shows it at once.
+pub fn prefetch_one(id: &str) {
+    fetch_ahead(vec![id.to_string()], threading(&settings::snapshot()));
 }
 
 fn fetch_ahead(ids: Vec<String>, want_thread: bool) {
@@ -397,6 +410,73 @@ mod tests {
         let (bare, _) = fetch_for_open(&c, "T1", false).unwrap();
         assert!(bare.get("__rowId").is_none() && bare.get("__jmap").is_none());
         bodycache::with(|b| b.remove(&c.account_scope(), "T1"));
+    }
+
+    #[test]
+    fn the_messages_around_the_open_one_are_chosen_by_the_way_the_user_goes() {
+        let list: Vec<String> = (0..10).map(|i| format!("m{i}")).collect();
+        let ids = |v: Vec<String>| v.join(" ");
+        // the first open: two ahead (down the list) and the one behind
+        assert_eq!(ids(prefetch_ids(&list, &[], "m4")), "m5 m6 m3");
+        // the same message again (opened, then landed): the same choice
+        assert_eq!(ids(prefetch_ids(&list, &[], "m4")), "m5 m6 m3");
+        // one row down: moving, so three ahead and one behind
+        assert_eq!(ids(prefetch_ids(&list, &[], "m5")), "m6 m7 m8 m4");
+        // one row up: the way back, three ahead upwards and the one below
+        assert_eq!(ids(prefetch_ids(&list, &[], "m4")), "m3 m2 m1 m5");
+        // a jump (not one row): two ahead in the jump's direction
+        assert_eq!(ids(prefetch_ids(&list, &[], "m8")), "m9 m7");
+        // at the top going up: nothing past the list's ends
+        assert_eq!(ids(prefetch_ids(&list, &[], "m1")), "m0 m2");
+        // the conversation's neighbours too, never the open message itself
+        let thread = vec![
+            ThreadMsg { id: "t1".into(), ..Default::default() },
+            ThreadMsg { id: "m2".into(), current: true, ..Default::default() },
+            ThreadMsg { id: "t3".into(), ..Default::default() },
+        ];
+        let got = prefetch_ids(&list, &thread, "m2");
+        assert!(got.contains(&"t1".to_string()) && got.contains(&"t3".to_string()), "{got:?}");
+        assert!(!got.contains(&"m2".to_string()));
+        // a message not in the list (a search hit gone): only its conversation
+        assert_eq!(ids(prefetch_ids(&list, &thread, "zz")), "t1 t3");
+    }
+
+    /// A body not in the cache asks for its conversation at the same time: both requests are in
+    /// flight together (one round trip, not two in a row), and both land in the cache.
+    #[test]
+    fn an_open_asks_for_the_body_and_its_conversation_together() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Condvar;
+        let both = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (b, n) = (both.clone(), calls.clone());
+        let c = jmap::Client::fake("https://body-thread-together.test", "A1", &[], move |req| {
+            n.fetch_add(1, Ordering::SeqCst);
+            // each request waits for the other one: in a row, this would never return
+            let (lock, cv) = &*b;
+            let mut k = lock.lock().unwrap();
+            *k += 1;
+            cv.notify_all();
+            let (k, _) = cv.wait_timeout_while(k, Duration::from_secs(3), |k| *k < 2).unwrap();
+            let met = *k >= 2;
+            assert!(met, "the body and the conversation are asked for together");
+            if req.as_array().map_or(0, Vec::len) == 3 {
+                return Ok(vec![json!(["Email/get", {"list": [{"id": "B1", "threadId": "TH"}]}, "a"]),
+                    json!(["Thread/get", {"list": [{"id": "TH", "emailIds": ["B0", "B1"]}]}, "b"]),
+                    json!(["Email/get", {"list": [{"id": "B1", "receivedAt": "2026-01-02T00:00:00Z"}, {"id": "B0", "receivedAt": "2026-01-01T00:00:00Z"}]}, "c"])]);
+            }
+            Ok(vec![json!(["Email/get", {"list": [{"id": "B1", "threadId": "TH", "subject": "s", "textBody": [], "htmlBody": [], "bodyValues": {}}]}, "g"])])
+        });
+        let (m, thread) = fetch(&c, "B1", None, true, false).unwrap();
+        assert_eq!(m["subject"], "s");
+        let thread = thread.expect("the conversation");
+        assert_eq!(thread.iter().map(|t| t["id"].as_str().unwrap()).collect::<Vec<_>>(), ["B0", "B1"], "in date order");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // opened again: both from the cache, no request
+        let (_, again) = fetch(&c, "B1", None, true, false).unwrap();
+        assert_eq!(again.map(|t| t.len()), Some(2));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        bodycache::with(|b| { b.remove(&c.account_scope(), "B1"); b.drop_thread(&c.account_scope(), "TH"); });
     }
 
     #[test]

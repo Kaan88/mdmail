@@ -2078,7 +2078,12 @@ impl Shell {
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
         let me = self.me();
+        // the message on screen goes at the click, its page too: the reader's own ground shows
+        // until the next one is ready (then its skeleton, after `SHOW_AFTER`), never the one before
+        if self.reader.guard.current() != Some(id) { self.page_away(); }
         let seq = self.reader.opening(id, listed.as_ref(), &me);
+        // the messages next to it are warmed now, alongside its own load
+        self.prefetch_bodies(id, &[]);
         self.rx.layout_preview = mode == OpenMode::LayoutPreview;
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
@@ -2446,9 +2451,10 @@ impl Shell {
             // so they follow the window as before
             let live = self.rx.place == Some(crate::ui::webview::Place::Shown) && !self.rx.covered && self.reader.conv.is_none() && self.reader_shown();
             match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
-                Some((html, script, page_bg)) => if let Some(w) = self.web.as_mut() {
-                    self.rx.seq = w.reshow(&html, script, &page_bg);
-                    self.reader.web_waiting = true;
+                Some((html, script, page_bg)) => if self.web.is_some() {
+                    // (the message the page shows stays under it, at its scroll position; not one
+                    // the page showed before this message, which is still on its way)
+                    self.page_show(&html, script, &page_bg, true);
                     // a still parked under a popup was the old theme: the page shows again
                     if !self.rx.covered { self.reader.show_still = false; }
                     hold = live && colours.pal != self.col.pal;
@@ -5353,8 +5359,8 @@ impl App for Shell {
                 if t != self.hover {
                     let old = std::mem::replace(&mut self.hover, t);
                     self.redraw_targets(cx, old, t);
-                    // resting on a folder fetches its list ahead of the click
-                    if matches!(t, Some(Target::TreeRow(_))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
+                    // resting on a folder fetches its list ahead of the click, on a message its body
+                    if matches!(t, Some(Target::TreeRow(_) | Target::ListRow(_) | Target::RowControl(..))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
                 }
                 // the scrollbars widen under the pointer
                 let (lx, ly) = self.last_move;
