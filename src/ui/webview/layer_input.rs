@@ -111,6 +111,195 @@ pub fn cursor_for(system_id: u32) -> Cursor {
     }
 }
 
+/// Where a page's mouse event is: at the event's point, or far outside every page (a press the
+/// window lost: its button-up there completes no click, `Route` M2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At { Here, Away }
+
+/// A point far outside any page, device px from its corner: within the 16 bits a window
+/// message's point has, beyond any screen.
+pub const AWAY: (i32, i32) = (-30_000, -30_000);
+
+/// One pointer event as the pages' router takes it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PtrIn {
+    Move,
+    Press { button: Button, clicks: u32 },
+    Release(Button),
+    Wheel { dx: f32, dy: f32 },
+    /// The pointer left the window (not the window's own leave as it enters a page).
+    Leave,
+    /// The window lost a held press (it lost the keyboard, a system menu took the mouse).
+    PressLost(Button),
+    /// The window lost the keyboard.
+    FocusLost,
+}
+
+/// What the window does for one routed event, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtrOut<P> {
+    /// A mouse event to page `P`: its kind, data, where, and the page's buttons held after it.
+    Send { page: P, kind: MouseKind, data: u32, at: At, held: u32 },
+    /// The window sees the pointer leave (it went into a page, as into a child window).
+    WindowLeave,
+    /// The cursor is the page's.
+    Cursor(P),
+    /// The keyboard goes into the page (a press in it).
+    Focus(P),
+}
+
+/// The pointer among the pages shown as layers: which page is under it, which page a held press
+/// belongs to, and which buttons the window itself holds. Nothing here calls the system.
+///
+/// - A press in a page keeps the pointer there until every button is up (`held`).
+/// - A press the window takes (no page under it, a popup or a dialog open) keeps the pointer
+///   the window's until every one of its buttons is up (`win_buttons`): a scrollbar thumb, a
+///   divider or a text selection dragged over a page goes on, and the page sees nothing (no
+///   move, no wheel, no leave) until the drag ends.
+/// - A held press the window lost ends in the page with a button-up far outside it, so it
+///   completes no click (a link held while the user switched windows is not followed).
+/// - While a popup or a dialog is open, the wheel is the window's (an open menu owns the wheel
+///   anywhere: `ui::popup::Popups::owns`).
+#[derive(Debug)]
+pub struct Route<P> {
+    over: Option<P>,
+    held: Option<P>,
+    buttons: u32,
+    win_buttons: u32,
+}
+
+impl<P> Default for Route<P> {
+    fn default() -> Self { Self { over: None, held: None, buttons: 0, win_buttons: 0 } }
+}
+
+impl<P: Copy + PartialEq> Route<P> {
+    /// The page under the pointer (it got the last move).
+    pub fn over(&self) -> Option<P> { self.over }
+    /// The page a held press started in.
+    pub fn held(&self) -> Option<P> { self.held }
+    /// The page's buttons held.
+    pub fn buttons(&self) -> u32 { self.buttons }
+    /// The window's own buttons held (a drag that started outside the pages).
+    pub fn win_buttons(&self) -> u32 { self.win_buttons }
+
+    /// One event: `at` the page under its point where nothing of the window's lies over it,
+    /// `popup` whether a popup or a dialog is open. True (with what to do) when the event is a
+    /// page's and the window does nothing more with it.
+    pub fn route(&mut self, ev: PtrIn, at: Option<P>, popup: bool) -> (bool, Vec<PtrOut<P>>) {
+        let mut out = Vec::new();
+        let send = |page: P, kind: MouseKind, at: At, held: u32| PtrOut::Send { page, kind, data: x_data(kind), at, held };
+        let taken = match ev {
+            PtrIn::Move => {
+                if let Some(h) = self.held {
+                    out.push(send(h, MouseKind::Move, At::Here, self.buttons));
+                    out.push(PtrOut::Cursor(h));
+                    true
+                } else if self.win_buttons != 0 {
+                    // a drag of the window's: the window's, wherever it goes
+                    false
+                } else {
+                    let was = self.over;
+                    if at != was {
+                        if let Some(o) = was { out.push(send(o, MouseKind::Leave, At::Here, self.buttons)); }
+                        self.over = at;
+                        if was.is_none() && at.is_some() { out.push(PtrOut::WindowLeave); }
+                    }
+                    match at {
+                        Some(a) => {
+                            out.push(send(a, MouseKind::Move, At::Here, self.buttons));
+                            out.push(PtrOut::Cursor(a));
+                            true
+                        }
+                        None => false,
+                    }
+                }
+            }
+            PtrIn::Press { button, clicks } => {
+                let kind = press_kind(button, clicks);
+                let bit = held_bit(btn(button));
+                // a button pressed again was let go of unseen (its release never came): the
+                // window no longer holds it
+                self.win_buttons &= !bit;
+                if let Some(h) = self.held {
+                    self.buttons |= bit;
+                    out.push(send(h, kind, At::Here, self.buttons));
+                    true
+                } else if popup || self.win_buttons != 0 {
+                    // a press while a popup is open is the window's (it closes the popup), and
+                    // so is another button during the window's own drag
+                    self.win_buttons |= bit;
+                    false
+                } else if let Some(a) = at {
+                    self.held = Some(a);
+                    self.buttons |= bit;
+                    out.push(send(a, kind, At::Here, self.buttons));
+                    out.push(PtrOut::Focus(a));
+                    true
+                } else {
+                    self.win_buttons |= bit;
+                    false
+                }
+            }
+            PtrIn::Release(button) => {
+                let bit = held_bit(btn(button));
+                if self.win_buttons & bit != 0 {
+                    self.win_buttons &= !bit;
+                    false
+                } else if let Some(h) = self.held {
+                    self.buttons &= !bit;
+                    out.push(send(h, MouseKind::Up(btn(button)), At::Here, self.buttons));
+                    if self.buttons == 0 { self.held = None; }
+                    true
+                } else {
+                    false
+                }
+            }
+            PtrIn::Wheel { dx, dy } => {
+                let to = match self.held {
+                    Some(h) => Some(h),
+                    None if self.win_buttons != 0 || popup => None,
+                    None => at,
+                };
+                match to {
+                    Some(p) => {
+                        for (kind, data) in wheel_events(dx, dy) {
+                            out.push(PtrOut::Send { page: p, kind, data, at: At::Here, held: self.buttons });
+                        }
+                        true
+                    }
+                    None => false,
+                }
+            }
+            PtrIn::Leave => {
+                if let Some(o) = self.over.take() { out.push(send(o, MouseKind::Leave, At::Here, self.buttons)); }
+                false
+            }
+            PtrIn::PressLost(button) => {
+                let bit = held_bit(btn(button));
+                self.win_buttons &= !bit;
+                if let Some(h) = self.held {
+                    self.buttons &= !bit;
+                    // the gesture is called off: the button-up lands outside the page (no click)
+                    out.push(send(h, MouseKind::Up(btn(button)), At::Away, self.buttons));
+                    if self.buttons == 0 {
+                        self.held = None;
+                        // the page's pointer is gone too: the next move over it enters it again
+                        out.push(send(h, MouseKind::Leave, At::Away, 0));
+                        if self.over == Some(h) { self.over = None; }
+                    }
+                }
+                false
+            }
+            PtrIn::FocusLost => {
+                // the host tells each lost press (`PressLost`); a drag of the window's ends here
+                self.win_buttons = 0;
+                false
+            }
+        };
+        (taken, out)
+    }
+}
+
 /// A colour the shell posted with `ready:` (`#rrggbb`, `rgb(r, g, b)` or `rgba(r, g, b, 1)`):
 /// None for anything else, a translucent colour included (then the colour mdmail chose stands).
 pub fn css_rgb(s: &str) -> Option<[u8; 3]> {
@@ -184,6 +373,149 @@ mod tests {
         assert_eq!(cursor_for(32649), Cursor::Hand);
         assert_eq!(cursor_for(32512), Cursor::Default);
         assert_eq!(cursor_for(0), Cursor::Default);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Pg { Reader, Card }
+
+    fn press(b: Button) -> PtrIn { PtrIn::Press { button: b, clicks: 1 } }
+
+    fn sends(out: &[PtrOut<Pg>]) -> Vec<(Pg, MouseKind, At)> {
+        out.iter().filter_map(|o| match *o { PtrOut::Send { page, kind, at, .. } => Some((page, kind, at)), _ => None }).collect()
+    }
+
+    #[test]
+    fn a_press_in_a_page_keeps_the_pointer_there_until_it_is_up() {
+        let mut r = Route::default();
+        let (t, out) = r.route(PtrIn::Move, Some(Pg::Reader), false);
+        assert!(t);
+        assert_eq!(out, vec![
+            PtrOut::WindowLeave,
+            PtrOut::Send { page: Pg::Reader, kind: MouseKind::Move, data: 0, at: At::Here, held: 0 },
+            PtrOut::Cursor(Pg::Reader),
+        ]);
+        let (t, out) = r.route(press(Button::Left), Some(Pg::Reader), false);
+        assert!(t);
+        assert!(out.contains(&PtrOut::Focus(Pg::Reader)));
+        assert_eq!(r.held(), Some(Pg::Reader));
+        // dragged out of the page (a selection): still the page's
+        let (t, out) = r.route(PtrIn::Move, None, false);
+        assert!(t);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Move, At::Here)]);
+        let (t, out) = r.route(PtrIn::Release(Button::Left), None, false);
+        assert!(t);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Up(Btn::Left), At::Here)]);
+        assert_eq!(r.held(), None);
+    }
+
+    /// M1: a scrollbar thumb, a divider or a text selection dragged from the window over a page.
+    #[test]
+    fn a_drag_of_the_windows_goes_on_over_a_page() {
+        let mut r = Route::default();
+        assert!(!r.route(PtrIn::Move, None, false).0);
+        let (t, out) = r.route(press(Button::Left), None, false);
+        assert!(!t && out.is_empty());
+        assert_eq!(r.win_buttons(), MK_LBUTTON);
+        // over the message: the window's, no leave, no move to the page, `over` untouched
+        for _ in 0..3 {
+            let (t, out) = r.route(PtrIn::Move, Some(Pg::Reader), false);
+            assert!(!t, "the drag stays the window's");
+            assert!(out.is_empty(), "{out:?}");
+            assert_eq!(r.over(), None);
+        }
+        // over a card too, and the wheel during the drag
+        assert!(!r.route(PtrIn::Move, Some(Pg::Card), false).0);
+        assert!(!r.route(PtrIn::Wheel { dx: 0.0, dy: WHEEL_LINE }, Some(Pg::Card), false).0);
+        // a second button during the drag is the window's as well
+        assert!(!r.route(press(Button::Right), Some(Pg::Card), false).0);
+        assert!(!r.route(PtrIn::Release(Button::Right), Some(Pg::Card), false).0);
+        // released over the page: the window's release; the next move enters the page
+        assert!(!r.route(PtrIn::Release(Button::Left), Some(Pg::Card), false).0);
+        assert_eq!(r.win_buttons(), 0);
+        let (t, out) = r.route(PtrIn::Move, Some(Pg::Card), false);
+        assert!(t);
+        assert_eq!(out[0], PtrOut::WindowLeave);
+        assert_eq!(sends(&out), vec![(Pg::Card, MouseKind::Move, At::Here)]);
+    }
+
+    #[test]
+    fn a_window_drag_that_was_over_a_page_leaves_it_alone() {
+        // the pointer over the page, a popup open: the press is the window's (it closes it)
+        let mut r = Route::default();
+        r.route(PtrIn::Move, Some(Pg::Reader), false);
+        assert!(!r.route(press(Button::Left), Some(Pg::Reader), true).0);
+        // the drag goes on over the page and off it: nothing is sent, the page stays `over`
+        let (t, out) = r.route(PtrIn::Move, None, false);
+        assert!(!t && out.is_empty());
+        assert_eq!(r.over(), Some(Pg::Reader));
+        // the drag's end is lost (the window lost the keyboard): the window's buttons go
+        let (t, out) = r.route(PtrIn::PressLost(Button::Left), None, false);
+        assert!(!t && out.is_empty());
+        assert_eq!(r.win_buttons(), 0);
+        // a focus loss clears whatever the window held
+        r.route(press(Button::Left), None, false);
+        r.route(PtrIn::FocusLost, None, false);
+        assert_eq!(r.win_buttons(), 0);
+        // a release that never came: the same button pressed again over the page is the page's
+        r.route(press(Button::Left), None, false);
+        assert_eq!(r.win_buttons(), MK_LBUTTON);
+        assert!(r.route(press(Button::Left), Some(Pg::Reader), false).0, "not stuck with the window");
+        assert_eq!((r.win_buttons(), r.held()), (0, Some(Pg::Reader)));
+    }
+
+    /// M2: a press held on a link while the window loses the keyboard completes no click.
+    #[test]
+    fn a_lost_press_ends_outside_the_page() {
+        let mut r = Route::default();
+        r.route(PtrIn::Move, Some(Pg::Reader), false);
+        r.route(press(Button::Left), Some(Pg::Reader), false);
+        let (t, out) = r.route(PtrIn::PressLost(Button::Left), Some(Pg::Reader), false);
+        assert!(!t);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Up(Btn::Left), At::Away), (Pg::Reader, MouseKind::Leave, At::Away)]);
+        assert!(!sends(&out).iter().any(|s| s.2 == At::Here), "nothing at the link");
+        assert_eq!((r.held(), r.buttons(), r.over()), (None, 0, None));
+        // the next move over the page enters it again
+        let (t, out) = r.route(PtrIn::Move, Some(Pg::Reader), false);
+        assert!(t);
+        assert!(out.contains(&PtrOut::WindowLeave));
+        // two buttons held: each lost one ends away, the page keeps the pointer until the last
+        r.route(press(Button::Left), Some(Pg::Reader), false);
+        r.route(press(Button::Right), Some(Pg::Reader), false);
+        let (_, out) = r.route(PtrIn::PressLost(Button::Left), None, false);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Up(Btn::Left), At::Away)]);
+        assert_eq!(r.held(), Some(Pg::Reader));
+        let (_, out) = r.route(PtrIn::PressLost(Button::Right), None, false);
+        assert_eq!(sends(&out).first(), Some(&(Pg::Reader, MouseKind::Up(Btn::Right), At::Away)));
+        assert_eq!(r.held(), None);
+    }
+
+    /// M5: an open menu owns the wheel anywhere, the page beside it included.
+    #[test]
+    fn the_wheel_beside_an_open_menu_is_the_menus() {
+        let mut r = Route::default();
+        r.route(PtrIn::Move, Some(Pg::Reader), false);
+        assert!(!r.route(PtrIn::Wheel { dx: 0.0, dy: WHEEL_LINE }, Some(Pg::Reader), true).0);
+        let (t, out) = r.route(PtrIn::Wheel { dx: 0.0, dy: WHEEL_LINE }, Some(Pg::Reader), false);
+        assert!(t);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Wheel, At::Here)]);
+        // a press in the page holds it: the wheel goes there whatever is under the pointer
+        r.route(press(Button::Left), Some(Pg::Reader), false);
+        assert!(r.route(PtrIn::Wheel { dx: 0.0, dy: WHEEL_LINE }, None, false).0);
+    }
+
+    #[test]
+    fn leaving_the_window_leaves_the_page() {
+        let mut r = Route::default();
+        r.route(PtrIn::Move, Some(Pg::Card), false);
+        let (t, out) = r.route(PtrIn::Leave, None, false);
+        assert!(!t);
+        assert_eq!(sends(&out), vec![(Pg::Card, MouseKind::Leave, At::Here)]);
+        assert_eq!(r.over(), None);
+        // from one page to another: the first hears it left, the window sees no leave
+        r.route(PtrIn::Move, Some(Pg::Card), false);
+        let (_, out) = r.route(PtrIn::Move, Some(Pg::Reader), false);
+        assert!(!out.contains(&PtrOut::WindowLeave));
+        assert_eq!(sends(&out), vec![(Pg::Card, MouseKind::Leave, At::Here), (Pg::Reader, MouseKind::Move, At::Here)]);
     }
 
     #[test]

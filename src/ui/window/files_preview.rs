@@ -50,6 +50,52 @@ pub(super) struct FilePreview {
 }
 
 impl FilePreview {
+    fn new(login: String, key: String, name: String, sub: String, order: Vec<String>, seq: u64) -> Self {
+        FilePreview {
+            login, key, name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
+            web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
+            fallback_text: None, text_draw_us: 0, shot: None,
+            scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false, hits: vec![], pressed: None,
+        }
+    }
+
+    /// The preview's page was let go of (layers were turned off, `files_forget_layered`): the
+    /// same file starts again in the page made in its place. `pdf`: a PDF's bytes taken back from
+    /// the old page (they went to it when it started, `files_start_web`). True when the file
+    /// can start again (a document keeps its page; a PDF needs its bytes); else the preview says
+    /// it stopped. A capture asked of the old page never comes: it is answered now.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn restart_web(&mut self, pdf: Option<Vec<u8>>) -> bool {
+        if let (Some(Shown::Pdf(bytes)), Some(back)) = (self.shown.as_mut(), pdf) {
+            if bytes.is_empty() { *bytes = back; }
+        }
+        let ready = match &self.shown {
+            Some(Shown::Pdf(bytes)) => !bytes.is_empty(),
+            Some(Shown::Doc { .. }) => true,
+            _ => false,
+        };
+        if let Some((_, _, reply)) = self.shot.take() { let _ = reply.send("error the Files preview was made again before the capture".into()); }
+        self.cover_capture = None;
+        self.covered_still = None;
+        self.navigation_posted = false;
+        // the new page comes over the preview's own frame first (R5)
+        self.shell_presented = false;
+        self.use_web = ready;
+        self.start_web = ready;
+        self.web_error = (!ready).then(|| "The preview stopped. Open the file again.".to_string());
+        ready
+    }
+
+    /// What `files_start_web` hands the page: the document, or the PDF's bytes (moved out:
+    /// the page keeps them until it goes, `MailWeb::take_file_pdf`).
+    fn start_input(&mut self) -> Option<(Option<&str>, Option<Vec<u8>>)> {
+        match self.shown.as_mut() {
+            Some(Shown::Doc { page, .. }) => Some((Some(page.as_str()), None)),
+            Some(Shown::Pdf(bytes)) => Some((None, Some(std::mem::take(bytes)))),
+            _ => None,
+        }
+    }
+
     fn at(&self, x: f32, y: f32) -> Option<Control> {
         self.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
     }
@@ -242,6 +288,69 @@ impl FilePreview {
 mod tests {
     use super::*;
 
+    fn pdf_preview(seq: u64) -> FilePreview {
+        let mut p = FilePreview::new("me".into(), "f1".into(), "a.pdf".into(), String::new(), vec!["f1".into()], seq);
+        p.shown = Some(Shown::Pdf(b"%PDF-1.7 bytes".to_vec()));
+        p.use_web = true;
+        p.start_web = true;
+        p
+    }
+
+    /// M4: a PDF open in the preview when the layers go: its bytes come back from the old page
+    /// and the same file starts again in the new one.
+    #[test]
+    fn a_fallback_with_a_pdf_open_starts_the_same_pdf_again() {
+        let mut p = pdf_preview(7);
+        // it started: the bytes went to the page
+        let (page, pdf) = p.start_input().expect("a PDF starts");
+        assert!(page.is_none());
+        let handed = pdf.expect("the bytes");
+        assert_eq!(handed, b"%PDF-1.7 bytes");
+        p.start_web = false;
+        p.navigation_posted = true;
+        p.shell_presented = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.shot = Some((3, std::path::PathBuf::from("x.png"), tx));
+        // the fallback: the bytes taken back from the page
+        assert!(p.restart_web(Some(handed)));
+        assert!(p.use_web && p.start_web && !p.navigation_posted && !p.shell_presented);
+        assert!(p.web_error.is_none());
+        assert!(matches!(&p.shown, Some(Shown::Pdf(b)) if b == b"%PDF-1.7 bytes"));
+        assert!(rx.try_recv().is_ok_and(|r| r.starts_with("error")), "the capture is answered");
+        // and starts again with the same bytes
+        assert_eq!(p.start_input().and_then(|s| s.1).as_deref(), Some(&b"%PDF-1.7 bytes"[..]));
+    }
+
+    #[test]
+    fn a_fallback_before_the_pdf_started_keeps_its_bytes() {
+        let mut p = pdf_preview(8);
+        // not handed to the page yet: nothing comes back, the bytes are the preview's still
+        assert!(p.restart_web(None));
+        assert!(p.start_web);
+        assert!(matches!(&p.shown, Some(Shown::Pdf(b)) if !b.is_empty()));
+    }
+
+    #[test]
+    fn a_fallback_with_a_document_open_starts_its_page_again() {
+        let mut p = pdf_preview(9);
+        p.shown = Some(Shown::Doc { page: "<p>doc</p>".into(), body: "doc".into(), head: None, cut: false });
+        let _ = p.start_input();
+        p.start_web = false;
+        assert!(p.restart_web(None));
+        assert!(p.start_web);
+        assert_eq!(p.start_input().and_then(|s| s.0.map(str::to_string)).as_deref(), Some("<p>doc</p>"));
+    }
+
+    #[test]
+    fn a_pdf_whose_bytes_are_lost_says_it_stopped() {
+        let mut p = pdf_preview(10);
+        let _ = p.start_input();
+        p.start_web = false;
+        assert!(!p.restart_web(None));
+        assert!(!p.use_web && !p.start_web);
+        assert!(p.web_error.as_deref().is_some_and(|e| e.contains("stopped")));
+    }
+
     #[test]
     fn preview_text_wraps_before_the_scrollbar_track() {
         let mut bmp = mdshared_text::Bitmap::new(400, 240);
@@ -283,12 +392,7 @@ impl Shell {
         self.files.preview_seq = self.files.preview_seq.wrapping_add(1);
         let seq = self.files.preview_seq;
         let sub = model::preview_sub(&name, &mime, size);
-        self.files.preview = Some(FilePreview {
-            login, key: key.into(), name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
-            web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
-            fallback_text: None, text_draw_us: 0, shot: None,
-            scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false, hits: vec![], pressed: None,
-        });
+        self.files.preview = Some(FilePreview::new(login, key.into(), name, sub, order, seq));
         let kind = match kind {
             Ok(kind) => kind,
             Err(e) => { self.files_preview_landed(cx, seq, Shown::Error(e.into())); return; }
@@ -386,11 +490,8 @@ impl Shell {
         if self.files.preview_web_place != Place::Shown || !web.file_visible()
             || (!cx.focused() && !crate::automation::enabled()) { return; }
         preview.start_web = false;
-        let result = match preview.shown.as_mut() {
-            Some(Shown::Doc { page, .. }) => web.show_file(seq, Some(page), None),
-            Some(Shown::Pdf(bytes)) => web.show_file(seq, None, Some(std::mem::take(bytes))),
-            _ => return,
-        };
+        let Some((page, pdf)) = preview.start_input() else { return };
+        let result = web.show_file(seq, page, pdf);
         if let Err(error) = result {
             self.files_web_event(cx, webview::file_tag(seq), WebEvent::FileNavigationFailed(error));
         } else {
@@ -553,17 +654,31 @@ impl Shell {
         if use_web && coming && webview::placement(preview.slot, true, false) == Place::Shown { web.put(cx, p, preview.slot); }
     }
 
-    #[cfg(windows)]
     pub(in crate::ui::window) fn files_web(&self) -> Option<&MailWeb> { self.files.preview_web.as_ref() }
 
-    /// Layers were turned off: a layered preview page goes (a windowed one is made for the next file).
+    /// The file the Files preview shows now (its preview's number), while it is up.
+    pub(in crate::ui::window) fn files_preview_shown_seq(&self) -> Option<u64> {
+        self.files.preview.as_ref().filter(|_| self.view == RailItem::Files).map(|p| p.seq)
+    }
+
+    /// Layers were turned off (a layer failed, a screen reader started): a layered preview page
+    /// goes, and the file it showed starts again in a windowed page made in its place (a PDF's
+    /// bytes are taken back from the old page first).
     #[cfg(windows)]
     pub(in crate::ui::window) fn files_forget_layered(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if !self.files.preview_web.as_ref().is_some_and(MailWeb::layered) { return false; }
+        let seq = self.files.preview.as_ref().filter(|p| p.use_web).map(|p| p.seq);
+        let pdf = seq.and_then(|seq| self.files.preview_web.as_ref().and_then(|web| web.take_file_pdf(seq)));
         self.files_discard_web(cx);
-        if let Some(p) = self.files.preview.as_mut().filter(|p| p.use_web) {
+        let Some(p) = self.files.preview.as_mut().filter(|p| p.use_web) else { return true };
+        if !p.restart_web(pdf) { return true; }
+        let is_pdf = matches!(p.shown, Some(Shown::Pdf(_)));
+        let error = self.files_create_web(cx, is_pdf).err();
+        if let Some(web) = self.files.preview_web.as_ref() { web.set_background(webview::file_stage_bg(is_pdf)); }
+        if let (Some(p), Some(e)) = (self.files.preview.as_mut(), error) {
             p.use_web = false;
-            p.web_error = Some("The preview stopped. Open the file again.".into());
+            p.start_web = false;
+            p.web_error = Some(e);
         }
         true
     }

@@ -262,7 +262,16 @@ pub struct Hooks {
 }
 
 /// A document the Files view serves.
-pub struct Reply { pub status: u16, pub headers: Vec<(String, String)>, pub body: Vec<u8> }
+pub struct Reply { pub status: u16, pub headers: Vec<(String, String)>, pub body: Body }
+
+/// A served document's bytes: the PDF's are the preview's own (shared, not copied).
+pub enum Body { Static(&'static [u8]), Owned(Vec<u8>), Shared(std::sync::Arc<Vec<u8>>) }
+
+impl Body {
+    pub fn as_slice(&self) -> &[u8] {
+        match self { Body::Static(b) => b, Body::Owned(v) => v, Body::Shared(a) => a.as_slice() }
+    }
+}
 
 /// One page as a layer.
 pub struct LayerWeb {
@@ -410,7 +419,8 @@ impl LayerWeb {
                     let mut method = PWSTR::null();
                     request.Method(&mut method)?;
                     let reply = file(&take_pwstr(method), &uri);
-                    let stream = SHCreateMemStream(Some(&reply.body));
+                    // the stream's one copy of the bytes (the reply shares the preview's)
+                    let stream = SHCreateMemStream(Some(reply.body.as_slice()));
                     let headers: String = reply.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
                     let reason = if reply.status == 200 { "OK" } else { "Not Found" };
                     let response = env2.CreateWebResourceResponse(stream.as_ref(), i32::from(reply.status), &HSTRING::from(reason), &HSTRING::from(headers))?;
@@ -600,6 +610,20 @@ impl LayerWeb {
         let _ = unsafe { self.comp.SendMouseInput(kind, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(keys as i32), data, POINT { x: at.0, y: at.1 }) };
     }
 
+    /// Whether the keyboard is in the page: the thread's focus is its keyboard window or a
+    /// window in it. False when its keyboard window was not found (`find_keyboard`).
+    pub fn has_keyboard(&self) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::IsChild;
+        let Some((_, h)) = self.focus.get() else { return false };
+        let kb = HWND(h as *mut _);
+        // SAFETY: queries of this thread's focus and windows.
+        unsafe {
+            let current = GetFocus();
+            !current.is_invalid() && (current == kb || IsChild(kb, current).as_bool())
+        }
+    }
+
     /// The keyboard into the page (`into`), or back to the window.
     pub fn focus(&self, into: bool) {
         // SAFETY: COM and focus calls on this thread's controller and window.
@@ -617,11 +641,15 @@ impl LayerWeb {
 
     /// Takes the page out: its visual, its controller, its layer and its keyboard window.
     pub fn forget(self, cx: &mut Cx<'_, Msg>) {
-        let (layer, focus) = (self.layer, self.focus.get());
-        // closes the controller and lets go of the keyboard window (Drop), then the rest here
+        let layer = self.layer;
+        // the keyboard window is unregistered while it still lives (`Cx::unregister_child`: before
+        // the window is destroyed), then the controller closes (Drop) and the layer goes
+        if let Some((id, h)) = self.focus.take() {
+            cx.unregister_child(id);
+            CLAIMED.with(|c| c.borrow_mut().retain(|x| *x != h));
+        }
         drop(self);
         RETIRED.with(|r| r.borrow_mut().retain(|(l, _)| *l != layer));
-        if let Some((id, _)) = focus { cx.unregister_child(id); }
         cx.remove_layer(layer);
         let _ = cx.commit_layers();
     }

@@ -43,6 +43,7 @@ mod mail_transfer;
 mod copy_account;
 mod textboxes;
 mod thread_web;
+mod page_keys;
 // the message pages as composition layers (Windows)
 #[cfg(windows)]
 mod layers;
@@ -3580,6 +3581,8 @@ impl Shell {
         if !matches!(self.menu, Some(winmenu::WinMenu::Tree(..))) { self.folder_picker_input.cancel(cx); }
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
         self.body_after(cx);
+        // a popup over a page with the keyboard takes it, and gives it back (`window/page_keys.rs`)
+        self.page_keys_after(cx);
         if let Some(composer) = &mut self.composer { composer.sync_formatted_body(); }
         // a view left: its text boxes' drags, menus and timers end
         self.text_view_check(cx);
@@ -3865,6 +3868,12 @@ impl Shell {
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
             "focus-lost" if self.demo => {
                 self.event(cx, Event::Focus(false));
+                "ok".into()
+            }
+            // the host's word that a held left press was lost (the window lost the keyboard
+            // with the button down: `Event::PressLost`)
+            "press-lost" if self.demo => {
+                self.event(cx, Event::PressLost { button: Button::Left });
                 "ok".into()
             }
             // the keyboard's Menu key (`menukey`, or `menukey held` for a repeat of a held key)

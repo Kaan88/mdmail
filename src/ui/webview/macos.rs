@@ -506,6 +506,10 @@ impl MailWeb {
         Ok(n)
     }
 
+    /// Whether the keyboard is in the page: not followed on this system yet, so a popup over
+    /// the page leaves the keyboard where it is (`window/page_keys.rs` acts on Windows).
+    pub fn has_keyboard(&self) -> bool { false }
+
     pub fn focus(&self, into: bool) {
         let _ = if into {
             self.view.focus()

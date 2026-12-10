@@ -621,6 +621,14 @@ mod imp {
             }
         }
 
+        /// The PDF of preview `generation`, taken out (the view then serves nothing): for the
+        /// page made in this one's place (`MailWeb::take_file_pdf`).
+        fn take_pdf(&mut self, generation: u64) -> Option<Vec<u8>> {
+            if self.generation != generation || !matches!(self.surface, FileSurface::Pdf(_)) { return None; }
+            let FileSurface::Pdf(bytes) = std::mem::replace(&mut self.surface, FileSurface::Empty) else { return None };
+            Some(Arc::unwrap_or_clone(bytes))
+        }
+
         fn navigation_started(&mut self, url: &str, id: u64) {
             if url == self.url { self.navigation = Some(id); }
         }
@@ -682,44 +690,86 @@ mod imp {
         file.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn file_response(file: &FileView, request: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
-        use std::borrow::Cow;
-        use wry::http::{Method, Response};
-        // wry rewrites the Windows URL back to the custom scheme before calling the handler.
-        let response = {
-            let file = content(file);
-            let path = file.url.strip_prefix(FILE_ORIGIN).unwrap_or("");
-            (request.method() == Method::GET && !path.is_empty() && request.uri().path() == path)
-                .then(|| file.surface.clone())
-        };
-        if let Some(response) = response {
-            match response {
-                FileSurface::Document => return Response::builder().status(200)
-                    .header("Content-Type", "text/html; charset=utf-8").header("Cache-Control", "no-store")
-                    .body(Cow::Owned(crate::mailview::shell_html().into_bytes())).unwrap(),
-                FileSurface::Pdf(bytes) => return Response::builder().status(200)
-                    .header("Content-Type", "application/pdf").header("Content-Disposition", "inline")
-                    .header("Content-Length", bytes.len()).header("X-Content-Type-Options", "nosniff")
-                    .header("Cache-Control", "no-store")
-                    .header("Content-Security-Policy", "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'")
-                    .body(Cow::Owned(bytes.as_ref().clone())).unwrap(),
-                FileSurface::Clearing(_) | FileSurface::Empty => return Response::builder().status(200)
-                    .header("Content-Type", "text/html; charset=utf-8").header("Cache-Control", "no-store")
-                    .body(Cow::Borrowed(b"<!doctype html><title></title>" as &[u8])).unwrap(),
-                FileSurface::Failed(_) => {}
-            }
-        }
-        Response::builder().status(404).body(Cow::Borrowed(&[] as &[u8])).unwrap()
+    /// L2: a layer's page gets the preview's PDF bytes themselves (no copy on the way to its
+    /// stream); another path, or not a GET, is not found.
+    #[test]
+    fn a_layer_page_is_served_the_pdfs_own_bytes() {
+        let bytes = Arc::new(b"%PDF-1.7 x".to_vec());
+        let url = format!("{FILE_ORIGIN}/preview-4.pdf");
+        let file: FileView = Mutex::new(FileContent { generation: 4, surface: FileSurface::Pdf(bytes.clone()), url: url.clone(), navigation: None });
+        let reply = file_reply(&file, "GET", &url);
+        assert_eq!(reply.status, 200);
+        assert!(matches!(&reply.body, win_layer::Body::Shared(b) if Arc::ptr_eq(b, &bytes)), "shared, not copied");
+        assert_eq!(reply.body.as_slice(), b"%PDF-1.7 x");
+        assert!(reply.headers.iter().any(|(k, v)| k == "Content-Length" && v == "10"));
+        assert_eq!(file_reply(&file, "GET", &format!("{FILE_ORIGIN}/preview-3.pdf")).status, 404);
+        assert_eq!(file_reply(&file, "POST", &url).status, 404);
+        // the windowed view's response: the same document
+        let request = wry::http::Request::builder().method("GET").uri(&url).body(Vec::new()).unwrap();
+        let response = file_response(&file, request);
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.body().as_ref(), b"%PDF-1.7 x");
+        // taken back for a page made again (M4): only this preview's, the same bytes, and the
+        // old page then serves nothing
+        drop((reply, bytes));
+        assert_eq!(content(&file).take_pdf(3), None);
+        assert_eq!(content(&file).take_pdf(4).as_deref(), Some(&b"%PDF-1.7 x"[..]));
+        assert_eq!(content(&file).take_pdf(4), None);
+        assert_eq!(file_reply(&file, "GET", &url).body.as_slice(), b"<!doctype html><title></title>");
     }
 
-    /// [`file_response`] for a layer's page, which asks for `uri` itself (no custom protocol).
+    /// The Files view's answer to a `GET` (`get`) of `path` (the URL's path): the document the
+    /// view was asked to show, as a status, headers and body. The PDF's bytes are shared, not
+    /// copied, until a caller needs its own copy.
+    fn file_answer(file: &FileView, get: bool, path: &str) -> win_layer::Reply {
+        let html = |body: win_layer::Body| win_layer::Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into()), ("Cache-Control".into(), "no-store".into())],
+            body,
+        };
+        let surface = {
+            let file = content(file);
+            let want = file.url.strip_prefix(FILE_ORIGIN).unwrap_or("");
+            (get && !want.is_empty() && path == want).then(|| file.surface.clone())
+        };
+        match surface {
+            Some(FileSurface::Document) => html(win_layer::Body::Owned(crate::mailview::shell_html().into_bytes())),
+            Some(FileSurface::Pdf(bytes)) => win_layer::Reply {
+                status: 200,
+                headers: [
+                    ("Content-Type", "application/pdf".to_string()), ("Content-Disposition", "inline".into()),
+                    ("Content-Length", bytes.len().to_string()), ("X-Content-Type-Options", "nosniff".into()),
+                    ("Cache-Control", "no-store".into()),
+                    ("Content-Security-Policy", "default-src 'none'; script-src 'none'; form-action 'none'; base-uri 'none'".into()),
+                ].into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+                body: win_layer::Body::Shared(bytes),
+            },
+            Some(FileSurface::Clearing(_) | FileSurface::Empty) => html(win_layer::Body::Static(b"<!doctype html><title></title>")),
+            Some(FileSurface::Failed(_)) | None => win_layer::Reply { status: 404, headers: Vec::new(), body: win_layer::Body::Static(&[]) },
+        }
+    }
+
+    fn file_response(file: &FileView, request: wry::http::Request<Vec<u8>>) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+        use std::borrow::Cow;
+        // wry rewrites the Windows URL back to the custom scheme before calling the handler.
+        let reply = file_answer(file, request.method() == wry::http::Method::GET, request.uri().path());
+        let mut response = wry::http::Response::builder().status(reply.status);
+        for (k, v) in &reply.headers { response = response.header(k.as_str(), v.as_str()); }
+        // wry's response owns its body: the PDF is copied here (the windowed view only)
+        let body = match reply.body {
+            win_layer::Body::Static(b) => Cow::Borrowed(b),
+            win_layer::Body::Owned(v) => Cow::Owned(v),
+            win_layer::Body::Shared(bytes) => Cow::Owned(bytes.as_ref().clone()),
+        };
+        response.body(body).unwrap_or_else(|_| wry::http::Response::new(Cow::Borrowed(&[] as &[u8])))
+    }
+
+    /// [`file_answer`] for a layer's page, which asks for `uri` itself (no custom protocol): the
+    /// PDF's bytes go to the page's stream without a copy of their own on the way.
     fn file_reply(file: &FileView, method: &str, uri: &str) -> win_layer::Reply {
-        let request = wry::http::Request::builder().method(method).uri(uri).body(Vec::new());
-        let Ok(request) = request else { return win_layer::Reply { status: 404, headers: Vec::new(), body: Vec::new() } };
-        let response = file_response(file, request);
-        let headers = response.headers().iter()
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())).collect();
-        win_layer::Reply { status: response.status().as_u16(), headers, body: response.body().to_vec() }
+        let path = uri.parse::<wry::http::Uri>().map(|u| u.path().to_string());
+        let Ok(path) = path else { return win_layer::Reply { status: 404, headers: Vec::new(), body: win_layer::Body::Static(&[]) } };
+        file_answer(file, method.eq_ignore_ascii_case("GET"), &path)
     }
 
     /// The view itself: a wry child window, or a composition layer (`win_layer.rs`).
@@ -1156,6 +1206,12 @@ mod imp {
             }
         }
 
+        /// Layers: one mouse event far outside the page (`layer_input::AWAY`): a lost press's
+        /// button-up there completes no click.
+        pub fn page_mouse_away(&self, kind: super::layer_input::MouseKind, keys: u32, data: u32) {
+            if let Engine::Layer(l) = &self.engine { l.mouse(kind, keys, data, super::layer_input::AWAY); }
+        }
+
         /// Layers: the cursor the page asks for.
         pub fn page_cursor(&self) -> Cursor {
             match &self.engine { Engine::Layer(l) => l.cursor(), Engine::Child { .. } => Cursor::Default }
@@ -1213,6 +1269,13 @@ mod imp {
             self.engine.navigate(&url)?;
             if let Some(html) = html { self.show(html, false, crate::mailview::FILE_BG); }
             Ok(())
+        }
+
+        /// The PDF the Files page was given for preview `generation` (`show_file`), taken back
+        /// out of it: the page is about to go (layers turned off) and the same file starts again
+        /// in the page that takes its place. None for another file, a document or nothing.
+        pub fn take_file_pdf(&self, generation: u64) -> Option<Vec<u8>> {
+            content(self.file.as_ref()?).take_pdf(generation)
         }
 
         pub fn clear_file(&mut self, deadline: Instant) -> bool {
@@ -1447,6 +1510,19 @@ mod imp {
             Ok(n)
         }
 
+        /// Whether the keyboard is in the page now (the thread's focus is the page's window or
+        /// one inside it).
+        pub fn has_keyboard(&self) -> bool {
+            match &self.engine {
+                Engine::Child { view, .. } => {
+                    let hwnd = HWND(view.hwnd().0 as _);
+                    // SAFETY: queries of this thread's focus and windows.
+                    unsafe { let current = GetFocus(); !current.is_invalid() && (current == hwnd || IsChild(hwnd, current).as_bool()) }
+                }
+                Engine::Layer(l) => l.has_keyboard(),
+            }
+        }
+
         /// The keyboard into the page (F6, a click), or back to the window.
         pub fn focus(&self, into: bool) {
             match &self.engine {
@@ -1543,6 +1619,7 @@ impl MailWeb {
     pub fn prime(&self, _still: &(u32, u32, Vec<u8>)) {}
     pub fn prime_show(&self, _slot: Rect, _scale: f32, _bmp: &mdshared_text::Bitmap) {}
     pub fn preview(&mut self) -> Result<u64, String> { Err("no HTML view".into()) }
+    pub fn has_keyboard(&self) -> bool { false }
     pub fn focus(&self, _into: bool) {}
     pub fn forget(self, _cx: &mut mdshared_ui::host::Cx<'_, super::Msg>) {}
 }
