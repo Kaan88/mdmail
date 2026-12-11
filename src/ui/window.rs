@@ -287,6 +287,10 @@ pub struct Shell {
     list_bar_at: Option<Rect>,
     /// The folder whose list is loaded.
     open: Option<String>,
+    /// The folder list's top row when the mail page was left (`set_view`, `open_calendar`): a
+    /// different one on return is mail that arrived while the folder was hidden, and the list
+    /// comes back to the top (`mail_page_returned`).
+    left_top: Option<String>,
     view: RailItem,
     /// The view the text boxes were last checked in (`window/textboxes.rs` `text_view_check`).
     text_view: RailItem,
@@ -549,6 +553,7 @@ impl Shell {
             tree_bar_at: None,
             list_bar_at: None,
             open: None,
+            left_top: None,
             view: RailItem::Mail,
             text_view: RailItem::Mail,
             side,
@@ -2927,7 +2932,25 @@ impl Shell {
 
     fn set_view(&mut self, cx: &mut Cx<'_, Msg>, view: RailItem) {
         if view != RailItem::Calendar { self.flush_calendar_task(cx); }
+        // leaving the mail page: what the folder's list showed at its top, so the return knows
+        // mail arrived while it was hidden; coming back, that mail comes back to the top
+        if self.view == RailItem::Mail && view != RailItem::Mail {
+            self.left_top = self.mlist.rows.first().map(|r| r.id.clone());
+        } else if view == RailItem::Mail && self.view != RailItem::Mail && self.mail_page_returned() {
+            cx.request_redraw_all();
+        }
         self.view = view;
+    }
+
+    /// The mail page came back from another page (the rail, a closed Settings): when the
+    /// folder's top row is not the one it showed on leaving, mail arrived while the folder was
+    /// hidden and the list comes back to the top. True when it scrolled.
+    fn mail_page_returned(&mut self) -> bool {
+        let left = self.left_top.take();
+        match (left, self.mlist.rows.first().map(|r| r.id.clone())) {
+            (Some(left), Some(top)) if left != top => { self.mlist.set_scroll(0.0); true }
+            _ => false,
+        }
     }
 
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
@@ -6151,6 +6174,33 @@ mod tests {
         assert_eq!(sh.scrollbars_blocked(), Some(true));
         assert!(!sh.mlist.bar.holding() && !sh.tree_bar.holding(), "the dialog has the pointer now");
         assert!(sh.mlist.bar.pointer_move(ext, thumb.cx(), thumb.cy() + 100.0).offset.is_none(), "a move no longer scrolls");
+    }
+
+    #[test]
+    fn back_to_the_mail_page_scrolls_to_the_top_when_mail_came_while_away() {
+        use super::*;
+        let rows = |first: &str| (0..30).map(|k| crate::mail::Mail {
+            id: if k == 0 { first.into() } else { format!("m{k}") },
+            header: if k == 0 { "Today".into() } else { String::new() },
+            sender: "Ada".into(), ..Default::default()
+        }).collect::<Vec<_>>();
+        let mut sh = Shell::new(true);
+        sh.mlist.set_view(400.0);
+        sh.mlist.replace(rows("old"));
+        sh.mlist.set_scroll(300.0);
+        sh.left_top = Some("old".into());
+        // no new mail while away (the top row is the one it showed): the place stays
+        assert!(!sh.mail_page_returned());
+        assert_eq!(sh.mlist.scroll(), 300.0);
+        assert_eq!(sh.left_top, None, "the return was handled once");
+        // new mail arrived while away (the top row is another message): back to the top, once
+        sh.left_top = Some("old".into());
+        sh.mlist.replace(rows("new"));
+        sh.mlist.set_scroll(300.0);
+        assert!(sh.mail_page_returned());
+        assert_eq!(sh.mlist.scroll(), 0.0);
+        assert_eq!(sh.left_top, None, "the return is consumed");
+        assert!(!sh.mail_page_returned(), "nothing to come back to twice");
     }
 
     #[test]

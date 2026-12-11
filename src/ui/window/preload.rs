@@ -121,7 +121,14 @@ impl Shell {
                 let cached = cacheable.then(|| listcache::with(|l| l.get(&key))).flatten();
                 let shown = cached.is_some();
                 if let Some((page, section)) = cached {
-                    if mail::list_loaded(&c, load.generation, Ok((page, section))).is_some() { mail::note_cached_shown(load.generation); self.list_landed(cx); }
+                    if mail::list_loaded(&c, load.generation, Ok((page, section))).is_some() {
+                        mail::note_cached_shown(load.generation);
+                        self.list_landed(cx);
+                        // the folder came back to its cached page and the refresh behind it:
+                        // the refresh must not carry the list from its top down to the rows it
+                        // showed (`came_back`), so mail that arrived while it was hidden shows
+                        self.mlist.came_back();
+                    }
                 }
                 std::thread::spawn(move || {
                     let res = mail::fetch_list(&c, load.filter.clone(), load.page, &[], load.unread_first, load.collapse);
