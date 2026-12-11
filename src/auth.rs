@@ -443,6 +443,31 @@ pub fn check_lines(t: &Trust) -> Vec<String> {
     v
 }
 
+/// The Authentication rows of the header's "Show details": one per result of the server's —
+/// SPF, DKIM, DMARC, and reverse DNS (iprev) when it reports one — each with its result word
+/// and the domain (or address, or IP) it checked. Without results of the server's to show,
+/// one row saying so.
+pub fn detail_rows(t: &Trust) -> Vec<(String, String)> {
+    if !t.trusted {
+        let v = if t.present { "not assessed by your server" } else { "none reported" };
+        return vec![("Results".into(), v.into())];
+    }
+    let mut v = vec![];
+    for r in &t.results {
+        let (name, extra) = match r.method.as_str() {
+            "spf" if r.prop("smtp.mailfrom").is_some() => ("SPF", r.prop("smtp.mailfrom")),
+            "spf" => ("SPF (HELO)", r.prop("smtp.helo")),
+            "dkim" => ("DKIM", r.prop("header.d")),
+            "dmarc" => ("DMARC", r.prop("header.from")),
+            "iprev" => ("Reverse DNS", r.prop("policy.iprev")),
+            _ => continue,
+        };
+        let word = result_word(&r.result);
+        v.push((name.into(), match extra { Some(e) => format!("{word} \u{00B7} {e}"), None => word }));
+    }
+    v
+}
+
 #[cfg(test)]
 mod check_tests {
     use super::*;
@@ -476,6 +501,25 @@ mod check_tests {
     fn detail_lines() {
         let l = check_lines(&t("mx; spf=softfail smtp.mailfrom=a@x.net; dkim=pass header.d=x.net; dmarc=fail header.from=bank.com"));
         assert_eq!(l, vec!["SPF (MAIL FROM): Soft fail \u{00B7} a@x.net", "DKIM: Pass \u{00B7} x.net", "DMARC: Fail \u{00B7} bank.com"]);
+    }
+
+    #[test]
+    fn the_details_rows_name_each_check_what_it_found_and_what_it_checked() {
+        let rows = detail_rows(&t("mx.test; iprev=pass policy.iprev=192.0.2.1; spf=pass smtp.helo=mx.x.net; spf=softfail smtp.mailfrom=a@x.net; dkim=pass header.d=x.net; dmarc=fail header.from=bank.com"));
+        assert_eq!(rows, vec![
+            ("Reverse DNS".into(), "Pass \u{00B7} 192.0.2.1".into()),
+            ("SPF (HELO)".into(), "Pass \u{00B7} mx.x.net".into()),
+            ("SPF".into(), "Soft fail \u{00B7} a@x.net".into()),
+            ("DKIM".into(), "Pass \u{00B7} x.net".into()),
+            ("DMARC".into(), "Fail \u{00B7} bank.com".into()),
+        ]);
+        // a check without its property still names its result, unknown methods are left out
+        let rows = detail_rows(&t("mx; dkim=permerror; arc=pass"));
+        assert_eq!(rows, vec![("DKIM".into(), "Permanent error".into())]);
+        // without the server's own results there is one row saying so
+        assert_eq!(detail_rows(&Trust { present: true, trusted: false, results: vec![] }),
+            vec![("Results".into(), "not assessed by your server".into())]);
+        assert_eq!(detail_rows(&Trust::default()), vec![("Results".into(), "none reported".into())]);
     }
 }
 

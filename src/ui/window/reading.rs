@@ -873,6 +873,10 @@ impl Shell {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
             head.avatar_sender.id = id.to_owned();
+            // the details' Authentication rows need the server's verdict on its own results
+            if let Some(c) = client.as_deref() {
+                head.details.set_auth(crate::auth::detail_rows(&crate::reader::trust_of(&m, c)));
+            }
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
@@ -2368,8 +2372,8 @@ impl Shell {
             Part::Star => self.reader_tool(cx, Tool::Star),
             // the sender's avatar, name or address: its menu (copy, contacts, write, search)
             Part::Sender => self.sender_menu(cx),
-            // the "to me" line shows or folds the full To/Cc list
-            Part::ToMe => self.reader.toggle_recipients(),
+            // the "to me" line shows or folds the full To/Cc list; "Hide details" folds the same
+            Part::ToMe | Part::Details => self.reader.toggle_recipients(),
             // each card's buttons answer that message; the reply bar answers the newest
             Part::CardReply(i) => self.card_answer(cx, Kind::Reply, i as usize),
             Part::QuickReply => self.quick_reply(cx),

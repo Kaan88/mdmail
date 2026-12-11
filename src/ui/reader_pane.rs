@@ -107,6 +107,25 @@ impl PendingMark {
 
 // ---------------- what is shown ----------------
 
+/// One section of the open header's "Show details": its label and its label-value rows.
+pub type DetailRows = Vec<(String, String)>;
+
+/// The open header's details, grouped as Bulwark's message details are: Routing, Identifiers,
+/// Properties, Authentication, Spam analysis. Authentication needs the server's verdict on its
+/// own Authentication-Results, so [`head_of`] leaves its rows empty and the window fills them
+/// ([`Details::set_auth`]) when the message lands; empty sections draw nothing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Details {
+    pub sections: Vec<(&'static str, DetailRows)>,
+}
+
+impl Details {
+    /// Fills the Authentication rows.
+    pub fn set_auth(&mut self, rows: DetailRows) {
+        if let Some(s) = self.sections.iter_mut().find(|(n, _)| *n == "Authentication") { s.1 = rows; }
+    }
+}
+
 /// The header of the open message.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Head {
@@ -119,7 +138,10 @@ pub struct Head {
     pub subject: String,
     pub flagged: bool,
     pub avatar_sender: crate::avatars::Sender,
-    pub clean_score: Option<String>,
+    /// The spam chip's label ("Clean · -0.30", "Suspicious · 4.20") and verdict; None: no score.
+    pub score_chip: Option<(String, &'static str)>,
+    /// The "Show details" rows the expanded header shows.
+    pub details: Details,
     /// The message's tags as chips: (colour, label).
     pub tags: Vec<(Rgb, String)>,
 }
@@ -144,9 +166,76 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
         subject: m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
         flagged: m["keywords"]["$flagged"].as_bool() == Some(true),
         avatar_sender: crate::mail::avatar_sender(m, false),
-        clean_score: m["headers"].as_array().and_then(|h| crate::spam::clean_badge(h)),
+        score_chip: m["headers"].as_array().and_then(|h| crate::spam::chip(h)),
+        details: details_of(m),
         tags: tag_chips(m),
     }
+}
+
+/// "Ann Example <ann@x.test>, bob@y.test": a JMAP address list as the header carries it.
+fn addr_list(m: &Value, k: &str) -> String {
+    m[k].as_array().map(|a| a.iter().map(|x| {
+        let e = x["email"].as_str().unwrap_or("");
+        match x["name"].as_str().filter(|n| !n.trim().is_empty()) {
+            Some(n) if e.is_empty() => n.to_string(),
+            Some(n) => format!("{n} <{e}>"),
+            None => e.to_string(),
+        }
+    }).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+}
+
+/// A header of the message by name, unfolded (the first one wins).
+fn header_of(m: &Value, name: &str) -> Option<String> {
+    m["headers"].as_array()?.iter()
+        .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .and_then(|h| h["value"].as_str()).map(|v| crate::reader::unfold(v))
+}
+
+/// A message timestamp as the details show it.
+fn stamp(m: &Value, k: &str) -> Option<String> {
+    crate::mail::parse_time(&m[k]).map(|t| crate::settings::long_stamp(&t))
+}
+
+/// The details' rows that come from the message alone (see [`Details`]). The Authentication
+/// section stays empty: whether its results are the server's is judged when the load lands.
+fn details_of(m: &Value) -> Details {
+    let row = |k: &'static str, v: String| (k.to_string(), v);
+    let mut routing: DetailRows = vec![];
+    for (k, v) in [("From", addr_list(m, "from")), ("To", addr_list(m, "to")), ("Cc", addr_list(m, "cc"))] {
+        if !v.is_empty() { routing.push(row(k, v)); }
+    }
+    if let Some(v) = stamp(m, "sentAt") { routing.push(row("Sent", v)); }
+    if let Some(v) = stamp(m, "receivedAt") { routing.push(row("Received", v)); }
+    let mut ids: DetailRows = vec![];
+    if let Some(list) = m["messageId"].as_array().map(|a| a.iter().filter_map(|v| v.as_str())
+        .map(|v| v.trim().trim_start_matches('<').trim_end_matches('>').to_string()).collect::<Vec<_>>()) {
+        if !list.is_empty() { ids.push(row("Message-ID", list.join(", "))); }
+    }
+    if let Some(v) = m["threadId"].as_str().filter(|v| !v.is_empty()) { ids.push(row("Thread", v.to_string())); }
+    let mut props: DetailRows = vec![row("Subject", m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string())];
+    if let Some(n) = m["size"].as_u64() { props.push(row("Size", crate::human_size(n))); }
+    if let Some(t) = header_of(m, "Content-Type").map(|t| t.split(';').next().unwrap_or("").trim().to_string()).filter(|t| !t.is_empty()) {
+        props.push(row("Type", t));
+    }
+    let mut spam: DetailRows = vec![];
+    if let Some(s) = m["headers"].as_array().and_then(|h| crate::spam::analyze(h)) {
+        let name = match s.verdict { "clean" => "Clean", "spam" => "Spam", _ => "Suspicious" };
+        spam.push(row("Verdict", if s.detail.is_empty() { name.into() } else { format!("{name} · {}", s.detail) }));
+        spam.push(row("Reported by", s.header.to_string()));
+        spam.push(row("AI review", s.llm.as_deref().map(|l| format!("Reviewed · {l}")).unwrap_or_else(|| "not reported".into())));
+    }
+    // an empty Authentication stays: the window fills it when the message lands
+    let sections = vec![
+        ("Routing", routing), ("Identifiers", ids), ("Properties", props),
+        ("Authentication", vec![]), ("Spam analysis", spam),
+    ];
+    Details { sections: sections.into_iter().filter(|(n, r)| *n == "Authentication" || !r.is_empty()).collect() }
+}
+
+/// The chip the header shows: any verdict's score always shows; a clean one only with the
+/// "Show spam score on clean mail too" setting.
+pub fn score_chip_shown(head: &Head, show_clean: bool) -> Option<&(String, &'static str)> {
+    head.score_chip.as_ref().filter(|(_, v)| *v != "clean" || show_clean)
 }
 
 /// "A", "A and B", "A, B and C": the sender and the other recipients (never "me"), once each.
@@ -390,6 +479,8 @@ pub enum Part {
     Sender,
     /// The header's "to me" line: shows or folds the full To/Cc recipient list.
     ToMe,
+    /// The details block's "Hide details" link (folds what the to-me line opened).
+    Details,
     /// In a conversation, card `i`'s reply and more buttons, and the quick reply bar.
     CardReply(u16),
     CardMore(u16),
@@ -2091,18 +2182,33 @@ fn sender_header_height(m: &Metrics, head: &Head) -> f32 {
 
 /// The open message's header height with its recipient list expanded: the sender's line, then the
 /// "to" and "cc" wrapped (anywhere) at the full `to_w` (what [`draw_sender_header`] draws then),
-/// under the date's own row when that dropped below the sender (`date_below`), and the clean
-/// score's own row when one shows there.
+/// under the date's own row when that dropped below the sender (`date_below`), the score chip's
+/// own row when one shows there, and the details block with its "Hide details" link.
 fn open_header_height(p: &mut Painter, m: &Metrics, head: &Head, to_w: f32, date_below: bool, show_score: bool) -> f32 {
     let pitch = 18.0 * m.text_scale.max(1.0);
     let mut h = pitch;
     if date_below { h += pitch; }
     if !head.to.is_empty() { h += p.paragraph_height_wrapped(Face::Ui, m.text_small, to_w, &format!("to {}", head.to), Wrap::Anywhere); }
     if !head.cc.is_empty() { h += p.paragraph_height_wrapped(Face::Ui, m.text_small, to_w, &format!("cc {}", head.cc), Wrap::Anywhere); }
-    if let Some(s) = head.clean_score.as_deref().filter(|_| show_score) {
+    if let Some((s, _)) = score_chip_shown(head, show_score) {
         if to_w >= super::senders::clean_width(p, s) + 8.0 { h += pitch; }
     }
+    h += details_height(p, m, &head.details, to_w, pitch);
     h
+}
+
+/// How tall the details block is at `to_w`: a line for each section's label, every row wrapped,
+/// a little air between sections, and the "Hide details" link's row at the end.
+fn details_height(p: &mut Painter, m: &Metrics, d: &Details, to_w: f32, pitch: f32) -> f32 {
+    if d.sections.iter().all(|(_, r)| r.is_empty()) { return 0.0; }
+    let mut h = 6.0;
+    for (_, rows) in &d.sections {
+        if rows.is_empty() { continue; }
+        h += pitch;
+        for (k, v) in rows { h += p.paragraph_height(Face::Ui, m.text_small, to_w, &format!("{k}: {v}")); }
+        h += 4.0;
+    }
+    h + pitch
 }
 
 /// The date's width and whether it drops to a line of its own under the sender (a narrow room),
@@ -2169,12 +2275,13 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     }
     p.text(Face::Ui, m.text_small, date_right - date_w, if date_below { meta_y } else { y }, &head.date, pal.muted, date_w);
     let to_w = if date_below && !open { (date_right - date_w - 8.0 - tx).max(1.0) } else { g.w - tx - g.pad };
-    let score = head.clean_score.as_deref().filter(|_| rd.show_clean_spam);
-    let score_w = score.map_or(0.0, |s| super::senders::clean_width(p, s));
-    let score = score.filter(|_| to_w >= score_w + 8.0);
+    let chip = score_chip_shown(head, rd.show_clean_spam);
+    let chip_w = chip.map_or(0.0, |(s, _)| super::senders::clean_width(p, s));
+    let chip = chip.filter(|_| to_w >= chip_w + 8.0);
     if open {
         // the full list: the "to" and the "cc" wrapped one under the other (open_header_height
-        // sized the header for exactly this), the score badge on a row of its own under them
+        // sized the header for exactly this), then the score chip on a row of its own, then the
+        // details block (Bulwark's message details) with its "Hide details" link
         // (under the date's row when that dropped below the sender)
         let mut yy = meta_y - pitch / 2.0 + if date_below { pitch } else { 0.0 };
         if !head.to.is_empty() {
@@ -2187,15 +2294,35 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
             rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, yy, to_w, h))));
             yy += h;
         }
-        if let Some(score) = score {
-            super::senders::clean_badge(p, cols, tx, yy + pitch / 2.0, score_w, score, hc);
+        if let Some((label, verdict)) = chip {
+            let sev = super::senders::score_severity(verdict);
+            super::senders::score_badge(p, cols, tx, yy + pitch / 2.0, chip_w, label, sev, hc);
+            yy += pitch;
+        }
+        if head.details.sections.iter().any(|(_, r)| !r.is_empty()) {
+            yy += 6.0;
+            for (name, rows) in &head.details.sections {
+                if rows.is_empty() { continue; }
+                p.text(Face::Semibold, m.text_small, tx, yy, name, pal.text, to_w);
+                yy += pitch;
+                for (k, v) in rows {
+                    let h = p.paragraph(Face::Ui, m.text_small, tx, yy, to_w, &format!("{k}: {v}"), pal.muted);
+                    yy += h;
+                }
+                yy += 4.0;
+            }
+            let lw = p.measure(Face::Ui, m.text_small, "Hide details");
+            let hot = rd.hover_part == Some(Part::Details);
+            p.text(Face::Ui, m.text_small, tx, yy, "Hide details", if hot { pal.accent } else { pal.muted }, lw + 2.0);
+            rd.geo.parts.push((Part::Details, to_screen(Rect::new(tx - 4.0, yy - 2.0, lw + 8.0, 18.0))));
         }
     } else {
-        let text_w = if score.is_some() { (to_w - score_w - 8.0).max(1.0) } else { to_w };
+        let text_w = if chip.is_some() { (to_w - chip_w - 8.0).max(1.0) } else { to_w };
         let drawn = if head.to.is_empty() { 0.0 }
             else { p.text(Face::Ui, m.text_small, tx, meta_y, &format!("to {}", head.to), pal.muted, text_w).min(text_w) };
-        if let Some(score) = score {
-            super::senders::clean_badge(p, cols, tx + drawn + 8.0, meta_y, score_w, score, hc);
+        if let Some((label, verdict)) = chip {
+            let sev = super::senders::score_severity(verdict);
+            super::senders::score_badge(p, cols, tx + drawn + 8.0, meta_y, chip_w, label, sev, hc);
         }
         // the "to me" line (and the cc line with it) shows the full list on a click
         if card.is_none() && !head.to.is_empty() {
@@ -2687,6 +2814,76 @@ mod tests {
         // nothing open: no header, no state to read
         reader.clear(0);
         assert!(!reader.recipients_open());
+    }
+
+    /// The details' sections come from the message alone; the Authentication rows are the
+    /// server's to give (the window fills them when the load lands).
+    #[test]
+    fn the_details_come_from_the_message() {
+        let m = json!({
+            "from": [{"name": "Ann", "email": "ann@x.test"}],
+            "to": [{"email": "bob@y.test"}, {"name": "Me", "email": "me@x.test"}],
+            "cc": [{"name": "Cy", "email": "cy@y.test"}],
+            "sentAt": "2026-12-10T09:00:00Z", "receivedAt": "2026-12-10T09:00:05Z",
+            "threadId": "T1", "messageId": ["<abc@x.test>"], "size": 1234,
+            "subject": "Lunch",
+            "headers": [
+                {"name": "Content-Type", "value": "multipart/alternative; boundary=x"},
+                {"name": "X-Spam-Status", "value": "No, score=-0.3 required=5.0"},
+            ],
+        });
+        let head = head_of(&m, &["me@x.test".to_string()]);
+        assert_eq!(head.score_chip, Some(("Clean · -0.30".into(), "clean")));
+        let want = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>();
+        let section = |name: &str| head.details.sections.iter().find(|(n, _)| *n == name).map(|(_, r)| r.clone()).unwrap_or_default();
+        assert_eq!(head.details.sections.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            ["Routing", "Identifiers", "Properties", "Authentication", "Spam analysis"]);
+        let routing = section("Routing");
+        assert_eq!(routing[0], ("From".into(), "Ann <ann@x.test>".into()));
+        assert_eq!(routing[1], ("To".into(), "bob@y.test, Me <me@x.test>".into()));
+        assert_eq!(routing[2], ("Cc".into(), "Cy <cy@y.test>".into()));
+        assert_eq!(routing[3].0, "Sent");
+        assert!(!routing[3].1.is_empty(), "the Date header's time is in the local form");
+        assert_eq!(routing[4].0, "Received");
+        assert_eq!(section("Identifiers"), want(&[("Message-ID", "abc@x.test"), ("Thread", "T1")]));
+        assert_eq!(section("Properties"), want(&[("Subject", "Lunch"), ("Size", "1 KB"), ("Type", "multipart/alternative")]));
+        assert!(section("Authentication").is_empty());
+        let mut d = head.details.clone();
+        d.set_auth(vec![("SPF".into(), "Pass · x.test".into()), ("DMARC".into(), "Pass · x.test".into())]);
+        assert_eq!(d.sections.iter().find(|(n, _)| *n == "Authentication").unwrap().1,
+            want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test")]));
+        assert_eq!(section("Spam analysis"), want(&[
+            ("Verdict", "Clean · Score -0.30 / 5.00 threshold"),
+            ("Reported by", "X-Spam-Status"),
+            ("AI review", "not reported"),
+        ]));
+    }
+
+    /// No spam headers, no chip and no Spam analysis; an AI review is reported when a header
+    /// carries one.
+    #[test]
+    fn the_spam_rows_need_spam_headers_and_tell_an_ai_review() {
+        let m = json!({"from": [{"email": "a@x.test"}], "subject": "", "threadId": "T",
+            "headers": [{"name": "X-Spam-LLM", "value": "SPAM (0.9)"}, {"name": "X-Spam-Flag", "value": "YES"}]});
+        let head = head_of(&m, &[]);
+        assert_eq!(head.score_chip, None, "a verdict without a score has no chip");
+        let section = |name: &str| head.details.sections.iter().find(|(n, _)| *n == name).map(|(_, r)| r.clone()).unwrap_or_default();
+        let spam = section("Spam analysis");
+        assert_eq!(spam[0], ("Verdict".into(), "Spam · AI: SPAM (0.9)".into()), "the LLM's word rides with the verdict");
+        assert_eq!(spam[1], ("Reported by".into(), "X-Spam-Flag".into()));
+        assert_eq!(spam[2], ("AI review".into(), "Reviewed · SPAM (0.9)".into()));
+        let m = json!({"from": [{"email": "a@x.test"}], "subject": "s"});
+        assert!(head_of(&m, &[]).details.sections.iter().all(|(n, _)| *n != "Spam analysis"));
+    }
+
+    #[test]
+    fn the_chip_shows_a_score_always_and_a_clean_one_only_with_the_setting() {
+        let head = |v: &'static str| Head { score_chip: Some((format!("{v} · 1.00"), v)), ..Default::default() };
+        assert_eq!(score_chip_shown(&head("clean"), false), None);
+        assert!(score_chip_shown(&head("clean"), true).is_some());
+        assert!(score_chip_shown(&head("spam"), false).is_some());
+        assert!(score_chip_shown(&head("suspicious"), false).is_some());
+        assert_eq!(score_chip_shown(&Head::default(), true), None);
     }
     use serde_json::json;
 
