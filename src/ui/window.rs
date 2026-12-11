@@ -5931,7 +5931,7 @@ impl App for Shell {
         // the dialogs, menus and popups (none shows while one is open)
         let tip = self.draw_tip(p, w, h);
         let toast_height = if preview { self.preview_toast_height() } else { 0.0 };
-        self.draw_files_overlays(p, &f, toast_height);
+        self.draw_files_overlays(cx, p, &f, toast_height);
         // the Files preview's page (layers, Windows): over its own overlay, under the rest
         #[cfg(windows)]
         self.put_files_layer(cx, p);

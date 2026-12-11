@@ -1201,10 +1201,14 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    pub(super) fn draw_files_overlays(&mut self, p: &mut Painter, f: &Frame, toast_height: f32) {
+    pub(super) fn draw_files_overlays(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame, toast_height: f32) {
         if self.view == RailItem::Files && !self.signed_out() {
             self.draw_upload_question(p, f);
             self.draw_files_preview(p, f, toast_height);
+            // the rendered Markdown page measures the rest of its document between frames:
+            // another one while the renderer still has estimates (its scrollbar corrects as
+            // they go exact)
+            if self.files.preview.as_ref().is_some_and(|preview| preview.refining()) { cx.request_redraw_all(); }
             self.draw_files_status(p, f);
         }
     }
