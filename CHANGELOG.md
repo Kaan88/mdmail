@@ -8,6 +8,7 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 ## Unreleased
 
 - Windows: HTML messages, conversation pages and file previews are now drawn inside the window instead of in a separate child window. Menus, tooltips, dialogs and notifications appear over the live message, which keeps running underneath, with no frozen picture or flicker when they open or close. While a screen reader is running, messages use the previous view so their text stays reachable.
+- Windows: resizing the window keeps an HTML message in step with it (no strip of background at its edge while it grows), and a message's own mouse pointers now show.
 
 ## 0.10.0 — 2026-12-09
 

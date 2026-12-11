@@ -125,19 +125,6 @@ pub(super) struct WebCover {
 impl WebCover {
     pub(super) fn is_empty(&self) -> bool { !self.scrim && self.rects.is_empty() }
 
-    #[cfg(windows)]
-    /// Whether the point lies under what was drawn over the pages (layers: not a page's point).
-    pub(super) fn covers_point(&self, x: f32, y: f32) -> bool {
-        self.scrim || self.rects.iter().any(|r| r.contains(x, y))
-    }
-
-    #[cfg(windows)]
-    /// The cover with more drawn over the pages (toasts, the tooltip, the dock).
-    pub(super) fn with(mut self, more: impl IntoIterator<Item = Rect>) -> WebCover {
-        self.rects.extend(more.into_iter().filter(|r| r.w > 0.0 && r.h > 0.0));
-        self
-    }
-
     pub(super) fn covers(&self, slot: Rect) -> bool {
         slot.w > 0.0 && slot.h > 0.0 && (self.scrim || self.rects.iter().any(|&r| meets(r, slot)))
     }
@@ -231,10 +218,7 @@ pub struct Rx {
     pub code: Option<crate::ui::code_dialog::CodeDialog>,
     /// The conversation's card pages and what its cards wait for (`window/thread_web.rs`).
     pub cards: super::thread_web::Pool,
-    /// Layers (Windows): what the last frame drew over the pages (a point under it is the
-    /// window's, not a page's), and where the pointer is among the pages (`window/layers.rs`).
-    #[cfg(windows)]
-    pub(super) layer_cover: WebCover,
+    /// Layers (Windows): where the pointer is among the pages (`window/layers.rs`).
     #[cfg(windows)]
     pub(super) page_ptr: super::layers::PagePointer,
 }

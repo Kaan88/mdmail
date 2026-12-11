@@ -1217,12 +1217,17 @@ mod imp {
             match &self.engine { Engine::Layer(l) => l.cursor(), Engine::Child { .. } => Cursor::Default }
         }
 
-        /// Layers: the host made its layers again (`Event::LayersRebuilt`): the page takes the new target.
-        /// Layers: the frame was presented (a new size of the page goes now).
-        pub fn presented(&self) {
-            if let Engine::Layer(l) = &self.engine { l.presented(); }
+        /// Layers: the page's own cursor's handle (`HCURSOR`), when the toolkit has no name for it.
+        pub fn page_raw_cursor(&self) -> Option<isize> {
+            match &self.engine { Engine::Layer(l) => l.raw_cursor(), Engine::Child { .. } => None }
         }
 
+        /// Layers: the page's layer.
+        pub fn layer_id(&self) -> Option<mdshared_ui::host::LayerId> {
+            match &self.engine { Engine::Layer(l) => Some(l.layer()), Engine::Child { .. } => None }
+        }
+
+        /// Layers: the host made its layers again (`Event::LayersRebuilt`): the page takes the new target.
         pub fn reattach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
             match &self.engine { Engine::Layer(l) => l.reattach(cx), Engine::Child { .. } => Ok(()) }
         }
