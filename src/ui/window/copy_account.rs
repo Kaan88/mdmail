@@ -35,11 +35,19 @@ impl Shell {
         for (login, c) in &clients {
             let place = copymsg::Place { login: login.clone(), account: c.account.clone() };
             if c.session["accounts"][&place.account]["isReadOnly"] == true { continue; }
-            targets.push((place, copy_label(login)));
+            let sidebar = self.accounts.iter().find(|a| a.login.key == *login).map(|a| a.name.as_str());
+            let named = c.session["accounts"][&place.account]["name"].as_str().unwrap_or("");
+            targets.push((place, copy_label(login, [sidebar.unwrap_or(""), &c.username, named]), crate::identities::url_hostname(&c.base)));
         }
+        let labels: Vec<String> = targets.iter().map(|t| t.1.clone()).collect();
+        // the same name on two servers: say which server
+        for t in &mut targets {
+            if labels.iter().filter(|l| **l == t.1).count() > 1 && !t.2.is_empty() { t.1 = format!("{} ({})", t.1, t.2); }
+        }
+        let mut targets: Vec<_> = targets.into_iter().map(|(place, label, _)| (place, label)).collect();
         // the messages' own account first (its folders take a copy as a second folder)
         let own = |place: &copymsg::Place| items.iter().any(|(_, source)| source.login == place.login && source.account == place.account);
-        targets.sort_by(|a, b| own(&b.0).cmp(&own(&a.0)).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.account.cmp(&b.0.account)));
+        targets.sort_by(|a, b| own(&b.0).cmp(&own(&a.0)).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.login.cmp(&b.0.login)).then_with(|| a.0.account.cmp(&b.0.account)));
         targets
     }
 
@@ -206,11 +214,11 @@ impl Shell {
     }
 }
 
-/// The Copy to submenu names an account as the sidebar does: the stored address of its login
-/// (the switcher's label), the login itself when nothing is stored for it.
-fn copy_label(login: &str) -> String {
-    let label = crate::oauth::login_label(login);
-    if label.trim().is_empty() { login.to_owned() } else { label }
+/// The Copy to submenu names an account as the sidebar does: its sidebar name, else the client's
+/// own user name, else the session's account name, else the login id. In memory only, so the menu
+/// never waits on the login store or the keychain.
+fn copy_label(login: &str, candidates: [&str; 3]) -> String {
+    candidates.into_iter().map(str::trim).find(|c| !c.is_empty()).unwrap_or(login).to_owned()
 }
 
 #[cfg(test)]
@@ -218,9 +226,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_login_without_a_stored_address_says_its_login() {
-        // no row in the test run's login store: the login itself stands in
-        assert_eq!(copy_label("user@example.com"), "user@example.com");
-        assert_eq!(copy_label(""), "");
+    fn a_guid_login_is_named_by_the_sidebar_then_the_fallbacks() {
+        let guid = "3f2b8c1e-0000-4000-8000-123456789abc";
+        assert_eq!(copy_label(guid, ["me@example.com", "other", "Session"]), "me@example.com");
+        assert_eq!(copy_label(guid, ["", "user@host", "Session"]), "user@host");
+        assert_eq!(copy_label(guid, [" ", "", "Session name"]), "Session name");
+        assert_eq!(copy_label(guid, ["", " ", ""]), guid);
     }
 }
