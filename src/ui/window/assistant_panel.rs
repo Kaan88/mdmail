@@ -674,6 +674,7 @@ impl tools::Host for UiHost {
         }
         let args = args.clone();
         self.on_window(move |sh, cx| {
+            if let Some(why) = sh.ai_compose_refusal() { return Err(why.into()); }
             sh.assistant_compose(cx, &args)?;
             sh.ai_hide(cx);
             Ok(())
@@ -865,6 +866,13 @@ impl Shell {
 
     pub(super) fn refresh_assistant_rail(&mut self) {
         self.assistant_configured = Self::read_assistant_configured(self.demo);
+        // the panel kept under Settings follows what Settings just saved: hidden or without a
+        // connection it closes, otherwise its provider reads the new settings
+        if !self.demo && self.ai.open {
+            let settings = config::Settings::load();
+            if settings.hidden || !self.assistant_configured { self.ai.reset(); }
+            else { self.ai.configure(settings); }
+        }
     }
 
     pub(super) fn assistant_rail_on(&self) -> bool {
@@ -904,6 +912,19 @@ impl Shell {
 
     pub(super) fn ai_available_view(&self) -> bool {
         self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
+    }
+
+    /// Another page (Settings, Calendar, Contacts, Files, Admin) only takes the panel out of
+    /// sight: its chat, draft and any running request stay, and Mail shows it again. The
+    /// composer or signing out really closes it.
+    pub(super) fn ai_page_keeps_panel(&self) -> bool {
+        self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out()
+    }
+
+    /// The draft opens the composer and takes the keyboard: only from Mail, never from behind
+    /// another page the panel is kept under.
+    pub(super) fn ai_compose_refusal(&self) -> Option<&'static str> {
+        (!self.ai_available_view()).then_some("Return to Mail to open the draft.")
     }
 
     pub(super) fn ai_open_intent(&self) -> bool {
@@ -1127,7 +1148,10 @@ impl Shell {
     fn ai_send_text(&mut self, cx: &mut Cx<'_, Msg>, label: String, text: String) {
         if self.ai.run.is_some() || self.switching || self.signing_out { return; }
         if !self.demo { self.ai.configure(config::Settings::load()); }
-        let Some(provider) = self.ai.provider() else { return; };
+        let Some(provider) = self.ai.provider() else {
+            self.ai.event(AnswerEvent::Error("No assistant connection is set up. Add one in Settings.".into()));
+            return self.ai_redraw(cx);
+        };
         let settings = self.ai.settings.clone();
         let sources = self.ai_sources();
         if !self.demo && sources.is_empty() { return; }

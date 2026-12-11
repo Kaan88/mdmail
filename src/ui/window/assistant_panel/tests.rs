@@ -1109,6 +1109,60 @@ fn reader_drawer_uses_rail_visibility_in_mail_even_without_a_message() {
 }
 
 #[test]
+fn a_page_change_keeps_the_panel_with_its_chat_run_and_draft() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.ai.open = true;
+    shell.ai.prompt.set_text("draft typed before the detour");
+    shell.ai.event(AnswerEvent::Text("an answer to keep".into()));
+    shell.ai.run = Some(Run::new(None, None));
+
+    // another page only takes the panel out of sight: nothing is dropped or cancelled
+    shell.view = RailItem::Calendar;
+    assert!(shell.ai_page_keeps_panel());
+    assert!(shell.ai.open);
+    assert_eq!(shell.ai.log.rows.iter().filter(|entry| matches!(entry.row, Row::Answer { .. })).count(), 1);
+    assert!(shell.ai.run.as_ref().is_some_and(|run| !run.cancel.is_cancelled()));
+    assert_eq!(shell.ai.prompt.text(), "draft typed before the detour");
+
+    // back on Mail the panel is shown again, chat intact
+    shell.view = RailItem::Mail;
+    assert!(shell.ai_open_intent());
+
+    // the composer or signing out still closes it
+    shell.view = RailItem::Calendar;
+    shell.ov.adding = true;
+    assert!(!shell.ai_page_keeps_panel());
+}
+
+#[test]
+fn the_draft_tool_is_refused_while_another_page_covers_the_panel() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.ai.open = true;
+    assert_eq!(shell.ai_compose_refusal(), None);
+    shell.view = RailItem::Settings;
+    assert!(shell.ai_page_keeps_panel());
+    assert_eq!(shell.ai_compose_refusal(), Some("Return to Mail to open the draft."));
+    shell.view = RailItem::Mail;
+    assert_eq!(shell.ai_compose_refusal(), None);
+}
+
+#[test]
+fn an_unconfigured_assistant_is_closed_for_good_by_a_settings_refresh() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.demo = false;
+    shell.ai.open = true;
+    shell.ai.event(AnswerEvent::Text("old chat".into()));
+    shell.refresh_assistant_rail();
+    if !shell.assistant_configured {
+        assert!(!shell.ai.open);
+        assert!(shell.ai.log.rows.is_empty());
+    }
+}
+
+#[test]
 fn width_hiding_preserves_the_run_and_all_approval_replies() {
     let mut panel = Panel::default();
     panel.open = true;

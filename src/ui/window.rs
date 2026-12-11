@@ -3630,11 +3630,11 @@ impl Shell {
         self.monitor_card_link_checks(monitor);
         self.drain_launches(cx);
         if self.ai.open && !self.ai_available_view() {
-            if self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out() {
-                self.ai_suspend(cx);
-            } else {
-                self.ai_hide(cx);
-            }
+            // another page in front of the panel (Settings, Calendar, Contacts, Files, Admin)
+            // keeps its chat, draft and any running request: Mail shows it again. The run stops
+            // driving the view, and the composer or signing out really closes it.
+            if self.ai_page_keeps_panel() { self.ai.supersede_navigation(); }
+            else { self.ai_hide(cx); }
         }
         self.ai_sync_width(cx);
         self.dismiss_stale_mail_palette(cx);

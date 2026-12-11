@@ -162,10 +162,7 @@ impl Shell {
     }
 
     pub(super) fn open_settings_at(&mut self, cx: &mut Cx<'_, Msg>, tab: Option<&str>) {
-        // A later chat uses the settings the user is about to edit, even if a
-        // navigation tool hid the dialog with a conversation still in memory.
-        self.ai.reset();
-        self.ai.open = false;
+        // the panel's chat survives the visit: a send re-reads the settings anyway (`ai_send`)
         if let Session::Live { client, .. } = &self.session {
             if let Some(id) = &client.login {
                 let login = id.key.clone();
