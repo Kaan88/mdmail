@@ -86,6 +86,9 @@ planned, or delete it:
 - **Spam score not shown.** `src/spam.rs` reads the spam headers and gives a verdict but the reader
   doesn't show it. Integrate it into the details (Bulwark: chip "Spam Score 1.3 · ham", and the
   Spam analysis block), and show whether Stalwart's AI (LLM) spam analysis reviewed the message.
+- **Copy to lists other accounts by GUID.** The message context menu's Copy to submenu names each
+  account by its internal login id (`copy_account.rs` `copy_targets` pushes `login.clone()` as the
+  label) instead of the account's name or address. Show the name/email the sidebar uses.
 
 ## Archived and deferred
 
