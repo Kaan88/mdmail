@@ -69,7 +69,9 @@ Release 0.11 review (branch `fix/release-0.11-review`):
   button-up far outside it (`layer_input::AWAY`): a link held while switching windows is not
   followed. The rest of a double click whose first press closed a popup is dropped (no lone
   double click selects a word in the page). While a popup or a dialog is open the wheel is the window's (a move beside an open
-  menu still reaches the page, as the window's own content still follows it there: S2).
+  menu still reaches the page, as the window's own content still follows it there: S2), even
+  with a press held in a page; that press, released while the popup is open, ends outside the
+  page as a lost one does (no click under the popup).
 - A popup, a menu, the palette or a dialog that opens while a page has the keyboard takes the
   keyboard back to the window, and gives it back when they are gone if the same page still shows
   and the window's focus is where it was (`window/page_keys.rs`). Windows only; never in the

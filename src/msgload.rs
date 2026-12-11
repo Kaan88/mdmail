@@ -7,7 +7,7 @@
 //! - `header_of` works out what the reader's header shows for a loaded message.
 use crate::*;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -26,6 +26,23 @@ static REFUSED: Mutex<Option<(u64, HashSet<(String, String)>)>> = Mutex::new(Non
 
 /// A prefetch skips (and does not cache) a message whose inline images add up to more.
 const PREFETCH_INLINE_MAX: u64 = 4_000_000;
+
+/// One message for the prefetch worker: the row's id, its client, its key, its conversation
+/// (from the list), and the body cache's generation when it was asked for.
+struct Job { rid: String, c: Arc<jmap::Client>, key: (String, String), tid: Option<String>, want_thread: bool, gen: u64 }
+
+/// A prefetch worker and its queue, newest first, at most `PREFETCH_QUEUED_MAX`: stepping quickly
+/// through the list asks the server for one message at a time, the ones near the row reached
+/// first. The app has one ([`PREFETCHER`]); a test makes its own, with its own fetch.
+struct Prefetcher {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: std::sync::Condvar,
+    worker: std::sync::Once,
+    fetch: fn(&Job),
+}
+
+static PREFETCHER: Prefetcher = Prefetcher::new(prefetch_fetch);
+const PREFETCH_QUEUED_MAX: usize = 8;
 
 /// The reader's settings, read afresh by each stage that needs them: when a message is opened
 /// (what shapes the fetch: threading, the read delay), when its body arrives (the page), and
@@ -106,6 +123,14 @@ fn start(key: &(String, String)) -> bool {
 
 fn done(key: &(String, String)) {
     if let Some(p) = PREFETCHING.lock().unwrap().as_mut() { p.remove(key); }
+}
+
+/// Marks `key` done when dropped: a fetch that panics leaves no prefetch "under way" for an
+/// open to wait on.
+struct Done<'a>(&'a (String, String));
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) { done(self.0); }
 }
 
 /// An open takes a still-queued prefetch of its message off the queue (it fetches it itself).
@@ -407,20 +432,68 @@ fn fetch_ahead(ids: Vec<String>, want_thread: bool) {
         let Some(c) = client_for(&st, &rid) else { continue };
         if bodycache::with(|b| b.contains(&c.account_scope(), &rid)) { continue; }
         let key = prefetch_key(&c, &rid);
-        if refused(&key, bodycache::generation()) || !queue(&key) { continue; }
+        let gen = bodycache::generation();
+        // one already under way is not asked for again; one still queued moves to the front
+        if refused(&key, gen) || prefetching(&key) { continue; }
+        queue(&key);
         let tid = list_thread(&rid);
-        jobs.push((rid, c, key, tid));
+        jobs.push(Job { rid, c, key, tid, want_thread, gen });
     }
-    if jobs.is_empty() { return; }
-    std::thread::spawn(move || {
-        for (rid, c, key, tid) in jobs {
-            // an open took it off the queue: it fetches the message itself
-            if !start(&key) { continue; }
-            let shared = mail::shared_account(&rid);
-            let _ = fetch_in(&c, &rid, shared.as_ref(), want_thread, true, tid.as_deref());
-            done(&key);
+    PREFETCHER.enqueue(jobs);
+}
+
+impl Prefetcher {
+    const fn new(fetch: fn(&Job)) -> Self {
+        Self { jobs: Mutex::new(VecDeque::new()), ready: std::sync::Condvar::new(), worker: std::sync::Once::new(), fetch }
+    }
+
+    /// Puts `jobs` at the front of the queue, in their order (the first is the most wanted), and
+    /// starts the worker the first time. What falls off the queue's end is taken off
+    /// `PREFETCHING`, so it can be asked for again.
+    fn enqueue(&'static self, jobs: Vec<Job>) {
+        if jobs.is_empty() { return; }
+        self.worker.call_once(|| {
+            let _ = std::thread::Builder::new().name("mdmail-prefetch".into()).spawn(move || self.work());
+        });
+        let mut q = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for job in jobs.into_iter().rev() {
+            q.retain(|j| j.key != job.key);
+            q.push_front(job);
         }
-    });
+        while q.len() > PREFETCH_QUEUED_MAX {
+            if let Some(j) = q.pop_back() { unqueue(&j.key); }
+        }
+        drop(q);
+        self.ready.notify_one();
+    }
+
+    /// The worker: the queue's messages one at a time, for as long as the app runs.
+    fn work(&self) {
+        loop {
+            let job = {
+                let mut q = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(j) = q.pop_front() { break j; }
+                    q = self.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            // an open took it off the queue: it fetches the message itself
+            if !start(&job.key) { continue; }
+            // a fetch that panics ends that prefetch only (`Done` marks it done), not the worker
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _done = Done(&job.key);
+                (self.fetch)(&job);
+            }));
+        }
+    }
+}
+
+/// The app's prefetch: none for a job asked for before a sign-out (another account's message
+/// is not cached).
+fn prefetch_fetch(job: &Job) {
+    if job.gen != bodycache::generation() { return; }
+    let shared = mail::shared_account(&job.rid);
+    let _ = fetch_in(&job.c, &job.rid, shared.as_ref(), job.want_thread, true, job.tid.as_deref());
 }
 
 thread_local! {
@@ -566,6 +639,83 @@ mod tests {
         assert!(t0.elapsed() >= Duration::from_millis(100));
         fin.join().unwrap();
         bodycache::with(|b| b.remove(&c.account_scope(), "Q3"));
+    }
+
+    fn job(c: &Arc<jmap::Client>, rid: &str) -> Job {
+        let key = prefetch_key(c, rid);
+        queue(&key);
+        Job { rid: rid.into(), c: c.clone(), key, tid: None, want_thread: false, gen: bodycache::generation() }
+    }
+
+    /// A client no request reaches (the tests' prefetchers fetch nothing).
+    fn quiet(base: &str) -> Arc<jmap::Client> { Arc::new(jmap::Client::fake(base, "A1", &[], |_| Err("no request".into()))) }
+
+    /// A prefetcher of a test's own (its own queue and worker), with `fetch`.
+    fn prefetcher(fetch: fn(&Job)) -> &'static Prefetcher { Box::leak(Box::new(Prefetcher::new(fetch))) }
+
+    fn wait_until(what: impl Fn() -> bool) -> bool {
+        let t0 = Instant::now();
+        while !what() {
+            if t0.elapsed() > Duration::from_secs(20) { return false; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Stepping quickly through the list: one prefetch at a time, however many batches are
+    /// asked for, and the queue stays short; what fell off it can be asked for again.
+    #[test]
+    fn prefetches_run_one_at_a_time_from_a_bounded_queue() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        static FETCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn fetch(job: &Job) {
+            let at = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+            MOST.fetch_max(at, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(15));
+            NOW.fetch_sub(1, Ordering::SeqCst);
+            FETCHED.lock().unwrap().push(job.rid.clone());
+        }
+        let p = prefetcher(fetch);
+        let c = quiet("https://one-worker.test");
+        let ids: Vec<String> = (0..60).map(|i| format!("W{i}")).collect();
+        for batch in ids.chunks(3) {
+            p.enqueue(batch.iter().map(|id| job(&c, id)).collect());
+            assert!(p.jobs.lock().unwrap().len() <= PREFETCH_QUEUED_MAX);
+        }
+        let keys: Vec<_> = ids.iter().map(|id| prefetch_key(&c, id)).collect();
+        let free = |k: &(String, String)| PREFETCHING.lock().unwrap().as_ref().is_none_or(|p| !p.contains_key(k));
+        assert!(wait_until(|| keys.iter().all(free)), "every prefetch done or dropped");
+        assert_eq!(MOST.load(Ordering::SeqCst), 1, "never two prefetches at once");
+        let got = FETCHED.lock().unwrap().clone();
+        assert!(got.len() >= PREFETCH_QUEUED_MAX && got.len() < ids.len(), "the newest were fetched, the oldest dropped: {got:?}");
+        // the newest batch was fetched; one dropped from the queue can be asked for again
+        assert!(got.iter().any(|id| id == "W59"), "{got:?}");
+        let dropped = ids.iter().find(|id| !got.contains(id)).expect("one was dropped");
+        assert!(queue(&prefetch_key(&c, dropped)));
+        done(&prefetch_key(&c, dropped));
+    }
+
+    /// A prefetch whose fetch panics leaves no prefetch "under way" (an open would wait 5 s for
+    /// it), and the worker goes on with the next.
+    #[test]
+    fn a_panicking_prefetch_is_not_left_under_way() {
+        static FETCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn fetch(job: &Job) {
+            if job.rid == "P1" { panic!("a fetch that panics"); }
+            FETCHED.lock().unwrap().push(job.rid.clone());
+        }
+        let p = prefetcher(fetch);
+        let c = quiet("https://panicking-prefetch.test");
+        let key = prefetch_key(&c, "P1");
+        p.enqueue(vec![job(&c, "P1")]);
+        let free = |k: &(String, String)| PREFETCHING.lock().unwrap().as_ref().is_none_or(|p| !p.contains_key(k));
+        assert!(wait_until(|| free(&key)), "the panicked prefetch is not under way");
+        assert!(!prefetching(&key));
+        p.enqueue(vec![job(&c, "P2")]);
+        assert!(wait_until(|| FETCHED.lock().unwrap().iter().any(|id| id == "P2")), "the worker goes on");
+        assert!(wait_until(|| free(&prefetch_key(&c, "P2"))));
     }
 
     /// A message a prefetch refused (here a winmail.dat) is not asked for again by the next

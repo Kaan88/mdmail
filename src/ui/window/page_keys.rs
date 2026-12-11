@@ -97,6 +97,18 @@ impl Shell {
         }
     }
 
+    /// Whether the page is in the window's view now (shown, or parked under the popup that is
+    /// going: the windowed fallback parks a page under a popup, so its place is not asked).
+    fn key_page_here(&self, page: &KeyPage) -> bool {
+        let mail = self.view == RailItem::Mail && self.reader_shown();
+        match page {
+            KeyPage::Reader => mail && self.reader.html && self.reader.web_slot().is_some(),
+            KeyPage::Card(id) => mail && self.card_is_here(id),
+            KeyPage::Spare(_) => false,
+            KeyPage::Files => true,
+        }
+    }
+
     /// The page with the keyboard now, if any.
     fn page_with_keyboard(&self) -> Option<KeyPage> {
         if self.web.as_ref().is_some_and(MailWeb::has_keyboard) { return Some(KeyPage::Reader); }
@@ -119,7 +131,7 @@ impl Shell {
         let holder = self.page_with_keyboard().map(|page| Holder { show: self.key_page_show(&page), page, focus: before });
         let (focused, now) = (cx.focused(), self.focus.focused());
         let mut guard = std::mem::take(&mut self.rx.page_keys);
-        let step = guard.step(over, holder, |k| focused && now == k.focus && k.show.is_some() && self.key_page_show(&k.page) == k.show);
+        let step = guard.step(over, holder, |k| focused && now == k.focus && k.show.is_some() && self.key_page_show(&k.page) == k.show && self.key_page_here(&k.page));
         self.rx.page_keys = guard;
         match step {
             KeyStep::TakeBack(k) => if let Some(w) = self.key_page_web(&k.page) { w.focus(false); self.rx.web_focus = false; },
@@ -161,6 +173,19 @@ mod tests {
         assert_eq!(g.step(false, None, |_| false), KeyStep::Nothing);
         assert!(!g.waiting(), "forgotten");
         assert_eq!(g.step(false, None, |_| true), KeyStep::Nothing);
+    }
+
+    /// The keyboard goes back only into a page in the window's view: not the reader's or a
+    /// card's once another view (or nothing open) shows there, never a spare card page.
+    #[test]
+    fn the_keyboard_goes_back_only_into_a_page_in_view() {
+        let mut sh = Shell::new(true);
+        sh.view = RailItem::Calendar;
+        assert!(!sh.key_page_here(&KeyPage::Reader));
+        assert!(!sh.key_page_here(&KeyPage::Card("c1".into())));
+        sh.view = RailItem::Mail;
+        assert!(!sh.key_page_here(&KeyPage::Reader), "nothing open: no page slot");
+        assert!(!sh.key_page_here(&KeyPage::Spare(3)));
     }
 
     #[test]

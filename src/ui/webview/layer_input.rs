@@ -163,11 +163,13 @@ pub enum PtrOut<P> {
 ///   divider or a text selection dragged over a page goes on, and the page sees nothing (no
 ///   move, no wheel, no leave) until the drag ends.
 /// - A held press the window lost ends in the page with a button-up far outside it, so it
-///   completes no click (a link held while the user switched windows is not followed).
+///   completes no click (a link held while the user switched windows is not followed). So does
+///   a held press released while a popup or a dialog is open (it opened over the press).
 /// - The rest of a double click whose first press was the window's (it closed a popup over
 ///   the page) is dropped, release and all: no lone double click selects a word in the page.
-/// - While a popup or a dialog is open, the wheel is the window's (an open menu owns the wheel
-///   anywhere: `ui::popup::Popups::owns`).
+/// - While a popup or a dialog is open, the wheel is the window's, a held press in a page or not
+///   (an open menu owns the wheel anywhere: `ui::popup::Popups::owns`). Moves of a held press
+///   still reach its page (a selection dragged on goes on under a popup that opened meanwhile).
 #[derive(Debug)]
 pub struct Route<P> {
     over: Option<P>,
@@ -273,9 +275,15 @@ impl<P: Copy + PartialEq> Route<P> {
                     self.win_buttons &= !bit;
                     false
                 } else if let Some(h) = self.held {
-                    self.buttons &= !bit;
-                    out.push(send(h, MouseKind::Up(btn(button)), At::Here, self.buttons));
-                    if self.buttons == 0 { self.held = None; }
+                    if popup {
+                        // a popup opened over the held press: called off, as a lost one (no
+                        // click in the page under the popup)
+                        self.call_off(h, button, &mut out);
+                    } else {
+                        self.buttons &= !bit;
+                        out.push(send(h, MouseKind::Up(btn(button)), At::Here, self.buttons));
+                        if self.buttons == 0 { self.held = None; }
+                    }
                     true
                 } else {
                     false
@@ -283,8 +291,9 @@ impl<P: Copy + PartialEq> Route<P> {
             }
             PtrIn::Wheel { dx, dy } => {
                 let to = match self.held {
+                    _ if popup => None,
                     Some(h) => Some(h),
-                    None if self.win_buttons != 0 || popup => None,
+                    None if self.win_buttons != 0 => None,
                     None => at,
                 };
                 match to {
@@ -305,17 +314,7 @@ impl<P: Copy + PartialEq> Route<P> {
                 let bit = held_bit(btn(button));
                 self.win_buttons &= !bit;
                 self.dropped &= !bit;
-                if let Some(h) = self.held {
-                    self.buttons &= !bit;
-                    // the gesture is called off: the button-up lands outside the page (no click)
-                    out.push(send(h, MouseKind::Up(btn(button)), At::Away, self.buttons));
-                    if self.buttons == 0 {
-                        self.held = None;
-                        // the page's pointer is gone too: the next move over it enters it again
-                        out.push(send(h, MouseKind::Leave, At::Away, 0));
-                        if self.over == Some(h) { self.over = None; }
-                    }
-                }
+                if let Some(h) = self.held { self.call_off(h, button, &mut out); }
                 false
             }
             PtrIn::FocusLost => {
@@ -326,6 +325,19 @@ impl<P: Copy + PartialEq> Route<P> {
             }
         };
         (taken, out)
+    }
+
+    /// A held press of page `h` is called off: the button-up lands outside the page (no click).
+    fn call_off(&mut self, h: P, button: Button, out: &mut Vec<PtrOut<P>>) {
+        let kind = MouseKind::Up(btn(button));
+        self.buttons &= !held_bit(btn(button));
+        out.push(PtrOut::Send { page: h, kind, data: x_data(kind), at: At::Away, held: self.buttons });
+        if self.buttons == 0 {
+            self.held = None;
+            // the page's pointer is gone too: the next move over it enters it again
+            out.push(PtrOut::Send { page: h, kind: MouseKind::Leave, data: 0, at: At::Away, held: 0 });
+            if self.over == Some(h) { self.over = None; }
+        }
     }
 }
 
@@ -560,6 +572,30 @@ mod tests {
         // a press in the page holds it: the wheel goes there whatever is under the pointer
         r.route(press(Button::Left), Some(Pg::Reader), false);
         assert!(r.route(PtrIn::Wheel { dx: 0.0, dy: WHEEL_LINE }, None, false).0);
+    }
+
+    /// A popup that opens while a press in a page is held: the wheel is the popup's, and the
+    /// release completes no click in the page under it.
+    #[test]
+    fn a_popup_over_a_held_press_takes_the_wheel_and_calls_the_press_off() {
+        let mut r = Route::default();
+        r.route(PtrIn::Move, Some(Pg::Reader), false);
+        r.route(press(Button::Left), Some(Pg::Reader), false);
+        // the popup opens: the wheel is the window's, a move still the page's
+        let (t, out) = r.route(PtrIn::Wheel { dx: 0.0, dy: WHEEL_LINE }, Some(Pg::Reader), true);
+        assert!(!t && out.is_empty(), "{out:?}");
+        let (t, out) = r.route(PtrIn::Move, None, true);
+        assert!(t);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Move, At::Here)]);
+        // the release: away from the page, nothing at the link
+        let (t, out) = r.route(PtrIn::Release(Button::Left), Some(Pg::Reader), true);
+        assert!(t);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Up(Btn::Left), At::Away), (Pg::Reader, MouseKind::Leave, At::Away)]);
+        assert_eq!((r.held(), r.buttons(), r.over()), (None, 0, None));
+        // the popup gone, a whole click in the page is one again
+        r.route(press(Button::Left), Some(Pg::Reader), false);
+        let (_, out) = r.route(PtrIn::Release(Button::Left), Some(Pg::Reader), false);
+        assert_eq!(sends(&out), vec![(Pg::Reader, MouseKind::Up(Btn::Left), At::Here)]);
     }
 
     #[test]

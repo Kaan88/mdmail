@@ -69,6 +69,9 @@ pub enum Timer {
     /// `calendar_page::Page::peek_fire`).
     CalPeek,
     CalImportResult,
+    /// A page held out of view while it lays out another message has reached its limit
+    /// (`window/reading.rs` `PAGE_HOLD_MAX`): the window is drawn again and the page shows.
+    PageHold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +91,7 @@ fn sign_in_ignores_a_domain_prefix_typed_during_the_pause() {
 }
 
 impl Timer {
-    pub const ALL: [Timer; 26] = [Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 27] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -120,6 +123,7 @@ impl Timer {
             Timer::Tip => "mdmail.tip",
             Timer::CalPeek => "mdmail.cal-peek",
             Timer::CalImportResult => "mdmail.cal-import-result",
+            Timer::PageHold => "mdmail.page-hold",
         }
     }
 
@@ -158,6 +162,8 @@ impl Timer {
             // the caller names the delay (the setting); this is its default
             Timer::CalPeek => Duration::from_millis(500),
             Timer::CalImportResult => crate::ui::cal_dialogs::IMPORT_RESULT_GRACE,
+            // the caller names the moment (the hold's start and `PAGE_HOLD_MAX`)
+            Timer::PageHold => Duration::from_millis(2500),
         }
     }
 
@@ -166,7 +172,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Updates => Policy::Repeat,
-            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult => Policy::Once,
+            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold => Policy::Once,
         }
     }
 }

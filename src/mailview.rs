@@ -282,7 +282,7 @@ at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}c
 keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
 // the same message shown again (images allowed, new colours, a conversation's fill): the frame on
 // screen comes back under the new one, which fades in over it (`away` took it from view)
-away:function(bg){away(bg)},
+away:function(bg){if(nxt){nxt.remove();nxt=null}away(bg)},
 over:function(){if(!cur)return;cur.style.visibility='visible';document.documentElement.style.background=cur._bg;codeBuild()},
 // the frame on screen (its show number is `_s`): the body menu's script reads it
 cur:function(){return cur},
@@ -805,7 +805,8 @@ pub(crate) mod tests {
         assert!(js.contains("function away(bg){codeClear();tipHide();if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}"));
         assert!(js.contains("keep:function(){if(nxt)nxt._keep=1;window.__bb.over()}"));
         assert!(js.contains("over:function(){if(!cur)return;cur.style.visibility='visible';document.documentElement.style.background=cur._bg;codeBuild()}"));
-        assert!(js.contains("away:function(bg){away(bg)}"));
+        // another message opening: a page still laying out goes too (its late `ready` reveals nothing)
+        assert!(js.contains("away:function(bg){if(nxt){nxt.remove();nxt=null}away(bg)}"));
         assert!(js.contains("watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})}"), "revealed once drawn");
     }
 
@@ -849,6 +850,20 @@ setTimeout(function(){{{script}}},300)}})();
     pub(crate) const EACH: &str = r#"var fr=document.querySelector('iframe'),pres=fr.contentDocument.querySelectorAll('pre'),out=[];
 for(var i=0;i<pres.length;i++){try{pres[i].scrollIntoView({block:'start'})}catch(e){}out.push(__bb.codes()[i])}
 console.log('RESULT'+JSON.stringify({codes:out,posted:window.__posted.filter(function(m){return m.indexOf('code:')===0})}).replace(/[\u007f-\uffff]/g,function(c){return '\\u'+('000'+c.charCodeAt(0).toString(16)).slice(-4)})+'END')"#;
+
+    /// Another message opening while a page still lays out (`away`): that page goes, so its late
+    /// `ready` (answered with `reveal`) shows nothing of it over the next message's ground.
+    /// `cargo test -- --ignored a_late_ready_after_away_reveals_nothing`
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn a_late_ready_after_away_reveals_nothing() {
+        let script = format!("__bb.show(2,'<p>A</p>','#ffffff',{},[]);__bb.away('#000000');setTimeout(function(){{__bb.reveal(2,false);\
+            var fs=document.querySelectorAll('iframe'),vis=0;for(var i=0;i<fs.length;i++)if(fs[i].style.visibility!=='hidden')vis++;\
+            console.log('RESULT'+JSON.stringify({{shown:vis,bg:document.documentElement.style.background}})+'END')}},300)", serde_json::Value::from(super::sandbox(false)));
+        let v = edge_run("<p>first</p>", &script);
+        assert_eq!(v["shown"], 0, "{v}");
+        assert_eq!(v["bg"], "rgb(0, 0, 0)", "{v}");
+    }
 
     /// The Copy code button in a real browser (headless Microsoft Edge, as WebView2): a message's
     /// CSS that tries to stretch the button over the page leaves it a small box on its block, a

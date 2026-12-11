@@ -616,6 +616,9 @@ pub struct Reader {
     /// The body's skeleton phase while it shows (`window/motion.rs`: a load shows one only once
     /// it has run a moment); None draws nothing for a body on its way.
     pub skeleton: Option<f32>,
+    /// What the body's slot is filled with while its page is held out of view (layers,
+    /// `Shell::reader_ground`); None: the reader's page colour.
+    pub web_ground: Option<Rgb>,
 }
 
 impl Default for Reader {
@@ -679,6 +682,7 @@ impl Reader {
             web_waiting: false,
             web_fresh: false,
             skeleton: None,
+            web_ground: None,
         }
     }
 
@@ -1381,6 +1385,15 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
 /// A card's fill (the mockups' `--card-fill`: the field on light, the bar on dark).
 pub fn card_fill(pal: &mdshared_ui::theme::Palette) -> Rgb { if pal.dark { pal.bar } else { pal.field } }
 
+/// The palette a body's skeleton is drawn with: over a held page's own ground (`web_ground`,
+/// light mail in a dark app) the light or the dark one by that ground's lightness, else the app's.
+fn skeleton_pal(pal: &mdshared_ui::theme::Palette, ground: Option<Rgb>) -> mdshared_ui::theme::Palette {
+    match ground {
+        Some(g) => Colours::new(0.2126 * f32::from(g[0]) + 0.7152 * f32::from(g[1]) + 0.0722 * f32::from(g[2]) < 128.0).pal,
+        None => *pal,
+    }
+}
+
 /// Where the quoted history of a received text message starts, as a byte offset: a reply's
 /// "On ... wrote:" line (or the first "> " line), Outlook's "-----Original Message-----" and its
 /// "From: ... Sent: ..." block. None: there is none, or nothing comes before it (a message that
@@ -1869,9 +1882,9 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         let body_r = rd.geo.body;
         match &rd.shown {
             Shown::Ready if web => {
-                p.fill(body_r, if conv { card_fill(&pal) } else { pal.page });
+                p.fill(body_r, if conv { card_fill(&pal) } else { rd.web_ground.unwrap_or(pal.page) });
                 if rd.web_waiting && !rd.show_still {
-                    if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_r.y + 2.0, body_w, line, phase); }
+                    if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &skeleton_pal(&pal, rd.web_ground.filter(|_| !conv)), body_x, body_r.y + 2.0, body_w, line, phase); }
                 }
                 if web_live {
                     let sr = to_screen(body_r);
@@ -1898,7 +1911,11 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 }
             }
             Shown::Loading => {
-                if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_y + 2.0, body_w, line, phase); }
+                // (the slot of the page held while the next body is on its way, down the view)
+                if let (Some(g), false) = (rd.web_ground, conv) {
+                    p.fill(Rect::new(body_r.x - WEB_MARGIN, body_r.y, body_r.w + WEB_MARGIN, (oy + view.h - body_r.y).max(body_r.h)), g);
+                }
+                if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &skeleton_pal(&pal, rd.web_ground.filter(|_| !conv)), body_x, body_y + 2.0, body_w, line, phase); }
             }
             Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }
             _ => {}
@@ -2429,6 +2446,17 @@ fn settle_scroll(rd: &mut Reader, view_h: f32, content_h: f32) {
 
 #[cfg(test)]
 mod tests {
+    /// The skeleton over a held page's ground has that ground's palette: dark bars on light mail
+    /// in a dark app would not show as a skeleton.
+    #[test]
+    fn a_skeleton_over_a_held_page_takes_the_grounds_palette() {
+        use super::*;
+        let (light, dark) = (Colours::new(false).pal, Colours::new(true).pal);
+        assert_eq!(skeleton_pal(&dark, Some([0xff, 0xff, 0xff])), light);
+        assert_eq!(skeleton_pal(&light, Some([0x22, 0x22, 0x22])), dark);
+        assert_eq!(skeleton_pal(&dark, None), dark, "no held page: the app's");
+    }
+
     /// A still is never stretched: a slot resized under a popup keeps the picture's own size.
     #[test]
     fn a_still_keeps_its_shape_when_the_slot_changes() {

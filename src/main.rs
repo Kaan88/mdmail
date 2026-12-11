@@ -626,10 +626,44 @@ fn html_sets_background(h: &str) -> bool {
     found
 }
 
-/// A rule's selector for the page itself: body, html, :root, or everything.
+/// A rule's selector for the page itself: one selector of its list is made of the elements
+/// body, html, :root or everything (`*`) only, each alone or with classes, ids, attributes or
+/// pseudo-classes on that same element (`body.x`, `html[lang]`), joined by combinators or not
+/// (`html body`, `:root > body`). Any other element, a class alone or a pseudo-element makes it
+/// another box's rule (`body .x`, `td.body`, `body::before`). One of the list is enough:
+/// `body, .wrap` is the page's too.
 fn page_selector(selector: &str) -> bool {
-    let word = |w: &str| selector.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == ':')).any(|x| x == w);
-    word("body") || word("html") || word(":root") || selector.trim() == "*"
+    // one compound: the element's name ends after it (`bodyx` is another element)
+    let page = |c: &str| ["body", "html", ":root", "*"].into_iter().find_map(|e| c.strip_prefix(e))
+        .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_'));
+    selector.split(',').any(|s| {
+        // the compounds, cut at the combinators outside brackets and parentheses (a comment
+        // is a space)
+        let b = s.as_bytes();
+        let (mut depth, mut start, mut any, mut i) = (0i32, 0, false, 0);
+        while i <= b.len() {
+            let c = b.get(i).copied();
+            let past = if c == Some(b'/') { css_skip(s, i) } else { i };
+            match c {
+                Some(b'[' | b'(') => depth += 1,
+                Some(b']' | b')') => depth -= 1,
+                _ => {}
+            }
+            let top = depth <= 0;
+            if top && b[i..].starts_with(b"::") { return false; }
+            if past > i || c.is_none_or(|c| top && (c.is_ascii_whitespace() || matches!(c, b'>' | b'+' | b'~'))) {
+                if i > start {
+                    if !page(&s[start..i]) { return false; }
+                    any = true;
+                }
+                start = past.max(i + 1);
+                i = start;
+                continue;
+            }
+            i += 1;
+        }
+        any
+    })
 }
 
 /// A white colour value (`white`, `#fff`, `#fefefe`, `rgb(255,255,255)`; every channel >= 0xF5,
@@ -755,43 +789,93 @@ fn css_scan<'a>(l: &'a str, mut seen: impl FnMut(Css<'a>) -> bool) {
     }
 }
 
+/// Past a CSS comment or quoted string (`\` escapes) that starts at `i`, or `i` itself when none
+/// does. One not closed runs to the end of `css`; a string also ends at a line break, as CSS has
+/// it. Always an ASCII byte's offset or the end, so a char boundary.
+fn css_skip(css: &str, i: usize) -> usize {
+    let b = css.as_bytes();
+    match b.get(i) {
+        Some(b'/') if b.get(i + 1) == Some(&b'*') => css[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2),
+        Some(&q @ (b'"' | b'\'')) => {
+            let mut k = i + 1;
+            while k < b.len() {
+                match b[k] {
+                    b'\\' => k += 2,
+                    b'\n' | b'\r' | b'\x0c' => return k,
+                    c if c == q => return k + 1,
+                    _ => k += 1,
+                }
+            }
+            b.len()
+        }
+        _ => i,
+    }
+}
+
 /// The rules of a stylesheet: each block's declarations with the selector before its `{` (an
-/// `@media` block's rules each with their own). True when `seen` answered true.
+/// `@media` block's rules each with their own). Braces in comments and strings are none (one
+/// pass, `css_skip`). True when `seen` answered true.
 fn css_rules<'a>(css: &'a str, seen: &mut impl FnMut(Css<'a>) -> bool) -> bool {
-    // the open rule: whether its selector is the page's own (None: no rule open)
-    let (mut start, mut rule) = (0, None);
-    for (i, c) in css.bytes().enumerate() {
-        match c {
-            b'{' => { rule = Some(page_selector(&css[start..i])); start = i + 1; }
+    // the open rule: whether its selector is the page's own (None: no rule open); `blank`: only
+    // white space since `start`, so a comment or a `<!--` / `-->` there is no part of a selector
+    let b = css.as_bytes();
+    let (mut start, mut rule, mut blank, mut i) = (0, None, true, 0);
+    while i < b.len() {
+        let next = css_skip(css, i);
+        if next > i {
+            if blank && b[i] == b'/' { start = next; } else { blank = false; }
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'{' => { rule = Some(page_selector(&css[start..i])); start = i + 1; blank = true; }
+            // a statement outside a rule (`@import …;`, `@charset …;`, a stray `;`) ends there
+            b';' if rule.is_none() => { start = i + 1; blank = true; }
             b'}' => {
                 if let Some(page_rule) = rule.take() {
                     if css_declarations(&css[start..i], |prop, value| seen(Css::Decl { tag: None, page_rule, prop, value })) { return true; }
                 }
                 start = i + 1;
+                blank = true;
             }
-            _ => {}
+            _ if blank && (b[i..].starts_with(b"<!--") || b[i..].starts_with(b"-->")) => {
+                i += if b[i] == b'<' { 4 } else { 3 };
+                start = i;
+                continue;
+            }
+            c => if !c.is_ascii_whitespace() { blank = false; },
         }
+        i += 1;
     }
     false
 }
 
-/// The declarations of a CSS block (`prop: value; …`, a `;` in parentheses kept in its value),
-/// properties trimmed. True when `seen` answered true.
+/// The declarations of a CSS block (`prop: value; …`, a `;` in parentheses, a comment or a
+/// string kept in its value; a comment before a property is none of it), properties trimmed.
+/// True when `seen` answered true.
 fn css_declarations<'a>(css: &'a str, mut seen: impl FnMut(&'a str, &'a str) -> bool) -> bool {
-    let (mut depth, mut start) = (0i32, 0);
+    let (mut depth, mut start, mut blank, mut i) = (0i32, 0, true, 0);
     let b = css.as_bytes();
-    for i in 0..=b.len() {
+    while i <= b.len() {
+        let next = css_skip(css, i);
+        if next > i {
+            if blank && b[i] == b'/' { start = next; } else { blank = false; }
+            i = next;
+            continue;
+        }
         let end = match b.get(i) {
             Some(b'(') => { depth += 1; false }
             Some(b')') => { depth -= 1; false }
             Some(b';') => depth <= 0,
-            Some(_) => false,
+            Some(c) => { if !c.is_ascii_whitespace() { blank = false; } false }
             None => true,
         };
+        i += 1;
         if !end { continue; }
-        let decl = &css[start..i];
-        start = i + 1;
+        let decl = &css[start..i - 1];
+        start = i;
         depth = 0;
+        blank = true;
         if let Some((prop, value)) = decl.split_once(':') {
             if seen(prop.trim(), value) { return true; }
         }
@@ -1462,6 +1546,80 @@ mod page_background_tests {
         let big = format!("<style>{}{{{}}}</style>", ".a ".repeat(170_000), "background:x;".repeat(50_000));
         assert!(big.len() > 500_000 + 50_000 * 13);
         assert!(!sets(&big));
+        assert!(t.elapsed().as_millis() < 15_000, "{:?}", t.elapsed());
+    }
+
+    /// A rule is the page's own only when one selector of its list is the body, html, :root or
+    /// `*` element itself: a class named `body` or a descendant of the body is another box.
+    #[test]
+    fn only_the_page_elements_own_rules_are_the_pages() {
+        assert!(!sets("<style>td.body{background:#123}</style>"));
+        assert!(!sets("<style>.body{background:#123}</style>"));
+        assert!(!sets("<style>body .x{background:#123}</style>"));
+        assert!(!sets("<style>body > .x{background:#123}</style>"));
+        assert!(!sets("<style>#html{background:#123}</style>"));
+        assert!(!sets("<style>bodyx{background:#123}</style>"));
+        assert!(!sets("<style>body::before{background:#123}</style>"));
+        assert!(!sets("<style>html .x{background:#123}</style>"));
+        assert!(!sets("<style>div body{background:#123}</style>"));
+        assert!(!sets("<style>html body p{background:#123}</style>"));
+        assert!(!sets("<style>html body::after{background:#123}</style>"));
+        // page elements joined by combinators are the page still
+        assert!(sets("<style>html body{background:#123}</style>"));
+        assert!(sets("<style>html > body{background:#123}</style>"));
+        assert!(sets("<style>:root body{background:#123}</style>"));
+        assert!(sets("<style>html[lang] body.x{background:#123}</style>"));
+        assert!(sets("<style>body /* note */ {background:#222}</style>"));
+        assert!(sets("<style>html/* a */body{background:#222}</style>"));
+        assert!(!sets("<style>body /* note */ .x{background:#222}</style>"));
+        // a statement before the rule is no part of its selector
+        assert!(sets("<style>@import url('https://fonts.googleapis.com/css?family=Roboto'); body{background:#222}</style>"));
+        assert!(sets("<style>@charset \"utf-8\"; body{background:#222}</style>"));
+        assert!(sets("<style>p{margin:0}; body{background:#222}</style>"));
+        // one of the list is enough (a dark mail keeps its dark page)
+        assert!(sets("<style>body, .wrap{background:#222}</style>"));
+        assert!(sets("<style>.wrap,body{background:#222}</style>"));
+        assert!(sets("<style>html,:root{background:#222}</style>"));
+        assert!(sets("<style>body.x{background:#123}</style>"));
+        assert!(sets("<style>body[lang=\"a b\"]:not(.a .b){background:#123}</style>"));
+        assert!(sets("<style>*{background:#123}</style>"));
+        assert!(sets("<style><!-- body{background:#123} --></style>"));
+        assert!(sets("<style>/* page */ body{background:#123}</style>"));
+    }
+
+    /// Braces and semicolons in CSS comments and strings are none of the rules'.
+    #[test]
+    fn css_comments_and_strings_are_skipped() {
+        assert!(sets("<style>body{content:\"}\";background:#123}</style>"));
+        assert!(sets("<style>body{content:'a;b';background:#123}</style>"));
+        assert!(sets("<style>body{content:\"\\\"}\";background:#123}</style>"), "an escaped quote");
+        assert!(sets("<style>/* } */ body{background:#123}</style>"));
+        assert!(sets("<style>.a{color:red}/* { */ body{background:#123}</style>"));
+        assert!(sets("<style>body{color:red;/* x */background:#123}</style>"));
+        // a comment that hides a declaration: it does not count
+        assert!(!sets("<style>body{color:red;/* x; background:#123 */}</style>"));
+        assert!(!sets("<style>.a{color:red;/* x; background:#fff */}</style>"));
+        assert!(!sets("<p style=\"color:red;/* x; background:#fff */\">x</p>"));
+        // nothing closed: no panic, nothing found past it
+        assert!(!sets("<style>/* body{background:#123}</style>"));
+        assert!(!sets("<style>body{content:\"x;background:#123}</style>"));
+        assert!(!sets("<style>body{content:'é\\"));
+        assert!(!sets("<style>body{content:\"é\\é"));
+        // a string ends at a line break, as in CSS
+        assert!(sets("<style>.a{content:\"x\n}body{background:#123}</style>"));
+        let mixed = "<style>body{content:\"日\\本\";/* é */background:#123}é{x:'ü\\";
+        for cut in 0..mixed.len() { if mixed.is_char_boundary(cut) { let _ = sets(&mixed[..cut]); } }
+    }
+
+    #[test]
+    fn open_comments_and_strings_are_scanned_in_linear_time() {
+        let t = std::time::Instant::now();
+        for big in ["{", "\"", "/*", "'", "{/*", "\"\\", "body{", "}"] {
+            let big = format!("<style>{}</style>", big.repeat(1 << 20));
+            assert!(!sets(&big));
+            let big = format!("<p style=\"{}\">x</p>", big.replace('"', "'"));
+            assert!(!sets(&big));
+        }
         assert!(t.elapsed().as_millis() < 15_000, "{:?}", t.elapsed());
     }
 
