@@ -116,6 +116,9 @@ planned, or delete it:
   with the toolkit's own Markdown renderer (markdown-shared-rs `mdshared-md-render` /
   `mdshared-md-engine`, as mdview uses) instead of as plain text or in the web view
   (`files_preview.rs` already has `Kind::Markdown`).
+- **Image paste.** Pasting an image (screenshot or copied picture) into the composer puts it in
+  the message as an inline image. Part of the Rich composer item (Open 1, [N-004, G-058]); the
+  owner asked for it on 2026-12-11.
 
 ## Archived and deferred
 
