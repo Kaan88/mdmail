@@ -108,10 +108,8 @@ planned, or delete it:
 - **Reply: no space above the quote line.** In the composer the "On <date>, <name> wrote:" line
   sits directly under the line being typed ("Hi Ankita,"). Leave a blank line or a gap between
   the reply text and the attribution line, as Bulwark and other clients do.
-- **Coloured tagging option.** Bulwark can colour a tagged message's whole list row with its tag's
-  colour (a tinted row background, e.g. the "Orange" tag tints the row orange), not only show the
-  tag chip. mdmail shows the chip only. Add the option (Settings) and the row tint, in light and
-  dark, keeping the selected/unread states readable.
+- ~~Coloured tagging option.~~ Already there: Settings › Message list › "Tint list rows by tag
+  colour" (`tintListRowsByTag`, off by default; 12% tint of the first tag's colour).
 - **Markdown viewing in Files on the toolkit.** In the Files section, preview `.md` files rendered
   with the toolkit's own Markdown renderer (markdown-shared-rs `mdshared-md-render` /
   `mdshared-md-engine`, as mdview uses) instead of as plain text or in the web view
