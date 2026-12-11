@@ -93,6 +93,9 @@ planned, or delete it:
   the date do nothing (`reader_pane.rs` `Part` has no sender/recipient parts; never built, not a
   0.11 regression). Bulwark: the sender opens a contact card (copy address, add to contacts, write
   to, mails from this sender), "to me" expands the recipients/Show details panel (see above).
+- **Reply: no space above the quote line.** In the composer the "On <date>, <name> wrote:" line
+  sits directly under the line being typed ("Hi Ankita,"). Leave a blank line or a gap between
+  the reply text and the attribution line, as Bulwark and other clients do.
 
 ## Archived and deferred
 
