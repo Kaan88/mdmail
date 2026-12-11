@@ -47,6 +47,20 @@ pub(super) struct FilePreview {
     details: bool,
     hits: Vec<(Control, Rect)>,
     pressed: Option<Control>,
+    /// The link last opened from the page and when (`repeated_link`).
+    last_link: Option<(String, std::time::Instant)>,
+}
+
+/// How soon the same link from the preview's page counts as the same click.
+const LINK_REPEAT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether `url` is the link just opened from the preview's page (the same address within
+/// `LINK_REPEAT`): one click in a PDF can reach the app from the engine's navigation hook and
+/// its new-window hook both, and opens once. Else it is noted as the last.
+fn repeated_link(last: &mut Option<(String, std::time::Instant)>, url: &str, now: std::time::Instant) -> bool {
+    if last.as_ref().is_some_and(|(u, at)| u == url && now.saturating_duration_since(*at) < LINK_REPEAT) { return true; }
+    *last = Some((url.to_string(), now));
+    false
 }
 
 impl FilePreview {
@@ -55,7 +69,7 @@ impl FilePreview {
             login, key, name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
             web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
             fallback_text: None, text_draw_us: 0, shot: None,
-            scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false, hits: vec![], pressed: None,
+            scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false, hits: vec![], pressed: None, last_link: None,
         }
     }
 
@@ -288,6 +302,19 @@ impl FilePreview {
 mod tests {
     use super::*;
 
+    /// One click in a PDF that reaches the app from two hooks opens once; another link, or the
+    /// same one clicked again later, opens.
+    #[test]
+    fn a_link_from_two_hooks_opens_once() {
+        let t = std::time::Instant::now();
+        let mut last = None;
+        assert!(!repeated_link(&mut last, "https://e.example/a", t));
+        assert!(repeated_link(&mut last, "https://e.example/a", t + std::time::Duration::from_millis(40)), "the second hook");
+        assert!(!repeated_link(&mut last, "https://e.example/b", t + std::time::Duration::from_millis(60)), "another link");
+        assert!(!repeated_link(&mut last, "https://e.example/a", t + std::time::Duration::from_millis(80)), "back to a after b");
+        assert!(!repeated_link(&mut last, "https://e.example/a", t + std::time::Duration::from_millis(80) + LINK_REPEAT), "clicked again later");
+    }
+
     fn pdf_preview(seq: u64) -> FilePreview {
         let mut p = FilePreview::new("me".into(), "f1".into(), "a.pdf".into(), String::new(), vec!["f1".into()], seq);
         p.shown = Some(Shown::Pdf(b"%PDF-1.7 bytes".to_vec()));
@@ -514,7 +541,12 @@ impl Shell {
             WebEvent::Key { name, repeat: false, .. } if matches!(name, KeyName::Left | KeyName::Right) => {
                 self.files_preview_control(cx, if name == KeyName::Left { Control::Previous } else { Control::Next });
             }
-            WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. }))) => {
+            // a document's link, or one clicked in a PDF (the engine hands it over instead of
+            // loading it in the preview)
+            WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. } | Shown::Pdf(_)))) => {
+                if let Some(p) = self.files.preview.as_mut() {
+                    if repeated_link(&mut p.last_link, &url, std::time::Instant::now()) { return; }
+                }
                 match webview::link_action(&url, false) {
                     LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}").into(),
                     LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, &url, false); }
@@ -858,7 +890,7 @@ impl Shell {
             use_web: false, start_web: false, navigation_posted: false, shell_presented: false, web_error: None,
             still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(), fallback_text: None,
             text_draw_us: 0, shot: None, scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false,
-            hits: vec![], pressed: None,
+            hits: vec![], pressed: None, last_link: None,
         });
         std::thread::spawn(move || {
             let limit = if matches!(kind, Kind::Text | Kind::Markdown) { model::TEXT_SHOW_BYTES as u64 + 1 } else { model::MAX_IMAGE_BYTES };

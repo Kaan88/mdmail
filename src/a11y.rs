@@ -203,7 +203,7 @@ impl A11y {
             let body_size = if self.min_font_px > 0.0 { format!("max({size}, {}px)", self.min_font_px) } else { size };
             let text = "body *:not(svg,svg *,img,picture,video,canvas)";
             parts.push(format!("html{{background:{bg}!important}}body{{background:transparent!important}}html,body{{color:{fg}!important}}"));
-            parts.push(format!("body{{font-family:'Segoe UI',sans-serif!important;font-size:{body_size}!important;line-height:1.6!important}}"));
+            parts.push(format!("body{{font-family:'Segoe UI',system-ui,sans-serif!important;font-size:{body_size}!important;line-height:1.6!important}}"));
             parts.push(format!("{text}{{font-family:inherit!important;font-size:1em!important;line-height:inherit!important;color:{fg}!important;background-color:transparent!important;background-image:none!important;text-shadow:none!important}}"));
             parts.push("h1{font-size:1.6em!important}h2{font-size:1.4em!important}h3{font-size:1.2em!important}h4,h5,h6{font-size:1.05em!important}".into());
             parts.push(if self.min_font_px > 0.0 { format!("small,sub,sup{{font-size:max(0.85em,{}px)!important}}", self.min_font_px) } else { "small,sub,sup{font-size:0.85em!important}".into() });

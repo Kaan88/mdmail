@@ -218,6 +218,22 @@ mod reader_page_tests {
     }
 
     #[test]
+    fn every_message_page_falls_back_to_the_system_font() {
+        // 'Segoe UI' is Windows': macOS and Linux take the system UI font next, not the engine's
+        // default sans (all three templates: themed, recoloured dark and light)
+        let prefs = settings::Snapshot::default();
+        let a = a11y::A11y::from(&prefs, a11y::System::default());
+        for dark in [true, false] {
+            set_dark(dark);
+            for body in ["<p>x</p>", "<pre>x</pre>", "<style>p{color:#333}</style><p>x</p>"] {
+                let (h, _, _) = page(body, false, true, &prefs, &a);
+                assert!(h.contains("font-family:'Segoe UI',system-ui,sans-serif;"), "{h}");
+            }
+        }
+        set_dark(true);
+    }
+
+    #[test]
     fn a_plain_light_message_with_pictures_gets_no_script_and_the_frame_stays_sandboxed_as_before() {
         let prefs = settings::Snapshot::default();
         let a = a11y::A11y::from(&prefs, a11y::System::default());
@@ -247,6 +263,24 @@ mod reader_page_tests {
         // light: the page colour, white only under a mail that paints its own background
         assert_eq!(page("<p style=\"color:red\">x</p>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<body bgcolor=\"#fff\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
+        // a transparent body paints nothing: the mail sits on the reader's page colour, not on white
+        for h in [
+            "<body style=\"background:transparent\"><p>x</p></body>",
+            "<body style=\"background:none\"><p>x</p></body>",
+            "<body style=\"background-color:rgba(0,0,0,0)\"><p>x</p></body>",
+            "<body style=\"background:rgb(0 0 0 / 0)\"><p>x</p></body>",
+            "<body style=\"background:rgba(255, 255, 255, 0%) !important\"><p>x</p></body>",
+            "<body style=\"background:#0000\"><p>x</p></body>",
+            "<html style=\"background:#FFFFFF00\"><body><p>x</p></body></html>",
+            "<style>body{background:transparent}</style><p>x</p>",
+            "<style>html, body { background-color: transparent none }</style><p>x</p>",
+        ] {
+            assert_eq!(page(h, false, true, &prefs, &a).2, "#fbfbfb", "{h}");
+        }
+        // a colour that paints, even a half-transparent one, still does
+        for h in ["<body style=\"background:rgba(0,0,0,.5)\"><p>x</p></body>", "<body style=\"background:#000f\"><p>x</p></body>", "<style>body{background:transparent url(x.png)}</style><p>x</p>"] {
+            assert_eq!(page(h, false, true, &prefs, &a).2, "#ffffff", "{h}");
+        }
         // a picture's or a coloured cell's background is not the page's; a white box is: the mail was made on white
         assert_eq!(page("<p><img src=\"x.png\" style=\"background:#e8eef7\"></p>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<table><tr><td bgcolor=\"#fff\">x</td></tr></table>", false, true, &prefs, &a).2, "#ffffff");
@@ -306,6 +340,40 @@ mod reader_page_tests {
         assert!(prepared.remote, "the remote image is detected");
         assert!(!prepared.sanitized.to_ascii_lowercase().contains("<base"), "{}", prepared.sanitized);
         assert!(prepared.sanitized.contains("http://example.com/x.png"), "the image src stays");
+        // white space around the `=` is valid HTML: the image is remote all the same
+        assert!(prepare_message_body(&html_msg("<p><img src = \"https://example.com/x.png\"></p>")).remote, "a spaced src");
+    }
+
+    #[test]
+    fn a_remote_stylesheet_or_import_is_remote_content() {
+        // the CSP blocks a remote stylesheet until remote content is allowed: without the banner
+        // the mail stays unstyled and there is no way to load it
+        let remote = |h: &str| prepare_message_body(&html_msg(h)).remote;
+        for h in [
+            "<link rel=\"stylesheet\" href=\"https://example.com/x.css\"><p>Hi</p>",
+            "<LINK REL=StyleSheet HREF=//example.com/x.css><p>Hi</p>",
+            "<link href = ' http://example.com/x.css' rel = \" stylesheet \"><p>Hi</p>",
+            "<style>@import url(https://example.com/x.css);</style><p>Hi</p>",
+            "<style>@import \"https://example.com/x.css\";</style><p>Hi</p>",
+            "<style>@import 'http://example.com/x.css';</style><p>Hi</p>",
+            "<style>@import url( 'https://example.com/x.css' );</style><p>Hi</p>",
+        ] {
+            assert!(remote(h), "{h}");
+        }
+        for h in [
+            // dropped by the sanitiser: no content, no banner
+            "<link rel=\"preconnect\" href=\"https://tracker.example/\"><p>Hi</p>",
+            "<link rel=\"dns-prefetch\" href=\"//tracker.example\"><p>Hi</p>",
+            // the sanitiser keeps only rel exactly "stylesheet": this one goes, so it is no content
+            "<link rel=\"alternate stylesheet\" href=\"https://example.com/x.css\"><p>Hi</p>",
+            // a local stylesheet is not remote
+            "<link rel=stylesheet href=data:text/css,p{color:red}><p>Hi</p>",
+            "<link rel=stylesheet href=\"cid:s.css\"><p>Hi</p>",
+            // a local stylesheet and a web link in the text are not a remote stylesheet
+            "<link rel=stylesheet href=s.css><p>See the stylesheet at <a href=\"https://example.com/x.css\">our site</a></p>",
+        ] {
+            assert!(!remote(h), "{h}");
+        }
     }
 
     #[test]
@@ -488,14 +556,19 @@ pub(crate) fn prepare_message_body(m: &Value) -> Prepared {
             text = body.to_string();
         }
     }
-    let remote = html.as_deref().is_some_and(has_remote_images);
     let sanitized = html.as_deref().map(|h| mailview::sanitize_mail_html_opts(h, false)).unwrap_or_default();
+    // decided on what the page will show: the sanitiser has taken the preconnect/prefetch links out
+    let remote = html.is_some() && has_remote_images(&sanitized);
     Prepared { html, text, remote, sanitized }
 }
 
+/// Whether a sanitised body refers to the web: an image, a poster, a remote stylesheet `<link>`
+/// or an `@import`. Quotes and white space are taken out first, so `src = "http://..."` and
+/// `@import "http://..."` count too.
 fn has_remote_images(h: &str) -> bool {
-    let l = h.to_lowercase().replace(['"', '\''], "");
-    ["src=http", "url(http", "background=http", "srcset=http", "src=//", "url(//"].iter().any(|p| l.contains(p))
+    let l = h.to_lowercase().replace(['"', '\'', ' ', '\t', '\r', '\n', '\x0c'], "");
+    ["src=http", "url(http", "background=http", "srcset=http", "poster=http", "src=//", "url(//", "@importhttp", "@import//"].iter().any(|p| l.contains(p))
+        || mailview::has_remote_stylesheet(h)
 }
 
 /// Addresses treated as the user in the current mail view.
@@ -614,8 +687,9 @@ fn html_sets_background(h: &str) -> bool {
             // html, :root or everything (a picture's or a coloured box's background is the
             // message's box on the reader's page colour)
             Css::Attr { tag: "body" | "html", name: "bgcolor" | "background", .. } => true,
-            Css::Decl { tag: Some("body" | "html"), prop, .. } => prop.starts_with("background"),
-            Css::Decl { tag: None, page_rule: true, prop, .. } if prop.starts_with("background") => true,
+            // (a transparent one paints nothing: the mail sits on the reader's page colour)
+            Css::Decl { tag: Some("body" | "html"), prop, value, .. } if prop.starts_with("background") => background_paints(value),
+            Css::Decl { tag: None, page_rule: true, prop, value } if prop.starts_with("background") => background_paints(value),
             // a white box anywhere: `background` / `background-color` (not `background-image`)
             Css::Decl { prop: "background" | "background-color", value, .. } => value_has_white(value, false),
             Css::Attr { name: "bgcolor", value, .. } => value_has_white(value.trim(), true),
@@ -692,8 +766,8 @@ fn is_near_white(t: &str, bare_hex: bool) -> bool {
     false
 }
 
-/// Whether a background value (a colour or a shorthand such as `#fff url(x) no-repeat`) has a white colour in it.
-fn value_has_white(v: &str, bare_hex: bool) -> bool {
+/// A CSS value's space-separated parts, a function's parentheses kept whole (`rgb(0 0 0 / 0)`).
+fn css_tokens(v: &str) -> Vec<&str> {
     let (mut depth, mut start) = (0i32, 0);
     let mut toks = Vec::new();
     for (i, c) in v.char_indices() {
@@ -705,7 +779,31 @@ fn value_has_white(v: &str, bare_hex: bool) -> bool {
         }
     }
     if start < v.len() { toks.push(&v[start..]); }
-    toks.iter().any(|t| is_near_white(t, bare_hex))
+    toks
+}
+
+/// Whether a background value (a colour or a shorthand such as `#fff url(x) no-repeat`) has a white colour in it.
+fn value_has_white(v: &str, bare_hex: bool) -> bool {
+    css_tokens(v).iter().any(|t| is_near_white(t, bare_hex))
+}
+
+/// Whether a body/html/page-rule background value (lower case) paints anything: one made only of
+/// `transparent`, `none`, a global keyword or a colour with a zero alpha (`rgba(0,0,0,0)`,
+/// `rgb(0 0 0 / 0%)`, `#0000`, `#00000000`) paints nothing and the reader's page colour shows.
+/// Anything else (an opaque colour, a picture, a position) paints, as before.
+fn background_paints(v: &str) -> bool {
+    let v = v.trim().trim_end_matches("!important").trim();
+    let clear = |t: &str| {
+        if matches!(t, "transparent" | "none" | "initial" | "inherit" | "unset" | "revert" | "revert-layer") { return true; }
+        if let Some(h) = t.strip_prefix('#') {
+            return h.bytes().all(|b| b.is_ascii_hexdigit()) && match h.len() { 4 => h.ends_with('0'), 8 => h.ends_with("00"), _ => false };
+        }
+        let Some(inner) = ["rgba(", "rgb(", "hsla(", "hsl("].iter().find_map(|f| t.strip_prefix(f)).and_then(|r| r.strip_suffix(')')) else { return false };
+        let parts: Vec<&str> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|x| !x.is_empty()).collect();
+        parts.len() == 4 && parts[3].strip_suffix('%').unwrap_or(parts[3]).parse::<f32>().is_ok_and(|a| a == 0.0)
+    };
+    let toks = css_tokens(v);
+    toks.is_empty() || !toks.iter().all(|t| clear(t))
 }
 
 /// What [`css_scan`] finds in lower-case HTML.
@@ -965,15 +1063,15 @@ fn page(sanitized_body: &str, images: bool, recolor: bool, prefs: &settings::Sna
     let bars = mailview::scrollbar_css(crate::DARK.with(|d| d.get()));
     if themed {
         // plain text, and HTML that sets no colours of its own, take the dark reader's colours
-        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg);
+        return (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>:root{{color-scheme:dark}}html,body{{background:{bg};color:#d4d4d4}}body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font};margin:0}}a{{color:#f0577a}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg);
     }
     if recolor {
         // the mail's own dark styles follow the app's theme, not the OS (resolveColorSchemeMedia)
         // and the page is dark, so its scrollbar is too (dark_mail::css paints the canvas)
         let body = dark_mail::resolve_color_scheme_media(body, true);
-        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
+        return (format!("<!doctype html><html class=\"{}\" data-canvas=\"{}\" style=\"color-scheme:dark\"><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}{}</style></head><body>{body}</body></html>", dark_mail::PENDING_CLASS, bg, dark_mail::css_on(&bg)), has_script, bg);
     }
-    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
+    (format!("<!doctype html><html><head><meta charset=utf-8>{csp}<base target=_blank><style>body{{margin:{margin}px;font-family:'Segoe UI',system-ui,sans-serif;font-size:14px;color:#111;background:{bg};word-wrap:break-word}}pre{{white-space:pre-wrap;font-family:{pre_font}}}img{{max-width:100%;height:auto}}{bars}</style></head><body>{body}</body></html>"), has_script, bg)
 }
 
 pub(crate) type Shared = Arc<Mutex<Option<Arc<jmap::Client>>>>;
@@ -1388,6 +1486,16 @@ fn main() -> std::io::Result<()> {
             let root = config_dir();
             if let Err(error) = fresh_start::prepare(&root) { fresh_start::record_problem(&root, error); }
             let _ = recovery::prune_saved();
+            // before the first view: the last session's WebView2 browsing data (cookies and
+            // storage of remote content the user allowed) is set aside and deleted off the UI
+            // thread, as macOS's and Linux's incognito stores leave nothing; only as the first
+            // mdmail of the profile, and never while a WebView2 still holds it
+            #[cfg(windows)]
+            if platform::first_of_profile() {
+                let dir = platform::webview_dir();
+                let _ = platform::clear_webview_profile(&dir);
+                std::thread::spawn(move || platform::remove_old_webview_profiles(&dir));
+            }
             if first && updater::enabled() { updater::on_start(); }
             ui::run(demo)
         },

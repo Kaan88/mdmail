@@ -77,10 +77,17 @@ impl Shell {
             Fid::Fold => (if self.folded() { "Show the folders" } else { "Hide the folders" }).to_string(),
             Fid::Comp(p) => self.comp_tip(p)?,
             Fid::ListHead(p) => self.head_tip(p)?,
-            Fid::ReaderTool(t) => t.label().into(),
+            Fid::ReaderTool(t) => self.reader_tool_tip(t),
             Fid::PageTools => self.page_tool()?.1,
             _ => return None,
         })
+    }
+
+    /// A reader toolbar button's tip, read from the state a press acts on (`reader_tool_state`):
+    /// Unstar on a starred message, Mark as read on an unread one, Not spam in Spam.
+    fn reader_tool_tip(&self, t: rp::Tool) -> String {
+        let (starred, unread, junk) = self.reader_tool_state();
+        tip::reader_tool(t, starred, junk, unread)
     }
 
     // ---------------- the pages' icon buttons from the keyboard ----------------
@@ -236,10 +243,7 @@ impl Shell {
             Target::AssistantDrawer => over("reader:assistant".into(), tip::assistant(), self.focus_rect(cx, Fid::AssistantDrawer)?),
             Target::Tool(t) => {
                 let r = self.reader.tool_rect(t)?;
-                let starred = self.reader.head.as_ref().is_some_and(|h| h.flagged);
-                let cur: Vec<String> = self.reader.guard.current().map(|s| vec![s.to_string()]).unwrap_or_default();
-                let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
-                over(format!("tool:{t:?}"), tip::reader_tool(t, starred, junk), r)
+                over(format!("tool:{t:?}"), self.reader_tool_tip(t), r)
             }
             Target::Part(rp::Part::Unsub) => {
                 let r = self.reader.part_rect(rp::Part::Unsub)?;

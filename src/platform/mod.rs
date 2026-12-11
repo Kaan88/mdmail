@@ -116,6 +116,45 @@ pub fn print_file_for(profile: &str, temp: &Path) -> PathBuf {
 /// This process's WebView folder.
 pub fn webview_dir() -> PathBuf { webview_dir_for(crate::profile::current(), &data_dir()) }
 
+/// The name a cleared WebView profile is moved to before it is deleted (`EBWebView.old-<pid>`).
+#[cfg(windows)]
+const OLD_WEBVIEW_PREFIX: &str = "EBWebView.old-";
+
+/// Windows, at start, before the first view is made: the WebView2 browsing data of mdmail's own
+/// WebView folder `dir` (a `webview-v6` folder, [`webview_dir`]) is set aside, so cookies and
+/// storage of remote content the user allowed in one session leave nothing for the next, as the
+/// incognito stores of macOS and Linux do. Only its `EBWebView` folder, and only when nothing
+/// holds it: a WebView2 process still holding the profile's `lockfile` (another mdmail of the
+/// profile, or the last one's still going) leaves it as it is. The caller calls it only as the
+/// first mdmail of the profile. The folder is moved in one step (a move fails while any file in
+/// it is open, so it is never half taken); [`remove_old_webview_profiles`] deletes it. The
+/// folder set aside, or None when nothing was done. Never fails the start.
+#[cfg(windows)]
+pub fn clear_webview_profile(dir: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if !dir.is_absolute() || dir.file_name().is_none_or(|n| n != "webview-v6") { return None; }
+    let eb = dir.join("EBWebView");
+    if !eb.is_dir() { return None; }
+    // a running WebView2 keeps its `lockfile` open without sharing
+    let lock = eb.join("lockfile");
+    if lock.exists() && std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(&lock).is_err() { return None; }
+    let old = dir.join(format!("{OLD_WEBVIEW_PREFIX}{}", std::process::id()));
+    if old.exists() { let _ = std::fs::remove_dir_all(&old); }
+    std::fs::rename(&eb, &old).ok().map(|_| old)
+}
+
+/// Deletes the WebView profiles [`clear_webview_profile`] set aside in `dir`, this start's and
+/// any an earlier start could not finish. Nothing uses them: errors are left for the next start.
+#[cfg(windows)]
+pub fn remove_old_webview_profiles(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        if e.file_name().to_string_lossy().starts_with(OLD_WEBVIEW_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// This process's folder for files opened from mail.
 pub fn mail_temp_dir() -> PathBuf { temp_folder_for(crate::profile::current(), &std::env::temp_dir()) }
 
@@ -738,6 +777,46 @@ mod tests {
         // this process is a test profile: its own names
         assert!(webview_dir().ends_with(Path::new("profiles").join(crate::profile::test_profile()).join("webview-v6")));
         assert!(mail_temp_dir().ends_with(format!("mdmail-{}", crate::profile::test_profile())));
+    }
+
+    /// The last session's WebView2 browsing data goes at start: only `EBWebView` of a
+    /// `webview-v6` folder, never while its lockfile is held, and what an earlier start left is
+    /// deleted too.
+    #[cfg(windows)]
+    #[test]
+    fn the_webview_profile_is_cleared_at_start_unless_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_root().join("webview-clear").join("webview-v6");
+        let eb = dir.join("EBWebView");
+        std::fs::create_dir_all(eb.join("Default")).unwrap();
+        std::fs::write(eb.join("Default").join("Cookies"), "c").unwrap();
+        std::fs::write(eb.join("lockfile"), "").unwrap();
+        std::fs::write(dir.join("keep.txt"), "k").unwrap();
+        std::fs::create_dir_all(dir.join("EBWebView.old-1")).unwrap();
+        // held as a running WebView2 holds it: nothing moves
+        let held = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(eb.join("lockfile")).unwrap();
+        assert_eq!(clear_webview_profile(&dir), None);
+        assert!(eb.join("Default").join("Cookies").exists());
+        drop(held);
+        // a file open inside (no lockfile): the move fails and nothing is half deleted
+        std::fs::remove_file(eb.join("lockfile")).unwrap();
+        let open = std::fs::File::open(eb.join("Default").join("Cookies")).unwrap();
+        assert_eq!(clear_webview_profile(&dir), None);
+        assert!(eb.join("Default").join("Cookies").exists());
+        drop(open);
+        // free: set aside, then deleted with the earlier start's leftover; the rest stays
+        let old = clear_webview_profile(&dir).expect("set aside");
+        assert!(!eb.exists() && old.join("Default").join("Cookies").exists());
+        remove_old_webview_profiles(&dir);
+        assert!(!old.exists() && !dir.join("EBWebView.old-1").exists());
+        assert!(dir.join("keep.txt").exists());
+        assert_eq!(clear_webview_profile(&dir), None, "nothing left");
+        // only mdmail's own folder
+        let other = test_root().join("webview-clear").join("other");
+        std::fs::create_dir_all(other.join("EBWebView")).unwrap();
+        assert_eq!(clear_webview_profile(&other), None);
+        assert!(other.join("EBWebView").exists());
+        let _ = std::fs::remove_dir_all(test_root().join("webview-clear"));
     }
 
     #[test]

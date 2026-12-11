@@ -11,6 +11,16 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 - Windows: HTML messages, conversation pages and file previews are now drawn inside the window instead of in a separate child window. Menus, tooltips, dialogs and notifications appear over the live message, which keeps running underneath, with no frozen picture or flicker when they open or close. While a screen reader is running, messages use the previous view so their text stays reachable.
 - Windows: resizing the window keeps an HTML message in step with it (no strip of background at its edge while it grows), and a message's own mouse pointers now show.
+- A message whose styling comes from a web stylesheet now shows the remote content banner, so you can load it.
+- Links in a PDF preview now open (in your browser, or a new message for an email address).
+- A message with a transparent background now sits on the reader's colour instead of a white page.
+- Dark mode: dark logos and icons drawn in a message (inline SVG) are lightened so they stay visible.
+- Reader toolbar tooltips say what a press does: Mark as read on an unread message, Unstar on a starred one, also from the keyboard.
+- When the HTML view cannot start, the status line says why.
+- macOS and Linux: messages use the system font instead of the engine's default.
+- Blocked remote content: a picture with its own copy in the message still shows; only its sharper web copies wait.
+- Esc in the side-by-side layout closes the open message and clears the selection, as the shortcut list says.
+- Windows: each start clears the mail view's web data from the last session (cookies and storage of remote content you allowed), as macOS and Linux already do.
 
 ## 0.10.0 — 2026-12-09
 

@@ -168,6 +168,7 @@ impl MailWeb {
         let file = is_file.then(|| Arc::new(Mutex::new(None::<FilePage>)));
         let resource_file = file.clone();
         let nav_file = file.clone();
+        let popup_file = file.clone();
         let ipc_file = file.clone();
         let current_file = file.clone();
         let keys = Box::new(NativeKeys {
@@ -210,16 +211,28 @@ impl MailWeb {
                 match &nav_file {
                     None => url == SHELL,
                     Some(file) => {
-                        url == EMPTY
-                            || file
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .is_some_and(|page| page.url == url)
+                        let file = file.lock().unwrap();
+                        if url == EMPTY || file.as_ref().is_some_and(|page| page.url == url) {
+                            return true;
+                        }
+                        // a link clicked in a PDF opens through the app, as a document's does
+                        // (the window drops the same link come again, `files_web_event`)
+                        if let Some(page) = file.as_ref().filter(|page| page.pdf.is_some()) {
+                            send_from(file_tag(page.generation), WebEvent::Link(url));
+                        }
+                        false
                     }
                 }
             })
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+            .with_new_window_req_handler(move |url, _| {
+                // never a window of ours; a PDF's link opens through the app as its
+                // navigation does (the window drops the same link come twice)
+                let file = popup_file.as_ref().map(|f| f.lock().unwrap());
+                if let Some(page) = file.as_ref().and_then(|f| f.as_ref()).filter(|page| page.pdf.is_some()) {
+                    send_from(file_tag(page.generation), WebEvent::Link(url));
+                }
+                NewWindowResponse::Deny
+            });
         let builder = if pdf {
             use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
             let main =

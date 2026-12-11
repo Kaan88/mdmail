@@ -22,8 +22,9 @@
 //! - `profiles/`: other profiles (the default profile's config folder holds them).
 //! - the sign-in session (src/secretstore): losing it would make the user sign in again.
 //! - the WebView profile (`platform::webview_dir()`): cookies and cache of the mail view, held
-//!   open by the running view; signing out empties it (signout.rs). Deleting it under a live
-//!   view is what the sign-out path avoids for the same reason.
+//!   open by the running view; signing out empties it (signout.rs), and on Windows each start
+//!   sets its browsing data aside before the first view (`platform::clear_webview_profile`).
+//!   Deleting it under a live view is what the sign-out path avoids for the same reason.
 //! - `<data>/updates/`: installers the updater downloaded, not a view cache.
 use std::path::{Component, Path, PathBuf};
 
