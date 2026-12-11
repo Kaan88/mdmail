@@ -172,6 +172,9 @@ planned, or delete it:
     sender and quoted senders, the address book, and capitalised words the owner writes often in
     sent mail as known words (`src/rte/spell.rs` `misspelled`, next to the profile dictionary and
     `ignore`).
+  - *Owner (2026-12-11):* no AI for either. The learned data is backed up by device sync like
+    other settings: extend `compose-style.json` (already synced, `device_sync/local.rs`) and keep
+    learned names beside `spellingDictionary` (already synced), not in a new unsynced file.
 - **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
