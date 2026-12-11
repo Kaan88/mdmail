@@ -130,10 +130,10 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -182,13 +182,13 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -242,10 +242,10 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><p style=\"margin:4px 0;\"><br></p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -294,13 +294,13 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "3-5",
+      "header:X-Mdmail-Draft-Signature:asText": "4-6",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">My reply</p><p style=\"margin:4px 0;\"><br></p><!--bb-open:00112233445566778899aabbccddeeff--><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\">Xobin Info &lt;https://example.test/info&gt; Phone &lt;tel:5550&gt; Card &lt;./card&gt;</p><p style=\"margin:4px 0;\"><br></p></div>"
         }
       },
       "bodyStructure": {
@@ -354,10 +354,10 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
         }
       },
       "bodyStructure": {
@@ -406,13 +406,13 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
         }
       },
       "bodyStructure": {
@@ -466,10 +466,10 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi\nthere\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi</p><p style=\"margin:4px 0;\">there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi</p><p style=\"margin:4px 0;\">there</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
         }
       },
       "bodyStructure": {
@@ -518,13 +518,13 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "6-7",
+      "header:X-Mdmail-Draft-Signature:asText": "7-8",
       "bodyValues": {
         "t": {
-          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi\nthere\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi</p><p style=\"margin:4px 0;\">there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi</p><p style=\"margin:4px 0;\">there</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
         }
       },
       "bodyStructure": {
@@ -578,10 +578,10 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
         }
       },
       "bodyStructure": {
@@ -630,13 +630,13 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         },
         "h": {
-          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
+          "value": "<div style=\"font-family:'Segoe UI',-apple-system,Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5\"><p style=\"margin:4px 0;\">Hi<strong><em><u><s><code style=\"font-family:Consolas,'Courier New',monospace;background-color:#f1f5f9;border-radius:3px;padding:1px 4px;font-size:90%\">, </code></s></u></em></strong>there</p><p style=\"margin:4px 0;\"><br></p><div class=\"gmail_quote gmail_quote_container\"><div dir=\"ltr\" class=\"gmail_attr\">On , Fixture Sender &lt;sender@example.test&gt; wrote:<br></div><blockquote class=\"gmail_quote\" type=\"cite\" style=\"margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex;overflow-x:auto\"><p>Original <b>text</b><img src=\"cid:quoted-image\" alt=\"Photo\"></p></blockquote></div><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><br></p><p style=\"margin:4px 0;\"><strong>Robin</strong> <a href=\"https://example.test/info\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Info</u></span></a> <a href=\"tel:5550\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Phone</u></span></a> <a href=\"./card\" style=\"color:#2563eb;text-decoration:underline\"><span style=\"color:#2563eb;\"><u>Card</u></span></a></p></div>"
         }
       },
       "bodyStructure": {
@@ -1628,7 +1628,7 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1656,10 +1656,10 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1692,7 +1692,7 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1720,10 +1720,10 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "3-5",
+      "header:X-Mdmail-Draft-Signature:asText": "4-6",
       "bodyValues": {
         "t": {
-          "value": "My reply\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "My reply\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\nXobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1756,7 +1756,7 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1784,10 +1784,10 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1820,7 +1820,7 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi\nthere\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1848,10 +1848,10 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "6-7",
+      "header:X-Mdmail-Draft-Signature:asText": "7-8",
       "bodyValues": {
         "t": {
-          "value": "Hi\nthere\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi\nthere\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1884,7 +1884,7 @@
       "subject": "Re: Fixture subject",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
@@ -1912,10 +1912,10 @@
         }
       ],
       "subject": "Re: Fixture subject",
-      "header:X-Mdmail-Draft-Signature:asText": "5-6",
+      "header:X-Mdmail-Draft-Signature:asText": "6-7",
       "bodyValues": {
         "t": {
-          "value": "Hi, there\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
+          "value": "Hi, there\n\nOn , Fixture Sender <sender@example.test> wrote:\n> Original text\n\n\nRobin Info <https://example.test/info> Phone <tel:5550> Card <./card>"
         }
       },
       "bodyStructure": {
