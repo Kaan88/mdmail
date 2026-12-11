@@ -367,8 +367,9 @@ fn the_fold_takes_the_whole_older_history_behind_one_pill() {
     let m = fixture("gmail-chain3");
     let o = compose::start(ComposeKind::Reply, Some(&m), "robin@example.com", &[]);
     let c = Composer::new("Reply", "m1", &o);
-    // nothing of the three older levels is in the text area; the one pill opens all of it
-    assert_eq!(c.body.text(), "");
+    // nothing of the three older levels is in the text area, only the blank line above the
+    // attribution; the one pill opens all of it
+    assert_eq!(c.body.text(), "\n");
     let mut c = c;
     c.toggle_quote();
     for l in ["level zero", "level one", "level two", "level three"] { assert!(c.body.text().contains(l), "{l}"); }
@@ -479,7 +480,14 @@ fn a_saved_and_reopened_draft_sends_the_same_text_and_html() {
         let (mut c, _) = reopened(ComposeKind::Reply, &m, "Mine.");
         c.sync_body();
         let again = compose::outgoing(&c.form());
-        let strip = |o: &crate::jmap::Outgoing| (o.text.clone(), o.html.clone().map(|h| crate::rte::html::without_marks(&h)));
+        // the empty paragraphs of the fresh reply's opening (the caret one and the blank line
+        // above the attribution) are not kept by the draft reopen, so they come out of the HTML
+        // the way blank lines come out of the text above
+        let strip = |o: &crate::jmap::Outgoing| {
+            (o.text.clone(), o.html.clone().map(|h| {
+                crate::rte::html::without_marks(&h).replace("<p style=\"margin:4px 0;\"><br></p>", "")
+            }))
+        };
         let (dt, dh) = strip(&direct);
         let (at, ah) = strip(&again);
         // the same lines at the same depth (blank separators, rules and an image's alt text aside)
@@ -525,10 +533,11 @@ fn toggling_the_pill_keeps_the_undo_history_and_undo_follows_the_fold() {
     c.toggle_quote();
     assert!(c.body.undo_steps() > steps, "the toggle is a step on top of what was typed");
     assert!(c.body.text().starts_with("Typed first.") && c.quote.as_ref().unwrap().open);
-    // undo the opening: folded again, the typed text still there, nothing doubled
+    // undo the opening: folded again, the typed text still there, nothing doubled (the blank
+    // line above the attribution stays with the fold)
     assert!(c.body.undo());
     c.track_quote();
-    assert_eq!(c.body.text(), "Typed first.");
+    assert_eq!(c.body.text(), "Typed first.\n");
     assert!(!c.quote.as_ref().unwrap().open);
     c.body_dirty = true;
     c.sync_body();
@@ -537,7 +546,7 @@ fn toggling_the_pill_keeps_the_undo_history_and_undo_follows_the_fold() {
     assert!(out.text.starts_with("Typed first."));
     // and the typed text is itself undoable after that
     assert!(c.body.undo());
-    assert_eq!(c.body.text(), "");
+    assert_eq!(c.body.text(), "\n");
 }
 
 /// Writes the Email/set objects of replies to the fixtures (for the live check against the local

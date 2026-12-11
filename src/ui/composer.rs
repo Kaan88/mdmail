@@ -6440,8 +6440,8 @@ mod tests {
         let _text_area = crate::ui::composer::quotes_on_text_area();
         let mut c = opened_reply(&reply_msg());
         assert!(c.quote_pill() && !c.quote.as_ref().unwrap().open);
-        // only the user's own text is in the text area
-        assert_eq!(c.body.text(), "");
+        // only the blank line above the attribution is in the text area until the user types
+        assert_eq!(c.body.text(), "\n");
         type_body(&mut c, "Sounds good.");
         let o = sent(&mut c);
         let h = o.html.clone().expect("a reply with its original goes out as text and HTML");
@@ -6592,7 +6592,7 @@ mod tests {
         let mut c = opened_reply(&reply_msg());
         assert!(c.rich_body_active() && c.format_allowed(), "a reply gets the formatting toolbar");
         assert!(c.quote_pill() && !c.quote.as_ref().unwrap().open);
-        assert!(c.body.text().starts_with("\nOn "), "the quote is one block after the text: {:?}", c.body.text());
+        assert!(c.body.text().starts_with("\n\nOn "), "the quote is one block behind the caret paragraph and the blank one: {:?}", c.body.text());
         bold_reply_text(&mut c, "Sounds good.");
         let o = sent(&mut c);
         let h = o.html.clone().unwrap();
@@ -6600,7 +6600,7 @@ mod tests {
         assert!(h.find("Sounds good.").unwrap() < h.find("wrote:").unwrap(), "{h}");
         assert_eq!(h.matches("<p>Lunch at <b>one</b>?</p><blockquote>older</blockquote>").count(), 1, "{h}");
         assert_eq!(h.matches("wrote:").count(), 1, "{h}");
-        assert!(o.text.starts_with("Sounds good.\nOn ") && o.text.contains("> Lunch at one?\n> > older"), "{}", o.text);
+        assert!(o.text.starts_with("Sounds good.\n\nOn ") && o.text.contains("> Lunch at one?\n> > older"), "{}", o.text);
         // the pill opens the quote under the text: the same message goes out, still formatted
         c.toggle_quote();
         assert!(c.quote.as_ref().unwrap().open && c.rich_body_active());
@@ -6742,7 +6742,7 @@ mod tests {
         let t = c.body.text().replace("> Lunch at one?", "> Lunch at two?");
         type_body(&mut c, &t);
         let o = sent(&mut c);
-        assert!(o.text.starts_with("Hi\nOn ") && o.text.contains("> Lunch at two?"), "{}", o.text);
+        assert!(o.text.starts_with("Hi\n\nOn ") && o.text.contains("> Lunch at two?"), "{}", o.text);
     }
 
     #[test]
@@ -6754,10 +6754,12 @@ mod tests {
         type_at(&mut c, 0, "Hi");
         let at = c.body.text().find("On ").unwrap();
         assert_eq!(&c.body.text()[..at], "Hi
+
 ");
-        // Delete at the end of the text joins the visible attribution line, as any paragraph
+        // Delete across the blank line at the end of the text joins the visible attribution
+        // line, as any paragraph
         let rich = c.rich_body.as_mut().unwrap();
-        assert!(rich.replace(2..3, ""));
+        assert!(rich.replace(2..4, ""));
         let h = rich_html(&mut c);
         assert!(h.contains("HiOn "), "{h}");
         assert_eq!(h.matches("<blockquote>older</blockquote>").count(), 1, "{h}");
