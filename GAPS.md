@@ -89,6 +89,10 @@ planned, or delete it:
 - **Copy to lists other accounts by GUID.** The message context menu's Copy to submenu names each
   account by its internal login id (`copy_account.rs` `copy_targets` pushes `login.clone()` as the
   label) instead of the account's name or address. Show the name/email the sidebar uses.
+- **Reader header: only the star is clickable.** The sender's avatar, name and address, "to me" and
+  the date do nothing (`reader_pane.rs` `Part` has no sender/recipient parts; never built, not a
+  0.11 regression). Bulwark: the sender opens a contact card (copy address, add to contacts, write
+  to, mails from this sender), "to me" expands the recipients/Show details panel (see above).
 
 ## Archived and deferred
 
