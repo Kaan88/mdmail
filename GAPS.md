@@ -75,6 +75,13 @@ planned, or delete it:
 - **Calendar and tasks are the jankiest part.** Marking a task complete in its pane makes the
   calendar and the pane flicker several times while it works. Tasks can't be marked complete
   from the task items themselves, only in the pane.
+  **Still open after 0.12.0** (owner, 2026-12-11, screen recording
+  `Videos\Screen Recordings\2026-12-11 22.53.17 mdmail.mp4`): the flicker remains on Calendar and
+  Tasks whenever an action happens. Ticking a task's circle (new in 0.12.0, #29) gives no
+  feedback or animation: the task is ticked and disappears at once. Follow Bulwark's tick
+  (the check fills, the row stays a moment struck through, then moves to Done). Single click
+  on an event still does not open the preview popover, and double click does not open the side
+  panel: both below are still to do.
   **Copy Bulwark's behaviour** (owner, 2026-12-11, replaces "both as a window"):
   - *Event, one click:* a preview popover beside the event: colour, title, date and time with the
     duration ("3 hr"), calendar, description, "Add a note…"; icons edit, delete, print, more, close.
@@ -129,6 +136,23 @@ planned, or delete it:
   while the composer closes and the undo toast animates; the review fixes added a page-hold wake
   (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
   (`procdump -ma <pid>`) to see the UI thread.
+- **AI panel toggle needs two clicks after another page (owner, 2026-12-11, after 0.12.0).** The
+  panel staying open across pages (#32) is wanted, but coming back to Mail from another page, the
+  rail button that opens and closes the assistant drawer takes two clicks to close it: the
+  button's state and the panel's disagree after the return (`ai.open` vs the kept panel,
+  `assistant_panel.rs`, `Shell::after`).
+- **Spam score: copy Bulwark 1:1 (owner, 2026-12-11, after 0.12.0).** mdmail shows the chip
+  ("Clean · -3.40") in the header next to "to me" on every message; the owner doesn't want it
+  there all the time. Bulwark shows no chip in the collapsed header. Its Show details is a two-
+  column panel:
+  - left: *Recipients & routing* (From with name over address, To, Sent, Received),
+    *Identifiers & threading* (Message ID, Thread ID, monospace), *Spam analysis* (Verdict pill,
+    Score, Level stars, Header);
+  - right: *Authentication & security* as green pass chips with their domain (SPF, DKIM, DMARC
+    with its policy, Reverse DNS with the IP, and "Spam Score 1.3 · ham" as one of the chips),
+    *Message properties* (Subject, Size · type).
+  Header line: "To: <address>" and "^ Hide details". Move the chip into the details and match
+  this layout (the owner's screenshot of Bulwark, 2026-12-11).
 - **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
