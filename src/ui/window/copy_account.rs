@@ -35,7 +35,7 @@ impl Shell {
         for (login, c) in &clients {
             let place = copymsg::Place { login: login.clone(), account: c.account.clone() };
             if c.session["accounts"][&place.account]["isReadOnly"] == true { continue; }
-            targets.push((place, login.clone()));
+            targets.push((place, copy_label(login)));
         }
         // the messages' own account first (its folders take a copy as a second folder)
         let own = |place: &copymsg::Place| items.iter().any(|(_, source)| source.login == place.login && source.account == place.account);
@@ -203,5 +203,24 @@ impl Shell {
                 sh.sync_list();
             });
         });
+    }
+}
+
+/// The Copy to submenu names an account as the sidebar does: the stored address of its login
+/// (the switcher's label), the login itself when nothing is stored for it.
+fn copy_label(login: &str) -> String {
+    let label = crate::oauth::login_label(login);
+    if label.trim().is_empty() { login.to_owned() } else { label }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_login_without_a_stored_address_says_its_login() {
+        // no row in the test run's login store: the login itself stands in
+        assert_eq!(copy_label("user@example.com"), "user@example.com");
+        assert_eq!(copy_label(""), "");
     }
 }
