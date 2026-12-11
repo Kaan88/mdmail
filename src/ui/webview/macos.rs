@@ -412,10 +412,14 @@ impl MailWeb {
         self.run(format!("window.__bb.at({})", y.max(0.0).round()));
     }
     pub fn show(&mut self, html: &str, script: bool, bg: &str) -> u64 {
-        self.document(html, script, bg, false)
+        self.document(html, script, bg, super::Under::Ground)
     }
     pub fn reshow(&mut self, html: &str, script: bool, bg: &str) -> u64 {
-        self.document(html, script, bg, true)
+        self.document(html, script, bg, super::Under::Keep)
+    }
+    /// Loads a message page with `under` under it until it is laid out (see [`super::Under`]).
+    pub fn show_under(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
+        self.document(html, script, bg, under)
     }
 
     fn next_show(&mut self) {
@@ -426,7 +430,7 @@ impl MailWeb {
         }
     }
 
-    fn document(&mut self, html: &str, script: bool, bg: &str, keep: bool) -> u64 {
+    fn document(&mut self, html: &str, script: bool, bg: &str, under: super::Under) -> u64 {
         self.next_show();
         let args = serde_json::json!([
             self.seq,
@@ -435,8 +439,7 @@ impl MailWeb {
             crate::mailview::mail_sandbox(script),
             crate::search_ui::body_terms()
         ]);
-        let keep = if keep { ";window.__bb.keep()" } else { "" };
-        self.run(format!("window.__bb.show(...{args}){keep}"));
+        self.run(format!("window.__bb.show(...{args}){}", under.suffix()));
         self.seq
     }
 
@@ -457,6 +460,10 @@ impl MailWeb {
     pub fn scroll(&self, key: &str) {
         self.script(&format!("window.__bb.scroll({})", serde_json::json!(key)));
     }
+
+    /// Whether the page is a composition layer (Windows only).
+    pub fn layered(&self) -> bool { false }
+
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -501,6 +508,10 @@ impl MailWeb {
         }
         Ok(n)
     }
+
+    /// Whether the keyboard is in the page: not followed on this system yet, so a popup over
+    /// the page leaves the keyboard where it is (`window/page_keys.rs` acts on Windows).
+    pub fn has_keyboard(&self) -> bool { false }
 
     pub fn focus(&self, into: bool) {
         let _ = if into {

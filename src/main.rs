@@ -247,9 +247,10 @@ mod reader_page_tests {
         // light: the page colour, white only under a mail that paints its own background
         assert_eq!(page("<p style=\"color:red\">x</p>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<body bgcolor=\"#fff\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
-        // a picture's or a cell's background is not the page's
+        // a picture's or a coloured cell's background is not the page's; a white box is: the mail was made on white
         assert_eq!(page("<p><img src=\"x.png\" style=\"background:#e8eef7\"></p>", false, true, &prefs, &a).2, "#fbfbfb");
-        assert_eq!(page("<table><tr><td bgcolor=\"#fff\">x</td></tr></table>", false, true, &prefs, &a).2, "#fbfbfb");
+        assert_eq!(page("<table><tr><td bgcolor=\"#fff\">x</td></tr></table>", false, true, &prefs, &a).2, "#ffffff");
+        assert_eq!(page("<table><tr><td bgcolor=\"#1a1a2e\">x</td></tr></table>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<style>body{background:#fff}</style><p>x</p>", false, true, &prefs, &a).2, "#ffffff");
         assert_eq!(page("<style>td.a{background:#eee}</style><p>x</p>", false, true, &prefs, &a).2, "#fbfbfb");
         assert_eq!(page("<body style=\"background:#eee\"><p>x</p></body>", false, true, &prefs, &a).2, "#ffffff");
@@ -595,34 +596,205 @@ pub(crate) fn page_for(m: &Value, prepared: Prepared, images: bool, prefs: &sett
     (html, script, bg, blocked)
 }
 
-/// Whether a mail paints a background of its own (then it keeps the white it was made on).
+/// Whether a mail paints a background of its own (then it keeps the white it was made on): on the
+/// body or html, or a white or near-white one on any element (Outlook signatures and blocks are
+/// made on white; on the reader's cream they would show as white boxes).
+///
+/// Only the mail's CSS and colour attributes count: the declarations in `style` attributes and
+/// in `<style>` rules, and `bgcolor` (and, on the body or html, `background`) attributes. Text,
+/// comments and every other attribute's value (`title`, `alt`, `data-*`, a link's address) are
+/// not looked at. One forward pass (`css_scan`): linear, and every offset sliced at is an ASCII
+/// delimiter's, so a char boundary.
 fn html_sets_background(h: &str) -> bool {
     let l = h.to_ascii_lowercase();
-    // the page's own: a background on the body or html tag, or a rule for body, html or :root.
-    // A picture's or a table cell's background is the message's box on the reader's page colour,
-    // not a page that is white around it
-    let tag_sets = |name: &str| {
-        let mut from = 0;
-        while let Some(at) = l[from..].find(name).map(|i| i + from) {
-            from = at + name.len();
-            let boundary = l[from..].chars().next().is_some_and(|c| c == '>' || c.is_whitespace());
-            if !boundary { continue; }
-            let tag = &l[from..l[from..].find('>').map_or(l.len(), |e| from + e)];
-            if tag.contains("bgcolor") || tag.contains("background") { return true; }
+    let mut found = false;
+    css_scan(&l, |what| {
+        found = match what {
+            // the page's own: any background on the body or html tag, or in a rule for body,
+            // html, :root or everything (a picture's or a coloured box's background is the
+            // message's box on the reader's page colour)
+            Css::Attr { tag: "body" | "html", name: "bgcolor" | "background", .. } => true,
+            Css::Decl { tag: Some("body" | "html"), prop, .. } => prop.starts_with("background"),
+            Css::Decl { tag: None, page_rule: true, prop, .. } if prop.starts_with("background") => true,
+            // a white box anywhere: `background` / `background-color` (not `background-image`)
+            Css::Decl { prop: "background" | "background-color", value, .. } => value_has_white(value, false),
+            Css::Attr { name: "bgcolor", value, .. } => value_has_white(value.trim(), true),
+            _ => false,
+        };
+        found
+    });
+    found
+}
+
+/// A rule's selector for the page itself: body, html, :root, or everything.
+fn page_selector(selector: &str) -> bool {
+    let word = |w: &str| selector.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == ':')).any(|x| x == w);
+    word("body") || word("html") || word(":root") || selector.trim() == "*"
+}
+
+/// A white colour value (`white`, `#fff`, `#fefefe`, `rgb(255,255,255)`; every channel >= 0xF5,
+/// opaque). `bare_hex`: a `bgcolor` attribute may leave out the `#`.
+fn is_near_white(t: &str, bare_hex: bool) -> bool {
+    let t = t.trim().trim_end_matches("!important").trim();
+    if matches!(t, "white" | "whitesmoke" | "snow" | "ivory" | "ghostwhite" | "floralwhite" | "mintcream" | "seashell") { return true; }
+    let hex = t.strip_prefix('#').or_else(|| bare_hex.then_some(t).filter(|h| matches!(h.len(), 3 | 6)));
+    if let Some(h) = hex {
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+        let b = h.as_bytes();
+        return match h.len() {
+            3 | 4 => b.iter().all(|&c| c == b'f'),
+            6 | 8 => (0..h.len() / 2).all(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).is_ok_and(|v| v >= if i == 3 { 0xFA } else { 0xF5 })),
+            _ => false,
+        };
+    }
+    if let Some(r) = t.strip_prefix("rgb(").or_else(|| t.strip_prefix("rgba(")) {
+        let inner = r.split(')').next().unwrap_or("");
+        let ch: Vec<f32> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|x| !x.is_empty()).enumerate().map(|(n, x)| match x.strip_suffix('%') {
+            Some(p) => p.parse::<f32>().map_or(-1.0, |v| if n == 3 { v / 100.0 } else { v * 2.55 }),
+            None => x.parse().unwrap_or(-1.0),
+        }).collect();
+        return ch.len() >= 3 && ch[..3].iter().all(|&v| v >= 245.0) && ch.get(3).is_none_or(|&a| a >= 0.98);
+    }
+    false
+}
+
+/// Whether a background value (a colour or a shorthand such as `#fff url(x) no-repeat`) has a white colour in it.
+fn value_has_white(v: &str, bare_hex: bool) -> bool {
+    let (mut depth, mut start) = (0i32, 0);
+    let mut toks = Vec::new();
+    for (i, c) in v.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_whitespace() && depth <= 0 => { if i > start { toks.push(&v[start..i]); } start = i + c.len_utf8(); }
+            _ => {}
         }
-        false
-    };
-    if tag_sets("<body") || tag_sets("<html") { return true; }
-    let mut from = 0;
-    while let Some(at) = l[from..].find("background").map(|i| i + from) {
-        from = at + "background".len();
-        // inside a rule: the selector is the text before the nearest `{` back from here
-        let Some(open) = l[..at].rfind('{') else { continue };
-        if l[open..at].contains('}') { continue; }
-        let start = l[..open].rfind(['}', '{', ';', '>']).map_or(0, |i| i + 1);
-        let selector = &l[start..open];
-        let word = |w: &str| selector.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == ':')).any(|x| x == w);
-        if word("body") || word("html") || word(":root") || selector.trim() == "*" { return true; }
+    }
+    if start < v.len() { toks.push(&v[start..]); }
+    toks.iter().any(|t| is_near_white(t, bare_hex))
+}
+
+/// What [`css_scan`] finds in lower-case HTML.
+#[derive(Debug)]
+enum Css<'a> {
+    /// An attribute of a tag (`tag` its name): `name="value"` (quoted or not; empty without `=`).
+    Attr { tag: &'a str, name: &'a str, value: &'a str },
+    /// A CSS declaration `prop: value`: in a tag's `style` attribute (`tag`), or in a `<style>`
+    /// rule (`tag` None; `page_rule`: the rule's selector is the page's own, [`page_selector`],
+    /// judged once per rule so a long selector with many declarations stays linear).
+    Decl { tag: Option<&'a str>, page_rule: bool, prop: &'a str, value: &'a str },
+}
+
+/// One forward pass over lower-case HTML: each tag's attributes and each CSS declaration (of a
+/// `style` attribute or a `<style>` element's rules), in order, to `seen` until it answers true.
+/// Comments are skipped; inside `<style>` the text is CSS to `</style` (a comment's `<!--` and
+/// `-->` there are how Word and Outlook wrap their rules: those rules count).
+fn css_scan<'a>(l: &'a str, mut seen: impl FnMut(Css<'a>) -> bool) {
+    let b = l.as_bytes();
+    let n = b.len();
+    let ws = |c: u8| c.is_ascii_whitespace();
+    let mut i = 0;
+    while i < n {
+        let Some(lt) = l[i..].find('<').map(|k| i + k) else { return };
+        i = lt + 1;
+        if b[i..].starts_with(b"!--") {
+            i = l[i + 3..].find("-->").map_or(n, |e| i + 3 + e + 3);
+            continue;
+        }
+        let closing = b.get(i) == Some(&b'/');
+        let name_at = i + usize::from(closing);
+        if !b.get(name_at).is_some_and(u8::is_ascii_alphabetic) {
+            // `<!doctype …>`, `<?xml …>`, `</ >`: to its end; a `<` of the text (`a < b`): text
+            if matches!(b.get(i), Some(b'!' | b'?' | b'/')) { i = l[i..].find('>').map_or(n, |e| i + e + 1); }
+            continue;
+        }
+        let mut j = name_at;
+        while j < n && !ws(b[j]) && b[j] != b'>' && b[j] != b'/' { j += 1; }
+        let tag = &l[name_at..j];
+        // the attributes, to the tag's `>`
+        loop {
+            while j < n && (ws(b[j]) || b[j] == b'/') { j += 1; }
+            if j >= n { return; }
+            if b[j] == b'>' { j += 1; break; }
+            let a = j;
+            while j < n && !ws(b[j]) && !matches!(b[j], b'>' | b'/' | b'=') { j += 1; }
+            // a lone `=` (`<td =x>`): taken as a name's first character, as browsers do
+            if j == a { j += 1; }
+            let name = &l[a..j];
+            let mut k = j;
+            while k < n && ws(b[k]) { k += 1; }
+            let mut value = "";
+            if b.get(k) == Some(&b'=') {
+                k += 1;
+                while k < n && ws(b[k]) { k += 1; }
+                match b.get(k) {
+                    Some(&q @ (b'"' | b'\'')) => {
+                        let e = l[k + 1..].find(q as char).map_or(n, |e| k + 1 + e);
+                        value = &l[k + 1..e];
+                        k = (e + 1).min(n);
+                    }
+                    _ => {
+                        let s = k;
+                        while k < n && !ws(b[k]) && b[k] != b'>' { k += 1; }
+                        value = &l[s..k];
+                    }
+                }
+                j = k;
+            }
+            if closing { continue; }
+            if seen(Css::Attr { tag, name, value }) { return; }
+            if name == "style" && css_declarations(value, |prop, v| seen(Css::Decl { tag: Some(tag), page_rule: false, prop, value: v })) { return; }
+        }
+        if tag == "style" && !closing {
+            let end = l[j..].find("</style").map_or(n, |e| j + e);
+            if css_rules(&l[j..end], &mut seen) { return; }
+            i = end;
+        } else {
+            i = j;
+        }
+    }
+}
+
+/// The rules of a stylesheet: each block's declarations with the selector before its `{` (an
+/// `@media` block's rules each with their own). True when `seen` answered true.
+fn css_rules<'a>(css: &'a str, seen: &mut impl FnMut(Css<'a>) -> bool) -> bool {
+    // the open rule: whether its selector is the page's own (None: no rule open)
+    let (mut start, mut rule) = (0, None);
+    for (i, c) in css.bytes().enumerate() {
+        match c {
+            b'{' => { rule = Some(page_selector(&css[start..i])); start = i + 1; }
+            b'}' => {
+                if let Some(page_rule) = rule.take() {
+                    if css_declarations(&css[start..i], |prop, value| seen(Css::Decl { tag: None, page_rule, prop, value })) { return true; }
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The declarations of a CSS block (`prop: value; …`, a `;` in parentheses kept in its value),
+/// properties trimmed. True when `seen` answered true.
+fn css_declarations<'a>(css: &'a str, mut seen: impl FnMut(&'a str, &'a str) -> bool) -> bool {
+    let (mut depth, mut start) = (0i32, 0);
+    let b = css.as_bytes();
+    for i in 0..=b.len() {
+        let end = match b.get(i) {
+            Some(b'(') => { depth += 1; false }
+            Some(b')') => { depth -= 1; false }
+            Some(b';') => depth <= 0,
+            Some(_) => false,
+            None => true,
+        };
+        if !end { continue; }
+        let decl = &css[start..i];
+        start = i + 1;
+        depth = 0;
+        if let Some((prop, value)) = decl.split_once(':') {
+            if seen(prop.trim(), value) { return true; }
+        }
     }
     false
 }
@@ -1225,4 +1397,120 @@ mod draft_marks_tests {
 pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
     bytes.as_ref().iter().fold(String::new(), |mut s, b| { let _ = write!(s, "{b:02x}"); s })
+}
+
+#[cfg(test)]
+mod page_background_tests {
+    use super::html_sets_background as sets;
+
+    #[test]
+    fn a_white_box_anywhere_keeps_the_mail_on_white() {
+        assert!(sets("<p>Hi</p><table bgcolor=\"#ffffff\"><tr><td>Regards</td></tr></table>"));
+        assert!(sets("<table BGCOLOR=white><tr><td>x</td></tr></table>"));
+        assert!(sets("<div style=\"background-color:#ffffff;padding:4px\">x</div>"));
+        assert!(sets("<div style='color:#000; background: #FEFEFE'>x</div>"));
+        assert!(sets("<table><tr><td style=\"background:rgb(255,255,255)\">x</td></tr></table>"));
+        assert!(sets("<td style=\"background-color: rgb( 255, 255, 255 ) !important\">x</td>"));
+        assert!(sets("<p style=\"background:#fff url(x.png) no-repeat\">x</p>"));
+        assert!(sets("<style>.sig{background-color:white}</style><p class=sig>x</p>"));
+        assert!(sets("<style>td { background: #fdfdfd; }</style><table><tr><td>x</td></tr></table>"));
+    }
+
+    #[test]
+    fn body_and_html_still_count() {
+        assert!(sets("<body bgcolor=\"#336699\"><p>x</p></body>"));
+        assert!(sets("<html style=\"background:#123456\"><body>x</body></html>"));
+        assert!(sets("<style>body{background:#123456}</style><p>x</p>"));
+        assert!(sets("<style>html,:root{background-color:#eee}</style><p>x</p>"));
+    }
+
+    #[test]
+    fn other_boxes_and_words_stay_on_the_page_colour() {
+        assert!(!sets("<table bgcolor=\"#1a1a2e\"><tr><td>Banner</td></tr></table>"));
+        assert!(!sets("<div style=\"background:#0b3d91\">x</div>"));
+        assert!(!sets("<blockquote style=\"background:#f0f0f0\">quote</blockquote>"));
+        assert!(!sets("<td bgcolor=\"#f4f4f4\">x</td>"));
+        assert!(!sets("<div style=\"background-image:url(white.png)\">x</div>"));
+        assert!(!sets("<div style=\"background:url(white.png)\">x</div>"));
+        assert!(!sets("<p>The background: white and bgcolor=#fff words</p>"));
+        assert!(!sets("<p>Hello</p><div>plain</div>"));
+    }
+
+    #[test]
+    fn non_ascii_spaces_and_text_around_values_do_not_panic() {
+        assert!(!sets("<p style=\"background:#eee\u{a0}\">x</p>"));
+        assert!(sets("<p style=\"background:#fff\u{3000}url(x.png)\">x</p>"));
+        assert!(sets("<p style=\"background:url(x.png)\u{2003}#ffffff\u{2028}\">x</p>"));
+        let mixed = "<p>日本語\u{a0}テキスト</p><td style=\"color:#000;\u{3000}background:\u{a0}#fefefe\u{2003}\">é</td><div style='background:\u{a0}\u{a0}#123\u{3000}'>ß</div><td bgcolor=\"\u{a0}\u{3000}\">ü</td>";
+        assert!(sets(mixed));
+        assert!(!sets("<p>日本語\u{a0}x</p><td style=\"background:\u{a0}#123\u{3000}\">é</td><b>background:\u{3000}</b>"));
+        for cut in 0..mixed.len() { if mixed.is_char_boundary(cut) { let _ = sets(&mixed[..cut]); } }
+    }
+
+    #[test]
+    fn a_hostile_mail_is_scanned_in_linear_time() {
+        let big = format!("<p style=\"{}\">x</p>", "background:".repeat(190_000));
+        let t = std::time::Instant::now();
+        assert!(!sets(&big));
+        let big = format!("<style>a{{{}}}</style>", "background:".repeat(190_000));
+        assert!(!sets(&big));
+        let big = "<p>background: white</p>".repeat(90_000);
+        assert!(!sets(&big));
+        assert!(t.elapsed().as_millis() < 15_000, "{:?}", t.elapsed());
+        // a long selector with many background declarations: the selector is judged once
+        let t = std::time::Instant::now();
+        let big = format!("<style>{}{{{}}}</style>", ".a ".repeat(170_000), "background:x;".repeat(50_000));
+        assert!(big.len() > 500_000 + 50_000 * 13);
+        assert!(!sets(&big));
+        assert!(t.elapsed().as_millis() < 15_000, "{:?}", t.elapsed());
+    }
+
+    /// L1: only CSS and colour attributes count, never another attribute's words.
+    #[test]
+    fn other_attributes_words_do_not_count() {
+        assert!(!sets("<span title=\"background: white\">x</span>"));
+        assert!(!sets("<span title='background:#fff'>x</span>"));
+        assert!(!sets("<img alt=\"background:white\" src=\"a.png\">"));
+        assert!(!sets("<div data-style=\"background:#ffffff\" data-bgcolor=\"#fff\">x</div>"));
+        assert!(!sets("<div data-x='x\" style=\"background:#fff'>x</div>"), "a quote of the other kind is the value's");
+        assert!(!sets("<a title=\"bgcolor=#fff\" href=\"#\">x</a>"));
+        assert!(!sets("<body title=\"background\"><p>x</p></body>"), "the body's own title");
+        assert!(!sets("<body data-background=\"x\"><p>x</p></body>"));
+        // style= and bgcolor= still do, after other attributes, unquoted or with spaces round `=`
+        assert!(sets("<span title=\"background: white\" style=\"background:#fff\">x</span>"));
+        assert!(sets("<td title=\"x\" bgcolor = \"#ffffff\">x</td>"));
+        assert!(sets("<td class=a style = 'background-color: white'>x</td>"));
+        assert!(sets("<div style=\"color:red;background:url(data:image/png;base64,AAAA) white\">x</div>"));
+        assert!(sets("<body background=\"paper.png\"><p>x</p></body>"));
+        assert!(sets("<style>@media screen { .sig { background: #fff } }</style>"));
+        assert!(!sets("<style>.a{color:red}</style><p>background:#fff</p>"));
+        // text that looks like a tag's start, a doctype, a stray `=`
+        assert!(!sets("<!doctype html><p>a < b and background:#fff</p>"));
+        assert!(sets("<!doctype html><td =x bgcolor=#fff>x</td>"));
+        // a closing tag's attributes are nothing
+        assert!(!sets("<p>x</p style=\"background:#fff\">"));
+    }
+
+    #[test]
+    fn links_comments_and_clear_whites_do_not_count() {
+        assert!(sets("<style><!-- .sig{background:#fff} --></style><p class=sig>x</p>"));
+        assert!(!sets("<style><!-- .sig{background:#123} --></style><p>x</p>"));
+        assert!(sets("<td style=\"background:rgb(255 255 255 / 100%)\">x</td>"));
+        assert!(!sets("<td style=\"background:rgb(255 255 255 / 0%)\">x</td>"));
+        assert!(sets("<td style=background:#fff>x</td>"));
+        assert!(!sets("<a href=\"https://x/?background=white\">x</a>"));
+        assert!(!sets("<a href=\"https://x/?a=1&bgcolor=ffffff\">x</a>"));
+        assert!(!sets("<!-- <td bgcolor=\"#fff\"> --><p>x</p>"));
+        assert!(sets("<!-- c --><td bgcolor=\"#fff\">x</td>"));
+        assert!(!sets("<td style=\"background:rgba(255,255,255,0)\">x</td>"));
+        assert!(!sets("<td style=\"background:#fff0\">x</td>"));
+        assert!(!sets("<td style=\"background:#ffffff00\">x</td>"));
+        assert!(sets("<td style=\"background:rgba(255,255,255,1)\">x</td>"));
+        assert!(sets("<td style=\"background:#ffff\">x</td>"));
+        assert!(sets("<td bgcolor=\"ffffff\">x</td>"));
+        assert!(sets("<td bgcolor=ffffff>x</td>"));
+        for c in ["whitesmoke", "snow", "ivory", "#fffafa", "#f5f5f5"] { assert!(sets(&format!("<td style=\"background:{c}\">x</td>")), "{c}"); }
+        assert!(sets("<td style=\"background:url('a.png') white\">x</td>"));
+        assert!(!sets("<td style=\"background:url('a.png') #123\">x</td>"));
+    }
 }

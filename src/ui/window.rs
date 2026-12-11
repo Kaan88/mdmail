@@ -43,6 +43,10 @@ mod mail_transfer;
 mod copy_account;
 mod textboxes;
 mod thread_web;
+mod page_keys;
+// the message pages as composition layers (Windows)
+#[cfg(windows)]
+mod layers;
 mod winmenu;
 #[cfg(test)]
 mod safety_tests;
@@ -2074,7 +2078,12 @@ impl Shell {
         if self.tab != Tab::All { mail::keep_listed(id); }
         let listed = if id == demo::LONG_ID { None } else { mail::email(id) };
         let me = self.me();
+        // the message on screen goes at the click, its page too: the reader's own ground shows
+        // until the next one is ready (then its skeleton, after `SHOW_AFTER`), never the one before
+        if self.reader.guard.current() != Some(id) { self.page_away(); }
         let seq = self.reader.opening(id, listed.as_ref(), &me);
+        // the messages next to it are warmed now, alongside its own load
+        self.prefetch_bodies(id, &[]);
         self.rx.layout_preview = mode == OpenMode::LayoutPreview;
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
@@ -2122,10 +2131,11 @@ impl Shell {
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
                 let want_thread = crate::msgload::threading(&settings::snapshot());
+                let tid = crate::msgload::list_thread(&id);
                 let observe = self.ai_reader_observer();
                 std::thread::spawn(move || {
                     let res = crate::assistant::tools::mail_observer::reader(&c, observe, || {
-                        crate::msgload::fetch_for_open(&c, &id, want_thread)
+                        crate::msgload::fetch_for_open_in(&c, &id, want_thread, tid)
                     }).map(|(m, t)| {
                         let prepared = crate::msgload::prepared_body(&c, &id, &m);
                         (m, t.map(|t| t.as_ref().clone()).unwrap_or_default(), Some(prepared))
@@ -2442,9 +2452,10 @@ impl Shell {
             // so they follow the window as before
             let live = self.rx.place == Some(crate::ui::webview::Place::Shown) && !self.rx.covered && self.reader.conv.is_none() && self.reader_shown();
             match crate::current_page(&settings::snapshot()).filter(|_| self.reader.html && self.rx.msg.is_some()) {
-                Some((html, script, page_bg)) => if let Some(w) = self.web.as_mut() {
-                    self.rx.seq = w.reshow(&html, script, &page_bg);
-                    self.reader.web_waiting = true;
+                Some((html, script, page_bg)) => if self.web.is_some() {
+                    // (the message the page shows stays under it, at its scroll position; not one
+                    // the page showed before this message, which is still on its way)
+                    self.page_show(&html, script, &page_bg, true);
                     // a still parked under a popup was the old theme: the page shows again
                     if !self.rx.covered { self.reader.show_still = false; }
                     hold = live && colours.pal != self.col.pal;
@@ -3577,6 +3588,8 @@ impl Shell {
         if !matches!(self.menu, Some(winmenu::WinMenu::Tree(..))) { self.folder_picker_input.cancel(cx); }
         // the body's menu gone: the page gets the keyboard back (`window/body_ctx.rs`)
         self.body_after(cx);
+        // a popup over a page with the keyboard takes it, and gives it back (`window/page_keys.rs`)
+        self.page_keys_after(cx);
         if let Some(composer) = &mut self.composer { composer.sync_formatted_body(); }
         // a view left: its text boxes' drags, menus and timers end
         self.text_view_check(cx);
@@ -3724,6 +3737,9 @@ impl Shell {
         if cmd == "composer" { return Some(self.compose_command(cx, rest)); }
         if cmd == "settings" { return Some(self.settings_command(cx, rest)); }
         if cmd == "files" { return Some(self.files_command(cx, rest)); }
+        // the pages as composition layers (Windows): their state, and a rebuild of the host's side
+        #[cfg(windows)]
+        if cmd == "layers" { return Some(self.layers_command(cx, rest)); }
         if cmd == "cal" { return Some(self.cal_command(cx, rest)); }
         if cmd == "contacts" { return Some(self.contacts_command(cx, rest)); }
         if cmd == "body" { return Some(self.body_command(cx, rest)); }
@@ -3859,6 +3875,12 @@ impl Shell {
             "type" => { self.event(cx, Event::Text(rest.to_string())); "ok".into() }
             "focus-lost" if self.demo => {
                 self.event(cx, Event::Focus(false));
+                "ok".into()
+            }
+            // the host's word that a held left press was lost (the window lost the keyboard
+            // with the button down: `Event::PressLost`)
+            "press-lost" if self.demo => {
+                self.event(cx, Event::PressLost { button: Button::Left });
                 "ok".into()
             }
             // the keyboard's Menu key (`menukey`, or `menukey held` for a repeat of a held key)
@@ -4925,6 +4947,9 @@ impl App for Shell {
             if let Some(method) = self.signin.server_presented(report.frame) { self.submit_signin(cx, method); }
         }
         self.ai_frame_presented(cx, report);
+        // layers: the pages are sized after the frame that moved their slots is on screen
+        #[cfg(windows)]
+        self.layers_presented(cx);
         let Some(dialog) = self.rx.code.as_mut() else { return };
         let pointer = if self.background { Some(self.pointer) }
             else { super::code_dialog::native_pointer(cx.window(), cx.scale()) };
@@ -5035,6 +5060,12 @@ impl App for Shell {
             Event::FileHovered(_) => { self.file_hover(cx, file_drop::DropSource::Host, true); return; }
             Event::FileHoverCancelled => { self.file_hover(cx, file_drop::DropSource::Host, false); return; }
             Event::FileDropped(_) => return,
+            // the host made its layers again (a lost graphics device): the pages attach again
+            #[cfg(windows)]
+            Event::LayersRebuilt => { self.layers_rebuilt(cx); return; }
+            // a screen reader started while the pages are layers: they become windowed (S9)
+            #[cfg(windows)]
+            Event::Focus(true) => self.layers_screen_reader(cx),
             _ => {}
         }
         if self.editor_write_pending() {
@@ -5129,6 +5160,9 @@ impl App for Shell {
         if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
         // wherever the event goes, this is where the pointer is
         if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // a page shown as a layer (Windows) has no window of its own: the pointer over it is its
+        #[cfg(windows)]
+        if self.page_pointer(cx, &event) { return; }
         // a key, typed text or a press: the caret is solid from here and blinks again later
         if matches!(event, Event::Key(_) | Event::Text(_) | Event::Preedit(_) | Event::Press { .. }) { super::caret::restart(); }
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
@@ -5326,8 +5360,8 @@ impl App for Shell {
                 if t != self.hover {
                     let old = std::mem::replace(&mut self.hover, t);
                     self.redraw_targets(cx, old, t);
-                    // resting on a folder fetches its list ahead of the click
-                    if matches!(t, Some(Target::TreeRow(_))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
+                    // resting on a folder fetches its list ahead of the click, on a message its body
+                    if matches!(t, Some(Target::TreeRow(_) | Target::ListRow(_) | Target::RowControl(..))) { self.timers.arm(Timer::Prefetch, cx.now()); } else { self.timers.cancel(Timer::Prefetch); }
                 }
                 // the scrollbars widen under the pointer
                 let (lx, ly) = self.last_move;
@@ -5528,6 +5562,9 @@ impl App for Shell {
     }
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        // layers (Windows): the screen reader's check (S9)
+        #[cfg(windows)]
+        if self.layers_timer(cx, name) { return; }
         if self.scrollbars_timer(cx, name) { return; }
         if name == "centre-bar" { self.centre_bar_timer(cx, name); return; }
         if name == "files-preview-bar" { self.files_preview_bar_timer(cx, name); return; }
@@ -5743,6 +5780,9 @@ impl App for Shell {
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
         let _selection = super::selection::frame(cx.high_contrast());
+        // layers (Windows): pages dropped whole (a session's card pool) take their layers along
+        #[cfg(windows)]
+        super::webview::win_layer::reap(cx);
         // a switch draws the old view as it was (input is blocked); only a sign-out shows its card
         if self.signing_out && !self.switching {
             // nothing of the window's menu outlives the sign-out card
@@ -5832,6 +5872,10 @@ impl App for Shell {
                 self.settings_motion_content(cx, p);
                 if self.view == RailItem::Settings { self.settings_animating(cx, &f); }
             }
+            // the pages shown as layers (Windows): here in the frame, over the content and under
+            // everything drawn from here on (a toast, the tooltip, a dialog, a menu, its scrim)
+            #[cfg(windows)]
+            self.put_page_layers(cx, p, &f);
             if meets(damage, f.assistant) && f.assistant.w > 0.0 && f.assistant.h > 0.0 {
                 self.draw_ai(cx, p, &f);
             }
@@ -5863,6 +5907,9 @@ impl App for Shell {
         let tip = self.draw_tip(p, w, h);
         let toast_height = if preview { self.preview_toast_height() } else { 0.0 };
         self.draw_files_overlays(p, &f, toast_height);
+        // the Files preview's page (layers, Windows): over its own overlay, under the rest
+        #[cfg(windows)]
+        self.put_files_layer(cx, p);
         if preview {
             toast_page.h -= self.files_toast_offset();
             self.draw_toasts(cx, p, toast_page);
