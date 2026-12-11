@@ -33,7 +33,7 @@ reviews come later, from the owner and Fable, in the local session. The full tod
 
 ## Todos, in order
 
-1. **`todo/copy-to-names`.** Copy to lists other accounts by GUID. `src/copy_account.rs`
+1. **`todo/copy-to-names`.** Copy to lists other accounts by GUID. `src/ui/window/copy_account.rs`
    `copy_targets` uses `login.clone()` as the label. Use the account's display name or address,
    as the sidebar does.
 2. **`todo/not-spam`.** In the Spam folder the reader toolbar offers Spam. There it must be Not spam
