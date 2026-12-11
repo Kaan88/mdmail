@@ -150,6 +150,13 @@ pub struct Rx {
     /// The page's show number, and the one on screen.
     pub seq: u64,
     pub revealed: u64,
+    /// The list row whose message the page shows (as of its last reveal), and the row of the show
+    /// it waits for (with its number): only that same message may stay under a new show
+    /// (`webview::Under`); any other goes from view at once.
+    pub page_on: Option<String>,
+    pub page_next: Option<(u64, String)>,
+    /// When the page was last asked to show a message (`page_held`'s limit).
+    pub page_since: Option<std::time::Instant>,
     pub shell_ready: bool,
     pub web_error: Option<String>,
     /// The next show of this message keeps its links off (a reload, an attached .eml).
@@ -223,6 +230,16 @@ pub struct Rx {
     pub(super) page_ptr: super::layers::PagePointer,
 }
 
+/// The longest a page laying out another message is kept out of view (`Shell::page_held`): one
+/// that never says it is laid out shows as it is after this.
+pub(super) const PAGE_HOLD_MAX: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Whether the page is kept out of view now: it waits for another message (`fresh`), asked for
+/// at `since`, not longer than `PAGE_HOLD_MAX`.
+pub(super) fn page_held_at(waiting: bool, fresh: bool, since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    waiting && fresh && since.is_some_and(|t| now.saturating_duration_since(t) < PAGE_HOLD_MAX)
+}
+
 impl Rx {
     fn eml_export_source(&self) -> Option<(Arc<Value>, String)> {
         Some((self.msg.clone()?, self.shown_row.clone()?))
@@ -288,11 +305,15 @@ impl Shell {
                 cx.request_redraw_all();
             }
             // a page in new theme colours swaps in at once: the window's colours change with it
-            WebEvent::Ready(n) => { let fade = cx.anim().animates() && self.rx.theme_hold.is_none(); if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
+            // another message shows at once, in one frame (the reader's ground or skeleton before it);
+            // the same message shown again fades in over itself
+            WebEvent::Ready(n) => { let fade = cx.anim().animates() && self.rx.theme_hold.is_none() && !self.reader.web_fresh; if let Some(w) = self.web.as_mut() { w.reveal(n, fade); } }
             WebEvent::Revealed(n) => {
                 if n == self.rx.seq {
                     self.rx.revealed = n;
+                    if let Some((_, row)) = self.rx.page_next.take().filter(|(k, _)| *k == n) { self.rx.page_on = Some(row); }
                     self.reader.web_waiting = false;
+                    self.reader.web_fresh = false;
                     self.end_theme_hold(cx);
                     cx.request_redraw_all();
                 }
@@ -395,10 +416,62 @@ impl Shell {
     pub(super) fn show_page(&mut self) {
         let prefs = settings::snapshot();
         let Some((html, script, bg)) = crate::current_page(&prefs) else { return };
-        if let Some(w) = self.web.as_mut() {
-            self.rx.seq = w.show(&html, script, &bg);
-            self.reader.web_waiting = true;
-        }
+        self.page_show(&html, script, &bg, false);
+    }
+
+    /// Loads the open message's page. The message the page shows now stays under it only when
+    /// it is this same message (shown again: images, a conversation's fill; `keep`: new colours, at
+    /// its scroll position). Another message goes from view at once, and the page itself is kept
+    /// out of view until the new one is laid out (`page_held`): the reader's own ground shows,
+    /// then its skeleton if that takes `SHOW_AFTER`, and the new message fades in from the ground.
+    pub(super) fn page_show(&mut self, html: &str, script: bool, bg: &str, keep: bool) {
+        let Some(w) = self.web.as_mut() else { return };
+        let row = self.rx.shown_row.clone();
+        // another message's page not yet revealed: the frame on screen may be its, never kept under
+        if self.rx.page_next.as_ref().is_some_and(|(_, r)| Some(r) != row.as_ref()) { self.rx.page_on = None; }
+        let under = match webview::Under::of(self.rx.page_on.as_deref(), row.as_deref()) {
+            webview::Under::Same if keep => webview::Under::Keep,
+            u => u,
+        };
+        self.rx.seq = w.show_under(html, script, bg, under);
+        self.rx.page_next = row.map(|r| (self.rx.seq, r));
+        self.rx.page_since = Some(std::time::Instant::now());
+        self.reader.web_waiting = true;
+        self.reader.web_fresh = under == webview::Under::Ground;
+    }
+
+    /// The open message's page waits for another message to lay out, out of view: the reader's
+    /// own ground shows there, and its skeleton once that takes `SHOW_AFTER`. Layers (Windows)
+    /// only: a layer is held (`MailWeb::hold`: not drawn, still working at its place). A windowed
+    /// page (the fallback, macOS, Linux) shows meanwhile, its own ground only (the message before
+    /// went from view at the click, `away`): one parked or hidden is slower to lay out (WebKitGTK
+    /// without parking would not at all). A page that has not said it is laid out after
+    /// `PAGE_HOLD_MAX` shows as it is.
+    pub(super) fn page_held(&self) -> bool {
+        self.page_layered() && page_held_at(self.reader.web_waiting, self.reader.web_fresh, self.rx.page_since, std::time::Instant::now())
+    }
+
+    /// The open message's page is a composition layer (Windows) that can be held.
+    fn page_layered(&self) -> bool {
+        #[cfg(windows)]
+        { self.web.as_ref().is_some_and(MailWeb::can_hold) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
+    /// The page is held out of view this frame (`page_held`), or another message's body is on its
+    /// way after one was shown: the layer keeps working at its place instead of being hidden, so
+    /// the next message lays out at once when its body lands.
+    pub(super) fn page_hold_now(&self) -> bool {
+        let shown = !self.signing_out && self.reader_shown() && self.view == RailItem::Mail;
+        shown && self.page_layered() && (self.page_held() || (self.reader.shown == rp::Shown::Loading && self.rx.page_on.is_some()))
+    }
+
+    /// Another message is opening (`open_message_in`): the one the page shows goes from view now,
+    /// not when the next one's page is asked for, so a windowed page shown again for it never
+    /// shows the one before for a frame (`away`).
+    pub(super) fn page_away(&mut self) {
+        if let Some(w) = self.web.as_ref() { w.script(&format!("window.__bb.away({})", serde_json::Value::from(crate::mailview::reader_bg()))); }
     }
 
     /// Nothing is open: the page, the body state and the banners' state go.
@@ -411,6 +484,8 @@ impl Shell {
         self.rx.closed.clear();
         self.risky_close();
         self.rx.code = None;
+        self.rx.page_on = None;
+        self.rx.page_next = None;
         if let Some(w) = self.web.as_mut() { w.blank(&crate::mailview::reader_bg()); }
     }
 
@@ -541,6 +616,7 @@ impl Shell {
             self.rx.shell_ready = false;
             self.reader.html = false;
             self.reader.web_waiting = false;
+            self.reader.web_fresh = false;
             self.rx.web_error = Some(format!("{} stopped while displaying this message.", webview::ENGINE));
             self.rx.place = None;
             self.rx.preview = None;
@@ -635,6 +711,8 @@ impl Shell {
         self.apply_timers(cx);
         if self.rx.cards.moving { cx.animating(f.reader); }
         let Some(w) = self.web.as_ref() else { return };
+        #[cfg(windows)]
+        if self.page_hold_now() { w.hold(cx); self.rx.place = Some(Place::Parked); return; }
         let slot = self.reader_page_slot(f);
         // layers: a still shows only for a screenshot (the page is not in the frame's pixels)
         #[cfg(not(target_os = "macos"))]
@@ -749,6 +827,8 @@ impl Shell {
         self.conv_open(cx, id, &thread, false);
         self.reader.html = has_html && self.web_ok(cx);
         if self.reader.html { self.show_page(); }
+        // and its conversation's neighbours, now that they are known
+        self.prefetch_bodies(id, &crate::msgload::thread_rows(id, &thread));
         self.refresh_banners();
         self.want_thumbs();
     }
@@ -3030,5 +3110,27 @@ mod delete_conversation_tests {
         mail::set_rows_for_test(false, vec![json!({"id": "a", "threadId": "t1"})]);
         assert_eq!(sh.delete_conversation_label(&one("a"), false), None);
         mail::set_rows_for_test(false, vec![]);
+    }
+}
+
+#[cfg(test)]
+mod page_hold_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_page_laying_out_another_message_is_held_for_a_while_only() {
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + Duration::from_millis(n);
+        // another message laying out: held (the reader's ground, then its skeleton, shows)
+        assert!(page_held_at(true, true, Some(t0), at(10)));
+        assert!(page_held_at(true, true, Some(t0), at(2000)));
+        // the same message shown again (images, new colours): it stays on screen under the new frame
+        assert!(!page_held_at(true, false, Some(t0), at(10)));
+        // laid out and revealed: on screen
+        assert!(!page_held_at(false, true, Some(t0), at(10)));
+        // a page that never says it is laid out shows as it is after the limit
+        assert!(!page_held_at(true, true, Some(t0), t0 + PAGE_HOLD_MAX));
+        assert!(!page_held_at(true, true, None, at(10)));
     }
 }

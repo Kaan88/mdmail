@@ -32,6 +32,22 @@ pub(super) fn demo_latency() -> Duration {
     if ms > 0 && demo::enabled() { Duration::from_millis(ms.min(10_000)) } else { Duration::ZERO }
 }
 
+/// The demo's stand-in for the body prefetch: with `MDMAIL_DEMO_LATENCY_MS`, messages not opened
+/// yet are "fetched" one after the other, each after the delay, as a server's would be, and then
+/// open at once (`open_message_in`). Without it every demo message opens at once anyway.
+fn demo_warm(ids: Vec<String>) {
+    let lat = demo_latency();
+    if lat.is_zero() { return; }
+    let todo: Vec<String> = ids.into_iter().filter(|i| demo_opened().lock().is_ok_and(|s| !s.contains(i))).collect();
+    if todo.is_empty() { return; }
+    std::thread::spawn(move || {
+        for id in todo {
+            std::thread::sleep(lat);
+            if let Ok(mut s) = demo_opened().lock() { s.insert(id); }
+        }
+    });
+}
+
 fn demo_key(account: usize, filter: &Value, collapse: bool) -> String { listcache::key(&format!("demo{account}"), filter, None, collapse) }
 
 impl Shell {
@@ -213,10 +229,36 @@ impl Shell {
         self.prefetch_all(ids, Duration::from_millis(600), false);
     }
 
-    /// The pointer came to rest on a folder of the tree (`Timer::Prefetch`): its list is fetched.
+    /// The pointer came to rest on a folder of the tree (`Timer::Prefetch`): its list is fetched;
+    /// on a message of the list: its body.
     pub(super) fn prefetch_hovered(&mut self) {
-        let Some(Target::TreeRow(i)) = self.hover else { return };
-        if let Some(Key::Folder(id)) = self.tree.outline.visible().get(i).map(|r| r.id.clone()) { self.prefetch_folder(&id); }
+        match self.hover {
+            Some(Target::TreeRow(i)) => {
+                if let Some(Key::Folder(id)) = self.tree.outline.visible().get(i).map(|r| r.id.clone()) { self.prefetch_folder(&id); }
+            }
+            Some(Target::ListRow(r) | Target::RowControl(r, _)) => {
+                let Some(id) = self.mlist.rows.get(r).map(|row| row.id.clone()) else { return };
+                if self.reader.guard.is_open(&id) { return; }
+                match &self.session {
+                    Session::Live { .. } => crate::msgload::prefetch_one(&id),
+                    Session::Demo { .. } => demo_warm(vec![id]),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The messages around the open one (`id`) are warmed in the body cache (`msgload::prefetch`):
+    /// the next ones in the direction of travel, the one behind and its conversation neighbours
+    /// (`thread`), so moving through the list with the arrows or the mouse shows each at once.
+    pub(super) fn prefetch_bodies(&mut self, id: &str, thread: &[crate::msgload::ThreadMsg]) {
+        if !matches!(self.session, Session::Live { .. } | Session::Demo { .. }) { return; }
+        let list: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone()).collect();
+        match &self.session {
+            Session::Live { .. } => crate::msgload::prefetch(&list, thread, id, crate::msgload::threading(&settings::snapshot())),
+            _ => demo_warm(crate::msgload::prefetch_ids(&list, thread, id)),
+        }
     }
 
     /// What the preload holds, for the automation channel and the report.

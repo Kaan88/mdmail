@@ -248,9 +248,14 @@ return r.left>=p.left&&r.right<=p.right&&r.top>=p.top&&r.top<p.bottom&&(r.bottom
 addEventListener('resize',function(){if(cbox)requestAnimationFrame(codePlace)});
 // a conversation's page has no vertical scrollbar of its own (the reader scrolls it) and stands where at() put it
 function ov(f){try{var e=gDE.call(f.contentDocument);if(conv){e.style.setProperty('overflow-y','hidden','important');f.contentWindow.scrollTo(0,atY)}else e.style.removeProperty('overflow-y')}catch(x){}}
+// a new show: the message on screen goes from view at once (and the frames still fading out
+// under it), so nothing of it shows while the next one lays out or fades in. The next one fades
+// in from the page's own ground, never over the message before (fix/reader-open-flash); the
+// same message shown again puts it back (`over`).
+function away(bg){codeClear();tipHide();if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}
 window.__bb={
  linkCheck:function(on){linkCheck=on},
- show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}
+ show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}away(bg);
 var f=document.createElement('iframe');if(sb!==null)f.setAttribute('sandbox',sb);f.setAttribute('title','Message');
 f.style.cssText='position:absolute;left:0;top:0;width:100%;height:100%;border:0;margin:0;visibility:hidden;opacity:0;background:'+bg;
  f._bg=bg;f._s=s;f._terms=terms||[];nxt=f;var done=false,t0=0;
@@ -268,11 +273,17 @@ var mine=old?[old]:[];if(old)going.push(old);requestAnimationFrame(function(){re
 // (now fading) frame underneath until its own fade is done, so nothing flashes
 setTimeout(function(){for(var i=0;i<mine.length;i++){var g=mine[i],k=going.indexOf(g);if(k>=0)going.splice(k,1);if(g!==cur&&g!==nxt)g.remove()}},180)}
 else{f.style.opacity='1';f.style.visibility='visible';if(old)old.remove()}
-watch(f,s);requestAnimationFrame(function(){post('revealed:'+s)})},
+// (posted once the frame that shows it has been drawn, at the next frame's start: a page held
+// out of view, `Shell::page_held`, comes back on it and must not bring the picture before along)
+watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})},
 card:function(){card=true},
 conv:function(on){conv=!!on;if(!conv)atY=0;if(cur)ov(cur)},
 at:function(y){atY=y;if(!cur||!conv)return;try{cur.contentWindow.scrollTo(0,y)}catch(e){}if(cbox)codePlace()},
-keep:function(){if(nxt)nxt._keep=1},
+keep:function(){if(nxt)nxt._keep=1;window.__bb.over()},
+// the same message shown again (images allowed, new colours, a conversation's fill): the frame on
+// screen comes back under the new one, which fades in over it (`away` took it from view)
+away:function(bg){away(bg)},
+over:function(){if(!cur)return;cur.style.visibility='visible';document.documentElement.style.background=cur._bg;codeBuild()},
 // the frame on screen (its show number is `_s`): the body menu's script reads it
 cur:function(){return cur},
 cancel:function(s){seq=s;if(nxt){nxt.remove();nxt=null}},
@@ -787,6 +798,15 @@ pub(crate) mod tests {
         assert!(js.contains("var t=codeText(code);"));
         for gone in ["seenText", "tricky", "refStyles", "elementsFromPoint", "efps", "pageRules", "contrast(", "navigator.clipboard", "execCommand"] { assert!(!js.contains(gone), "{gone}"); }
         for c in ["var old=cur;cur=f;ov(f);codeBuild();", "blank:function(bg){seq++;codeClear();", "park:function(){codeClear();"] { assert!(js.contains(c), "{c}"); }
+        // a new show takes the message on screen (and the frames still under a fade) from view
+        // before its own frame is made, so nothing of the one before shows while it lays out or
+        // fades in; the same message shown again (`over`, `keep`) puts it back under the new frame
+        assert!(js.contains("show:function(s,html,bg,sb,terms){seq=s;if(nxt){nxt.remove();nxt=null}away(bg);\nvar f=document.createElement('iframe')"));
+        assert!(js.contains("function away(bg){codeClear();tipHide();if(cur)cur.style.visibility='hidden';for(var i=0;i<going.length;i++)going[i].style.visibility='hidden';document.documentElement.style.background=bg}"));
+        assert!(js.contains("keep:function(){if(nxt)nxt._keep=1;window.__bb.over()}"));
+        assert!(js.contains("over:function(){if(!cur)return;cur.style.visibility='visible';document.documentElement.style.background=cur._bg;codeBuild()}"));
+        assert!(js.contains("away:function(bg){away(bg)}"));
+        assert!(js.contains("watch(f,s);requestAnimationFrame(function(){requestAnimationFrame(function(){post('revealed:'+s)})})}"), "revealed once drawn");
     }
 
     /// The page `mail` shown in the shell in headless Microsoft Edge (as WebView2), then `script`

@@ -77,13 +77,6 @@ impl Shell {
         self.shown_pages().into_iter().map(|(r, _)| r).find(|r| self.page_web(*r).and_then(MailWeb::layer_id) == Some(layer))
     }
 
-    /// The page's cursor: its own picture by WebView2's handle where the toolkit has no name
-    /// for it, else the toolkit's; one or the other, never both (two cursors a move flicker).
-    fn show_page_cursor(cx: &mut Cx<'_, Msg>, w: &MailWeb) {
-        let raw = w.page_raw_cursor().is_some_and(|h| cx.set_raw_cursor(h as *mut std::ffi::c_void));
-        if !raw { cx.set_cursor(w.page_cursor()); }
-    }
-
     fn send_page(&self, cx: &Cx<'_, Msg>, r: PageRef, kind: MouseKind, data: u32, at: li::At, held: u32) {
         let mods = cx.mods();
         let keys = li::keys(held, mods.ctrl, mods.shift && kind != MouseKind::HWheel);
@@ -123,7 +116,7 @@ impl Shell {
         for o in out {
             match o {
                 li::PtrOut::Send { page, kind, data, at, held } => self.send_page(cx, page, kind, data, at, held),
-                li::PtrOut::Cursor(page) => if let Some(w) = self.page_web(page) { Self::show_page_cursor(cx, w); },
+                li::PtrOut::Cursor(page) => if let Some(w) = self.page_web(page) { w.show_page_cursor(cx); },
                 // into a page from the window: the window's hovers and tooltip go, as when the
                 // pointer went into a child window
                 li::PtrOut::WindowLeave => {
@@ -182,7 +175,7 @@ impl Shell {
     /// The page under the pointer asked for another cursor.
     pub(crate) fn page_cursor_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(r) = self.rx.page_ptr.route.held().or(self.rx.page_ptr.route.over()) else { return };
-        if let Some(w) = self.page_web(r) { Self::show_page_cursor(cx, w); }
+        if let Some(w) = self.page_web(r) { w.show_page_cursor(cx); }
     }
 
     /// During the draw, after the content: the open message's page and the conversation's card
@@ -190,7 +183,7 @@ impl Shell {
     pub(super) fn put_page_layers(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         if !webview::layers_active() { return; }
         if let Some(w) = self.web.as_ref().filter(|w| w.layered()) {
-            let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && webview::placement(*s, true, false) == webview::Place::Shown);
+            let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && !self.page_hold_now() && webview::placement(*s, true, false) == webview::Place::Shown);
             if let Some(s) = slot { w.put(cx, p, s); }
         }
         self.put_card_layers(cx, p);
@@ -260,6 +253,7 @@ impl Shell {
     /// window nothing (the toolkit passes no `WM_SETTINGCHANGE` on), so while the pages are
     /// layers the system's flag is read every [`SCREEN_READER_EVERY`]. True when `name` is it.
     pub(super) fn layers_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name == webview::win_layer::HOLD_TIMER { webview::win_layer::hold_timer(cx); return true; }
         if name != SCREEN_READER_TIMER { return false; }
         self.rx.page_ptr.reader_timer = false;
         self.layers_screen_reader(cx);

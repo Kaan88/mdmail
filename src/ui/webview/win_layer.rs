@@ -31,7 +31,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdshared_ui::child_window::Id as ChildId;
 use mdshared_ui::cursor::Cursor;
@@ -333,6 +333,41 @@ fn parse_sized(s: &str) -> Option<(i32, i32)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
+/// How many holds in a row may run out on a page before it is no longer waited for: a page that
+/// is slow (a loaded machine: 100 to 600 ms measured) would otherwise hold every frame of a
+/// resize for the whole [`HOLD`], and the window's own pixels (toolbar, list) would trail the
+/// border at some 10 frames a second.
+const MISSES: u32 = 2;
+/// How long the window keeps its size before a page that missed [`MISSES`] holds is waited for
+/// again.
+const STILL: Duration = Duration::from_secs(1);
+
+/// Whether a page may hold the frame, by the holds it let run out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Patience {
+    /// Holds in a row that ran out on this page.
+    misses: u32,
+    /// The last put at which the window's size (or the slot's width: the divider) changed.
+    changed_at: Option<Instant>,
+}
+
+impl Patience {
+    /// At a put (`now`; `changed`: the window's size or the slot's width changed since the last
+    /// one): whether the page may hold. A page that missed [`MISSES`] holds in a row may again
+    /// once the window kept its size for [`STILL`].
+    fn may_hold(&mut self, now: Instant, changed: bool) -> bool {
+        if self.changed_at.is_none_or(|t| now.saturating_duration_since(t) >= STILL) { self.misses = 0; }
+        if changed { self.changed_at = Some(now); }
+        self.misses < MISSES
+    }
+
+    /// A hold ran out of time on the page.
+    fn missed(&mut self) { self.misses += 1; }
+
+    /// The page said it painted what a hold waited for.
+    fn answered(&mut self) { self.misses = 0; }
+}
+
 /// One page's bounds, and what its slot's frame waits for.
 struct Sizer {
     ctl: ICoreWebView2Controller,
@@ -343,12 +378,14 @@ struct Sizer {
     later: Cell<Option<Bounds>>,
     /// The size the held frame waits for this page to paint.
     waiting: Cell<Option<(i32, i32)>>,
-    /// The page's document says when it painted (it said so since it loaded, and was not
-    /// silent through a held frame's whole time): only then may a frame wait for it. A PDF
-    /// never says.
+    /// The page's document says when it painted: it said so for the size it has (not an older
+    /// one, come after its hold ran out) since it loaded, and was not silent through a hold's
+    /// whole time. Only then may a frame wait for it. A PDF never says.
     answers: Cell<bool>,
     /// The page said something (a size it painted, an older one too) since the frame was held.
     heard: Cell<bool>,
+    /// The holds it let run out ([`MISSES`], [`STILL`]).
+    patience: Cell<Patience>,
     /// The window's size at the page's last put (a live resize holds; a scroll does not).
     window: Cell<Option<(f32, f32)>>,
     scale: Cell<f32>,
@@ -356,8 +393,14 @@ struct Sizer {
 
 thread_local! {
     static SIZERS: RefCell<Vec<Weak<Sizer>>> = const { RefCell::new(Vec::new()) };
-    /// The frame a page held (`Cx::next_frame` during its draw), 0 when none.
+    /// The frame a page held (`Cx::next_frame` during its draw), 0 when none, and the instant its
+    /// hold runs out.
     static HELD_FRAME: Cell<u64> = const { Cell::new(0) };
+    static HELD_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The page whose own cursor handle the window shows (`LayerWeb::show_cursor`), 0 when none;
+    /// and whether it was dropped without the window at hand (`reap` puts the arrow back).
+    static RAW_OWNER: Cell<u64> = const { Cell::new(0) };
+    static RAW_ORPHANED: Cell<bool> = const { Cell::new(false) };
     /// For the probe: frames held, released by the pages' word, and pages that did not say in time.
     static HOLDS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
 }
@@ -399,15 +442,23 @@ impl Sizer {
         // a live resize (or a slot made wider: the reader's divider) holds; a card scrolled
         // into view grows too, but its picture is not worth the wait
         let wider = d.2 - d.0 > given.2 - given.0;
-        let may_hold = cx.layer_capabilities().hold && self.answers.get() && (resized || wider);
+        let mut patience = self.patience.get();
+        let patient = patience.may_hold(cx.now(), resized || wider);
+        self.patience.set(patience);
+        let may_hold = cx.layer_capabilities().hold && self.answers.get() && (resized || wider) && patient;
         let s = sizing(d, given, may_hold);
         self.later.set(s.later);
         if let Some(b) = s.now { self.set_bounds(b); }
         if let Some(size) = s.hold {
-            if cx.hold_layers(cx.now() + HOLD).is_ok() {
+            let until = cx.now() + HOLD;
+            if cx.hold_layers(until).is_ok() {
                 self.waiting.set(Some(size));
                 self.heard.set(false);
                 if HELD_FRAME.with(|f| f.replace(cx.next_frame())) != cx.next_frame() { count(|h| h.0 += 1); }
+                HELD_UNTIL.with(|u| u.set(Some(u.get().map_or(until, |t| t.min(until)))));
+                // the host commits a hold that runs out without `App::presented`: the sizes
+                // that wait for that commit go at this timer (`hold_timer`)
+                cx.timer_at(HOLD_TIMER, until + Duration::from_millis(5));
             }
         }
     }
@@ -423,17 +474,32 @@ impl Sizer {
 /// for its commit goes.
 fn settle(cx: &Cx<'_, Msg>) {
     let f = HELD_FRAME.with(Cell::get);
-    if f != 0 && f != cx.next_frame() && !cx.layers_held() { committed(); }
+    if f != 0 && f != cx.next_frame() && !cx.layers_held() { committed(cx.now()); }
 }
 
-/// The frame is committed: the sizes that waited for it go to the pages. A page that said
-/// nothing while it was waited for holds no frame again until it says something (one that is
-/// only slow, still saying older sizes, keeps holding: the window waits for it, in step).
-fn committed() {
+/// The timer a hold sets for just after its time (`Shell::layers_timer` hands it here).
+pub const HOLD_TIMER: &str = "layers-hold";
+
+/// [`HOLD_TIMER`]: a hold that ran out was committed by the host (no `App::presented` came for
+/// it), so what waited for the commit goes now; one still held is looked at again shortly.
+pub fn hold_timer(cx: &mut Cx<'_, Msg>) {
+    if HELD_FRAME.with(Cell::get) == 0 { return; }
+    if cx.layers_held() { cx.timer_at(HOLD_TIMER, cx.now() + Duration::from_millis(5)); } else { committed(cx.now()); }
+}
+
+/// The frame is committed (seen at `now`): the sizes that waited for it go to the pages. A page
+/// a hold waited for until its time ran out missed it ([`Patience`]); one that said nothing at
+/// all meanwhile holds no frame again until it says it painted the size it has. A hold
+/// committed before its time by something else (a page attached or let go of) is no page's miss.
+fn committed(now: Instant) {
     HELD_FRAME.with(|f| f.set(0));
+    let ran_out = HELD_UNTIL.with(|u| u.take()).is_some_and(|until| now >= until);
     for s in sizers() {
         if let Some(b) = s.later.take() { s.set_bounds(b); }
-        if s.waiting.take().is_some() {
+        if s.waiting.take().is_some() && ran_out {
+            let mut p = s.patience.get();
+            p.missed();
+            s.patience.set(p);
             if !s.heard.get() { s.answers.set(false); }
             count(|h| h.2 += 1);
         }
@@ -442,7 +508,13 @@ fn committed() {
 
 /// After every present, repeats too (`App::presented`): a frame that is not held is committed.
 pub fn presented(cx: &Cx<'_, Msg>) {
-    if !cx.layers_held() { committed(); }
+    if !cx.layers_held() { committed(cx.now()); }
+}
+
+/// Whether a page's word re-arms its holds: only a size it has now (`bounds`), not an older one
+/// that comes after its hold ran out.
+fn fresh(bounds: Bounds, said: (i32, i32), scale: f32) -> bool {
+    painted((bounds.2 - bounds.0, bounds.3 - bounds.1), said, scale)
 }
 
 /// Page `serial` says it painted at `w` x `h` device px: once every page the held frame waits
@@ -450,14 +522,17 @@ pub fn presented(cx: &Cx<'_, Msg>) {
 fn page_sized(cx: &mut Cx<'_, Msg>, serial: u64, size: (i32, i32)) {
     let all = sizers();
     let Some(s) = all.iter().find(|s| s.serial == serial) else { return };
-    s.answers.set(true);
     s.heard.set(true);
+    if fresh(s.bounds.get(), size, s.scale.get()) { s.answers.set(true); }
     let Some(want) = s.waiting.get() else { return };
     if !painted(want, size, s.scale.get()) { return; }
     s.waiting.set(None);
+    let mut p = s.patience.get();
+    p.answered();
+    s.patience.set(p);
     if all.iter().any(|s| s.waiting.get().is_some()) { return; }
     if cx.release_layers() == Ok(true) { count(|h| h.1 += 1); }
-    committed();
+    committed(cx.now());
 }
 
 /// One page as a layer.
@@ -540,7 +615,7 @@ impl LayerWeb {
             let scale = cx.scale();
             let sizer = Rc::new(Sizer {
                 ctl: ctl.clone(), serial, bounds: Cell::new((0, 0, 0, 0)), later: Cell::new(None), waiting: Cell::new(None),
-                answers: Cell::new(false), heard: Cell::new(false), window: Cell::new(None), scale: Cell::new(scale),
+                answers: Cell::new(false), heard: Cell::new(false), patience: Cell::new(Patience::default()), window: Cell::new(None), scale: Cell::new(scale),
             });
             SIZERS.with(|s| s.borrow_mut().push(Rc::downgrade(&sizer)));
             if let Ok(c3) = ctl.cast::<ICoreWebView2Controller3>() {
@@ -797,6 +872,28 @@ impl LayerWeb {
         self.refused.set(false);
     }
 
+    /// Out of view for a moment (another message laying out under the reader's own ground): the
+    /// layer is not drawn, but the page keeps its place and stays visible to WebView2, so it lays
+    /// out and draws at full speed (a parked page, moved off the window, is slower to) and comes
+    /// back in its slot with nothing to move or resize. Only a page that has a place ([`Self::can_hold`]).
+    /// A resize meanwhile: the page's sizes keep going through its `Sizer` (a size that waited
+    /// for a commit goes at the commit; a frame held for this page's picture is still released
+    /// by its word, as the page keeps painting), and when it is put again it takes its slot's
+    /// size as any page does.
+    pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
+        let _ = cx.hide_layer(self.layer);
+        self.slot.set(None);
+        self.set_visible(true);
+        self.put_now.set(false);
+        self.refused.set(false);
+    }
+
+    /// The page has a place to be held at: it was put in a slot before.
+    pub fn can_hold(&self) -> bool {
+        let b = self.sizer.bounds.get();
+        b.2 > b.0 && b.3 > b.1
+    }
+
     fn set_visible(&self, on: bool) {
         if self.visible.get() == on { return; }
         // SAFETY: a COM call on a live controller.
@@ -814,11 +911,15 @@ impl LayerWeb {
 
     pub fn scale(&self) -> f32 { self.scale.get() }
 
-    /// The cursor the page asks for.
-    pub fn cursor(&self) -> Cursor { self.cursor.get() }
-
-    /// The page's own cursor's handle (an `HCURSOR`), when the toolkit has no name for it.
-    pub fn raw_cursor(&self) -> Option<isize> { self.raw_cursor.get() }
+    /// Shows the page's cursor: its own picture by WebView2's handle where the toolkit has no
+    /// name for it, else the toolkit's; one or the other, never both (two cursors a move
+    /// flicker). The page that shows its handle is kept ([`RAW_OWNER`]): when it goes, the
+    /// window goes back to the arrow rather than keep a handle its WebView2 destroyed.
+    pub fn show_cursor(&self, cx: &mut Cx<'_, Msg>) {
+        let raw = self.raw_cursor.get().is_some_and(|h| cx.set_raw_cursor(h as *mut std::ffi::c_void));
+        RAW_OWNER.with(|o| o.set(if raw { self.serial } else { 0 }));
+        if !raw { cx.set_cursor(self.cursor.get()); }
+    }
 
     /// One mouse event at `at` (device px from the page's corner, `layer_input::view_point`).
     pub fn mouse(&self, kind: MouseKind, keys: u32, data: u32, at: (i32, i32)) {
@@ -874,7 +975,14 @@ impl LayerWeb {
         RETIRED.with(|r| r.borrow_mut().retain(|(l, _)| *l != layer));
         cx.remove_layer(layer);
         let _ = cx.commit_layers();
+        unshow_orphaned_cursor(cx);
     }
+}
+
+/// The page whose own cursor the window showed is gone (its WebView2 destroys the handle): the
+/// window shows the arrow until the pointer says otherwise.
+fn unshow_orphaned_cursor(cx: &mut Cx<'_, Msg>) {
+    if RAW_ORPHANED.with(|o| o.replace(false)) { cx.set_cursor(Cursor::Default); }
 }
 
 impl Drop for LayerWeb {
@@ -889,6 +997,10 @@ impl Drop for LayerWeb {
         let focus = self.focus.take();
         if let Some((_, h)) = focus { CLAIMED.with(|c| c.borrow_mut().retain(|x| *x != h)); }
         RETIRED.with(|r| r.borrow_mut().push((self.layer, focus.map(|f| f.0))));
+        if RAW_OWNER.with(|o| o.get()) == self.serial {
+            RAW_OWNER.with(|o| o.set(0));
+            RAW_ORPHANED.with(|o| o.set(true));
+        }
     }
 }
 
@@ -899,6 +1011,7 @@ thread_local! {
 
 /// At a draw: the layers of pages that were dropped go out of the window.
 pub fn reap(cx: &mut Cx<'_, Msg>) {
+    unshow_orphaned_cursor(cx);
     let gone = RETIRED.with(|r| std::mem::take(&mut *r.borrow_mut()));
     if gone.is_empty() { return; }
     for (layer, focus) in gone {
@@ -931,7 +1044,38 @@ fn mouse_kind(k: MouseKind) -> COREWEBVIEW2_MOUSE_EVENT_KIND {
 
 #[cfg(test)]
 mod tests {
-    use super::{painted, parse_sized, sizing, Sizing};
+    use super::{fresh, painted, parse_sized, sizing, Patience, Sizing};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_slow_page_stops_holding_the_frame_until_the_window_keeps_its_size() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut p = Patience::default();
+        assert!(p.may_hold(at(0), true));
+        p.missed();
+        assert!(p.may_hold(at(16), true), "one hold run out: still waited for");
+        p.missed();
+        // two in a row: the rest of the resize goes without waiting for it
+        for ms in [32, 48, 400, 900, 1300] { assert!(!p.may_hold(at(ms), true), "{ms} ms"); }
+        // nor while the window sits still for less than STILL
+        assert!(!p.may_hold(at(2000), false));
+        // a second after the last change: waited for again
+        assert!(p.may_hold(at(2400), true));
+        // an answer in between resets the count
+        p.missed();
+        p.answered();
+        p.missed();
+        assert!(p.may_hold(at(2416), true));
+    }
+
+    #[test]
+    fn only_the_size_a_page_has_rearms_its_holds() {
+        // the page's word for the size it has now
+        assert!(fresh((0, 0, 909, 600), (909, 600), 1.0));
+        // a stale size, come after its hold ran out while the window grew on
+        assert!(!fresh((0, 0, 927, 610), (909, 600), 1.0));
+    }
 
     #[test]
     fn a_growing_slot_gives_the_page_its_size_at_once_and_holds_the_frame() {
