@@ -160,6 +160,18 @@ planned, or delete it:
   this layout (the owner's screenshot of Bulwark, 2026-12-11).
   **Owner's answer:** keep a header chip only when the verdict is spam; every score stays in the
   details.
+- **Smarter completion and name-aware spell check (owner, 2026-12-11).**
+  - *Completion:* Gmail-like ghost text for the owner's common replies and phrases ("I'm
+    available …" and the like), learned from their own sent mail. Build on `src/smart_compose.rs`,
+    which today completes only greetings and sign-offs and learns which ones the owner uses from
+    sent mail in memory, keeping only counts (`compose-style.json`). Extend it to frequent
+    sentence starts and whole short replies (n-grams or phrase counts from sent mail, ranked by
+    use and by the message being replied to), keeping the same rules: local, no network,
+    counts only, Tab to take, Esc to drop.
+  - *Spell check:* don't underline names. Treat the names of the people in To and Cc, the
+    sender and quoted senders, the address book, and capitalised words the owner writes often in
+    sent mail as known words (`src/rte/spell.rs` `misspelled`, next to the profile dictionary and
+    `ignore`).
 - **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
