@@ -96,6 +96,10 @@ planned, or delete it:
 - **Reply: no space above the quote line.** In the composer the "On <date>, <name> wrote:" line
   sits directly under the line being typed ("Hi Ankita,"). Leave a blank line or a gap between
   the reply text and the attribution line, as Bulwark and other clients do.
+- **Coloured tagging option.** Bulwark can colour a tagged message's whole list row with its tag's
+  colour (a tinted row background, e.g. the "Orange" tag tints the row orange), not only show the
+  tag chip. mdmail shows the chip only. Add the option (Settings) and the row tint, in light and
+  dark, keeping the selected/unread states readable.
 
 ## Archived and deferred
 
