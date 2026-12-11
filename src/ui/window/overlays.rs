@@ -115,7 +115,7 @@ impl Shell {
         let unread = message.as_ref().is_some_and(|m| {
             if from_list { crate::thread_rows::unread(m) } else { m["keywords"]["$seen"] != true }
         });
-        let role = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur);
+        let role = self.acting_role(&cur);
         let settings_open = self.view == RailItem::Settings && self.settings_page.is_some();
         let settings_tabs: Vec<(String, String)> = self.settings_page.as_ref()
             .map(|p| p.tabs.iter().map(|t| (t.id.clone(), t.label.clone())).collect()).unwrap_or_default();
@@ -391,7 +391,7 @@ impl Shell {
             "mail:star" => self.command_mail_action(cx, "star"),
             "mail:spam" => {
                 let ids = self.targets(from_list);
-                let role = mail::acting_role(self.open.as_deref().unwrap_or(""), &ids);
+                let role = self.acting_role(&ids);
                 self.act(cx, ids, if role == "junk" { "notspam" } else { "spam" }, from_list);
             }
             "ct:new" => { self.open_contacts(cx); if let Some(p) = self.contacts.page.as_mut() { p.start_new(); } }

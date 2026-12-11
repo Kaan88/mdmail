@@ -262,7 +262,7 @@ impl Shell {
     /// The selection bar button's name for `ids`, as it flips with them (see [`SelAct::label_for`]).
     pub(super) fn sel_label(&self, a: SelAct, ids: &[String]) -> &'static str {
         let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
-        let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+        let junk = self.acting_role(ids) == "junk";
         if a == SelAct::Archive {
             if let Some((_, label)) = self.archive_slot(ids, self.open.as_deref().unwrap_or("")) { return label; }
         }
@@ -280,7 +280,7 @@ impl Shell {
                 Cmd::Mail(if unread { "read!" } else { "unread!" }.into())
             }
             SelAct::Spam => {
-                let junk = mail::mailbox_role(self.open.as_deref().unwrap_or("")) == "junk";
+                let junk = self.acting_role(ids) == "junk";
                 Cmd::Mail(if junk { "notspam" } else { "spam" }.into())
             }
             SelAct::Move => Cmd::Move,
