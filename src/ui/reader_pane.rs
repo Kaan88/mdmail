@@ -23,7 +23,7 @@ use super::metrics::{Colours, Metrics};
 use super::thread_view::{self as tv, Conv, Entry};
 use crate::ui_types::Raster;
 use mdshared_ui::controls::{button, menu_button};
-use mdshared_ui::gfx::{Face, Line, Painter, Rect, Rgb};
+use mdshared_ui::gfx::{Face, Line, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::infobar::{self, InfoBar, Severity};
 use mdshared_ui::scrollarea::ScrollArea;
 use mdshared_ui::seltext::{self, SelectableText};
@@ -841,6 +841,8 @@ impl Reader {
 
     /// The header's "to me" line was clicked: show or fold the full recipient list. Kept per
     /// message, so another open (or this one again) finds its own state.
+    pub fn clear_recipients(&mut self) { self.recips_open.clear(); }
+
     pub fn toggle_recipients(&mut self) {
         let Some(id) = self.guard.current().map(str::to_string) else { return };
         if !self.recips_open.remove(&id) { self.recips_open.insert(id); }
@@ -1682,9 +1684,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // where the date sits, as draw_sender_header places it: left of the star, or of the open
     // card's reply and more buttons (card_buttons' reply is 36 and 12 in from the card's edge)
     let date_right = if conv { w - pad - 95.0 } else { w - pad - 44.0 };
-    let (date_w, date_below) = date_w_below(p, m, &head, (date_right - bx).max(0.0));
-    let to_w = if date_below { (date_right - date_w - 8.0 - bx).max(1.0) } else { w - bx - pad };
-    let lines_h = if rd.recipients_open() { open_header_height(p, m, &head, to_w, rd.show_clean_spam) } else { sender_header_height(m, &head) };
+    let (_, date_below) = date_w_below(p, m, &head, (date_right - bx).max(0.0));
+    let lines_h = if rd.recipients_open() { open_header_height(p, m, &head, (w - bx - pad).max(1.0), date_below, rd.show_clean_spam) } else { sender_header_height(m, &head) };
     let av_h = if conv { 32.0 } else { m.reader_avatar };
     y += if conv { 15.0 + lines_h.max(av_h) + 6.0 + 4.0 } else { lines_h.max(av_h) + 16.0 };
     let head_bottom = if conv { from_y + lines_h.max(av_h) + 6.0 } else { y };
@@ -2089,13 +2090,15 @@ fn sender_header_height(m: &Metrics, head: &Head) -> f32 {
 }
 
 /// The open message's header height with its recipient list expanded: the sender's line, then the
-/// "to" and "cc" wrapped at `to_w` (what [`draw_sender_header`] draws then), and the clean score's
-/// own row when one shows there.
-fn open_header_height(p: &mut Painter, m: &Metrics, head: &Head, to_w: f32, show_score: bool) -> f32 {
+/// "to" and "cc" wrapped (anywhere) at the full `to_w` (what [`draw_sender_header`] draws then),
+/// under the date's own row when that dropped below the sender (`date_below`), and the clean
+/// score's own row when one shows there.
+fn open_header_height(p: &mut Painter, m: &Metrics, head: &Head, to_w: f32, date_below: bool, show_score: bool) -> f32 {
     let pitch = 18.0 * m.text_scale.max(1.0);
     let mut h = pitch;
-    if !head.to.is_empty() { h += p.paragraph_height(Face::Ui, m.text_small, to_w, &format!("to {}", head.to)); }
-    if !head.cc.is_empty() { h += p.paragraph_height(Face::Ui, m.text_small, to_w, &format!("cc {}", head.cc)); }
+    if date_below { h += pitch; }
+    if !head.to.is_empty() { h += p.paragraph_height_wrapped(Face::Ui, m.text_small, to_w, &format!("to {}", head.to), Wrap::Anywhere); }
+    if !head.cc.is_empty() { h += p.paragraph_height_wrapped(Face::Ui, m.text_small, to_w, &format!("cc {}", head.cc), Wrap::Anywhere); }
     if let Some(s) = head.clean_score.as_deref().filter(|_| show_score) {
         if to_w >= super::senders::clean_width(p, s) + 8.0 { h += pitch; }
     }
@@ -2160,26 +2163,27 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     }
     // the sender: its avatar, name and address (pushed after the Unsubscribe link and the brand
     // badge so those keep their own hits where they overlap this)
-    if card.is_none() {
+    if card.is_none() && crate::reader::valid_email(&head.email) {
         rd.geo.parts.push((Part::Sender, to_screen(av)));
         rd.geo.parts.push((Part::Sender, to_screen(Rect::new(tx, y - 9.0, (after - tx).max(1.0), 18.0))));
     }
     p.text(Face::Ui, m.text_small, date_right - date_w, if date_below { meta_y } else { y }, &head.date, pal.muted, date_w);
-    let to_w = if date_below { (date_right - date_w - 8.0 - tx).max(1.0) } else { g.w - tx - g.pad };
+    let to_w = if date_below && !open { (date_right - date_w - 8.0 - tx).max(1.0) } else { g.w - tx - g.pad };
     let score = head.clean_score.as_deref().filter(|_| rd.show_clean_spam);
     let score_w = score.map_or(0.0, |s| super::senders::clean_width(p, s));
     let score = score.filter(|_| to_w >= score_w + 8.0);
     if open {
         // the full list: the "to" and the "cc" wrapped one under the other (open_header_height
         // sized the header for exactly this), the score badge on a row of its own under them
-        let mut yy = meta_y - pitch / 2.0;
+        // (under the date's row when that dropped below the sender)
+        let mut yy = meta_y - pitch / 2.0 + if date_below { pitch } else { 0.0 };
         if !head.to.is_empty() {
-            let h = p.paragraph(Face::Ui, m.text_small, tx, yy, to_w, &format!("to {}", head.to), pal.muted);
+            let h = p.paragraph_wrapped(Face::Ui, m.text_small, tx, yy, to_w, &format!("to {}", head.to), pal.muted, Wrap::Anywhere);
             rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, yy, to_w, h))));
             yy += h;
         }
         if !head.cc.is_empty() {
-            let h = p.paragraph(Face::Ui, m.text_small, tx, yy, to_w, &format!("cc {}", head.cc), pal.muted);
+            let h = p.paragraph_wrapped(Face::Ui, m.text_small, tx, yy, to_w, &format!("cc {}", head.cc), pal.muted, Wrap::Anywhere);
             rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, yy, to_w, h))));
             yy += h;
         }
@@ -2194,10 +2198,10 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
             super::senders::clean_badge(p, cols, tx + drawn + 8.0, meta_y, score_w, score, hc);
         }
         // the "to me" line (and the cc line with it) shows the full list on a click
-        if !head.to.is_empty() {
+        if card.is_none() && !head.to.is_empty() {
             rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, meta_y - 9.0, drawn.max(2.0), 18.0))));
         }
-        if !head.cc.is_empty() {
+        if card.is_none() && !head.cc.is_empty() {
             let cw = p.text(Face::Ui, m.text_small, tx, meta_y + pitch, &format!("cc {}", head.cc), pal.muted, g.w - tx - g.pad);
             rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, meta_y + pitch - 9.0, cw.max(2.0), 18.0))));
         }
@@ -2603,6 +2607,64 @@ mod tests {
         assert_eq!(clip_to_view(below, view), None);
         assert_eq!(clip_to_view(Rect::new(580.0, 85.0, 40.0, 120.0), view),
             Some(Rect::new(600.0, 85.0, 20.0, 120.0)));
+    }
+
+    /// The parts the header pushes for a head, as the window's hit test sees them.
+    fn header_parts(head: &Head, card: Option<u16>, open: bool, date_right: f32) -> Vec<Part> {
+        use super::*;
+        let mut bmp = mdshared_text::Bitmap::new(600, 400);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let cols = Colours::new(false);
+        let m = Metrics::default();
+        let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
+        let view = Rect::new(0.0, 0.0, 600.0, 400.0);
+        let g = CardGeo { w: 600.0, pad: 20.0, bx: 70.0, bw: 500.0, view, focused: true, senders: &senders };
+        let mut rd = Reader::new();
+        rd.opening("a", None, &[]);
+        if open { rd.toggle_recipients(); }
+        let line = FromLine { av: Rect::new(20.0, 20.0, 32.0, 32.0), tx: 70.0, date_right, card, visible: true };
+        draw_sender_header(&mut p, &cols, &m, &mut rd, head, &g, line, |r| r);
+        rd.geo.parts.iter().map(|(p, _)| *p).collect()
+    }
+
+    fn head_with(email: &str) -> Head {
+        Head { from: "Ann".into(), email: email.into(), initials: "A".into(), to: "me".into(), cc: "Bob".into(),
+            date: "Dec 11, 2026, 10:00".into(), ..Default::default() }
+    }
+
+    /// Only the open message's header has the sender and the "to me" hits; a conversation card's
+    /// header collapses the card instead, and a sender with no usable address has no menu.
+    #[test]
+    fn the_header_hits_belong_to_the_open_message_with_a_valid_address() {
+        let ok = head_with("ann@example.test");
+        let parts = header_parts(&ok, None, false, 560.0);
+        assert!(parts.contains(&Part::Sender) && parts.contains(&Part::ToMe));
+        let parts = header_parts(&ok, Some(1), false, 560.0);
+        assert!(!parts.contains(&Part::Sender) && !parts.contains(&Part::ToMe), "{parts:?}");
+        let parts = header_parts(&head_with("not an address"), None, false, 560.0);
+        assert!(!parts.contains(&Part::Sender));
+        assert!(parts.contains(&Part::ToMe));
+    }
+
+    /// With the date dropped below the sender in a narrow pane, the expanded list sits under it at
+    /// the full width, and its height is the header's.
+    #[test]
+    fn the_expanded_list_goes_under_a_dropped_date() {
+        use super::*;
+        let mut bmp = mdshared_text::Bitmap::new(300, 300);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let m = Metrics::default();
+        let head = head_with("ann@example.test");
+        let beside = open_header_height(&mut p, &m, &head, 400.0, false, false);
+        let below = open_header_height(&mut p, &m, &head, 400.0, true, false);
+        assert!((below - beside - 18.0 * m.text_scale.max(1.0)).abs() < 0.01);
+        let long = Head { to: "a".repeat(200), ..head };
+        assert!(open_header_height(&mut p, &m, &long, 120.0, false, false) > beside, "an unspaced address wraps");
+        let parts = header_parts(&long, None, true, 120.0 + 70.0);
+        assert!(parts.contains(&Part::ToMe));
     }
 
     /// The recipients' folded state is per message: an open starts folded, one that was expanded

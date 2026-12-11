@@ -295,6 +295,20 @@ fn eml_export_trash_keeps_the_unified_row_when_email_ids_collide() {
     assert_eq!(owner.account, "shared");
 }
 
+/// The search a "find mails from" row runs: `from:` the address, trimmed and quoted when it needs it.
+fn find_from_query(address: &str) -> String { crate::search_history::person_query(address.trim()) }
+
+#[cfg(test)]
+mod header_tests {
+    use super::find_from_query;
+
+    #[test]
+    fn find_from_trims_and_quotes_the_address() {
+        assert_eq!(find_from_query(" ann@x.org "), "from:ann@x.org");
+        assert_eq!(find_from_query("a b@x.org"), "from:\"a b@x.org\"");
+    }
+}
+
 impl Shell {
     // ---------------- the HTML view ----------------
 
@@ -1850,7 +1864,8 @@ impl Shell {
     /// rows (copy the address, add to contacts) with Write to and the sender's mail. Nothing
     /// offers when the header has no usable address for it.
     pub(super) fn sender_menu(&mut self, cx: &mut Cx<'_, Msg>) {
-        let Some(address) = self.reader.head.as_ref().map(|h| h.email.clone()).filter(|a| crate::reader::valid_email(a)) else { return };
+        if !self.reader.is_ready() { return; }
+        let Some(address) = self.reader.head.as_ref().map(|h| h.email.trim().to_string()).filter(|a| crate::reader::valid_email(a)) else { return };
         let r = self.reader.part_rect(Part::Sender).unwrap_or_default();
         let d = |c: Cmd| Pick::Do(c);
         let mut items = vec![
@@ -1858,7 +1873,7 @@ impl Shell {
             Item::new(d(Cmd::ComposeTo(address.clone())), "&Write to").icon(icons::EDIT),
             Item::new(d(Cmd::Mail(format!("find-from:{address}"))), "&Mails from this sender").icon(icons::SEARCH),
         ];
-        // Add to contacts reads the fetched message's sender: not there while it is still coming
+        // Add to contacts reads the fetched message's sender (not the previous one's)
         if self.rx.msg.is_some() {
             items.insert(1, Item::new(d(Cmd::AddSender), "Add to co&ntacts").icon(icons::USER));
         }
@@ -1988,14 +2003,14 @@ impl Shell {
                 None => {}
             },
             // the sender menu's rows: a new message to the address, and its address to copy
-            Cmd::ComposeTo(a) => self.follow_link_with(cx, &format!("mailto:{a}"), false),
+            Cmd::ComposeTo(a) => self.compose_new(cx, &a, "", "", "", ""),
             Cmd::CopyAddress(a) => {
                 let ok = crate::ui::body_menu::copy_text(&a);
                 self.rx.last = if ok { format!("copied {} chars", a.chars().count()) } else { "copy failed".into() };
                 self.status = if ok { "Copied".into() } else { "Could not copy to the clipboard.".as_error() };
             }
             Cmd::Mail(a) if a.starts_with("find-from:") => {
-                self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
+                self.search.field_mut().set_text(&find_from_query(&a["find-from:".len()..]));
                 self.run_search(cx, true);
             }
             // what ticking the conversation's row in the list and pressing Delete does (its question, its Undo)
