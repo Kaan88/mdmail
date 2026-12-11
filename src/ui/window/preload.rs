@@ -125,9 +125,11 @@ impl Shell {
                         mail::note_cached_shown(load.generation);
                         self.list_landed(cx);
                         // the folder came back to its cached page and the refresh behind it:
-                        // the refresh must not carry the list from its top down to the rows it
-                        // showed (`came_back`), so mail that arrived while it was hidden shows
-                        self.mlist.came_back();
+                        // the refresh must not carry the list from its top down to the rows
+                        // it showed (`came_back`), so mail that arrived while it was hidden
+                        // shows — from the top, that is: a message the landing was asked to
+                        // open has the view on its row already
+                        if self.mlist.scroll() == 0.0 { self.mlist.came_back(); }
                     }
                 }
                 std::thread::spawn(move || {
@@ -141,11 +143,13 @@ impl Shell {
                         if mail::list_generation() == load.generation {
                             match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_failed(cx, e, true) }
                         }
-                        if shown {
-                            // the refresh is decided: applied — its rebuild kept the returned
-                            // list at its top (`came_back`); rejected or failed (another list
-                            // opened, rows paged in, an action since, a failed read) — either
-                            // way the return ends and arrivals slide as always
+                        if shown && mail::list_generation() == load.generation {
+                            // the refresh is decided for the list still open: applied — its
+                            // rebuild kept the returned list at its top (`came_back`);
+                            // rejected or failed (rows paged in, an action since, a failed
+                            // read) — either way the return ends and arrivals slide as
+                            // always. An answer for a list since replaced is none of this
+                            // one's business: its landing cleared the latch already.
                             if mail::list_refreshed(&c, load.generation, res) { sh.list_changed(cx); }
                             sh.mlist.end_came_back();
                         } else if mail::list_loaded(&c, load.generation, res).is_some() {
