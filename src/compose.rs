@@ -860,7 +860,10 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
                 o.cc = cc.join(", ");
                 o.subject = reply_subject(&subj);
                 let inline = inline_parts(m, &qhtml);
-                let blocks = vec![Block::para(""), Block::para(&format!("On {date}, {who} wrote:")),
+                // the reply opens with the caret in the first paragraph; the second is the blank
+                // line that keeps the typed text off the attribution, in the rich editor and in
+                // the plain text area alike (Bulwark's gap above "On … wrote:")
+                let blocks = vec![Block::para(""), Block::para(""), Block::para(&format!("On {date}, {who} wrote:")),
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: only.is_some(), cite: true })];
                 rte::set_doc(Doc { blocks });
                 ST.with(|s| {
@@ -2414,6 +2417,28 @@ line two"), "{t:?}");
         let (to, cc) = reply_all_recipients(&m, "me@server.test", &[]);
         assert_eq!(to.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["ann@x.test"]);
         assert_eq!(cc.iter().map(|(_, e)| e.as_str()).collect::<Vec<_>>(), ["bo@x.test"]);
+    }
+
+    /// A reply keeps a blank line between the typed text and the "On … wrote:" line: the caret
+    /// opens in the first paragraph, the second stays empty (the rich editor and the plain text
+    /// area project it the same way).
+    #[test]
+    fn a_reply_leaves_a_blank_line_above_the_attribution() {
+        let m = json!({
+            "from": [{"name": "Ann", "email": "ann@x.test"}],
+            "to": [{"name": "Me", "email": "me@server.test"}],
+            "subject": "s", "receivedAt": "2026-12-01T10:00:00Z",
+            "textBody": [{"partId": "1", "type": "text/plain"}], "bodyValues": {"1": {"value": "old"}},
+        });
+        start(ComposeKind::Reply, Some(&m), "me@server.test", &[]);
+        let doc = rte::doc();
+        let attr = doc.blocks.iter()
+            .position(|b| b.text().starts_with("On ") && b.text().ends_with(" wrote:"))
+            .expect("the reply has its attribution line");
+        assert!(attr >= 2, "the attribution sits under the caret paragraph and a blank one");
+        assert!(doc.blocks[..attr].iter().all(|b| b.kind == rte::model::Kind::Para && b.is_empty()));
+        let text = rte::to_text();
+        assert!(text.starts_with("\n\nOn "), "the plain text keeps the gap: {text:?}");
     }
 
     #[test]
