@@ -131,7 +131,7 @@ fn tidy(text: &str) -> String {
 }
 
 /// The parts of `key` (`textBody` or `htmlBody`) of the media type `mime`, with their text.
-fn parts<'a>(m: &'a Value, key: &str, mime: &str) -> Vec<&'a str> {
+fn parts(m: &Value, key: &str, mime: &str) -> Vec<String> {
     m[key]
         .as_array()
         .map(|list| {
@@ -139,8 +139,18 @@ fn parts<'a>(m: &'a Value, key: &str, mime: &str) -> Vec<&'a str> {
                 .filter(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(mime)))
                 .filter_map(|p| {
                     let part = &m["bodyValues"][p["partId"].as_str()?];
-                    if part["isTruncated"] == true { Some("[Body part exceeded the server read limit]") }
-                    else { part["value"].as_str() }
+                    // A body over the server's read limit still arrives, cut (RFC 8621 §4.3):
+                    // keep what came so a long message is readable even when the higher-limit
+                    // refetch did not happen, and say so ahead of it, where the cut keeps it.
+                    if part["isTruncated"] == true {
+                        let note = "[The mail server sent only the first part of this long body]";
+                        Some(match part["value"].as_str() {
+                            Some(v) if !v.is_empty() => format!("{note}\n{v}"),
+                            _ => note.to_string(),
+                        })
+                    } else {
+                        part["value"].as_str().map(str::to_string)
+                    }
                 })
                 .collect()
         })
@@ -152,6 +162,29 @@ fn parts<'a>(m: &'a Value, key: &str, mime: &str) -> Vec<&'a str> {
 #[cfg(test)]
 fn message_body(m: &Value, max: usize) -> String { body_for_model(m, max, &super::redact::Redactor::default()) }
 
+/// A body over `max` characters: its start and its end, on character boundaries and with no
+/// redaction marker cut (`safe_prefix`), plus a note telling the model — and the user who sees
+/// the note repeated — what was shown. Pure.
+fn shortened_body(text: &str, max: usize) -> String {
+    let len = text.chars().count();
+    let head = (max * 3 / 4).max(1);
+    let tail = max.saturating_sub(head);
+    let prefix = super::redact::safe_prefix(text, head);
+    // the suffix starts where `tail` characters are left, then back to a boundary that leaves
+    // every marker whole; if that puts it inside the prefix, the start alone is shown
+    let skip = len.saturating_sub(tail);
+    let at = text.char_indices().nth(skip).map_or(text.len(), |(i, _)| i);
+    let end = super::redact::marker_boundary(text, at);
+    let suffix = if end > prefix.len() { &text[end..] } else { "" };
+    let (kept_start, kept_end) = (prefix.chars().count(), suffix.chars().count());
+    let note = if kept_end == 0 {
+        format!("\n[message shortened: showing the first {kept_start} of {len} characters]")
+    } else {
+        format!("\n[message shortened: showing the first {kept_start} and the last {kept_end} of {len} characters]\n")
+    };
+    format!("{prefix}{note}{suffix}")
+}
+
 fn body_for_model(m: &Value, max: usize, redactor: &super::redact::Redactor) -> String {
     let plain = parts(m, "textBody", "text/plain");
     let text = if plain.is_empty() {
@@ -162,8 +195,7 @@ fn body_for_model(m: &Value, max: usize, redactor: &super::redact::Redactor) -> 
     let text = redactor.outgoing_text(&tidy(&redactor.outgoing_text(&text)));
     let len = text.chars().count();
     if len > max {
-        let prefix = super::redact::safe_prefix(&text, max);
-        redactor.outgoing_text(&format!("{prefix}\n[… {} more characters cut]", len - prefix.chars().count()))
+        redactor.outgoing_text(&shortened_body(&text, max))
     } else {
         text
     }
@@ -399,7 +431,7 @@ mod tests {
         m["bodyValues"]["2"]["value"] = json!("<p>Hello <b>there</b></p><p>second</p>");
         assert_eq!(
             message_for_model_in(&m, mref("l1", "d", "M1"), None, 8, &chrono::Utc),
-            "<email id=\"M1\" account=\"d\" login=\"l1\">\nFrom: Ann Example <ann@example.test>\nTo: me@example.test, Bob <bob@example.test>\nCc: cy@example.test\nDate: 2026-11-25T09:05+00:00\nSubject: Lunch\n\nHello th\n[… 10 more characters cut]\n</email>"
+            "<email id=\"M1\" account=\"d\" login=\"l1\">\nFrom: Ann Example <ann@example.test>\nTo: me@example.test, Bob <bob@example.test>\nCc: cy@example.test\nDate: 2026-11-25T09:05+00:00\nSubject: Lunch\n\nHello \n[message shortened: showing the first 6 and the last 2 of 18 characters]\nnd\n</email>"
         );
         // no body at all; the arrival date when there is no Date header; no ids known
         let m = json!({"id": "M2", "subject": "", "receivedAt": "2026-11-25T09:06:00Z"});
@@ -525,7 +557,53 @@ mod tests {
         assert_eq!(message_body(&m, MAX_BODY), "one\n\ntwo");
         assert_eq!(message_body(&json!({}), MAX_BODY), "");
         let long = json!({"textBody": [{"partId": "a", "type": "text/plain"}], "bodyValues": {"a": {"value": "ééééé"}}});
-        assert_eq!(message_body(&long, 3), "ééé\n[… 2 more characters cut]");
+        assert_eq!(message_body(&long, 3), "éé\n[message shortened: showing the first 2 and the last 1 of 5 characters]\né");
+    }
+
+    #[test]
+    fn a_long_body_keeps_its_start_and_end_on_whole_characters() {
+        // a very long body: the start and the end with the note between, nothing lost in between
+        let body = format!("{}{}{}", "a".repeat(500), "é".repeat(20), "b".repeat(500));
+        let out = shortened_body(&body, 100);
+        assert!(out.starts_with(&"a".repeat(75)), "{out}");
+        assert!(out.ends_with(&"b".repeat(25)), "{out}");
+        assert!(out.contains("[message shortened: showing the first 75 and the last 25 of 1020 characters]"), "{out}");
+        assert!(!out.contains('\u{fffd}'), "a character was split");
+        // a multi-byte character sits on each side of both cuts
+        let out = shortened_body(&"é".repeat(1001), 1000);
+        assert!(out.starts_with(&"é".repeat(750)), "{out}");
+        assert!(out.ends_with(&"é".repeat(250)), "{out}");
+        assert!(out.contains("[message shortened: showing the first 750 and the last 250 of 1001 characters]"), "{out}");
+        // one character over the limit: both ends, one left out
+        assert_eq!(
+            shortened_body("abcde", 4),
+            "abc\n[message shortened: showing the first 3 and the last 1 of 5 characters]\ne"
+        );
+        // a limit of one: the start alone
+        assert_eq!(shortened_body("abcdef", 1), "a\n[message shortened: showing the first 1 of 6 characters]");
+        // a redaction marker a cut would reach is kept whole or dropped whole, never in two
+        let body = format!("{}{}{}", "y".repeat(165), "[redacted key]", "z".repeat(15));
+        let out = shortened_body(&body, 100);
+        assert_eq!(out.matches("[redacted key]").count(), 1, "{out}");
+        assert!(out.starts_with(&"y".repeat(75)) && out.ends_with(&"z".repeat(15)), "{out}");
+        assert!(out.contains("[message shortened: showing the first 75 and the last 29 of 194 characters]"), "{out}");
+        // a marker across the start cut is dropped with the middle, not split
+        let body = format!("{}{}{}", "x".repeat(72), "[redacted key]", "y".repeat(90));
+        assert!(!shortened_body(&body, 100).contains("[redacte"));
+    }
+
+    #[test]
+    fn a_server_truncated_body_still_shows_its_text() {
+        // a body over the server's read limit arrives cut but present: it is shown, with the
+        // notice ahead of it where the shortening keeps it
+        let m = json!({"textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "The long first half of the body", "isTruncated": true}}});
+        let body = message_body(&m, 1000);
+        assert!(body.starts_with("[The mail server sent only the first part of this long body]\nThe long first half"), "{body}");
+        // nothing arrived: the notice alone
+        let m = json!({"textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "", "isTruncated": true}}});
+        assert_eq!(message_body(&m, 1000), "[The mail server sent only the first part of this long body]");
     }
 
     #[test]
