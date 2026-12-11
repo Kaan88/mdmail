@@ -74,8 +74,20 @@ planned, or delete it:
   the conversation is lost. Keep the panel's chat across page changes.
 - **Calendar and tasks are the jankiest part.** Marking a task complete in its pane makes the
   calendar and the pane flicker several times while it works. Tasks can't be marked complete
-  from the task items themselves, only in the pane. Bulwark uses a pane for both calendar and
-  tasks; the owner wants both as a window, resizable or resized properly.
+  from the task items themselves, only in the pane.
+  **Copy Bulwark's behaviour** (owner, 2026-12-11, replaces "both as a window"):
+  - *Event, one click:* a preview popover beside the event: colour, title, date and time with the
+    duration ("3 hr"), calendar, description, "Add a note…"; icons edit, delete, print, more, close.
+  - *Event, edit:* a side panel ("Edit event"); its full-view button turns it into a window (and
+    back). Fields: title, all-day, start/end date and time, time zone, recurrence, show as,
+    visibility (with its hint), status, colour (calendar colour or a swatch, custom +), location,
+    meeting link, participants (address or contacts search), reminders (add / use calendar
+    defaults), description, attachments; footer delete, duplicate, Cancel, Save.
+  - *Task, edit:* side panel only, no full view. Fields: title, description, add subtask, due date
+    with "Include time", recurrence, priority, status, reminder; Delete, Cancel, Save.
+  - *Task row right-click menu:* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
+    (Del). mdmail's task rows have no context menu.
+  - Compare mdmail's event and task editors field by field with the above and add what is missing.
 - **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
   Spam; there it must be Not spam (`notspam`, which mail.rs already supports).
 - **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients
