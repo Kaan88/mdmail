@@ -257,7 +257,18 @@ pub(super) fn held_ground(shown: &rp::Shown, waiting: bool, fresh: bool, asked: 
 /// A page shown at `since`: when it is held (`fresh`, another message) the window is woken at
 /// the hold's limit (`Timer::PageHold`), so the page shows then with animations off and no input.
 pub(super) fn arm_page_hold(timers: &mut Timers, fresh: bool, since: std::time::Instant) {
-    if fresh { timers.arm_in(Timer::PageHold, since, PAGE_HOLD_MAX); }
+    if fresh { timers.arm_in(Timer::PageHold, since, PAGE_HOLD_WAKE); }
+}
+
+/// The hold's wake comes this long after the hold began: just past `PAGE_HOLD_MAX`, so the
+/// page is no longer held when it comes.
+const PAGE_HOLD_WAKE: std::time::Duration = std::time::Duration::from_millis(2505);
+
+/// The hold's wake came: one that was on its way for an earlier hold when a later one moved it
+/// (the host had queued it already) is armed again for the hold still running (`held`, since
+/// `since`), which would otherwise get none.
+pub(super) fn page_hold_woke(timers: &mut Timers, held: bool, since: Option<std::time::Instant>) {
+    if let (true, Some(s)) = (held, since) { timers.arm_in(Timer::PageHold, s, PAGE_HOLD_WAKE); }
 }
 
 impl Rx {
@@ -331,6 +342,8 @@ impl Shell {
             WebEvent::Revealed(n) => {
                 if n == self.rx.seq {
                     self.rx.revealed = n;
+                    // shown before its limit: no wake for it
+                    self.timers.cancel(Timer::PageHold);
                     if let Some((_, row)) = self.rx.page_next.take().filter(|(k, _)| *k == n) { self.rx.page_on = Some(row); }
                     self.reader.web_waiting = false;
                     self.reader.web_fresh = false;
@@ -482,6 +495,12 @@ impl Shell {
         #[cfg(not(windows))]
         let last = None;
         held_ground(&self.reader.shown, self.reader.web_waiting, self.reader.web_fresh, self.rx.page_asked, last)
+    }
+
+    /// The hold's wake (`Timer::PageHold`): armed again while a later hold still runs.
+    pub(super) fn page_hold_wake(&mut self) {
+        let held = self.page_held();
+        page_hold_woke(&mut self.timers, held, self.rx.page_since);
     }
 
     /// The open message's page is a composition layer (Windows) that can be held.
@@ -859,7 +878,12 @@ impl Shell {
         // takes the card's colour
         self.conv_open(cx, id, &thread, false);
         self.reader.html = has_html && self.web_ok(cx);
-        if self.reader.html { self.show_page(); }
+        if self.reader.html { self.show_page(); } else {
+            // the text shows: no page of an earlier message counts as on screen (its ground is
+            // not the slot's while the next body is on its way, `held_ground`)
+            self.rx.page_on = None;
+            self.rx.page_next = None;
+        }
         // and its conversation's neighbours, now that they are known
         self.prefetch_bodies(id, &crate::msgload::thread_rows(id, &thread));
         self.refresh_banners();
@@ -3190,14 +3214,22 @@ mod page_hold_tests {
         arm_page_hold(&mut timers, false, t0);
         assert!(!timers.is_armed(Timer::PageHold));
         arm_page_hold(&mut timers, true, t0);
-        assert_eq!(timers.deadline(Timer::PageHold), Some(t0 + PAGE_HOLD_MAX));
+        let wake = timers.deadline(Timer::PageHold).unwrap();
+        assert!(wake > t0 + PAGE_HOLD_MAX && !page_held_at(true, true, Some(t0), wake), "past the limit (a wake a little early still finds it over)");
         // another message before the limit: the wake moves with the new hold
         let t1 = t0 + Duration::from_millis(400);
         arm_page_hold(&mut timers, true, t1);
-        assert_eq!(timers.deadline(Timer::PageHold), Some(t1 + PAGE_HOLD_MAX));
-        // when it fires, the page is no longer held
-        let due = t1 + PAGE_HOLD_MAX;
+        let due = timers.deadline(Timer::PageHold).unwrap();
+        assert_eq!(due, t1 + (wake - t0));
+        // the first hold's wake, already on its way, comes: the second hold is still on, so
+        // it is woken for too
+        assert_eq!(timers.fired(Timer::PageHold.name(), wake), Some(Timer::PageHold));
+        page_hold_woke(&mut timers, page_held_at(true, true, Some(t1), wake), Some(t1));
+        assert_eq!(timers.deadline(Timer::PageHold), Some(due));
+        // its own wake: the page is no longer held, nothing more
         assert_eq!(timers.fired(Timer::PageHold.name(), due), Some(Timer::PageHold));
         assert!(!page_held_at(true, true, Some(t1), due));
+        page_hold_woke(&mut timers, page_held_at(true, true, Some(t1), due), Some(t1));
+        assert!(!timers.is_armed(Timer::PageHold));
     }
 }

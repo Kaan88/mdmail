@@ -626,28 +626,43 @@ fn html_sets_background(h: &str) -> bool {
     found
 }
 
-/// A rule's selector for the page itself: one selector of its list is the element body, html,
-/// :root or everything (`*`), alone or with classes, ids, attributes or pseudo-classes on that
-/// same element (`body.x`, `html[lang]`), with no combinator (`body .x` is another element's
-/// rule, `td.body` a cell's). One of the list is enough: `body, .wrap` is the page's too.
+/// A rule's selector for the page itself: one selector of its list is made of the elements
+/// body, html, :root or everything (`*`) only, each alone or with classes, ids, attributes or
+/// pseudo-classes on that same element (`body.x`, `html[lang]`), joined by combinators or not
+/// (`html body`, `:root > body`). Any other element, a class alone or a pseudo-element makes it
+/// another box's rule (`body .x`, `td.body`, `body::before`). One of the list is enough:
+/// `body, .wrap` is the page's too.
 fn page_selector(selector: &str) -> bool {
+    // one compound: the element's name ends after it (`bodyx` is another element)
+    let page = |c: &str| ["body", "html", ":root", "*"].into_iter().find_map(|e| c.strip_prefix(e))
+        .is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_'));
     selector.split(',').any(|s| {
-        let s = s.trim();
-        let rest = ["body", "html", ":root", "*"].into_iter().find_map(|e| s.strip_prefix(e));
-        // the element's name ends there (`bodyx` is another element), and nothing after it at
-        // the top level is a combinator or a pseudo-element
-        rest.is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_') && {
-            let mut depth = 0i32;
-            let rb = r.as_bytes();
-            !rb.iter().enumerate().any(|(i, &c)| {
-                match c {
-                    b'[' | b'(' => depth += 1,
-                    b']' | b')' => depth -= 1,
-                    _ => {}
+        // the compounds, cut at the combinators outside brackets and parentheses (a comment
+        // is a space)
+        let b = s.as_bytes();
+        let (mut depth, mut start, mut any, mut i) = (0i32, 0, false, 0);
+        while i <= b.len() {
+            let c = b.get(i).copied();
+            let past = if c == Some(b'/') { css_skip(s, i) } else { i };
+            match c {
+                Some(b'[' | b'(') => depth += 1,
+                Some(b']' | b')') => depth -= 1,
+                _ => {}
+            }
+            let top = depth <= 0;
+            if top && b[i..].starts_with(b"::") { return false; }
+            if past > i || c.is_none_or(|c| top && (c.is_ascii_whitespace() || matches!(c, b'>' | b'+' | b'~'))) {
+                if i > start {
+                    if !page(&s[start..i]) { return false; }
+                    any = true;
                 }
-                depth <= 0 && (c.is_ascii_whitespace() || matches!(c, b'>' | b'+' | b'~') || rb[i..].starts_with(b"::"))
-            })
-        })
+                start = past.max(i + 1);
+                i = start;
+                continue;
+            }
+            i += 1;
+        }
+        any
     })
 }
 
@@ -814,6 +829,8 @@ fn css_rules<'a>(css: &'a str, seen: &mut impl FnMut(Css<'a>) -> bool) -> bool {
         }
         match b[i] {
             b'{' => { rule = Some(page_selector(&css[start..i])); start = i + 1; blank = true; }
+            // a statement outside a rule (`@import …;`, `@charset …;`, a stray `;`) ends there
+            b';' if rule.is_none() => { start = i + 1; blank = true; }
             b'}' => {
                 if let Some(page_rule) = rule.take() {
                     if css_declarations(&css[start..i], |prop, value| seen(Css::Decl { tag: None, page_rule, prop, value })) { return true; }
@@ -1543,6 +1560,22 @@ mod page_background_tests {
         assert!(!sets("<style>#html{background:#123}</style>"));
         assert!(!sets("<style>bodyx{background:#123}</style>"));
         assert!(!sets("<style>body::before{background:#123}</style>"));
+        assert!(!sets("<style>html .x{background:#123}</style>"));
+        assert!(!sets("<style>div body{background:#123}</style>"));
+        assert!(!sets("<style>html body p{background:#123}</style>"));
+        assert!(!sets("<style>html body::after{background:#123}</style>"));
+        // page elements joined by combinators are the page still
+        assert!(sets("<style>html body{background:#123}</style>"));
+        assert!(sets("<style>html > body{background:#123}</style>"));
+        assert!(sets("<style>:root body{background:#123}</style>"));
+        assert!(sets("<style>html[lang] body.x{background:#123}</style>"));
+        assert!(sets("<style>body /* note */ {background:#222}</style>"));
+        assert!(sets("<style>html/* a */body{background:#222}</style>"));
+        assert!(!sets("<style>body /* note */ .x{background:#222}</style>"));
+        // a statement before the rule is no part of its selector
+        assert!(sets("<style>@import url('https://fonts.googleapis.com/css?family=Roboto'); body{background:#222}</style>"));
+        assert!(sets("<style>@charset \"utf-8\"; body{background:#222}</style>"));
+        assert!(sets("<style>p{margin:0}; body{background:#222}</style>"));
         // one of the list is enough (a dark mail keeps its dark page)
         assert!(sets("<style>body, .wrap{background:#222}</style>"));
         assert!(sets("<style>.wrap,body{background:#222}</style>"));
