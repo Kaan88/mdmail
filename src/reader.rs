@@ -152,6 +152,14 @@ pub fn trust_of(m: &Value, c: &Client) -> crate::auth::Trust {
     crate::auth::assess(m["headers"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles))
 }
 
+/// The headers of message `m` that `c`'s server wrote itself (the spam score and review are
+/// believed only from these): none for imported, sent or draft mail.
+pub fn spam_headers_of(m: &Value, c: &Client) -> Vec<Value> {
+    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+    let host = crate::avatars::host_of(&c.base);
+    crate::auth::server_block(m["headers"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles)).to_vec()
+}
+
 /// [`trust_of`] for the message on screen; no verdict when there is no signed-in client.
 pub fn open_trust(m: &Value) -> crate::auth::Trust {
     ST.with(|s| s.borrow().client.clone()).map(|c| trust_of(m, &c)).unwrap_or_default()

@@ -876,6 +876,10 @@ impl Shell {
             // the details' Authentication rows need the server's verdict on its own results
             if let Some(c) = client.as_deref() {
                 head.details.set_auth(crate::auth::detail_rows(&crate::reader::trust_of(&m, c)));
+                // the spam chip and analysis read only the headers the server itself wrote
+                let own = crate::reader::spam_headers_of(&m, c);
+                head.score_chip = crate::spam::chip(&own);
+                head.details.set_spam(crate::ui::reader_pane::spam_rows(&own));
             }
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);

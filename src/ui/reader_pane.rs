@@ -119,11 +119,39 @@ pub struct Details {
     pub sections: Vec<(&'static str, DetailRows)>,
 }
 
+/// A header's text as a detail value: line breaks and control characters become spaces, bidi
+/// controls go (as an attachment's name loses them), and at most 200 characters stay.
+fn tidy(v: &str) -> String {
+    let s: String = v.chars().filter(|c| !crate::attachments::is_bidi_control(*c))
+        .map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let s = s.trim();
+    if s.chars().count() <= 200 { s.to_string() } else { format!("{}\u{2026}", s.chars().take(200).collect::<String>().trim_end()) }
+}
+
 impl Details {
-    /// Fills the Authentication rows.
-    pub fn set_auth(&mut self, rows: DetailRows) {
-        if let Some(s) = self.sections.iter_mut().find(|(n, _)| *n == "Authentication") { s.1 = rows; }
+    fn fill(&mut self, section: &str, rows: DetailRows) {
+        if let Some(s) = self.sections.iter_mut().find(|(n, _)| *n == section) {
+            s.1 = rows.into_iter().map(|(k, v)| (k, tidy(&v))).collect();
+        }
     }
+
+    /// Fills the Authentication rows.
+    pub fn set_auth(&mut self, rows: DetailRows) { self.fill("Authentication", rows); }
+
+    /// Fills the Spam analysis rows ([`spam_rows`] of the headers the user's server wrote).
+    pub fn set_spam(&mut self, rows: DetailRows) { self.fill("Spam analysis", rows); }
+}
+
+/// The Spam analysis rows for the spam headers the user's own server wrote
+/// ([`crate::auth::server_block`]); none when they carry no verdict.
+pub fn spam_rows(headers: &[Value]) -> DetailRows {
+    let Some(s) = crate::spam::analyze(headers) else { return vec![] };
+    let name = match s.verdict { "clean" => "Clean", "spam" => "Spam", _ => "Suspicious" };
+    vec![
+        ("Verdict".into(), if s.detail.is_empty() { name.into() } else { format!("{name} \u{00B7} {}", s.detail) }),
+        ("Reported by".into(), s.header.to_string()),
+        ("AI review".into(), s.llm.as_deref().map(|l| format!("Reviewed \u{00B7} {l}")).unwrap_or_else(|| "not reported".into())),
+    ]
 }
 
 /// The header of the open message.
@@ -166,7 +194,8 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
         subject: m["subject"].as_str().filter(|s| !s.is_empty()).unwrap_or("(no subject)").to_string(),
         flagged: m["keywords"]["$flagged"].as_bool() == Some(true),
         avatar_sender: crate::mail::avatar_sender(m, false),
-        score_chip: m["headers"].as_array().and_then(|h| crate::spam::chip(h)),
+        // the spam chip and analysis come from the server's own headers, filled when the load lands
+        score_chip: None,
         details: details_of(m),
         tags: tag_chips(m),
     }
@@ -199,7 +228,7 @@ fn stamp(m: &Value, k: &str) -> Option<String> {
 /// The details' rows that come from the message alone (see [`Details`]). The Authentication
 /// section stays empty: whether its results are the server's is judged when the load lands.
 fn details_of(m: &Value) -> Details {
-    let row = |k: &'static str, v: String| (k.to_string(), v);
+    let row = |k: &'static str, v: String| (k.to_string(), tidy(&v));
     let mut routing: DetailRows = vec![];
     for (k, v) in [("From", addr_list(m, "from")), ("To", addr_list(m, "to")), ("Cc", addr_list(m, "cc"))] {
         if !v.is_empty() { routing.push(row(k, v)); }
@@ -217,19 +246,13 @@ fn details_of(m: &Value) -> Details {
     if let Some(t) = header_of(m, "Content-Type").map(|t| t.split(';').next().unwrap_or("").trim().to_string()).filter(|t| !t.is_empty()) {
         props.push(row("Type", t));
     }
-    let mut spam: DetailRows = vec![];
-    if let Some(s) = m["headers"].as_array().and_then(|h| crate::spam::analyze(h)) {
-        let name = match s.verdict { "clean" => "Clean", "spam" => "Spam", _ => "Suspicious" };
-        spam.push(row("Verdict", if s.detail.is_empty() { name.into() } else { format!("{name} · {}", s.detail) }));
-        spam.push(row("Reported by", s.header.to_string()));
-        spam.push(row("AI review", s.llm.as_deref().map(|l| format!("Reviewed · {l}")).unwrap_or_else(|| "not reported".into())));
-    }
-    // an empty Authentication stays: the window fills it when the message lands
+    // Authentication and Spam analysis stay empty: whether those headers are the server's is
+    // judged when the load lands (the window fills them)
     let sections = vec![
         ("Routing", routing), ("Identifiers", ids), ("Properties", props),
-        ("Authentication", vec![]), ("Spam analysis", spam),
+        ("Authentication", vec![]), ("Spam analysis", vec![]),
     ];
-    Details { sections: sections.into_iter().filter(|(n, r)| *n == "Authentication" || !r.is_empty()).collect() }
+    Details { sections: sections.into_iter().filter(|(n, r)| matches!(*n, "Authentication" | "Spam analysis") || !r.is_empty()).collect() }
 }
 
 /// The chip the header shows: any verdict's score always shows; a clean one only with the
@@ -2205,7 +2228,7 @@ fn details_height(p: &mut Painter, m: &Metrics, d: &Details, to_w: f32, pitch: f
     for (_, rows) in &d.sections {
         if rows.is_empty() { continue; }
         h += pitch;
-        for (k, v) in rows { h += p.paragraph_height(Face::Ui, m.text_small, to_w, &format!("{k}: {v}")); }
+        for (k, v) in rows { h += p.paragraph_height_wrapped(Face::Ui, m.text_small, to_w, &format!("{k}: {v}"), Wrap::Anywhere); }
         h += 4.0;
     }
     h + pitch
@@ -2303,18 +2326,18 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
             yy += 6.0;
             for (name, rows) in &head.details.sections {
                 if rows.is_empty() { continue; }
-                p.text(Face::Semibold, m.text_small, tx, yy, name, pal.text, to_w);
+                p.text(Face::Semibold, m.text_small, tx, yy + pitch / 2.0, name, pal.text, to_w);
                 yy += pitch;
                 for (k, v) in rows {
-                    let h = p.paragraph(Face::Ui, m.text_small, tx, yy, to_w, &format!("{k}: {v}"), pal.muted);
+                    let h = p.paragraph_wrapped(Face::Ui, m.text_small, tx, yy, to_w, &format!("{k}: {v}"), pal.muted, Wrap::Anywhere);
                     yy += h;
                 }
                 yy += 4.0;
             }
             let lw = p.measure(Face::Ui, m.text_small, "Hide details");
             let hot = rd.hover_part == Some(Part::Details);
-            p.text(Face::Ui, m.text_small, tx, yy, "Hide details", if hot { pal.accent } else { pal.muted }, lw + 2.0);
-            rd.geo.parts.push((Part::Details, to_screen(Rect::new(tx - 4.0, yy - 2.0, lw + 8.0, 18.0))));
+            p.text(Face::Ui, m.text_small, tx, yy + pitch / 2.0, "Hide details", if hot { pal.accent } else { pal.muted }, lw + 2.0);
+            rd.geo.parts.push((Part::Details, to_screen(Rect::new(tx - 4.0, yy, lw + 8.0, pitch))));
         }
     } else {
         let text_w = if chip.is_some() { (to_w - chip_w - 8.0).max(1.0) } else { to_w };
@@ -2833,7 +2856,7 @@ mod tests {
             ],
         });
         let head = head_of(&m, &["me@x.test".to_string()]);
-        assert_eq!(head.score_chip, Some(("Clean · -0.30".into(), "clean")));
+        assert_eq!(head.score_chip, None, "the chip is the window's to fill from the server's own headers");
         let want = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>();
         let section = |name: &str| head.details.sections.iter().find(|(n, _)| *n == name).map(|(_, r)| r.clone()).unwrap_or_default();
         assert_eq!(head.details.sections.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
@@ -2852,7 +2875,9 @@ mod tests {
         d.set_auth(vec![("SPF".into(), "Pass · x.test".into()), ("DMARC".into(), "Pass · x.test".into())]);
         assert_eq!(d.sections.iter().find(|(n, _)| *n == "Authentication").unwrap().1,
             want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test")]));
-        assert_eq!(section("Spam analysis"), want(&[
+        assert!(section("Spam analysis").is_empty(), "likewise the spam rows");
+        d.set_spam(spam_rows(m["headers"].as_array().unwrap()));
+        assert_eq!(d.sections.iter().find(|(n, _)| *n == "Spam analysis").unwrap().1, want(&[
             ("Verdict", "Clean · Score -0.30 / 5.00 threshold"),
             ("Reported by", "X-Spam-Status"),
             ("AI review", "not reported"),
@@ -2865,15 +2890,26 @@ mod tests {
     fn the_spam_rows_need_spam_headers_and_tell_an_ai_review() {
         let m = json!({"from": [{"email": "a@x.test"}], "subject": "", "threadId": "T",
             "headers": [{"name": "X-Spam-LLM", "value": "SPAM (0.9)"}, {"name": "X-Spam-Flag", "value": "YES"}]});
-        let head = head_of(&m, &[]);
-        assert_eq!(head.score_chip, None, "a verdict without a score has no chip");
-        let section = |name: &str| head.details.sections.iter().find(|(n, _)| *n == name).map(|(_, r)| r.clone()).unwrap_or_default();
-        let spam = section("Spam analysis");
+        let headers = m["headers"].as_array().unwrap();
+        assert_eq!(crate::spam::chip(headers), None, "a verdict without a score has no chip");
+        let spam = spam_rows(headers);
         assert_eq!(spam[0], ("Verdict".into(), "Spam · AI: SPAM (0.9)".into()), "the LLM's word rides with the verdict");
         assert_eq!(spam[1], ("Reported by".into(), "X-Spam-Flag".into()));
         assert_eq!(spam[2], ("AI review".into(), "Reviewed · SPAM (0.9)".into()));
-        let m = json!({"from": [{"email": "a@x.test"}], "subject": "s"});
-        assert!(head_of(&m, &[]).details.sections.iter().all(|(n, _)| *n != "Spam analysis"));
+        assert!(spam_rows(&[]).is_empty());
+    }
+
+    /// Detail values are one line each: breaks and control characters are spaces, bidi controls
+    /// go, and a long value is cut.
+    #[test]
+    fn detail_values_are_tidied() {
+        assert_eq!(tidy("a\r\nb\tc\u{202e}d\u{0007}e"), "a  b cd e");
+        let long = tidy(&"x".repeat(500));
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('\u{2026}'));
+        let mut d = Details { sections: vec![("Authentication", vec![]), ("Spam analysis", vec![])] };
+        d.set_spam(vec![("Verdict".into(), "Spam\nX-Injected: 1".into())]);
+        assert_eq!(d.sections[1].1, vec![("Verdict".to_string(), "Spam X-Injected: 1".to_string())]);
     }
 
     #[test]
