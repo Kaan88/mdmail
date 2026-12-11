@@ -66,6 +66,17 @@ planned, or delete it:
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
 
+## Owner todos (2026-12-11)
+
+- **AI can't read long emails.** The AI assistant fails on long messages; find the limit
+  (body truncation, context size, or a fetch cap) and make long mail readable to it.
+- **Leaving Mail loses the AI chat.** Going to Options or another page closes the AI panel and
+  the conversation is lost. Keep the panel's chat across page changes.
+- **Calendar and tasks are the jankiest part.** Marking a task complete in its pane makes the
+  calendar and the pane flicker several times while it works. Tasks can't be marked complete
+  from the task items themselves, only in the pane. Bulwark uses a pane for both calendar and
+  tasks; the owner wants both as a window, resizable or resized properly.
+
 ## Archived and deferred
 
 - **Team and organisation features.** Shared mailboxes, shared calendars and address books, file
