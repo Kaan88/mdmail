@@ -183,8 +183,13 @@ impl Shell {
     pub(super) fn put_page_layers(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         if !webview::layers_active() { return; }
         if let Some(w) = self.web.as_ref().filter(|w| w.layered()) {
-            let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && !self.page_hold_now() && webview::placement(*s, true, false) == webview::Place::Shown);
-            if let Some(s) = slot { w.put(cx, p, s); }
+            let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && webview::placement(*s, true, false) == webview::Place::Shown);
+            match slot {
+                // held while it lays out the next message: at its slot's size already
+                Some(s) if self.page_hold_now() => w.size_held(p, s),
+                Some(s) => { w.put(cx, p, s); }
+                None => {}
+            }
         }
         self.put_card_layers(cx, p);
     }
@@ -224,12 +229,27 @@ impl Shell {
     /// still a layer goes, and is made again as a windowed page when it is next needed.
     pub(crate) fn layers_check(&mut self, cx: &mut Cx<'_, Msg>) {
         if webview::win_layer::wanted() { return; }
+        // the keyboard comes out of a reader or card page that goes (a screen reader started
+        // while it was in a message), and no popup gives it back to the page made in its place
+        let keyed: Vec<&MailWeb> = self.web.iter().chain(self.card_webs()).filter(|w| w.layered() && w.has_keyboard()).collect();
+        if !keyed.is_empty() {
+            for w in keyed { w.focus(false); }
+            self.rx.web_focus = false;
+            self.rx.page_keys = Default::default();
+        }
         let mut any = false;
         if self.web.as_ref().is_some_and(MailWeb::layered) {
             if let Some(w) = self.web.take() { w.forget(cx); }
             self.rx.shell_ready = false;
             self.rx.place = None;
-            if self.reader.html && self.reader.is_ready() && self.web_ok(cx) { self.show_page(); }
+            if self.reader.html && self.reader.is_ready() {
+                if self.web_ok(cx) { self.show_page(); } else {
+                    // no windowed page could be made: the message's text shows
+                    self.reader.html = false;
+                    self.reader.web_waiting = false;
+                    self.reader.web_fresh = false;
+                }
+            }
             any = true;
         }
         any |= self.release_layered_cards(cx);

@@ -386,6 +386,8 @@ impl Shell {
         self.fx.list_skel = list_due.then_some(phase);
         self.fx.reader_skel = reader_due.then_some(phase);
         self.reader.skeleton = self.fx.reader_skel;
+        // (and the ground under a held page: the coming page's colour, `held_ground`)
+        self.reader.web_ground = self.reader_ground();
 
         // the tab underline glides to the tab that was picked
         self.fx.tab_ul = None;

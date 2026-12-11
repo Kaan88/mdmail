@@ -1218,6 +1218,12 @@ mod imp {
             }
         }
 
+        /// Layers: during the draw, a page held out of view (`hold`) takes the size of the slot
+        /// it will show in, so it lays out the next message as it will show.
+        pub fn size_held(&self, p: &Painter, slot: Rect) {
+            if let Engine::Layer(l) = &self.engine { l.size_held(p, slot); }
+        }
+
         /// The page's own background: what its slot shows where the page has drawn nothing.
         pub fn ground(&self) -> [u8; 3] { self.ground.get() }
 

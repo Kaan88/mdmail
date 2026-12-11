@@ -890,6 +890,14 @@ impl LayerWeb {
         self.refused.set(false);
     }
 
+    /// During the draw, a page held out of view ([`Self::hold`]) whose slot is known: it takes
+    /// the slot's size now, so the message it lays out meanwhile (another header's height, an
+    /// attachment row) is laid out as it will show, with no strip of ground at the reveal.
+    pub fn size_held(&self, p: &Painter, slot: Rect) {
+        self.sizer.later.set(None);
+        self.sizer.set_bounds(p.dev_rect(slot));
+    }
+
     /// The page has a place to be held at: it was put in a slot before.
     pub fn can_hold(&self) -> bool {
         let b = self.sizer.bounds.get();

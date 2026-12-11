@@ -616,6 +616,9 @@ pub struct Reader {
     /// The body's skeleton phase while it shows (`window/motion.rs`: a load shows one only once
     /// it has run a moment); None draws nothing for a body on its way.
     pub skeleton: Option<f32>,
+    /// What the body's slot is filled with while its page is held out of view (layers,
+    /// `Shell::reader_ground`); None: the reader's page colour.
+    pub web_ground: Option<Rgb>,
 }
 
 impl Default for Reader {
@@ -679,6 +682,7 @@ impl Reader {
             web_waiting: false,
             web_fresh: false,
             skeleton: None,
+            web_ground: None,
         }
     }
 
@@ -1869,7 +1873,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         let body_r = rd.geo.body;
         match &rd.shown {
             Shown::Ready if web => {
-                p.fill(body_r, if conv { card_fill(&pal) } else { pal.page });
+                p.fill(body_r, if conv { card_fill(&pal) } else { rd.web_ground.unwrap_or(pal.page) });
                 if rd.web_waiting && !rd.show_still {
                     if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_r.y + 2.0, body_w, line, phase); }
                 }
@@ -1898,6 +1902,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
                 }
             }
             Shown::Loading => {
+                // (the slot of the page held while the next body is on its way, down the view)
+                if let (Some(g), false) = (rd.web_ground, conv) {
+                    p.fill(Rect::new(body_r.x - WEB_MARGIN, body_r.y, body_r.w + WEB_MARGIN, (oy + view.h - body_r.y).max(body_r.h)), g);
+                }
                 if let Some(phase) = rd.skeleton { let line = p.paragraph_height(face, m.text_body, body_w, "Ag"); super::skeleton::body(p, &pal, body_x, body_y + 2.0, body_w, line, phase); }
             }
             Shown::Failed(e) => { p.text(Face::Ui, m.text, body_x, body_y + 10.0, &format!("Could not load the message: {e}"), pal.danger, body_w); }

@@ -155,8 +155,10 @@ pub struct Rx {
     /// (`webview::Under`); any other goes from view at once.
     pub page_on: Option<String>,
     pub page_next: Option<(u64, String)>,
-    /// When the page was last asked to show a message (`page_held`'s limit).
+    /// When the page was last asked to show a message (`page_held`'s limit), and the colour
+    /// asked for with it.
     pub page_since: Option<std::time::Instant>,
+    pub page_asked: Option<[u8; 3]>,
     pub shell_ready: bool,
     pub web_error: Option<String>,
     /// The next show of this message keeps its links off (a reload, an attached .eml).
@@ -238,6 +240,18 @@ pub(super) const PAGE_HOLD_MAX: std::time::Duration = std::time::Duration::from_
 /// at `since`, not longer than `PAGE_HOLD_MAX`.
 pub(super) fn page_held_at(waiting: bool, fresh: bool, since: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     waiting && fresh && since.is_some_and(|t| now.saturating_duration_since(t) < PAGE_HOLD_MAX)
+}
+
+/// The colour the open message's slot shows while its page is held out of view (layers): the
+/// colour asked for the page laying out another message, and while the next body is on its way
+/// the last page's own; None: the reader's page colour (a dark app between two light mails
+/// would blink dark at every open).
+pub(super) fn held_ground(shown: &rp::Shown, waiting: bool, fresh: bool, asked: Option<[u8; 3]>, last: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    match shown {
+        rp::Shown::Ready if waiting && fresh => asked,
+        rp::Shown::Loading => last,
+        _ => None,
+    }
 }
 
 /// A page shown at `since`: when it is held (`fresh`, another message) the window is woken at
@@ -443,6 +457,7 @@ impl Shell {
         self.rx.page_next = row.map(|r| (self.rx.seq, r));
         let since = std::time::Instant::now();
         self.rx.page_since = Some(since);
+        self.rx.page_asked = Some(webview::rgb_of(bg));
         self.reader.web_waiting = true;
         self.reader.web_fresh = under == webview::Under::Ground;
         arm_page_hold(&mut self.timers, self.reader.web_fresh, since);
@@ -457,6 +472,16 @@ impl Shell {
     /// `PAGE_HOLD_MAX` shows as it is.
     pub(super) fn page_held(&self) -> bool {
         self.page_layered() && page_held_at(self.reader.web_waiting, self.reader.web_fresh, self.rx.page_since, std::time::Instant::now())
+    }
+
+    /// What the open message's slot shows while its page is held (`held_ground`), for the draw.
+    pub(super) fn reader_ground(&self) -> Option<[u8; 3]> {
+        if !self.page_layered() { return None; }
+        #[cfg(windows)]
+        let last = self.rx.page_on.as_ref().and(self.web.as_ref()).map(MailWeb::ground);
+        #[cfg(not(windows))]
+        let last = None;
+        held_ground(&self.reader.shown, self.reader.web_waiting, self.reader.web_fresh, self.rx.page_asked, last)
     }
 
     /// The open message's page is a composition layer (Windows) that can be held.
@@ -3140,6 +3165,19 @@ mod page_hold_tests {
         // a page that never says it is laid out shows as it is after the limit
         assert!(!page_held_at(true, true, Some(t0), t0 + PAGE_HOLD_MAX));
         assert!(!page_held_at(true, true, None, at(10)));
+    }
+
+    /// While a page is held, its slot shows the colour of the page to come (and, while the body
+    /// is on its way, the last page's own), not the reader's: a dark app between two light mails
+    /// does not blink dark at each open.
+    #[test]
+    fn a_held_slot_shows_the_coming_pages_colour() {
+        let (light, last) = (Some([0xff, 0xff, 0xff]), Some([0xfe, 0xfe, 0xf0]));
+        assert_eq!(held_ground(&rp::Shown::Ready, true, true, light, last), light, "another message laying out");
+        assert_eq!(held_ground(&rp::Shown::Loading, false, false, light, last), last, "the body on its way");
+        assert_eq!(held_ground(&rp::Shown::Ready, true, false, light, last), None, "the same message shown again");
+        assert_eq!(held_ground(&rp::Shown::Ready, false, false, light, last), None, "revealed");
+        assert_eq!(held_ground(&rp::Shown::Loading, false, false, light, None), None, "no page before");
     }
 
     /// The limit is kept with nothing else drawing the window (animations off, no input): a
