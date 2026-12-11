@@ -412,14 +412,41 @@ impl Md {
 }
 
 /// The page's BGRA rows into `rgba` as straight RGBA, opaque (the painter's picture format).
-/// Skipped when `rgba` already holds this frame's rows: an unchanged view re-draws the copy,
-/// not the page.
+/// A frame that kept the viewport's size converts only what changed: the rows the content
+/// moved carry over whole (`Frame::shift`), the band painted now converts (`Frame::band`),
+/// and an unchanged frame keeps the copy as it is. A new size converts the whole frame.
 fn swizzled(rgba: &mut Vec<u8>, drawn: &mut (u32, u32, f32), frame: &mdshared_md_render::Frame) {
     let (width, height) = (frame.bitmap.width, frame.bitmap.height);
-    if frame.band == Some((0, 0)) && *drawn == (width, height, frame.top) { return; }
+    let pixels = frame.bitmap.pixels.as_chunks::<4>().0;
+    // the kept rows are this frame's size: carry and convert, not the viewport again
+    if drawn.0 == width && drawn.1 == height && rgba.len() == frame.bitmap.pixels.len() && width > 0 {
+        drawn.2 = frame.top;
+        // row `r` of this frame was row `r + shift` of the kept one: carry the overlap whole
+        if frame.shift != 0 {
+            let shift = frame.shift as i64;
+            let stride = width as usize * 4;
+            let first = (-shift).max(0) as usize;
+            let last = (height as i64 - shift).clamp(0, height as i64) as usize;
+            if first < last {
+                let from = (first as i64 + shift) as usize * stride;
+                let to = (last as i64 + shift) as usize * stride;
+                rgba.copy_within(from..to, first * stride);
+            }
+        }
+        if let Some((first, rows)) = frame.band {
+            let out = rgba.as_chunks_mut::<4>().0;
+            let first = first as usize * width as usize;
+            let end = (first + rows as usize * width as usize).min(pixels.len());
+            for (px, out) in pixels[first..end].iter().zip(out[first..end].iter_mut()) {
+                *out = [px[2], px[1], px[0], 255];
+            }
+            return;
+        }
+        // `band` None: the renderer lost the frame it kept, so nothing can be reused
+    }
     rgba.clear();
     rgba.reserve(frame.bitmap.pixels.len());
-    for px in frame.bitmap.pixels.as_chunks::<4>().0 {
+    for px in pixels {
         rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
     }
     *drawn = (width, height, frame.top);
@@ -560,6 +587,59 @@ mod tests {
         // drawing the same rows again produces the same copy
         let (again, _) = swizzle(&frame);
         assert_eq!(again, rgba);
+    }
+
+    /// A frame that kept the viewport's size converts only its band (the carried rows and the
+    /// painted band agree with a whole conversion byte for byte), and an unchanged frame
+    /// converts nothing at all.
+    #[test]
+    fn a_page_frame_converts_its_band_not_the_whole_viewport() {
+        let doc = mdshared_md_core::parse(&"A paragraph with a little text.\n\n".repeat(120));
+        let options = MdOptions { width: 300.0, ..MdOptions::light() };
+        let mut renderer = DocumentRenderer::new();
+        let mut rgba = vec![];
+        let mut drawn = (0, 0, 0.0);
+        let top = {
+            let first = renderer.view_frame(&doc, &options, 0.0, 100.0);
+            swizzled(&mut rgba, &mut drawn, &first);
+            assert_eq!(rgba.len(), first.bitmap.pixels.len());
+            first.top
+        };
+        // a scroll down keeps the viewport's size: the frame carries its rows and paints a band
+        let top = {
+            let scrolled = renderer.view_frame(&doc, &options, top + 16.0, 100.0);
+            assert_ne!(scrolled.band, Some((0, 0)));
+            let whole = whole_of(&scrolled);
+            swizzled(&mut rgba, &mut drawn, &scrolled);
+            assert_eq!(rgba, whole, "carry and band match a whole conversion");
+            assert_eq!(drawn, (scrolled.bitmap.width, scrolled.bitmap.height, scrolled.top));
+            scrolled.top
+        };
+        // a scroll up carries the other way round
+        let top = {
+            let up = renderer.view_frame(&doc, &options, top - 16.0, 100.0);
+            assert_ne!(up.band, Some((0, 0)));
+            let whole = whole_of(&up);
+            swizzled(&mut rgba, &mut drawn, &up);
+            assert_eq!(rgba, whole, "the carry back matches a whole conversion");
+            up.top
+        };
+        // the same view again converts nothing
+        {
+            let same = renderer.view_frame(&doc, &options, top, 100.0);
+            assert_eq!(same.band, Some((0, 0)));
+            rgba[3] = 7;
+            swizzled(&mut rgba, &mut drawn, &same);
+            assert_eq!(rgba[3], 7, "an unchanged frame keeps the copy");
+        }
+    }
+
+    /// A frame's rows converted whole (what a band conversion must agree with).
+    fn whole_of(frame: &mdshared_md_render::Frame) -> Vec<u8> {
+        let mut rgba = vec![];
+        let mut drawn = (0, 0, 0.0);
+        swizzled(&mut rgba, &mut drawn, frame);
+        rgba
     }
 }
 
