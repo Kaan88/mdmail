@@ -2131,10 +2131,11 @@ impl Shell {
                 let id = id.to_string();
                 // the HTML, its inline pictures and the conversation (U5: no longer text only)
                 let want_thread = crate::msgload::threading(&settings::snapshot());
+                let tid = crate::msgload::list_thread(&id);
                 let observe = self.ai_reader_observer();
                 std::thread::spawn(move || {
                     let res = crate::assistant::tools::mail_observer::reader(&c, observe, || {
-                        crate::msgload::fetch_for_open(&c, &id, want_thread)
+                        crate::msgload::fetch_for_open_in(&c, &id, want_thread, tid)
                     }).map(|(m, t)| {
                         let prepared = crate::msgload::prepared_body(&c, &id, &m);
                         (m, t.map(|t| t.as_ref().clone()).unwrap_or_default(), Some(prepared))

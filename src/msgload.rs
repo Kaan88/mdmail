@@ -7,7 +7,7 @@
 //! - `header_of` works out what the reader's header shows for a loaded message.
 use crate::*;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 thread_local! {
@@ -16,7 +16,13 @@ thread_local! {
     static TRAVEL: Cell<(Option<usize>, bool, bool)> = const { Cell::new((None, false, false)) };
 }
 
-static PREFETCHING: Mutex<Option<HashSet<(String, String)>>> = Mutex::new(None);
+/// The prefetches asked for: false while queued, true once the fetch has started. An open
+/// waits only for one that has started; a queued one it takes off the queue and fetches itself.
+static PREFETCHING: Mutex<Option<HashMap<(String, String), bool>>> = Mutex::new(None);
+
+/// Messages a prefetch refused (large inline images, a winmail.dat), left to the open: not
+/// asked for again until the body cache's generation changes (sign-out).
+static REFUSED: Mutex<Option<(u64, HashSet<(String, String)>)>> = Mutex::new(None);
 
 /// A prefetch skips (and does not cache) a message whose inline images add up to more.
 const PREFETCH_INLINE_MAX: u64 = 4_000_000;
@@ -79,8 +85,43 @@ fn prefetch_key(c: &jmap::Client, id: &str) -> (String, String) {
     (c.account_scope(), unified::real_id(id).into())
 }
 
+/// Whether a prefetch of `key` has started (is downloading).
 fn prefetching(key: &(String, String)) -> bool {
-    PREFETCHING.lock().unwrap().as_ref().is_some_and(|p| p.contains(key))
+    PREFETCHING.lock().unwrap().as_ref().is_some_and(|p| p.get(key) == Some(&true))
+}
+
+/// Queue a prefetch of `key`; false when one is already queued or under way.
+fn queue(key: &(String, String)) -> bool {
+    let mut g = PREFETCHING.lock().unwrap();
+    let p = g.get_or_insert_with(Default::default);
+    if p.contains_key(key) { return false; }
+    p.insert(key.clone(), false);
+    true
+}
+
+/// The prefetch worker reaches `key`: false when an open took it off the queue meanwhile.
+fn start(key: &(String, String)) -> bool {
+    PREFETCHING.lock().unwrap().as_mut().and_then(|p| p.get_mut(key)).map(|s| *s = true).is_some()
+}
+
+fn done(key: &(String, String)) {
+    if let Some(p) = PREFETCHING.lock().unwrap().as_mut() { p.remove(key); }
+}
+
+/// An open takes a still-queued prefetch of its message off the queue (it fetches it itself).
+fn unqueue(key: &(String, String)) {
+    let mut g = PREFETCHING.lock().unwrap();
+    if let Some(p) = g.as_mut() { if p.get(key) == Some(&false) { p.remove(key); } }
+}
+
+fn refused(key: &(String, String), gen: u64) -> bool {
+    REFUSED.lock().unwrap().as_ref().is_some_and(|(g, r)| *g == gen && r.contains(key))
+}
+
+fn refuse(key: (String, String), gen: u64) {
+    let mut g = REFUSED.lock().unwrap();
+    if g.as_ref().is_none_or(|(at, _)| *at != gen) { *g = Some((gen, HashSet::new())); }
+    if let Some((_, r)) = g.as_mut() { r.insert(key); }
 }
 
 /// Whether a message was unread when it was opened, from the list's copy (the freshest) or
@@ -101,20 +142,29 @@ fn inline_bytes(m: &Value) -> u64 {
 /// with threading on, its conversation. Both land in the cache (unless the account signed
 /// out meanwhile). A prefetch leaves messages with large inline images to the open itself.
 pub fn fetch(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: bool, prefetch: bool) -> Result<(Arc<Value>, Option<Arc<Vec<Value>>>), String> {
+    fetch_in(c, id, shared, want_thread, prefetch, None)
+}
+
+/// [`fetch`], told the message's conversation from the list's copy (`tid`), so a conversation
+/// already cached is not asked for again.
+fn fetch_in(c: &jmap::Client, id: &str, shared: Option<&String>, want_thread: bool, prefetch: bool, tid: Option<&str>) -> Result<(Arc<Value>, Option<Arc<Vec<Value>>>), String> {
     let acct = c.account_scope();
     let gen = bodycache::generation();
+    let key = prefetch_key(c, id);
+    if prefetch && refused(&key, gen) { return Err("left to the open".into()); }
     let cached = bodycache::with(|b| b.get(&acct, id));
+    let thread_cached = tid.is_some_and(|t| bodycache::with(|b| b.thread(&acct, t)).is_some());
     // a body not in the cache: its conversation is asked for at the same time (one round trip
     // where there were two in a row); a conversation found cached after all is not used
     let (m, early) = match cached {
         Some(m) => (m, None),
         None => std::thread::scope(|s| {
-            let early = want_thread.then(|| s.spawn(|| c.thread_emails(unified::real_id(id))));
+            let early = (want_thread && !thread_cached).then(|| s.spawn(|| c.thread_emails(unified::real_id(id))));
             let body = (|| {
                 let mut m = c.email_body(unified::real_id(id))?;
-                if prefetch && inline_bytes(&m) > PREFETCH_INLINE_MAX { return Err("large inline images".to_string()); }
+                if prefetch && inline_bytes(&m) > PREFETCH_INLINE_MAX { refuse(key, gen); return Err("large inline images".to_string()); }
                 // a winmail.dat costs a download and a parse: decoded when the message is opened
-                if prefetch && crate::tnef::has_tnef(&m) { return Err("winmail.dat".into()); }
+                if prefetch && crate::tnef::has_tnef(&m) { refuse(key, gen); return Err("winmail.dat".into()); }
                 inline_cid_images(c, &mut m);
                 crate::tnef::expand_message(c, &mut m);
                 // the body is prepared (joined once, sanitised) here, off the UI thread, and cached
@@ -154,10 +204,22 @@ fn for_row(mut m: Arc<Value>, id: &str, shared: Option<&str>) -> Arc<Value> {
 /// Fetch a message the user opened (blocking: a worker thread). One already on its way
 /// (prefetched) is waited for instead of asked for twice.
 pub fn fetch_for_open(c: &jmap::Client, id: &str, want_thread: bool) -> Result<(Arc<Value>, Option<Arc<Vec<Value>>>), String> {
+    fetch_for_open_in(c, id, want_thread, None)
+}
+
+/// [`fetch_for_open`], told the message's conversation from the list's copy (`tid`). A prefetch
+/// still queued behind others is taken off the queue: the open does not wait for those.
+pub fn fetch_for_open_in(c: &jmap::Client, id: &str, want_thread: bool, tid: Option<String>) -> Result<(Arc<Value>, Option<Arc<Vec<Value>>>), String> {
     let t0 = Instant::now();
     let key = prefetch_key(c, id);
+    unqueue(&key);
     while prefetching(&key) && t0.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(8)); }
-    fetch(c, id, mail::shared_account(id).as_ref(), want_thread, false)
+    fetch_in(c, id, mail::shared_account(id).as_ref(), want_thread, false, tid.as_deref())
+}
+
+/// The conversation of a listed message, from the list's copy (the UI thread).
+pub fn list_thread(id: &str) -> Option<String> {
+    mail::email(id).and_then(|m| m["threadId"].as_str().map(String::from))
 }
 
 /// The message for a reader that shows text only (U4b; the HTML view is U5): the cached copy, else
@@ -345,15 +407,18 @@ fn fetch_ahead(ids: Vec<String>, want_thread: bool) {
         let Some(c) = client_for(&st, &rid) else { continue };
         if bodycache::with(|b| b.contains(&c.account_scope(), &rid)) { continue; }
         let key = prefetch_key(&c, &rid);
-        if !PREFETCHING.lock().unwrap().get_or_insert_with(Default::default).insert(key.clone()) { continue; }
-        jobs.push((rid, c, key));
+        if refused(&key, bodycache::generation()) || !queue(&key) { continue; }
+        let tid = list_thread(&rid);
+        jobs.push((rid, c, key, tid));
     }
     if jobs.is_empty() { return; }
     std::thread::spawn(move || {
-        for (rid, c, key) in jobs {
+        for (rid, c, key, tid) in jobs {
+            // an open took it off the queue: it fetches the message itself
+            if !start(&key) { continue; }
             let shared = mail::shared_account(&rid);
-            let _ = fetch(&c, &rid, shared.as_ref(), want_thread, true);
-            if let Some(p) = PREFETCHING.lock().unwrap().as_mut() { p.remove(&key); }
+            let _ = fetch_in(&c, &rid, shared.as_ref(), want_thread, true, tid.as_deref());
+            done(&key);
         }
     });
 }
@@ -477,6 +542,67 @@ mod tests {
         assert_eq!(again.map(|t| t.len()), Some(2));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         bodycache::with(|b| { b.remove(&c.account_scope(), "B1"); b.drop_thread(&c.account_scope(), "TH"); });
+    }
+
+    /// An open does not wait behind prefetches queued before its message (each a download): a
+    /// still-queued prefetch of it is taken off the queue, and only one under way is waited for.
+    #[test]
+    fn an_open_waits_only_for_a_prefetch_under_way() {
+        let c = jmap::Client::fake("https://queued-open.test", "A1", &[], |_| {
+            Ok(vec![json!(["Email/get", {"list": [{"id": "Q3", "subject": "s", "textBody": [], "htmlBody": [], "bodyValues": {}}]}, "g"])])
+        });
+        let key = prefetch_key(&c, "Q3");
+        assert!(queue(&key) && !queue(&key), "queued once");
+        let t0 = Instant::now();
+        fetch_for_open(&c, "Q3", false).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "the open did not wait for the queue");
+        assert!(!start(&key), "the prefetch worker skips it: the open fetched it");
+        // one under way is waited for (not asked for twice)
+        assert!(queue(&key) && start(&key));
+        let k = key.clone();
+        let fin = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(150)); done(&k); });
+        let t0 = Instant::now();
+        fetch_for_open(&c, "Q3", false).unwrap();
+        assert!(t0.elapsed() >= Duration::from_millis(100));
+        fin.join().unwrap();
+        bodycache::with(|b| b.remove(&c.account_scope(), "Q3"));
+    }
+
+    /// A message a prefetch refused (here a winmail.dat) is not asked for again by the next
+    /// prefetch; the open still fetches it.
+    #[test]
+    fn a_refused_prefetch_is_not_asked_for_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gets = Arc::new(AtomicUsize::new(0));
+        let n = gets.clone();
+        let c = jmap::Client::fake("https://refused-prefetch.test", "A1", &[], move |req| {
+            if req[0][0] == "blob/download" { return Ok(vec![json!(["blob/download", {"text": "not tnef"}, "d"])]); }
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![json!(["Email/get", {"list": [{"id": "R1", "blobId": "BR", "threadId": "th", "textBody": [], "htmlBody": [], "bodyValues": {},
+                "attachments": [{"name": "winmail.dat", "type": "application/ms-tnef", "blobId": "BW", "size": 9}]}]}, "g"])])
+        });
+        assert!(fetch(&c, "R1", None, false, true).is_err());
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+        assert!(fetch(&c, "R1", None, false, true).is_err());
+        assert_eq!(gets.load(Ordering::SeqCst), 1, "not asked for again");
+        let key = prefetch_key(&c, "R1");
+        assert!(!refused(&key, bodycache::generation() + 1), "forgotten with the cache's generation");
+        fetch(&c, "R1", None, false, false).unwrap();
+        bodycache::with(|b| b.remove(&c.account_scope(), "R1"));
+    }
+
+    /// A body whose conversation (known from the list) is cached asks for the body only.
+    #[test]
+    fn a_cached_conversation_is_not_asked_for_with_the_body() {
+        let c = jmap::Client::fake("https://thread-cached.test", "A1", &[], |req| {
+            assert_eq!(req.as_array().map_or(0, Vec::len), 1, "the body only");
+            Ok(vec![json!(["Email/get", {"list": [{"id": "C1", "threadId": "TC", "subject": "s", "textBody": [], "htmlBody": [], "bodyValues": {}}]}, "g"])])
+        });
+        let acct = c.account_scope();
+        bodycache::with(|b| b.put_thread(&acct, "TC", vec![json!({"id": "C0"}), json!({"id": "C1"})]));
+        let (_, thread) = fetch_in(&c, "C1", None, true, false, Some("TC")).unwrap();
+        assert_eq!(thread.map(|t| t.len()), Some(2));
+        bodycache::with(|b| { b.remove(&acct, "C1"); b.drop_thread(&acct, "TC"); });
     }
 
     #[test]

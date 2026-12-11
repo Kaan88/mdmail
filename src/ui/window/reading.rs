@@ -443,6 +443,8 @@ impl Shell {
     pub(super) fn page_show(&mut self, html: &str, script: bool, bg: &str, keep: bool) {
         let Some(w) = self.web.as_mut() else { return };
         let row = self.rx.shown_row.clone();
+        // another message's page not yet revealed: the frame on screen may be its, never kept under
+        if self.rx.page_next.as_ref().is_some_and(|(_, r)| Some(r) != row.as_ref()) { self.rx.page_on = None; }
         let under = match webview::Under::of(self.rx.page_on.as_deref(), row.as_deref()) {
             webview::Under::Same if keep => webview::Under::Keep,
             u => u,
