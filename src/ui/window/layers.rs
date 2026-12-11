@@ -180,7 +180,7 @@ impl Shell {
     pub(super) fn put_page_layers(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, f: &Frame) {
         if !webview::layers_active() { return; }
         if let Some(w) = self.web.as_ref().filter(|w| w.layered()) {
-            let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && webview::placement(*s, true, false) == webview::Place::Shown);
+            let slot = self.reader_page_slot(f).filter(|s| !self.reader.show_still && !self.page_hold_now() && webview::placement(*s, true, false) == webview::Place::Shown);
             if let Some(s) = slot { w.put(cx, p, s); }
         }
         self.put_card_layers(cx, p);

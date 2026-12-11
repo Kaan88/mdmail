@@ -581,6 +581,24 @@ impl LayerWeb {
         self.refused.set(false);
     }
 
+    /// Out of view for a moment (another message laying out under the reader's own ground): the
+    /// layer is not drawn, but the page keeps its place and stays visible to WebView2, so it lays
+    /// out and draws at full speed (a parked page, moved off the window, is slower to) and comes
+    /// back in its slot with nothing to move or resize. Only a page that has a place ([`Self::can_hold`]).
+    pub fn hold(&self, cx: &mut Cx<'_, Msg>) {
+        let _ = cx.hide_layer(self.layer);
+        self.slot.set(None);
+        self.set_visible(true);
+        self.put_now.set(false);
+        self.refused.set(false);
+    }
+
+    /// The page has a place to be held at: it was put in a slot before.
+    pub fn can_hold(&self) -> bool {
+        let b = self.bounds.get();
+        b.2 > b.0 && b.3 > b.1
+    }
+
     fn set_bounds(&self, b: (i32, i32, i32, i32)) {
         if self.bounds.get() == b || b.2 <= b.0 || b.3 <= b.1 { return; }
         self.bounds.set(b);

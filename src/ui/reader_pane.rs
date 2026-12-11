@@ -610,6 +610,9 @@ pub struct Reader {
     pub show_still: bool,
     /// The page is not on screen yet (loading): the slot says so.
     pub web_waiting: bool,
+    /// The page waits for another message (not the one it shows, shown again): it is kept out of
+    /// view meanwhile, and the skeleton may show (`Shell::page_held`).
+    pub web_fresh: bool,
     /// The body's skeleton phase while it shows (`window/motion.rs`: a load shows one only once
     /// it has run a moment); None draws nothing for a body on its way.
     pub skeleton: Option<f32>,
@@ -674,6 +677,7 @@ impl Reader {
             still: None,
             show_still: false,
             web_waiting: false,
+            web_fresh: false,
             skeleton: None,
         }
     }
@@ -727,6 +731,7 @@ impl Reader {
         self.still = None;
         self.show_still = false;
         self.web_waiting = false;
+        self.web_fresh = false;
         self.geo.web = None;
         self.geo.parts.clear();
     }
