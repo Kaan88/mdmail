@@ -3,6 +3,8 @@
 use super::*;
 use crate::files_view::{self as model, Kind, Shown};
 use crate::ui::webview::{self, FileFailure, LinkAct, MailWeb, Place, WebEvent};
+use mdshared_md_core::model::SpanKind;
+use mdshared_md_render::{DocumentRenderer, Options as MdOptions, DARK, LIGHT};
 use mdshared_ui::gfx::Wrap;
 use mdshared_ui::theme::Palette;
 
@@ -38,6 +40,8 @@ pub(super) struct FilePreview {
     text_layout: TextLayout,
     fallback_text: Option<String>,
     text_draw_us: u128,
+    /// The rendered Markdown page of an .md file (`Shown::Markdown`), kept between frames.
+    md: Option<Md>,
     shot: Option<(u64, std::path::PathBuf, std::sync::mpsc::Sender<String>)>,
     scroll: f32,
     scroll_limit: f32,
@@ -68,7 +72,7 @@ impl FilePreview {
         FilePreview {
             login, key, name, sub, order, seq, shown: None, slot: Rect::default(), use_web: false, start_web: false, navigation_posted: false, shell_presented: false,
             web_error: None, still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(),
-            fallback_text: None, text_draw_us: 0, shot: None,
+            fallback_text: None, text_draw_us: 0, md: None, shot: None,
             scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false, hits: vec![], pressed: None, last_link: None,
         }
     }
@@ -120,6 +124,29 @@ impl FilePreview {
     }
 
     fn image(&self) -> bool { matches!(self.shown, Some(Shown::Image(_))) }
+
+    /// The link under the point in a rendered Markdown page: its URL and the text it shows
+    /// (the app asks about a link whose text names another address). The point mapped into the
+    /// page's coordinates (the column, plus the scroll) and hit-tested in the renderer's
+    /// layout. None on a cut file (the plain text view) or outside the page.
+    fn md_link_at(&mut self, x: f32, y: f32) -> Option<(String, String)> {
+        if !matches!(&self.shown, Some(Shown::Markdown(_, false))) { return None; }
+        let md = self.md.as_mut()?;
+        let (col, scale) = (md.col, md.scale);
+        if !col.contains(x, y) { return None; }
+        let options = md.options();
+        let hit = md.renderer.hit_test(&md.doc, &options, (x - col.x) * scale, (y - col.y) * scale + self.scroll * scale)?;
+        let link = hit.link?;
+        let url = md.doc.str(md.doc.links[link as usize].dest).to_string();
+        let text = md_link_text(&md.doc, hit.block, link);
+        Some((url, text))
+    }
+
+    /// The rendered Markdown page still has estimates to measure between frames.
+    pub(super) fn refining(&self) -> bool {
+        matches!(&self.shown, Some(Shown::Markdown(text, false)) if !text.is_empty())
+            && self.md.as_ref().is_some_and(|md| md.refining)
+    }
 
     pub(super) fn gallery_height(&self) -> f32 {
         if self.image() && self.order.len() > 1 { 84.0 } else { 0.0 }
@@ -183,6 +210,16 @@ impl FilePreview {
                 let start = std::time::Instant::now();
                 self.text_extent = Some(Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout));
                 self.text_draw_us = start.elapsed().as_micros();
+            }
+            Some(Shown::Markdown(text, cut)) => {
+                // the toolkit's rendered page when the document is whole (the renderer lays a
+                // whole page out); a cut file keeps the plain text view with its note, as does
+                // a page the renderer cannot draw
+                let extent = if !*cut && !text.is_empty() {
+                    Self::draw_md(&mut self.md, p, pal, body, text, &mut self.scroll, &mut self.scroll_limit)
+                } else { None };
+                let note = if *cut { model::CUT_NOTE } else if text.is_empty() { "This file is empty." } else { "" };
+                self.text_extent = Some(extent.unwrap_or_else(|| Self::draw_text(p, pal, body, text, note, &mut self.scroll, &mut self.text_layout)));
             }
             Some(Shown::Error(err)) => p.text_center(Face::Ui, 14.0, body, err, pal.text),
             Some(shown @ (Shown::Pdf(_) | Shown::Doc { .. })) if self.use_web => {
@@ -291,11 +328,157 @@ impl FilePreview {
         kit::scroll::Extent::vertical(Rect::new(inset.x, inset.y, inset.w, view_h), layout.height, *scroll)
     }
 
+    /// Draws an .md file as the toolkit's rendered Markdown page (mdview's renderer): laid out
+    /// at the column's width, drawn at the window's scale, scrolled like the text view. The
+    /// extent to scroll it by, or None when it did not draw (the plain text view shows then).
+    fn draw_md(md: &mut Option<Md>, p: &mut Painter, pal: &Palette, body: Rect, text: &str, scroll: &mut f32, scroll_limit: &mut f32) -> Option<kit::scroll::Extent> {
+        let scale = p.scale.max(1.0);
+        let inset = body.inset(16.0);
+        let width = (inset.w - kit::scroll::GUTTER).max(1.0);
+        let view_h = inset.h;
+        let theme = if pal.dark { DARK } else { LIGHT };
+        if md.as_ref().is_none_or(|md| md.doc.text.as_str() != text) { *md = Some(Md::new(text)); }
+        let md = md.as_mut().expect("just built");
+        md.width = width;
+        md.scale = scale;
+        md.theme = theme;
+        md.col = Rect::new(inset.x, inset.y, width, view_h);
+        let col = md.col;
+        let options = md.options();
+        // the page's own colour first: its last row can land between pixels (rounding)
+        p.fill(body, theme.bg);
+        let Md { doc, renderer, rgba, drawn, refining, .. } = md;
+        // the page's remaining estimates are measured for a slice of the frame's time;
+        // corrections keep what is on screen still, and `top` reports the adjusted offset
+        *refining = renderer.refine(doc, &options, MD_REFINE);
+        let frame = renderer.view_frame(doc, &options, *scroll * scale, (view_h * scale).max(1.0));
+        // the page's rows go out as RGBA, and the copies outlive the frame borrow
+        swizzled(rgba, drawn, frame);
+        let (top, bitmap_w, bitmap_h) = (frame.top, frame.bitmap.width, frame.bitmap.height);
+        // the page decides the row it could draw (clamped, corrected): the scroll adopts it,
+        // and the bar's track takes the whole document's height
+        let total = renderer.page_layout().map_or(0.0, |page| page.total_height()) / scale;
+        *scroll_limit = (total - view_h).max(0.0);
+        *scroll = top / scale;
+        let clip = p.clip(col);
+        // the page's own pixel count back to logical px, on a device-pixel origin: one to one
+        p.image(rgba, bitmap_w, bitmap_h, page_rect(col, bitmap_w, bitmap_h, scale), 0.0, 1.0);
+        p.restore(clip);
+        Some(kit::scroll::Extent::vertical(Rect::new(inset.x, inset.y, inset.w, view_h), total, *scroll))
+    }
+
     fn button(&mut self, p: &mut Painter, pal: &Palette, id: Control, r: Rect, label: &str, icon: &str, pointer: (f32, f32)) {
         let ix = kit::Ix::of(r.contains(pointer.0, pointer.1), self.pressed == Some(id));
         kit::button(p, pal, kit::key(("file-preview", id)), r, (!icon.is_empty()).then_some(icon), if icon.is_empty() { label } else { "" }, kit::Role::Subtle, ix);
         self.hits.push((id, r));
     }
+}
+
+/// Where a page bitmap of `bitmap_w` × `bitmap_h` device px draws one to one: the column's
+/// origin snapped to a device pixel, sized from the bitmap's own pixel count. The painter
+/// rounds a rectangle's edges to device px separately, so drawing into the column's own
+/// rectangle would resample the page a pixel larger or smaller at a fractional scale.
+fn page_rect(col: Rect, bitmap_w: u32, bitmap_h: u32, scale: f32) -> Rect {
+    Rect::new(
+        (col.x * scale).round() / scale,
+        (col.y * scale).round() / scale,
+        bitmap_w as f32 / scale,
+        bitmap_h as f32 / scale,
+    )
+}
+
+/// The drawn text of link `link` in `block`: its span in the block's spans (a link's URL is
+/// not part of `Document::text`, its text is). Empty when there is none (a link of an image).
+fn md_link_text(doc: &mdshared_md_core::Document, block: u32, link: u32) -> String {
+    doc.blocks.get(block as usize).and_then(|block| {
+        doc.spans[block.spans.usize()].iter()
+            .find(|span| span.kind == SpanKind::Link(link))
+            .map(|span| doc.text[span.start as usize..span.end as usize].to_string())
+    }).unwrap_or_default()
+}
+
+/// How long one frame measures the rendered page's remaining estimates (`refine`); the rest
+/// asks for the next one (`refining`).
+const MD_REFINE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// A rendered `.md` preview: the toolkit's own Markdown page (mdview's renderer), kept between
+/// frames so scrolling and hits reuse its text and image caches. The page is read-only; links
+/// open through the app's safe handling (`files_preview_link`). The separate `mdview-engine`
+/// binary that draws SVG, TeX and Mermaid is not shipped with mdmail, so those show as
+/// placeholders (the renderer's README); the rest of the page renders.
+struct Md {
+    doc: mdshared_md_core::Document,
+    renderer: DocumentRenderer,
+    /// The layout options of the last draw: the column's width, the window's scale, the theme
+    /// (the renderer re-lays the page out when they change).
+    width: f32,
+    scale: f32,
+    theme: mdshared_md_render::Theme,
+    /// The column the page was drawn in: where a link hit maps points into.
+    col: Rect,
+    /// The last frame's rows as straight RGBA for `Painter::image` (the page's bitmap is BGRA).
+    rgba: Vec<u8>,
+    /// The bitmap size and top `rgba` holds.
+    drawn: (u32, u32, f32),
+    /// The renderer still has estimates to measure between frames.
+    refining: bool,
+}
+
+impl Md {
+    fn new(text: &str) -> Md {
+        Md {
+            doc: mdshared_md_core::parse(text),
+            renderer: DocumentRenderer::new(),
+            width: 1.0, scale: 1.0, theme: LIGHT, col: Rect::default(),
+            rgba: vec![], drawn: (0, 0, 0.0), refining: false,
+        }
+    }
+
+    /// The options the page is laid out for: the column's width, the window's scale, the theme.
+    fn options(&self) -> MdOptions {
+        MdOptions { width: self.width, scale: self.scale, theme: self.theme, max_height: None, base_dir: None }
+    }
+}
+
+/// The page's BGRA rows into `rgba` as straight RGBA, opaque (the painter's picture format).
+/// A frame that kept the viewport's size converts only what changed: the rows the content
+/// moved carry over whole (`Frame::shift`), the band painted now converts (`Frame::band`),
+/// and an unchanged frame keeps the copy as it is. A new size converts the whole frame.
+fn swizzled(rgba: &mut Vec<u8>, drawn: &mut (u32, u32, f32), frame: &mdshared_md_render::Frame) {
+    let (width, height) = (frame.bitmap.width, frame.bitmap.height);
+    let pixels = frame.bitmap.pixels.as_chunks::<4>().0;
+    // the kept rows are this frame's size: carry and convert, not the viewport again
+    if drawn.0 == width && drawn.1 == height && rgba.len() == frame.bitmap.pixels.len() && width > 0 {
+        drawn.2 = frame.top;
+        // row `r` of this frame was row `r + shift` of the kept one: carry the overlap whole
+        if frame.shift != 0 {
+            let shift = frame.shift as i64;
+            let stride = width as usize * 4;
+            let first = (-shift).max(0) as usize;
+            let last = (height as i64 - shift).clamp(0, height as i64) as usize;
+            if first < last {
+                let from = (first as i64 + shift) as usize * stride;
+                let to = (last as i64 + shift) as usize * stride;
+                rgba.copy_within(from..to, first * stride);
+            }
+        }
+        if let Some((first, rows)) = frame.band {
+            let out = rgba.as_chunks_mut::<4>().0;
+            let first = first as usize * width as usize;
+            let end = (first + rows as usize * width as usize).min(pixels.len());
+            for (px, out) in pixels[first..end].iter().zip(out[first..end].iter_mut()) {
+                *out = [px[2], px[1], px[0], 255];
+            }
+            return;
+        }
+        // `band` None: the renderer lost the frame it kept, so nothing can be reused
+    }
+    rgba.clear();
+    rgba.reserve(frame.bitmap.pixels.len());
+    for px in pixels {
+        rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    *drawn = (width, height, frame.top);
 }
 
 #[cfg(test)]
@@ -390,6 +573,140 @@ mod tests {
             Rect::new(0.0, 0.0, 400.0, 240.0), &text, "", &mut scroll, &mut layout);
         let (track, _) = extent.bar().expect("the text overflows");
         assert_eq!(extent.area.x + layout.width, track.x);
+    }
+
+    /// An .md file's page lays out and hits without a window: the renderer is headless, and the
+    /// link a click opens is read out of the parsed document the same way the preview does.
+    #[test]
+    fn a_markdown_document_lays_out_and_carries_its_link() {
+        let doc = mdshared_md_core::parse("# Head\n\nBody [guide](https://example.com/guide).\n");
+        let options = MdOptions { width: 400.0, ..MdOptions::light() };
+        let mut renderer = DocumentRenderer::new();
+        renderer.layout(&doc, &options);
+        let frame = renderer.view_frame(&doc, &options, 0.0, 200.0);
+        assert_eq!(frame.top, 0.0);
+        assert!(renderer.page_layout().is_some_and(|page| page.total_height() > 0.0));
+        assert!(renderer.refine(&doc, &options, MD_REFINE) || !renderer.estimating());
+        assert_eq!(doc.links.len(), 1);
+        assert_eq!(doc.str(doc.links[0].dest), "https://example.com/guide");
+    }
+
+    /// The page's BGRA rows reach the painter as straight RGBA: B and R swap, opaque.
+    #[test]
+    fn a_page_bitmap_swizzles_to_rgba() {
+        let doc = mdshared_md_core::parse("Text");
+        let options = MdOptions { width: 200.0, ..MdOptions::light() };
+        let mut renderer = DocumentRenderer::new();
+        let frame = renderer.view_frame(&doc, &options, 0.0, 40.0);
+        let (width, height, top) = (frame.bitmap.width, frame.bitmap.height, frame.top);
+        let swizzle = |frame: &mdshared_md_render::Frame| {
+            let mut rgba = vec![];
+            let mut drawn = (0, 0, 0.0);
+            swizzled(&mut rgba, &mut drawn, frame);
+            (rgba, drawn)
+        };
+        let (rgba, drawn) = swizzle(&frame);
+        assert_eq!(rgba.len(), frame.bitmap.pixels.len());
+        assert_eq!(drawn.0, width);
+        assert_eq!(drawn.1, height);
+        assert!((drawn.2 - top).abs() < 0.01);
+        for (px, out) in frame.bitmap.pixels.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0) {
+            assert_eq!(out, &[px[2], px[1], px[0], 255]);
+        }
+        // drawing the same rows again produces the same copy
+        let (again, _) = swizzle(&frame);
+        assert_eq!(again, rgba);
+    }
+
+    /// A frame that kept the viewport's size converts only its band (the carried rows and the
+    /// painted band agree with a whole conversion byte for byte), and an unchanged frame
+    /// converts nothing at all.
+    #[test]
+    fn a_page_frame_converts_its_band_not_the_whole_viewport() {
+        let doc = mdshared_md_core::parse(&"A paragraph with a little text.\n\n".repeat(120));
+        let options = MdOptions { width: 300.0, ..MdOptions::light() };
+        let mut renderer = DocumentRenderer::new();
+        let mut rgba = vec![];
+        let mut drawn = (0, 0, 0.0);
+        let top = {
+            let first = renderer.view_frame(&doc, &options, 0.0, 100.0);
+            swizzled(&mut rgba, &mut drawn, &first);
+            assert_eq!(rgba.len(), first.bitmap.pixels.len());
+            first.top
+        };
+        // a scroll down keeps the viewport's size: the frame carries its rows and paints a band
+        let top = {
+            let scrolled = renderer.view_frame(&doc, &options, top + 16.0, 100.0);
+            assert_ne!(scrolled.band, Some((0, 0)));
+            let whole = whole_of(&scrolled);
+            swizzled(&mut rgba, &mut drawn, &scrolled);
+            assert_eq!(rgba, whole, "carry and band match a whole conversion");
+            assert_eq!(drawn, (scrolled.bitmap.width, scrolled.bitmap.height, scrolled.top));
+            scrolled.top
+        };
+        // a scroll up carries the other way round
+        let top = {
+            let up = renderer.view_frame(&doc, &options, top - 16.0, 100.0);
+            assert_ne!(up.band, Some((0, 0)));
+            let whole = whole_of(&up);
+            swizzled(&mut rgba, &mut drawn, &up);
+            assert_eq!(rgba, whole, "the carry back matches a whole conversion");
+            up.top
+        };
+        // the same view again converts nothing
+        {
+            let same = renderer.view_frame(&doc, &options, top, 100.0);
+            assert_eq!(same.band, Some((0, 0)));
+            rgba[3] = 7;
+            swizzled(&mut rgba, &mut drawn, &same);
+            assert_eq!(rgba[3], 7, "an unchanged frame keeps the copy");
+        }
+    }
+
+    /// A frame's rows converted whole (what a band conversion must agree with).
+    fn whole_of(frame: &mdshared_md_render::Frame) -> Vec<u8> {
+        let mut rgba = vec![];
+        let mut drawn = (0, 0, 0.0);
+        swizzled(&mut rgba, &mut drawn, frame);
+        rgba
+    }
+
+    /// The page's draw rectangle puts every bitmap pixel on one device pixel at any scale,
+    /// starting on the column's own first device pixel (the painter rounds a rectangle's
+    /// edges separately, so the column's own rectangle would resample the page).
+    #[test]
+    fn a_page_draws_one_to_one_at_a_fractional_scale() {
+        let col = Rect::new(20.3, 12.7, 300.0, 200.0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            // the renderer's bitmap size: the width rounded, the rows ceiling (raster_size)
+            let bitmap_w = (col.w * scale).round() as u32;
+            let bitmap_h = (col.h * scale).ceil() as u32;
+            let r = page_rect(col, bitmap_w, bitmap_h, scale);
+            // every edge lands on a device pixel
+            let edge = |v: f32| (v * scale).round() as i64;
+            assert_eq!(edge(r.x), edge(col.x), "left, scale {scale}");
+            assert_eq!(edge(r.y), edge(col.y), "top, scale {scale}");
+            // and the rectangle measures the bitmap exactly
+            assert_eq!(edge(r.x + r.w) - edge(r.x), bitmap_w as i64, "width, scale {scale}");
+            assert_eq!(edge(r.y + r.h) - edge(r.y), bitmap_h as i64, "height, scale {scale}");
+            // within a device pixel of the column's own corners
+            assert!((edge(r.x + r.w) - edge(col.x + col.w)).abs() <= 1, "right, scale {scale}");
+            assert!((edge(r.y + r.h) - edge(col.y + col.h)).abs() <= 1, "bottom, scale {scale}");
+        }
+    }
+
+    /// A link's drawn text is what the document shows, not where it goes: the click's warning
+    /// compares the two.
+    #[test]
+    fn a_markdown_link_reports_the_text_it_shows() {
+        let doc = mdshared_md_core::parse("See [https://bank.com](https://evil.example) here.\n");
+        assert_eq!(doc.links.len(), 1);
+        assert!(!doc.text.contains("evil.example"), "the destination is not drawn text");
+        let block = doc.blocks.iter()
+            .position(|b| doc.spans[b.spans.usize()].iter().any(|span| span.kind == SpanKind::Link(0)))
+            .expect("the link's block") as u32;
+        assert_eq!(md_link_text(&doc, block, 0), "https://bank.com");
+        assert_eq!(md_link_text(&doc, u32::MAX, 0), "", "a block the doc does not have");
     }
 }
 
@@ -544,14 +861,7 @@ impl Shell {
             // a document's link, or one clicked in a PDF (the engine hands it over instead of
             // loading it in the preview)
             WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. } | Shown::Pdf(_)))) => {
-                if let Some(p) = self.files.preview.as_mut() {
-                    if repeated_link(&mut p.last_link, &url, std::time::Instant::now()) { return; }
-                }
-                match webview::link_action(&url, false) {
-                    LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}").into(),
-                    LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, &url, false); }
-                    _ => self.follow_link_with(cx, &url, false),
-                }
+                self.files_preview_link(cx, &url, "");
             }
             WebEvent::Preview(seq, result) => {
                 let Some(preview) = self.files.preview.as_mut() else { return; };
@@ -582,6 +892,23 @@ impl Shell {
             _ => {}
         }
         cx.request_redraw_all();
+    }
+
+    /// Opens a link clicked in the preview's page (a document or a PDF) or in its rendered
+    /// Markdown: the app's own safe handling. A rendered page's click brings the text the link
+    /// shows, so `link_warning` can catch one that names another address; a document page's
+    /// links were already checked by the engine with their text before they arrive here (an
+    /// unchecked one comes as `RiskyLink`, not `Link`), so their text is not at hand. One
+    /// click that reaches the app from two hooks opens once (`repeated_link`).
+    fn files_preview_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str, text: &str) {
+        if let Some(p) = self.files.preview.as_mut() {
+            if repeated_link(&mut p.last_link, url, std::time::Instant::now()) { return; }
+        }
+        match webview::link_action(url, false) {
+            LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}").into(),
+            LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, url, false); }
+            _ => self.follow_checked_link(cx, url, text, false),
+        }
     }
 
     pub(super) fn files_close_preview(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -859,7 +1186,7 @@ impl Shell {
                 "slot_bottom": p.slot.bottom(), "covered_still": p.covered_still.is_some(),
                 "download_rect": p.hits.iter().find(|(control, _)| *control == Control::Download).map(|(_, r)| [r.cx(), r.cy()]),
                 "kind": match p.shown { None => "loading", Some(Shown::Image(_)) => "image", Some(Shown::Text(..)) => "text",
-                    Some(Shown::Doc { .. }) => "document", Some(Shown::Pdf(_)) => "pdf", Some(Shown::Error(_)) => "error" }
+                    Some(Shown::Markdown(..)) => "markdown", Some(Shown::Doc { .. }) => "document", Some(Shown::Pdf(_)) => "pdf", Some(Shown::Error(_)) => "error" }
             }).to_string()).unwrap_or_else(|| "closed".into()),
             _ => return "error preview command".into(),
         }
@@ -889,7 +1216,7 @@ impl Shell {
             order: vec!["automation-fixture".into()], seq, shown: None, slot: Rect::default(),
             use_web: false, start_web: false, navigation_posted: false, shell_presented: false, web_error: None,
             still: None, covered_still: None, cover_capture: None, text_layout: TextLayout::default(), fallback_text: None,
-            text_draw_us: 0, shot: None, scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false,
+            text_draw_us: 0, md: None, shot: None, scroll: 0.0, scroll_limit: 0.0, text_bar: kit::scroll::Scroll::new("files-preview-bar"), text_extent: None, zoom: 1.0, details: false,
             hits: vec![], pressed: None, last_link: None,
         });
         std::thread::spawn(move || {
@@ -930,9 +1257,15 @@ impl Shell {
             if let Some(offset) = out.offset { preview.scroll = offset as f32; }
             if out.taken { return true; }
         }
+        let mut link = None;
         let action = match event {
             Event::Press { x, y, button: Button::Left, .. } => { preview.pressed = preview.at(*x, *y); None }
-            Event::Release { x, y, button: Button::Left } => preview.pressed.take().filter(|at| Some(*at) == preview.at(*x, *y)),
+            Event::Release { x, y, button: Button::Left } => {
+                let control = preview.pressed.take().filter(|at| Some(*at) == preview.at(*x, *y));
+                // a rendered Markdown page's link, when the click was not on a header button
+                if control.is_none() { link = preview.md_link_at(*x, *y); }
+                control
+            }
             Event::PressLost { .. } => { preview.pressed = None; None }
             Event::Wheel { dy, .. } => { preview.wheel(-dy); None }
             Event::Key(k) if !k.repeat => match k.name {
@@ -947,11 +1280,15 @@ impl Shell {
                 Some(KeyName::Char('-')) => Some(Control::ZoomOut),
                 _ => None,
             },
-            Event::PointerMove { .. } => { cx.set_cursor(Cursor::Default); None }
+            Event::PointerMove { x, y } => {
+                cx.set_cursor(if preview.md_link_at(*x, *y).is_some() { Cursor::Hand } else { Cursor::Default });
+                None
+            }
             Event::Press { .. } | Event::Release { .. } | Event::Key(_) | Event::Text(_) => None,
             _ => return false,
         };
         if let Some(action) = action { self.files_preview_control(cx, action); }
+        if let Some((url, text)) = link { self.files_preview_link(cx, &url, &text); }
         cx.request_redraw_all();
         true
     }

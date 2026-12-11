@@ -57,6 +57,12 @@ mdshared-ui = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "025
 mdshared-app = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "025115840dfb3050946cc5b34efef3e86595a197" }
 # the picture type the toolkit's tray takes (mdshared-ui does not re-export it); same commit
 mdshared-text = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "025115840dfb3050946cc5b34efef3e86595a197" }
+# an .md file's preview rendered by the toolkit's own Markdown renderer (mdview's page:
+# mdshared-md-core parses, mdshared-md-render lays out and draws); same commit. The separate
+# `mdview-engine` binary that draws SVG, TeX and Mermaid is not shipped here: without it those
+# show as placeholders (the renderer's README), so the engine is not a dependency.
+mdshared-md-core = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "025115840dfb3050946cc5b34efef3e86595a197" }
+mdshared-md-render = { git = "https://github.com/Kaan88/markdown-shared-rs", rev = "025115840dfb3050946cc5b34efef3e86595a197" }
 # The window's own type for a size asked for and a move seen (src/ui/window.rs): the version and
 # features the toolkit already builds, so nothing new is compiled.
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }

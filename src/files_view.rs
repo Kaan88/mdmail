@@ -707,6 +707,9 @@ pub enum Shown {
     Image(Raster),
     Pdf(Vec<u8>),
     Text(String, bool),
+    /// an .md file's text (drawn rendered by the toolkit's Markdown renderer; `cut` keeps the
+    /// plain text view, which can say the file continues)
+    Markdown(String, bool),
     /// an .eml's or HTML file's page (doc_page) and its body as it came (the text shown when
     /// there is no web view)
     Doc { page: String, body: String, head: Option<EmlHead>, cut: bool },
@@ -839,6 +842,7 @@ pub fn preview_bytes(bytes: &[u8], mime: &str, kind: Kind) -> Shown {
         }
         Kind::Eml => Shown::Error("The message preview requires the server's mail parser.".into()),
         _ if binary_text(bytes, mime) => Shown::Error("This file contains binary data. Download it to open it.".into()),
+        Kind::Markdown => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Markdown(text, cut) }
         _ => { let (text, cut) = decode_text(bytes, mime, TEXT_SHOW_BYTES); Shown::Text(text, cut) }
     }
 }
@@ -1035,6 +1039,13 @@ Attachments: a.pdf (1 KB)
         assert_eq!(preview_kind("notes", "text/plain"), Kind::Text);
         assert_eq!(preview_kind("a.docx", ""), Kind::Unsupported);
         assert_eq!(preview_kind(".env", ""), Kind::Unsupported);
+    }
+
+    #[test]
+    fn markdown_previews_carry_their_text_and_refuse_binary() {
+        assert!(matches!(preview_bytes(b"# Head\n\ntext".as_slice(), "text/markdown", Kind::Markdown),
+            Shown::Markdown(text, false) if text.contains("Head")));
+        assert!(matches!(preview_bytes(b"MZ\x00\x01 not text", "text/markdown", Kind::Markdown), Shown::Error(_)));
     }
 
     #[test]
