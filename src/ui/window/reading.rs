@@ -101,6 +101,10 @@ pub enum Cmd {
     Thread(bool),
     /// A mail action from a conversation card's menu (acts from the card's own mailbox).
     CardMail(String),
+    /// The sender menu's "Write to": a new message to the address, as a mailto link goes.
+    ComposeTo(String),
+    /// The sender menu's "Copy address".
+    CopyAddress(String),
 }
 
 /// The message menu's "Delete conversation" (a `Cmd::Mail` action that is no mail action of its own).
@@ -1842,6 +1846,26 @@ impl Shell {
         self.mail_menu(cx, (r.x, r.bottom()), ids, items, false);
     }
 
+    /// The open message's sender menu (a click on its avatar, name or address): the body's mailto
+    /// rows (copy the address, add to contacts) with Write to and the sender's mail. Nothing
+    /// offers when the header has no usable address for it.
+    pub(super) fn sender_menu(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some(address) = self.reader.head.as_ref().map(|h| h.email.clone()).filter(|a| crate::reader::valid_email(a)) else { return };
+        let r = self.reader.part_rect(Part::Sender).unwrap_or_default();
+        let d = |c: Cmd| Pick::Do(c);
+        let mut items = vec![
+            Item::new(d(Cmd::CopyAddress(address.clone())), "Copy a&ddress").icon(mdshared_ui::glyph::COPY),
+            Item::new(d(Cmd::ComposeTo(address.clone())), "&Write to").icon(icons::EDIT),
+            Item::new(d(Cmd::Mail(format!("find-from:{address}"))), "&Mails from this sender").icon(icons::SEARCH),
+        ];
+        // Add to contacts reads the fetched message's sender: not there while it is still coming
+        if self.rx.msg.is_some() {
+            items.insert(1, Item::new(d(Cmd::AddSender), "Add to co&ntacts").icon(icons::USER));
+        }
+        let id = self.reader.guard.current().unwrap_or("").to_string();
+        self.mail_menu(cx, (r.x, r.bottom()), vec![id], items, false);
+    }
+
     /// The Tag flyout has a text filter, a tick and colour dot per tag, and Create and Manage
     /// actions. A tick keeps the list open for the next tag.
     pub(super) fn tag_menu(&mut self, cx: &mut Cx<'_, Msg>, from_list: bool, at: (f32, f32)) {
@@ -1963,6 +1987,13 @@ impl Shell {
                 Some(l) => self.compose_for(cx, k, l),
                 None => {}
             },
+            // the sender menu's rows: a new message to the address, and its address to copy
+            Cmd::ComposeTo(a) => self.follow_link_with(cx, &format!("mailto:{a}"), false),
+            Cmd::CopyAddress(a) => {
+                let ok = crate::ui::body_menu::copy_text(&a);
+                self.rx.last = if ok { format!("copied {} chars", a.chars().count()) } else { "copy failed".into() };
+                self.status = if ok { "Copied".into() } else { "Could not copy to the clipboard.".as_error() };
+            }
             Cmd::Mail(a) if a.starts_with("find-from:") => {
                 self.search.field_mut().set_text(&format!("from:{}", &a["find-from:".len()..]));
                 self.run_search(cx, true);
@@ -2320,6 +2351,10 @@ impl Shell {
             Part::Att(i) => self.open_att(cx, i as usize),
             Part::AttSave(i) => self.save_att(cx, i as usize),
             Part::Star => self.reader_tool(cx, Tool::Star),
+            // the sender's avatar, name or address: its menu (copy, contacts, write, search)
+            Part::Sender => self.sender_menu(cx),
+            // the "to me" line shows or folds the full To/Cc list
+            Part::ToMe => self.reader.toggle_recipients(),
             // each card's buttons answer that message; the reply bar answers the newest
             Part::CardReply(i) => self.card_answer(cx, Kind::Reply, i as usize),
             Part::QuickReply => self.quick_reply(cx),
