@@ -625,6 +625,14 @@ mod imp {
             if matches!(self.surface, FileSurface::Failed(_)) { return false; }
             if self.url.is_empty() { url == "about:blank" } else { url == self.url }
         }
+        /// Whether `url`, a navigation or new window the preview does not load, is a link
+        /// clicked in a PDF: it goes through the app as a document's link does. Never one of
+        /// the preview's own pages (an old file's late load is no link to open).
+        fn pdf_link(&self, url: &str) -> bool {
+            let l = url.trim().to_ascii_lowercase();
+            matches!(self.surface, FileSurface::Pdf(_)) && !self.allows_navigation(url)
+                && !l.starts_with(FILE_ORIGIN) && !l.starts_with("about:")
+        }
 
         fn fail(&mut self, failure: FileFailure) {
             self.surface = FileSurface::Failed(failure);
@@ -671,6 +679,21 @@ mod imp {
             }
             Some(clearing)
         }
+    }
+
+    /// A link clicked in a PDF preview goes to the app; the PDF itself, the preview's own pages
+    /// and a document's addresses do not.
+    #[test]
+    fn a_pdf_preview_hands_its_links_to_the_app() {
+        let url = format!("{FILE_ORIGIN}/4/a.pdf");
+        let mut file = FileContent { generation: 4, surface: FileSurface::Pdf(Arc::new(vec![1])), url: url.clone(), navigation: None };
+        assert!(file.pdf_link("https://example.com/terms"));
+        assert!(file.pdf_link("mailto:a@example.com"));
+        assert!(!file.pdf_link(&url), "the PDF loads");
+        assert!(!file.pdf_link(&format!("{url}#page=2")) && !file.pdf_link(&format!("{FILE_ORIGIN}/3/old.pdf")), "the preview's own");
+        assert!(!file.pdf_link("about:blank"));
+        file.surface = FileSurface::Document;
+        assert!(!file.pdf_link("https://example.com/terms"), "a document's links come from its page");
     }
 
     #[test]
@@ -1058,7 +1081,11 @@ mod imp {
             let navigation: win_layer::Navigation = Rc::new(move |url: String| {
                 // a card's page has its own message's switch (reported as phishing), not the open one's
                 if let Some(file) = &nav_file {
-                    return content(file).allows_navigation(&url);
+                    let file = content(file);
+                    // a link in a PDF preview opens through the app (the window drops the same
+                    // link come again from the new-window hook, `files_web_event`)
+                    if file.pdf_link(&url) { send_from(file.tag(), WebEvent::Link(url)); return false; }
+                    return file.allows_navigation(&url);
                 }
                 let off = if tag == 0 { crate::mailview::links_off() } else { card_off.get() };
                 let (allow, link) = super::navigation(&url, lock.get(), off);
@@ -1069,7 +1096,7 @@ mod imp {
                 // never a window of ours: the window applies the click-time policy
                 if let Some(file) = &popup_file {
                     let file = content(file);
-                    if file.document() && popup_ready.get() { send_from(file.tag(), WebEvent::Link(url)); }
+                    if (file.document() && popup_ready.get()) || file.pdf_link(&url) { send_from(file.tag(), WebEvent::Link(url)); }
                 } else if tag == 0 { send_from(tag, WebEvent::Link(url)); }
             });
             static DROP_ID: super::AtomicU64 = super::AtomicU64::new(0);

@@ -535,21 +535,40 @@ pub const BROKEN_IMG_CSS: &str = "img[data-broken]{display:none!important}";
 /// `data-blocked-srcset`, its `alt` becomes its `aria-label`, and the tag says `data-blocked` (`BLOCKED_IMG_CSS` draws it). The engine
 /// would draw a broken-image glyph on a light box in both themes. A picture with no size of its
 /// own is no box (a spacer stays a spacer). "Show images" shows the message again without this.
+/// A picture whose `src` is the message's own (`data:` or `cid:`) and only its `srcset` (a
+/// responsive picture's sharper copies) points at the web is no placeholder: only the `srcset`
+/// is kept aside, and the local picture shows.
 pub fn blocked_images(html: &str) -> std::borrow::Cow<'_, str> {
     let lower = html.to_ascii_lowercase();
     let b = html.as_bytes();
     let mut out = String::new();
     let mut at = 0;
     let mut from = 0;
+    let starts = |a: &TagAttr, with: &[&str]| {
+        let v = a.value(html).trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8)).to_ascii_lowercase();
+        with.iter().any(|w| v.starts_with(w))
+    };
+    let web = |a: &TagAttr| (a.name == "src" || a.name == "srcset") && starts(a, &["http:", "https:", "//"]);
     while let Some(i) = lower[from..].find("<img").map(|k| k + from) {
         from = i + 4;
         if !b.get(i + 4).is_some_and(|&c| is_html_ws(c) || c == b'/' || c == b'>') { continue; }
         let Some((attrs, end)) = tag_attrs(html, i + 4) else { break };
-        let remote = attrs.iter().any(|a| (a.name == "src" || a.name == "srcset") && {
-            let v = a.value(html).to_ascii_lowercase();
-            v.starts_with("http:") || v.starts_with("https:") || v.starts_with("//")
-        });
-        if !remote { from = end; continue; }
+        if !attrs.iter().any(web) { from = end; continue; }
+        // the first src is the one the tokenizer keeps
+        if attrs.iter().find(|a| a.name == "src").is_some_and(|a| starts(a, &["data:", "cid:"])) {
+            out.push_str(&html[at..i + 4]);
+            let mut cur = i + 4;
+            for a in attrs.iter().filter(|a| web(a)) {
+                out.push_str(&html[cur..a.start]);
+                out.push_str("data-blocked-");
+                out.push_str(&html[a.start..a.end]);
+                cur = a.end;
+            }
+            out.push_str(&html[cur..end]);
+            at = end;
+            from = end;
+            continue;
+        }
         out.push_str(&html[at..i]);
         // rebuilt attribute by attribute: only an attribute's own name is renamed, so a value that
         // happens to contain ` alt=` or ` src=` is left alone; the alt text becomes a new, escaped
@@ -575,6 +594,28 @@ pub fn blocked_images(html: &str) -> std::borrow::Cow<'_, str> {
     if at == 0 { return std::borrow::Cow::Borrowed(html); }
     out.push_str(&html[at..]);
     std::borrow::Cow::Owned(out)
+}
+
+/// Whether `html` has a `<link>` the sanitiser keeps as a stylesheet (`link_rel_is_stylesheet`)
+/// whose `href` points at the web (`http:`, `https:` or `//`): the CSP blocks it until remote
+/// content is allowed, so it is remote content as an image is.
+pub(crate) fn has_remote_stylesheet(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let b = html.as_bytes();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<link").map(|k| k + from) {
+        from = i + 5;
+        if !b.get(i + 5).is_some_and(|&c| is_html_ws(c) || c == b'/' || c == b'>') { continue; }
+        let Some((attrs, end)) = tag_attrs(html, i + 5) else { break };
+        from = end;
+        // the first of a repeated attribute is the one the tokenizer keeps
+        let first = |n: &str| attrs.iter().find(|a| a.name == n);
+        if !first("rel").is_some_and(|a| link_rel_is_stylesheet(&html[a.start..a.end])) { continue; }
+        let Some(href) = first("href") else { continue };
+        let v = href.value(html).trim_start_matches(|c: char| c.is_ascii() && is_html_ws(c as u8)).to_ascii_lowercase();
+        if v.starts_with("http:") || v.starts_with("https:") || v.starts_with("//") { return true; }
+    }
+    false
 }
 
 /// One attribute of a start tag as written: its lowercase name, where it starts and ends (value
@@ -813,14 +854,20 @@ pub(crate) mod tests {
     /// The page `mail` shown in the shell in headless Microsoft Edge (as WebView2), then `script`
     /// (it ends by logging `RESULT<json>END`); the JSON it logged.
     pub(crate) fn edge_run(mail: &str, script: &str) -> serde_json::Value {
-        let edge = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"]
-            .into_iter().find(|p| std::path::Path::new(p).exists()).expect("Microsoft Edge");
         let page = format!(r#"<!doctype html><html><body style="margin:0"><script>window.__posted=[];window.ipc={{postMessage:function(m){{window.__posted.push(m)}}}};</script>
 <script>{shell}</script><script>
 __bb.show(1,{mail},'#ffffff',{sb},[]);
 (function wait(){{if(!window.__posted.some(function(m){{return m.indexOf('ready:1:')===0}}))return setTimeout(wait,20);__bb.reveal(1,false);
 setTimeout(function(){{{script}}},300)}})();
 </script></body></html>"#, shell = super::SHELL_JS, mail = serde_json::Value::from(mail), sb = serde_json::Value::from(super::sandbox(false)));
+        edge_page(&page)
+    }
+
+    /// `page` opened in headless Microsoft Edge (as WebView2); the JSON its script logged as
+    /// `RESULT<json>END`.
+    pub(crate) fn edge_page(page: &str) -> serde_json::Value {
+        let edge = [r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"]
+            .into_iter().find(|p| std::path::Path::new(p).exists()).expect("Microsoft Edge");
         static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("mdmail-copycode-{}-{}", std::process::id(), RUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1401,6 +1448,20 @@ mod blocked_image_tests {
         assert!(!o.contains(" src=\"http"), "{o}");
         assert!(o.contains("<img alt=\"a > b\" src=\"cid:logo\">"), "a quoted > and a cid: picture are left: {o}");
         assert!(matches!(blocked_images("<p>x <img src=\"x.png\"></p>"), std::borrow::Cow::Borrowed(_)));
+    }
+
+    /// A responsive picture with the message's own `src` and a web `srcset`: the local picture
+    /// shows, only the web copies are kept aside, and it is no placeholder.
+    #[test]
+    fn a_local_src_stays_when_only_the_srcset_is_remote() {
+        let h = "<p><img alt=\"Logo\" src=\"data:image/png;base64,AAA\" srcset=\"https://e.x/a.png 2x\" width=9></p>";
+        let o = blocked_images(h);
+        assert_eq!(o, "<p><img alt=\"Logo\" src=\"data:image/png;base64,AAA\" data-blocked-srcset=\"https://e.x/a.png 2x\" width=9></p>");
+        let o = blocked_images("<img srcset = ' //e.x/a.png 2x' SRC=cid:logo>");
+        assert_eq!(o, "<img data-blocked-srcset = ' //e.x/a.png 2x' SRC=cid:logo>");
+        // a web src with a local srcset is still a placeholder (the local copy is not the src)
+        let o = blocked_images("<img src=\"http://e.x/a.png\" srcset=\"data:image/png;base64,AAA 2x\">");
+        assert!(o.contains("data-blocked=\"1\"") && o.contains("data-blocked-src=\"http://e.x/a.png\""), "{o}");
     }
 
     #[test]

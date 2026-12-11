@@ -300,7 +300,12 @@ impl Shell {
             match MailWeb::create(cx) {
                 // a new page knows nothing of the conversation or its scroll: told again (M3)
                 Ok(w) => { self.web = Some(w); self.rx.shell_ready = false; self.rx.cards.main_page_replaced(); }
-                Err(e) => self.rx.web_error = Some(e),
+                Err(e) => {
+                    // the reader says "no HTML view on this system"; the line says what went wrong,
+                    // so the failure is not taken for a mail without formatting
+                    self.status = web_start_failed(&e);
+                    self.rx.web_error = Some(e);
+                }
             }
         }
         self.web.is_some()
@@ -1501,17 +1506,24 @@ impl Shell {
         self.compose_answer(cx, kind, id, &m);
     }
 
+    /// The state the toolbar's buttons act on and their tips name: the open message is
+    /// (starred, unread, in Spam).
+    pub(super) fn reader_tool_state(&self) -> (bool, bool, bool) {
+        let cur = self.targets(false);
+        let m = menu_message(&cur, mail::email, self.rx.msg.as_deref());
+        let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
+        let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
+        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
+        (flagged, unread, junk)
+    }
+
     /// A toolbar button.
     pub(super) fn reader_tool(&mut self, cx: &mut Cx<'_, Msg>, t: Tool) {
         if let Some(error) = self.shared_tool_error(t) {
             self.status = error.as_warning();
             return cx.request_redraw_all();
         }
-        let cur = self.targets(false);
-        let m = menu_message(&cur, mail::email, self.rx.msg.as_deref());
-        let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
-        let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
+        let (flagged, unread, junk) = self.reader_tool_state();
         match t {
             Tool::Reply => self.compose(cx, Kind::primary_reply(), false),
             Tool::ReplyAll => self.compose(cx, Kind::alternate_reply(), false),
@@ -3013,6 +3025,20 @@ mod menu_target_tests {
         // the target row vanished: nothing (the caller closes the menu, no fallback)
         assert_eq!(still_here(&["gone".to_string()], |_| false), None);
         assert_eq!(still_here(&[], |_| true), None);
+    }
+}
+
+/// The status line when the HTML view could not be made: a warning that names the failure (the
+/// reader only says there is no HTML view and shows the text).
+fn web_start_failed(why: &str) -> Status { format!("The HTML view could not start: {why}").as_warning() }
+
+#[cfg(test)]
+mod web_start_failed_tests {
+    #[test]
+    fn a_failed_html_view_says_why_as_a_warning() {
+        let s = super::web_start_failed("This window cannot embed WebKitGTK.");
+        assert_eq!(s.text(), "The HTML view could not start: This window cannot embed WebKitGTK.");
+        assert!(s.is_problem(), "a warning stays until closed");
     }
 }
 

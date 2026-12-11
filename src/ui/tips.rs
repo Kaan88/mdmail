@@ -112,8 +112,10 @@ pub fn text(label: &str, key: Option<String>) -> String {
 /// A tip naming `label` and the key of `cmd`.
 pub fn keyed(label: &str, cmd: Cmd) -> String { text(label, cmd.key()) }
 
-/// The reader toolbar's tip for `t` (`starred`: the open message is starred, `junk`: it is in Spam).
-pub fn reader_tool(t: Tool, starred: bool, junk: bool) -> String {
+/// The reader toolbar's tip for `t` (`starred`: the open message is starred, `junk`: it is in
+/// Spam, `unread`: it is unread): what a press does. Archive's word is the button's own
+/// (`Tool::label`, by the folder: Restore in Trash, Move to Inbox in Archive).
+pub fn reader_tool(t: Tool, starred: bool, junk: bool, unread: bool) -> String {
     use super::actions::Kind;
     let reply_cmd = |kind| if kind == Kind::ReplyAll { Cmd::ReplyAll } else { Cmd::Reply };
     let cmd = match t {
@@ -125,6 +127,7 @@ pub fn reader_tool(t: Tool, starred: bool, junk: bool) -> String {
     };
     let label = match t {
         Tool::Star if starred => "Unstar",
+        Tool::Unread if unread => "Mark as read",
         Tool::Spam if junk => "Not spam",
         Tool::Newer => "Newer message",
         Tool::Older => "Older message",
@@ -264,8 +267,17 @@ mod tests {
 
     #[test]
     fn reader_tips_follow_the_state() {
-        assert!(reader_tool(Tool::Star, true, false).starts_with("Unstar"));
-        assert!(reader_tool(Tool::Spam, false, true).starts_with("Not spam"));
-        assert_eq!(reader_tool(Tool::More, false, false), "More actions");
+        assert!(reader_tool(Tool::Star, true, false, false).starts_with("Unstar"));
+        assert!(reader_tool(Tool::Star, false, false, false).starts_with("Star"));
+        assert!(reader_tool(Tool::Spam, false, true, false).starts_with("Not spam"));
+        // Mark as read on an unread message (a press marks it read), Mark as unread on a read one
+        assert!(reader_tool(Tool::Unread, false, false, true).starts_with("Mark as read"));
+        assert!(reader_tool(Tool::Unread, false, false, false).starts_with("Mark as unread"));
+        // Archive says what the button says in this folder (one source: `reader_pane::set_archive_as`)
+        crate::ui::reader_pane::set_archive_as(Some("Restore"));
+        assert!(reader_tool(Tool::Archive, false, false, false).starts_with("Restore"));
+        crate::ui::reader_pane::set_archive_as(None);
+        assert!(reader_tool(Tool::Archive, false, false, false).starts_with("Archive"));
+        assert_eq!(reader_tool(Tool::More, false, false, false), "More actions");
     }
 }

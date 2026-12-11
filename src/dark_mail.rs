@@ -123,4 +123,58 @@ mod tests {
         assert!(SCRIPT.contains("{ r: 32, g: 32, b: 32, a: 1 }") && BACKGROUND == "#202020");
         assert!(SCRIPT.contains(&format!("'{PENDING_CLASS}'")));
     }
+
+    /// Inline SVG gets the contrast pass too, read with the rest and written with the rest.
+    #[test]
+    fn inline_svg_shapes_get_the_contrast_pass() {
+        assert!(SCRIPT.contains("body.querySelectorAll('svg path, svg rect, svg circle,"));
+        assert!(SCRIPT.contains("if (el.closest('defs, mask, clipPath, pattern, marker, symbol')) return;"));
+        assert!(SCRIPT.contains("writes.push(function () { el.style.setProperty(p, fmt(n), 'important'); });"));
+        // it runs before the writes are made: every read comes first
+        let svg = SCRIPT.find("svg path, svg rect").unwrap();
+        assert!(svg < SCRIPT.find("writes.forEach(function (w) { w(); });").unwrap());
+    }
+
+    /// The pass on inline SVG in a real browser (headless Microsoft Edge, as WebView2): a dark
+    /// logo is lightened on the dark canvas; `none`, a gradient, a light shape, a shape on a dark
+    /// box of its own and a mask's shapes keep their colours; currentColor comes out as the text.
+    /// `cargo test --release -- --ignored dark_svg_in_a_real_browser`
+    #[test]
+    #[ignore = "needs Microsoft Edge"]
+    fn dark_svg_in_a_real_browser() {
+        let mail = concat!(
+            "<svg width=20 height=20><path id=dflt d='M0 0h20v20z'/></svg>",
+            "<svg width=20 height=20><rect id=dark width=20 height=20 fill='#000' stroke='#111'/></svg>",
+            "<svg width=20 height=20><rect id=none width=20 height=20 fill='none' stroke='none'/></svg>",
+            "<svg width=20 height=20><defs><linearGradient id=g><stop offset=0 stop-color='#000'/></linearGradient></defs><rect id=grad width=20 height=20 fill='url(#g)'/></svg>",
+            "<svg width=20 height=20><rect id=light width=20 height=20 fill='#fff'/></svg>",
+            "<div style='background:#000'><svg width=20 height=20><rect id=onblack width=20 height=20 fill='#fff'/></svg></div>",
+            "<svg width=20 height=20><mask id=m><rect id=masked width=20 height=20 fill='#000'/></mask><clipPath id=c><rect id=clipped width=9 height=9 fill='#000'/></clipPath><rect id=shown width=20 height=20 fill='#eee' mask='url(#m)'/></svg>",
+            "<p id=para style='color:#111'>Text <svg width=20 height=20><rect id=cur width=20 height=20 fill='currentColor'/></svg></p>",
+            "<svg width=60 height=20><text id=txt y=15 fill='#333'>Hi</text></svg>",
+        );
+        let page = format!("<!doctype html><html class=\"{PENDING_CLASS}\" data-canvas=\"{BACKGROUND}\"><head><style>{}</style></head><body>{mail}<script>{SCRIPT}</script>\
+<script>document.addEventListener('DOMContentLoaded',function(){{setTimeout(function(){{var o={{}};['dflt','dark','none','grad','light','onblack','masked','clipped','shown','cur','txt','para'].forEach(function(id){{\
+var el=document.getElementById(id),cs=getComputedStyle(el);o[id]={{style:el.getAttribute('style')||'',fill:cs.fill,stroke:cs.stroke,color:cs.color}}}});\
+console.log('RESULT'+JSON.stringify(o)+'END')}},100)}})</script></body></html>", css());
+        let v = crate::mailview::tests::edge_page(&page);
+        let style = |id: &str| v[id]["style"].as_str().unwrap_or_default().to_string();
+        let lum = |c: &str| {
+            let n: Vec<f64> = c.trim_start_matches("rgb(").trim_end_matches(')').split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            assert_eq!(n.len(), 3, "{c}");
+            n[0] + n[1] + n[2]
+        };
+        // the dark ones are lightened: a black default fill, an explicit fill and stroke, SVG text
+        assert!(lum(v["dflt"]["fill"].as_str().unwrap()) > 300.0, "{v}");
+        assert!(lum(v["dark"]["fill"].as_str().unwrap()) > 300.0 && lum(v["dark"]["stroke"].as_str().unwrap()) > 300.0, "{v}");
+        assert!(lum(v["txt"]["fill"].as_str().unwrap()) > 400.0, "{v}");
+        // the rest keep theirs
+        for id in ["none", "grad", "light", "onblack", "masked", "clipped", "shown"] {
+            assert!(!style(id).contains("fill") && !style(id).contains("stroke"), "{id}: {v}");
+        }
+        assert_eq!(v["grad"]["fill"], "url(\"#g\")", "{v}");
+        // currentColor ends as the text around it does
+        assert_eq!(v["cur"]["fill"], v["para"]["color"], "{v}");
+        assert!(lum(v["para"]["color"].as_str().unwrap()) > 400.0, "{v}");
+    }
 }

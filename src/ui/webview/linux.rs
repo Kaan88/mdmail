@@ -163,6 +163,7 @@ impl MailWeb {
         let file: Option<FileResource> = file_kind.map(|_| Arc::new(Mutex::new(None)));
         let resources = file.clone();
         let navigation = file.clone();
+        let popup = file.clone();
         let input = Rc::new(Input {
             tag: Cell::new(tag),
             ..Input::default()
@@ -177,7 +178,15 @@ impl MailWeb {
             .with_background_color(super::rgba_of(&initial_bg))
             .with_autoplay(false)
             .with_download_started_handler(|_, _| false)
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            .with_new_window_req_handler(move |url, _| {
+                // never a window of ours; a PDF's link opens through the app as its
+                // navigation does (the window drops the same link come twice)
+                let file = popup.as_ref().map(|f| f.lock().unwrap());
+                if let Some(page) = file.as_ref().and_then(|f| f.as_ref()).filter(|p| p.pdf.is_some()) {
+                    send_from(page.tag, WebEvent::Link(url));
+                }
+                NewWindowResponse::Deny
+            })
             .with_custom_protocol(SCHEME.into(), move |_, req| {
                 resource(req, resources.as_ref(), shell.as_bytes())
             })
@@ -193,7 +202,16 @@ impl MailWeb {
                 match &navigation {
                     None => url == SHELL,
                     Some(file) => {
-                        url == EMPTY || file.lock().unwrap().as_ref().is_some_and(|p| p.url == url)
+                        let file = file.lock().unwrap();
+                        if url == EMPTY || file.as_ref().is_some_and(|p| p.url == url) {
+                            return true;
+                        }
+                        // a link clicked in a PDF opens through the app, as a document's does
+                        // (the window drops the same link come again, `files_web_event`)
+                        if let Some(page) = file.as_ref().filter(|p| p.pdf.is_some()) {
+                            send_from(page.tag, WebEvent::Link(url));
+                        }
+                        false
                     }
                 }
             });

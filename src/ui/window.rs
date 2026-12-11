@@ -3227,6 +3227,10 @@ impl Shell {
             KeyName::Escape if matches!(focused, Some(Fid::List | Fid::ListHead(_))) && self.mlist.checks() => self.leave_checks(cx),
             KeyName::Escape if !self.status.is_empty() => self.status.clear(),
             KeyName::Escape if focused == Some(Fid::List) && self.searching.is_some() => self.clear_search(cx),
+            // the help's "Close / Deselect": in the split layout the open message closes and the
+            // list's selection goes (the full reader's Escape is Back, above)
+            KeyName::Escape if split_escape_deselects(focused, !self.list_only() && !self.reading,
+                self.reader_shown() && (self.reader.guard.current().is_some() || !self.mlist.sel.is_empty()), k.repeat) => self.deselect_split(cx, focused),
             KeyName::Escape => {}
             _ => match focused {
                 Some(Fid::List) => self.list_key(cx, &name, k.mods),
@@ -3387,6 +3391,17 @@ impl Shell {
 
     /// Check mode ends (Clear, Escape): the checks go and the list's selection is the message the
     /// reader shows again, if it shows one.
+    /// Escape in the split layout (`split_escape_deselects`): nothing selected and the reader
+    /// closed; the list's cursor stays where it was, and the keyboard goes to the list.
+    fn deselect_split(&mut self, cx: &mut Cx<'_, Msg>, focused: Option<Fid>) {
+        self.mlist.sel.clear();
+        self.mlist.end_checks();
+        self.checks_return = None;
+        self.selection_changed(cx);
+        if focused != Some(Fid::List) { self.move_layout_focus(Fid::List); }
+        cx.request_redraw_all();
+    }
+
     pub(super) fn leave_checks(&mut self, cx: &mut Cx<'_, Msg>) {
         self.mlist.sel.clear();
         self.mlist.end_checks();
@@ -4801,6 +4816,14 @@ impl Shell {
 
 fn full_reader_back(view: RailItem, reading: bool, composing: bool) -> bool {
     view == RailItem::Mail && reading && !composing
+}
+
+/// Whether Escape closes the message and clears the selection (the help's "Close / Deselect"):
+/// in the split layout (`split`: the list and the reader side by side), with a message or a
+/// selection in the reader (`open`), the keyboard on the list or the reader, not a held key.
+/// Popups, check mode, the status line and the search take Escape before this.
+fn split_escape_deselects(focused: Option<Fid>, split: bool, open: bool, repeat: bool) -> bool {
+    split && open && !repeat && matches!(focused, Some(Fid::List | Fid::Reader | Fid::ReaderTool(_)))
 }
 
 /// Back to the list: Alt+Left, on a Mac Command+[ (Option+Left moves by word there), from the
@@ -6318,6 +6341,23 @@ mod tests {
         assert!(!full_reader_back(RailItem::Mail, true, true));
         assert!(!full_reader_back(RailItem::Mail, false, false));
         assert!(!full_reader_back(RailItem::Files, true, false));
+    }
+
+    /// The help's Esc "Close / Deselect" in the split layout: from the list or the reader, with
+    /// something open; not in the full reader or the list alone (Back there), not with nothing
+    /// open, not from elsewhere, not for a held key.
+    #[test]
+    fn escape_in_the_split_layout_closes_and_deselects() {
+        use super::*;
+        for f in [Fid::List, Fid::Reader, Fid::ReaderTool(Tool::Reply)] {
+            assert!(split_escape_deselects(Some(f), true, true, false), "{f:?}");
+        }
+        assert!(!split_escape_deselects(Some(Fid::List), false, true, false), "not split");
+        assert!(!split_escape_deselects(Some(Fid::List), true, false, false), "nothing open");
+        assert!(!split_escape_deselects(Some(Fid::List), true, true, true), "held");
+        for f in [None, Some(Fid::Search), Some(Fid::Tree), Some(Fid::RowActions)] {
+            assert!(!split_escape_deselects(f, true, true, false), "{f:?}");
+        }
     }
 
     #[test]

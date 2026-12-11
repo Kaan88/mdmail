@@ -181,6 +181,26 @@
           if (nb !== b) writes.push(function () { el.style.setProperty('border-' + SIDES[i] + '-color', fmt(nb), 'important'); });
         });
       });
+      // Inline SVG is left out of the pass above (its shapes are not boxes of text), so a dark
+      // logo or icon would vanish on the dark canvas. A shape's fill and stroke are lightened as
+      // text is when they lack contrast against the surface the SVG sits on (3:1, a graphic's;
+      // SVG text 4.5:1). `none` and a paint server (`url(...)`) stay, and so does what a mask,
+      // clip path, pattern, marker or <defs> holds (its colours are not what shows). A colour the
+      // same as the text's (currentColor) takes the text's threshold, so it comes out as the text
+      // pass makes the text around it. Read here with the rest and written with the rest, so no
+      // shape costs a layout of its own.
+      body.querySelectorAll('svg path, svg rect, svg circle, svg ellipse, svg line, svg polyline, svg polygon, svg text, svg tspan, svg use').forEach(function (el) {
+        if (el.closest('defs, mask, clipPath, pattern, marker, symbol')) return;
+        var s = surfaceOf(el.parentElement);
+        if (s.onImage) return;
+        var cs = win.getComputedStyle(el), text = parse(cs.color), min = el.tagName === 'text' || el.tagName === 'tspan' ? 4.5 : 3;
+        ['fill', 'stroke'].forEach(function (p) {
+          var c = parse(cs.getPropertyValue(p));
+          if (!c || c.a === 0) return;
+          var n = ensure(c, s.bg, text && same(c, text) ? 4.5 : min);
+          if (n !== c) writes.push(function () { el.style.setProperty(p, fmt(n), 'important'); });
+        });
+      });
       var plates = [];
       body.querySelectorAll('img').forEach(function (img) {
         var s = surfaceOf(img.parentElement);
