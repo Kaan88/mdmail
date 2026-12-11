@@ -906,6 +906,13 @@ impl Shell {
         self.view == RailItem::Mail && self.composer.is_none() && !self.signed_out()
     }
 
+    /// Another page (Settings, Calendar, Contacts, Files, Admin) only takes the panel out of
+    /// sight: its chat, draft and any running request stay, and Mail shows it again. The
+    /// composer or signing out really closes it.
+    pub(super) fn ai_page_keeps_panel(&self) -> bool {
+        self.view != RailItem::Mail && self.composer.is_none() && !self.signed_out()
+    }
+
     pub(super) fn ai_open_intent(&self) -> bool {
         self.ai.open && self.ai_available_view()
     }
