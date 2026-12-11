@@ -425,18 +425,6 @@ pub fn set_archive_as(label: Option<&'static str>) {
 
 fn archive_as() -> Option<(&'static str, &'static str)> { ARCHIVE_AS.with(|a| a.get()) }
 
-thread_local! {
-    static SPAM_AS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-}
-
-/// What the Spam button is for the open message: "Not spam" in Junk (the list's menu and the
-/// `!` key act the same way); None: Report spam. Set before each draw.
-pub fn set_spam_as(label: Option<&'static str>) {
-    SPAM_AS.with(|s| s.set(label));
-}
-
-fn spam_as() -> Option<&'static str> { SPAM_AS.with(|s| s.get()) }
-
 /// The toolbar's buttons, in order. Only Back (the pane off), Newer and Older work in U4b.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool { Back, Reply, ReplyAll, Forward, Archive, Delete, Spam, Move, Tag, Unread, Star, Newer, Older, More }
@@ -460,7 +448,7 @@ impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::Back => "Back", Tool::Reply => super::actions::Kind::primary_reply().label(), Tool::ReplyAll => super::actions::Kind::alternate_reply().label(), Tool::Forward => "Forward", Tool::Archive => archive_as().map_or("Archive", |(label, _)| label),
-            Tool::Delete => "Delete", Tool::Spam => spam_as().unwrap_or("Report spam"), Tool::Move => "Move", Tool::Tag => "Tag", Tool::Unread => "Mark as unread",
+            Tool::Delete => "Delete", Tool::Spam => "Report spam", Tool::Move => "Move", Tool::Tag => "Tag", Tool::Unread => "Mark as unread",
             Tool::Star => "Star", Tool::Newer => "Newer", Tool::Older => "Older", Tool::More => "More actions",
         }
     }
@@ -470,12 +458,12 @@ impl Tool {
 
     /// The label drawn beside the icon when the button has one (`labelled`, see [`toolbar`]): a
     /// short word for each. Back always keeps its word.
-    fn shown_label(self, labelled: bool) -> Option<&'static str> {
+    fn shown_label(self, labelled: bool, not_spam: bool) -> Option<&'static str> {
         match self {
             Tool::Back => Some("Back"),
             _ if !labelled => None,
             Tool::Reply | Tool::ReplyAll => Some(self.label()), Tool::Forward => Some("Forward"), Tool::Archive => Some(self.label()),
-            Tool::Delete => Some("Delete"), Tool::Spam => Some(spam_as().unwrap_or("Spam")), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
+            Tool::Delete => Some("Delete"), Tool::Spam => Some(if not_spam { "Not spam" } else { "Spam" }), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
             Tool::Unread => Some("Unread"), Tool::Star => Some("Star"),
             Tool::Newer | Tool::Older | Tool::More => None,
         }
@@ -1189,6 +1177,8 @@ pub struct Look {
     /// Settings > Composing > Quick reply: the reply bar under a conversation's open message.
     pub quick_reply: bool,
     pub blocked_tools: Vec<Tool>,
+    /// The open message is in Junk: the Spam button is Not spam (`mail::acting_role_in`).
+    pub not_spam: bool,
     /// What the pane says with no message in it, from the list's state.
     pub idle: Idle,
 }
@@ -1249,10 +1239,10 @@ struct Toolbar {
     hidden: &'static [Tool],
 }
 
-fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool) -> Toolbar {
+fn toolbar(p: &mut Painter, m: &Metrics, bar: Rect, back: bool, labels: bool, not_spam: bool) -> Toolbar {
     let btn = TOOL_BTN;
     let y = bar.cy() - btn / 2.0;
-    let width = |p: &mut Painter, t: Tool, labelled: bool| match t.shown_label(labelled) {
+    let width = |p: &mut Painter, t: Tool, labelled: bool| match t.shown_label(labelled, not_spam) {
         Some(l) => 44.0 + p.measure(Face::Ui, m.text, l) + if t == Tool::Move { 18.0 } else { 0.0 },
         None if t == Tool::Move => btn + 12.0,
         None => btn,
@@ -1294,7 +1284,7 @@ fn reply_halves(r: Rect) -> (Rect, Rect) {
     (Rect::new(r.x, r.y, r.w - cw, r.h), Rect::new(r.right() - cw, r.y, cw, r.h))
 }
 
-fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool, labelled: &[Tool], blocked: &[Tool]) {
+fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect)], hover: Option<Tool>, menu_hover: bool, labelled: &[Tool], blocked: &[Tool], not_spam: bool) {
     let pal = cols.pal;
     for (t, r) in tools {
         let enabled = t.works() && !blocked.contains(t);
@@ -1311,7 +1301,7 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
         if matches!(t, Tool::Archive | Tool::Move) && tools.iter().any(|(o, q)| *o != *t && q.right() < r.x && q.right() + 20.0 > r.x) {
             p.fill(Rect::new(r.x - 7.0, r.cy() - 14.0, 1.0, 28.0), pal.line);
         }
-        match t.shown_label(labelled.contains(t)) {
+        match t.shown_label(labelled.contains(t), not_spam) {
             Some(l) => {
                 p.icon(t.icon(), m.icon, r.x + 19.0, r.cy(), ink);
                 p.text(Face::Ui, m.text, r.x + 33.0, r.cy(), l, ink, r.w - 35.0);
@@ -1564,10 +1554,10 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut R
             let tools_bar = if look.assistant_bar.is_some() {
                 reserve_assistant_drawer(bar)
             } else { bar };
-            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels);
+            let Toolbar { buttons, labelled, hidden } = toolbar(p, m, tools_bar, look.back, look.labels, look.not_spam);
             rd.geo.tools = buttons;
             rd.geo.hidden_tools = hidden;
-            draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
+            draw_tools(p, cols, m, &rd.geo.tools, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools, look.not_spam);
         }
         p.fill(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), cols.pal.line);
     }
@@ -1816,8 +1806,8 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     p.text(Face::Ui, m.text_small, cx0 + 10.0, subject_cy, &count, pal.muted, count_w - 10.0);
     if !top {
         let bar = Rect::new(0.0, bar_y, w, m.toolbar_h);
-        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels);
-        draw_tools(p, cols, m, &buttons, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools);
+        let Toolbar { buttons, labelled, hidden } = toolbar(p, m, bar, look.back, look.labels, look.not_spam);
+        draw_tools(p, cols, m, &buttons, rd.hover, rd.hover_part == Some(Part::ReplyMenu), &labelled, &look.blocked_tools, look.not_spam);
         rd.geo.tools = buttons.into_iter().filter_map(|(t, r)| clip_to_view(to_screen(r), view).map(|r| (t, r))).collect();
         rd.geo.hidden_tools = hidden;
     }
@@ -2469,16 +2459,13 @@ mod tests {
         assert_eq!(skeleton_pal(&dark, None), dark, "no held page: the app's");
     }
 
-    /// In Junk the toolbar's Spam button is Not spam, as the list's menu there is.
+    /// In Junk the toolbar's Spam button is Not spam; the label is the caller's, never held over.
     #[test]
     fn the_spam_button_says_not_spam_in_junk() {
         use super::*;
-        set_spam_as(Some("Not spam"));
-        assert_eq!(Tool::Spam.label(), "Not spam");
-        assert_eq!(Tool::Spam.shown_label(true), Some("Not spam"));
-        set_spam_as(None);
+        assert_eq!(Tool::Spam.shown_label(true, true), Some("Not spam"));
+        assert_eq!(Tool::Spam.shown_label(true, false), Some("Spam"));
         assert_eq!(Tool::Spam.label(), "Report spam");
-        assert_eq!(Tool::Spam.shown_label(true), Some("Spam"));
     }
 
     /// A still is never stretched: a slot resized under a popup keeps the picture's own size.

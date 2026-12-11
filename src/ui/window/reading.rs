@@ -942,7 +942,7 @@ impl Shell {
             let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             if let Some(sp) = crate::spam::visible(headers, false).filter(|_| !self.rx.closed.contains("spam")) {
                 let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
-                let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &id) == "junk";
+                let junk = self.acting_role(&id) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
                 let (severity, title) = if sp.verdict == "spam" {
                     (Severity::Error, "Spam verdict: this message is likely spam")
@@ -1243,7 +1243,7 @@ impl Shell {
         let folder = self.open.clone().unwrap_or_default();
         // the `!` key names the folder's own action ("Report spam"); in Junk it means Not spam,
         // as the context menu and the toolbar say there (`actions::group_actions` filters the rest)
-        let action = if action == "spam" && mail::acting_role(&folder, &ids) == "junk" { "notspam" } else { action };
+        let action = mail::spam_action(action, &self.acting_role(&ids));
         self.act_in(cx, ids, action, &folder, confirmed, expand)
     }
 
@@ -1272,6 +1272,12 @@ impl Shell {
         None
     }
 
+    /// [`mail::acting_role`] for `ids` in the open folder; while searching, each message's own
+    /// (the results come from every folder, whichever one is open).
+    pub(super) fn acting_role(&self, ids: &[String]) -> String {
+        mail::acting_role_in(self.open.as_deref().unwrap_or_default(), ids, self.searching.is_some())
+    }
+
     /// The Archive slot's action and label for `ids` in `folder` ([`mail::archive_slot`]).
     pub(super) fn archive_slot(&self, ids: &[String], folder: &str) -> Option<(String, &'static str)> {
         let own = super::reader_actions::by_source(ids).iter().all(|(source, _)| source.is_empty());
@@ -1285,7 +1291,7 @@ impl Shell {
         let action = match tool {
             Tool::Archive => "archive", Tool::Delete => "delete", Tool::Move => "move", Tool::Tag => "tag",
             Tool::Unread => "unread", Tool::Star => "star",
-            Tool::Spam => if mail::acting_role(folder, &[id.to_string()]) == "junk" { "notspam" } else { "spam" },
+            Tool::Spam => if self.acting_role(&[id.to_string()]) == "junk" { "notspam" } else { "spam" },
             _ => return None,
         };
         self.shared_action_error(&[id.to_string()], action, folder)
@@ -1516,7 +1522,7 @@ impl Shell {
         let m = menu_message(&cur, mail::email, self.rx.msg.as_deref());
         let flagged = m.as_ref().is_some_and(|m| m["keywords"]["$flagged"].as_bool() == Some(true));
         let unread = m.as_ref().is_some_and(|m| m["keywords"]["$seen"].as_bool() != Some(true));
-        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), &cur) == "junk";
+        let junk = self.acting_role(&cur) == "junk";
         (flagged, unread, junk)
     }
 
@@ -1640,7 +1646,7 @@ impl Shell {
         let first = menu_message(ids, |i| mail::email(i), self.rx.msg.as_deref())?;
         let flagged = if from_list { crate::thread_rows::any_keyword(&first, "$flagged") } else { first["keywords"]["$flagged"] == true };
         let unread = if from_list { crate::thread_rows::unread(&first) } else { first["keywords"]["$seen"] != true };
-        let junk = mail::acting_role(self.open.as_deref().unwrap_or(""), ids) == "junk";
+        let junk = self.acting_role(ids) == "junk";
         let one = ids.len() == 1;
         let d = |c: Cmd| Pick::Do(c);
         // the mockup's order (kit mail-context-menu): answer / mark / file / delete, Delete in the error ink
@@ -1728,7 +1734,7 @@ impl Shell {
         let enabled = |action| self.shared_action_error(&ids, action, folder).is_none();
         let overflow = self.reader.hidden_tools();
         let message = menu_message(&ids, |id| mail::email(id), self.rx.msg.as_deref());
-        let junk = mail::acting_role(folder, &ids) == "junk";
+        let junk = self.acting_role(&ids) == "junk";
         let mark_seen = message.as_ref().is_some_and(|m| m["keywords"]["$seen"] != true);
         let mut items: Vec<MarkedItem<Pick>> = Vec::new();
         let mut tag_row = None;
@@ -1745,7 +1751,7 @@ impl Shell {
                 Tool::Tag => "&Tag",
                 Tool::Star if message.as_ref().is_some_and(|m| m["keywords"]["$flagged"] == true) => "Unstar",
                 Tool::Unread => reader_seen_action(mark_seen).0,
-                Tool::Spam if junk => "Not spam",
+                Tool::Spam => if junk { "Not spam" } else { "Report spam" },
                 _ => t.label(),
             };
             let item = Item::new(d(cmd), label).icon(t.icon()).enabled(self.shared_tool_error(t).is_none());

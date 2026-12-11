@@ -4720,6 +4720,7 @@ impl Shell {
             states::reader_skeleton(p, &pal, f.reader);
         } else if self.reader_shown() && (meets(damage, f.reader) || self.reader_drawer_bar(f).is_some_and(|bar| meets(damage, bar))) {
             let (px, py) = self.content_pointer();
+            let open_ids: Vec<String> = self.command_reader_id().map(String::from).into_iter().collect();
             let look = rp::Look {
                 toolbar: self.reader_toolbar(),
                 assistant_bar: self.reader_drawer_bar(f),
@@ -4730,14 +4731,13 @@ impl Shell {
                 labels: settings::bool_pref("showToolbarLabels", true),
                 quick_reply: settings::bool_pref("quickReplyEnabled", true),
                     blocked_tools: Vec::new(),
+                // Not spam in Junk (`window/reading.rs` names the key and the menus the same way)
+                not_spam: self.acting_role(&open_ids) == "junk",
                 idle: self.reader_idle(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             // the Archive button is Move to Inbox in Archive and Restore in Trash
-            let open_ids: Vec<String> = self.command_reader_id().map(String::from).into_iter().collect();
             rp::set_archive_as(self.archive_slot(&open_ids, self.open.as_deref().unwrap_or_default()).map(|(_, label)| label));
-            // the Spam button is Not spam in Junk (`window/reading.rs` names the key and the menu the same way)
-            rp::set_spam_as((mail::acting_role(self.open.as_deref().unwrap_or_default(), &open_ids) == "junk").then_some("Not spam"));
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }

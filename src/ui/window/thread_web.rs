@@ -511,7 +511,11 @@ impl Shell {
         }
         match crate::ui::actions::action_do(action) {
             Some(crate::ui::actions::Do::Compose(k)) => self.card_answer(cx, k, i),
-            Some(crate::ui::actions::Do::Mail(a)) => self.card_act(cx, vec![id], &a),
+            Some(crate::ui::actions::Do::Mail(a)) => {
+                // the card's own menu says Not spam for a message in Junk; so does its `!`
+                let a = mail::spam_action(&a, &mail::message_role(&id)).to_string();
+                self.card_act(cx, vec![id], &a)
+            }
             None => return false,
         }
         cx.request_redraw_all();
