@@ -129,6 +129,21 @@ planned, or delete it:
   while the composer closes and the undo toast animates; the review fixes added a page-hold wake
   (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
   (`procdump -ma <pid>`) to see the UI thread.
+- **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
+  goes away but the mdmail process stays until it is killed in Task Manager; then the install
+  goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
+  `Winit Thread Event Target`, which `EventLoopProxy` posts to) is marked visible, so Hub's
+  `WM_CLOSE` to every visible window reaches it too (.NET's `Process.MainWindowHandle` even picks
+  it as the main window). `DefWindowProc` destroys it, and from then on every `Proxy::send` is
+  lost while the UI thread waits idle. The main window only hides to the tray, and the installer's
+  quit signal (`Local\mdmail.Quit.<pid>`, `Stopmdmail` in `packaging/inno/mdmail.iss`) posts
+  `Msg::Quit` through the dead proxy, so nothing quits. The installer can't go on until the
+  process is killed. A `WM_CLOSE` to the main window alone followed by the quit signal exits in
+  0.5 s; one to the helper window, alone or with the main window, never exits (scratch test
+  `closetest.ps1`). **Fix:** swallow `WM_CLOSE` on the helper window (subclass it in the toolkit's
+  Windows host, so mdview, mdedit and the other toolkit apps under Hub are covered too; or in
+  `src/platform/win.rs` for mdmail alone). As a backstop, `start_quit_listener` could post to the
+  main window itself rather than through the proxy.
 - **Search results act with the open folder's role.** While searching, Delete, Archive's label and
   the shared-account permission check use the open folder's role, not each message's own folder
   (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a
