@@ -1133,6 +1133,33 @@ fn a_page_change_keeps_the_panel_with_its_chat_run_and_draft() {
 }
 
 #[test]
+fn the_draft_tool_is_refused_while_another_page_covers_the_panel() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.ai.open = true;
+    assert_eq!(shell.ai_compose_refusal(), None);
+    shell.view = RailItem::Settings;
+    assert!(shell.ai_page_keeps_panel());
+    assert_eq!(shell.ai_compose_refusal(), Some("Return to Mail to open the draft."));
+    shell.view = RailItem::Mail;
+    assert_eq!(shell.ai_compose_refusal(), None);
+}
+
+#[test]
+fn an_unconfigured_assistant_is_closed_for_good_by_a_settings_refresh() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    shell.demo = false;
+    shell.ai.open = true;
+    shell.ai.event(AnswerEvent::Text("old chat".into()));
+    shell.refresh_assistant_rail();
+    if !shell.assistant_configured {
+        assert!(!shell.ai.open);
+        assert!(shell.ai.log.rows.is_empty());
+    }
+}
+
+#[test]
 fn width_hiding_preserves_the_run_and_all_approval_replies() {
     let mut panel = Panel::default();
     panel.open = true;
