@@ -130,12 +130,14 @@ fn tidy(text: &str) -> String {
     t.trim().to_string()
 }
 
-/// The parts of `key` (`textBody` or `htmlBody`) of the media type `mime`, with their text.
-fn parts(m: &Value, key: &str, mime: &str) -> Vec<String> {
+/// The parts of `key` (`textBody` or `htmlBody`) of the media type `mime`, with their text, and
+/// whether any of them was cut by the server's read limit.
+fn parts(m: &Value, key: &str, mime: &str) -> (Vec<String>, bool) {
     m[key]
         .as_array()
         .map(|list| {
-            list.iter()
+            let mut received = false;
+            let out = list.iter()
                 .filter(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(mime)))
                 .filter_map(|p| {
                     let part = &m["bodyValues"][p["partId"].as_str()?];
@@ -143,6 +145,7 @@ fn parts(m: &Value, key: &str, mime: &str) -> Vec<String> {
                     // keep what came so a long message is readable even when the higher-limit
                     // refetch did not happen, and say so ahead of it, where the cut keeps it.
                     if part["isTruncated"] == true {
+                        received = true;
                         let note = "[The mail server sent only the first part of this long body]";
                         Some(match part["value"].as_str() {
                             Some(v) if !v.is_empty() => format!("{note}\n{v}"),
@@ -152,7 +155,8 @@ fn parts(m: &Value, key: &str, mime: &str) -> Vec<String> {
                         part["value"].as_str().map(str::to_string)
                     }
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            (out, received)
         })
         .unwrap_or_default()
 }
@@ -162,40 +166,48 @@ fn parts(m: &Value, key: &str, mime: &str) -> Vec<String> {
 #[cfg(test)]
 fn message_body(m: &Value, max: usize) -> String { body_for_model(m, max, &super::redact::Redactor::default()) }
 
-/// A body over `max` characters: its start and its end, on character boundaries and with no
-/// redaction marker cut (`safe_prefix`), plus a note telling the model — and the user who sees
-/// the note repeated — what was shown. Pure.
-fn shortened_body(text: &str, max: usize) -> String {
+/// A body over `max` characters: its start and, normally, its end — on character boundaries and
+/// with no redaction marker cut (`safe_prefix`) — plus a note telling the model, and the user who
+/// sees the note repeated, what was shown. When the server's read limit cut the part, only the
+/// start is kept: the end of what arrived is not the end of the mail and could pass for the
+/// sign-off, and the note counts what arrived. Pure.
+fn shortened_body(text: &str, max: usize, received: bool) -> String {
     let len = text.chars().count();
-    let head = (max * 3 / 4).max(1);
-    let tail = max.saturating_sub(head);
+    let head = if received { max } else { (max * 3 / 4).max(1) };
     let prefix = super::redact::safe_prefix(text, head);
-    // the suffix starts where `tail` characters are left, then back to a boundary that leaves
-    // every marker whole; if that puts it inside the prefix, the start alone is shown
-    let skip = len.saturating_sub(tail);
-    let at = text.char_indices().nth(skip).map_or(text.len(), |(i, _)| i);
-    let end = super::redact::marker_boundary(text, at);
-    let suffix = if end > prefix.len() { &text[end..] } else { "" };
-    let (kept_start, kept_end) = (prefix.chars().count(), suffix.chars().count());
-    let note = if kept_end == 0 {
-        format!("\n[message shortened: showing the first {kept_start} of {len} characters]")
+    let kept_start = prefix.chars().count();
+    let (suffix, note) = if received {
+        (String::new(), format!("\n[message shortened: showing the first {kept_start} of the received {len} characters]"))
     } else {
-        format!("\n[message shortened: showing the first {kept_start} and the last {kept_end} of {len} characters]\n")
+        let tail = max.saturating_sub(head);
+        let skip = len.saturating_sub(tail);
+        let at = text.char_indices().nth(skip).map_or(text.len(), |(i, _)| i);
+        let end = super::redact::marker_boundary(text, at);
+        let suffix = if end > prefix.len() { &text[end..] } else { "" };
+        let kept_end = suffix.chars().count();
+        let note = if kept_end == 0 {
+            format!("\n[message shortened: showing the first {kept_start} of {len} characters]")
+        } else {
+            format!("\n[message shortened: showing the first {kept_start} and the last {kept_end} of {len} characters]\n")
+        };
+        (suffix.to_string(), note)
     };
     format!("{prefix}{note}{suffix}")
 }
 
 fn body_for_model(m: &Value, max: usize, redactor: &super::redact::Redactor) -> String {
-    let plain = parts(m, "textBody", "text/plain");
+    let (plain, mut received) = parts(m, "textBody", "text/plain");
     let text = if plain.is_empty() {
-        parts(m, "htmlBody", "text/html").iter().map(|h| crate::html_to_text(h) + "\n\n").collect::<String>()
+        let (html, html_received) = parts(m, "htmlBody", "text/html");
+        received |= html_received;
+        html.iter().map(|h| crate::html_to_text(h) + "\n\n").collect::<String>()
     } else {
         plain.join("\n\n")
     };
     let text = redactor.outgoing_text(&tidy(&redactor.outgoing_text(&text)));
     let len = text.chars().count();
     if len > max {
-        redactor.outgoing_text(&shortened_body(&text, max))
+        redactor.outgoing_text(&shortened_body(&text, max, received))
     } else {
         text
     }
@@ -564,32 +576,51 @@ mod tests {
     fn a_long_body_keeps_its_start_and_end_on_whole_characters() {
         // a very long body: the start and the end with the note between, nothing lost in between
         let body = format!("{}{}{}", "a".repeat(500), "é".repeat(20), "b".repeat(500));
-        let out = shortened_body(&body, 100);
+        let out = shortened_body(&body, 100, false);
         assert!(out.starts_with(&"a".repeat(75)), "{out}");
         assert!(out.ends_with(&"b".repeat(25)), "{out}");
         assert!(out.contains("[message shortened: showing the first 75 and the last 25 of 1020 characters]"), "{out}");
         assert!(!out.contains('\u{fffd}'), "a character was split");
         // a multi-byte character sits on each side of both cuts
-        let out = shortened_body(&"é".repeat(1001), 1000);
+        let out = shortened_body(&"é".repeat(1001), 1000, false);
         assert!(out.starts_with(&"é".repeat(750)), "{out}");
         assert!(out.ends_with(&"é".repeat(250)), "{out}");
         assert!(out.contains("[message shortened: showing the first 750 and the last 250 of 1001 characters]"), "{out}");
         // one character over the limit: both ends, one left out
         assert_eq!(
-            shortened_body("abcde", 4),
+            shortened_body("abcde", 4, false),
             "abc\n[message shortened: showing the first 3 and the last 1 of 5 characters]\ne"
         );
         // a limit of one: the start alone
-        assert_eq!(shortened_body("abcdef", 1), "a\n[message shortened: showing the first 1 of 6 characters]");
+        assert_eq!(shortened_body("abcdef", 1, false), "a\n[message shortened: showing the first 1 of 6 characters]");
         // a redaction marker a cut would reach is kept whole or dropped whole, never in two
         let body = format!("{}{}{}", "y".repeat(165), "[redacted key]", "z".repeat(15));
-        let out = shortened_body(&body, 100);
+        let out = shortened_body(&body, 100, false);
         assert_eq!(out.matches("[redacted key]").count(), 1, "{out}");
         assert!(out.starts_with(&"y".repeat(75)) && out.ends_with(&"z".repeat(15)), "{out}");
         assert!(out.contains("[message shortened: showing the first 75 and the last 29 of 194 characters]"), "{out}");
         // a marker across the start cut is dropped with the middle, not split
         let body = format!("{}{}{}", "x".repeat(72), "[redacted key]", "y".repeat(90));
-        assert!(!shortened_body(&body, 100).contains("[redacte"));
+        assert!(!shortened_body(&body, 100, false).contains("[redacte"));
+    }
+
+    #[test]
+    fn a_server_cut_body_shows_only_its_start() {
+        // the end of what arrived is not the end of the mail and could pass for the sign-off:
+        // with a server-truncated part only the start is kept, and the note counts what arrived
+        let notice = "[The mail server sent only the first part of this long body]";
+        let m = json!({"textBody": [{"partId": "1", "type": "text/plain"}],
+            "bodyValues": {"1": {"value": "w".repeat(2000), "isTruncated": true}}});
+        let body = message_body(&m, 1000);
+        let total = notice.chars().count() + 1 + 2000;
+        let head = 1000 - notice.chars().count() - 1; // the notice sits inside the kept start
+        assert!(body.starts_with(&format!("{notice}\n{}", "w".repeat(head))), "{body}");
+        assert!(body.contains(&format!("[message shortened: showing the first 1000 of the received {total} characters]")), "{body}");
+        // exactly the kept run of the part, no tail after the note ("showing" is the note's only w)
+        assert!(body.contains(&"w".repeat(head)), "{body}");
+        assert!(!body.contains(&"w".repeat(head + 1)), "{body}");
+        assert!(body.ends_with(']'), "{body}");
+        assert!(!body.contains('\u{fffd}'), "a character was split");
     }
 
     #[test]
