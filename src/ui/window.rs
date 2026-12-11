@@ -5961,12 +5961,6 @@ impl App for Shell {
         if self.composer.as_ref().is_some_and(|c| c.link_dialog.is_some()) { self.sync_ime(cx); }
         self.draw_text_menus(p, w, h);
         let faded_popup = self.motion_end(cx, p, &f);
-        // layers: what this frame drew over the pages (the pointer there is the window's)
-        #[cfg(windows)]
-        {
-            let dock = self.dock_shown().then(|| self.dock_rect(&f));
-            self.record_layer_cover(p, w, h, [transfer, tip, faded_popup, dock].into_iter().flatten().collect());
-        }
         if f.assistant.w > 0.0 && f.assistant.h > 0.0 {
             let popups = self.popups();
             let covered = if self.modal_open() || self.cal_modal() || popups.field_menu

@@ -8,8 +8,8 @@
 //! or pictured (`web_overlays` yields no cover while layers are on).
 //!
 //! **The pointer.** A layer's page has no window of its own: the window hands it the pointer.
-//! A move, a press or the wheel over a page, where nothing of the window's lies over it (the
-//! last frame's popups, toasts and tooltip: `Rx::layer_cover`), goes to that page and nowhere
+//! A move, a press or the wheel over a page, where the last frame drew nothing of the window's
+//! over it (`Cx::layer_open_at`: popups, their shadows, toasts, the tooltip), goes to that page and nowhere
 //! else; the window sees the pointer leave when it enters a page, as it did over a child window.
 //! A press started in a page keeps the pointer there until every button is up (a selection
 //! dragged out of it). A press while a popup is open stays the window's (it closes the popup),
@@ -68,10 +68,13 @@ impl Shell {
         out
     }
 
-    /// The page at the window's point, where nothing of the window's lies over it.
-    fn page_at(&self, x: f32, y: f32) -> Option<PageRef> {
-        if self.rx.layer_cover.covers_point(x, y) || self.popups().over(x, y) { return None; }
-        self.shown_pages().into_iter().find(|(_, s)| s.contains(x, y)).map(|(r, _)| r)
+    /// The page at the window's point, where nothing of the window's lies over it: the last
+    /// frame's pixels say (`Cx::layer_open_at`: a menu, its shadow, a toast, the tooltip or a
+    /// scrim drawn there keeps the point the window's).
+    fn page_at(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<PageRef> {
+        if self.popups().over(x, y) { return None; }
+        let (layer, _, _) = cx.layer_open_at(x, y)?;
+        self.shown_pages().into_iter().map(|(r, _)| r).find(|r| self.page_web(*r).and_then(MailWeb::layer_id) == Some(layer))
     }
 
     fn send_page(&self, cx: &Cx<'_, Msg>, r: PageRef, kind: MouseKind, data: u32, at: li::At, held: u32) {
@@ -103,7 +106,7 @@ impl Shell {
         // first page becomes a layer), and no page is ever under the pointer
         let active = webview::layers_active();
         let at = match input {
-            li::PtrIn::Move | li::PtrIn::Press { .. } | li::PtrIn::Wheel { .. } if active => self.page_at(point.0, point.1),
+            li::PtrIn::Move | li::PtrIn::Press { .. } | li::PtrIn::Wheel { .. } if active => self.page_at(cx, point.0, point.1),
             _ => None,
         };
         let popup = self.popups().any() || self.modal_open();
@@ -113,7 +116,7 @@ impl Shell {
         for o in out {
             match o {
                 li::PtrOut::Send { page, kind, data, at, held } => self.send_page(cx, page, kind, data, at, held),
-                li::PtrOut::Cursor(page) => if let Some(w) = self.page_web(page) { cx.set_cursor(w.page_cursor()); },
+                li::PtrOut::Cursor(page) => if let Some(w) = self.page_web(page) { w.show_page_cursor(cx); },
                 // into a page from the window: the window's hovers and tooltip go, as when the
                 // pointer went into a child window
                 li::PtrOut::WindowLeave => {
@@ -141,8 +144,8 @@ impl Shell {
             "over": self.rx.page_ptr.route.over().map(|r| format!("{r:?}")),
             "held": self.rx.page_ptr.route.held().map(|r| format!("{r:?}")),
             "window_buttons": self.rx.page_ptr.route.win_buttons(),
-            "covered_somewhere": !self.rx.layer_cover.is_empty(),
             "frames": { "committed": self.rx.page_ptr.frames.committed, "whole": self.rx.page_ptr.frames.whole },
+            "holds": webview::win_layer::holds(),
             "keyboard_wait": webview::win_layer::keyboard_wait().map(|(ms, n)| json!({"ms": ms, "new_windows": n})),
             "ground": self.web.as_ref().map(|w| { let g = w.ground(); format!("#{:02x}{:02x}{:02x}", g[0], g[1], g[2]) }),
         })
@@ -172,7 +175,7 @@ impl Shell {
     /// The page under the pointer asked for another cursor.
     pub(crate) fn page_cursor_changed(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(r) = self.rx.page_ptr.route.held().or(self.rx.page_ptr.route.over()) else { return };
-        if let Some(w) = self.page_web(r) { cx.set_cursor(w.page_cursor()); }
+        if let Some(w) = self.page_web(r) { w.show_page_cursor(cx); }
     }
 
     /// During the draw, after the content: the open message's page and the conversation's card
@@ -186,18 +189,11 @@ impl Shell {
         self.put_card_layers(cx, p);
     }
 
-    /// At the end of the draw: what the frame drew over the pages, so the pointer there is the
-    /// window's (`page_at`).
-    pub(super) fn record_layer_cover(&mut self, p: &mut Painter, w: f32, h: f32, more: Vec<Rect>) {
-        self.rx.layer_cover = if webview::layers_active() {
-            self.overlay_cover(p, w, h).with(more.into_iter().chain(self.toast_rects()))
-        } else { Default::default() };
-    }
-
-    /// The frame was presented: the pages take the sizes their slots got in it.
+    /// The frame was presented (a repeat too): once it is committed (not held for a page that
+    /// paints a larger size: `win_layer::Sizer`), the pages take the sizes their slots got in it.
     pub(super) fn layers_presented(&mut self, cx: &mut Cx<'_, Msg>) {
         if !webview::layers_active() { return; }
-        for w in self.web.iter().chain(self.card_webs()).chain(self.files_web()) { w.presented(); }
+        webview::win_layer::presented(cx);
         // a page is on screen: the screen reader's flag is read while it is (`layers_timer`)
         self.arm_screen_reader_timer(cx);
         // for the probe: how many frames had layer work, and how many carried the whole frame
@@ -257,6 +253,7 @@ impl Shell {
     /// window nothing (the toolkit passes no `WM_SETTINGCHANGE` on), so while the pages are
     /// layers the system's flag is read every [`SCREEN_READER_EVERY`]. True when `name` is it.
     pub(super) fn layers_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if name == webview::win_layer::HOLD_TIMER { webview::win_layer::hold_timer(cx); return true; }
         if name != SCREEN_READER_TIMER { return false; }
         self.rx.page_ptr.reader_timer = false;
         self.layers_screen_reader(cx);

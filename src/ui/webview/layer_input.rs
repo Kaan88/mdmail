@@ -93,9 +93,15 @@ pub fn view_point(x: f32, y: f32, origin: (i32, i32), scale: f32) -> (i32, i32) 
 }
 
 /// The cursor the page asks for (`SystemCursorId`, an `IDC_` number) as the toolkit's. A
-/// cursor of the page's own (no system id) is the arrow: the toolkit shows only its own set.
-pub fn cursor_for(system_id: u32) -> Cursor {
-    match system_id {
+/// cursor the toolkit has no name for is the arrow here (see [`named_cursor`]).
+pub fn cursor_for(system_id: u32) -> Cursor { named_cursor(system_id).unwrap_or(Cursor::Default) }
+
+/// The toolkit's cursor for a system cursor id, or none where it has no name for it (a page's
+/// own picture, `cursor: url(...)`, which has no system id; IDC_HELP): that one is shown by
+/// WebView2's own handle (`Cx::set_raw_cursor`, Windows).
+pub fn named_cursor(system_id: u32) -> Option<Cursor> {
+    Some(match system_id {
+        32512 => Cursor::Default,       // IDC_ARROW
         32513 => Cursor::Text,          // IDC_IBEAM
         32649 => Cursor::Hand,          // IDC_HAND
         32514 => Cursor::Wait,          // IDC_WAIT
@@ -107,8 +113,8 @@ pub fn cursor_for(system_id: u32) -> Cursor {
         32643 => Cursor::ResizeNesw,    // IDC_SIZENESW
         32646 => Cursor::Move,          // IDC_SIZEALL
         32648 => Cursor::NotAllowed,    // IDC_NO
-        _ => Cursor::Default,           // IDC_ARROW, IDC_HELP, a page's own picture
-    }
+        _ => return None,
+    })
 }
 
 /// Where a page's mouse event is: at the event's point, or far outside every page (a press the
@@ -396,6 +402,10 @@ mod tests {
         assert_eq!(cursor_for(32649), Cursor::Hand);
         assert_eq!(cursor_for(32512), Cursor::Default);
         assert_eq!(cursor_for(0), Cursor::Default);
+        // the arrow is named; a page's own picture (no system id) and help are shown by handle
+        assert_eq!(named_cursor(32512), Some(Cursor::Default));
+        assert_eq!(named_cursor(0), None);
+        assert_eq!(named_cursor(32651), None);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

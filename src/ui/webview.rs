@@ -1239,17 +1239,18 @@ mod imp {
             if let Engine::Layer(l) = &self.engine { l.mouse(kind, keys, data, super::layer_input::AWAY); }
         }
 
-        /// Layers: the cursor the page asks for.
-        pub fn page_cursor(&self) -> Cursor {
-            match &self.engine { Engine::Layer(l) => l.cursor(), Engine::Child { .. } => Cursor::Default }
+        /// Layers: shows the cursor the page asks for (its own picture by handle, or the
+        /// toolkit's: `LayerWeb::show_cursor`).
+        pub fn show_page_cursor(&self, cx: &mut Cx<'_, Msg>) {
+            match &self.engine { Engine::Layer(l) => l.show_cursor(cx), Engine::Child { .. } => cx.set_cursor(Cursor::Default) }
+        }
+
+        /// Layers: the page's layer.
+        pub fn layer_id(&self) -> Option<mdshared_ui::host::LayerId> {
+            match &self.engine { Engine::Layer(l) => Some(l.layer()), Engine::Child { .. } => None }
         }
 
         /// Layers: the host made its layers again (`Event::LayersRebuilt`): the page takes the new target.
-        /// Layers: the frame was presented (a new size of the page goes now).
-        pub fn presented(&self) {
-            if let Engine::Layer(l) = &self.engine { l.presented(); }
-        }
-
         pub fn reattach(&self, cx: &mut Cx<'_, Msg>) -> Result<(), String> {
             match &self.engine { Engine::Layer(l) => l.reattach(cx), Engine::Child { .. } => Ok(()) }
         }
