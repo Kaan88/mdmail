@@ -5449,7 +5449,7 @@ impl App for Shell {
                 // an event's edge in the calendar's time grid: a drag there resizes it
                 let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));
                 // the reader header's clickable parts (and the star beside the sender): a hand
-                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Star));
+                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Details | rp::Part::Star));
                 cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else if hand { Cursor::Hand } else { Cursor::Default });
             }
             Event::PointerLeave => {

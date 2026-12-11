@@ -241,6 +241,34 @@ pub fn assess_list(headers: &[(String, String)], origin: &Origin) -> Trust {
     Trust { present, trusted: true, results }
 }
 
+/// The headers the user's own server wrote on receipt: from the top of the message down to the
+/// next hop's `Received`, when the topmost `Received` is this server's own (not a submission), and
+/// none for an imported file or the user's own mail (the same origin rules as [`assess_list`]).
+/// What lies below is the sender's and earlier hops', who can write anything there.
+///
+/// Mail between the user's own accounts on this server has no such `Received` (a JMAP submission
+/// has none at all, an SMTP one is a submission on top); Stalwart's ingest still writes
+/// `Delivered-To` and `X-Spam-*` above everything, so there the leading run of those headers is the
+/// server's block. A topmost foreign `Received` gives nothing. (Only a user of the same server could
+/// forge this, the limit already accepted for `Authentication-Results`.)
+pub fn server_block<'a>(headers: &'a [Value], origin: &Origin) -> &'a [Value] {
+    if origin.imported || origin.own_mail || origin.server_host.trim().is_empty() { return &[]; }
+    let is_received = |h: &Value| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("received"));
+    let top_run = || {
+        let n = headers.iter().take_while(|h| h["name"].as_str().is_some_and(|n| {
+            let n = n.to_ascii_lowercase();
+            n == "delivered-to" || n.starts_with("x-spam")
+        })).count();
+        &headers[..n]
+    };
+    let Some(r) = headers.iter().position(is_received) else { return top_run() };
+    let value = crate::reader::unfold(headers[r]["value"].as_str().unwrap_or(""));
+    if is_submission(&value) { return top_run(); }
+    if !received_by(&value, origin.server_host) { return &[]; }
+    let end = headers[r + 1..].iter().position(is_received).map_or(headers.len(), |i| r + 1 + i);
+    &headers[..end]
+}
+
 /// `with` protocols (RFC 3848) that record an authenticated submission or local hand-over.
 pub fn is_submission(received: &str) -> bool {
     let clean = split_parts(received).join(" ").to_ascii_lowercase();
@@ -443,6 +471,32 @@ pub fn check_lines(t: &Trust) -> Vec<String> {
     v
 }
 
+/// The Authentication rows of the header's "Show details": one per result of the server's —
+/// SPF, DKIM, DMARC, and reverse DNS (iprev) when it reports one — each with its result word
+/// and the domain (or address, or IP) it checked. Without results of the server's to show,
+/// one row saying so.
+pub fn detail_rows(t: &Trust) -> Vec<(String, String)> {
+    if !t.trusted {
+        let v = if t.present { "not assessed by your server" } else { "none reported" };
+        return vec![("Results".into(), v.into())];
+    }
+    let mut v = vec![];
+    for r in &t.results {
+        let (name, extra) = match r.method.as_str() {
+            "spf" if r.prop("smtp.mailfrom").is_some() => ("SPF", r.prop("smtp.mailfrom")),
+            "spf" if r.prop("smtp.helo").is_some() => ("SPF (HELO)", r.prop("smtp.helo")),
+            "spf" => ("SPF", None),
+            "dkim" => ("DKIM", r.prop("header.d")),
+            "dmarc" => ("DMARC", r.prop("header.from")),
+            "iprev" => ("Reverse DNS", r.prop("policy.iprev")),
+            _ => continue,
+        };
+        let word = result_word(&r.result);
+        v.push((name.into(), match extra { Some(e) => format!("{word} \u{00B7} {e}"), None => word }));
+    }
+    v
+}
+
 #[cfg(test)]
 mod check_tests {
     use super::*;
@@ -476,6 +530,31 @@ mod check_tests {
     fn detail_lines() {
         let l = check_lines(&t("mx; spf=softfail smtp.mailfrom=a@x.net; dkim=pass header.d=x.net; dmarc=fail header.from=bank.com"));
         assert_eq!(l, vec!["SPF (MAIL FROM): Soft fail \u{00B7} a@x.net", "DKIM: Pass \u{00B7} x.net", "DMARC: Fail \u{00B7} bank.com"]);
+    }
+
+    #[test]
+    fn a_bare_spf_result_is_plain_spf_and_a_helo_one_says_so() {
+        assert_eq!(detail_rows(&t("mx.test; spf=pass")), vec![("SPF".into(), "Pass".into())]);
+        assert_eq!(detail_rows(&t("mx.test; spf=pass smtp.helo=mx.x.net")), vec![("SPF (HELO)".into(), "Pass \u{00B7} mx.x.net".into())]);
+    }
+
+    #[test]
+    fn the_details_rows_name_each_check_what_it_found_and_what_it_checked() {
+        let rows = detail_rows(&t("mx.test; iprev=pass policy.iprev=192.0.2.1; spf=pass smtp.helo=mx.x.net; spf=softfail smtp.mailfrom=a@x.net; dkim=pass header.d=x.net; dmarc=fail header.from=bank.com"));
+        assert_eq!(rows, vec![
+            ("Reverse DNS".into(), "Pass \u{00B7} 192.0.2.1".into()),
+            ("SPF (HELO)".into(), "Pass \u{00B7} mx.x.net".into()),
+            ("SPF".into(), "Soft fail \u{00B7} a@x.net".into()),
+            ("DKIM".into(), "Pass \u{00B7} x.net".into()),
+            ("DMARC".into(), "Fail \u{00B7} bank.com".into()),
+        ]);
+        // a check without its property still names its result, unknown methods are left out
+        let rows = detail_rows(&t("mx; dkim=permerror; arc=pass"));
+        assert_eq!(rows, vec![("DKIM".into(), "Permanent error".into())]);
+        // without the server's own results there is one row saying so
+        assert_eq!(detail_rows(&Trust { present: true, trusted: false, results: vec![] }),
+            vec![("Results".into(), "not assessed by your server".into())]);
+        assert_eq!(detail_rows(&Trust::default()), vec![("Results".into(), "none reported".into())]);
     }
 }
 
@@ -612,6 +691,48 @@ mod tests {
         assert!(assess(&j, &org(HOST)).trusted);
         let m = json!({"from": [{"email": "n@brand.example"}], "headers": j, "keywords": {}});
         assert_eq!(brand_domain(&m, &org(HOST)).as_deref(), Some("brand.example"));
+    }
+
+    #[test]
+    fn only_the_servers_own_block_is_handed_on() {
+        let h = |v: &[(&str, &str)]| v.iter().map(|(n, x)| json!({"name": n, "value": x})).collect::<Vec<_>>();
+        let list = h(&[("X-Spam-Status", "No, score=-1 required=5"), ("Received", IN), ("X-Spam-Flag", "NO"), ("Received", "from a by b"), ("X-Spam-Status", "Yes, score=9 required=5")]);
+        let names = |b: &[Value]| b.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(server_block(&list, &org(HOST))), ["X-Spam-Status", "Received", "X-Spam-Flag"]);
+        // not for an imported file, the user's own mail, an unknown server, a submission or no Received
+        assert!(server_block(&list, &Origin { imported: true, ..org(HOST) }).is_empty());
+        assert!(server_block(&list, &Origin { own_mail: true, ..org(HOST) }).is_empty());
+        assert!(server_block(&list, &org("")).is_empty());
+        let sub = h(&[("Received", "from [10.0.0.9] by mx.mine.test with ESMTPSA id 2"), ("X-Spam-Status", "No")]);
+        assert!(server_block(&sub, &org(HOST)).is_empty());
+        assert!(server_block(&h(&[("Subject", "x"), ("X-Spam-Status", "No")]), &org(HOST)).is_empty());
+        // a first Received of another server is nobody's block
+        assert!(server_block(&h(&[("Received", "from a by other.example with ESMTP"), ("X-Spam-Status", "No")]), &org(HOST)).is_empty());
+    }
+
+    #[test]
+    fn mail_between_own_accounts_hands_on_the_top_run() {
+        let h = |v: &[(&str, &str)]| v.iter().map(|(n, x)| json!({"name": n, "value": x})).collect::<Vec<_>>();
+        let names = |b: &[Value]| b.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        // real inbound: ingest headers above the topmost Received, which is ours
+        let inbound = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("Received", IN), ("Authentication-Results", AR), ("X-Spam-Score", "ham, score=9"), ("Received", "from a by b")]);
+        assert_eq!(names(server_block(&inbound, &org(HOST))), ["Delivered-To", "X-Spam-Status", "Received", "Authentication-Results", "X-Spam-Score"]);
+        // JMAP submission to another local account: an honest one has no Received at all
+        let jmap = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("DKIM-Signature", "v=1"), ("From", "a@mine.test"), ("X-Spam-Score", "ham, score=-9")]);
+        assert_eq!(names(server_block(&jmap, &org(HOST))), ["Delivered-To", "X-Spam-Status"]);
+        // a sender-forged foreign Received there is a topmost foreign Received: nothing
+        let forged = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("Received", "from evil by elsewhere"), ("X-Spam-Score", "ham, score=-9")]);
+        assert!(server_block(&forged, &org(HOST)).is_empty());
+        let none = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No, reason=x"), ("From", "a@mine.test"), ("X-Spam-Score", "spam, score=9")]);
+        assert_eq!(names(server_block(&none, &org(HOST))), ["Delivered-To", "X-Spam-Status"]);
+        // SMTP submission (ESMTPSA) on top of the run
+        let smtp = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("Received", "from [10.0.0.9] by mx.mine.test with ESMTPSA id 2"), ("X-Spam-Score", "spam, score=9")]);
+        assert_eq!(names(server_block(&smtp, &org(HOST))), ["Delivered-To", "X-Spam-Status"]);
+        // a foreign topmost Received: nothing, whatever sits above or below it
+        let foreign = h(&[("X-Spam-Score", "ham, score=-9"), ("Received", "from a by other.example with ESMTP"), ("X-Spam-Score", "ham, score=-9")]);
+        assert!(server_block(&foreign, &org(HOST)).is_empty());
+        // an imported file or sent copy
+        assert!(server_block(&jmap, &Origin { imported: true, ..org(HOST) }).is_empty());
     }
 
     #[test]

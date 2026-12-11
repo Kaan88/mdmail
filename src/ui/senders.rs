@@ -49,9 +49,14 @@ pub fn clean_width(p: &mut Painter, text: &str) -> f32 {
     (16.0 + p.measure(Face::Ui, CHIP_FONT, text)).ceil()
 }
 
-pub fn clean_badge(p: &mut Painter, cols: &Colours, x: f32, cy: f32, width: f32, label: &str, hc: bool) {
+/// The spam chip's tone: green for clean, amber for suspicious, red for spam.
+pub fn score_severity(verdict: &str) -> Severity {
+    match verdict { "spam" => Severity::Error, "suspicious" => Severity::Warning, _ => Severity::Success }
+}
+
+pub fn score_badge(p: &mut Painter, cols: &Colours, x: f32, cy: f32, width: f32, label: &str, sev: Severity, hc: bool) {
     let r = Rect::new(x, cy - 9.0, width, 18.0);
-    let tone = infobar::severity_colors_in(Severity::Success, &cols.pal, hc);
+    let tone = infobar::severity_colors_in(sev, &cols.pal, hc);
     p.frame(r, 9.0, tone.fill, tone.line);
     p.text_center(Face::Ui, CHIP_FONT, r, label, tone.ink);
 }
