@@ -79,7 +79,12 @@ planned, or delete it:
   `Videos\Screen Recordings\2026-12-11 22.53.17 mdmail.mp4`): the flicker remains on Calendar and
   Tasks whenever an action happens. Ticking a task's circle (new in 0.12.0, #29) gives no
   feedback or animation: the task is ticked and disappears at once. Follow Bulwark's tick
-  (the check fills, the row stays a moment struck through, then moves to Done). Single click
+  (the check fills, the row stays a moment struck through, then moves to Done). The owner dislikes
+  Bulwark's here too (only a red outline on hover; a misclick sends the task to the bottom).
+  Proposed: the ticked task stays in place, filled and struck through, for about 4 s after the
+  last tick (clicking again unticks it there, and further ticks restart the wait), then the ticked
+  tasks move to Done together; a "Task completed · Undo" toast; a hover outline on the circle.
+  Waiting for the owner's go-ahead on this design. Single click
   on an event still does not open the preview popover, and double click does not open the side
   panel: both below are still to do.
   **Copy Bulwark's behaviour** (owner, 2026-12-11, replaces "both as a window"):
@@ -153,6 +158,12 @@ planned, or delete it:
     *Message properties* (Subject, Size · type).
   Header line: "To: <address>" and "^ Hide details". Move the chip into the details and match
   this layout (the owner's screenshot of Bulwark, 2026-12-11).
+  **Owner's answer:** keep a header chip only when the verdict is spam; every score stays in the
+  details.
+- **Tag tint weaker than Bulwark's (owner, 2026-12-11).** The setting exists (Settings › Message
+  list › "Tint list rows by tag colour", `tintListRowsByTag`, off by default, 12% of the first tag's
+  colour). The owner's Bulwark screenshot (recording `2026-12-11 22.58.10 msedge.mp4`) shows a
+  clearly stronger pink/orange row fill. Compare it side by side and match Bulwark's strength.
 - **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
