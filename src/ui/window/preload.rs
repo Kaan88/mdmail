@@ -142,7 +142,12 @@ impl Shell {
                             match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_failed(cx, e, true) }
                         }
                         if shown {
+                            // the refresh is decided: applied — its rebuild kept the returned
+                            // list at its top (`came_back`); rejected or failed (another list
+                            // opened, rows paged in, an action since, a failed read) — either
+                            // way the return ends and arrivals slide as always
                             if mail::list_refreshed(&c, load.generation, res) { sh.list_changed(cx); }
+                            sh.mlist.end_came_back();
                         } else if mail::list_loaded(&c, load.generation, res).is_some() {
                             sh.list_landed(cx);
                         }

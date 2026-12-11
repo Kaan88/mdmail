@@ -308,7 +308,7 @@ impl Shell {
             Act::Copy(t) => { mail::copy_to_clipboard(&t); self.status = "Copied".into(); }
             Act::Write(to) => {
                 if to.is_empty() { self.status = "That contact has no email address.".as_warning(); } else {
-                    self.view = RailItem::Mail;
+                    self.set_view(cx, RailItem::Mail);
                     self.compose_new(cx, &to.join(", "), "", "", "", "");
                 }
             }

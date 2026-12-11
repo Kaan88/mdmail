@@ -450,7 +450,7 @@ impl Shell {
     fn settings_continue(&mut self, cx: &mut Cx<'_, Msg>, then: SettingsLeave) {
         match then {
             SettingsLeave::Rail(i) => self.activate(cx, Target::Rail(i)),
-            SettingsLeave::Close => { self.leave_settings(); self.view = RailItem::Mail; if self.mail_page_returned() { cx.request_redraw_all(); } }
+            SettingsLeave::Close => { self.leave_settings(); if self.switch_view(RailItem::Mail) { cx.request_redraw_all(); } }
             SettingsLeave::Quit => self.quit(cx),
         }
     }
@@ -678,7 +678,7 @@ impl Shell {
                 // a stored setting that only this view shows: this view alone is drawn again
                 local = key != "admin.key" && !self.settings_applied(cx, &key);
             }
-            Act::Close => if self.settings_may_leave(SettingsLeave::Close, false) { self.leave_settings(); self.view = RailItem::Mail; if self.mail_page_returned() { cx.request_redraw_all(); } },
+            Act::Close => if self.settings_may_leave(SettingsLeave::Close, false) { self.leave_settings(); if self.switch_view(RailItem::Mail) { cx.request_redraw_all(); } },
             Act::Say(s) => self.status = if s == sp::SERVER_WAIT { s.as_info() } else { s.as_warning() },
             Act::Button(key) => self.settings_button(cx, &key),
             Act::IdentAction { key, asks } => {

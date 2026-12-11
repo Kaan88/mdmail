@@ -296,9 +296,9 @@ impl Shell {
     /// The rail's Calendar.
     pub(super) fn open_calendar(&mut self) {
         let notice = self.leave_settings_notice();
-        // the folder's list left: what it showed at its top, so the return knows mail arrived
-        // while it was hidden (`mail_page_returned`)
-        self.left_top = self.mlist.rows.first().map(|r| r.id.clone());
+        // a leave of the mail page records what its list showed at its top (`mail_page_left`,
+        // only from the mail page: a hop between two other pages keeps the snapshot)
+        self.mail_page_left();
         self.view = RailItem::Calendar;
         self.status.clear();
         if self.cal.page.is_none() { self.cal.page = Some(self.cal_new_page()); }

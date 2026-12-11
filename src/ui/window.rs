@@ -287,10 +287,10 @@ pub struct Shell {
     list_bar_at: Option<Rect>,
     /// The folder whose list is loaded.
     open: Option<String>,
-    /// The folder list's top row when the mail page was left (`set_view`, `open_calendar`): a
-    /// different one on return is mail that arrived while the folder was hidden, and the list
-    /// comes back to the top (`mail_page_returned`).
-    left_top: Option<String>,
+    /// The mail page's list as it was left (a rail switch, `open_calendar`): the ids of its
+    /// pinned rows and its first unpinned row — pinned rows stay above everything, so a
+    /// return finds new mail in what now sits above that row (`mail_page_returned`).
+    left_rows: Option<Vec<String>>,
     view: RailItem,
     /// The view the text boxes were last checked in (`window/textboxes.rs` `text_view_check`).
     text_view: RailItem,
@@ -553,7 +553,7 @@ impl Shell {
             tree_bar_at: None,
             list_bar_at: None,
             open: None,
-            left_top: None,
+            left_rows: None,
             view: RailItem::Mail,
             text_view: RailItem::Mail,
             side,
@@ -2932,25 +2932,50 @@ impl Shell {
 
     fn set_view(&mut self, cx: &mut Cx<'_, Msg>, view: RailItem) {
         if view != RailItem::Calendar { self.flush_calendar_task(cx); }
-        // leaving the mail page: what the folder's list showed at its top, so the return knows
-        // mail arrived while it was hidden; coming back, that mail comes back to the top
-        if self.view == RailItem::Mail && view != RailItem::Mail {
-            self.left_top = self.mlist.rows.first().map(|r| r.id.clone());
-        } else if view == RailItem::Mail && self.view != RailItem::Mail && self.mail_page_returned() {
-            cx.request_redraw_all();
-        }
-        self.view = view;
+        if self.switch_view(view) { cx.request_redraw_all(); }
     }
 
-    /// The mail page came back from another page (the rail, a closed Settings): when the
-    /// folder's top row is not the one it showed on leaving, mail arrived while the folder was
-    /// hidden and the list comes back to the top. True when it scrolled.
-    fn mail_page_returned(&mut self) -> bool {
-        let left = self.left_top.take();
-        match (left, self.mlist.rows.first().map(|r| r.id.clone())) {
-            (Some(left), Some(top)) if left != top => { self.mlist.set_scroll(0.0); true }
-            _ => false,
+    /// The rail page changes (a rail switch, a closed Settings, a composer opened from
+    /// elsewhere): leaving the mail page remembers what its list showed at its top
+    /// (`mail_page_left`); coming back to it, mail that arrived while it was hidden brings
+    /// the list back to its top (`mail_page_returned`). True when it scrolled.
+    fn switch_view(&mut self, view: RailItem) -> bool {
+        if view == RailItem::Mail && self.view != RailItem::Mail {
+            let scrolled = self.mail_page_returned();
+            self.view = view;
+            scrolled
+        } else {
+            self.mail_page_left();
+            self.view = view;
+            false
         }
+    }
+
+    /// Leaving the mail page for another: what its list showed at its top — the ids of its
+    /// pinned rows and of the first row below them — so the return knows a row arrived above
+    /// that one while the page was hidden (`mail_page_returned`). Only a leave from the mail
+    /// page records it: a hop between two other pages keeps the first page's snapshot.
+    fn mail_page_left(&mut self) {
+        if self.view != RailItem::Mail { return; }
+        let pinned = self.mlist.rows.iter().take_while(|r| r.pinned).count();
+        let mut ids: Vec<String> = self.mlist.rows[..pinned].iter().map(|r| r.id.clone()).collect();
+        if let Some(anchor) = self.mlist.rows.get(pinned) { ids.push(anchor.id.clone()); }
+        self.left_rows = (!ids.is_empty()).then_some(ids);
+    }
+
+    /// The mail page came back from another page (the rail, a closed Settings): when a row the
+    /// list did not show sits above the row that was its top below the pinned ones, mail
+    /// arrived while the page was hidden and the list comes back to the top. True when it
+    /// scrolled.
+    fn mail_page_returned(&mut self) -> bool {
+        let Some(left) = self.left_rows.take() else { return false };
+        let Some(anchor) = left.last() else { return false };
+        let Some(at) = self.mlist.rows.iter().position(|r| &r.id == anchor) else { return false };
+        // a pinned row that was not shown before is one pinned elsewhere since: a move, not
+        // new mail
+        let came = self.mlist.rows[..at].iter().any(|r| !r.pinned && !left.contains(&r.id));
+        if came { self.mlist.set_scroll(0.0); }
+        came
     }
 
     fn activate(&mut self, cx: &mut Cx<'_, Msg>, t: Target) {
@@ -6177,30 +6202,71 @@ mod tests {
     }
 
     #[test]
-    fn back_to_the_mail_page_scrolls_to_the_top_when_mail_came_while_away() {
+    fn back_to_the_mail_page_scrolls_to_the_top_only_for_mail_that_arrived() {
         use super::*;
-        let rows = |first: &str| (0..30).map(|k| crate::mail::Mail {
+        // `switch_view` is what `set_view` and the Settings' close run, and `open_calendar` is
+        // the rail's Calendar entry: the switches below are the pages' own code paths (the
+        // toolkit's `Cx` has no test harness, so `set_view` itself is not callable here).
+        let rows = |first: &str, pinned: usize| (0..30).map(|k| crate::mail::Mail {
             id: if k == 0 { first.into() } else { format!("m{k}") },
             header: if k == 0 { "Today".into() } else { String::new() },
-            sender: "Ada".into(), ..Default::default()
+            sender: "Ada".into(),
+            pinned: k < pinned,
+            ..Default::default()
         }).collect::<Vec<_>>();
+        let with_new_above = |base: Vec<crate::mail::Mail>, id: &str| {
+            let mut v = base;
+            v.insert(0, crate::mail::Mail { id: id.into(), header: "Today".into(), sender: "Ada".into(), ..Default::default() });
+            v
+        };
         let mut sh = Shell::new(true);
         sh.mlist.set_view(400.0);
-        sh.mlist.replace(rows("old"));
+        sh.mlist.replace(rows("old", 0));
         sh.mlist.set_scroll(300.0);
-        sh.left_top = Some("old".into());
-        // no new mail while away (the top row is the one it showed): the place stays
-        assert!(!sh.mail_page_returned());
-        assert_eq!(sh.mlist.scroll(), 300.0);
-        assert_eq!(sh.left_top, None, "the return was handled once");
-        // new mail arrived while away (the top row is another message): back to the top, once
-        sh.left_top = Some("old".into());
-        sh.mlist.replace(rows("new"));
+
+        // Mail → Calendar (the rail's own entry) → Mail, nothing arrived: the place stays
+        sh.open_calendar();
+        assert!(!sh.switch_view(RailItem::Mail));
+        assert_eq!(sh.mlist.scroll(), 300.0, "no mail while away: the place stays");
+        assert_eq!(sh.left_rows, None, "the snapshot went with the return");
+
+        // Mail → Calendar, mail arrives above while away → Mail: back to the top
+        sh.open_calendar();
+        sh.mlist.replace(with_new_above(rows("old", 0), "new"));
         sh.mlist.set_scroll(300.0);
-        assert!(sh.mail_page_returned());
+        assert!(sh.switch_view(RailItem::Mail), "mail arrived above the row it showed: it scrolls");
         assert_eq!(sh.mlist.scroll(), 0.0);
-        assert_eq!(sh.left_top, None, "the return is consumed");
-        assert!(!sh.mail_page_returned(), "nothing to come back to twice");
+
+        // Mail → Settings (the rail switch) → Mail, the row that was at the top archived
+        // elsewhere: a row going is not mail arriving, the place stays
+        sh.mlist.replace(rows("gone", 0));
+        sh.mlist.set_scroll(300.0);
+        sh.switch_view(RailItem::Settings);
+        sh.mlist.replace(rows("still", 0));
+        sh.mlist.set_scroll(200.0);
+        assert!(!sh.switch_view(RailItem::Mail), "the old top row going away is not new mail");
+        assert_eq!(sh.mlist.scroll(), 200.0);
+
+        // pinned rows keep their place above everything: mail arriving below them scrolls too
+        sh.mlist.replace(rows("p", 3));
+        sh.mlist.set_scroll(300.0);
+        sh.switch_view(RailItem::Files);
+        let mut under = rows("p", 3);
+        under.insert(3, crate::mail::Mail { id: "under".into(), header: String::new(), sender: "Ada".into(), ..Default::default() });
+        sh.mlist.replace(under);
+        sh.mlist.set_scroll(300.0);
+        assert!(sh.switch_view(RailItem::Mail), "mail under the pinned rows is new all the same");
+        assert_eq!(sh.mlist.scroll(), 0.0);
+
+        // Mail → Contacts → Calendar → Mail: the hop between the two pages keeps the snapshot
+        sh.mlist.replace(rows("top", 0));
+        sh.mlist.set_scroll(100.0);
+        sh.switch_view(RailItem::Contacts);
+        sh.open_calendar();
+        sh.mlist.replace(with_new_above(rows("top", 0), "newer"));
+        sh.mlist.set_scroll(80.0);
+        assert!(sh.switch_view(RailItem::Mail), "Calendar in between keeps the mail page's snapshot");
+        assert_eq!(sh.mlist.scroll(), 0.0);
     }
 
     #[test]

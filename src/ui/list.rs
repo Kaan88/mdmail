@@ -87,8 +87,9 @@ pub struct MessageList {
     sliding: bool,
     /// The list came back to (`came_back`, a folder's cached page shown with its refresh behind
     /// it): the refresh's rebuild keeps it at its top, so mail that arrived while it was hidden
-    /// shows from the top instead of carrying the view down to the rows it landed on. A landing
-    /// (`replace`) or a scroll of the user takes it back off.
+    /// shows from the top instead of carrying the view down to the rows it landed on. A
+    /// landing (`replace`), a scroll of the user or the refresh being decided
+    /// (`end_came_back`) takes it back off.
     keep_top: bool,
     /// The scrollbar: its thumb drags, its track pages (`kit::scroll`).
     pub bar: super::kit::scroll::Scroll,
@@ -129,9 +130,13 @@ impl MessageList {
 
     /// The list came back to (another folder or page was open, and its cached page landed with
     /// the refreshed one behind it): the refresh's rebuild keeps it at its top (`rebuild`), so
-    /// mail that arrived while it was hidden shows from the top. A landing (`replace`) or a
-    /// scroll of the user takes it back off.
+    /// mail that arrived while it was hidden shows from the top. A landing (`replace`), a
+    /// scroll of the user or the refresh being decided (`end_came_back`) takes it off.
     pub fn came_back(&mut self) { self.keep_top = true; }
+
+    /// The refresh behind the cached page is decided (applied, rejected or failed): the return
+    /// is over and later arrivals slide as always.
+    pub fn end_came_back(&mut self) { self.keep_top = false; }
 
     /// The avatar's side in a Regular or Compact row (the metrics').
     pub fn set_avatar(&mut self, side: f32) { self.avatar = side; }
@@ -271,10 +276,12 @@ impl MessageList {
     }
 
     /// The same list, rebuilt (a page appended, a reload, a mark): the row at the top and the
-    /// selection stay on their messages — a list that came back (`came_back`) stays at its top.
+    /// selection stay on their messages — a list that came back (`came_back`) stays at its top
+    /// until its return ends (`end_came_back`).
     pub fn rebuild(&mut self, rows: Vec<Mail>) {
-        // a list that came back keeps no place: its rows landed at the top of it
-        let back = std::mem::take(&mut self.keep_top);
+        // a list that came back keeps no place: its rows landed at the top of it (it ends with
+        // the refresh behind the cached page, a landing or a scroll, not with this rebuild)
+        let back = self.keep_top;
         // the place: the first row at or below the top of the view, and its distance from it
         let place = if back { None } else {
             self.top_row().map(|r| {
@@ -1344,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_that_came_back_stays_at_its_top_across_its_refresh() {
+    fn a_list_that_came_back_stays_at_its_top_until_its_refresh_is_decided() {
         // the rows the refresh brings: new ones above the ones the list landed on
         let fresh = |base: &[Mail]| {
             let mut v: Vec<Mail> = (0..2).map(|k| Mail { id: format!("new{}-{k}", base.len()), header: if k == 0 { "Today".into() } else { String::new() }, sender: "Ada".into(), ..Default::default() }).collect();
@@ -1360,10 +1367,15 @@ mod tests {
         l.rebuild(fresh(&l.rows));
         assert_eq!(l.scroll(), 0.0, "the refreshed rows did not carry the view down");
         assert_eq!(l.take_slide(), None);
-        // the return is once: the next arrival slides as always
+        // another rebuild meanwhile (a sync landing elsewhere) does not end the return either
+        l.rebuild(fresh(&l.rows));
+        assert_eq!(l.scroll(), 0.0);
+        assert_eq!(l.take_slide(), None);
+        // the refresh decided (applied, rejected or failed): the return ends, arrivals slide
+        l.end_came_back();
         l.rebuild(fresh(&l.rows));
         assert_eq!(l.take_slide(), Some(160.0));
-        // a scroll of the user takes the return off: the place is kept as always
+        // a scroll of the user ends the return too: the place is kept as always
         let mut plain = list(&[("Today", 10)], 400.0);
         let mut back = list(&[("Today", 10)], 400.0);
         back.came_back();
