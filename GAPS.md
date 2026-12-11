@@ -112,6 +112,10 @@ planned, or delete it:
   colour (a tinted row background, e.g. the "Orange" tag tints the row orange), not only show the
   tag chip. mdmail shows the chip only. Add the option (Settings) and the row tint, in light and
   dark, keeping the selected/unread states readable.
+- **Markdown viewing on the toolkit.** Show Markdown (`.md` files in Files and as attachments, and
+  `text/markdown` mail parts) rendered with the toolkit's own Markdown renderer
+  (markdown-shared-rs `mdshared-md-render` / `mdshared-md-engine`, as mdview uses) instead of as
+  plain text or in the web view.
 
 ## Archived and deferred
 
