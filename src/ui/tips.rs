@@ -128,7 +128,7 @@ pub fn reader_tool(t: Tool, starred: bool, junk: bool, unread: bool) -> String {
     let label = match t {
         Tool::Star if starred => "Unstar",
         Tool::Unread if unread => "Mark as read",
-        Tool::Spam if junk => "Not spam",
+        Tool::Spam => if junk { "Not spam" } else { "Report spam" },
         Tool::Newer => "Newer message",
         Tool::Older => "Older message",
         Tool::Back => "Back to the list",
@@ -270,6 +270,7 @@ mod tests {
         assert!(reader_tool(Tool::Star, true, false, false).starts_with("Unstar"));
         assert!(reader_tool(Tool::Star, false, false, false).starts_with("Star"));
         assert!(reader_tool(Tool::Spam, false, true, false).starts_with("Not spam"));
+        assert!(reader_tool(Tool::Spam, false, false, false).starts_with("Report spam"), "not held over from Junk");
         // Mark as read on an unread message (a press marks it read), Mark as unread on a read one
         assert!(reader_tool(Tool::Unread, false, false, true).starts_with("Mark as read"));
         assert!(reader_tool(Tool::Unread, false, false, false).starts_with("Mark as unread"));

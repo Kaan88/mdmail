@@ -1337,11 +1337,20 @@ pub fn conv_message(id: &str) -> Option<Value> {
 
 /// The role an action on `ids` acts from: the open folder's, or in a view over several
 /// mailboxes the messages' own mailbox's (when they share one role; "" when they do not).
-pub fn acting_role(folder: &str, ids: &[String]) -> String {
-    if !is_virtual_folder(folder) { return mailbox_role(folder); }
+pub fn acting_role(folder: &str, ids: &[String]) -> String { acting_role_in(folder, ids, false) }
+
+/// [`acting_role`], where `searching` says the list shows search results: from every folder,
+/// so the open folder is not where the messages are and each one's own mailbox decides.
+pub fn acting_role_in(folder: &str, ids: &[String], searching: bool) -> String {
+    if !is_virtual_folder(folder) && !searching { return mailbox_role(folder); }
     let mut roles = ids.iter().map(|i| message_role(i));
     let Some(first) = roles.next() else { return String::new() };
     if roles.all(|r| r == first) { first } else { String::new() }
+}
+
+/// The action the Spam key and button send for `role`: Not spam in Junk, else Report spam.
+pub fn spam_action<'a>(action: &'a str, role: &str) -> &'a str {
+    if action == "spam" && role == "junk" { "notspam" } else { action }
 }
 
 /// The role a message acts from: "trash" or "junk" only when that is the one mailbox it is in,
@@ -3814,6 +3823,26 @@ mod tests {
         let mut unified = unified;
         unified.filter = json!({"unified": true});
         check_paths("unified-tint", unified, &settings(&[("tintListRowsByAccount", json!("tint"))]));
+    }
+
+    /// The Spam key and button: Not spam in Junk, in a folder or in a search over every folder
+    /// (there each message's own mailbox decides, not the folder that stayed open).
+    #[test]
+    fn spam_is_not_spam_only_for_a_message_in_junk() {
+        BOXES.with(|b| b.borrow_mut().list = vec![json!({"id": "in", "role": "inbox"}), json!({"id": "jk", "role": "junk"})]);
+        let mut inbox_msg = rich("m-in", "Ann", "2026-12-03T10:00:00Z", true, false, None);
+        inbox_msg["mailboxIds"] = json!({"in": true});
+        let mut junk_msg = rich("m-jk", "Bob", "2026-12-03T10:01:00Z", true, false, None);
+        junk_msg["mailboxIds"] = json!({"jk": true});
+        LIST.with(|l| *l.borrow_mut() = list_state(vec![inbox_msg, junk_msg]));
+        let key = |folder: &str, id: &str, searching: bool| spam_action("spam", &acting_role_in(folder, &[id.to_string()], searching)).to_string();
+        assert_eq!(key("jk", "m-jk", false), "notspam", "in Junk");
+        assert_eq!(key("in", "m-in", false), "spam", "in the Inbox");
+        assert_eq!(key("jk", "m-in", true), "spam", "a search from Junk, an Inbox result");
+        assert_eq!(key("in", "m-jk", true), "notspam", "a search from the Inbox, a Junk result");
+        assert_eq!(spam_action("delete", "junk"), "delete", "only the Spam key changes");
+        BOXES.with(|b| *b.borrow_mut() = BoxState::default());
+        LIST.with(|l| *l.borrow_mut() = ListState::default());
     }
 
     #[test]

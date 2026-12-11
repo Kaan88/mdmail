@@ -777,7 +777,7 @@ impl Shell {
         Some(match action {
             Delete => "delete", Star if row.flagged => "unstar", Star => "star",
             Read if row.unread => "read!", Read => "unread!", Archive => "archive", Tag => "tag",
-            Spam if mail::acting_role(self.open.as_deref().unwrap_or_default(), std::slice::from_ref(&row.id)) == "junk" => "notspam",
+            Spam if self.acting_role(std::slice::from_ref(&row.id)) == "junk" => "notspam",
             Spam => "spam", More | CopyCode => return None,
         })
     }
