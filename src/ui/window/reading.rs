@@ -240,6 +240,12 @@ pub(super) fn page_held_at(waiting: bool, fresh: bool, since: Option<std::time::
     waiting && fresh && since.is_some_and(|t| now.saturating_duration_since(t) < PAGE_HOLD_MAX)
 }
 
+/// A page shown at `since`: when it is held (`fresh`, another message) the window is woken at
+/// the hold's limit (`Timer::PageHold`), so the page shows then with animations off and no input.
+pub(super) fn arm_page_hold(timers: &mut Timers, fresh: bool, since: std::time::Instant) {
+    if fresh { timers.arm_in(Timer::PageHold, since, PAGE_HOLD_MAX); }
+}
+
 impl Rx {
     fn eml_export_source(&self) -> Option<(Arc<Value>, String)> {
         Some((self.msg.clone()?, self.shown_row.clone()?))
@@ -435,9 +441,11 @@ impl Shell {
         };
         self.rx.seq = w.show_under(html, script, bg, under);
         self.rx.page_next = row.map(|r| (self.rx.seq, r));
-        self.rx.page_since = Some(std::time::Instant::now());
+        let since = std::time::Instant::now();
+        self.rx.page_since = Some(since);
         self.reader.web_waiting = true;
         self.reader.web_fresh = under == webview::Under::Ground;
+        arm_page_hold(&mut self.timers, self.reader.web_fresh, since);
     }
 
     /// The open message's page waits for another message to lay out, out of view: the reader's
@@ -3132,5 +3140,26 @@ mod page_hold_tests {
         // a page that never says it is laid out shows as it is after the limit
         assert!(!page_held_at(true, true, Some(t0), t0 + PAGE_HOLD_MAX));
         assert!(!page_held_at(true, true, None, at(10)));
+    }
+
+    /// The limit is kept with nothing else drawing the window (animations off, no input): a
+    /// fresh hold wakes the window when it is over.
+    #[test]
+    fn a_held_page_wakes_the_window_at_its_limit() {
+        let t0 = Instant::now();
+        let mut timers = Timers::new();
+        // the same message shown again is not held: nothing to wake for
+        arm_page_hold(&mut timers, false, t0);
+        assert!(!timers.is_armed(Timer::PageHold));
+        arm_page_hold(&mut timers, true, t0);
+        assert_eq!(timers.deadline(Timer::PageHold), Some(t0 + PAGE_HOLD_MAX));
+        // another message before the limit: the wake moves with the new hold
+        let t1 = t0 + Duration::from_millis(400);
+        arm_page_hold(&mut timers, true, t1);
+        assert_eq!(timers.deadline(Timer::PageHold), Some(t1 + PAGE_HOLD_MAX));
+        // when it fires, the page is no longer held
+        let due = t1 + PAGE_HOLD_MAX;
+        assert_eq!(timers.fired(Timer::PageHold.name(), due), Some(Timer::PageHold));
+        assert!(!page_held_at(true, true, Some(t1), due));
     }
 }

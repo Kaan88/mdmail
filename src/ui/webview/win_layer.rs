@@ -321,16 +321,18 @@ fn sizing(slot: Bounds, given: Bounds, may_hold: bool) -> Sizing {
 }
 
 /// Whether the size a page says it painted is the one waited for (within the rounding of
-/// CSS px times the scale).
+/// CSS px times the scale). In i64: no size overflows it.
 fn painted(want: (i32, i32), got: (i32, i32), scale: f32) -> bool {
-    let near = (scale.ceil() as i32).max(1);
-    (want.0 - got.0).abs() <= near && (want.1 - got.1).abs() <= near
+    let near = i64::from((scale.ceil() as i32).max(1));
+    let off = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs();
+    off(want.0, got.0) <= near && off(want.1, got.1) <= near
 }
 
-/// `w,h` of a page's `sized:` message.
+/// `w,h` of a page's `sized:` message, each 1 to 65535 device px (a window's most).
 fn parse_sized(s: &str) -> Option<(i32, i32)> {
     let (w, h) = s.split_once(',')?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    let dim = |v: &str| v.trim().parse::<i32>().ok().filter(|v| (1..=65_535).contains(v));
+    Some((dim(w)?, dim(h)?))
 }
 
 /// How many holds in a row may run out on a page before it is no longer waited for: a page that
@@ -1109,5 +1111,18 @@ mod tests {
         assert!(painted((909, 600), (910, 599), 1.0));
         assert!(!painted((909, 600), (900, 600), 1.0), "an older size");
         assert!(painted((1001, 600), (999, 600), 1.5));
+    }
+
+    #[test]
+    fn a_sized_word_out_of_range_is_none() {
+        assert_eq!(parse_sized("1,65535"), Some((1, 65_535)));
+        assert_eq!(parse_sized("0,600"), None);
+        assert_eq!(parse_sized("909,-1"), None);
+        assert_eq!(parse_sized("65536,600"), None);
+        assert_eq!(parse_sized("-2147483648,600"), None);
+        assert_eq!(parse_sized("2147483647,2147483647"), None);
+        // no size overflows the comparison
+        assert!(!painted((i32::MIN, i32::MAX), (i32::MAX, i32::MIN), 1.0));
+        assert!(painted((i32::MAX, i32::MIN), (i32::MAX, i32::MIN), 1.0));
     }
 }

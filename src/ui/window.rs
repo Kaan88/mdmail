@@ -5709,6 +5709,8 @@ impl App for Shell {
             Some(Timer::Toast) => self.toast_tick(cx),
             Some(Timer::FilesUndo) => self.files_undo_expired(cx),
             Some(Timer::FilesThumb) => cx.request_redraw_all(),
+            // a held page's limit: the frame drawn now shows it (`page_hold_now`)
+            Some(Timer::PageHold) => cx.request_redraw_all(),
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
