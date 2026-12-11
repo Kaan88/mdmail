@@ -564,12 +564,16 @@ pub(crate) fn load_open_message(ctx: &Ctx, m: crate::assistant::context::Message
     let id = mail::MessageId { id: m.id.into(), login: m.login.into(), account: m.account.into() };
     let mut read = ctx.clone();
     read.mail_reads = Default::default();
-    match wait_for_work(&read, Some(3000), move |ctx| {
+    // The read tools' budget, not the extension's 3 s for a local API call: a long message needs
+    // three requests (the body, the refetch at the higher limit when the server cut it, the
+    // mailboxes), and their downloads do not fit 3 s. Stop still ends the wait at once.
+    let ms = Risk::Read.limit_ms();
+    match wait_for_work(&read, Some(ms), move |ctx| {
         let body = mail::open_context(ctx, &id)?;
         Ok((body, ctx.take_mail_reads()))
     })? {
         Wait::Done(result, _) => result,
-        Wait::TimedOut { .. } => Err("The open message did not load within 3 seconds.".into()),
+        Wait::TimedOut { .. } => Err(format!("The open message did not load within {} seconds.", ms / 1000)),
         Wait::Stopped { .. } => Err(STOPPED.into()),
         Wait::Died => Err("The open message could not be loaded.".into()),
     }

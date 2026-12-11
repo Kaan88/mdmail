@@ -280,7 +280,10 @@ fn first_turn_refetch_blocks_when_the_long_body_arrives_with_a_changed_verdict()
     }).unwrap();
     assert_eq!(shell.ai.log.sources.members.len(), 1);
     assert_eq!(activation, Some(LinkAct::Refuse));
-    assert!(server.requests()[0].body.contains("Refetched mail body"));
+    let body = &server.requests()[0].body;
+    assert_eq!(body.matches("Refetched mail body").count(), 1, "{body}");
+    assert!(!body.contains("Initial cut body"), "{body}");
+    assert!(!body.contains("sent only the first part"), "{body}");
 }
 
 #[test]

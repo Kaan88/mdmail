@@ -298,8 +298,11 @@ export async function messageForModel(id, { max = MAX_BODY } = {}) {
 }
 ```
 
-- `MAX_BODY` is 12000 characters. Longer text is cut and gets
-  `\n[… ${text.length - max} more characters cut]`.
+- `MAX_BODY` is 12000 characters. Longer text is cut to its first 9000 and last 3000 characters
+  (three quarters and the rest, on character boundaries) and gets
+  `\n[message shortened: showing the first N and the last M of K characters]` (start only,
+  `\n[message shortened: showing the first N of the received K characters]`, when a body part was
+  cut by the server's read limit: the end of what arrived is not the end of the mail).
 - Body: all `text/plain` inline parts joined by a blank line; if none, every `text/html` part through
   `convertToPlainText` (fallback: DOM parse, drop `script,style`, `innerText`).
 - `tidy`: NBSP to space, trailing spaces before newlines removed, 3+ newlines to 2, trimmed.
