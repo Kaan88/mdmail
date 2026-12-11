@@ -119,6 +119,10 @@ planned, or delete it:
 - **Image paste.** Pasting an image (screenshot or copied picture) into the composer puts it in
   the message as an inline image. Part of the Rich composer item (Open 1, [N-004, G-058]); the
   owner asked for it on 2026-12-11.
+- **New mail scrolls into view.** Going back to a folder that has new mail leaves the list
+  scrolled where it was, so the new message stays hidden above. When new mail arrives in a folder
+  that is scrolled down (or on returning to it), scroll to the top, or at least show a
+  "new mail" pill that jumps there.
 
 ## Archived and deferred
 
