@@ -68,9 +68,9 @@ planned, or delete it:
 
 ## Owner todos (2026-12-11)
 
-- **AI can't read long emails.** The AI assistant fails on long messages; find the limit
+- Done in 0.12.0 (#28): **AI can't read long emails.** The AI assistant fails on long messages; find the limit
   (body truncation, context size, or a fetch cap) and make long mail readable to it.
-- **Leaving Mail loses the AI chat.** Going to Options or another page closes the AI panel and
+- Done in 0.12.0 (#32): **Leaving Mail loses the AI chat.** Going to Options or another page closes the AI panel and
   the conversation is lost. Keep the panel's chat across page changes.
 - **Calendar and tasks are the jankiest part.** Marking a task complete in its pane makes the
   calendar and the pane flicker several times while it works. Tasks can't be marked complete
@@ -85,39 +85,39 @@ planned, or delete it:
     defaults), description, attachments; footer delete, duplicate, Cancel, Save.
   - *Task, edit:* side panel only, no full view. Fields: title, description, add subtask, due date
     with "Include time", recurrence, priority, status, reminder; Delete, Cancel, Save.
-  - *Task row right-click menu:* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
+  - *Task row right-click menu (done in 0.12.0, #29):* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
     (Del). mdmail's task rows have no context menu.
   - Compare mdmail's event and task editors field by field with the above and add what is missing.
-- **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
+- Done in 0.12.0 (#27): **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
   Spam; there it must be Not spam (`notspam`, which mail.rs already supports).
-- **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients
+- Done in 0.12.0 (#35): **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients
   and routing (from, to, sent, received), identifiers (Message-ID, thread id), message properties
   (subject, size, type), authentication (SPF, DKIM, DMARC, reverse DNS, each pass/fail with its
   domain) and a spam analysis block (verdict, score, level, header). mdmail's reader has only the
   sender-check warning's Details (`reader.rs:558`).
-- **Spam score not shown.** `src/spam.rs` reads the spam headers and gives a verdict but the reader
+- Done in 0.12.0 (#35): **Spam score not shown.** `src/spam.rs` reads the spam headers and gives a verdict but the reader
   doesn't show it. Integrate it into the details (Bulwark: chip "Spam Score 1.3 · ham", and the
   Spam analysis block), and show whether Stalwart's AI (LLM) spam analysis reviewed the message.
-- **Copy to lists other accounts by GUID.** The message context menu's Copy to submenu names each
+- Done in 0.12.0 (#26): **Copy to lists other accounts by GUID.** The message context menu's Copy to submenu names each
   account by its internal login id (`copy_account.rs` `copy_targets` pushes `login.clone()` as the
   label) instead of the account's name or address. Show the name/email the sidebar uses.
-- **Reader header: only the star is clickable.** The sender's avatar, name and address, "to me" and
+- Done in 0.12.0 (#33): **Reader header: only the star is clickable.** The sender's avatar, name and address, "to me" and
   the date do nothing (`reader_pane.rs` `Part` has no sender/recipient parts; never built, not a
   0.11 regression). Bulwark: the sender opens a contact card (copy address, add to contacts, write
   to, mails from this sender), "to me" expands the recipients/Show details panel (see above).
-- **Reply: no space above the quote line.** In the composer the "On <date>, <name> wrote:" line
+- Done in 0.12.0 (#31): **Reply: no space above the quote line.** In the composer the "On <date>, <name> wrote:" line
   sits directly under the line being typed ("Hi Ankita,"). Leave a blank line or a gap between
   the reply text and the attribution line, as Bulwark and other clients do.
 - ~~Coloured tagging option.~~ Already there: Settings › Message list › "Tint list rows by tag
   colour" (`tintListRowsByTag`, off by default; 12% tint of the first tag's colour).
-- **Markdown viewing in Files on the toolkit.** In the Files section, preview `.md` files rendered
+- Done in 0.12.0 (#34): **Markdown viewing in Files on the toolkit.** In the Files section, preview `.md` files rendered
   with the toolkit's own Markdown renderer (markdown-shared-rs `mdshared-md-render` /
   `mdshared-md-engine`, as mdview uses) instead of as plain text or in the web view
   (`files_preview.rs` already has `Kind::Markdown`).
 - **Image paste.** Pasting an image (screenshot or copied picture) into the composer puts it in
   the message as an inline image. Part of the Rich composer item (Open 1, [N-004, G-058]); the
   owner asked for it on 2026-12-11.
-- **New mail scrolls into view.** Going back to a folder that has new mail leaves the list
+- Done in 0.12.0 (#30): **New mail scrolls into view.** Going back to a folder that has new mail leaves the list
   scrolled where it was, so the new message stays hidden above. When new mail arrives in a folder
   that is scrolled down (or on returning to it), scroll to the top, or at least show a
   "new mail" pill that jumps there.
@@ -165,6 +165,13 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
   collapses the card, and detail values (Message-ID) can't be selected or copied; "Reported by"
   can name the wrong header; a bare SPF result is labelled "SPF (HELO)"; Bcc-only mail has no way
   to open the details.
+- **Spam reading, same-server limits (#35, Fable):** the trusted top run accepts any `X-Spam*`
+  name, while Stalwart's ingest writes only `Delivered-To` and `X-Spam-Status`; a user of the same
+  server sending over JMAP from an unsigned domain can put `X-Spam-Score`, `X-Spam-LLM` or
+  `X-Spam-Result` first and have it read (and `X-Spam-Score`'s word wins over the server's
+  `X-Spam-Status: Yes`). Narrow the run to the two names or prefer `X-Spam-Status`. The chip for
+  JMAP own-account mail still needs a score header in the top run (ingest writes none). No test for
+  current `X-Spam-Status: Yes` with an old numeric `X-Spam-Score`.
 
 ## Archived and deferred
 

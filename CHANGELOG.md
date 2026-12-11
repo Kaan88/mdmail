@@ -7,6 +7,21 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.12.0 — 2026-12-11
+
+Clickable reader header with message details and the spam score, Not spam in the Spam folder, a task right-click menu, Markdown previews in Files, and AI fixes.
+
+- Reader header: click the sender for a menu (Copy address, Add to contacts, Write to, Mails from this sender), and click "to me" for the full To and Cc lists with the message's details: routing, identifiers, size, authentication (SPF, DKIM, DMARC, reverse DNS) and spam analysis, including whether Stalwart's AI spam check reviewed it.
+- The spam score chip ("Spam Score 1.3 · ham") reads only the spam headers your own server added, so a sender can't plant a clean verdict; current Stalwart's spam header format is now read too.
+- In the Spam folder the reader, the selection bar and the command palette offer Not spam, and the ! key does Not spam there, also for search results from Spam.
+- Tasks: a right-click menu on a task row (Open, Mark as complete or not, Add subtask…, Due date, Delete), and clicking a row's circle ticks the task.
+- Files: .md files show rendered (headings, lists, tables, highlighted code, links through the usual link checks) instead of as plain text.
+- Returning to a folder, or to Mail from another page, with new mail above where you were shows the list from the top, so the new message isn't hidden.
+- A reply leaves a blank line between your text and the "On … wrote:" line.
+- AI: long messages load again (the open-message read no longer gives up after 3 seconds), and a shortened body is sent with a note saying what was left out.
+- AI: the assistant panel keeps its conversation when you visit Settings or another page, and shows it again when you return to Mail.
+- Copy to names your other accounts as the sidebar does, instead of by an internal id.
+
 ## 0.11.0 — 2026-12-11
 
 Windows draws messages inside the window, messages open quicker and cleanly, and fixes from an outside audit: web stylesheets, PDF links, dark logos, tooltips and more.
