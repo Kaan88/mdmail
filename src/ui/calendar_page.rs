@@ -214,6 +214,15 @@ pub enum CtxAct {
     SubRefresh(String),
     SubEdit(String),
     SubRemove(String),
+    /// A task row's menu (Bulwark task-row menu): open, mark it (not) complete, a subtask, the
+    /// due date (its own menu) and delete.
+    TaskOpen(String),
+    TaskDone(String, bool),
+    TaskSubtask(String),
+    DueMenu(String),
+    /// A due-date row's choice (None: no due date).
+    TaskDue(String, Option<NaiveDate>),
+    TaskDelete(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2994,7 +3003,6 @@ impl Page {
                 let rad = Rect::new(row.x + 12.0 + indent, row.cy() - 8.0, 16.0, 16.0);
                 let edge = if t.done { pal.accent } else { mix(pal.line, pal.text, 0.35) };
                 if t.done { p.rbox(rad, tk::RADIUS_POPUP, pal.accent); p.icon(icons::CHECK, 11.0, rad.cx(), rad.cy(), pal.on_accent); } else { p.frame(rad, tk::RADIUS_POPUP, pal.field, edge); }
-                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0 + indent, row.h)));
                 let tx = rad.right() + 12.0;
                 let mut right = row.right() - 12.0;
                 if !t.due.is_empty() {
@@ -3011,6 +3019,9 @@ impl Page {
                 if t.done { p.fill(Rect::new(tx, ty, tw, 1.0), pal.faint); }
                 if !t.notes.is_empty() { p.text(Face::Ui, tk::TEXT_CAPTION, tx, row.cy() + 9.0, &t.notes, pal.muted, (right - tx).max(0.0)); }
                 self.hits.push((Hit::TaskRow(t.id.clone()), row));
+                // the circle's hit last: hit() takes the last rectangle drawn, so a click on it
+                // ticks the task (Hit::TaskBox) and one on the rest of the row selects it
+                self.hits.push((Hit::TaskBox(t.id.clone()), Rect::new(row.x, row.y, 44.0 + indent, row.h)));
             }
         }
         if !any { p.text_center(Face::Ui, m.text, Rect::new(list.x, list.y, list.w, 100.0), "No tasks. Type one above and press Enter.", pal.muted); }
@@ -3153,6 +3164,7 @@ impl Page {
         self.ctx = None;
         self.ctx_for = None;
         let target = match (forced, on_card) { (Some(h), _) => Some(h), (None, Some(id)) => Some(Hit::Event(id)), (None, None) => self.hit(x, y) };
+        let task_row = matches!(target, Some(Hit::TaskRow(_)));
         let (items, act): (Vec<MarkedItem<CtxAct>>, Act) = match target {
             Some(Hit::Event(id)) | Some(Hit::Row(id)) | Some(Hit::TaskTick(id)) => {
                 self.ctx_for = Some(id.clone());
@@ -3169,10 +3181,17 @@ impl Page {
                     Item::new(CtxAct::SubRemove(c.id.clone()), "&Unsubscribe\u{2026}").icon(icons::DELETE).sep().danger()], Act::Redraw),
                 None => return Act::None,
             },
+            // a task row of the Tasks view (Bulwark's task-row menu); its circle as well
+            Some(Hit::TaskRow(id)) | Some(Hit::TaskBox(id)) => {
+                self.ctx_for = Some(id.clone());
+                (self.task_menu(&id), Act::Redraw)
+            }
             _ => return Act::None,
         };
         if items.is_empty() { return act; }
-        self.ctx = Some(Menu::new_marked(items, x, y, false).access_keys(true).min_width(220.0));
+        let menu = Menu::new_marked(items, x, y, false).access_keys(true).min_width(220.0);
+        // the task menu's "Due date" row opens its own menu: it draws the arrow
+        self.ctx = Some(if task_row { menu.submenu_rows([3]) } else { menu });
         act
     }
 
@@ -3210,6 +3229,22 @@ impl Page {
         self.cals.iter().filter(|c| c.id != cal && c.writable && !c.tasks && c.group != Group::Subscribed && c.id != crate::calendar::BIRTHDAY_CAL && crate::calendar::split_ns(&c.id).0 == acc).collect()
     }
 
+    /// The rows of a task row's menu (Bulwark task-row menu): open, mark it complete or not, a
+    /// subtask, the due date and delete. The changes wait for a list that takes them.
+    fn task_menu(&self, id: &str) -> Vec<MarkedItem<CtxAct>> {
+        let Some(t) = self.tasks.iter().find(|t| t.id == id) else { return vec![] };
+        let id = id.to_string();
+        let write = self.task_writable(&id);
+        let mut v: Vec<MarkedItem<CtxAct>> = vec![
+            Item::new(CtxAct::TaskOpen(id.clone()), "&Open").icon(icons::FOLDER_OPEN).hint("Enter").into(),
+            Item::new(CtxAct::TaskDone(id.clone(), !t.done), if t.done { "Mark as &not complete" } else { "Mark as &complete" }).icon(icons::CHECK).enabled(write).into(),
+            Item::new(CtxAct::TaskSubtask(id.clone()), "&Add subtask\u{2026}").icon(icons::PLUS).enabled(write).into(),
+            Item::new(CtxAct::DueMenu(id.clone()), "&Due date\u{2026}").icon(icons::CALENDAR).enabled(write).sep().into(),
+        ];
+        v.push(Item::new(CtxAct::TaskDelete(id), "&Delete").icon(icons::DELETE).hint("Del").enabled(write).sep().danger());
+        v
+    }
+
     /// A row of the right-click menu was chosen.
     pub fn ctx_chose(&mut self, a: CtxAct) -> Act {
         let anchor = self.ctx_anchor();
@@ -3231,6 +3266,37 @@ impl Page {
             CtxAct::SubRefresh(id) => Act::SubRefresh(id),
             CtxAct::SubEdit(id) => Act::SubEdit(id),
             CtxAct::SubRemove(id) => { self.confirm_focus = super::confirm::Choice::Cancel; self.ask = Some(Ask::Unsubscribe(id)); Act::Redraw }
+            CtxAct::TaskOpen(id) => self.select_task(Some(id)),
+            CtxAct::TaskDone(id, done) => Act::TaskDone(id, done),
+            CtxAct::TaskSubtask(id) => {
+                let a = self.select_task(Some(id));
+                if let Some(tp) = self.task_panel.as_mut() { tp.begin_subtask(); }
+                a
+            }
+            CtxAct::TaskDue(id, d) => {
+                let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() else { return Act::None };
+                let mut new = t.form.clone();
+                new.due_date = d.map(|day| day.format("%Y-%m-%d").to_string()).unwrap_or_default();
+                let patch = crate::cal_extra::task_patch(&t.form, &new, &crate::platform::local_tz());
+                if patch.is_empty() { return Act::None; }
+                Act::TaskPatch(id, patch)
+            }
+            CtxAct::TaskDelete(id) => {
+                if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
+                self.confirm_focus = super::confirm::Choice::Cancel;
+                self.ask = Some(Ask::Delete(id));
+                Act::Redraw
+            }
+            CtxAct::DueMenu(id) => {
+                let items: Vec<MarkedItem<CtxAct>> = [
+                    ("&Today", Some(self.today)),
+                    ("&Tomorrow", Some(self.today + Duration::days(1))),
+                    ("Next &week", Some(self.today + Duration::days(7))),
+                    ("&No due date", None),
+                ].into_iter().map(|(label, d)| Item::new(CtxAct::TaskDue(id.clone(), d), label).into()).collect();
+                self.ctx = Some(Menu::new_marked(items, anchor.0, anchor.1, false).min_width(200.0));
+                Act::Redraw
+            }
             CtxAct::MoveMenu(id) => {
                 let Some(cal) = self.occ(&id).map(|o| o.calendar.clone()) else { return Act::None };
                 let items: Vec<MarkedItem<CtxAct>> = self.move_targets(&cal).into_iter()
@@ -3845,6 +3911,120 @@ mod tests {
         p.cancel_ask();
         let t = p.now;
         assert!(matches!(p.ctx_chose(CtxAct::New(t, false)), Act::New(s, e, false) if s == t && e == t + Duration::hours(1)));
+    }
+
+    /// The Tasks view's two rows: an open one due today and a done one.
+    fn with_tasks() -> Page {
+        let mut p = page();
+        p.cals = cal_a();
+        let task = |id: &str, title: &str, due: &str, done: bool| {
+            let mut t = serde_json::json!({"id": id, "@type": "Task", "title": title, "calendarIds": {"a": true},
+                "progress": if done { "completed" } else { "needs-action" }});
+            if !due.is_empty() { t["due"] = serde_json::json!(format!("{due}T00:00:00")); t["timeZone"] = serde_json::json!("UTC"); t["showWithoutTime"] = serde_json::json!(true); }
+            let mut it = TaskItem { id: id.into(), title: title.into(), due: due.into(), done, finished: done, ..Default::default() };
+            it.form = crate::cal_extra::task_form(Some(&t));
+            it
+        };
+        p.tasks = vec![task("t1", "Water the plants", "2026-11-25", false), task("t2", "Filed", "", true)];
+        p
+    }
+
+    fn task_row(p: &Page, id: &str) -> Rect {
+        p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskRow(i) if i == id)).map(|(_, r)| *r).expect("the row")
+    }
+
+    #[test]
+    fn a_task_row_right_clicks_to_its_menu() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        drawn(&mut p);
+        let row = task_row(&p, "t1");
+        assert!(matches!(p.context(row.cx(), row.cy()), Act::Redraw));
+        assert!(p.ctx_target("t1"));
+        assert_eq!(p.ctx_labels(), ["Open", "Mark as complete", "Add subtask\u{2026}", "Due date\u{2026}", "Delete"]);
+        // Open opens the task's edit pane
+        assert!(matches!(p.ctx_pick("Open"), Some(Act::Redraw)));
+        assert_eq!(p.task_sel.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn the_task_menu_marks_it_complete_and_back() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        drawn(&mut p);
+        let row = task_row(&p, "t1");
+        p.context(row.cx(), row.cy());
+        assert!(matches!(p.ctx_pick("Mark as complete"), Some(Act::TaskDone(id, true)) if id == "t1"));
+        let row = task_row(&p, "t2");
+        p.context(row.cx(), row.cy());
+        assert_eq!(p.ctx_labels()[1], "Mark as not complete");
+        assert!(matches!(p.ctx_pick("Mark as not complete"), Some(Act::TaskDone(id, false)) if id == "t2"));
+    }
+
+    #[test]
+    fn the_task_menus_due_date_rows_patch_the_task() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        drawn(&mut p);
+        let tomorrow = format!("{}T00:00:00", (p.today + Duration::days(1)).format("%Y-%m-%d"));
+        let week = format!("{}T00:00:00", (p.today + Duration::days(7)).format("%Y-%m-%d"));
+        let row = task_row(&p, "t1");
+        p.context(row.cx(), row.cy());
+        assert!(matches!(p.ctx_pick("Due date"), Some(Act::Redraw)), "the second menu opens");
+        assert_eq!(p.ctx_labels(), ["Today", "Tomorrow", "Next week", "No due date"]);
+        assert!(matches!(p.ctx_pick("Tomorrow"), Some(Act::TaskPatch(id, patch)) if id == "t1" && patch["due"] == serde_json::json!(tomorrow)));
+        p.context(row.cx(), row.cy());
+        p.ctx_pick("Due date");
+        assert!(matches!(p.ctx_pick("Next week"), Some(Act::TaskPatch(_, patch)) if patch["due"] == serde_json::json!(week)));
+        p.context(row.cx(), row.cy());
+        p.ctx_pick("Due date");
+        assert!(matches!(p.ctx_pick("No due date"), Some(Act::TaskPatch(_, patch)) if patch["due"] == serde_json::Value::Null));
+    }
+
+    #[test]
+    fn the_task_menu_adds_a_subtask_in_the_pane_and_asks_before_delete() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        drawn(&mut p);
+        let row = task_row(&p, "t1");
+        p.context(row.cx(), row.cy());
+        assert!(matches!(p.ctx_pick("Add subtask"), Some(Act::Redraw)));
+        assert_eq!(p.task_sel.as_deref(), Some("t1"), "the pane opened");
+        let panel = p.task_panel.as_ref().unwrap();
+        assert!(panel.captures(), "the subtask field has the keyboard");
+        assert_eq!(p.panel_summary().unwrap()["focus"], serde_json::json!("Step"));
+        p.close_task_panel();
+        p.context(row.cx(), row.cy());
+        assert!(matches!(p.ctx_pick("Delete"), Some(Act::Redraw)) && p.has_ask());
+    }
+
+    #[test]
+    fn a_read_only_tasks_rows_menu_only_opens() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        p.cals[0].writable = false;
+        drawn(&mut p);
+        let row = task_row(&p, "t1");
+        p.context(row.cx(), row.cy());
+        assert!(p.ctx_pick("Mark as complete").is_none(), "the writes are off");
+        assert!(p.ctx_pick("Delete").is_none());
+        assert!(matches!(p.ctx_pick("Open"), Some(Act::Redraw)));
+        assert_eq!(p.task_sel.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn clicking_a_drawn_task_row_tick_toggles_it() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        drawn(&mut p);
+        let tick = p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskBox(i) if i == "t1")).map(|(_, r)| *r).expect("the circle");
+        p.press(tick.cx(), tick.cy(), 1);
+        assert!(matches!(p.release(tick.cx(), tick.cy()), Act::TaskDone(id, true) if id == "t1"), "the row's circle completes");
+        assert!(p.task_sel.is_none(), "the circle toggles, it does not select");
+        // the rest of the row still selects
+        let row = task_row(&p, "t1");
+        p.press(row.right() - 30.0, row.cy(), 1);
+        assert_eq!(p.task_sel.as_deref(), Some("t1"));
     }
 
     #[test]

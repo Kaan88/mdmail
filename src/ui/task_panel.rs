@@ -165,6 +165,9 @@ impl TaskPanel {
         if self.locked || t.is_empty() { return TAct::None; }
         TAct::NewSubtask(self.id.clone(), t.to_string())
     }
+
+    /// The row menu's "Add subtask…": the panel opens its subtask field (Enter makes it).
+    pub fn begin_subtask(&mut self) { if !self.locked { self.start_adding(true); } }
     pub(super) fn scroll_extent(&self) -> super::kit::scroll::Extent {
         super::kit::scroll::Extent::vertical(self.body, self.content_h, self.scroll)
     }
