@@ -1282,6 +1282,7 @@ impl Shell {
         mail::cancel_permanent_delete();
         self.mlist.replace(Vec::new());
         self.reader_closed();
+        self.reader.clear_recipients();
         #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-web")))]
         {
             // The reader's website store belongs to this account session.
@@ -5447,7 +5448,9 @@ impl App for Shell {
                 let text = t == Some(Target::Search) && !over_clear || self.search_input.is_dragging() || in_text || in_body || self.reader.selecting || self.text_cursor_at(x, y);
                 // an event's edge in the calendar's time grid: a drag there resizes it
                 let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));
-                cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else { Cursor::Default });
+                // the reader header's clickable parts (and the star beside the sender): a hand
+                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Star));
+                cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else if hand { Cursor::Hand } else { Cursor::Default });
             }
             Event::PointerLeave => {
                 self.avatar_over = None;
