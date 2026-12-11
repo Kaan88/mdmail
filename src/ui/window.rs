@@ -4736,6 +4736,8 @@ impl Shell {
             // the Archive button is Move to Inbox in Archive and Restore in Trash
             let open_ids: Vec<String> = self.command_reader_id().map(String::from).into_iter().collect();
             rp::set_archive_as(self.archive_slot(&open_ids, self.open.as_deref().unwrap_or_default()).map(|(_, label)| label));
+            // the Spam button is Not spam in Junk (`window/reading.rs` names the key and the menu the same way)
+            rp::set_spam_as((mail::acting_role(self.open.as_deref().unwrap_or_default(), &open_ids) == "junk").then_some("Not spam"));
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }

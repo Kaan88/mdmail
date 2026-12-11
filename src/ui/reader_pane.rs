@@ -425,6 +425,18 @@ pub fn set_archive_as(label: Option<&'static str>) {
 
 fn archive_as() -> Option<(&'static str, &'static str)> { ARCHIVE_AS.with(|a| a.get()) }
 
+thread_local! {
+    static SPAM_AS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the Spam button is for the open message: "Not spam" in Junk (the list's menu and the
+/// `!` key act the same way); None: Report spam. Set before each draw.
+pub fn set_spam_as(label: Option<&'static str>) {
+    SPAM_AS.with(|s| s.set(label));
+}
+
+fn spam_as() -> Option<&'static str> { SPAM_AS.with(|s| s.get()) }
+
 /// The toolbar's buttons, in order. Only Back (the pane off), Newer and Older work in U4b.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool { Back, Reply, ReplyAll, Forward, Archive, Delete, Spam, Move, Tag, Unread, Star, Newer, Older, More }
@@ -448,7 +460,7 @@ impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::Back => "Back", Tool::Reply => super::actions::Kind::primary_reply().label(), Tool::ReplyAll => super::actions::Kind::alternate_reply().label(), Tool::Forward => "Forward", Tool::Archive => archive_as().map_or("Archive", |(label, _)| label),
-            Tool::Delete => "Delete", Tool::Spam => "Report spam", Tool::Move => "Move", Tool::Tag => "Tag", Tool::Unread => "Mark as unread",
+            Tool::Delete => "Delete", Tool::Spam => spam_as().unwrap_or("Report spam"), Tool::Move => "Move", Tool::Tag => "Tag", Tool::Unread => "Mark as unread",
             Tool::Star => "Star", Tool::Newer => "Newer", Tool::Older => "Older", Tool::More => "More actions",
         }
     }
@@ -463,7 +475,7 @@ impl Tool {
             Tool::Back => Some("Back"),
             _ if !labelled => None,
             Tool::Reply | Tool::ReplyAll => Some(self.label()), Tool::Forward => Some("Forward"), Tool::Archive => Some(self.label()),
-            Tool::Delete => Some("Delete"), Tool::Spam => Some("Spam"), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
+            Tool::Delete => Some("Delete"), Tool::Spam => Some(spam_as().unwrap_or("Spam")), Tool::Move => Some("Move"), Tool::Tag => Some("Tag"),
             Tool::Unread => Some("Unread"), Tool::Star => Some("Star"),
             Tool::Newer | Tool::Older | Tool::More => None,
         }
@@ -2455,6 +2467,18 @@ mod tests {
         assert_eq!(skeleton_pal(&dark, Some([0xff, 0xff, 0xff])), light);
         assert_eq!(skeleton_pal(&light, Some([0x22, 0x22, 0x22])), dark);
         assert_eq!(skeleton_pal(&dark, None), dark, "no held page: the app's");
+    }
+
+    /// In Junk the toolbar's Spam button is Not spam, as the list's menu there is.
+    #[test]
+    fn the_spam_button_says_not_spam_in_junk() {
+        use super::*;
+        set_spam_as(Some("Not spam"));
+        assert_eq!(Tool::Spam.label(), "Not spam");
+        assert_eq!(Tool::Spam.shown_label(true), Some("Not spam"));
+        set_spam_as(None);
+        assert_eq!(Tool::Spam.label(), "Report spam");
+        assert_eq!(Tool::Spam.shown_label(true), Some("Spam"));
     }
 
     /// A still is never stretched: a slot resized under a popup keeps the picture's own size.

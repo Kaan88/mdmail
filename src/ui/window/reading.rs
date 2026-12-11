@@ -1241,6 +1241,9 @@ impl Shell {
 
     pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool, expand: bool) -> bool {
         let folder = self.open.clone().unwrap_or_default();
+        // the `!` key names the folder's own action ("Report spam"); in Junk it means Not spam,
+        // as the context menu and the toolbar say there (`actions::group_actions` filters the rest)
+        let action = if action == "spam" && mail::acting_role(&folder, &ids) == "junk" { "notspam" } else { action };
         self.act_in(cx, ids, action, &folder, confirmed, expand)
     }
 
