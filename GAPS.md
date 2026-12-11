@@ -123,6 +123,14 @@ planned, or delete it:
   scrolled where it was, so the new message stays hidden above. When new mail arrives in a folder
   that is scrolled down (or on returning to it), scroll to the top, or at least show a
   "new mail" pill that jumps there.
+- **Window stops drawing after Send (Windows, seen on a pre-0.11 test build).** After sending, the
+  window froze on its last frame: the "Message sent. Undo 4 s" toast's countdown stopped, the
+  reader showed its grey skeleton bars, and Windows did not mark the window as not responding (so
+  the message loop ran; only drawing stopped). No hang or crash report was logged for it. Suspect
+  the reader's page hold or the layer frame hold (`win_layer.rs` `hold_layers`) not releasing
+  while the composer closes and the undo toast animates; the review fixes added a page-hold wake
+  (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
+  (`procdump -ma <pid>`) to see the UI thread.
 
 ## Archived and deferred
 
