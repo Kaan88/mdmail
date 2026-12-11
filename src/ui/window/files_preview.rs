@@ -3,6 +3,7 @@
 use super::*;
 use crate::files_view::{self as model, Kind, Shown};
 use crate::ui::webview::{self, FileFailure, LinkAct, MailWeb, Place, WebEvent};
+use mdshared_md_core::model::SpanKind;
 use mdshared_md_render::{DocumentRenderer, Options as MdOptions, DARK, LIGHT};
 use mdshared_ui::gfx::Wrap;
 use mdshared_ui::theme::Palette;
@@ -124,17 +125,21 @@ impl FilePreview {
 
     fn image(&self) -> bool { matches!(self.shown, Some(Shown::Image(_))) }
 
-    /// The link under the point in a rendered Markdown page, as its URL: the point mapped into
-    /// the page's coordinates (the column, plus the scroll) and hit-tested in the renderer's
+    /// The link under the point in a rendered Markdown page: its URL and the text it shows
+    /// (the app asks about a link whose text names another address). The point mapped into the
+    /// page's coordinates (the column, plus the scroll) and hit-tested in the renderer's
     /// layout. None on a cut file (the plain text view) or outside the page.
-    fn md_link_at(&mut self, x: f32, y: f32) -> Option<String> {
+    fn md_link_at(&mut self, x: f32, y: f32) -> Option<(String, String)> {
         if !matches!(&self.shown, Some(Shown::Markdown(_, false))) { return None; }
         let md = self.md.as_mut()?;
         let (col, scale) = (md.col, md.scale);
         if !col.contains(x, y) { return None; }
         let options = md.options();
         let hit = md.renderer.hit_test(&md.doc, &options, (x - col.x) * scale, (y - col.y) * scale + self.scroll * scale)?;
-        hit.link.map(|link| md.doc.str(md.doc.links[link as usize].dest).to_string())
+        let link = hit.link?;
+        let url = md.doc.str(md.doc.links[link as usize].dest).to_string();
+        let text = md_link_text(&md.doc, hit.block, link);
+        Some((url, text))
     }
 
     /// The rendered Markdown page still has estimates to measure between frames.
@@ -356,7 +361,8 @@ impl FilePreview {
         *scroll_limit = (total - view_h).max(0.0);
         *scroll = top / scale;
         let clip = p.clip(col);
-        p.image(rgba, bitmap_w, bitmap_h, col, 0.0, 1.0);
+        // the page's own pixel count back to logical px, on a device-pixel origin: one to one
+        p.image(rgba, bitmap_w, bitmap_h, page_rect(col, bitmap_w, bitmap_h, scale), 0.0, 1.0);
         p.restore(clip);
         Some(kit::scroll::Extent::vertical(Rect::new(inset.x, inset.y, inset.w, view_h), total, *scroll))
     }
@@ -366,6 +372,29 @@ impl FilePreview {
         kit::button(p, pal, kit::key(("file-preview", id)), r, (!icon.is_empty()).then_some(icon), if icon.is_empty() { label } else { "" }, kit::Role::Subtle, ix);
         self.hits.push((id, r));
     }
+}
+
+/// Where a page bitmap of `bitmap_w` × `bitmap_h` device px draws one to one: the column's
+/// origin snapped to a device pixel, sized from the bitmap's own pixel count. The painter
+/// rounds a rectangle's edges to device px separately, so drawing into the column's own
+/// rectangle would resample the page a pixel larger or smaller at a fractional scale.
+fn page_rect(col: Rect, bitmap_w: u32, bitmap_h: u32, scale: f32) -> Rect {
+    Rect::new(
+        (col.x * scale).round() / scale,
+        (col.y * scale).round() / scale,
+        bitmap_w as f32 / scale,
+        bitmap_h as f32 / scale,
+    )
+}
+
+/// The drawn text of link `link` in `block`: its span in the block's spans (a link's URL is
+/// not part of `Document::text`, its text is). Empty when there is none (a link of an image).
+fn md_link_text(doc: &mdshared_md_core::Document, block: u32, link: u32) -> String {
+    doc.blocks.get(block as usize).and_then(|block| {
+        doc.spans[block.spans.usize()].iter()
+            .find(|span| span.kind == SpanKind::Link(link))
+            .map(|span| doc.text[span.start as usize..span.end as usize].to_string())
+    }).unwrap_or_default()
 }
 
 /// How long one frame measures the rendered page's remaining estimates (`refine`); the rest
@@ -641,6 +670,44 @@ mod tests {
         swizzled(&mut rgba, &mut drawn, frame);
         rgba
     }
+
+    /// The page's draw rectangle puts every bitmap pixel on one device pixel at any scale,
+    /// starting on the column's own first device pixel (the painter rounds a rectangle's
+    /// edges separately, so the column's own rectangle would resample the page).
+    #[test]
+    fn a_page_draws_one_to_one_at_a_fractional_scale() {
+        let col = Rect::new(20.3, 12.7, 300.0, 200.0);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            // the renderer's bitmap size: the width rounded, the rows ceiling (raster_size)
+            let bitmap_w = (col.w * scale).round() as u32;
+            let bitmap_h = (col.h * scale).ceil() as u32;
+            let r = page_rect(col, bitmap_w, bitmap_h, scale);
+            // every edge lands on a device pixel
+            let edge = |v: f32| (v * scale).round() as i64;
+            assert_eq!(edge(r.x), edge(col.x), "left, scale {scale}");
+            assert_eq!(edge(r.y), edge(col.y), "top, scale {scale}");
+            // and the rectangle measures the bitmap exactly
+            assert_eq!(edge(r.x + r.w) - edge(r.x), bitmap_w as i64, "width, scale {scale}");
+            assert_eq!(edge(r.y + r.h) - edge(r.y), bitmap_h as i64, "height, scale {scale}");
+            // within a device pixel of the column's own corners
+            assert!((edge(r.x + r.w) - edge(col.x + col.w)).abs() <= 1, "right, scale {scale}");
+            assert!((edge(r.y + r.h) - edge(col.y + col.h)).abs() <= 1, "bottom, scale {scale}");
+        }
+    }
+
+    /// A link's drawn text is what the document shows, not where it goes: the click's warning
+    /// compares the two.
+    #[test]
+    fn a_markdown_link_reports_the_text_it_shows() {
+        let doc = mdshared_md_core::parse("See [https://bank.com](https://evil.example) here.\n");
+        assert_eq!(doc.links.len(), 1);
+        assert!(!doc.text.contains("evil.example"), "the destination is not drawn text");
+        let block = doc.blocks.iter()
+            .position(|b| doc.spans[b.spans.usize()].iter().any(|span| span.kind == SpanKind::Link(0)))
+            .expect("the link's block") as u32;
+        assert_eq!(md_link_text(&doc, block, 0), "https://bank.com");
+        assert_eq!(md_link_text(&doc, u32::MAX, 0), "", "a block the doc does not have");
+    }
 }
 
 impl Shell {
@@ -794,7 +861,7 @@ impl Shell {
             // a document's link, or one clicked in a PDF (the engine hands it over instead of
             // loading it in the preview)
             WebEvent::Link(url) if self.files.preview.as_ref().is_some_and(|p| matches!(p.shown, Some(Shown::Doc { .. } | Shown::Pdf(_)))) => {
-                self.files_preview_link(cx, &url);
+                self.files_preview_link(cx, &url, "");
             }
             WebEvent::Preview(seq, result) => {
                 let Some(preview) = self.files.preview.as_mut() else { return; };
@@ -828,17 +895,19 @@ impl Shell {
     }
 
     /// Opens a link clicked in the preview's page (a document or a PDF) or in its rendered
-    /// Markdown: the app's own safe handling (`link_action` — mailto becomes compose, the rest
-    /// through `follow_link_with`). One click that reaches the app from two hooks opens once
-    /// (`repeated_link`).
-    fn files_preview_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str) {
+    /// Markdown: the app's own safe handling. A rendered page's click brings the text the link
+    /// shows, so `link_warning` can catch one that names another address; a document page's
+    /// links were already checked by the engine with their text before they arrive here (an
+    /// unchecked one comes as `RiskyLink`, not `Link`), so their text is not at hand. One
+    /// click that reaches the app from two hooks opens once (`repeated_link`).
+    fn files_preview_link(&mut self, cx: &mut Cx<'_, Msg>, url: &str, text: &str) {
         if let Some(p) = self.files.preview.as_mut() {
             if repeated_link(&mut p.last_link, url, std::time::Instant::now()) { return; }
         }
         match webview::link_action(url, false) {
             LinkAct::Browser(u) if crate::automation::enabled() => self.status = format!("Automation: browser open requested for {u}").into(),
             LinkAct::Compose(_) => { self.files_close_preview(cx); self.follow_link_with(cx, url, false); }
-            _ => self.follow_link_with(cx, url, false),
+            _ => self.follow_checked_link(cx, url, text, false),
         }
     }
 
@@ -1219,7 +1288,7 @@ impl Shell {
             _ => return false,
         };
         if let Some(action) = action { self.files_preview_control(cx, action); }
-        if let Some(url) = link { self.files_preview_link(cx, &url); }
+        if let Some((url, text)) = link { self.files_preview_link(cx, &url, &text); }
         cx.request_redraw_all();
         true
     }
