@@ -7,10 +7,14 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
-- Opening a message is quicker and cleaner: the message before no longer shows through while the next one fades in, the loading bars only appear when a message takes longer than a moment, and the messages next to the open one (and the one under the pointer) are fetched ahead, so moving through the list shows each at once.
+## 0.11.0 — 2026-12-11
 
+Windows draws messages inside the window, messages open quicker and cleanly, and fixes from an outside audit: web stylesheets, PDF links, dark logos, tooltips and more.
+
+- Opening a message is quicker and cleaner: the message before no longer shows through and the next one appears in one cut, the loading bars only appear when a message takes longer than a moment, and the messages next to the open one (and the one under the pointer) are fetched ahead, so moving through the list shows each at once.
 - Windows: HTML messages, conversation pages and file previews are now drawn inside the window instead of in a separate child window. Menus, tooltips, dialogs and notifications appear over the live message, which keeps running underneath, with no frozen picture or flicker when they open or close. While a screen reader is running, messages use the previous view so their text stays reachable.
-- Windows: resizing the window keeps an HTML message in step with it (no strip of background at its edge while it grows), and a message's own mouse pointers now show.
+- Windows: resizing the window keeps an HTML message in step with it (mostly without a strip of background at its edge while it grows), and a message's own mouse pointers now show.
+- A light message that draws its own white boxes now gets a white page, instead of white boxes on the reader's cream.
 - A message whose styling comes from a web stylesheet now shows the remote content banner, so you can load it.
 - Links in a PDF preview now open (in your browser, or a new message for an email address).
 - A message with a transparent background now sits on the reader's colour instead of a white page.
