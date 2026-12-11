@@ -76,6 +76,16 @@ planned, or delete it:
   calendar and the pane flicker several times while it works. Tasks can't be marked complete
   from the task items themselves, only in the pane. Bulwark uses a pane for both calendar and
   tasks; the owner wants both as a window, resizable or resized properly.
+- **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
+  Spam; there it must be Not spam (`notspam`, which mail.rs already supports).
+- **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients
+  and routing (from, to, sent, received), identifiers (Message-ID, thread id), message properties
+  (subject, size, type), authentication (SPF, DKIM, DMARC, reverse DNS, each pass/fail with its
+  domain) and a spam analysis block (verdict, score, level, header). mdmail's reader has only the
+  sender-check warning's Details (`reader.rs:558`).
+- **Spam score not shown.** `src/spam.rs` reads the spam headers and gives a verdict but the reader
+  doesn't show it. Integrate it into the details (Bulwark: chip "Spam Score 1.3 · ham", and the
+  Spam analysis block), and show whether Stalwart's AI (LLM) spam analysis reviewed the message.
 
 ## Archived and deferred
 
