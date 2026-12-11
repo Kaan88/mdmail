@@ -85,6 +85,12 @@ pub struct MessageList {
     /// The motion code is running a slide (`set_sliding`): a rebuild meanwhile counts as at the
     /// top, so a second arrival slides too instead of hiding above the view.
     sliding: bool,
+    /// The list came back to (`came_back`, a folder's cached page shown with its refresh behind
+    /// it): the refresh's rebuild keeps it at its top, so mail that arrived while it was hidden
+    /// shows from the top instead of carrying the view down to the rows it landed on. A
+    /// landing (`replace`), a scroll of the user or the refresh being decided
+    /// (`end_came_back`) takes it back off.
+    keep_top: bool,
     /// The scrollbar: its thumb drags, its track pages (`kit::scroll`).
     pub bar: super::kit::scroll::Scroll,
 }
@@ -114,12 +120,23 @@ impl MessageList {
             avatar: 32.0,
             slide: None,
             sliding: false,
+            keep_top: false,
             bar: super::kit::scroll::Scroll::new(BAR_TIMER),
         }
     }
 
     /// The motion code started (true) or ended (false) a slide.
     pub fn set_sliding(&mut self, on: bool) { self.sliding = on; }
+
+    /// The list came back to (another folder or page was open, and its cached page landed with
+    /// the refreshed one behind it): the refresh's rebuild keeps it at its top (`rebuild`), so
+    /// mail that arrived while it was hidden shows from the top. A landing (`replace`), a
+    /// scroll of the user or the refresh being decided (`end_came_back`) takes it off.
+    pub fn came_back(&mut self) { self.keep_top = true; }
+
+    /// The refresh behind the cached page is decided (applied, rejected or failed): the return
+    /// is over and later arrivals slide as always.
+    pub fn end_came_back(&mut self) { self.keep_top = false; }
 
     /// The avatar's side in a Regular or Compact row (the metrics').
     pub fn set_avatar(&mut self, side: f32) { self.avatar = side; }
@@ -253,18 +270,25 @@ impl MessageList {
         self.ctx = None;
         self.slide = None;
         self.sliding = false;
+        self.keep_top = false;
         self.sections.scroll = 0.0;
         self.layout(rows);
     }
 
     /// The same list, rebuilt (a page appended, a reload, a mark): the row at the top and the
-    /// selection stay on their messages.
+    /// selection stay on their messages — a list that came back (`came_back`) stays at its top
+    /// until its return ends (`end_came_back`).
     pub fn rebuild(&mut self, rows: Vec<Mail>) {
+        // a list that came back keeps no place: its rows landed at the top of it (it ends with
+        // the refresh behind the cached page, a landing or a scroll, not with this rebuild)
+        let back = self.keep_top;
         // the place: the first row at or below the top of the view, and its distance from it
-        let place = self.top_row().map(|r| {
-            let e = self.entry_of_row[r];
-            (self.rows[r].list_key(), self.sections.clamp_scroll(self.sections.scroll) - self.sections.top(e))
-        });
+        let place = if back { None } else {
+            self.top_row().map(|r| {
+                let e = self.entry_of_row[r];
+                (self.rows[r].list_key(), self.sections.clamp_scroll(self.sections.scroll) - self.sections.top(e))
+            })
+        };
         // at the top, or on the way there (a slide pending or running): new mail slides in
         let at_top = self.sections.clamp_scroll(self.sections.scroll) <= 0.0 || self.slide.is_some() || self.sliding;
         let old_ids: Vec<String> = self.rows.iter().map(Mail::list_key).collect();
@@ -285,6 +309,7 @@ impl MessageList {
                 if at_top && self.sections.scroll > 0.0 && fresh { self.slide = Some(self.sections.scroll); }
             }
         }
+        if back { self.sections.scroll = 0.0; }
     }
 
     /// A page was added after the rows there are: `add` appends it to the rows (taken, not
@@ -343,12 +368,18 @@ impl MessageList {
     pub fn scroll_by(&mut self, dy: f32) -> bool {
         self.slide = None;
         self.sliding = false;
+        self.keep_top = false;
         let before = self.scroll();
         self.sections.scroll = self.sections.clamp_scroll(before - f64::from(dy));
         self.scroll() != before
     }
 
-    pub fn set_scroll(&mut self, to: f64) { self.sections.scroll = self.sections.clamp_scroll(to); }
+    /// The scroll goes to `to` (a bar, a key, the slide's end): a scroll of the user takes a
+    /// return (`came_back`) off.
+    pub fn set_scroll(&mut self, to: f64) {
+        self.keep_top = false;
+        self.sections.scroll = self.sections.clamp_scroll(to);
+    }
 
     fn row_of_entry(&self, e: usize) -> Option<usize> {
         match self.sections.entry(e)? {
@@ -417,8 +448,10 @@ impl MessageList {
         !self.rows.is_empty() && last.is_some_and(|l| l + MORE_AHEAD >= self.rows.len())
     }
 
-    /// Scrolls so row `r` shows whole (under its sticky heading).
+    /// Scrolls so row `r` shows whole (under its sticky heading). A deliberate scroll: a return
+    /// (`came_back`) is over.
     pub fn reveal(&mut self, r: usize) {
+        self.keep_top = false;
         if let Some(&e) = self.entry_of_row.get(r) { self.sections.scroll = self.sections.reveal(e); }
     }
 
@@ -1315,6 +1348,53 @@ mod tests {
         l.rebuild(fresh);
         l.scroll_by(-10.0);
         assert_eq!(l.take_slide(), None);
+    }
+
+    #[test]
+    fn a_list_that_came_back_stays_at_its_top_until_its_refresh_is_decided() {
+        // the rows the refresh brings: new ones above the ones the list landed on
+        let fresh = |base: &[Mail]| {
+            let mut v: Vec<Mail> = (0..2).map(|k| Mail { id: format!("new{}-{k}", base.len()), header: if k == 0 { "Today".into() } else { String::new() }, sender: "Ada".into(), ..Default::default() }).collect();
+            let mut b = base.to_vec();
+            b[0].header.clear();
+            v.extend(b);
+            v
+        };
+        // the list came back (another folder or page was open) and its refresh brought rows in
+        // above the ones it landed on: the view stays at the top, no slide
+        let mut l = list(&[("Today", 10)], 400.0);
+        l.came_back();
+        l.rebuild(fresh(&l.rows));
+        assert_eq!(l.scroll(), 0.0, "the refreshed rows did not carry the view down");
+        assert_eq!(l.take_slide(), None);
+        // another rebuild meanwhile (a sync landing elsewhere) does not end the return either
+        l.rebuild(fresh(&l.rows));
+        assert_eq!(l.scroll(), 0.0);
+        assert_eq!(l.take_slide(), None);
+        // the refresh decided (applied, rejected or failed): the return ends, arrivals slide
+        l.end_came_back();
+        l.rebuild(fresh(&l.rows));
+        assert_eq!(l.take_slide(), Some(160.0));
+        // a scroll of the user ends the return too: the place is kept as always
+        let mut plain = list(&[("Today", 10)], 400.0);
+        let mut back = list(&[("Today", 10)], 400.0);
+        back.came_back();
+        plain.scroll_by(-10.0);
+        back.scroll_by(-10.0);
+        plain.rebuild(fresh(&plain.rows));
+        back.rebuild(fresh(&back.rows));
+        assert_eq!(back.scroll(), plain.scroll(), "a scrolled list keeps the place with and without the return");
+        assert_eq!(back.take_slide(), plain.take_slide());
+        // so does a landing: a fresh list is not a return
+        let mut plain = list(&[("Today", 10)], 400.0);
+        let mut back = list(&[("Today", 10)], 400.0);
+        back.came_back();
+        plain.replace(rows(&[("Today", 10)]));
+        back.replace(rows(&[("Today", 10)]));
+        plain.rebuild(fresh(&plain.rows));
+        back.rebuild(fresh(&back.rows));
+        assert_eq!(back.scroll(), plain.scroll(), "a landing ends the return");
+        assert_eq!(back.take_slide(), plain.take_slide());
     }
 
     #[test]
