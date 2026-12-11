@@ -129,6 +129,42 @@ planned, or delete it:
   while the composer closes and the undo toast animates; the review fixes added a page-hold wake
   (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
   (`procdump -ma <pid>`) to see the UI thread.
+- **Search results act with the open folder's role.** While searching, Delete, Archive's label and
+  the shared-account permission check use the open folder's role, not each message's own folder
+  (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a
+  permanent delete. #27 fixed this for Spam/Not spam only (toolbar, `!`, selection bar, palette).
+
+## Later (review follow-ups from the 0.12 todo PRs, 2026-12-11)
+
+Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
+
+- **Copy to (#26):** none left.
+- **Not spam (#27):** none left beyond the search-role todo above.
+- **AI with long mail (#28):** none left.
+- **Task menu (#29):** right-clicking the circle (TaskBox) opens the menu without the Due date
+  arrow; the write permission is captured when the menu opens.
+- **New mail scroll (#30):** `contacts_view.rs` compose and other direct `view = RailItem::Mail`
+  paths skip `mail_page_returned`; returning to Mail during a pending push or sync is untested.
+- **Reply spacing (#31):** the draft round-trip test now ignores every empty paragraph, not only
+  the added one; the plain-text composer loses its "Write your message" placeholder on a reply; a
+  reply sent without typing starts with two blank lines; a reply reopened from Drafts loses the gap.
+- **AI chat across pages (#32):** after a sync reset hides the assistant, focus can stay on the
+  closed panel; one test only checks anything when no assistant is set up; the "Return to Mail"
+  refusal text reads oddly when already in Mail.
+- **Reader header (#33):** the draw-side `to_w` in `draw_sender_header` lacks `.max(1.0)`; the
+  sender shows a hand cursor while the message loads but a click does nothing; in a conversation
+  the expanded To/Cc text runs to the card border (ignores the 15 px inner pad).
+- **Markdown in Files (#34):** dead `#anchor` and relative links still show a hand cursor; a link
+  opens on release even if the press started elsewhere; absolute local image paths are read from
+  disk; the page is parsed and first laid out on the UI thread (one very large block can stall
+  briefly); the scroll position jumps when the width changes; syntect grows the binary.
+- **Show details (#35):** the spam banner still reads every spam header in the message, so a
+  planted header can raise it; conversation cards no longer show a spam chip; a server whose SMTP
+  hostname has a different registered domain from the JMAP URL gets no chip; demo mode loses its
+  chip (demo headers have no Received); in a conversation a click on the open card's details text
+  collapses the card, and detail values (Message-ID) can't be selected or copied; "Reported by"
+  can name the wrong header; a bare SPF result is labelled "SPF (HELO)"; Bcc-only mail has no way
+  to open the details.
 
 ## Archived and deferred
 
