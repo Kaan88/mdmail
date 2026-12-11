@@ -81,10 +81,19 @@ pub fn analyze(h: &[Value]) -> Option<Spam> {
     let br = get(h, "X-Spamd-Result").and_then(bracket);
     // the score, and the header it was read from, in the order they are tried
     let scored: Option<(f64, &'static str)> = status.and_then(|s| num_after(s, "score=")).map(|n| (n, "X-Spam-Status"))
-        .or_else(|| get(h, "X-Spam-Score").and_then(number).map(|n| (n, "X-Spam-Score")))
+        .or_else(|| get(h, "X-Spam-Score").and_then(|v| number(v).or_else(|| num_after(v, "score="))).map(|n| (n, "X-Spam-Score")))
         .or_else(|| get(h, "X-Rspamd-Score").and_then(number).map(|n| (n, "X-Rspamd-Score")))
         .or(br.map(|b| (b.0, "X-Spamd-Result")));
     let score = scored.map(|s| s.0);
+    // a stated verdict: X-Spam-Score's leading spam/ham word ("spam, score=7.1"), a bare Yes/No in
+    // X-Spam-Status (current Stalwart writes no score there); the first header that states one decides
+    let word = |v: Option<&str>| v.and_then(|v| {
+        let w: String = v.trim_start().chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_lowercase();
+        match w.as_str() { "spam" | "yes" => Some(true), "ham" | "no" => Some(false), _ => None }
+    });
+    let declared: Option<(bool, &'static str)> = word(get(h, "X-Spam-Score")).map(|b| (b, "X-Spam-Score"))
+        .or_else(|| word(status).map(|b| (b, "X-Spam-Status")));
+    let declared_spam = declared.is_some_and(|d| d.0);
     let required = status.and_then(|s| num_after(s, "required=")).or(br.map(|b| b.1));
     let flag = get(h, "X-Spam-Flag").is_some_and(|f| f.eq_ignore_ascii_case("yes") || f.eq_ignore_ascii_case("true"));
     let action_header = if get(h, "X-Rspamd-Action").is_some() { "X-Rspamd-Action" } else { "X-Spam-Action" };
@@ -100,11 +109,12 @@ pub fn analyze(h: &[Value]) -> Option<Spam> {
         ["LEGITIMATE", "SPAM", "SUSPICIOUS"].into_iter().find(|k| up.starts_with(k)).map(|k| (k, v))
     });
     // ... or an LLM symbol in an X-Spamd-Result
-    let llm_evidence = llm.map(|l| l.1).or_else(|| get(h, "X-Spamd-Result").and_then(llm_symbol));
-    if score.is_none() && !flag && action.is_none() && llm.is_none() {
+    let llm_evidence = llm.map(|l| l.1).or_else(|| get(h, "X-Spamd-Result").and_then(llm_symbol))
+        .or_else(|| get(h, "X-Spam-Result").and_then(llm_symbol));
+    if score.is_none() && !flag && action.is_none() && llm.is_none() && declared.is_none() {
         return None;
     }
-    let mut verdict = if flag || action_spam {
+    let mut verdict = if flag || action_spam || declared_spam {
         "spam"
     } else {
         match (score, required) {
@@ -123,7 +133,9 @@ pub fn analyze(h: &[Value]) -> Option<Spam> {
     // the header the verdict came from: the flag or the action when one made it spam, else the score's
     let header = if flag { "X-Spam-Flag" }
         else if action_spam { action_header }
+        else if declared_spam { declared.map_or("X-Spam-Status", |d| d.1) }
         else if let Some((_, name)) = scored { name }
+        else if let Some((_, name)) = declared { name }
         else if action.is_some() { action_header }
         else { "X-Spam-LLM" };
     let mut parts = vec![];
@@ -227,5 +239,29 @@ mod tests {
         assert_eq!(analyze(&one("X-Spam-Action", "add header")).unwrap().header, "X-Spam-Action");
         let s = analyze(&[json!({"name": "X-Spam-Score", "value": "1"}), json!({"name": "X-Spam-Flag", "value": "YES"})]).unwrap();
         assert_eq!(s.header, "X-Spam-Flag");
+    }
+
+    #[test]
+    fn current_stalwart_formats_are_read() {
+        let hd = |v: &[(&str, &str)]| v.iter().map(|(n, x)| json!({"name": n, "value": x})).collect::<Vec<_>>();
+        // ingest writes a bare verdict, the score and symbols come in their own headers
+        let s = analyze(&hd(&[("X-Spam-Status", "No"), ("X-Spam-Score", "ham, score=1.23"), ("X-Spam-Result", "TAG (1.00), OTHER_TAG (-0.50)")])).unwrap();
+        assert_eq!((s.verdict, s.score, s.header), ("clean", Some(1.23), "X-Spam-Score"));
+        assert_eq!(chip(&hd(&[("X-Spam-Score", "ham, score=1.23")])), Some(("Clean · 1.23".into(), "clean")));
+        let s = analyze(&hd(&[("X-Spam-Score", "spam, score=7.1, avg_confidence=0.9")])).unwrap();
+        assert_eq!((s.verdict, s.score), ("spam", Some(7.1)));
+        // a bare Yes is spam, "No, reason=..." is clean and carries no score
+        let s = analyze(&status("Yes")).unwrap();
+        assert_eq!((s.verdict, s.score, s.header), ("spam", None, "X-Spam-Status"));
+        let s = analyze(&status("No, reason=trusted sender")).unwrap();
+        assert_eq!((s.verdict, s.score), ("clean", None));
+        // the LLM symbol in X-Spam-Result
+        let s = analyze(&hd(&[("X-Spam-Score", "ham, score=1"), ("X-Spam-Result", "TAG (1.00), LLM_HAM (-0.50)")])).unwrap();
+        assert_eq!(s.llm.as_deref(), Some("LLM_HAM"));
+        // first match wins: a later score header does not override the first
+        let s = analyze(&hd(&[("X-Spam-Score", "ham, score=1"), ("X-Spam-Score", "spam, score=9")])).unwrap();
+        assert_eq!((s.verdict, s.score), ("clean", Some(1.0)));
+        // the older forms still read
+        assert_eq!(analyze(&status("Yes, score=7.5 required=5.0")).unwrap().score, Some(7.5));
     }
 }
