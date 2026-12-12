@@ -8,6 +8,65 @@ confirmed in the code. Read `CLAUDE.md` first.
 The audit's missing-feature tables (Bulwark, Stalwart) are **not** part of this work. The owner
 picks from them later.
 
+## Status (2026-12-12, end of the cloud session)
+
+All six groups are done as draft PRs. Nothing is merged or tagged, and `main` is untouched.
+
+| Group | Branch | PR |
+|---|---|---|
+| 1 | `fix/trusted-senders-book` | #47 |
+| 2 | `fix/settings-sync-values` | #48 |
+| 3 | `fix/device-only-sections` | #49 |
+| 4 | `fix/security-page-rows` | #50 |
+| 5 | `fix/unsaved-guard` | #51 |
+| 6 | `fix/settings-search` | #52 |
+
+Each branch passed `cargo check --locked --all-targets` and the whole `cargo test --locked` suite
+here before its last push. CI covers Windows and macOS.
+
+**Review.** Each PR had an independent review (Fable) of its diff against this file, then fixes
+and a re-review, repeated until no high or medium finding was left in the PR's own change. Each PR
+description has a "Review follow-up" section with what changed and what was left. Changes after
+review, in short:
+- #47: sign-in and account switch force the address book read; the open message's images are
+  decided again when the book loads; turning the switch off while signed out says nothing was copied.
+- #48: `allMailFolderIds` now also syncs through Inbox sync, per account; unsent reply-only and
+  All mail edits carry into Files sync; `tintListRowsByAccount` accepts Bulwark's true/false.
+- #49: a one-time upgrade turns Mail and Calendar "This device only" on where Preferences was on
+  (marker `deviceSync.switchesByPage`), so nothing that was kept local starts syncing;
+  `allMailFolderIds` stays under the Mail switch.
+- #50: the two-step secret and setup link show under their labels again.
+- #51: a refused forwarding change keeps the typed address counted; the template Save flag can't
+  stick; untouched templates with a comma in a name aren't flagged.
+- #52: `switch account` turned out to be dead and is removed (it was rejected at first); a typed
+  "spam" shows only Message list's spam rows.
+
+**For the owner to decide.**
+- #48 and #49 both add tests at the end of `src/device_sync/local.rs`. Whichever merges second
+  needs that block resolved by keeping both.
+- #48: "Use defaults" for All mail folders doesn't travel through Inbox sync, and another device's
+  next push brings the old selection back, as with the other per-account lists. It is pinned in a
+  test. Fixing it needs an explicit reset marker on the wire; an attempt with an empty map was
+  backed out because it could wipe another device's selection.
+- #48: `enableCrossAllView` and `tintListRowsByAccount` newly sync, so the first device to push
+  after the upgrade sets them for the others once.
+- #49: `deviceSync.only.mcp` is untouched, as asked.
+- #51: re-reading the Out of office page still replaces a typed, unsaved forwarding address with
+  the stored one. That behaviour is pinned on purpose by
+  `a_typed_forward_address_gives_way_to_the_stored_one` (from `2983025d`), so it was left.
+
+**Low findings left** (not fixed, listed for later):
+- #47: under the Block policy, "Always from this sender" can be re-blocked if the book read lands
+  first; a failed read of the previous account can show its warning in the new session; nothing
+  refreshes the book on a contacts push.
+- #48: a Bulwark `true` for "Tell accounts apart" shows as "Coloured dot" in the select (the list
+  draws it as tint); a selection still under a legacy alias key isn't seen by Inbox sync until
+  `migrate_all_folders` runs.
+- #49: no invariant test that every key that changed switch is covered by the upgrade.
+- #51: after a refused forwarding change, typing the stored address back hides the unsent Keep in
+  inbox toggle from the guard.
+- #52: other page aliases ("admin", "retention") still open their whole page.
+
 ## Setup
 
 - Repo: `https://github.com/Kaan88/mdmail` (public). The toolkit `markdown-shared-rs` is a public
