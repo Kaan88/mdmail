@@ -1313,7 +1313,8 @@ mod tests {
         assert!(window.contains("Msg::Quit => self.quit(cx)"));
         let composing = include_str!("composing.rs");
         let quit = composing.split("pub(super) fn quit(&mut self").nth(1).unwrap().split("fn quit_for_update").next().unwrap();
-        assert!(!quit.contains("settings_may_leave") && quit.contains("drop_settings_drafts"), "{quit}");
+        let prepare = composing.split("fn prepare_to_quit(").nth(1).unwrap().split("pub(super) fn quit(").next().unwrap();
+        assert!(quit.contains("self.prepare_to_quit(cx)") && !prepare.contains("settings_may_leave") && prepare.contains("drop_settings_drafts"), "{prepare}");
         assert!(composing.split("fn quit_for_update").nth(1).unwrap().split("fn quit_when_done").next().unwrap().contains("self.quit(cx)"));
         let settings = include_str!("settings_view.rs");
         assert!(settings.split("fn finish_update_install").nth(1).unwrap().split("fn refresh_update_settings").next().unwrap().contains("Ok(()) => self.quit(cx)"));

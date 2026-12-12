@@ -152,11 +152,8 @@ planned, or delete it:
   while the composer closes and the undo toast animates; the review fixes added a page-hold wake
   (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
   (`procdump -ma <pid>`) to see the UI thread.
-- **AI panel toggle needs two clicks after another page (owner, 2026-12-11, after 0.12.0).** The
-  panel staying open across pages (#32) is wanted, but coming back to Mail from another page, the
-  rail button that opens and closes the assistant drawer takes two clicks to close it: the
-  button's state and the panel's disagree after the return (`ai.open` vs the kept panel,
-  `assistant_panel.rs`, `Shell::after`).
+- Done in 0.13.0: **AI panel toggle needs two clicks after another page.** The rail and reader
+  drawer buttons use the panel's open state, so the first click closes it after returning to Mail.
 - **Spam score: copy Bulwark 1:1 (owner, 2026-12-11, after 0.12.0).** mdmail shows the chip
   ("Clean · -3.40") in the header next to "to me" on every message; the owner doesn't want it
   there all the time. Bulwark shows no chip in the collapsed header. Its Show details is a two-
@@ -186,7 +183,7 @@ planned, or delete it:
   - *Owner (2026-12-11):* no AI for either. The learned data is backed up by device sync like
     other settings: extend `compose-style.json` (already synced, `device_sync/local.rs`) and keep
     learned names beside `spellingDictionary` (already synced), not in a new unsynced file.
-- **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
+- Done in 0.13.0: **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
   `Winit Thread Event Target`, which `EventLoopProxy` posts to) is marked visible, so Hub's
@@ -197,10 +194,10 @@ planned, or delete it:
   `Msg::Quit` through the dead proxy, so nothing quits. The installer can't go on until the
   process is killed. A `WM_CLOSE` to the main window alone followed by the quit signal exits in
   0.5 s; one to the helper window, alone or with the main window, never exits (scratch test
-  `closetest.ps1`). **Fix:** swallow `WM_CLOSE` on the helper window (subclass it in the toolkit's
-  Windows host, so mdview, mdedit and the other toolkit apps under Hub are covered too; or in
-  `src/platform/win.rs` for mdmail alone). As a backstop, `start_quit_listener` could post to the
-  main window itself rather than through the proxy.
+  `closetest.ps1`). **Fix:** mdmail subclasses the helper to ignore `WM_CLOSE` and preserves the
+  visible style winit needs during native modal loops. The installer signal and draft-save
+  completions wake the main window directly, even when the proxy target is gone. A failed draft
+  save requires explicit confirmation before mdmail can discard unsaved changes and quit.
 - **Search results act with the open folder's role.** While searching, Delete, Archive's label and
   the shared-account permission check use the open folder's role, not each message's own folder
   (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a
@@ -220,9 +217,9 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 - **Reply spacing (#31):** the draft round-trip test now ignores every empty paragraph, not only
   the added one; the plain-text composer loses its "Write your message" placeholder on a reply; a
   reply sent without typing starts with two blank lines; a reply reopened from Drafts loses the gap.
-- **AI chat across pages (#32):** after a sync reset hides the assistant, focus can stay on the
-  closed panel; one test only checks anything when no assistant is set up; the "Return to Mail"
-  refusal text reads oddly when already in Mail.
+- Done in 0.13.0: **AI chat across pages (#32).** A settings sync that closes the assistant
+  releases its focus, the unconfigured reset test uses explicit settings, and the draft refusal
+  explains what to do when a composer is already open in Mail.
 - **Reader header (#33):** the draw-side `to_w` in `draw_sender_header` lacks `.max(1.0)`; the
   sender shows a hand cursor while the message loads but a click does nothing; in a conversation
   the expanded To/Cc text runs to the card border (ignores the 15 px inner pad).

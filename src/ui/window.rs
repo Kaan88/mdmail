@@ -2997,8 +2997,8 @@ impl Shell {
                 let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
-            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle(cx),
-            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle(cx),
+            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle_drawer(cx),
+            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle_drawer(cx),
             Target::AssistantDrawer => {},
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(cx),
@@ -3292,7 +3292,9 @@ impl Shell {
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name, k.mods),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
                 Some(Fid::Rail(it)) => match name {
-                    KeyName::Enter | KeyName::Space => self.activate(cx, Target::Rail(it)),
+                    KeyName::Enter | KeyName::Space if it != RailItem::Assistant || !k.repeat => {
+                        self.activate(cx, Target::Rail(it));
+                    }
                     KeyName::Down | KeyName::Up => {
                         let all = RailItem::all(self.admin_on(), self.assistant_rail_on());
                         let i = all.iter().position(|x| *x == it).unwrap_or(0);
@@ -5060,6 +5062,9 @@ impl App for Shell {
     }
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(windows)]
+        self.start_windows_post(cx);
+        #[cfg(not(windows))]
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
         crate::set_dark(self.dark());
@@ -5101,7 +5106,7 @@ impl App for Shell {
                     for key in keys {
                         if crate::retention::role_of_key(&key).is_none() { shell.settings_applied(cx, &key); }
                     }
-                    shell.refresh_assistant_rail();
+                    shell.refresh_assistant_rail(cx);
                     shell.cal_sync();
                     if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || page.tab_id() == crate::settings::page::AI) { page.load(); }
                     cx.request_redraw_all();
@@ -5119,6 +5124,12 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        #[cfg(windows)]
+        if matches!(event, Event::CloseRequested) && crate::platform::win::take_outbox_wake() {
+            // A worker message must still run when the window is hidden or input is blocked.
+            if let Some(message) = post::receive() { self.message(cx, message); }
+            return;
+        }
         if interrupts_assistant_link_check(&event) && self.ai_cancel_link_check() {
             cx.request_redraw_all();
         }
@@ -5512,7 +5523,7 @@ impl App for Shell {
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete))
                         | Target::RowControl(_, mlist::RowAction::Delete)) if clicks > 1 => { self.pressed = None; }
                     Some(t) => {
-                        // The Assistant toggle needs the panel's focus as it was before the click.
+                        // The Assistant toggle moves focus as part of opening or closing the panel.
                         if let Target::Rail(i) = t {
                             if i != RailItem::Assistant { self.focus.focus(Fid::Rail(i)); }
                         }

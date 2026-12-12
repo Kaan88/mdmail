@@ -40,11 +40,22 @@ impl Shell {
 }
 
 impl Shell {
-    /// From `App::start`: the notification handler, the installer's quit signal and the tray.
+    #[cfg(windows)]
+    pub(super) fn start_windows_post(&self, cx: &Cx<'_, Msg>) {
+        use crate::platform::win;
+        win::protect_winit_helper();
+        if let Some(wake) = hwnd_of(cx.window()).and_then(win::main_window_waker) {
+            post::attach_window(wake);
+        } else {
+            crate::restore::log("Windows quit: could not subclass the main window");
+            post::attach(cx.proxy());
+        }
+        win::start_quit_listener(|| post::post(Msg::Quit));
+    }
+
+    /// From `App::start`: the notification handler and the tray.
     pub(super) fn start_desktop(&mut self) {
         notify::set_handler(|a| { post::hop(move |sh, cx| sh.toast_activated(cx, a)); });
-        // the installer asks a running mdmail to quit, closed to the tray or not
-        crate::platform::start_quit_listener(|| { post::post(Msg::Quit); });
         self.desk.start(|| { post::hop(|sh, cx| sh.tray_events(cx)); });
     }
 
