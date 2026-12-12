@@ -1294,11 +1294,13 @@ impl Shell {
             return;
         }
         if !self.prepare_account_change(cx) { return; }
+        let task_writes = self.cal_task_receipts_for(&account.login.key);
         self.signing_out = true;
         self.status = format!("Removing {}…", account.name).as_info();
         self.other_reminders.remove(&account.login.key);
         std::thread::spawn(move || {
-            let result = app::remove_saved_login(&account.login);
+            let result = Self::wait_for_task_batches(task_writes, super::calendar_view::TASK_BATCH_WAIT)
+                .and_then(|_| app::remove_saved_login(&account.login));
             post::hop(move |sh, cx| {
                 sh.signing_out = false;
                 sh.status = match result {

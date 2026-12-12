@@ -2741,6 +2741,7 @@ impl Shell {
     /// Quits. A send still held for undo goes out on the server all the same: its greeting and
     /// sign-off count now.
     fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>) {
+        crate::writeq::global().begin_shutdown();
         self.cal_flush_task_ticks_now();
         self.cancel_transfer();
         if let Some(u) = self.undo.take() { learn_style(&u); }

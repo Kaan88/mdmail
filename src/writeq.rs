@@ -60,13 +60,21 @@ pub fn unreachable(e: &str) -> bool { connect_failed(e) || e == "The request tim
 
 /// Pending writes over every lane, for the quit drain.
 #[derive(Default)]
-struct Count { n: Mutex<usize>, cv: Condvar }
+struct Count { state: Mutex<WriteCount>, cv: Condvar }
+
+#[derive(Default)]
+struct WriteCount {
+    pending: usize,
+    shutting_down: bool,
+    failed_at_shutdown: usize,
+}
 
 impl Count {
-    fn add(&self) { *self.n.lock().unwrap_or_else(|e| e.into_inner()) += 1; }
-    fn sub(&self) {
-        let mut n = self.n.lock().unwrap_or_else(|e| e.into_inner());
-        *n = n.saturating_sub(1);
+    fn add(&self) { self.state.lock().unwrap_or_else(|e| e.into_inner()).pending += 1; }
+    fn sub(&self, failed: bool) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending = state.pending.saturating_sub(1);
+        if failed && state.shutting_down { state.failed_at_shutdown += 1; }
         self.cv.notify_all();
     }
 }
@@ -103,8 +111,9 @@ pub fn global() -> &'static Queues {
 }
 
 fn finish(done: Box<dyn FnOnce(Res) + Send>, res: Res, count: &Count) {
+    let failed = res.is_err();
     let _ = catch_unwind(AssertUnwindSafe(move || done(res)));
-    count.sub();
+    count.sub(failed);
 }
 
 fn work(rx: mpsc::Receiver<Write>, cancel: Arc<AtomicBool>, stop: Arc<AtomicBool>, count: Arc<Count>, queued: Arc<AtomicU64>) {
@@ -139,6 +148,11 @@ fn work(rx: mpsc::Receiver<Write>, cancel: Arc<AtomicBool>, stop: Arc<AtomicBool
 }
 
 impl Queues {
+    /// Count failures from the time the window starts submitting its final writes.
+    pub fn begin_shutdown(&self) {
+        self.count.state.lock().unwrap_or_else(|e| e.into_inner()).shutting_down = true;
+    }
+
     /// Queues `w` in `key`'s lane (made now if there is none). After quit it is not run: its
     /// `done` hears so at once (on this thread).
     pub fn push(&self, key: &str, w: Write) {
@@ -184,22 +198,23 @@ impl Queues {
     }
 
     /// Writes queued or running, over every lane.
-    pub fn pending(&self) -> usize { *self.count.n.lock().unwrap_or_else(|e| e.into_inner()) }
+    pub fn pending(&self) -> usize { self.count.state.lock().unwrap_or_else(|e| e.into_inner()).pending }
 
     /// Quit: no new write is taken; waits up to `limit` for the lanes to finish, then what still
-    /// waits is not sent. Returns how many writes did not finish (waiting, or still running when
-    /// the time ran out: those may or may not have reached the server).
+    /// waits is not sent. Returns writes that failed during shutdown or were still pending when
+    /// the time ran out.
     pub fn drain(&self, limit: Duration) -> usize {
         self.closed.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + limit;
-        let mut n = self.count.n.lock().unwrap_or_else(|e| e.into_inner());
-        while *n > 0 {
+        let mut state = self.count.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutting_down = true;
+        while state.pending > 0 {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { break; }
-            n = self.count.cv.wait_timeout(n, left).unwrap_or_else(|e| e.into_inner()).0;
+            state = self.count.cv.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
         }
-        let left = *n;
-        drop(n);
+        let left = state.pending + state.failed_at_shutdown;
+        drop(state);
         self.stop.store(true, Ordering::SeqCst);
         left
     }
@@ -208,8 +223,8 @@ impl Queues {
 /// After the quit drain: `n` changes did not reach the server. The window is gone, so a desktop
 /// notification says so (always, as the new-mail settings are about new mail, not this).
 pub fn tell_not_sent(n: usize) {
-    let body = if n == 1 { "1 mail change had not reached the server when mdmail quit; it may not have been made.".to_string() }
-        else { format!("{n} mail changes had not reached the server when mdmail quit; they may not have been made.") };
+    let body = if n == 1 { "1 server change failed or was still pending when mdmail quit.".to_string() }
+        else { format!("{n} server changes failed or were still pending when mdmail quit.") };
     crate::notify::show(crate::notify::Note { id: "action:not-sent".into(), group: "mail:failed".into(), title: "mdmail".into(), body,
         context: String::new(), actions: vec![], sound: false, tone: Default::default() });
 }
@@ -433,6 +448,27 @@ mod tests {
         let done = wait(&rx, 2);
         assert!(done[0].1.is_err());
         assert_eq!(done[1], ("w2".to_string(), Ok(())));
+    }
+
+    #[test]
+    fn rereview_7_failed_writes_submitted_as_the_window_exits_are_reported() {
+        let q = Queues::default();
+        let (done_tx, done_rx) = channel();
+        let (gate_tx, gate_rx) = channel();
+        let (started_tx, started_rx) = channel();
+        q.push("account", Write::new(move || {
+            started_tx.send(()).unwrap();
+            gate_rx.recv().unwrap();
+            Ok(())
+        }, noted(&done_tx, "first")));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        q.begin_shutdown();
+        q.push("account", Write::new(|| Err("The server refused the task.".into()), noted(&done_tx, "task")));
+        gate_tx.send(()).unwrap();
+        let done = wait(&done_rx, 2);
+        assert_eq!(done[0], ("first".into(), Ok(())));
+        assert!(done[1].1.is_err());
+        assert_eq!(q.drain(Duration::from_secs(2)), 1);
     }
 
     #[test]

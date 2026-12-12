@@ -709,7 +709,11 @@ pub fn create(c: &Client, acc: &str, ev: Value, send: bool) -> Result<String, St
 }
 
 /// Update an event (namespaced id) with a patch; calendarIds are written as server ids.
-pub fn update(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool) -> Result<(), String> {
+pub fn update(c: &Client, id: &str, patch: Map<String, Value>, send: bool) -> Result<(), String> {
+    update_event(c, id, patch, send, None)
+}
+
+fn update_event(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool, state: Option<&str>) -> Result<(), String> {
     let (acc, sid) = server_ref(c, id);
     if let Some(ci) = patch.get("calendarIds").cloned() { patch.insert("calendarIds".into(), calendar::server_calendar_ids(&ci)); }
     let link_paths: Vec<_> = patch.keys().filter_map(|k| k.strip_prefix(CALENDAR_PATH).map(|id| (k.clone(), id.replace("~1", "/").replace("~0", "~")))).collect();
@@ -719,7 +723,7 @@ pub fn update(c: &Client, id: &str, mut patch: Map<String, Value>, send: bool) -
         let value = patch.remove(&path).unwrap();
         patch.insert(calendar_membership_path(&raw), value);
     }
-    update_in_state(c, &acc, &sid, patch, send, None)
+    update_in_state(c, &acc, &sid, patch, send, state)
 }
 
 fn update_in_state(c: &Client, acc: &str, sid: &str, patch: Map<String, Value>, send: bool, state: Option<&str>) -> Result<(), String> {
@@ -801,8 +805,7 @@ pub fn read_event_with_state(c: &Client, id: &str) -> Result<(Option<Value>, Str
 
 /// A task progress patch made from the event snapshot at `state`.
 pub fn update_task_progress(c: &Client, id: &str, patch: Map<String, Value>, state: &str) -> Result<(), String> {
-    let (acc, sid) = server_ref(c, id);
-    update_in_state(c, &acc, &sid, patch, false, Some(state))
+    update_event(c, id, patch, false, Some(state))
 }
 
 fn read_split_original(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, String), String> {

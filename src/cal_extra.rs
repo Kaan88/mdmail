@@ -328,6 +328,8 @@ pub struct TaskTickTarget {
 }
 
 impl TaskTickTarget {
+    pub fn occurrence_id(&self, task: &str) -> String { task_occurrence_id(task, self.rid.as_deref()) }
+
     fn new(task: &Value, occurrence: Option<&TaskOcc>) -> Self {
         Self {
             rid: occurrence.map(|o| o.rid.clone()),
@@ -338,6 +340,10 @@ impl TaskTickTarget {
     }
 
     pub fn of(task: &Value) -> Self { Self::new(task, next_open_occurrence(task).as_ref()) }
+}
+
+pub fn task_occurrence_id(task: &str, rid: Option<&str>) -> String {
+    rid.map_or_else(|| task.to_owned(), |rid| format!("{task}|{rid}"))
 }
 
 const OVERRIDE_DROP: [&str; 6] = ["id", "uid", "@type", "calendarIds", "recurrenceRules", "recurrenceOverrides"];

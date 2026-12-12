@@ -312,6 +312,7 @@ pub struct Shell {
     page_ime: bool,
     /// A sign-out is running on its worker.
     signing_out: bool,
+    cal_task_receipts: HashMap<String, HashMap<u64, calendar_view::TaskBatchReceipt>>,
     /// Failed mail writes left the list and folders possibly wrong (`writeq::Stale`).
     writes_stale: crate::writeq::Stale,
     focus: Focus<Fid>,
@@ -572,6 +573,7 @@ impl Shell {
             ime: None,
             page_ime: false,
             signing_out: false,
+            cal_task_receipts: HashMap::new(),
             writes_stale: Default::default(),
             focus: Focus::new(),
             hover: None,
@@ -1405,13 +1407,12 @@ impl Shell {
                 if self.signing_out { return; }
                 let task_writes = self.cal_before_sign_out();
                 self.signing_out = true;
-                self.status = "Signing out\u{2026}".as_info();
+                if !self.cal_has_task_undo(&login.key) { self.status = "Signing out\u{2026}".as_info(); }
                 let (st, srv) = (self.shared.clone(), self.srv.clone());
                 std::thread::spawn(move || {
-                    if let Err(error) = Self::wait_for_task_batches(task_writes) {
+                    if let Err(error) = Self::wait_for_task_batches(task_writes, calendar_view::TASK_BATCH_WAIT) {
                         post::hop(move |sh, cx| {
-                            sh.signing_out = false;
-                            sh.status = format!("Could not save the pending tasks before signing out: {error}").as_error();
+                            sh.cal_account_task_failure(&login.key, format!("Could not save the pending tasks before signing out: {error}"));
                             cx.request_redraw_all();
                         });
                         return;
