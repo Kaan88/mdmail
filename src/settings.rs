@@ -644,6 +644,23 @@ pub const HOME: &[(&str, &str)] = &[
     ("retentionTrashDays", "message_list"), ("retentionJunkDays", "message_list"),
 ];
 
+/// The schema tab of the page that shows `key`: its home when Bulwark shows it on two pages, the
+/// page whose layout names it, or the schema tab that holds its row. For Files sync's "This
+/// device only" switches, which follow the pages.
+pub(crate) fn page_tab(key: &str) -> Option<String> {
+    if let Some((_, tab)) = HOME.iter().find(|(k, _)| *k == key) { return Some((*tab).into()); }
+    let named = |w: &str| !key.is_empty() && (key == w || (w.ends_with(':') && key.starts_with(w)));
+    for tab in ["appearance", "message_list", "reading", "composing", "calendar", "notifications"] {
+        if layout(tab).is_some_and(|groups| groups.iter().any(|(_, _, keys)| keys.iter().any(|w| named(w)))) {
+            return Some(tab.into());
+        }
+    }
+    let schema = schema();
+    schema["tabs"].as_array().into_iter().flatten()
+        .find(|tab| tab["rows"].as_array().into_iter().flatten().any(|row| row["key"] == key))
+        .and_then(|tab| tab["id"].as_str().map(String::from))
+}
+
 fn home_elsewhere(key: &str, tab: &str) -> bool { HOME.iter().any(|(k, h)| *k == key && *h != tab) }
 
 /// Bulwark's interface layout. It has no row and moves nothing here; a profile that chose its
