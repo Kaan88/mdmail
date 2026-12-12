@@ -3490,6 +3490,9 @@ impl Shell {
     /// arrows and pages scroll, Backspace goes back when the message took the list's place.
     fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
         if !self.reader_shown() { return; }
+        // Enter and Space activate the details link in `key`. Reader shortcuts move off the
+        // link so a conversation's keyboard target survives the next draw.
+        if self.focus.is_focused(Fid::ReaderDetails) { self.move_layout_focus(Fid::Reader); }
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
             if matches!(name, KeyName::Char('a' | 'A')) { cx.request_redraw_all(); }

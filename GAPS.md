@@ -210,6 +210,7 @@ planned, or delete it:
 
 ## Later (0.13.0 release review, 2026-12-12)
 
+- Reader Show details link has no accessibility-tree node (name, expanded state, activation); PR #45 review, deferred with the a11y stage.
 - **Quit Anyway skips learning (#43 review, Low):** a send still held for Undo is queued for
   learning, but Quit Anyway exits without `drain_learning` (by design since #42's third review), so
   that message may not be learned. Learned-phrase data only; mail is unaffected.

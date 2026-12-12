@@ -2564,16 +2564,28 @@ fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, i
                         p.icon(icon, 12.0, bounds.x + 12.0, r.y + m.text_small * 0.675, ink);
                     }
                 }
-                let clip = p.clip(r);
-                p.rich_text(&layout, r.x, r.y);
                 if active && g.focused && rd.detail_text.has_selection() {
                     draw_detail_selection(p, m, &pal, r, &value, &layout, rd.detail_text.selection(), hc);
+                } else {
+                    let clip = p.clip(r);
+                    paint_detail_text(p, r, &layout);
+                    p.restore(clip);
                 }
-                p.restore(clip);
                 rd.geo.detail_values.push(DetailValue { key, rect: screen, text: value.text, lines });
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DETAIL_TEXT_PAINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn paint_detail_text(p: &mut Painter, r: Rect, layout: &Layout<mdshared_ui::gfx::Brush>) {
+    #[cfg(test)]
+    DETAIL_TEXT_PAINTS.set(DETAIL_TEXT_PAINTS.get() + 1);
+    p.rich_text(layout, r.x, r.y);
 }
 
 fn draw_detail_selection(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, r: Rect,
@@ -2584,20 +2596,30 @@ fn draw_detail_selection(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme:
     let scale = p.scale;
     let (x, y) = ((r.x * scale).round() / scale, (r.y * scale).round() / scale);
     let pair = super::selection::highlight(pal, hc);
-    let selected = pair.map(|pair| value.shape(m.text_small, scale, r.w, Some(pair.text)));
+    let clip = p.clip(r);
+    let area = p.dev_rect(r);
+    let (left, top, right, bottom) = (clip.0.max(area.0), clip.1.max(area.1), clip.2.min(area.2), clip.3.min(area.3));
+    let mut visible = Vec::new();
     selection.geometry_with(layout, |b, _| {
         let rect = Rect::new(x + b.x0 as f32 / scale, y + b.y0 as f32 / scale,
             (b.x1 - b.x0) as f32 / scale, (b.y1 - b.y0) as f32 / scale);
-        let clip = p.clip(rect);
-        if let (Some(pair), Some(selected)) = (pair, selected.as_ref()) {
-            p.fill(rect, pair.fill);
-            p.rich_text(selected, r.x, r.y);
-        } else {
-            p.fill_a(rect, pal.selection, 0.35);
-            p.rich_text(layout, r.x, r.y);
+        let (x0, y0, x1, y1) = p.dev_rect(rect);
+        if x0.max(left) < x1.min(right) && y0.max(top) < y1.min(bottom) {
+            if pair.is_some() { visible.push(rect); }
+            else { p.fill_a(rect, pal.selection, 0.35); }
         }
-        p.restore(clip);
     });
+    paint_detail_text(p, r, layout);
+    if let Some(pair) = pair.filter(|_| !visible.is_empty()) {
+        let selected = value.shape(m.text_small, scale, r.w, Some(pair.text));
+        for rect in visible {
+            let span_clip = p.clip(rect);
+            p.fill(rect, pair.fill);
+            paint_detail_text(p, r, &selected);
+            p.restore(span_clip);
+        }
+    }
+    p.restore(clip);
 }
 
 /// The date's width and whether it drops to a line of its own under the sender (a narrow room),
@@ -3399,6 +3421,52 @@ mod tests {
             rd.selection_text().select_all();
             assert!(matches!(rd.selection_text().key(&KeyName::Char('c'), Mods { ctrl: true, ..Default::default() }), Some(seltext::Action::Copy(text)) if text == expected));
         }
+    }
+
+    #[test]
+    fn redrawing_a_selected_long_recipient_list_paints_only_the_visible_selection() {
+        use mdshared_ui::keys::Mods;
+        let to: Vec<_> = (0..80).map(|i| json!({"email": format!("person-{i}@example.test")})).collect();
+        let details = details_of(&json!({"to": to}));
+        let m = Metrics::default();
+        let normal = Colours::new(false);
+        let mut contrast = Colours::new(false);
+        contrast.pal = mdshared_ui::tokens::HIGH_CONTRAST_LIGHT;
+        let mut bmp = mdshared_text::Bitmap::new(360, 400);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let area = Rect::new(0.0, 0.0, 340.0, 0.0);
+        let (items, _) = layout_details(&p, &normal, &m, &details, area.w, false);
+        let viewport = items.iter().find_map(|item| match item {
+            DetailItem::Value { value, rect, layout, .. } if value.text.starts_with("person-0@") => {
+                let lines = richtext::lines(layout, &value.text, p.scale);
+                assert!(lines.len() > 20);
+                // Expose just the middle of one wrapped line, with selected lines above and below.
+                let line = &lines[8];
+                Some(Rect::new(rect.x, rect.y + line.y + line.height / 3.0, rect.w, line.height / 3.0))
+            }
+            _ => None,
+        }).unwrap();
+        let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
+        let g = CardGeo { w: area.w, pad: 0.0, bx: 0.0, bw: area.w, view: viewport, focused: true, senders: &senders };
+        let mut rd = Reader::new();
+        rd.geo.view = viewport;
+        p.offset(3.0, 7.0);
+        p.clip(viewport);
+        draw_details(&mut p, &normal, &m, &mut rd, items, area, &g, |r| r);
+        assert!(rd.press(viewport.x + 2.0, viewport.cy(), Mods::default(), 1));
+        rd.release();
+        rd.selection_text().select_all();
+        assert!(rd.selection_text().selected_text().ends_with("person-79@example.test"));
+
+        let paints = [&normal, &contrast].map(|cols| {
+            let (items, _) = layout_details(&p, cols, &m, &details, area.w, false);
+            DETAIL_TEXT_PAINTS.set(0);
+            draw_details(&mut p, cols, &m, &mut rd, items, area, &g, |r| r);
+            DETAIL_TEXT_PAINTS.get()
+        });
+        assert_eq!(paints, [1, 2], "one base paint, plus one visible highlight pass in high contrast");
     }
 
     #[test]
