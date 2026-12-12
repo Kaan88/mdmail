@@ -1,8 +1,12 @@
-# Cloud handoff: owner todos (2026-12-11)
+# Cloud handoff: settings fixes (2026-12-12)
 
-For a Claude Code cloud session working on mdmail's owner todos. **Quick implementation only:**
-reviews come later, from the owner and Fable, in the local session. The full todo text is in
-`GAPS.md`, "Owner todos (2026-12-11)". Read `CLAUDE.md` first.
+For a Claude Code cloud session fixing the broken settings found by the settings audit. The audit
+is in [`reviews/settings-audit-2026-12-12.md`](reviews/settings-audit-2026-12-12.md). It was written by
+a GLM worker reading the code. **Its claims are leads, not facts:** only items 1 and 2 below were
+confirmed in the code. Read `CLAUDE.md` first.
+
+The audit's missing-feature tables (Bulwark, Stalwart) are **not** part of this work. The owner
+picks from them later.
 
 ## Setup
 
@@ -10,80 +14,144 @@ reviews come later, from the owner and Fable, in the local session. The full tod
   git dependency pinned in `Cargo.toml`. Leave the pin alone.
 - Linux packages (from `.github/workflows/ci.yml`):
   `sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config clang hunspell libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-x11-dev libwayland-dev libdbus-1-dev libxdo-dev libayatana-appindicator3-dev`
-- Before pushing: `cargo check --locked --all-targets` and `cargo test --locked` on the files you
-  touched (whole suite if time allows). There is no Windows or macOS here, and no Stalwart account:
-  CI on the pushed branch covers the three systems.
+- Before pushing: `cargo check --locked --all-targets` and `cargo test --locked` (whole suite).
+  There is no Windows or macOS here, and no Stalwart account: CI on the pushed branch covers the
+  three systems. `src/settings_wiring_tests.rs` already checks that every settings row is read by
+  some code; extend it where that is the cheapest test.
 
 ## Rules
 
-- Start every branch from `main` **after the `v0.11.0` tag exists**
-  (`git ls-remote --tags origin v0.11.0`). Before that, don't push anything.
-- **One branch per todo**, named `todo/<slug>` (the slugs below). Keep each change small and
-  limited to its todo. Don't refactor around it.
-- **Push the branch and open a draft PR** titled after the todo. In the description, put what changed,
-  what you could not check (anything visual, Windows/macOS only, or needing a live server) and one
-  user-facing `CHANGELOG.md` line. Don't edit `CHANGELOG.md` itself, so the branches don't conflict.
+- Start every branch from the current `main`. On 2026-12-12 that is `ab20c170` or later.
+- **Check each item in the code before changing anything.** If the audit is wrong, don't fix it.
+  Say so in the PR description with the `file:line` that shows it.
+- **One branch per group below**, named `fix/<slug>`. Keep each change limited to its group, and
+  don't refactor around it.
+- **No feature may be lost.** Don't remove a settings row or a synced key unless the item says so.
+- **Push the branch and open a draft PR** titled after the group. The description gives:
+  - what changed, item by item;
+  - the items rejected because the audit was wrong;
+  - what you could not check (anything visual, Windows/macOS only, or needing a live server);
+  - a `## Changelog` section with one user-facing line.
+  Don't edit `CHANGELOG.md` itself, so the branches don't conflict.
 - **Never merge, never tag, never push to `main`.** Don't touch the release workflow, the
   installer, the exe's version resource or `tools/write-hub-txt.ps1` (Hub compliance).
-- Add a unit test where it is cheap (pure functions, label and menu builders). Don't add tests
-  that need a window or a server.
-- If CI fails on your branch, fix it. If a todo turns out bigger than "quick" (new subsystem,
-  toolkit change), stop. Write what you found in the PR description and move on to the next.
+- Add a regression test for each fix where it doesn't need a window or a server.
+- If CI fails on your branch, fix it. If an item turns out to need a new subsystem or a toolkit
+  change, stop. Write what you found in the PR description and go on to the next item.
 - Plain, short commit messages ending with the `Co-Authored-By` line.
+- Reviews happen later in the owner's local session (ChatGPT Pro, then fixes, then merge).
 
-## Todos, in order
+## Groups, in order
 
-1. **`todo/copy-to-names`.** Copy to lists other accounts by GUID. `src/ui/window/copy_account.rs`
-   `copy_targets` uses `login.clone()` as the label. Use the account's display name or address,
-   as the sidebar does.
-2. **`todo/not-spam`.** In the Spam folder the reader toolbar offers Spam. There it must be Not spam
-   (`notspam`, already supported in `src/mail.rs`). Check the list's context menu and the shortcut
-   too.
-3. **`todo/reply-spacing`.** In a reply, the "On <date>, <name> wrote:" line sits directly under the
-   typed text. Leave a blank line (or a gap) between the reply text and the attribution, in both
-   the plain and the formatted composer.
-4. **`todo/new-mail-scroll`.** Going back to a folder with new mail leaves the list scrolled
-   where it was, so the new message is hidden above. On returning to a folder (or when new mail
-   arrives while it is scrolled down), scroll to the top, or show a "new mail" pill that jumps
-   there.
-5. **`todo/task-row-menu`.** Task rows have no right-click menu. Add Bulwark's: Open (Enter),
-   Mark as complete, Add subtask…, Due date ›, Delete (Del). Also let a task be marked complete
-   from its row (today only the pane can).
-6. **`todo/tag-row-colour`.** Add a Settings option to tint a tagged message's whole list row
-   with its tag colour (Bulwark's behaviour), in light and dark, keeping selected/unread readable.
-7. **`todo/reader-header-clicks`.** In the reader header only the star is clickable
-   (`src/ui/reader_pane.rs` `Part` has no sender/recipient parts). Make the sender open a contact card
-   (copy address, add to contacts, write to, mails from this sender) and "to me" expand the
-   recipients.
-8. **`todo/message-details`.** Add Bulwark's Show/Hide details panel under the sender header:
-   - recipients and routing (from, to, sent, received);
-   - identifiers (Message-ID, thread id);
-   - properties (subject, size, type);
-   - authentication (SPF, DKIM, DMARC, reverse DNS, pass/fail with domain);
-   - spam analysis: verdict, score, level and header, from `src/spam.rs`, which already parses
-     them. Add a "Spam Score 1.3 · ham" chip, and show whether Stalwart's AI (LLM) spam analysis
-     reviewed the message.
+### 1. `fix/trusted-senders-book` (confirmed)
 
-   Build on #7 if it landed; otherwise do it standalone. Test the parsing with sample headers in
-   unit tests.
-9. **`todo/ai-long-mail`.** The AI assistant fails on long messages. Find the limit (body
-   truncation, context size, fetch cap) and make long mail readable (chunk or trim with a note,
-   rather than failing).
-10. **`todo/ai-chat-persist`.** Going to Settings or another page closes the AI panel and loses the
-    conversation. Keep the chat across page changes.
-11. **`todo/files-markdown`.** In Files, preview `.md` with the toolkit's Markdown renderer
-    (markdown-shared-rs `mdshared-md-render` / `mdshared-md-engine`, as mdview uses).
-    `src/ui/window/files_preview.rs` already has `Kind::Markdown`. Adding the crates means a new
-    git dependency at the **same rev** as the existing toolkit pin.
+With **Sync with address book** (`trustedSendersAddressBook`) on, which is the default, the server's
+"Trusted Senders" address book is never used. `trustbook::refresh()` (`src/trustbook.rs:648`) and
+`trustbook::toggled()` (`src/trustbook.rs:778`) have no production callers, and `settings_applied`
+(`src/ui/window/settings_view.rs:737-792`) has no arm for the key. So:
+- the server list is never loaded after sign-in or an account switch;
+- removing an address fails;
+- turning the switch on doesn't file local entries into the book, and turning it off doesn't copy
+  book entries back to local.
 
-## Leave for the local session
+Fix:
+- call `refresh` when an account's session is ready and when the Privacy page opens;
+- call `toggled` when the setting changes;
+- keep it off the UI thread, as the rest of `trustbook` does.
 
-- The window that stops drawing after Send (Windows composition layers; needs a dump).
-- Calendar and task flicker, the event preview popover, the edit side panel and its full-view window,
-  and the editor fields. The owner wants to see these as they're built.
-- Image paste: waits for the toolkit's input-method support (Rich composer, `GAPS.md` Open 1).
+Test: switching the setting calls the migration both ways, and a loaded book feeds the trust check.
 
-## When done
+### 2. `fix/settings-sync-values` (first item confirmed)
 
-List the branches and their draft PRs, with CI state and anything unchecked, in one comment on the
-last PR, or in the session's final message.
+- **`tintListRowsByAccount` (confirmed).** Its options are `dot` / `tint` / `none`, but
+  `ui/settings-schema.json:604` has `"default": false`, so `settings_sync::kinds()` types it as a
+  boolean (`src/settings_sync.rs:149`). Inbox sync (`src/settings_sync.rs:197, 221`) and Files sync
+  (`src/device_sync/local.rs:1555-1563`) then reject every real value, so it never syncs. Fix the
+  default to the string the code treats as default, and check that an old stored `false` still reads
+  as before.
+- **`showAccountDot`.** No settings row, but still synced (`src/settings_sync.rs:116`) and still read
+  at `src/mail.rs:679`. A leftover `false` silently turns "Coloured dot" into nothing. Stop reading
+  it. Keep accepting it on receive, so older devices don't error.
+- **`showCleanSpam`.** Its row is gone and `Config.show_clean_spam` (`src/ai.rs:11`) has no
+  production readers, but Files sync still carries it (`src/assistant/config.rs:1138`,
+  `src/device_sync/local.rs:922-935, 1300`). Stop syncing it.
+- **`replyOnlyIdentities` migration.** `Snapshot::migration()` (`src/device_sync/local.rs:1336-1341`)
+  rewrites legacy account keys for `preferredIdentityIds` but not for `replyOnlyIdentities`, so they
+  are dropped. Migrate both. `catalog.rs:345` also labels `server.ident.offer:*` "This account" where
+  it should say it syncs for this account.
+- **All mail (`enableCrossAllView`, `allMailFolderIds`).** Neither key is in the schema or
+  `settings_sync::EXTRA` (`src/settings_sync.rs:113-129`), so Inbox sync skips them while their
+  neighbours `enableUnifiedMailbox` and `unifiedCrossAccount` sync. Files sync splits them across
+  sections. Make both engines treat them like their neighbours.
+
+### 3. `fix/device-only-sections`
+
+Device sync's "This device only" switches don't cover what their labels say.
+- **`deviceSync.only.calendar`.** `pref_section` (`src/device_sync/local.rs:107-113`) only routes
+  keys starting with `calendar`, plus birthday and shared colours. Six Calendar-page settings keep
+  syncing under `preferences`: `defaultEventLength`, `showWeekNumbers`, `showTimeInMonthView`,
+  `showBirthdayCalendar`, `enableCalendarTasks` and `showTasksOnCalendar`.
+- **`deviceSync.only.mail`.** `pref_section` (`src/device_sync/local.rs:114-122`) puts
+  `doNotDisturb` under `mail`, but leaves Message list, Reading, Composing and folder settings under
+  `preferences`. Route by settings page, not by key prefix.
+- **Device-local states.** `doNotDisturb`, `calendarViewMode` and `protocolOpenMode` are device-local
+  in Inbox sync (`settings_sync::DENY`, `src/settings_sync.rs:73-76`), yet Files sync syncs them
+  (`src/device_sync/local.rs:100, 1571-1575`). Make Files sync honour `DENY` for these.
+- **Desktop app settings.** `desktop.closeToTray`, `protocolOpenMode` and `desktop.autoUpdate` sync
+  under Files sync (`src/device_sync/local.rs:63-64, 1575`), while their neighbours
+  (`desktop.startAtLogin`, …) don't. Make every `desktop.*` setting device-only.
+- **"This device only: MCP server list" (`deviceSync.only.mcp`).** It syncs `<config_dir>/mcp.json`,
+  which nothing in mdmail reads or writes (`src/device_sync/local.rs:1015-1027, 1271-1287`). **Don't
+  remove it.** Note it in the PR as an owner decision.
+
+### 4. `fix/security-page-rows`
+
+- **Two-step sign-in setup.** `server.sec.totp.secret` and `server.sec.totp.uri` are `textarea` rows
+  (`src/security.rs:517, 519`). Clicking one opens an editable box with a Save button, and the edits
+  are ignored (`src/security.rs:613`, `src/ui/settings_page.rs:1706-1715`). Show them read-only and
+  selectable, with the existing Copy link.
+- **Encryption at rest algorithm.** The audit says Stalwart `v1.2.4`, the release mdmail tracks
+  (`docs/UPSTREAM.md`), accepts only `Disabled`/`Enabled`
+  (`crates/registry/src/schema/structs.rs:3434-3437` in Stalwart). If so, `AES-256` and `AES-128`
+  (`ALGOS`, `src/security.rs:471`) always fail, and mdmail then asks for Server default
+  (`src/security.rs:647-652`). Check that in Stalwart's source at that tag. If it holds, offer only
+  the choices the server accepts.
+
+### 5. `fix/unsaved-guard`
+
+`server_settings::unsaved_forms` (`src/server_settings.rs:1962-1980`) warns about unsaved typing in
+the out-of-office message, the filter editor and the identity editor. It doesn't cover Composing →
+Email templates (`tpl_*`) or Out of office → Forward to (`fwd_typed`). Add both.
+
+### 6. `fix/settings-search`
+
+The audit's Table 2 lists every settings-search entry that leads nowhere or to the wrong control.
+Fix each one: remove a dead alias, point it at the right control, or drop a term that promises a
+feature mdmail doesn't have. Examples:
+- `show for clean mail` and the Reading `spam` alias: leftovers from the removed `spam.showClean`;
+- `csv`: Import contacts only reads vCard;
+- `swipe`: mdmail has no swipe actions;
+- `flash`, `blink`, `dock bounce`: these lead to the unread badge;
+- `minimize to tray`;
+- `quiet hours`: this leads to the manual Do Not Disturb switch;
+- `empty trash`: this leads to the Delete action;
+- `switch account`, `recover drafts`;
+- `reply-only` / `replies only`;
+- `template preview`;
+- `source code` / `beta channel`;
+- `chat history` when nothing is archived;
+- `refresh` on Security;
+- the empty "This device only" section in demo mode.
+
+Also make **Email templates** (`src/server_settings.rs:1307`) and **Server rules**
+(`src/server_settings.rs:688`) findable: today neither is in `src/ui/settings_page/catalog.rs`.
+
+Test: a table-driven search test that each fixed query lands on the right page and row.
+
+## Not in this round
+
+- **Reduce motion and "Use my font and colours: With more contrast".** On macOS and Linux the
+  "System" choice can't read the OS setting (`src/a11y.rs:161, 181, 190-192`). Accessibility work is
+  paused by the owner until a later stage, so leave it.
+- The audit's "Inconsistencies A" (settings saved locally that the server could own) are design
+  changes, not fixes. The owner decides with the missing features.
