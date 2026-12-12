@@ -2354,8 +2354,9 @@ mod tests {
     #[test]
     fn all_mail_folders_of_one_device_are_not_wiped_by_a_device_that_never_chose() {
         // A device without an entry for this account sends no All mail folders at all, so a
-        // "Use defaults" on one device does not travel (as with the other per-account lists),
-        // and a device that never chose can't wipe another's choice.
+        // device that never chose can't wipe another's choice. The cost, as with the other
+        // per-account lists: "Use defaults" doesn't travel, and the next push from a device
+        // that still has a selection brings it back (pinned at the end).
         let key = crate::shared_mail::ALL_FOLDERS;
         let t1 = "2026-11-25T00:00:00.000Z";
         let start = blob(json!({"theme": "light"}), t1);
@@ -2372,6 +2373,32 @@ mod tests {
         a.settle(&mut prefs_a, "OA", "a@x", Ok(blob(Value::Object(q.blob.clone()), &q.updated)), false);
         assert_eq!(prefs_a[key], json!({"OA": ["inbox", "work"]}));
         assert_eq!(prefs_a["theme"], "dark");
+        // B takes A's choice once A pushes, then resets: the reset stays on B until A's next push
+        let r = blob(Value::Object(q.blob.clone()), &q.updated);
+        prefs_a.insert("theme".into(), json!("light"));
+        let t2 = ms_of(&q.updated).unwrap() + 1_000;
+        assert!(a.saved(&prefs_a, t2).dirty);
+        let pa = a.prepare(&mut prefs_a, "OA", "a@x", &r, t2, false).unwrap();
+        a.pushed("OA", "a@x", &pa);
+        let ra = blob(Value::Object(pa.blob.clone()), &pa.updated);
+        b.settle(&mut prefs_b, "OB", "a@x", Ok(ra.clone()), false);
+        assert_eq!(prefs_b[key], json!({"OB": ["inbox", "work"]}));
+        prefs_b.insert(key.into(), json!({}));
+        let t3 = ms_of(&pa.updated).unwrap() + 1_000;
+        assert!(b.saved(&prefs_b, t3).dirty);
+        let pb = b.prepare(&mut prefs_b, "OB", "a@x", &ra, t3, false).unwrap();
+        assert!(!pb.blob.contains_key(key));
+        b.pushed("OB", "a@x", &pb);
+        let rb = blob(Value::Object(pb.blob.clone()), &pb.updated);
+        a.settle(&mut prefs_a, "OA", "a@x", Ok(rb.clone()), false);
+        assert_eq!(prefs_a[key], json!({"OA": ["inbox", "work"]}), "A keeps its choice");
+        prefs_a.insert("theme".into(), json!("dark"));
+        let t4 = ms_of(&pb.updated).unwrap() + 1_000;
+        assert!(a.saved(&prefs_a, t4).dirty);
+        let pa2 = a.prepare(&mut prefs_a, "OA", "a@x", &rb, t4, false).unwrap();
+        a.pushed("OA", "a@x", &pa2);
+        b.settle(&mut prefs_b, "OB", "a@x", Ok(blob(Value::Object(pa2.blob.clone()), &pa2.updated)), false);
+        assert_eq!(prefs_b[key], json!({"OB": ["inbox", "work"]}), "A's push brings the choice back to B");
     }
 
     #[test]
