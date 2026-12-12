@@ -97,6 +97,23 @@ planned, or delete it:
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
+- **Settings pages: room at the end, scrollbar over the boxes (S, owner 2026-12-13).** The last box
+  sits flush against the bottom of a settings page; leave some space after it. The scrollbar draws
+  underneath the boxes' right edges (Filters page: Server rules, Script); keep boxes clear of the
+  scrollbar's lane.
+- **Filters page look and feel (S, owner 2026-12-13).** Dragging should feel alive, as in Bulwark:
+  - the lifted card is highlighted and follows the pointer;
+  - a faded ghost marks where it will land;
+  - the other cards slide aside with a short fade rather than jumping.
+
+  The expanded conditions and actions use boxed pills. Bulwark draws them as coloured inline text
+  ("If **From** contains "x"", "Then **Move to folder** "y""), which reads lighter. Compare with
+  Bulwark's filters page.
+- **Page scope chips (S, owner 2026-12-13).** The chip at the top of a settings page ("Account:
+  mail@…", "Synced · …", "Mixed scope · …", `src/ui/settings_page/catalog.rs:396-408`) tells where the
+  page's settings are stored, but "Mixed scope" says almost nothing and Bulwark has no such chip.
+  Owner asked what they are for. Proposal: drop the page chip; mark only a row whose storage differs
+  from its page, in plain words ("Only on this computer").
 - **Settings icon looks like a sun (S, owner 2026-12-13).** The Settings icon on the left bar reads
   as a sun or brightness symbol, not a gear: a small circle with separate rays. It is the toolkit's
   `mdshared_ui::glyph::GEAR` (re-exported in `src/ui/icons.rs:5`, also used for Manage accounts,
