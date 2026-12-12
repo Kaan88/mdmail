@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mdmail redesign 2026-12</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+body { margin: 0; background: var(--title); color: var(--text); font: var(--sizes-text)/1.5 var(--font-ui); }
+.ix { max-width: 1000px; margin: 0 auto; padding: 32px 24px 64px; }
+header { display: flex; align-items: center; gap: 12px; }
+h1 { font-size: var(--text-display); font-weight: 600; margin: 0; flex: 1; }
+h2 { font-size: var(--text-title); font-weight: 600; margin: 30px 0 10px; }
+.lede { color: var(--muted); margin: 6px 0 20px; max-width: 760px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+.card { background: var(--card-fill); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; text-decoration: none; color: var(--text); }
+.card:hover { border-color: var(--accent); }
+.card b { font-size: var(--sizes-text-menu); }
+.card span { color: var(--muted); font-size: var(--sizes-text-small); }
+.box { background: var(--card-fill); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 14px 20px; }
+.box li { margin: 4px 0; color: var(--muted); } .box li b { color: var(--text); }
+button { height: 28px; padding: 0 14px; border-radius: var(--radius-control); border: 1px solid var(--line); background: var(--button-fill); color: var(--text); font: inherit; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="ix">
+<header><h1>mdmail redesign, December 2026</h1><button id="tt">Light / dark</button></header>
+<p class="lede">Settings and reader screens redrawn after the owner's Bulwark 1.22.2 settings, in mdmail's own kit and accent.
+Each screen is clickable: the bar at the top says what to try. The <a href="index.html">earlier mockups</a> stay as they were.</p>
+
+<div class="cards">
+  <a class="card" href="rd-settings-account.html"><b>Account: the pattern</b><span>The row layout every settings page gets: label and help on the left, control on the right, hairlines, Advanced tags.</span></a>
+  <a class="card" href="rd-settings-security.html"><b>Password &amp; sign-in</b><span>Sign-in method and your own OAuth client (full access); copyable server settings; app passwords: inline form, secret shown once, delete asks on the row.</span></a>
+  <a class="card" href="rd-settings-filters.html"><b>Filters</b><span>Drag to reorder, on/off, If/Then summaries; a warning when an earlier filter catches the mail first; the editor's “Where in the list” step.</span></a>
+  <a class="card" href="rd-reader-details.html"><b>Reader: Show details</b><span>A visible Show details link; two columns with labels beside values; check chips in one row; spam analysis with the AI verdict.</span></a>
+  <a class="card" href="rd-sign-in.html"><b>Sign-in</b><span>Three ways in for a two-step account: browser, password and authenticator code, app password.</span></a>
+</div>
+
+<h2>Rules the redesign follows</h2>
+<div class="box"><ul>
+  <li><b>One centred column</b> about 720 px wide, so rows read across without the eye travelling.</li>
+  <li><b>A section</b> is a heading and one line saying what it's for. Its main action (New app password, New filter, Add account) sits on the heading's right, not as a full-width row.</li>
+  <li><b>A row</b> is label and help on the left, the control or value on the right, a hairline between rows. No boxed card around every group, no button alone on its own row.</li>
+  <li><b>Forms appear when asked for</b> (New …) inline, with Create and Cancel, and close again. The empty create form is never left open under a list.</li>
+  <li><b>A secret is shown once</b> in a green card with Copy and Done, and says it won't be shown again.</li>
+  <li><b>Lists show the thing</b> (name, when, limits) with quiet icon actions on hover. Delete asks on the row itself, naming what stops working.</li>
+  <li><b>Advanced rows</b> carry a small tag and hide with “Show advanced settings” at the sidebar's foot (new; Bulwark has it).</li>
+  <li><b>Explain consequences where they happen:</b> the filter that never runs says why and offers the fix; the sign-in that can't grant AI permissions says so before Create.</li>
+  <li>No jump chips at the top of a page (owner decision, 2026-12-09).</li>
+</ul></div>
+</div>
+<script>
+(function(){var h=document.documentElement;function rd(){try{return localStorage.getItem('bb-theme')}catch(e){return null}}
+var t=/dark/.test(location.hash)?'dark':(/light/.test(location.hash)?'light':(rd()||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')));h.dataset.theme=t;
+document.getElementById('tt').onclick=function(){t=h.dataset.theme==='dark'?'light':'dark';h.dataset.theme=t;try{localStorage.setItem('bb-theme',t)}catch(e){}};})();
+</script>
+</body>
+</html>

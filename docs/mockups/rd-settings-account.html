@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: Account</title>
+<!-- mdmail redesign 2026-12: the general settings pattern on the Account page. One centred column; a section is a heading and
+     a one-line description; a row is label + help on the left, the control or value on the right, a hairline between rows;
+     lists show the object with quiet actions; advanced rows carry a tag and hide with "Show advanced settings".
+     All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+</head>
+<body data-kind="settings" data-active="account" data-title="Account (the general pattern)" data-note="The row pattern every settings page uses. Toggle Show advanced settings at the sidebar foot.">
+<template id="page">
+<div class="rd-col">
+  <div class="rd-head"><h1>Account</h1><p>The accounts on this computer, and the details of each.</p></div>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2>Signed-in accounts</h2><p>Mail, calendars and contacts of each appear together in the sidebar.</p></div>
+      <div class="act"><button class="btn std sm"><i class="ic ic-plus"></i>Add account</button></div></header>
+    <div class="rd-list">
+      <div class="rd-item"><span class="av t8 s28">RA</span><div class="l"><b>robin@example.com <span class="chip outline" style="height:18px"><i class="ic ic-star"></i>Default</span></b><span>mail.example.com · single sign-on · 2.1 GB of 10 GB</span></div>
+        <div class="acts"><button class="btn std xs">Sign in again</button><button class="btn icon xs subtle"><i class="ic ic-kebab"></i></button></div></div>
+      <div class="rd-item"><span class="av t2 s28">W</span><div class="l"><b>robin@work.example.org</b><span>mail.work.example.org · app password · 640 MB of 5 GB</span></div>
+        <div class="acts"><button class="btn std xs">Sign in again</button><button class="btn icon xs subtle"><i class="ic ic-kebab"></i></button></div></div>
+    </div>
+  </section>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2>robin@example.com</h2><p>Settings of the selected account.</p></div>
+      <div class="act"><select class="dropdown" style="min-width:200px"><option>robin@example.com</option><option>robin@work.example.org</option></select></div></header>
+    <div class="rd-rows">
+      <div class="rd-row"><div class="l"><b>Your name</b><span>People see this next to your address when you send them mail.</span></div><div class="c"><input class="field" style="width:220px" value="Robin Ashgrove"></div></div>
+      <div class="rd-row"><div class="l"><b>Email address</b></div><div class="c v">robin@example.com</div></div>
+      <div class="rd-row"><div class="l"><b>How you sign in</b></div><div class="c"><a class="link" href="rd-settings-security.html">Single sign-on <i class="ic ic-right" style="width:12px;height:12px"></i></a></div></div>
+      <div class="rd-row" data-adv><div class="l"><b>Mail server address <span class="tag-adv">Advanced</span></b></div><div class="c v mono small">https://mail.example.com</div></div>
+      <div class="rd-row"><div class="l"><b>Sign out</b><span>Remove this account from this computer. Your mail stays on the server.</span></div><div class="c"><button class="btn std sm"><i class="ic ic-sign-out"></i>Sign out</button></div></div>
+    </div>
+  </section>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2>Email addresses</h2><p>The addresses you send from, each with its own name and signature.</p></div></header>
+    <div class="rd-rows">
+      <div class="rd-row"><div class="l"><b>Your addresses</b><span>robin@example.com, hello@example.com and 6 more</span></div><div class="c"><button class="btn accent sm">Edit addresses…</button></div></div>
+      <div class="rd-row" data-adv><div class="l"><b>Character before an address tag <span class="tag-adv">Advanced</span></b><span>The character between your name and a tag, as in robin+shop@example.com. Use your server's.</span></div>
+        <div class="c"><select class="dropdown" style="min-width:150px"><option>+ (robin+tag@…)</option><option>- (robin-tag@…)</option></select></div></div>
+    </div>
+  </section>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2>Multiple accounts</h2><p>How your accounts and shared mailboxes appear together.</p></div></header>
+    <div class="rd-rows">
+      <div class="rd-row"><div class="l"><b>Unified mailbox</b><span>Folders that combine the mail of every account, like one Inbox for all.</span></div><div class="c"><span class="toggle on" id="uni"></span></div></div>
+    </div>
+    <div class="uni-group" id="uniGroup">
+      <div class="rd-rows">
+        <div class="rd-row"><div class="l"><b>Lists in the sidebar</b><span>Each one gathers mail across the folders chosen below.</span></div>
+          <div class="c uni-lists"><label><input type="checkbox" checked>Unread</label><label><input type="checkbox" checked>Starred</label><label><input type="checkbox" checked>All mail</label></div></div>
+        <div class="rd-row"><div class="l"><b>Include shared mailboxes</b><span>Group inboxes you were given access to.</span></div><div class="c"><span class="toggle"></span></div></div>
+      </div>
+      <div class="uni-folders">
+        <div class="uni-head"><div class="l"><b>Folders in the unified lists</b><span id="uniCount"></span></div>
+          <select class="dropdown" style="min-width:190px"><option>robin@example.com</option><option>robin@work.example.org</option></select></div>
+        <div class="uni-acts"><a class="link small" data-set="all">All</a><a class="link small" data-set="none">None</a><a class="link small" data-set="def">Defaults</a>
+          <input class="field" style="margin-left:auto;width:180px;height:26px" placeholder="Find a folder" id="uniFind"></div>
+        <div class="uni-label">Standard folders</div>
+        <div class="uni-grid" id="uniStd"></div>
+        <div class="uni-label">Your folders</div>
+        <div class="uni-grid" id="uniOwn"></div>
+      </div>
+    </div>
+  </section>
+</div>
+</template>
+<script>
+var STD = [['Inbox', 'ic-inbox', 1], ['Sent', 'ic-sent', 0], ['Drafts', 'ic-draft', 0], ['Archive', 'ic-archive', 0], ['Spam', 'ic-spam', 0], ['Trash', 'ic-delete', 0]];
+var OWN = [['Clients', 1], ['Projects', 1], ['Family', 1], ['Receipts', 0], ['Server', 0], ['Reading', 0], ['Newsletters', 0], ['Old mail', 0], ['Travel', 1], ['Code reviews', 0], ['Forwarded', 1], ['Prompts', 0]];
+function cell(name, ic, on, std) {
+  return '<label class="uni-cell' + (std ? ' std' : '') + '"><input type="checkbox"' + (on ? ' checked' : '') + '><i class="ic ' + ic + '"></i><span>' + name + '</span></label>';
+}
+function drawUni() {
+  $('#uniStd').innerHTML = STD.map(function (f) { return cell(f[0], f[1], f[2], 1); }).join('');
+  $('#uniOwn').innerHTML = OWN.map(function (f) { return cell(f[0], 'ic-folder', f[1]); }).join('');
+  count();
+  $$('.uni-cell input').forEach(function (c) { c.onchange = count; });
+}
+function count() { var all = $$('.uni-cell input'), on = all.filter(function (c) { return c.checked; }).length; $('#uniCount').textContent = on + ' of ' + all.length + ' folders of this account are included. Spam, Trash and Sent are left out unless you choose them.'; }
+window.onShell = function () {
+  $$('.toggle').forEach(function (t) { if (t.id !== 'adv') t.onclick = function () { t.classList.toggle('on'); if (t.id === 'uni') $('#uniGroup').hidden = !t.classList.contains('on'); }; });
+  drawUni();
+  $$('[data-set]').forEach(function (a) { a.onclick = function () { var m = a.dataset.set; if (m === 'def') return drawUni(); $$('.uni-cell input').forEach(function (c) { c.checked = m === 'all'; }); count(); }; });
+  $('#uniFind').oninput = function () { var q = this.value.toLowerCase(); $$('.uni-cell').forEach(function (c) { c.style.display = c.textContent.toLowerCase().indexOf(q) >= 0 ? '' : 'none'; }); };
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>

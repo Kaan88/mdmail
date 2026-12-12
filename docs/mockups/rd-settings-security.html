@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: Password &amp; sign-in</title>
+<!-- mdmail redesign 2026-12: Password & sign-in. Flow: New app password opens an inline form (name; More options:
+     expiry, allowed IPs), Create shows the secret once in a green card with Copy and Done, the list gets the new row.
+     Delete asks inline on the row. The sign-in section has three ways in and the advanced own-client field.
+     All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+</head>
+<body data-kind="settings" data-active="signin" data-title="Password &amp; sign-in" data-note="Try: New app password → Create → Copy → Done; hover a row → delete. Toggle Show advanced settings at the sidebar foot.">
+<template id="page">
+<div class="rd-col">
+  <div class="rd-head"><h1>Password &amp; sign-in</h1><p>How you sign in, and the passwords and keys other apps use.</p></div>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2>Sign-in</h2><p>How mdmail signs in to robin@example.com.</p></div></header>
+    <div class="rd-rows">
+      <div class="rd-row"><div class="l"><b>How you sign in</b><span>Single sign-on in your browser. Password and authenticator code also works.</span></div>
+        <div class="c"><span class="chip outline"><i class="ic ic-globe"></i>Single sign-on</span><button class="btn std sm">Sign in again…</button></div></div>
+      <div class="rd-row"><div class="l"><b>Two-step sign-in</b><span>An authenticator code is asked after your password.</span></div>
+        <div class="c"><span class="chip success"><i class="ic ic-check"></i>On</span><button class="btn std sm">Manage…</button></div></div>
+      <div class="rd-row"><div class="l"><b>Password</b><span>Changed 3 months ago.</span></div>
+        <div class="c"><button class="btn std sm"><i class="ic ic-key"></i>Change password…</button></div></div>
+      <div class="rd-row" data-adv><div class="l"><b>Your own sign-in client <span class="tag-adv">Advanced</span></b>
+        <span>A client you registered in Stalwart's admin, allowed full access. mdmail then asks for <b>Full access to your account</b>, which
+        app passwords and API keys need to include AI and archive permissions. Redirect address: <span class="mono">http://127.0.0.1:8791/callback</span></span></div>
+        <div class="c"><input class="field" style="width:190px" placeholder="Client ID"></div></div>
+    </div>
+  </section>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2><i class="ic ic-monitor"></i>Use your mail in other apps</h2><p>Thunderbird, Apple Mail, Outlook and phone mail apps can use these settings. Use an app password, not your normal one.</p></div></header>
+    <div class="rd-panel">
+      <div class="rd-fl"><label>User name</label><div class="rd-copy"><span class="field">robin@example.com</span><button class="btn std sm"><i class="ic ic-copy"></i>Copy</button></div></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="rd-fl"><label>Incoming mail (IMAP)</label><div class="rd-copy"><span class="field">mail.example.com</span><button class="btn std sm"><i class="ic ic-copy"></i></button></div><span class="note">Port 993 · SSL/TLS</span></div>
+        <div class="rd-fl"><label>Outgoing mail (SMTP)</label><div class="rd-copy"><span class="field">mail.example.com</span><button class="btn std sm"><i class="ic ic-copy"></i></button></div><span class="note">Port 465 · SSL/TLS</span></div>
+        <div class="rd-fl"><label>Calendars (CalDAV)</label><div class="rd-copy"><span class="field">https://mail.example.com/dav/cal</span><button class="btn std sm"><i class="ic ic-copy"></i></button></div></div>
+        <div class="rd-fl"><label>Contacts (CardDAV)</label><div class="rd-copy"><span class="field">https://mail.example.com/dav/card</span><button class="btn std sm"><i class="ic ic-copy"></i></button></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="rd-sec" id="apps">
+    <header><div class="t"><h2><i class="ic ic-phone"></i>App passwords</h2><p>Extra passwords for mail apps that can't ask for a second code.</p></div>
+      <div class="act"><button class="btn std sm" id="newApp"><i class="ic ic-plus"></i>New app password</button></div></header>
+
+    <div class="rd-panel accent" id="appForm" hidden>
+      <div class="rd-fl"><label>App name</label><input class="field" id="appName" placeholder="e.g. Thunderbird, iPhone Mail"></div>
+      <a class="link small" id="more" style="display:inline-flex;gap:4px;align-items:center;width:max-content"><i class="ic ic-right" id="moreIc"></i>More options</a>
+      <div id="moreBox" hidden style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="rd-fl"><label>Expires (optional)</label><input class="field" type="date"><span class="note">Empty: never expires.</span></div>
+        <div class="rd-fl"><label>Allowed IP addresses (optional)</label><input class="field" placeholder="10.0.0.5, 192.168.1.0/24"><span class="note">Empty: any address.</span></div>
+      </div>
+      <div class="infobar warning" id="scopeWarn" hidden><i class="ic ic-warn"></i><div class="ib-text"><span class="ib-msg">This sign-in can't give a new password the AI and archive permissions.
+        It will get the rest. For all of them, set up your own sign-in client above.</span></div></div>
+      <div class="foot"><button class="btn accent sm" id="create" disabled>Create</button><button class="btn subtle sm" id="cancel">Cancel</button><span class="grow"></span>
+        <label class="small muted" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="sim"> demo: session without full access</label></div>
+    </div>
+
+    <div class="rd-panel ok" id="appDone" hidden>
+      <div style="display:flex;gap:8px;align-items:center"><i class="ic ic-check-circle" style="color:var(--success-ink)"></i><b id="doneName">App password created</b></div>
+      <span class="small">Copy it into the app now. You won't see it again; if you lose it, delete it and make a new one.</span>
+      <div class="rd-secret"><span id="secret">app_7rkq 2mvx 9qpd t4ne</span><button class="btn std sm" id="copy"><i class="ic ic-copy"></i>Copy</button></div>
+      <div class="foot"><span class="grow"></span><button class="btn accent sm" id="done">Done</button></div>
+    </div>
+
+    <div class="rd-list" id="appList">
+      <div class="rd-item"><i class="ic ic-phone"></i><div class="l"><b>Phone mail app</b><span>Created 13 May 2026 · never expires</span></div><div class="acts"><button class="btn icon sm subtle danger-hover del" title="Delete"><i class="ic ic-delete"></i></button></div></div>
+      <div class="rd-item"><i class="ic ic-sync ic-reload"></i><div class="l"><b>Backup sync</b><span>Created 14 Nov 2026 · only from 10.0.0.5</span></div><div class="acts"><button class="btn icon sm subtle danger-hover del" title="Delete"><i class="ic ic-delete"></i></button></div></div>
+    </div>
+  </section>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2><i class="ic ic-code"></i>API keys</h2><p>Keys for programs and scripts that work with your mailbox without you, for example a backup.</p></div>
+      <div class="act"><button class="btn std sm"><i class="ic ic-plus"></i>New API key</button></div></header>
+    <span class="rd-empty">No API keys yet.</span>
+  </section>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2><i class="ic ic-at"></i>Masked addresses</h2><p>Receive mail without sharing your main address. Turning one off rejects new mail to it. They can't be used to send.</p></div>
+      <div class="act"><button class="btn std sm"><i class="ic ic-plus"></i>New masked address</button></div></header>
+    <table class="rd-table">
+      <tr><th>Address</th><th>For</th><th>State</th><th></th></tr>
+      <tr><td class="mono">k3v9q.shop@example.net</td><td>shop.example.org</td><td><span class="toggle on"></span></td><td class="r"><button class="btn icon sm subtle"><i class="ic ic-copy"></i></button><button class="btn icon sm subtle"><i class="ic ic-edit"></i></button></td></tr>
+      <tr><td class="mono">p8m2z.news@example.net</td><td>news.example.org</td><td><span class="toggle on"></span></td><td class="r"><button class="btn icon sm subtle"><i class="ic ic-copy"></i></button><button class="btn icon sm subtle"><i class="ic ic-edit"></i></button></td></tr>
+      <tr><td class="mono">x1t7w.forum@example.net</td><td>forum.example.org</td><td><span class="toggle"></span></td><td class="r"><button class="btn icon sm subtle"><i class="ic ic-copy"></i></button><button class="btn icon sm subtle"><i class="ic ic-edit"></i></button></td></tr>
+    </table>
+    <div class="rd-pager"><span>3 of 25</span><span style="display:flex;gap:6px"><button class="btn std xs" disabled>Previous</button><button class="btn std xs">Next</button></span></div>
+  </section>
+</div>
+</template>
+<script>
+window.onShell = function () {
+  var form = $('#appForm'), done = $('#appDone'), name = $('#appName'), create = $('#create'), list = $('#appList');
+  $('#newApp').onclick = function () { done.hidden = true; form.hidden = false; $('#newApp').disabled = true; name.value = ''; create.disabled = true; name.focus(); };
+  name.oninput = function () { create.disabled = !name.value.trim(); };
+  $('#more').onclick = function () { var b = $('#moreBox'); b.hidden = !b.hidden; $('#moreIc').className = 'ic ' + (b.hidden ? 'ic-right' : 'ic-down'); };
+  $('#sim').onchange = function () { $('#scopeWarn').hidden = !this.checked; };
+  $('#cancel').onclick = function () { form.hidden = true; $('#newApp').disabled = false; };
+  create.onclick = function () {
+    var n = name.value.trim(); form.hidden = true; done.hidden = false;
+    $('#doneName').textContent = '“' + n + '” is ready';
+    var el = document.createElement('div'); el.className = 'rd-item fresh';
+    el.innerHTML = '<i class="ic ic-key"></i><div class="l"><b>' + n.replace(/</g, '&lt;') + ' <span class="chip info" style="height:18px">New</span></b><span>Created today · never expires</span></div><div class="acts"><button class="btn icon sm subtle danger-hover del" title="Delete"><i class="ic ic-delete"></i></button></div>';
+    list.insertBefore(el, list.firstChild); wire();
+  };
+  $('#copy').onclick = function () { this.innerHTML = '<i class="ic ic-check"></i>Copied'; };
+  $('#done').onclick = function () { done.hidden = true; $('#newApp').disabled = false; $('#copy').innerHTML = '<i class="ic ic-copy"></i>Copy'; };
+  function wire() {
+    $$('.del', list).forEach(function (b) {
+      b.onclick = function () {
+        var row = b.closest('.rd-item'), nm = row.querySelector('b').firstChild.textContent.trim(), keep = row.innerHTML;
+        row.classList.add('confirm', 'focus');
+        row.innerHTML = '<i class="ic ic-warn" style="color:var(--error-ink)"></i><div class="l"><b>Delete “' + nm + '”?</b><span>Apps signed in with it stop getting mail.</span></div>' +
+          '<div style="display:flex;gap:6px"><button class="btn danger sm yes">Delete</button><button class="btn std sm no">Keep</button></div>';
+        row.querySelector('.yes').onclick = function () { row.remove(); };
+        row.querySelector('.no').onclick = function () { row.classList.remove('confirm', 'focus'); row.innerHTML = keep; wire(); };
+      };
+    });
+  }
+  wire();
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>

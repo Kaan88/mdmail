@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: Filters</title>
+<!-- mdmail redesign 2026-12: Filters. Bulwark's list: drag handle, on/off, name, If/Then summary, arrows and delete on hover.
+     New: the list warns when an earlier filter catches a filter's mail first and stops later filters, with a one-click fix;
+     the editor's last step is "Where", which suggests the place where the filter will actually run.
+     All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+</head>
+<body data-kind="settings" data-active="filters" data-title="Filters" data-note="Try: drag a filter by its handle; fix the warning on “Disk alerts”; New filter → Save (watch Where).">
+<template id="page">
+<div class="rd-col" style="max-width:760px">
+  <div class="rd-head"><h1>Filters</h1><p>Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.</p></div>
+
+  <section class="rd-sec">
+    <header><div class="t"><h2>Your filters <span class="badge quiet" id="count">8</span></h2></div>
+      <div class="act"><button class="btn ghost sm"><i class="ic ic-code"></i>Edit as code (Sieve)</button><button class="btn accent sm" id="newF"><i class="ic ic-plus"></i>New filter</button></div></header>
+    <div style="display:flex;align-items:center;gap:8px;color:var(--muted);font-size:var(--text-caption)">
+      <span class="toggle on" id="detail" style="cursor:pointer"></span>Show each filter's conditions and actions
+      <span style="margin-left:auto">Drag <span style="letter-spacing:-2px">⠿</span> to change the order</span></div>
+    <div id="list"></div>
+  </section>
+</div>
+
+<div class="rd-scrim" id="scrim">
+  <div class="rd-dlg">
+    <div class="h"><h3>New filter</h3><button class="btn icon sm subtle" id="x"><i class="ic ic-close"></i></button></div>
+    <div class="b">
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <h4>When a message arrives</h4>
+        <div class="cond"><span>If</span><select class="dropdown" style="width:70px"><option>all</option><option>any</option></select><span class="muted">of these match</span></div>
+        <div class="cond"><select class="dropdown"><option>Subject</option><option>From</option><option>To</option></select><select class="dropdown"><option>contains</option><option>is</option></select><input class="field" id="cv" value="Disk space low"><button class="btn icon sm subtle"><i class="ic ic-close"></i></button></div>
+        <div style="display:flex;justify-content:space-between"><a class="link small"><i class="ic ic-plus"></i> Add condition</a>
+          <span class="match"><i class="ic ic-mail"></i><b>3 messages</b> from the last 30 days match · <a class="link small">Show</a></span></div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:2px">
+        <h4 style="margin-bottom:4px">Then</h4>
+        <div class="chk-row"><label><input type="checkbox">Mark as read</label></div>
+        <div class="chk-row"><label><input type="checkbox">Star it</label></div>
+        <div class="chk-row"><label><input type="checkbox">Add tag</label><div class="x"><select class="dropdown" disabled><option>Choose a tag</option></select></div></div>
+        <div class="chk-row"><label><input type="checkbox">Move to folder</label><div class="x"><select class="dropdown" disabled><option>Choose a folder</option></select></div></div>
+        <div class="chk-row"><label><input type="checkbox">Forward to</label><div class="x"><input class="field" disabled placeholder="name@example.com"></div></div>
+        <div class="chk-row"><label><input type="checkbox" checked id="keep">Keep in Inbox</label></div>
+        <div class="chk-row"><label><input type="checkbox" checked>Stop later filters</label><span class="small muted">Filters below this one don't run on these messages.</span></div>
+      </div>
+      <div class="rd-fl"><label>Name</label><input class="field" id="fn" value="Disk alerts stay in Inbox"></div>
+      <div class="place">
+        <h4>Where in the list</h4>
+        <label class="opt on"><input type="radio" name="w" value="sug" checked><span><b>Before “Server alerts” (suggested)</b>
+          <small>“Server alerts” also matches 2 of these 3 messages and stops later filters. Below it, this filter would never run.</small></span></label>
+        <label class="opt"><input type="radio" name="w" value="top"><span><b>At the top</b><small>Runs before every other filter.</small></span></label>
+        <label class="opt"><input type="radio" name="w" value="end"><span><b>At the bottom</b><small>Runs only if no filter above stops first.</small></span></label>
+      </div>
+      <label class="small" style="display:flex;gap:8px;align-items:center"><input type="checkbox">Also apply it to the 3 matching messages now</label>
+    </div>
+    <div class="f"><button class="btn subtle sm" style="color:var(--error-ink)" hidden>Delete filter</button><span class="grow"></span><button class="btn std sm" id="cancelF">Cancel</button><button class="btn accent sm" id="save">Save</button></div>
+  </div>
+</div>
+</template>
+<script>
+var F = [
+  { n: 'Code review notices to Projects', on: 1, i: [['From', 'is', 'notify@code.example.org'], ['Subject', 'contains', 'review']], j: 'and', t: ['Move to “Projects”'] },
+  { n: 'Tag mail from the family list', on: 1, i: [['To', 'contains', 'family@example.net']], t: ['Add tag “Family”'] },
+  { n: 'Server alerts', id: 'srv', on: 1, i: [['From', 'contains', 'monitor@example.com'], ['Subject', 'contains', 'alert']], j: 'or', t: ['Mark as read', 'Move to “Server”'], stop: 1 },
+  { n: 'Backups to Server', on: 1, i: [['Subject', 'contains', 'Backup job']], t: ['Mark as read', 'Move to “Server”'], stop: 1 },
+  { n: 'Receipts', on: 1, i: [['Subject', 'contains', 'receipt'], ['Subject', 'contains', 'invoice']], j: 'or', t: ['Add tag “Receipts”'] },
+  { n: 'Newsletters to Reading', on: 0, i: [['Header List-Id', 'exists', '']], t: ['Move to “Reading”'] },
+  { n: 'Work to Clients', on: 1, i: [['From', 'contains', '@client.example.org']], t: ['Move to “Clients”'] },
+  { n: 'Disk alerts stay in Inbox', id: 'disk', on: 1, i: [['Subject', 'contains', 'Disk space low']], t: ['Keep in Inbox'], stop: 1, shadow: 'srv' }
+];
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+function render(fresh) {
+  var L = $('#list'); L.innerHTML = '';
+  F.forEach(function (f, k) {
+    var c = document.createElement('div'); c.className = 'fl-card' + (f.on ? '' : ' off') + (fresh === f ? ' fresh' : ''); c.draggable = true; c.dataset.k = k;
+    var cond = f.i.map(function (x) { return '<span class="fl-pill"><b>' + x[0] + '</b> ' + x[1] + (x[2] ? ' “' + esc(x[2]) + '”' : '') + '</span>'; }).join(f.j ? '<span class="fl-join">' + f.j + '</span>' : '');
+    var act = f.t.map(function (x) { return '<span class="fl-pill act">' + esc(x) + '</span>'; }).join('') + (f.stop ? '<span class="fl-pill stop"><i class="ic ic-stop" style="width:11px;height:11px"></i>Stops later filters</span>' : '');
+    var warn = '';
+    if (f.shadow) {
+      var s = F.findIndex(function (g) { return g.id === f.shadow; });
+      if (s >= 0 && s < k && F[s].on) warn = '<div class="fl-warn"><i class="ic ic-warn"></i><span>“' + F[s].n + '” (no. ' + (s + 1) + ') catches this mail first and stops, so this filter never runs.</span><a class="link fix" data-k="' + k + '" data-s="' + s + '">Move above it</a></div>';
+    }
+    c.innerHTML = '<span class="grip" title="Drag to reorder">⠿</span><span class="toggle' + (f.on ? ' on' : '') + '"></span>' +
+      '<div class="body"><div class="name"><span class="num">' + (k + 1) + '</span>' + esc(f.n) + '</div>' +
+      '<div class="fl-line"><span class="k">If</span>' + cond + '</div><div class="fl-line"><span class="k">Then</span>' + act + '</div>' + warn + '</div>' +
+      '<div class="acts"><button class="btn icon xs subtle up" title="Move up"' + (k ? '' : ' disabled') + '><i class="ic ic-up"></i></button><button class="btn icon xs subtle dn" title="Move down"' + (k < F.length - 1 ? '' : ' disabled') + '><i class="ic ic-down"></i></button>' +
+      '<button class="btn icon xs subtle" title="Edit"><i class="ic ic-edit"></i></button><button class="btn icon xs subtle danger-hover" title="Delete"><i class="ic ic-delete"></i></button></div>';
+    L.appendChild(c);
+  });
+  $('#count').textContent = F.length;
+  L.classList.toggle('compact', !$('#detail').classList.contains('on'));
+  $$('.fl-card', L).forEach(function (c) {
+    var k = +c.dataset.k;
+    c.querySelector('.toggle').onclick = function () { F[k].on = !F[k].on; render(); };
+    c.querySelector('.up').onclick = function () { move(k, k - 1); };
+    c.querySelector('.dn').onclick = function () { move(k, k + 1); };
+    var fx = c.querySelector('.fix'); if (fx) fx.onclick = function () { move(k, +fx.dataset.s); };
+    c.ondragstart = function (e) { drag = k; c.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; };
+    c.ondragend = function () { c.classList.remove('dragging'); clear(); };
+    c.ondragover = function (e) { e.preventDefault(); clear(); var r = c.getBoundingClientRect(); c.classList.add(e.clientY < r.top + r.height / 2 ? 'drop-before' : 'drop-after'); };
+    c.ondrop = function (e) { e.preventDefault(); var before = c.classList.contains('drop-before'); clear(); var to = k + (before ? 0 : 1); if (drag < to) to--; move(drag, to); };
+  });
+}
+var drag = -1;
+function clear() { $$('.drop-before,.drop-after').forEach(function (x) { x.classList.remove('drop-before', 'drop-after'); }); }
+function move(a, b) { if (b < 0 || b >= F.length || a === b) return; var f = F.splice(a, 1)[0]; F.splice(b, 0, f); render(f); }
+window.onShell = function () {
+  render();
+  $('#detail').onclick = function () { this.classList.toggle('on'); render(); };
+  $('#newF').onclick = function () { $('#scrim').classList.add('open'); };
+  $('#x').onclick = $('#cancelF').onclick = function () { $('#scrim').classList.remove('open'); };
+  $$('.place .opt').forEach(function (o) { o.onclick = function () { $$('.place .opt').forEach(function (x) { x.classList.toggle('on', x === o); }); }; });
+  $$('.chk-row input[type=checkbox]').forEach(function (cb) { var x = cb.closest('.chk-row').querySelector('.x'); if (x) cb.onchange = function () { $$('select,input', x).forEach(function (e) { e.disabled = !cb.checked; }); }; });
+  $('#save').onclick = function () {
+    var w = $('.place input:checked').value, f = { n: $('#fn').value || 'New filter', on: 1, i: [['Subject', 'contains', $('#cv').value]], t: ['Keep in Inbox'], stop: 1, shadow: 'srv' };
+    var s = F.findIndex(function (g) { return g.id === 'srv'; });
+    F = F.filter(function (g) { return g.id !== 'disk'; }); s = F.findIndex(function (g) { return g.id === 'srv'; });
+    var at = w === 'top' ? 0 : w === 'end' ? F.length : s;
+    F.splice(at, 0, f); $('#scrim').classList.remove('open'); render(f);
+  };
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>

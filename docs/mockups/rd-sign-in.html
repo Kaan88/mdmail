@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: sign-in</title>
+<!-- mdmail redesign 2026-12: signing in to an account that has two-step sign-in. Three ways in, as Stalwart and Bulwark offer:
+     single sign-on in the browser; password then authenticator code (Stalwart's /api/auth with a separate mfaToken, swapped
+     for tokens that renew, so the code is needed once); an app password. All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+</head>
+<body data-kind="signin" data-title="Sign-in" data-states="Choose,Password,Code,Browser" data-note="Click through: Password and code → Continue → type 6 digits. Or switch states on the right.">
+<template id="page">
+<div class="si-stage">
+  <div class="si-card" id="choose">
+    <h1>Sign in</h1>
+    <div class="si-acct"><span class="av t8 s28">RA</span><div class="l"><b>robin@example.com</b><span>mail.example.com · two-step sign-in is on</span></div><a class="link small">Change</a></div>
+    <button class="si-opt primary" data-go="Browser"><i class="ic ic-globe"></i><div class="l"><b>Sign in with your browser</b><span>Single sign-on. Your browser asks for the password and code.</span></div><i class="ic ic-external" style="color:var(--muted);width:14px;height:14px"></i></button>
+    <button class="si-opt" data-go="Password"><i class="ic ic-key"></i><div class="l"><b>Password and authenticator code</b><span>Type both here. You stay signed in afterwards.</span></div><i class="ic ic-right" style="color:var(--muted);width:14px;height:14px"></i></button>
+    <button class="si-opt" data-go="App"><i class="ic ic-phone"></i><div class="l"><b>App password</b><span>One you made in Password &amp; sign-in on another device.</span></div><i class="ic ic-right" style="color:var(--muted);width:14px;height:14px"></i></button>
+  </div>
+
+  <div class="si-card" id="password" hidden>
+    <a class="link small back" style="display:flex;gap:4px;align-items:center"><i class="ic ic-back"></i>Other ways to sign in</a>
+    <h1>Password</h1><p>robin@example.com</p>
+    <div class="rd-fl"><label>Password</label><input class="field tall" type="password" value="hunter2hunter2" id="pw"></div>
+    <button class="btn accent wide" id="cont" style="height:36px">Continue</button>
+  </div>
+
+  <div class="si-card" id="code" hidden>
+    <a class="link small back" style="display:flex;gap:4px;align-items:center"><i class="ic ic-back"></i>Other ways to sign in</a>
+    <h1>Authenticator code</h1><p>Enter the 6-digit code from your authenticator app for robin@example.com.</p>
+    <div class="otp" id="otp"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"><input maxlength="1"></div>
+    <div class="infobar error" id="bad" hidden><i class="ic ic-error"></i><div class="ib-text"><span class="ib-msg">That code didn't work. Codes change every 30 seconds: use the one showing now.</span></div></div>
+    <button class="btn accent wide" id="verify" style="height:36px" disabled>Sign in</button>
+    <p class="small" style="color:var(--faint)">The code is used once. mdmail keeps a sign-in that renews itself, as with the browser.</p>
+  </div>
+
+  <div class="si-card" id="browser" hidden>
+    <h1>Finish in your browser</h1>
+    <p>Your browser opened mail.example.com. Sign in there with your password and code; mdmail continues by itself.</p>
+    <div style="display:flex;gap:10px;align-items:center" class="muted"><span class="spinner"></span>Waiting for the browser…</div>
+    <div style="display:flex;gap:8px"><button class="btn std sm">Open the page again</button><button class="btn subtle sm back">Cancel</button></div>
+  </div>
+
+  <div class="si-card" id="done" hidden style="align-items:center;text-align:center">
+    <i class="ic ic-check-circle" style="width:40px;height:40px;color:var(--success-ink)"></i><h1>Signed in</h1><p>robin@example.com is loading.</p>
+  </div>
+</div>
+</template>
+<script>
+function show(id) { ['choose', 'password', 'code', 'browser', 'done'].forEach(function (x) { $('#' + x).hidden = x !== id; }); if (id === 'code') $('#otp input').focus(); }
+function setState(s) { show({ Choose: 'choose', Password: 'password', Code: 'code', Browser: 'browser', App: 'password' }[s]); }
+window.onShell = function () {
+  $$('[data-go]').forEach(function (b) { b.onclick = function () { setState(b.dataset.go); if (b.dataset.go === 'App') { $('#password h1').textContent = 'App password'; } else { $('#password h1').textContent = 'Password'; } }; });
+  $$('.back').forEach(function (b) { b.onclick = function () { show('choose'); }; });
+  $('#cont').onclick = function () { $('#password h1').textContent === 'App password' ? show('done') : show('code'); };
+  var ins = $$('#otp input');
+  ins.forEach(function (inp, i) {
+    inp.oninput = function () { inp.value = inp.value.replace(/\D/g, ''); if (inp.value && ins[i + 1]) ins[i + 1].focus(); $('#verify').disabled = ins.some(function (x) { return !x.value; }); };
+    inp.onkeydown = function (e) { if (e.key === 'Backspace' && !inp.value && ins[i - 1]) ins[i - 1].focus(); };
+  });
+  $('#verify').onclick = function () { var c = ins.map(function (x) { return x.value; }).join(''); if (c === '000000') { $('#bad').hidden = false; } else show('done'); };
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>

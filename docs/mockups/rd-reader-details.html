@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: reader Show details</title>
+<!-- mdmail redesign 2026-12: the reader header's details. A visible "Show details" link beside the recipients
+     (clicking "to me" still works). Two columns, labels beside values; security checks as one wrapping row of chips;
+     Spam analysis across the full width at the bottom with the verdict chip, score, AI verdict and the server's header.
+     "Level" and "Reported by" are gone. All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+</head>
+<body data-kind="mail" data-title="Reader: Show details" data-states="AI verdict,No AI review,Spam,Own server" data-note="Click Show details / Hide details. The buttons on the right switch the spam case.">
+<template id="page">
+<main class="content" style="flex-direction:column;overflow-y:auto">
+  <div class="rhead" style="padding:18px 28px 6px">
+    <div class="rsubj" style="font-size:var(--text-title);font-weight:var(--weight-semibold)">Your plan changes on 1 January</div>
+    <div class="rfrom">
+      <span class="av t3 s40">S</span>
+      <div class="who"><div><span class="n">Streamly</span> <span class="a">&lt;no-reply@legal.streamly.example&gt;</span> <span class="a unsub" style="margin-left:6px">Unsubscribe</span></div>
+        <div class="to-line"><span>to me</span><a class="link" id="sd"><span id="sdt">Show details</span><i class="ic ic-down" id="sdi" style="width:12px;height:12px"></i></a></div></div>
+      <span class="when">Thu 10 Dec 2026, 18:28</span>
+      <span class="btn icon sm subtle"><i class="ic ic-star"></i></span>
+    </div>
+    <div id="det" hidden style="border-top:1px solid var(--line);margin-top:4px">
+      <div class="rd-details">
+        <section><h5>Recipients &amp; routing</h5><div class="kv2">
+          <span>From</span><span>Streamly <span class="sub">no-reply@legal.streamly.example</span></span>
+          <span>To</span><span>me <span class="sub">robin@example.com</span></span>
+          <span>Sent</span><span>10 Dec 2026, 18:28</span>
+          <span>Received</span><span>10 Dec 2026, 18:28 <span class="sub">by mail.example.com</span></span></div></section>
+        <section><h5>Authentication &amp; security</h5><div class="rd-chips" id="auth"></div></section>
+        <section><h5>Identifiers &amp; threading</h5><div class="kv2">
+          <span>Message ID</span><span class="mono small" style="user-select:all">1-IGqE-iTMWSqXDb4.reAA@mta-152.example</span>
+          <span>Thread</span><span class="mono small">kbv</span></div></section>
+        <section><h5>Message properties</h5><div class="kv2">
+          <span>Subject</span><span>Your plan changes on 1 January</span>
+          <span>Size</span><span>21 KB <span class="muted small">· multipart/alternative</span></span></div></section>
+        <section class="full" style="border-top:1px solid var(--line);padding-top:14px"><h5>Spam analysis</h5><div class="kv2" id="spam" style="grid-template-columns:110px 1fr"></div></section>
+      </div>
+    </div>
+  </div>
+  <div style="padding:8px 28px 40px;color:var(--text);max-width:720px;line-height:1.55">
+    <p>Hi Robin,</p><p>From 1 January your plan includes offline downloads on two devices. Nothing changes in what you pay.</p><p>The Streamly team</p>
+  </div>
+</main>
+</template>
+<script>
+var CASES = {
+  'AI verdict': { chips: [['ok', 'SPF', 'Pass', 'bounces@em.streamly.example'], ['ok', 'DKIM', 'Pass', 'streamly.example'], ['ok', 'DMARC', 'Pass', 'policy reject'], ['ok', 'Reverse DNS', 'Pass', '159.183.189.153'], ['ok', 'Spam score', '−4.3', 'ham', 'shield']],
+    rows: [['Verdict', '<span class="chip success"><i class="ic ic-check"></i>Clean</span>'], ['Score', '−4.30 <span class="muted small">(spam at 5.00)</span>'], ['AI verdict', '<span class="chip success"><i class="ic ic-sparkle"></i>TRANSACTIONAL</span>'], ['Server header', '<span class="mono small">X-Spam-Status: No</span>']] },
+  'No AI review': { chips: [['ok', 'SPF', 'Pass', 'notify.example.net'], ['neutral', 'SPF (HELO)', 'None', 'mta4.send.example'], ['ok', 'DKIM', 'Pass', 'notify.example.net'], ['ok', 'DMARC', 'Pass', 'policy reject'], ['ok', 'Reverse DNS', 'Pass', '69.72.43.9'], ['ok', 'Spam score', '1.9', 'ham', 'shield']],
+    rows: [['Verdict', '<span class="chip success"><i class="ic ic-check"></i>Clean</span>'], ['Score', '1.89 <span class="muted small">(spam at 5.00)</span>'], ['AI verdict', '<span class="muted">Not run on this message</span>'], ['Server header', '<span class="mono small">X-Spam-Status: No</span>']] },
+  'Spam': { chips: [['bad', 'SPF', 'Fail', 'cheap-pills.example'], ['neutral', 'DKIM', 'None', ''], ['bad', 'DMARC', 'Fail', 'policy none'], ['amber', 'Reverse DNS', 'Mismatch', '203.0.113.7'], ['bad', 'Spam score', '11.2', 'spam', 'shield']],
+    rows: [['Verdict', '<span class="chip error"><i class="ic ic-spam"></i>Spam</span>'], ['Score', '11.20 <span class="muted small">(spam at 5.00)</span>'], ['AI verdict', '<span class="chip error"><i class="ic ic-sparkle"></i>PHISHING · asks for a password on a look-alike site</span>'], ['Server header', '<span class="mono small">X-Spam-Status: Yes</span>']] },
+  'Own server': { chips: [['neutral', 'Delivered', 'Local', 'from another account on mail.example.com']],
+    rows: [['Verdict', '<span class="chip outline">Not scanned</span>'], ['', '<span class="muted small">Mail between accounts on your own server isn’t spam-checked.</span>']] }
+};
+function setState(s) {
+  var c = CASES[s];
+  $('#auth').innerHTML = c.chips.map(function (x) {
+    var ic = x[4] === 'shield' ? 'ic-shield' : (x[0] === 'ok' ? 'ic-check' : x[0] === 'bad' ? 'ic-close' : x[0] === 'amber' ? 'ic-warn' : 'ic-minus');
+    var cls = x[0] === 'ok' ? '' : x[0];
+    return '<span class="auth-chip ' + cls + '"><i class="ic ' + ic + '"></i><b>' + x[1] + '</b><span class="st">' + x[2] + '</span>' + (x[3] ? '<span class="d">· ' + x[3] + '</span>' : '') + '</span>';
+  }).join('');
+  $('#spam').innerHTML = c.rows.map(function (r) { return '<span>' + r[0] + '</span><span>' + r[1] + '</span>'; }).join('');
+}
+window.onShell = function () {
+  setState('AI verdict');
+  $('#sd').onclick = function () { var d = $('#det'); d.hidden = !d.hidden; $('#sdt').textContent = d.hidden ? 'Show details' : 'Hide details'; $('#sdi').className = 'ic ' + (d.hidden ? 'ic-down' : 'ic-up'); };
+  $('#sd').click();
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>
