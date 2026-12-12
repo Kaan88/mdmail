@@ -28,7 +28,8 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             // its own section, shown only while drafts of a removed account wait
             ("Recover drafts", "recover drafts restore drafts removed account"),
             ("Account", "storage usage quota"),
-            ("All mail", "All mail view All mail folder selection Show Hide Include Exclude Use defaults"),
+            ("Lists in the sidebar", "all mail show hide unified unread unified starred"),
+            (super::account::FOLDERS, "all mail folder selection include exclude use defaults find a folder"),
             ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version reply-only replies only"),
             ("My other addresses", "personal addresses new address remove address"),
         ],
@@ -137,16 +138,27 @@ pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
 pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
     // mdmail also names a row by its choices and its button text; they count as its name.
     let mut name = row.label.clone();
-    for text in row.options.iter().chain(matches!(row.kind.as_str(), "button" | "value").then_some(&row.text)) {
+    for text in row.options.iter().chain(matches!(row.kind.as_str(), "button" | "value" | "account-card").then_some(&row.text)) {
         name.push(' '); name.push_str(text);
     }
     // An account row keeps its email and server in `desc`; they name the account.
     if row.key.starts_with("accounts.remove.") { name.push(' '); name.push_str(&row.desc); }
+    if row.kind == "meter" && row.label == "Storage usage" { name.push_str(" quota"); }
     row_matches(&name, &row.desc, &row_aliases(&row.key).join(" "), q)
 }
 
 fn row_aliases(key: &str) -> &'static [&'static str] {
     match key {
+        "account.security" => &["Authentication", "How you sign in"],
+        "settings.account" => &["Selected account"],
+        "accounts.add" => &["Add another account", "Add account", "Sign in to mdmail"],
+        "account.sign-out" => &["Sign out", "Log out", "Logout", "Log off", "Sign off"],
+        "subAddressDelimiter" => &["Character before an address tag", "Sub-address delimiter"],
+        "all-mail:all:" => &["All mail view", "Show", "Hide"],
+        crate::unified::UNREAD_PREF => &["Unified unread"],
+        crate::unified::STARRED_PREF => &["Unified starred"],
+        "all-mail:reset:" => &["Use defaults", "All mail folder selection"],
+        k if k.starts_with("all-mail:folder:") => &["Include", "Exclude"],
         "theme" => &["Light or dark", "Theme", "Theme and colour mode", "Colour mode", BW_DARK_MODE],
         "hoverActionsMode" => &["Hover actions", "Message row hover actions"],
         "notificationSoundChoice" => &["Tone", "Sounds"],
@@ -267,8 +279,9 @@ pub(super) fn dependency(key: &str) -> Option<(&'static str, &'static str)> {
         "signaturePosition" => ("signatureReplyForwardEnabled", "Available when signatures on replies and forwards are on."),
         "signatureSeparatorEnabled" => ("signature", "Available when signatures are on."),
         "replyIdentityMatch" => ("autoSelectReplyIdentity", "Available when you reply from the receiving address."),
-        "unifiedCrossAccount" | "tintListRowsByAccount" | "all-mail:all:" => ("enableUnifiedMailbox", "Available when Unified mailbox is on."),
-        key if key.starts_with("all-mail:") => ("all-mail:all:", "Available when All mail view is shown."),
+        "unifiedCrossAccount" | "tintListRowsByAccount" | "all-mail:all:" | crate::unified::UNREAD_PREF
+        | crate::unified::STARRED_PREF => ("enableUnifiedMailbox", "Available when Unified mailbox is on."),
+        key if key.starts_with("all-mail:") || key == super::account::FOLDER_ACCOUNT => ("enableUnifiedMailbox", "Available when Unified mailbox is on."),
         "unreadBadgeAllAccounts" => ("faviconUnreadBadge", "Available when the taskbar unread count is on."),
         "emailNotificationSound" | "pushNotifyInboxOnly" => ("emailNotificationsEnabled", "Available when mail notifications are on."),
         "calendarNotificationSound" => ("calendarNotificationsEnabled", "Available when event notifications are on."),
@@ -288,7 +301,6 @@ pub(super) fn parent_off(rows: &[SettingRow], parent: &str) -> bool {
     let Some(row) = rows.iter().find(|row| row.key == parent) else { return false };
     let enabled = match parent {
         "mvInboxType" | "hoverActionsMode" => row.index == 1,
-        "all-mail:all:" => row.text == "Hide",
         "accent" => row.options.get(row.index as usize).is_some_and(|label| label == "Custom colour"),
         _ => row.on,
     };
@@ -357,7 +369,8 @@ impl<'a> Scopes<'a> {
     pub(super) fn row(&self, row: &SettingRow) -> Option<Scope> {
         use Scope::*;
         let key = row.key.as_str();
-        if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details")
+        if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details" | "account-card")
+            || key == super::account::SEARCH_FOLDERS
             || matches!(key, "settings.account" | super::ai::TAB) || key.starts_with(super::ai::SELECT) {
             return None;
         }

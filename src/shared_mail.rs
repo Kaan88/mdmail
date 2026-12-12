@@ -262,13 +262,6 @@ pub(crate) fn migrate_all_folders(prefs: &mut serde_json::Map<String, Value>, cl
     changed
 }
 
-fn save_ids(key: &str, owner: &str, ids: Vec<String>) {
-    let p = Settings::load();
-    let mut map = p.prefs.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
-    map.insert(owner.into(), json!(ids));
-    settings::set_pref(key, Value::Object(map));
-}
-
 pub fn valid_pref(v: &Value) -> bool {
     v.as_object().is_some_and(|m| m.values().all(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
 }
@@ -342,22 +335,45 @@ fn setting(kind: &str, key: String, label: &str, text: &str) -> SettingRow {
     SettingRow { kind: kind.into(), key, label: label.into(), text: text.into(), ..SettingRow::default() }
 }
 
-pub fn settings_rows(p: &Settings) -> Vec<SettingRow> {
+pub fn settings_rows(p: &Settings, email: &str, switch_account: bool, query: &str) -> Vec<SettingRow> {
     let owner = mail::folder_scope();
     if owner.is_empty() { return vec![]; }
-    let on = p.bool(ALL_VIEW, false);
-    let mut rows = vec![
-        setting("section", String::new(), "All mail", ""),
-        setting("button", format!("{ACTION}all:"), "All mail view", if on { "Hide" } else { "Show" }),
-    ];
     let boxes = mail::mailboxes();
     let selected = all_folder_ids(p, &owner, crate::livesync::current().as_deref()).unwrap_or_else(|| default_all_folders(&boxes));
-    for b in &boxes {
-        let Some((id, name)) = b["id"].as_str().zip(b["name"].as_str()) else { continue };
-        rows.push(setting("button", format!("{ACTION}folder:{id}"), name,
-            if selected.iter().any(|f| f == id) { "Exclude" } else { "Include" }));
+    let included = boxes.iter().filter(|b| b["id"].as_str().is_some_and(|id| selected.iter().any(|f| f == id))).count();
+    let mut all = setting("account-folder", format!("{ACTION}all:"), "All mail view", "");
+    all.on = p.bool(ALL_VIEW, false);
+    let mut heading = setting("section", String::new(), "Folders in the unified lists", "");
+    heading.desc = format!("{included} of {} folders included for this account.", boxes.len());
+    let mut lists = setting("section", String::new(), "Lists in the sidebar", "");
+    lists.desc = "These lists use the folders chosen below.".into();
+    let mut rows = vec![lists];
+    for (key, label) in [(crate::unified::UNREAD_PREF, "Unread"), (crate::unified::STARRED_PREF, "Starred")] {
+        let mut row = setting("account-folder", key.into(), label, "");
+        row.on = p.bool(key, false);
+        rows.push(row);
     }
-    rows.push(setting("button", format!("{ACTION}reset:"), "All mail folder selection", "Use defaults"));
+    rows.extend([all, heading]);
+    if switch_account {
+        rows.push(setting("button", "account.folder-owner".into(), "Folder account", email));
+    }
+    rows.push(setting("text", format!("{ACTION}find"), "Find a folder", query));
+    for (op, label, action) in [("include", "Include every folder", "All"), ("exclude", "Exclude every folder", "None"),
+        ("reset", "All mail folder selection", "Defaults")] {
+        let mut row = setting("button", format!("{ACTION}{op}:"), label, action);
+        if op == "reset" { row.desc = "Include Inbox and folders without a standard role.".into(); }
+        rows.push(row);
+    }
+    for (standard, title) in [(true, "Standard folders"), (false, "Your folders")] {
+        let folders = boxes.iter().filter(|b| b["role"].as_str().is_some_and(|r| !r.is_empty()) == standard)
+            .filter_map(|b| b["id"].as_str().zip(b["name"].as_str()));
+        rows.push(setting("section", String::new(), title, ""));
+        for (id, name) in folders {
+            let mut row = setting("account-folder", format!("{ACTION}folder:{id}"), name, "");
+            row.on = selected.iter().any(|f| f == id);
+            rows.push(row);
+        }
+    }
     rows
 }
 
@@ -368,30 +384,40 @@ pub fn default_all_folders(boxes: &[Value]) -> Vec<String> {
 
 pub fn change(key: &str) {
     let Some((op, target)) = key.strip_prefix(ACTION).and_then(|k| k.split_once(':')) else { return };
-    let mut prefs = Settings::load();
     let owner = mail::folder_scope();
-    let client = crate::livesync::current();
-    if migrate_all_folders(&mut prefs.prefs, client.as_deref()) {
-        if let Some(value) = prefs.prefs.get(ALL_FOLDERS) { settings::set_pref(ALL_FOLDERS, value.clone()); }
-    }
     if owner.is_empty() { return; }
-    match op {
-        "all" => settings::set_pref(ALL_VIEW, json!(!prefs.bool(ALL_VIEW, false))),
-        "folder" => {
-            let boxes = mail::mailboxes();
-            if !boxes.iter().any(|b| b["id"] == target) { return; }
-            let mut selected = all_folder_ids(&prefs, &owner, client.as_deref()).unwrap_or_else(|| default_all_folders(&boxes));
-            if let Some(i) = selected.iter().position(|id| id == target) { selected.remove(i); }
-            else { selected.push(target.into()); }
-            save_ids(ALL_FOLDERS, &owner, selected);
+    let client = crate::livesync::current();
+    let boxes = mail::mailboxes();
+    settings::with_live(|prefs| {
+        let migrated = migrate_all_folders(&mut prefs.prefs, client.as_deref());
+        if op == "all" {
+            let on = prefs.bool(ALL_VIEW, false);
+            prefs.prefs.insert(ALL_VIEW.into(), json!(!on));
+            prefs.save();
+            return;
         }
-        "reset" => {
+        let selection = match op {
+            "folder" if boxes.iter().any(|b| b["id"] == target) => {
+                let mut selected = all_folder_ids(prefs, &owner, client.as_deref()).unwrap_or_else(|| default_all_folders(&boxes));
+                if let Some(i) = selected.iter().position(|id| id == target) { selected.remove(i); }
+                else { selected.push(target.into()); }
+                Some(Some(selected))
+            }
+            "include" => Some(Some(boxes.iter().filter_map(|b| b["id"].as_str().map(str::to_owned)).collect())),
+            "exclude" => Some(Some(Vec::new())),
+            "reset" => Some(None),
+            _ => None,
+        };
+        if let Some(selection) = selection {
             let mut map = prefs.prefs.get(ALL_FOLDERS).and_then(Value::as_object).cloned().unwrap_or_default();
-            map.remove(&owner);
-            settings::set_pref(ALL_FOLDERS, Value::Object(map));
+            if let Some(ids) = selection { map.insert(owner, json!(ids)); }
+            else { map.remove(&owner); }
+            prefs.prefs.insert(ALL_FOLDERS.into(), Value::Object(map));
+            prefs.save();
+        } else if migrated {
+            prefs.save();
         }
-        _ => {}
-    }
+    });
 }
 
 

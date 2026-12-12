@@ -1742,7 +1742,7 @@ impl Shell {
         self.tree.sync(&rows, &tags, |f| f.id.starts_with("__") || !mail::mailbox_role(&f.id).is_empty());
         // An aggregate folder can disappear after a settings change.
         if self.open.as_ref().is_some_and(|id| self.tree.folder(id).is_none()
-            && all_mail_settings::is_mail_view_folder(id))
+            && crate::unified::is_folder(id))
         {
             if let Some(id) = inbox_id { self.open_folder(cx, &id); }
             else {
@@ -2048,7 +2048,10 @@ impl Shell {
 
     fn demo_search(&self, text: &str, folder_only: bool) -> Option<DemoList> {
         let Session::Demo { account } = self.session else { return None };
-        let folder = self.open.as_deref().filter(|f| folder_only && !matches!(*f, "__scheduled" | mail::STARRED | crate::unified::FOLDER_ID));
+        let folder = self.open.as_deref().filter(|f| folder_only && !matches!(*f, "__scheduled" | mail::STARRED));
+        if let Some(unified) = folder.filter(|id| crate::unified::is_folder(id)) {
+            return Some(self.demo_tabbed(DemoList::Search(demo::unified_hits(account, unified, self.demo_now, Some(text)))));
+        }
         Some(self.demo_tabbed(DemoList::Search(demo::search(account, text, self.demo_now, folder))))
     }
 

@@ -1352,7 +1352,7 @@ fn live_conversation_round_three() {
     unified::set_active(alice.clone());
     let deadline = Instant::now() + Duration::from_secs(20);
     let (emails, total, threads) = loop {
-        let (rows, total, threads) = unified::fetch(Some(tag.clone()), &HashMap::new(), &HashMap::new(), 50, true, false).unwrap();
+        let (rows, total, threads) = unified::fetch(Some(tag.clone()), &HashMap::new(), &HashMap::new(), 50, true, unified::View::Inboxes).unwrap();
         if rows.iter().any(|m| unified::real_id(m["id"].as_str().unwrap_or("")) == latest) { break (rows, total, threads); }
         assert!(Instant::now() < deadline, "search index did not show the unified fixture");
         std::thread::sleep(Duration::from_millis(100));

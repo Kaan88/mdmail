@@ -25,6 +25,7 @@ use mdshared_ui::toggle::{self, Toggle};
 use mdshared_ui::menu::{Item, MarkedItem};
 use serde_json::{json, Value};
 
+mod account;
 mod ai_split;
 mod catalog;
 mod filters;
@@ -83,7 +84,7 @@ fn action_help(r: &SettingRow) -> String {
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             lines_preview(&r.text, &r.desc),
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
-        "button" | "meter" | "identity" => r.desc.clone(),
+        "button" | "meter" | "identity" | "account-card" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -304,7 +305,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "section" if security::has_heading_action(r) => Row::header(" "),
         "section" | "empty" | "filter-space" => Row::header(r.label.clone()),
         "filter-code" => return None,
-        "toggle" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
+        "toggle" | "account-folder" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         "model" => Row::toggle(id, r.label.clone(), r.on),
         "select" if !r.options.is_empty() => {
             let opts: Vec<&str> = r.options.iter().map(|o| o.as_str()).collect();
@@ -322,6 +323,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
                 ("server.sec.app.expires" | "server.sec.key.expires", _) => "YYYY-MM-DD",
                 ("server.sec.app.ips" | "server.sec.key.ips", _) => "10.0.0.5, 192.168.1.0/24",
                 ("ai.translateTo", _) => "English",
+                (account::SEARCH_FOLDERS, _) => "Find a folder",
                 (OTHER_ADDRESS_INPUT, _) => "you@example.com",
                 _ => "",
             };
@@ -338,7 +340,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         // an address: an action row with a help line, drawn by the form with its Edit button, its
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
-        "identity" => Row::action(id, r.label.clone(), r.text.clone()),
+        "identity" | "account-card" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
         "button" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
@@ -381,7 +383,7 @@ fn lines_preview(text: &str, desc: &str) -> String {
 /// The line under a page's title (`docs/mockups/settings-*.html`).
 pub fn subtitle(id: &str) -> &'static str {
     match id {
-        settings::page::ACCOUNT => "Your sign-ins, the addresses you send from, and mail across accounts.",
+        settings::page::ACCOUNT => "The accounts on this computer, and the details of each.",
         settings::page::SECURITY => "How you sign in, and the passwords and keys other apps use.",
         settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
         settings::page::GENERAL => "Dates and times.",
@@ -545,6 +547,7 @@ pub struct Page {
     pub store: bool,
     /// The account page's lines.
     account: settings::Account,
+    account_view: account::View,
     pub managed_accounts: Vec<SettingRow>,
     pub login: Option<String>,
     other_address_input: String,
@@ -638,7 +641,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), security_width: security::COLUMN_W, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), security_width: security::COLUMN_W, match_flash: None, scope: String::new(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -786,6 +789,26 @@ impl Page {
 
     pub fn tab_id(&self) -> &str { self.tabs.get(self.tab).map(|t| t.id.as_str()).unwrap_or("") }
 
+    pub(super) fn toggle_account_addresses(&mut self) {
+        if self.tab_id() != settings::page::ACCOUNT { return; }
+        let open = self.query.is_empty() && self.rows.iter().any(|r| r.kind == "identity" || r.key == "server.ident.new");
+        self.account_view.set_addresses(!open);
+        if !self.query.is_empty() {
+            self.find.field_mut().set_text("");
+            self.search("");
+            self.account_view.reveal_addresses = true;
+            return;
+        }
+        self.load();
+    }
+
+    pub(super) fn edit_account_name(&mut self) -> Option<String> {
+        let key = self.rows.iter().find(|r| r.key == "account.name")?.options.first()?.clone();
+        self.account_view.show_addresses();
+        self.account_view.reveal_name = true;
+        Some(key)
+    }
+
     fn config(&self) -> crate::ai::Config {
         if self.store && self.tab_id() != crate::settings::page::AI { crate::ai::Config::load() } else { crate::ai::Config::load_local() }
     }
@@ -800,7 +823,10 @@ impl Page {
             self.ai_form = Some(if self.store { crate::assistant::config::Settings::load() } else { ai::for_file() });
             self.ai_saved = self.ai_form.clone();
         }
-        let rows = self.rows_of(&s, &id, &self.config());
+        let mut rows = self.rows_of(&s, &id, &self.config());
+        if id == settings::page::ACCOUNT {
+            self.account_view.rows(&mut rows, &self.query, &self.account.email, self.accounts_only);
+        }
         let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
             self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
         let (scope, mixed) = scopes.page(&id, &rows, &self.account.email);
@@ -829,13 +855,14 @@ impl Page {
             filtered
         };
         for row in &mut rows {
-            if let Some(scope) = (mixed && id != settings::page::SECURITY).then(|| scopes.row(row)).flatten() {
+            let folder_scope_visible = id == settings::page::ACCOUNT && (row.kind == "account-folder" || row.key == account::SEARCH_FOLDERS);
+            if let Some(scope) = (mixed && id != settings::page::SECURITY && !folder_scope_visible).then(|| scopes.row(row)).flatten() {
                 let label = scope.label();
                 row.desc = if row.desc.is_empty() { format!("{label}.") }
                     else if row.desc.starts_with(ai::KEY_REENTRY) { format!("{} {label}.", row.desc) }
                     else { format!("{label}. {}", row.desc) };
             }
-            if let Some((_, reason)) = catalog::dependency(&row.key) {
+            if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| id != settings::page::ACCOUNT || self.disabled.contains(&row.key)) {
                 row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
             }
         }
@@ -876,6 +903,7 @@ impl Page {
         }
         if !self.show_advanced && self.query.is_empty() {
             match id.as_str() {
+                settings::page::ACCOUNT => account::hide_advanced(&mut rows),
                 settings::page::SECURITY => security::hide_advanced(&mut rows),
                 _ => {}
             }
@@ -1100,9 +1128,9 @@ impl Page {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
         let same_page = self.form_tab == Some(self.tab);
-        let focused_rule = if same_page && tab == settings::page::FILTERS {
+        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT) {
             self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i))
-                .filter(|row| row.kind == "rule").map(|row| row.key.clone())
+                .filter(|row| !row.key.is_empty() && (row.kind == "rule" || tab == settings::page::ACCOUNT)).map(|row| row.key.clone())
         } else { None };
         // The toolkit remembers text history by row id. Our ids are positions in this page,
         // so a server refresh can also move a different setting into an existing id.
@@ -1124,7 +1152,12 @@ impl Page {
             } else {
                 Form::new("", controls)
             };
-            self.form = form.inline(if tab == settings::page::SECURITY { self.security_width } else { COLUMN_W }).style(form_style(None));
+            let column = match tab.as_str() {
+                settings::page::ACCOUNT => account::COLUMN,
+                settings::page::SECURITY => self.security_width,
+                _ => COLUMN_W,
+            };
+            self.form = form.inline(column).style(form_style(None));
             self.form.set_high_contrast(self.hc);
             self.form.set_undo(true);
         } else {
@@ -1135,8 +1168,10 @@ impl Page {
         self.form_tab = Some(self.tab);
         self.rows = rows;
         self.decorate();
-        if let Some(i) = focused_rule.and_then(|id| self.rows.iter().position(|row| row.kind == "rule" && row.key == id)) {
-            if self.form.focus_id() != Some(i as u32) { self.form.focus_row(i as u32); }
+        if let Some(i) = focused_key.and_then(|key| self.rows.iter().position(|row| row.key == key)) {
+            if let Some(id) = form_row(self.control_id(i), &self.rows[i]).and_then(|r| r.id()) {
+                if self.form.focus_id() != Some(id) { self.form.focus_row(id); }
+            }
         }
     }
 
@@ -1202,10 +1237,46 @@ impl Page {
                 let at = rows.iter().position(|r| r.kind == "section" && r.label == "Sub-addressing").unwrap_or(rows.len());
                 rows.splice(at..at, self.other_address_rows(s, login));
             }
-            // Signed-in accounts after the addresses, just above Multiple accounts
-            let at = rows.iter().position(|r| r.kind == "section" && r.label == "Multiple accounts").unwrap_or(rows.len());
-            rows.splice(at..at, self.managed_accounts.iter().cloned());
-            rows.extend(crate::shared_mail::settings_rows(s));
+            let signed_in = self.managed_accounts.iter().cloned();
+            rows.splice(0..0, signed_in);
+            if let Some(at) = rows.iter().position(|r| r.kind == "section" && r.label == "Account") {
+                let multiple = self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1;
+                let mut actions = Vec::new();
+                if multiple {
+                    actions.push(row_of("button", "settings.account".into(), "Selected account", "", &self.account.email));
+                }
+                if let Some(primary) = rows.iter().find(|r| r.kind == "identity" && r.options.iter().any(|o| o == crate::server_settings::IDENT_PRIMARY)) {
+                    let mut name = row_of("button", "account.name".into(), "Your name",
+                        "People see this next to your address when you send mail.", &primary.label);
+                    name.options.push(primary.key.clone());
+                    actions.push(name);
+                }
+                rows.splice(at + 1..at + 1, actions);
+            }
+            if let Some(auth) = rows.iter_mut().find(|r| r.label == "Authentication").filter(|r| !r.text.is_empty()) {
+                auth.kind = "button".into();
+                auth.key = "account.security".into();
+                auth.label = "How you sign in".into();
+            }
+            if let Some(key) = self.managed_accounts.iter().find(|r| r.key.starts_with("accounts.remove.") && r.text == "Sign out") {
+                let row = row_of("button", "account.sign-out".into(), "Sign out",
+                    "Remove this account from this computer. Your mail stays on the server.", &key.text);
+                let at = rows.iter().position(|r| r.kind == "section" && matches!(r.label.as_str(), "Your addresses" | "Sub-addressing")
+                    || r.label == "Could not load from the server").unwrap_or(rows.len());
+                rows.insert(at, row);
+            }
+            if let Some(at) = rows.iter().position(|r| r.label == "Could not load from the server") {
+                if let Some(heading) = rows.iter().skip(at + 1).position(|r| r.kind == "section" && r.label == "Your addresses") {
+                    let row = rows.remove(at + 1 + heading);
+                    rows.insert(at, row);
+                }
+            }
+            if self.waits_for_server() && !rows.iter().any(|r| r.kind == "section" && r.label == "Your addresses") {
+                let at = rows.iter().position(|r| r.kind == "section" && r.label == "Sub-addressing").unwrap_or(rows.len());
+                rows.insert(at, row_of("section", "".into(), "Your addresses", "Loading sending addresses from your mail server…", ""));
+            }
+            let folder_account = self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1;
+            rows.extend(crate::shared_mail::settings_rows(s, &self.account.email, folder_account, self.account_view.folder_query()));
         }
         if id == settings::page::AI && self.store && crate::device_sync::status().keys_locked {
             for row in rows.iter_mut().filter(|row| row.kind == "password" && row.key.starts_with("ai.c.")) {
@@ -1352,9 +1423,9 @@ impl Page {
                     self.form.set_disabled(id, self.disabled.contains(&row.key).then(|| row.desc.clone()));
                 }
                 if matches!(control, Some(Row::Toggle { .. })) {
-                    if row.kind == "model" {
+                    if matches!(row.kind.as_str(), "model" | "account-folder") {
                         self.form.show_as_checkbox(id);
-                        self.form.set_row_code(id, &row.desc);
+                        self.form.set_row_code(id, if row.kind == "model" { &row.desc } else { "" });
                     } else {
                         self.form.show_as_switch(id);
                         self.form.set_row_code(id, "");
@@ -1385,7 +1456,9 @@ impl Page {
             if matches!(control, Some(Row::Action { .. })) {
                 let has = |f: &str| row.options.iter().any(|x| x == f);
                 let mut c = RowControls::new();
-                if row.kind == "identity" {
+                if row.kind == "account-card" {
+                    c = account::card_controls(row);
+                } else if row.kind == "identity" {
                     c = c.button(row.text.clone());
                     if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
                     if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
@@ -1481,6 +1554,9 @@ impl Page {
             return false;
         }
         let id = settings::page_def(page).map_or(page, |d| d.id);
+        if id == settings::page::ACCOUNT && matches!(page, "addresses" | "identities") {
+            self.account_view.show_addresses();
+        }
         // `rules` (Rules & auto-reply) aliases Filters; its out-of-office keys went to Out of office
         let id = if id == settings::page::FILTERS && key.starts_with("server.vacation.") { settings::page::VACATION } else { id };
         match self.tabs.iter().position(|t| t.id == id) { Some(i) => self.open(i), None => false }
@@ -1629,6 +1705,13 @@ impl Page {
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
         let Some(r) = self.form_row_index(id).map(|i| self.rows[i].clone()) else { return Act::None };
         if r.key.is_empty() || self.disabled.contains(&r.key) { return Act::None; }
+        if r.key == account::ALL_MAIL_VIEW || r.key.starts_with("all-mail:folder:") {
+            return if matches!(v, FormValue::Bool(on) if on != r.on) { Act::Button(r.key) } else { Act::None };
+        }
+        if r.key == account::SEARCH_FOLDERS {
+            if let FormValue::Text(query) = v { self.account_view.filter(&query); self.load(); }
+            return Act::Redraw;
+        }
         // the field model: a wrong value stays in its field with the error under it
         if let (Some(commit::Commit::Field), FormValue::Text(t)) = (commit::of(&r), &v) {
             if let Some(message) = commit::field_error(&r.key, t) { return self.refuse(&r.key, t, message); }
@@ -1798,6 +1881,7 @@ impl Page {
                     self.other_address_input = t;
                     return Act::Redraw;
                 }
+                if key == account::SEARCH_FOLDERS { return self.apply(id, FormValue::Text(t)); }
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 self.update_security_create();
                 Act::Redraw
@@ -1834,6 +1918,7 @@ impl Page {
                     "button" | "memory-note" => Act::Button(if matches!(press, Some(ControlPress { slot: Slot::Pill, .. })) {
                         security::secondary_action(&r.key).unwrap_or_else(|| r.key.clone())
                     } else { r.key.clone() }),
+                    "account-card" => account::card_action(r, press),
                     // An address's Edit button or chosen overflow action.
                     "identity" => match press {
                         Some(ControlPress { slot: Slot::Button, .. }) => Act::Button(r.key.clone()),
@@ -2115,7 +2200,9 @@ impl Page {
         let mut o = self.form.key_with_repeat(key, mods, typed, repeat);
         if self.ai_split_tab_boundary(&o, key, mods) { o = Outcome::Redraw; }
         // the form's Close button is not shown: Tab goes past it
-        if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != crate::settings::page::AI { o = self.form.key_with_repeat(key, mods, typed, repeat); }
+        if *key == KeyName::Tab && self.form.focus_on_close() && self.tab_id() != settings::page::AI {
+            o = self.form.key_with_repeat(key, mods, typed, repeat);
+        }
         // the page is not a dialog: Escape does not leave it
         if o == Outcome::Closed { o = Outcome::Unused; }
         let a = self.outcome(o);
@@ -2506,8 +2593,6 @@ impl Page {
             Some(_) => Rect::new(nav.x, nav.y, nav.w, (nav.h - NAV_ROW - 13.0).max(0.0)),
             None => nav,
         };
-        self.nav_area = nav;
-        if self.nav_reveal { self.reveal_nav(self.tab); }
         if let Some(i) = pinned {
             let line = nav.bottom() + 6.0;
             p.fill(Rect::new(nav.x + 12.0, line, nav.w - 24.0, 1.0), pal.line);
@@ -2515,6 +2600,8 @@ impl Page {
             self.draw_nav_row(p, pal, i, r, text, radius, anim);
             self.nav.push((i, r));
         }
+        self.nav_area = nav;
+        if self.nav_reveal { self.reveal_nav(self.tab); }
         let clip = p.clip(nav);
         let top = nav.y + 10.0;
         // the chosen page's fill and accent bar glide to the page chosen (`fluent::MOVE`), held as
@@ -2592,8 +2679,10 @@ impl Page {
         }
         let filters = self.tab_id() == settings::page::FILTERS;
         let security = self.tab_id() == settings::page::SECURITY;
+        let account = self.tab_id() == settings::page::ACCOUNT;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
-        let pad = if security { ((page.w - security::COLUMN_W) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
+        let pad = if account { ((page.w - account::COLUMN) / 2.0).max(24.0_f32.min(page.w * 0.07)).round() }
+            else if security { ((page.w - security::COLUMN_W) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
             else if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else { PAGE_PAD.min(page.w * 0.06).round() };
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
@@ -2615,12 +2704,15 @@ impl Page {
             let chip = Rect::new(page.x + pad, scope_y, chip_width, chip_height);
             p.rbox(chip, super::tokens::RADIUS_CHIP, pal.on);
             p.text(Face::Ui, m.text_small, chip.x + chip_pad, chip.cy(), &self.scope, pal.text, (chip.w - 2.0 * chip_pad).max(0.0));
-            chip.bottom() + chip_pad
+            chip.bottom() + if account { 14.0 } else { chip_pad }
         };
         // the find box has the keyboard: no caret in the page (two carets otherwise)
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
         let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
+        if account {
+            body.w = (body.w - 6.0).max(0.0);
+        }
         let mut editor_palette = *pal;
         let pal = if filter_editor {
             p.fill_a(page, [0, 0, 0], 0.23);
@@ -2668,6 +2760,10 @@ impl Page {
                 self.security_width = width;
                 self.form = std::mem::replace(&mut self.form, Form::new("", vec![])).inline(width);
             }
+        } else if account {
+            style.card_fill = Some(pal.page);
+            style.row_pad_y = Some(5.0);
+            style.row_pad_y_help = Some(6.0);
         }
         if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
@@ -2677,6 +2773,20 @@ impl Page {
                 self.form.focus_row(self.control_id(index));
             }
         }
+        if account && self.account_view.reveal_name {
+            if let Some(i) = self.row_by_key(settings::page::ACCOUNT, "server.ident.f.name") {
+                self.account_view.reveal_name = false;
+                self.reveal_match = false;
+                self.form.layout(p, body);
+                self.form.focus_row(self.control_id(i));
+            }
+        }
+        if account && std::mem::take(&mut self.account_view.reveal_addresses) {
+            if let Some(i) = self.row_by_key(settings::page::ACCOUNT, account::ADDRESSES) {
+                self.form.layout(p, body);
+                self.form.focus_row(self.control_id(i));
+            }
+        }
         if let Some(id) = self.ai_reveal_focus.take().filter(|&id| self.form.focus_id() == Some(id)) {
             self.form.layout(p, body);
             self.form.focus_row(id);
@@ -2684,7 +2794,9 @@ impl Page {
         if self.reveal_match {
             self.reveal_match = self.server_loading && self.rows.iter().any(|r| r.label == "Loading settings…");
             let preferred = security.then(|| security::search_target(&self.rows, &self.query)).flatten();
-            let matched = preferred.or_else(|| self.rows.iter().position(|row| row.kind != "section" && catalog::row_hit(row, &self.query)));
+            let exact = account.then(|| self.rows.iter().position(|row| row.kind != "section"
+                && (row.label.eq_ignore_ascii_case(&self.query) || row.text.eq_ignore_ascii_case(&self.query)))).flatten();
+            let matched = preferred.or(exact).or_else(|| self.rows.iter().position(|row| row.kind != "section" && catalog::row_hit(row, &self.query)));
             let row = matched.or_else(|| self.rows.iter().position(|row| row.kind != "section")).unwrap_or_default();
             let index = self.form_index(row);
             self.form.layout(p, body);
@@ -2703,6 +2815,7 @@ impl Page {
         let caret_on = super::caret::on(want, row);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
         if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
+        if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
@@ -2736,7 +2849,7 @@ impl Page {
     /// a quota with no limit has its help line only.
     fn draw_meters(&self, p: &mut Painter, pal: &Palette, body: Rect) {
         let clip = p.clip(body);
-        let fill = if pal.dark { pal.bar } else { pal.field };
+        let fill = if self.tab_id() == settings::page::ACCOUNT { pal.page } else if pal.dark { pal.bar } else { pal.field };
         for (i, row) in self.rows.iter().enumerate() {
             if row.kind != "meter" { continue; }
             let Some(fi) = self.form_index(i) else { continue };
@@ -2861,6 +2974,7 @@ mod tests {
 
     #[test]
     fn first_identity_click_survives_a_pending_text_change_and_form_rebuild() {
+        let _scope = settings::CacheScope::new();
         let mut page = Page::new(false, settings::Account::default());
         page.srv = Some(crate::server_settings::demo_identities());
         assert!(page.open_id("addresses"));
@@ -3749,6 +3863,93 @@ mod tests {
     }
 
     #[test]
+    fn account_search_reveals_hidden_controls_and_uses_the_existing_keys() {
+        let _scope = settings::CacheScope::new();
+        Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(false)));
+        crate::mail::install_mailboxes("demo", "demo", vec![
+            json!({"id":"box", "name":"Inbox", "role":"inbox"}),
+            json!({"id":"purchase", "name":"Receipts"}),
+        ]);
+        let mut p = Page::new(false, settings::Account {
+            email: "robin@example.com".into(), username: "robin".into(), server: "https://mail.example.com".into(),
+            auth: "Single sign-on".into(), ..Default::default()
+        });
+        p.srv = Some(crate::server_settings::demo_identities());
+        p.open_id("account");
+        for key in ["subAddressDelimiter", account::ALL_MAIL_VIEW, "server.ident.new", "hideAccountSwitcher"] {
+            assert!(p.row_by_key(settings::page::ACCOUNT, key).is_none(), "{key}");
+        }
+        for (query, key) in [
+            ("authentication", "account.security"),
+            ("character before an address tag", "subAddressDelimiter"),
+            ("sub-address delimiter", "subAddressDelimiter"),
+            ("switch account", "hideAccountSwitcher"),
+            ("delete address", account::ADDRESSES),
+            ("replies only", "server.ident.offer:i2"),
+            ("bcc", account::ADDRESSES),
+            ("all mail view", account::ALL_MAIL_VIEW),
+            ("use defaults", "all-mail:reset:"),
+            ("include", "all-mail:folder:purchase"),
+            ("unified starred", crate::unified::STARRED_PREF),
+        ] {
+            p.search(query);
+            assert_eq!(p.tab_id(), settings::page::ACCOUNT, "{query}");
+            assert!(p.row_by_key(settings::page::ACCOUNT, key).is_some(), "{query}: {key}");
+        }
+        p.search("");
+        assert!(p.row_by_key(settings::page::ACCOUNT, "subAddressDelimiter").is_none());
+        assert!(p.row_by_key(settings::page::ACCOUNT, "server.ident.new").is_none());
+        crate::mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn account_options_follow_the_unified_switch_and_filter_the_displayed_folders() {
+        let _scope = settings::CacheScope::new();
+        crate::mail::install_mailboxes("demo", "demo", vec![
+            json!({"id":"box", "name":"Inbox", "role":"inbox"}),
+            json!({"id":"purchase", "name":"Receipts"}),
+        ]);
+        let mut p = Page::new(false, settings::Account::default());
+        assert!(p.open_id("account"));
+        let id = p.row_by_key(settings::page::ACCOUNT, "enableUnifiedMailbox").unwrap() as u32;
+        assert_eq!(p.apply(id, FormValue::Bool(true)), Act::Applied("enableUnifiedMailbox".into()));
+        let find = p.row_by_key(settings::page::ACCOUNT, account::SEARCH_FOLDERS).unwrap() as u32;
+        p.apply(find, FormValue::Text("rece".into()));
+        assert!(p.row_by_key(settings::page::ACCOUNT, "all-mail:folder:box").is_none());
+        assert!(p.row_by_key(settings::page::ACCOUNT, "all-mail:folder:purchase").is_some());
+        crate::shared_mail::change("all-mail:exclude:");
+        assert_eq!(crate::shared_mail::all_folder_ids(&Settings::load(), "demo", None), Some(vec![]));
+        crate::shared_mail::change("all-mail:include:");
+        assert_eq!(crate::shared_mail::all_folder_ids(&Settings::load(), "demo", None).unwrap().len(), 2);
+        crate::shared_mail::change("all-mail:reset:");
+        assert_eq!(crate::shared_mail::all_folder_ids(&Settings::load(), "demo", None), None);
+        p.apply(id, FormValue::Bool(false));
+        assert!(p.row_by_key(settings::page::ACCOUNT, account::SEARCH_FOLDERS).is_none());
+        crate::mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn account_column_is_centred_and_has_room_below_the_last_setting() {
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id(settings::page::ACCOUNT));
+        let mut bitmap = mdshared_text::Bitmap::new(1200, 760);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pal = super::super::metrics::Colours::new(false).pal;
+        let mut anim = Animator::new();
+        for width in [1200.0, 390.0] {
+            let area = Rect::new(0.0, 0.0, width, 760.0);
+            page.draw_page(&mut painter, &pal, area, &Metrics::DEFAULT, false, &mut anim);
+            let column = page.form.column_rect();
+            assert!(column.w <= account::COLUMN);
+            assert!(column.right() <= area.right() - 14.0);
+            if width > account::COLUMN { assert!((column.cx() - area.cx()).abs() <= 2.0); }
+            let last = page.form.rows().last();
+            assert!(matches!(last, Some(Row::Header(title)) if title.is_empty()));
+        }
+    }
+
+    #[test]
     fn search_reveals_the_form_row_when_the_source_contains_an_undrawn_row() {
         let mut page = Page::new(false, settings::Account::default());
         page.query = "needle".into();
@@ -4083,6 +4284,7 @@ mod tests {
 
     #[test]
     fn the_storage_meter_is_a_row_with_its_bar() {
+        let _scope = settings::CacheScope::new();
         // the meter row was built (server_settings quota_rows) but form_row dropped it
         let srv = crate::server_settings::demo_identities();
         srv.lock().unwrap().quota = crate::ui::demo::mail_quota_objects(0);
