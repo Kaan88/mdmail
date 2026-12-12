@@ -24,7 +24,7 @@ fn index() -> &'static [PageEntry] {
 fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
     match page {
         settings::page::ACCOUNT => &[
-            ("Signed-in accounts", "sign in again add account switch account repair remove sign out log out logout log off sign off"),
+            ("Signed-in accounts", "sign in again add account repair remove sign out log out logout log off sign off"),
             // its own section, shown only while drafts of a removed account wait
             ("Recover drafts", "recover drafts restore drafts removed account"),
             ("Account", "storage usage quota"),
@@ -46,7 +46,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
         ],
         settings::page::VACATION => &[
             ("Out of office", "vacation autoreply away holiday auto-reply automatic reply reply to from (optional) until (optional)"),
-            // the template picker sits in Message (the demo's Template preview is found by its own heading)
+            // the template picker sits in Message (Template preview is left out: only the demo draws it)
             ("Message", "subject message HTML unsaved message save message discard edits out-of-office template fill the subject and message use template"),
             ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
         ],
@@ -55,7 +55,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             // a filter's options are in its editor: with none open, they lead to the list to open one
             ("Filters", FILTER_OPTIONS),
             ("Filter options", FILTER_OPTIONS),
-            ("Server rules", "rules kept on the server Outlook web admin read-only"),
+            ("Server rules", "rules kept on the server Outlook read-only"),
             ("Script", "Sieve active script edit the mail filter script"),
         ],
         settings::page::FOLDERS => &[
@@ -117,12 +117,16 @@ fn row_matches(name: &str, desc: &str, keywords: &str, q: &str) -> bool {
     }
 }
 
+/// Old page ids that only keep old links working: a typed word finds the page's rows, not the
+/// whole page (the old Spam page's settings are now single rows on Message list).
+const LINK_ONLY_ALIASES: [&str; 1] = ["spam"];
+
 /// A page matches by its name, its id, its aliases and earlier names (Bulwark: label, id and
 /// `tabKeywords` as one text).
 pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
     let mut text = format!("{label} {}", id.replace('_', " "));
     if let Some(page) = settings::page_def(id) {
-        for alias in page.aliases { text.push(' '); text.push_str(&alias.replace('_', " ")); }
+        for alias in page.aliases.iter().filter(|alias| !LINK_ONLY_ALIASES.contains(alias)) { text.push(' '); text.push_str(&alias.replace('_', " ")); }
         for name in page.earlier_names { text.push(' '); text.push_str(name); }
     }
     matches_all_words(&text, q)
