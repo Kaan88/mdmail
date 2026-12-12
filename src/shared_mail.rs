@@ -97,11 +97,10 @@ fn can(folder: &Value, right: &str) -> bool { folder["myRights"][right] == true 
 
 pub fn may_add(box_: &Value) -> bool { can(box_, "mayAddItems") }
 
-fn source_rights(action: &str, permanent: bool, read_after: bool) -> &'static [&'static str] {
+fn source_rights(action: &str, read_after: bool) -> &'static [&'static str] {
     match action {
         "read" | "unread" | "read!" | "unread!" => &["maySetSeen"],
         "star" | "unstar" | "pin" | "unpin" | "tag" => &["maySetKeywords"],
-        "delete" if permanent => &["mayDelete"],
         "delete" if read_after => &["mayRemoveItems", "maySetSeen"],
         "spam" | "notspam" => &["mayRemoveItems", "maySetKeywords"],
         "delete" | "archive" | "move" => &["mayRemoveItems"],
@@ -124,7 +123,6 @@ fn message_rights(
             return Err(match *right {
                 "maySetSeen" => "You don’t have permission to change read status in this shared folder.",
                 "maySetKeywords" => "You don’t have permission to change flags or tags in this shared folder.",
-                "mayDelete" => "You don’t have permission to delete permanently from this shared folder.",
                 _ => "You don’t have permission to remove mail from this shared folder.",
             });
         }
@@ -138,7 +136,7 @@ pub fn check_selection(c: &Client, rows: &[String], message: impl Fn(&str) -> Op
 {
     let Some(row) = rows.first() else { return Ok(()) };
     let Some((_, account, _)) = folder_ref(row) else { return Ok(()) };
-    let rights = source_rights(action, permanent, read_after);
+    let rights = source_rights(action, !permanent && read_after);
     if rights.is_empty() { return Ok(()); }
     account_writable(c, account)?;
     let boxes = unified::row_boxes(row).ok_or("The shared message’s folders are unavailable.")?;
@@ -441,10 +439,10 @@ mod tests {
         let row = unified::row_id(LOGIN, Some("team"), "message");
         let m = json!({"mailboxIds": {"in": true}});
         let account = Account { id: "team".into(), name: "Team".into(), error: None, boxes: vec![
-            json!({"id": "in", "role": "inbox", "myRights": {"maySetSeen": true, "maySetKeywords": false, "mayRemoveItems": true}}),
+            json!({"id": "in", "role": "inbox", "myRights": {"maySetSeen": true, "maySetKeywords": false, "mayRemoveItems": true, "mayDelete": false}}),
             json!({"id": "archive", "role": "archive", "myRights": {"mayAddItems": false}}),
             json!({"id": "trash", "role": "trash", "myRights": {"mayAddItems": true}}),
-            json!({"id": "restricted", "myRights": {}}),
+            json!({"id": "restricted", "myRights": {"mayDelete": true}}),
         ] };
         install("own".into(), LOGIN.into(), vec![account]);
         scope(&c, true);
@@ -454,7 +452,9 @@ mod tests {
         for action in ["star", "pin", "tag:work", "untag:work", "spam"] {
             assert!(check_message(&c, &row, Some(&m), action, false, false, None).unwrap_err().contains("flags or tags"), "{action}");
         }
-        assert!(check_message(&c, &row, Some(&m), "delete", true, false, None).unwrap_err().contains("permanently"));
+        assert!(check_message(&c, &row, Some(&m), "delete", true, false, None).is_ok());
+        let restricted = json!({"mailboxIds": {"restricted": true}});
+        assert!(check_message(&c, &row, Some(&restricted), "delete", true, false, None).is_err());
         assert!(check_message(&c, &row, Some(&m), "archive", false, false, None).unwrap_err().contains("destination"));
         assert!(check_message(&c, &row, Some(&m), "delete", false, true, None).is_ok());
         assert!(check_message(&c, &row, Some(&m), "movein:ignored", false, false, Some("trash")).is_ok());

@@ -54,6 +54,8 @@ pub(super) struct MailRetry {
     pub ids: Vec<String>,
     pub action: String,
     pub expanded: bool,
+    /// The original memberships checked by a search move, including a reversible Delete.
+    pub move_scope: Option<Vec<(String, String)>>,
     pub folder: String,
     /// The question before the action (a delete for good) was already answered.
     pub confirmed: bool,

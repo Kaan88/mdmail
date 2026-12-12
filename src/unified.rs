@@ -306,12 +306,17 @@ pub fn row_boxes(id: &str) -> Option<Vec<Value>> {
     SOURCE_BOXES.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned())
 }
 
-/// The roles of the folders `m` is in, among `boxes` (its own account's folders).
+/// The roles of the folders `m` is in. An uncached membership still counts as a folder.
 pub fn roles_in(boxes: &[Value], m: &Value) -> Vec<String> {
-    boxes.iter().filter_map(|b| {
+    let mut roles: Vec<_> = boxes.iter().filter_map(|b| {
         let id = b["id"].as_str()?;
         (m["mailboxIds"][id] == true).then(|| b["role"].as_str().unwrap_or("").to_owned())
-    }).collect()
+    }).collect();
+    let unknown = m["mailboxIds"].as_object().into_iter().flatten()
+        .filter(|(id, member)| **member == true && !boxes.iter().any(|b| b["id"].as_str() == Some(id)))
+        .count();
+    roles.resize(roles.len() + unknown, String::new());
+    roles
 }
 
 /// Whether the "All inboxes" folder is shown (Settings > Appearance > Unified mailbox).
@@ -769,6 +774,13 @@ pub fn shared_apply(c: &Client, account: &str, ids: &[String], action: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_review_foreign_roles_account_for_uncached_mailbox_memberships() {
+        let boxes = vec![json!({"id": "trash", "role": "trash"})];
+        let message = json!({"mailboxIds": {"trash": true, "uncached": true, "not-a-member": false}});
+        assert_eq!(roles_in(&boxes, &message), vec!["trash".to_string(), String::new()]);
+    }
 
     #[test]
     fn all_mail_queries_use_the_folder_settings_scope() {

@@ -2794,6 +2794,20 @@ pub fn conversation_move_scope(ids: &[String]) -> Vec<(String, String)> {
 
 pub fn replaces_mailboxes(action: &str) -> bool { matches!(action, "delete" | "spam" | "notspam") }
 
+/// For the adaptive Archive control, remove the membership that gave the control its meaning.
+pub fn archive_move_scope(ids: &[String], role: &str) -> Vec<(String, String)> {
+    ids.iter().filter_map(|id| {
+        let message = email(id).or_else(|| conv_message(id))?;
+        let source = message["mailboxIds"].as_object()?.iter()
+            .find(|(folder, member)| **member == true && mailbox_role(folder) == role)?.0;
+        Some((crate::unified::real_id(id).to_string(), source.clone()))
+    }).collect()
+}
+
+pub fn records_plain_move(action: &str) -> bool {
+    matches!(action, "delete" | "archive") || action.starts_with("move:")
+}
+
 pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     if p.permanent && p.action == "delete" {
         let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
@@ -2802,7 +2816,7 @@ pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> 
         return Ok(());
     }
     if !p.expanded {
-        if matches!(p.action.as_str(), "delete" | "archive") {
+        if records_plain_move(&p.action) {
             let (destinations, failures) = plain_move(c, p)?;
             p.restore_destinations = destinations;
             p.failures = failures;
@@ -3032,7 +3046,9 @@ fn plain_move(c: &Client, p: &ApplyPlan) -> Result<(HashMap<String, Value>, Vec<
     let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
     let client = scoped.as_ref().unwrap_or(c);
     let target_role = if p.action == "archive" { "archive" } else { "trash" };
-    let groups = if p.shared.is_none() && p.action == "archive" && !p.received.is_empty() {
+    let groups = if let Some(target) = p.action.strip_prefix("move:") {
+        vec![(target.to_string(), p.ids.clone())]
+    } else if p.shared.is_none() && p.action == "archive" && !p.received.is_empty() {
         archive_targets(client, &p.received, &p.archive_mode)?
     } else {
         let target = if p.shared.is_some() {

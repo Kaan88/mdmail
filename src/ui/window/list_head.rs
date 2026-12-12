@@ -269,6 +269,13 @@ impl Shell {
         a.label_for(unread, junk)
     }
 
+    pub(super) fn selection_summary_actions(&self, ids: &[String]) -> [(&'static str, bool); 5] {
+        std::array::from_fn(|i| {
+            let action = SelAct::ALL[i];
+            (self.sel_label(action, ids), self.selection_action_allowed(&self.sel_cmd(action, ids), ids))
+        })
+    }
+
     /// The mail command of a selection bar action on `ids`.
     fn sel_cmd(&self, a: SelAct, ids: &[String]) -> reading::Cmd {
         use reading::Cmd;
