@@ -778,8 +778,10 @@ pub const PAGES: [PageDef; 22] = [
     PageDef { id: page::DESKTOP, label: "Desktop app", group: "top", parts: &[all("desktop"), all("mailapp")], aliases: &[], earlier_names: &["Default mail app", "Startup", "Link handling"] },
     PageDef { id: page::APPEARANCE, label: "Appearance", group: "top", parts: &[Part { tab: "appearance", only: &[], except: &["Multiple accounts"] }], aliases: &[], earlier_names: &[] },
     PageDef { id: page::ACCESSIBILITY, label: "Accessibility", group: "top", parts: &[all("accessibility")], aliases: &[], earlier_names: &[] },
-    PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[page::RETENTION], earlier_names: &["Deleting & retention", "Deleting & archiving", "Retention"] },
-    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading")], aliases: &["spam"], earlier_names: &[] },
+    PageDef { id: page::MESSAGE_LIST, label: "Message list", group: "mail", parts: &[all("message_list")], aliases: &[page::RETENTION, "spam"], earlier_names: &["Deleting & retention", "Deleting & archiving", "Retention"] },
+    // `spam` was the old Spam page's id: its score setting is gone, and Spam's retention and
+    // permanent delete are on Message list
+    PageDef { id: page::READING, label: "Reading", group: "mail", parts: &[all("reading")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::COMPOSING, label: "Composing", group: "mail", parts: &[all("composing")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::FOLDERS, label: "Folders & tags", group: "mail", parts: &[all("organize")], aliases: &[page::ORGANIZE], earlier_names: &[] },
     // `rules` was Rules & auto-reply's id: a bare old link opens Filters, a keyed one routes by key

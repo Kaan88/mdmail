@@ -24,10 +24,12 @@ fn index() -> &'static [PageEntry] {
 fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
     match page {
         settings::page::ACCOUNT => &[
-            ("Signed-in accounts", "sign in again add account switch account repair remove sign out recover drafts log out logout log off sign off"),
+            ("Signed-in accounts", "sign in again add account repair remove sign out log out logout log off sign off"),
+            // its own section, shown only while drafts of a removed account wait
+            ("Recover drafts", "recover drafts restore drafts removed account"),
             ("Account", "storage usage quota"),
             ("All mail", "All mail view All mail folder selection Show Hide Include Exclude Use defaults"),
-            ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version"),
+            ("Your addresses", "identities edit address add address delete address set as primary your name email address reply-to bcc signature formatted signature plain-text version reply-only replies only"),
             ("My other addresses", "personal addresses new address remove address"),
         ],
         settings::page::SECURITY => &[
@@ -38,24 +40,30 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("API keys", "key name expires allowed IPs create API key revoke"),
             ("Encryption at rest", "encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
             ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption smime OpenPGP certificate"),
-            ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again"),
-            ("Create masked address", "new masked address website (optional) domain description (optional) refresh"),
+            // Refresh shows under the list when it can't load; with the list, its row matches by its own text
+            ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again refresh"),
+            ("Create masked address", "new masked address website (optional) domain description (optional)"),
         ],
         settings::page::VACATION => &[
-            ("Out of office", "vacation autoreply away holiday auto-reply automatic reply reply to from (optional) until (optional) out-of-office template template preview fill the subject and message use template"),
-            ("Message", "subject message HTML unsaved message save message discard edits"),
+            ("Out of office", "vacation autoreply away holiday auto-reply automatic reply reply to from (optional) until (optional)"),
+            // the template picker sits in Message (Template preview is left out: only the demo draws it)
+            ("Message", "subject message HTML unsaved message save message discard edits out-of-office template fill the subject and message use template"),
             ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
         ],
         settings::page::FILTERS => &[
             ("Filters", "rules new filter add filter edit filter reload retry apply filter to matching messages cancel preview add condition remove condition add action remove action move up move down check inbox delete filter show each filter's conditions and actions drag reorder move above it"),
+            // a filter's options are in its editor: with none open, they lead to the list to open one
+            ("Filters", FILTER_OPTIONS),
+            ("Filter options", FILTER_OPTIONS),
+            ("Server rules", "rules kept on the server Outlook read-only"),
             ("Script", "Sieve active script edit the mail filter script"),
-            ("Filter options", "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter where in the list suggested placement at the top at the bottom"),
         ],
         settings::page::FOLDERS => &[
             ("Email tags", "new tag tag name rename tag colour color delete tag"),
             ("Your folders", "new folder create rename delete folder folder subscription counter folder message count folder icon"),
             ("Standard folder roles", "inbox drafts sent trash archive spam junk"),
         ],
+        settings::page::COMPOSING => &[("Email templates", "templates new template edit template delete template save template placeholders favourite Bulwark")],
         settings::page::RECOVERY => &[("Recover deleted items", "restore recoverable messages deleted mail load more sign in again")],
         settings::page::CALENDAR => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
         settings::page::CONTACTS => &[("Address books", "new address book create address book name default address book set as default delete address book")],
@@ -67,6 +75,8 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
         _ => &[],
     }
 }
+
+const FILTER_OPTIONS: &str = "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter where in the list suggested placement at the top at the bottom";
 
 // Bulwark 1.22.2 `lib/settings-search.ts`: `searchWords`, `matchesAllWords`, `matchesSubResult`.
 
@@ -107,12 +117,16 @@ fn row_matches(name: &str, desc: &str, keywords: &str, q: &str) -> bool {
     }
 }
 
+/// Old page ids that only keep old links working: a typed word finds the page's rows, not the
+/// whole page (the old Spam page's settings are now single rows on Message list).
+const LINK_ONLY_ALIASES: [&str; 1] = ["spam"];
+
 /// A page matches by its name, its id, its aliases and earlier names (Bulwark: label, id and
 /// `tabKeywords` as one text).
 pub(super) fn page_hit(id: &str, label: &str, q: &str) -> bool {
     let mut text = format!("{label} {}", id.replace('_', " "));
     if let Some(page) = settings::page_def(id) {
-        for alias in page.aliases { text.push(' '); text.push_str(&alias.replace('_', " ")); }
+        for alias in page.aliases.iter().filter(|alias| !LINK_ONLY_ALIASES.contains(alias)) { text.push(' '); text.push_str(&alias.replace('_', " ")); }
         for name in page.earlier_names { text.push(' '); text.push_str(name); }
     }
     matches_all_words(&text, q)
@@ -132,19 +146,19 @@ pub(super) fn row_hit(row: &SettingRow, q: &str) -> bool {
 fn row_aliases(key: &str) -> &'static [&'static str] {
     match key {
         "theme" => &["Light or dark", "Theme", "Theme and colour mode", "Colour mode", BW_DARK_MODE],
-        "hoverActionsMode" => &["Hover and swipe actions", "Message row hover actions"],
+        "hoverActionsMode" => &["Hover actions", "Message row hover actions"],
         "notificationSoundChoice" => &["Tone", "Sounds"],
-        "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC"],
+        // it also lets a reminder flash the taskbar (bounce the Dock)
+        "desktop.notificationsEnabled" => &["Show notifications on this device", "Turn on for this device", "This PC", BW_TASKBAR],
         "filenameSpaceReplacement" => &["Spaces"],
-        "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge", BW_TASKBAR],
+        "faviconUnreadBadge" => &["Badge", "Taskbar badge", "Unread badge", "taskbar"],
         crate::notify::PREVIEW_KEY => &["Previews", "Preview"],
-        "spam.showClean" => &["Show for clean mail too"],
         // Writing held these two before Proofreading was split off (Bulwark names the section Proofreading)
         "spellCheck" | "writingLanguage" => &["Writing", "Spell check", "Spelling", "Proofreading"],
         "ai.effort" => &["Effort"],
         "senderFavicons" => &["Sender pictures from the web", "logos", "BIMI", "DNS", "favicon"],
         // short technical words that were only in the description (the matcher skips descriptions for one short word)
-        "contacts.import" => &["vCard", "VCF", "CSV"],
+        "contacts.import" => &["vCard", "VCF"],
         "contacts.export" => &["vCard", "VCF"],
         "emailNotificationSound" | "calendarNotificationSound" => &["Audio", "Beep", "Chime", "Sounds"],
         "signatureSeparatorEnabled" => &["RFC", "dashes", "separator"],
@@ -187,7 +201,8 @@ fn row_aliases(key: &str) -> &'static [&'static str] {
         crate::trust::POLICY_KEY => &["Privacy", "Privacy & security", BW_REMOTE_CONTENT, BW_BLOCK_IMAGES],
         "mailLayout" => &[BW_READING_PANE],
         "firstDayOfWeek" => &[BW_WEEK_START],
-        "deleteAction" => &[BW_EMPTY_TRASH],
+        // what empties Trash by itself; Delete action only says what deleting a message does
+        "retentionTrashDays" => &[BW_EMPTY_TRASH],
         "signatureNewMailEnabled" => &[BW_SIGNATURE],
         // wave 3: Bulwark's own words for these rows, so a search with either finds them
         "markReadOnReply" => &["Mark read after reply", "Read after forwarding"],
@@ -203,24 +218,29 @@ const WARNINGS: &str = "Warnings before sending";
 const BW_SIGNATURE: &str = "signature email signature sign-off footer";
 const BW_TEXT_SIZE: &str = "font size bigger text larger text zoom";
 const BW_REMOTE_CONTENT: &str = "remote images external content tracking pixels trusted senders";
-const BW_VERSION: &str = "version update about source code GitHub license";
-const BW_TRAY: &str = "tray system tray notification area background close to tray minimize to tray";
+const BW_VERSION: &str = "version update about";
+const BW_TRAY: &str = "tray system tray notification area background close to tray";
 const BW_AUTOSTART: &str = "autostart startup start with Windows launch at login open at login run at startup";
 const BW_DEFAULT_APP: &str = "default mail app default email program mailto email links";
-const BW_UPDATES: &str = "updates update new version beta channel";
+const BW_UPDATES: &str = "updates update new version";
 const BW_TASKBAR: &str = "taskbar flash blink Dock bounce attention";
-const BW_QUIET_HOURS: &str = "quiet hours do not disturb silent mute night";
+const BW_QUIET_HOURS: &str = "do not disturb silent mute";
 const BW_THREADS: &str = "threads thread conversation view conversations";
 const BW_BLOCK_IMAGES: &str = "block images remote images load images external images";
 const BW_DARK_MODE: &str = "dark mode light mode night mode dark theme";
 const BW_READING_PANE: &str = "reading pane preview pane split view";
 const BW_WEEK_START: &str = "week start start of week Monday Sunday";
 const BW_EMPTY_TRASH: &str = "empty trash trash bin deleted items";
-const BW_DO_NOT_DISTURB: &str = "quiet hours mute silence";
+const BW_DO_NOT_DISTURB: &str = "mute silence";
+
+/// Backup & sync's sections that hold device sync alone: without a settings store (the demo)
+/// they are not shown, with their rows.
+pub(super) const DEVICE_SYNC_SECTIONS: [&str; 2] = ["Devices", "This device only"];
 
 pub(super) fn page_has_rows(id: &str, q: &str, store: bool) -> bool {
     sections(id, q).next().is_some() || index().iter().find(|page| page.id == id).is_some_and(|page| page.rows.iter().any(|row| {
-        (store || !(row.key == "admin.key" || row.label == "Stalwart admin" || row.key.starts_with("deviceSync.")))
+        (store || !(row.key == "admin.key" || row.label == "Stalwart admin" || row.key.starts_with("deviceSync.")
+            || (row.kind == "section" && DEVICE_SYNC_SECTIONS.contains(&row.label.as_str()))))
             && row_hit(row, q)
     }))
 }
@@ -431,8 +451,8 @@ mod tests {
         // Bulwark synonyms
         for (q, id, key) in [("dark mode", "appearance", "theme"), ("autostart", "desktop", "desktop.startAtLogin"),
             ("reading pane", "appearance", "mailLayout"), ("threads", "message_list", "disableThreading"),
-            ("block images", "privacy", crate::trust::POLICY_KEY), ("quiet hours", "notifications", "doNotDisturb"),
-            ("empty trash", "message_list", "deleteAction"), ("zoom", "accessibility", "fontSize")] {
+            ("block images", "privacy", crate::trust::POLICY_KEY), ("do not disturb", "notifications", "doNotDisturb"),
+            ("empty trash", "message_list", "retentionTrashDays"), ("zoom", "accessibility", "fontSize")] {
             assert!(page(id).rows.iter().any(|r| r.key == key && row_hit(r, q)), "{q}");
         }
         // wave 3: Bulwark's rows, on Bulwark's pages

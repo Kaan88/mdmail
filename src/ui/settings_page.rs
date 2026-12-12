@@ -383,7 +383,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::ACCESSIBILITY => "Reading, contrast, motion and the keyboard.",
         settings::page::MESSAGE_LIST => "How the list of messages looks and sorts.",
         settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
-        settings::page::READING => "Opening messages, attachments, spam scores and downloads.",
+        settings::page::READING => "Opening messages, attachments and downloads.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
         settings::page::VACATION => "The automatic reply while you are away.",
@@ -1165,7 +1165,8 @@ impl Page {
                 Err(_) => rows.push(row("value", String::new(), "Could not read saved notes.", "", "")),
             }
             if let Ok(chats) = crate::assistant::chat_archive::list(account) {
-                if !chats.is_empty() { rows.push(row("section", String::new(), "Chat history", "Saved transcripts for this account.", "")); }
+                rows.push(row("section", String::new(), "Chat history", "Saved transcripts for this account.", ""));
+                if chats.is_empty() { rows.push(row("value", String::new(), "No saved chats.", "", "")); }
                 for chat in chats {
                     let Some(id) = chat["id"].as_str().filter(|id| crate::login_store::valid_id(id)) else { continue; };
                     let title: String = chat["messages"][0]["text"].as_str().unwrap_or("Chat").chars().take(70).collect();
@@ -1189,7 +1190,14 @@ impl Page {
                 row.desc.push_str(" Synced keys are locked on this device.");
             }
         }
-        if !self.store { rows.retain(|row| !row.key.starts_with("deviceSync.")); }
+        if !self.store {
+            // device sync's own sections go with its rows, not left empty
+            let mut sync_only = false;
+            rows.retain(|row| {
+                if row.kind == "section" { sync_only = catalog::DEVICE_SYNC_SECTIONS.contains(&row.label.as_str()); }
+                !sync_only && !row.key.starts_with("deviceSync.")
+            });
+        }
         if catalog::account_page(id) && self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1 {
             rows.insert(0, row_of("button", "settings.account".into(), "", "", "Switch account"));
         }
@@ -2698,6 +2706,24 @@ mod tests {
         store.delete(&other, hidden).unwrap();
     }
 
+    #[test]
+    fn chat_history_says_when_no_chat_is_saved() {
+        let key = crate::login_store::new_id();
+        let mut page = Page::new(true, settings::Account::default());
+        page.login = Some(key.clone());
+        assert!(page.open_id("ai"));
+        let tab = page.row_by_key("ai", ai::TAB).unwrap();
+        page.apply(tab as u32, FormValue::Choice(2));
+        let heading = page.rows.iter().position(|r| r.kind == "section" && r.label == "Chat history").expect("the heading with no chats");
+        assert_eq!(page.rows.get(heading + 1).map(|r| r.label.as_str()), Some("No saved chats."));
+        let chat = crate::login_store::new_id();
+        crate::assistant::chat_archive::save(&key, &chat, vec![serde_json::json!({"text": "Hello there"})], || true).unwrap();
+        page.load();
+        assert!(page.rows.iter().any(|r| r.key == format!("chat.view.{chat}") && r.label == "Hello there"), "{:?}", page.rows);
+        assert!(!page.rows.iter().any(|r| r.label == "No saved chats."));
+        crate::assistant::chat_archive::remove(&key, &chat).unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -3538,6 +3564,85 @@ mod tests {
         for q in ["API address", "API key", "Base URL", "Test connection", "Thinking effort", "Saved prompts", "Path to claude", "Chat history"] {
             assert!(catalog::page_has_rows("ai", &q.to_lowercase(), true), "{q}");
         }
+    }
+
+    #[test]
+    fn each_fixed_search_lands_on_the_control_it_names_or_on_nothing() {
+        use settings::page;
+        // a query, the page it opens and a row it shows there (before the server's rows are read,
+        // a section's heading stands for them)
+        for (query, destination, label) in [
+            ("email templates", page::COMPOSING, "Email templates"),
+            ("new template", page::COMPOSING, "Email templates"),
+            ("server rules", page::FILTERS, "Server rules"),
+            ("stop processing", page::FILTERS, "Filters"),
+            ("rejection message", page::FILTERS, "Filters"),
+            ("use template", page::VACATION, "Message"),
+            ("out-of-office template", page::VACATION, "Message"),
+            ("reply-only", page::ACCOUNT, "Your addresses"),
+            ("replies only", page::ACCOUNT, "Your addresses"),
+            ("recover drafts", page::ACCOUNT, "Recover drafts"),
+            ("empty trash", page::MESSAGE_LIST, "Trash retention (days)"),
+            ("dock bounce", page::NOTIFICATIONS, "Show system notifications"),
+            ("swipe", "", ""),
+            ("show for clean mail", "", ""),
+            ("csv", "", ""),
+            ("minimize to tray", "", ""),
+            ("quiet hours", "", ""),
+            ("source code", "", ""),
+            ("beta channel", "", ""),
+            ("template preview", "", ""),
+            // no Switch account under Signed-in accounts: the word finds the switcher's own setting
+            ("switch account", page::ACCOUNT, "Hide account switcher"),
+        ] {
+            let mut p = Page::new(false, settings::Account::default());
+            p.search(query);
+            if destination.is_empty() {
+                assert!(p.shown().is_empty(), "{query}: {:?}", p.shown().iter().map(|&i| p.tabs[i].id.clone()).collect::<Vec<_>>());
+                continue;
+            }
+            assert_eq!(p.tab_id(), destination, "{query}");
+            assert!(p.rows.iter().any(|row| row.label == label), "{query}: {:?}", p.rows);
+        }
+        // the unread badge no longer answers for taskbar flashing, nor hover actions for swiping
+        let mut p = Page::new(false, settings::Account::default());
+        p.search("flash");
+        assert!(p.rows.iter().all(|r| r.key != "faviconUnreadBadge"), "{:?}", p.rows);
+        assert_eq!(catalog::sections(page::ACCOUNT, "switch account").count(), 0);
+        // with removed drafts waiting, their own section and its Restore buttons are found
+        let mut p = Page::new(false, settings::Account::default());
+        let row = |kind: &str, key: &str, label: &str, text: &str| SettingRow { kind: kind.into(), key: key.into(), label: label.into(), text: text.into(), ..Default::default() };
+        p.managed_accounts = vec![row("section", "", "Signed-in accounts", ""), row("button", "accounts.add", "Add another account", "Add account"),
+            row("section", "", "Recover drafts", ""), row("value", "", "Lunch", "From a removed account"),
+            row("button", "recovery.restore:d1:k1", "ann@example.test", "Restore here")];
+        p.search("recover drafts");
+        assert_eq!(p.tab_id(), page::ACCOUNT);
+        assert!(p.rows.iter().any(|r| r.key == "recovery.restore:d1:k1"), "{:?}", p.rows);
+        assert!(!p.rows.iter().any(|r| r.key == "accounts.add"), "{:?}", p.rows);
+        // spam: the old page id opens Message list, where Spam's retention is; Reading has no spam setting
+        assert_eq!(settings::page_def("spam").map(|d| d.id), Some(page::MESSAGE_LIST));
+        let mut p = Page::new(false, settings::Account::default());
+        p.search("spam");
+        assert!(p.shown().iter().all(|&i| p.tabs[i].id != page::READING));
+        // a typed "spam" shows Message list's spam rows, not the whole page as the old id would
+        assert!(!catalog::page_hit(page::MESSAGE_LIST, "Message list", "spam"));
+        assert!(catalog::page_hit(page::MESSAGE_LIST, "Message list", "retention"));
+        assert!(p.open_id(page::MESSAGE_LIST));
+        assert!(p.rows.iter().any(|r| r.key == "retentionJunkDays"), "{:?}", p.rows);
+        assert!(!p.rows.iter().any(|r| r.key == "retentionTrashDays"), "{:?}", p.rows);
+        // Server rules is not an admin setting: "admin" stays with Security's Stalwart admin
+        assert!(catalog::sections(page::FILTERS, "admin").next().is_none());
+        assert!(!subtitle(page::READING).contains("spam"));
+        // Refresh on Security is under the masked address list, which is always drawn
+        assert_eq!(catalog::sections(page::SECURITY, "refresh").collect::<Vec<_>>(), ["Masked addresses"]);
+        // device sync's own sections: found with a settings store, not in the demo
+        for q in ["this device only", "last sync"] {
+            assert!(catalog::page_has_rows(page::BACKUP, q, true), "{q}");
+            assert!(!catalog::page_has_rows(page::BACKUP, q, false), "{q}");
+        }
+        let mut demo = Page::new(false, settings::Account::default());
+        assert!(demo.open_id(page::BACKUP));
+        assert!(demo.rows.iter().all(|r| !(r.kind == "section" && catalog::DEVICE_SYNC_SECTIONS.contains(&r.label.as_str()))), "{:?}", demo.rows);
     }
 
     #[test]
