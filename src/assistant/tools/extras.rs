@@ -89,6 +89,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
     let parsed = sieve::parse(&script.text);
     if parsed.locked { return Err("The script was edited by hand. Open the Settings script editor to change it.".into()); }
     let mut list = parsed.metadata["rules"].as_array().cloned().unwrap_or_default();
+    let mut placement = String::new();
     let rule = if add {
         let (conds, mut acts, any) = parse_rows(a, &script.extensions)?;
         let mut folders = vec![];
@@ -102,7 +103,9 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
         }
         let rule = rules::build_rule(&Value::Null, None, str_arg(a, "name"), any, &conds, &acts, &folders,
             a["stop"] == true, a["includeSpam"] == true, str_arg(a, "from_date"), str_arg(a, "to_date"))?;
-        list.push(rule.clone());
+        let (index, label) = rules::placement(&list, &rule, rules::Placement::Suggested);
+        placement = filter_placement_details(&list, &rule, index, &label);
+        list.insert(index, rule.clone());
         rule
     } else {
         let id = str_arg(a, "id");
@@ -121,11 +124,38 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
         ("reject", " This rejects matching mail and can send a rejection response.")]
         .iter().filter(|(k, _)| kinds.contains(k)).map(|x| x.1).collect();
     let message = format!("{verb} filter “{}” on {}.{effect}", str_arg(&rule, "name"), describe_account(&t));
-    let details = format!("{}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
+    let details = format!("{}{placement}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
     a["_target"] = records::pin(&t);
     a["_script"] = json!({"state": script.state, "before": script.text, "after": text, "rule": rule["id"], "add": add});
     a["_details"] = json!(details);
     Ok(message)
+}
+
+fn filter_placement_details(existing: &[Value], rule: &Value, at: usize, placement: &str) -> String {
+    let mut details = format!("\n\nSuggested placement: {placement} (position {}).", at + 1);
+    let blocked = rules::blocked_by_insertion(existing, rule, at);
+    if !blocked.is_empty() {
+        details.push_str("\n\nFilters this will block");
+        for filter in blocked {
+            details.push_str(&format!("\n- {}", rules::rule_name(filter)));
+        }
+    }
+    details
+}
+
+#[cfg(test)]
+#[test]
+fn filter_approval_lists_only_filters_the_suggested_insertion_will_block() {
+    let rule = |name, comparison, value, stop| json!({"name": name,
+        "conditions": [{"field":"subject", "comparator": comparison, "value": value}],
+        "actions": [{"type":"keep"}], "stopProcessing": stop});
+    let existing = [rule("Disk is full", "is", "Disk full", false), rule("Other", "is", "Build failed", false),
+        rule("Disk is low", "is", "Disk space low", false)];
+    let new = rule("New", "contains", "disk", true);
+    let (at, caption) = rules::placement(&existing, &new, rules::Placement::Suggested);
+    let details = filter_placement_details(&existing, &new, at, &caption);
+    assert_eq!(details, "\n\nSuggested placement: At the top (position 1).\n\nFilters this will block\n- Disk is full\n- Disk is low");
+    assert!(!filter_placement_details(&existing, &new, existing.len(), "At the bottom").contains("Filters this will block"));
 }
 
 /// The conditions, actions and match mode a proposal asks for: the `conditions` / `actions`

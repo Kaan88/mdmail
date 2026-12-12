@@ -177,7 +177,14 @@ pub fn build_rule(base: &Value, id: Option<&str>, name: &str, any: bool, conds: 
 /// "From contains a@b, c@d and Subject is not X → Move to folder Newsletters, Mark as read"
 pub fn summary(r: &Value) -> String {
     let join = if r["matchType"] == "any" { " or " } else { " and " };
-    let conds: Vec<String> = conds_of(r).iter().map(|c| {
+    let mut s = format!("{} → {}", condition_labels(r).join(join), action_labels(r).join(", "));
+    if r["stopProcessing"] == true && !acts_of(r).iter().any(|a| a.kind == "stop") { s.push_str(" · then stop"); }
+    if let Some(u) = r["activeUntil"].as_str() { s.push_str(&format!(" · until {}", local_day(&json!(u)))); }
+    s
+}
+
+fn condition_labels(r: &Value) -> Vec<String> {
+    conds_of(r).iter().map(|c| {
         let f = FIELDS.iter().find(|x| x.0 == c.field).map(|x| x.1).unwrap_or("If");
         match c.field.as_str() {
             "all" => "Every message".to_string(),
@@ -185,26 +192,160 @@ pub fn summary(r: &Value) -> String {
             "attachment" if c.cmp == "has_any" => "Has an attachment".to_string(),
             _ => format!("{f} {} {}", cmp_label(&c.cmp), c.value),
         }
-    }).collect();
-    let acts: Vec<String> = acts_of(r).iter().map(|a| {
+    }).collect()
+}
+
+fn action_labels(r: &Value) -> Vec<String> {
+    acts_of(r).iter().map(|a| {
         let l = ACTS.iter().find(|x| x.0 == a.kind).map(|x| x.1).unwrap_or("act");
-        if a.value.is_empty() { l.to_string() } else { format!("{l} {}", a.value) }
-    }).collect();
-    let mut s = format!("{} → {}", conds.join(join), acts.join(", "));
-    if r["stopProcessing"] == true && !acts_of(r).iter().any(|a| a.kind == "stop") { s.push_str(" · then stop"); }
-    if let Some(u) = r["activeUntil"].as_str() { s.push_str(&format!(" · until {}", local_day(&json!(u)))); }
-    s
+        let copy = if a.kind == "forward" && a.keep_copy { " (keep a copy)" } else { "" };
+        if a.value.is_empty() { l.to_string() } else { format!("{l} {}{copy}", a.value) }
+    }).collect()
+}
+
+pub const STOP_PILL: &str = "Stops later filters";
+
+/// The empty entry separates the If and Then lines.
+pub fn card_pills(rule: &Value, show: bool) -> Vec<String> {
+    if !show { return vec![]; }
+    let mut pills = Vec::new();
+    let join = if rule["matchType"] == "any" { "or" } else { "and" };
+    for label in condition_labels(rule) {
+        if !pills.is_empty() { pills.push(join.into()); }
+        pills.push(label.trim().into());
+    }
+    pills.push(String::new());
+    pills.extend(action_labels(rule).into_iter().filter(|a| a != "Don't apply later filters"));
+    if stops(rule) { pills.push(STOP_PILL.into()); }
+    if let Some(day) = rule["activeUntil"].as_str() { pills.push(format!("Active through {}", local_day(&json!(day)))); }
+    pills
 }
 
 /// The rules with `id` moved one place up (-1) or down (+1).
 pub fn moved(rules: &[Value], id: &str, dir: i32) -> Vec<Value> {
-    let mut v = rules.to_vec();
-    if let Some(i) = v.iter().position(|r| r["id"] == id) {
-        let j = i as i64 + dir as i64;
-        if j >= 0 && (j as usize) < v.len() { v.swap(i, j as usize); }
-    }
-    v
+    let Some(from) = rules.iter().position(|r| r["id"] == id) else { return rules.to_vec() };
+    let Some(to) = from.checked_add_signed(dir as isize).filter(|&to| to < rules.len()) else { return rules.to_vec() };
+    move_to_gap(rules, id, to + usize::from(to > from))
 }
+
+/// A drop line identifies a gap in the original list, including the gap after the last row.
+pub fn move_to_gap(rules: &[Value], id: &str, gap: usize) -> Vec<Value> {
+    let mut ordered = rules.to_vec();
+    if let Some(from) = rules.iter().position(|r| r["id"] == id).filter(|_| gap <= rules.len()) {
+        let rule = ordered.remove(from);
+        ordered.insert(gap - usize::from(from < gap), rule);
+    }
+    ordered
+}
+
+pub fn stops(rule: &Value) -> bool {
+    rule["stopProcessing"] == true || rule["actions"].as_array().into_iter().flatten().any(|a| a["type"] == "stop")
+}
+
+fn files_mail(rule: &Value) -> bool {
+    rule["actions"].as_array().into_iter().flatten().any(|a| matches!(a["type"].as_str(), Some("move" | "copy")))
+}
+
+/// Prove that the later condition implies the earlier one using positive literal comparisons.
+/// Each alternative in a value list needs its own proof.
+fn implies(later: &Value, earlier: &Value) -> bool {
+    if earlier["field"] == "all" { return true; }
+    let field = later["field"].as_str().unwrap_or_default();
+    if later["field"] != earlier["field"] || !matches!(field, "from" | "to" | "cc" | "subject" | "header") {
+        return false;
+    }
+    if field == "header" {
+        let name = later["headerName"].as_str().unwrap_or_default();
+        if !header_ok(name) || !name.eq_ignore_ascii_case(earlier["headerName"].as_str().unwrap_or_default()) { return false; }
+    }
+    let later_cmp = later["comparator"].as_str().unwrap_or_default();
+    let earlier_cmp = earlier["comparator"].as_str().unwrap_or_default();
+    let later_keys = vals(&later["value"]);
+    let earlier_keys = vals(&earlier["value"]);
+    !later_keys.is_empty() && later_keys.iter().all(|key| {
+        let key = key.to_ascii_lowercase();
+        earlier_keys.iter().any(|value| {
+            let value = value.to_ascii_lowercase();
+            match (later_cmp, earlier_cmp) {
+                ("contains" | "is", "contains") => key.contains(&value),
+                ("is", "is") => key == value,
+                ("address_is", "address_is") | ("domain_is", "domain_is") if matches!(field, "from" | "to" | "cc") => key == value,
+                ("address_is", "domain_is") if matches!(field, "from" | "to" | "cc") => key.rsplit_once('@').is_some_and(|(_, domain)| domain == value),
+                _ => false,
+            }
+        })
+    })
+}
+
+/// The first earlier filter that can be shown to catch all messages of this filter.
+pub fn blocker(rules: &[Value], later: &Value) -> Option<usize> {
+    if later["enabled"] == false { return None; }
+    let later_conditions = later["conditions"].as_array().filter(|c| !c.is_empty())?;
+    if crate::sieve::period_tests(later).is_none() { return None; }
+    rules.iter().position(|earlier| {
+        if earlier["enabled"] == false || !stops(earlier)
+            || earlier.get("activeFrom").is_some() || earlier.get("activeUntil").is_some()
+            || earlier["actions"].as_array().is_none_or(Vec::is_empty)
+            || (earlier["includeSpam"] != true && files_mail(earlier) && (later["includeSpam"] == true || !files_mail(later)))
+        {
+            return false;
+        }
+        let Some(conditions) = earlier["conditions"].as_array().filter(|c| !c.is_empty()) else { return false };
+        let valid_headers = |conditions: &[Value]| conditions.iter().all(|c| {
+            c["field"] != "header" || c["headerName"].as_str().is_some_and(header_ok)
+        });
+        if !valid_headers(conditions) || !valid_headers(later_conditions) { return false; }
+        // An all-of filter has one branch. An any-of filter has one branch per condition.
+        let covered = |branch: &[Value]| {
+            let proven = |required: &Value| branch.iter().any(|c| implies(c, required));
+            if earlier["matchType"] == "any" { conditions.iter().any(proven) } else { conditions.iter().all(proven) }
+        };
+        if later["matchType"] == "any" { later_conditions.iter().all(|c| covered(std::slice::from_ref(c))) }
+        else { covered(later_conditions) }
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Placement { #[default] Suggested, Top, Bottom, Current }
+
+pub fn placement(rules: &[Value], rule: &Value, choice: Placement) -> (usize, String) {
+    match choice {
+        Placement::Top => (0, "At the top".into()),
+        Placement::Bottom => (rules.len(), "At the bottom".into()),
+        _ => {
+            let current = rule["id"].as_str().and_then(|id| rules.iter().position(|r| r["id"] == id));
+            if choice == Placement::Suggested {
+                if let Some(at) = blocker(&rules[..current.unwrap_or(rules.len())], rule) {
+                    return (at, format!("Before “{}”", rule_name(&rules[at])));
+                }
+            }
+            current.map_or((0, "At the top".into()), |at| (at, "Keep current position".into()))
+        }
+    }
+}
+
+/// Existing filters for which this addition would become the first proven blocker.
+pub fn blocked_by_insertion<'a>(rules: &'a [Value], rule: &Value, at: usize) -> Vec<&'a Value> {
+    if !stops(rule) || rule["enabled"] == false { return vec![]; }
+    let Some((before, after)) = rules.split_at_checked(at) else { return vec![] };
+    after.iter().filter(|existing| {
+        blocker(std::slice::from_ref(rule), existing).is_some() && blocker(before, existing).is_none()
+    }).collect()
+}
+
+pub fn save_at(rules: &[Value], rule: Value, choice: Placement) -> Vec<Value> {
+    let gap = placement(rules, &rule, choice).0;
+    if let Some(id) = rule["id"].as_str().filter(|id| rules.iter().any(|r| r["id"] == *id)) {
+        let ordered = move_to_gap(rules, id, gap);
+        let id = id.to_owned();
+        return with_rule(&ordered, rule, Some(&id));
+    }
+    let mut ordered = rules.to_vec();
+    ordered.insert(gap, rule);
+    ordered
+}
+
+pub fn rule_name(rule: &Value) -> &str { rule["name"].as_str().unwrap_or("Filter") }
 
 // ---------------- run on existing mail (lib/filters/retroactive.ts) ----------------
 
@@ -354,6 +495,15 @@ pub fn retro_properties(r: &Value) -> Vec<String> {
 
 fn unfold(v: &str) -> String { v.replace("\r\n", "").replace('\n', "").trim().to_string() }
 
+fn format_address(name: &str, address: &str) -> Option<String> {
+    match (name.is_empty(), address.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(address.into()),
+        (false, true) => Some(name.into()),
+        (false, false) => Some(format!("{name} <{address}>")),
+    }
+}
+
 /// An Email/get record (with retro_properties) as a message the matcher reads.
 pub fn retro_message(rec: &Value) -> Value {
     let mut headers = Map::new();
@@ -363,8 +513,7 @@ pub fn retro_message(rec: &Value) -> Value {
             let Some(rest) = k.strip_prefix("header:") else { continue };
             if let Some(h) = rest.strip_suffix(":asAddresses:all") {
                 let occ: Vec<Value> = list(v).iter().map(|l| json!(list(l).iter().filter_map(|a| {
-                    let (n, e) = (a["name"].as_str().unwrap_or(""), a["email"].as_str().unwrap_or(""));
-                    if e.is_empty() { (!n.is_empty()).then(|| n.to_string()) } else if n.is_empty() { Some(e.to_string()) } else { Some(format!("{n} <{e}>")) }
+                    format_address(a["name"].as_str().unwrap_or(""), a["email"].as_str().unwrap_or(""))
                 }).collect::<Vec<_>>().join(", "))).collect();
                 headers.insert(h.to_lowercase(), json!(occ));
             } else if let Some(h) = rest.strip_suffix(":asText:all") {
@@ -514,6 +663,62 @@ pub fn scan_inbox(c: &Client, rule: &Value) -> Result<(Steps, String), String> {
     scan_folder(c, rule, &inbox)
 }
 
+/// One bounded read when the editor opens. Re-evaluate the sample locally as conditions change.
+pub fn recent_for_preview(c: &Client) -> Result<Vec<Value>, String> {
+    let after = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
+    let result = c.call(json!([["Email/query", {"accountId": c.account, "filter": {"after": after},
+        "sort": crate::jmap::list_sort(), "limit": 100}, "recent"]]))?;
+    let ids = result.first().and_then(|r| r[1]["ids"].as_array()).ok_or("Could not read recent mail.")?;
+    let props = json!(["id", "from", "to", "cc", "subject", "headers"]);
+    let messages = c.get_all("Email/get", &c.account, ids, Some(&props))?;
+    if messages.len() != ids.len() { return Err("Could not read recent mail.".into()); }
+    Ok(messages.into_iter().map(preview_message).collect())
+}
+
+/// Convert raw JMAP header occurrences to the same text/address forms requested by the
+/// retroactive scan. Header fields that use JMAP's raw form stay raw.
+fn preview_message(mut m: Value) -> Value {
+    use mail_parser::HeaderForm;
+    let mut headers = Map::new();
+    for h in m["headers"].as_array().into_iter().flatten() {
+        let (Some(name), Some(value)) = (h["name"].as_str(), h["value"].as_str()) else { continue };
+        let name = name.to_ascii_lowercase();
+        let text = if RAW_ONLY.contains(&name.as_str()) {
+            unfold(value)
+        } else if ADDRESS_HEADERS.contains(&name.as_str()) {
+            let parsed = HeaderForm::Addresses.parse(value.as_bytes());
+            parsed.value().as_address().map_or_else(|| unfold(value), |addresses| {
+                addresses.mailboxes().filter_map(|a| {
+                    format_address(a.name().unwrap_or(""), a.address().unwrap_or(""))
+                }).collect::<Vec<_>>().join(", ")
+            })
+        } else {
+            let parsed = HeaderForm::Text.parse(value.as_bytes());
+            parsed.value().as_text().map_or_else(|| unfold(value), str::to_owned)
+        };
+        headers.entry(name).or_insert_with(|| json!([]))
+            .as_array_mut().expect("header occurrences").push(json!(text));
+    }
+    if let Some(subject) = m["subject"].as_str() {
+        headers.entry("subject").or_insert_with(|| json!([subject]));
+    }
+    m["headers"] = Value::Object(headers);
+    m
+}
+
+pub fn preview_matches<'a>(rule: &Value, mail: &'a [Value]) -> Option<Vec<&'a Value>> {
+    let conditions = rule["conditions"].as_array()?;
+    if conditions.iter().any(|c| c["field"] != "all" &&
+        (!c["comparator"].as_str().is_some_and(|cmp| TEXT_CMPS.contains(&cmp)) || cond_header(c).is_none()))
+    {
+        return None;
+    }
+    Some(mail.iter().filter(|m| {
+        let matches = |c: &Value| c["field"] == "all" || cond_matches(c, m);
+        if rule["matchType"] == "any" { conditions.iter().any(matches) } else { conditions.iter().all(matches) }
+    }).collect())
+}
+
 /// Looks through `folder` for what a rule would change (a folder's "Rules" menu, Bulwark 1.22.2
 /// runRuleOnFolder). Returns the plan and the Email state before looking. Blocking.
 pub fn scan_folder(c: &Client, rule: &Value, folder: &str) -> Result<(Steps, String), String> {
@@ -563,6 +768,90 @@ pub fn apply_plan(c: &Client, state: String, steps: &[(String, Vec<String>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn subject(id: &str, comparator: &str, value: Value, stop: bool) -> Value {
+        json!({"id": id, "name": id, "enabled": true, "matchType": "all", "stopProcessing": stop,
+            "conditions": [{"field": "subject", "comparator": comparator, "value": value}], "actions": [{"type": "keep"}]})
+    }
+
+    fn order(rules: &[Value]) -> Vec<&str> {
+        rules.iter().map(|r| r["id"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn drag_drop_gaps_and_arrows_preserve_relative_order() {
+        let ordered: Vec<_> = ["a", "b", "c", "d"].iter().map(|id| subject(id, "is", json!(id), false)).collect();
+        assert_eq!(order(&move_to_gap(&ordered, "a", 4)), ["b", "c", "d", "a"]);
+        assert_eq!(order(&move_to_gap(&ordered, "d", 0)), ["d", "a", "b", "c"]);
+        assert_eq!(order(&move_to_gap(&ordered, "b", 2)), ["a", "b", "c", "d"]);
+        assert_eq!(order(&move_to_gap(&ordered, "b", 8)), ["a", "b", "c", "d"]);
+        assert_eq!(order(&moved(&ordered, "a", -1)), ["a", "b", "c", "d"]);
+        assert_eq!(order(&moved(&ordered, "b", 1)), ["a", "c", "b", "d"]);
+        assert_eq!(order(&moved(&ordered, "c", -1)), ["a", "c", "b", "d"]);
+    }
+
+    #[test]
+    fn shadow_requires_every_later_branch_and_respects_the_stop_guards() {
+        let mut early = subject("early", "contains", json!("disk"), false);
+        early["actions"] = json!([{"type": "keep"}, {"type": "stop"}]);
+        let mut late = subject("late", "is", json!(["Disk space low", "DISK full"]), false);
+        assert_eq!(blocker(&[early.clone()], &late), Some(0));
+        late["conditions"][0]["value"] = json!(["Disk space low", "Backup"]);
+        assert_eq!(blocker(&[early.clone()], &late), None);
+        late["conditions"][0]["value"] = json!("Disk space low");
+        late["conditions"].as_array_mut().unwrap().push(json!({"field": "from", "comparator": "address_is", "value": "alerts@example.test"}));
+        late["matchType"] = json!("any");
+        assert_eq!(blocker(&[early.clone()], &late), None);
+        late["matchType"] = json!("all");
+        assert_eq!(blocker(&[early.clone()], &late), Some(0));
+        early["actions"] = json!([{"type": "move"}, {"type": "stop"}]);
+        assert_eq!(blocker(&[early.clone()], &late), None);
+        early["includeSpam"] = json!(true);
+        assert_eq!(blocker(&[early.clone()], &late), Some(0));
+        for (key, value) in [("enabled", json!(false)), ("activeUntil", json!("2027-01-01T00:00Z"))] {
+            let mut guarded = early.clone();
+            guarded[key] = value;
+            assert_eq!(blocker(&[guarded], &late), None);
+        }
+        early["actions"] = json!([{"type": "keep"}]);
+        assert_eq!(blocker(&[early], &late), None);
+    }
+
+    #[test]
+    fn suggested_placement_precedes_the_first_blocker_and_existing_filters_can_stay_put() {
+        let rules = vec![subject("unrelated", "contains", json!("news"), true),
+            subject("first", "contains", json!("disk"), true), subject("second", "contains", json!("full"), true)];
+        let draft = subject("new", "is", json!("Disk full"), false);
+        assert_eq!(placement(&rules, &draft, Placement::Suggested), (1, "Before “first”".into()));
+        assert_eq!(order(&save_at(&rules, draft.clone(), Placement::Suggested)), ["unrelated", "new", "first", "second"]);
+        assert_eq!(order(&save_at(&rules, draft.clone(), Placement::Top)), ["new", "unrelated", "first", "second"]);
+        let added = save_at(&rules, draft.clone(), Placement::Bottom);
+        assert_eq!(order(&added), ["unrelated", "first", "second", "new"]);
+        assert_eq!(save_at(&added, draft.clone(), Placement::Current), added);
+        assert_eq!(order(&save_at(&added, draft, Placement::Suggested)), ["unrelated", "new", "first", "second"]);
+        let unproven = subject("different", "matches", json!("*server*"), false);
+        assert_eq!(placement(&rules, &unproven, Placement::Suggested).0, 0);
+    }
+
+    #[test]
+    fn preview_matches_decoded_address_and_custom_header_words_like_retroactive_scan() {
+        let message = preview_message(json!({"id":"m", "headers":[
+            {"name":"From", "value":"=?UTF-8?B?Sm9zw6k=?= <jose@example.test>"},
+            {"name":"X-Project", "value":"=?UTF-8?Q?caf=C3=A9?=\r\n =?UTF-8?Q?_noir?="}
+        ]}));
+        let retro = retro_message(&json!({
+            "header:From:asAddresses:all": [[{"name":"José","email":"jose@example.test"}]],
+            "header:X-Project:asText:all": ["café noir"]
+        }));
+        assert_eq!(message["headers"], retro["headers"]);
+        let mut rule = json!({"matchType":"all", "conditions":[
+            {"field":"from","comparator":"is","value":"José <jose@example.test>"},
+            {"field":"header","headerName":"X-Project","comparator":"is","value":"café noir"}
+        ]});
+        assert_eq!(preview_matches(&rule, std::slice::from_ref(&message)).unwrap().len(), 1);
+        rule["conditions"][1]["value"] = json!("=?UTF-8?Q?caf=C3=A9?=");
+        assert!(preview_matches(&rule, &[message]).unwrap().is_empty());
+    }
 
     fn folders() -> Vec<(String, String)> { vec![("i".into(), "INBOX".into()), ("n".into(), "News/Letters".into())] }
 

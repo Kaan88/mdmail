@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 
 mod ai_split;
 mod catalog;
+mod filters;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
@@ -131,6 +132,8 @@ pub enum Act {
     Unused,
     /// An address action and whether deletion needs a second confirmation.
     IdentAction { key: String, asks: bool },
+    /// A filter's inline delete question was accepted for this script state.
+    FilterDelete { key: String, epoch: u64, state: String },
     /// A change on a server-backed page (`server_settings::edit`): the window writes it.
     Server(String, Value),
 }
@@ -283,6 +286,7 @@ pub const NOTE_ID: u32 = 1 << 20;
 pub const VALUE_ID: u32 = 1 << 21;
 const AI_MODEL: u32 = 1 << 22;
 const CHILD_ID: u32 = 1 << 23;
+const EDITOR_ID: u32 = 1 << 24;
 /// Claude on this computer's model row (`ai.c.<id>.claudeModel`).
 fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai::CLAUDE_MODEL) }
 
@@ -291,7 +295,8 @@ fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
-        "section" | "empty" => Row::header(r.label.clone()),
+        "section" | "empty" | "filter-space" => Row::header(r.label.clone()),
+        "filter-code" => return None,
         "toggle" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         "model" => Row::toggle(id, r.label.clone(), r.on),
         "select" if !r.options.is_empty() => {
@@ -375,7 +380,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::PRIVACY => "Remote content, trusted senders, read receipts and sender pictures.",
         settings::page::READING => "Opening messages, attachments, spam scores and downloads.",
         settings::page::COMPOSING => "Writing, replying, sending and templates.",
-        settings::page::FILTERS => "The filters the server runs on new mail.",
+        settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
         settings::page::VACATION => "The automatic reply while you are away.",
         settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
         settings::page::FOLDERS => "Organise mail with folders and tags.",
@@ -600,6 +605,8 @@ pub struct Page {
     ai_split: ai_split::Split,
     ai_reveal_focus: Option<u32>,
     ai_save: Rect,
+    filters: filters::FilterList,
+    editor_ids: std::collections::HashMap<String, u32>,
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
     sync_passphrase: zeroize::Zeroizing<String>,
@@ -618,7 +625,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -818,18 +825,40 @@ impl Page {
             rows.insert(0, crate::server_settings::unavailable_note(reason));
         }
         let is_editor = |rows: &[SettingRow]| rows.iter().any(|r| r.key == "server.rule.heading");
-        let editor_changed = (is_editor(&self.rows) || is_editor(&rows))
-            && !self.rows.iter().map(|r| (&r.key, &r.kind)).eq(rows.iter().map(|r| (&r.key, &r.kind)));
+        let editor_changed = is_editor(&self.rows) != is_editor(&rows);
         // A section heading has no activatable slot. Reset the form's retained numeric focus
         // and land at the heading, so the next Tab starts in this editor and Enter is inert.
         if editor_changed { self.reset_form(); }
+        if is_editor(&rows) { rows.retain(|r| r.key != "settings.account"); }
+        if id == settings::page::FILTERS && !is_editor(&rows) {
+            if self.query.is_empty() {
+                let mut cards = Vec::new();
+                for mut row in rows {
+                    if row.kind == "section" && row.label == "Filters"
+                        && row.desc.is_empty() && row.key.is_empty() { continue; }
+                    if row.key == filters::CODE { row.kind = "filter-code".into(); }
+                    let spaces = if row.kind == "rule" {
+                        usize::from(!row.options.is_empty()) + usize::from(!row.text.is_empty())
+                            + usize::from(self.filters.confirming(&row.key))
+                    } else { 0 };
+                    cards.push(row);
+                    cards.extend((0..spaces).map(|_| SettingRow { kind: "filter-space".into(), ..Default::default() }));
+                }
+                rows = cards;
+            } else {
+                let mut results = Vec::new();
+                for row in rows {
+                    let edit = (row.kind == "rule").then(|| row_of("button", format!("server.rule.edit:{}", row.key), "", "", "Edit filter"));
+                    results.push(row);
+                    results.extend(edit);
+                }
+                rows = results;
+            }
+        }
         self.title = if self.accounts_only { "Manage accounts".into() } else { s.title(&id) };
         self.set_form_rows(rows);
         if editor_changed {
-            let sections = self.rows.iter().filter(|r| matches!(r.kind.as_str(), "section" | "empty"));
-            if let Some(index) = sections.enumerate().find(|(_, r)| r.key == "server.rule.heading" || (!is_editor(&self.rows) && r.label == "Filters")).map(|(i, _)| i) {
-                self.form.jump_to_category(index);
-            }
+            self.form.jump_to_category(0);
         }
         self.restore_draft();
     }
@@ -848,7 +877,7 @@ impl Page {
         if self.lines.is_some() { return; }
         let tab = self.tab_id().to_string();
         let at = self.drafts.iter().position(|d| d.tab == tab && d.login == self.login
-            && self.rows.iter().any(|r| r.key == d.key && r.kind == "textarea"));
+            && self.rows.iter().any(|r| r.key == d.key && matches!(r.kind.as_str(), "textarea" | "filter-code")));
         if let Some(at) = at { self.lines = Some(self.drafts.remove(at)); }
     }
 
@@ -1004,6 +1033,7 @@ impl Page {
     pub fn reset_form(&mut self) {
         self.form = Form::new("", vec![]);
         self.form_tab = None;
+        self.editor_ids.clear();
         self.ai_reveal_focus = None;
         self.sync_passphrase = Default::default();
     }
@@ -1017,18 +1047,46 @@ impl Page {
 
     fn set_form_rows(&mut self, mut rows: Vec<SettingRow>) {
         let tab = self.tab_id().to_string();
+        let editor = tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
+        if editor {
+            // A preview can arrive while another field still has local typing. When the
+            // toolkit receives the same text under the same id it retains the field and caret.
+            if let Some(pending) = self.pending.as_ref().filter(|p| p.tab == tab) {
+                if let Some(row) = rows.iter_mut().find(|row| row.key == pending.key && row.kind == "text") {
+                    row.text.clone_from(&pending.text);
+                }
+            }
+            // Transient messages, previews and warnings may insert or remove rows above a
+            // focused field. Keep its id tied to its key for the life of the editor.
+            let mut next = self.editor_ids.values().max().map_or(EDITOR_ID, |id| id + 1);
+            for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section") {
+                self.editor_ids.entry(row.key.clone()).or_insert_with(|| {
+                    let id = next;
+                    next += 1;
+                    id
+                });
+            }
+        } else {
+            self.editor_ids.clear();
+        }
         for r in rows.iter_mut() {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
         let same_page = self.form_tab == Some(self.tab);
+        let focused_rule = if same_page && tab == settings::page::FILTERS {
+            self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i))
+                .filter(|row| row.kind == "rule").map(|row| row.key.clone())
+        } else { None };
         // The toolkit remembers text history by row id. Our ids are positions in this page,
         // so a server refresh can also move a different setting into an existing id.
         let ids_changed = self.rows.iter().zip(&rows).any(|(old, new)| {
             old.key != new.key || old.kind != new.kind
                 || (old.key.is_empty() && old.label != new.label)
         });
+        if !same_page { self.filters.dismiss_delete(); }
+        if !same_page || ids_changed || self.rows.len() != rows.len() { self.filters.invalidate(); }
         let controls = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
-            .filter_map(|(i, r)| form_row(i as u32, r)).collect();
+            .filter_map(|(i, r)| form_row(self.editor_ids.get(&r.key).copied().unwrap_or(i as u32), r)).collect();
         if !same_page || self.form.rows().is_empty() {
             let form = if self.ai_split.wide {
                 // Form::new preselects its first control. The split list owns focus until
@@ -1050,6 +1108,9 @@ impl Page {
         self.form_tab = Some(self.tab);
         self.rows = rows;
         self.decorate();
+        if let Some(i) = focused_rule.and_then(|id| self.rows.iter().position(|row| row.kind == "rule" && row.key == id)) {
+            if self.form.focus_id() != Some(i as u32) { self.form.focus_row(i as u32); }
+        }
     }
 
     /// Page `id`'s rows: each part with what the server has for it, or a note without a server;
@@ -1248,7 +1309,8 @@ impl Page {
     fn decorate(&mut self) {
         for r in 0..self.rows.len() {
             let row = &self.rows[r];
-            let control = form_row(r as u32, row);
+            let control_id = self.control_id(r);
+            let control = form_row(control_id, row);
             if let Some(id) = control.as_ref().and_then(Row::id) {
                 if catalog::dependency(&row.key).is_some() {
                     self.form.show_as_child(id);
@@ -1301,7 +1363,7 @@ impl Page {
             }
             // a read-only value and a note (toolkit Form row marks)
             if row.kind == "value" {
-                if row.text.is_empty() { self.form.show_as_note(NOTE_ID | r as u32); } else { self.form.show_as_value(VALUE_ID | r as u32); }
+                if row.text.is_empty() { self.form.show_as_note(NOTE_ID | control_id); } else { self.form.show_as_value(VALUE_ID | control_id); }
             }
             // every action row is told its line, an empty one too: the marks are kept by id
             // through `set_rows`, and the id may now be another row
@@ -1386,7 +1448,7 @@ impl Page {
     pub fn flush(&mut self) -> Act {
         let Some(t) = self.pending.take() else { return Act::None };
         match self.row_by_key(&t.tab, &t.key) {
-            Some(i) => self.apply(i as u32, FormValue::Text(t.text)),
+            Some(i) => self.apply(self.control_id(i), FormValue::Text(t.text)),
             None => Act::None,
         }
     }
@@ -1399,7 +1461,14 @@ impl Page {
 
     fn form_row_index(&self, id: u32) -> Option<usize> {
         if id == AI_MODEL { (self.tab_id() == settings::page::AI).then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
+        else if id & EDITOR_ID != 0 {
+            self.rows.iter().position(|r| self.editor_ids.get(&r.key) == Some(&id))
+        }
         else { let index = (id & !CHILD_ID) as usize; self.rows.get(index).map(|_| index) }
+    }
+
+    pub(super) fn control_id(&self, i: usize) -> u32 {
+        self.rows.get(i).and_then(|r| self.editor_ids.get(&r.key)).copied().unwrap_or(i as u32)
     }
 
     /// [`flush`](Self::flush) where the window does not hear the answer at once: kept for it
@@ -1679,6 +1748,7 @@ impl Page {
             Outcome::Changed { id, value: FormValue::Text(t) } => {
                 if self.pending.as_ref().is_some_and(|p| p.id != id) { self.flush_deferred(); }
                 let key = self.form_row_index(id).map(|i| self.rows[i].key.clone()).unwrap_or_default();
+                if key.starts_with("server.rule.condition.") { return Act::Server(key, json!(t)); }
                 if key == OTHER_ADDRESS_INPUT {
                     self.other_address_input = t;
                     return Act::Redraw;
@@ -1703,7 +1773,7 @@ impl Page {
                     return Act::Button(format!("tag.menu:{id}"));
                 }
                 match r.kind.as_str() {
-                    "textarea" | "details" => {
+                    "textarea" | "details" | "filter-code" => {
                         let mut area = crate::ui::caret::style(TextArea::with_text(&r.text)).tab_key(TabKey::MoveFocus).menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.settings-lines");
                         if r.kind == "details" {
                             area = area.read_only(true);
@@ -1712,7 +1782,7 @@ impl Page {
                             area.set_caret(r.text.len());
                         }
                         self.lines = Some(Lines { key: r.key.clone(), tab: self.tab_id().to_string(), label: r.label.clone(), desc: r.desc.clone(), area, script_before: (r.key == "server.sieve.text").then(|| r.text.clone()), saving: None, rect: Rect::default(), save: Rect::default(), cancel: Rect::default(), hover: None,
-                            original: r.text.clone(), editable: r.kind == "textarea", login: self.login.clone(), ready: false });
+                            original: r.text.clone(), editable: r.kind != "details", login: self.login.clone(), ready: false });
                         Act::Redraw
                     }
                     "button" | "memory-note" => Act::Button(r.key.clone()),
@@ -1758,7 +1828,7 @@ impl Page {
     /// Opens the editor of row `i` when it is a multi-line row (the automation's `lines N`).
     pub fn open_lines(&mut self, i: usize) -> Act {
         match self.rows.get(i) {
-            Some(r) if r.kind == "textarea" => self.outcome(Outcome::Action(i as u32)),
+            Some(r) if matches!(r.kind.as_str(), "textarea" | "filter-code") => self.outcome(Outcome::Action(i as u32)),
             _ => Act::None,
         }
     }
@@ -1895,6 +1965,7 @@ impl Page {
                 _ => Act::Unused,
             };
         }
+        if let Some(action) = self.filter_key(key, mods, repeat) { return action; }
         // Escape while a button is held only lets go of it
         if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
         if self.lines.is_some() {
@@ -1992,6 +2063,7 @@ impl Page {
         if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
         if self.in_list() { return Act::None; }
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
+        if let Some(action) = self.filter_press(x, y) { return action; }
         let hit = self.button_at(x, y);
         if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_))) { self.press.arm(hit); }
         else { self.press.cancel(); }
@@ -2011,6 +2083,7 @@ impl Page {
 
     /// The release on the route of [`press_with`](Self::press_with).
     pub fn release_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> Act {
+        if let Some(action) = self.filter_release(x, y) { return action; }
         if self.press.armed().is_some() {
             let at = self.button_at(x, y);
             return match self.press.release(at) { Some(h) => self.button_act(h), None => Act::Redraw };
@@ -2024,7 +2097,7 @@ impl Page {
     }
 
     pub(super) fn cancel_pointer(&mut self) -> Act {
-        let held = self.press.cancel();
+        let held = self.press.cancel() | self.filters.cancel();
         let outcome = self.form.cancel();
         let a = self.finish_pointer(outcome);
         if held && a == Act::None { Act::Redraw } else { a }
@@ -2079,7 +2152,8 @@ impl Page {
         let h = self.nav_at(x, y);
         let changed = h != self.hover;
         self.hover = h;
-        self.ai_split.pointer_move(x, y) || changed
+        let card = self.filter_pointer(x, y);
+        self.ai_split.pointer_move(x, y) || changed || card
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -2418,7 +2492,10 @@ impl Page {
                 "No settings match", "Try another word or clear the search.", super::states::Extra::None);
             return;
         }
-        let pad = PAGE_PAD.min(page.w * 0.06).round();
+        let filters = self.tab_id() == settings::page::FILTERS;
+        let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
+        let pad = if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
+            else { PAGE_PAD.min(page.w * 0.06).round() };
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
         let subtitle_extra = ((m.text - Metrics::DEFAULT.text) * 1.38).max(0.0);
@@ -2440,6 +2517,19 @@ impl Page {
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
         let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
+        let mut editor_palette = *pal;
+        let pal = if filter_editor {
+            p.fill_a(page, [0, 0, 0], 0.23);
+            let w = (page.w - 26.0).clamp(1.0, 640.0);
+            let shell = Rect::new(page.cx() - w / 2.0, page.y + 20.0, w, (page.h - 40.0).max(0.0));
+            p.frame(shell, super::tokens::RADIUS_CARD, pal.popup, pal.popup_line);
+            body = Rect::new(shell.x + 16.0, shell.y + 12.0, (shell.w - 32.0).max(0.0), (shell.h - 24.0).max(0.0));
+            editor_palette.page = pal.popup;
+            &editor_palette
+        } else {
+            if filters { body.w = (page.w - 2.0 * pad + 4.0).max(0.0); }
+            pal
+        };
         self.layout_ai_split(body.w, m.text_scale);
         if self.tab_id() == crate::settings::page::AI {
             body.h = (body.h - 52.0).max(0.0);
@@ -2491,6 +2581,7 @@ impl Page {
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, row);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
+        if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, super::caret::clip(r, body)); }
