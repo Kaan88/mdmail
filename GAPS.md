@@ -84,22 +84,21 @@ planned, or delete it:
   Proposed: the ticked task stays in place, filled and struck through, for about 4 s after the
   last tick (clicking again unticks it there, and further ticks restart the wait), then the ticked
   tasks move to Done together; a "Task completed · Undo" toast; a hover outline on the circle.
-  Owner approved this design (2026-12-11). Single click
-  on an event still does not open the preview popover, and double click does not open the side
-  panel: both below are still to do.
+  Owner approved this design (2026-12-11).
   **Copy Bulwark's behaviour** (owner, 2026-12-11, replaces "both as a window"):
-  - *Event, one click:* a preview popover beside the event: colour, title, date and time with the
-    duration ("3 hr"), calendar, description, "Add a note…"; icons edit, delete, print, more, close.
-  - *Event, edit:* a side panel ("Edit event"); its full-view button turns it into a window (and
-    back). Fields: title, all-day, start/end date and time, time zone, recurrence, show as,
-    visibility (with its hint), status, colour (calendar colour or a swatch, custom +), location,
-    meeting link, participants (address or contacts search), reminders (add / use calendar
-    defaults), description, attachments; footer delete, duplicate, Cancel, Save.
+  - Done in 0.13.0: One click on an event opens a preview beside it with its colour, title,
+    date and time, duration, calendar and description. The Edit, Delete, More and Close icons
+    are available, and Add a note opens the description for editing. Escape or an outside click
+    dismisses the preview. Printing was cut.
+  - Done in 0.13.0: Double-click or Edit opens the event in a side panel. Full view uses the
+    calendar workspace and returns to the same draft. The editor adds an IANA time-zone field,
+    visibility with a hint, calendar colour or a swatch, calendar-default reminders, linked
+    attachments and a Duplicate footer action. Custom colour entry and managed file uploads
+    remain outside this change.
   - *Task, edit:* side panel only, no full view. Fields: title, description, add subtask, due date
     with "Include time", recurrence, priority, status, reminder; Delete, Cancel, Save.
   - *Task row right-click menu (done in 0.12.0, #29):* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
     (Del). mdmail's task rows have no context menu.
-  - Compare mdmail's event and task editors field by field with the above and add what is missing.
 - Done in 0.12.0 (#27): **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
   Spam; there it must be Not spam (`notspam`, which mail.rs already supports).
 - Done in 0.12.0 (#35): **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients

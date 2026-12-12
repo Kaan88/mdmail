@@ -21,6 +21,7 @@ pub(super) enum AccountChange {
     Remove(crate::oauth::LoginId),
     /// Esc or Cancel on a changed editor: nothing more to do once it is saved or discarded.
     CloseEditor,
+    DuplicateEvent(String),
 }
 
 struct EditorChange { source: String, editor: EditorKind, change: AccountChange }
@@ -549,7 +550,7 @@ impl Shell {
 
     /// Whether the editor question is about closing the editor (not changing accounts).
     pub(super) fn editor_change_is_close(&self) -> bool {
-        self.dock.editor_change.as_ref().is_some_and(|p| matches!(p.change, AccountChange::CloseEditor))
+        self.dock.editor_change.as_ref().is_some_and(|p| matches!(p.change, AccountChange::CloseEditor | AccountChange::DuplicateEvent(_)))
     }
 
     fn editor_change_source(&self) -> String {
@@ -630,6 +631,7 @@ impl Shell {
             AccountChange::SignOut => self.sign_out(cx),
             AccountChange::Remove(login) => self.request_remove_login(cx, &login),
             AccountChange::CloseEditor => {}
+            AccountChange::DuplicateEvent(id) => self.cal_duplicate(&id),
         }
     }
 

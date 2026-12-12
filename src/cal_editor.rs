@@ -193,6 +193,9 @@ pub struct Form {
     pub organizer: bool,
     pub freebusy: i32,
     pub privacy: Option<i32>,
+    pub color: Option<String>,
+    /// The whole JSCalendar link map, including links with roles other than attachments.
+    pub links: Map<String, Value>,
     /// Status: 0 confirmed, 1 tentative, 2 cancelled (Bulwark 1.22.1 #1909; the organizer's).
     pub status: i32,
     pub me: Vec<String>,
@@ -208,7 +211,28 @@ pub fn status_choice(e: &Value) -> i32 {
     STATUSES.iter().position(|s| e["status"].as_str() == Some(*s)).unwrap_or(0) as i32
 }
 
-const PRIVACY: [&str; 3] = ["public", "private", "secret"];
+pub const PRIVACY: [&str; 3] = ["public", "private", "secret"];
+pub const PRIVACY_LABELS: [&str; 3] = ["Public", "Private", "Secret"];
+pub const PRIVACY_HINTS: [&str; 3] = ["People with calendar access can see event details.",
+    "People with calendar access can see when the event occurs.", "The event is hidden from people with shared calendar access."];
+
+pub fn privacy_choice(e: &Value) -> Option<i32> {
+    PRIVACY.iter().position(|p| e["privacy"].as_str() == Some(*p)).map(|i| i as i32)
+}
+
+pub fn attachment_url(text: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(text.trim()).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()
+        && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
+pub fn add_link_attachment(links: &mut Map<String, Value>, text: &str) -> Result<(), &'static str> {
+    let url = attachment_url(text).ok_or("Enter an http:// or https:// attachment link.")?;
+    if links.values().any(|v| v["rel"] == "enclosure" && v["href"] == url.as_str()) { return Ok(()); }
+    let id = (1..).map(|n| format!("attachment{n}")).find(|id| !links.contains_key(id)).unwrap();
+    links.insert(id, json!({"@type": "Link", "rel": "enclosure", "href": url.as_str()}));
+    Ok(())
+}
 
 /// The repeat rules the form gives.
 pub fn form_rules(f: &Form) -> Value {
@@ -284,6 +308,16 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
             if let Some(p) = f.privacy.map(|p| PRIVACY[p.clamp(0, 2) as usize]) {
                 if p != e["privacy"].as_str().unwrap_or("public") { d.insert("privacy".into(), json!(p)); }
             }
+        }
+    }
+    if event.and_then(|e| e["color"].as_str()) != f.color.as_deref() {
+        d.insert("color".into(), json!(f.color));
+    }
+    if event.and_then(|e| e["links"].as_object()) != Some(&f.links) {
+        if !f.links.is_empty() {
+            d.insert("links".into(), Value::Object(f.links.clone()));
+        } else if event.is_some_and(|e| e["links"].as_object().is_some_and(|links| !links.is_empty())) {
+            d.insert("links".into(), Value::Null);
         }
     }
     let desc = f.description.trim();
@@ -394,7 +428,17 @@ pub fn description_text(e: &Value) -> String {
 
 // ---------------- series edits (Bulwark lib/recurrence-scope-edit.ts) ----------------
 
-const OVERRIDE_KEYS: [&str; 7] = ["title", "description", "locations", "virtualLocations", "freeBusyStatus", "participants", "alerts"];
+const OVERRIDE_KEYS: [&str; 11] = ["title", "description", "descriptionContentType", "locations", "virtualLocations",
+    "freeBusyStatus", "participants", "alerts", "useDefaultAlerts", "color", "links"];
+
+pub fn single_edit_refusal(event: &Value, data: &Map<String, Value>) -> Option<&'static str> {
+    if data.contains_key("privacy") { return Some("Visibility applies to a series. Choose this and following events or all events."); }
+    if event["showWithoutTime"] != true && data.get("showWithoutTime") != Some(&json!(true))
+        && data.get("timeZone").is_some_and(|z| z != &event["timeZone"]) {
+        return Some("Choose this and following events or all events to change the time zone.");
+    }
+    None
+}
 
 /// The override one occurrence gets: what the editor changed against the series, its new start
 /// and length on the series' clock, merged into an override it already had.
@@ -402,7 +446,8 @@ pub fn occurrence_override(master: &Value, rid: &str, data: &Map<String, Value>,
     let mut o = master["recurrenceOverrides"][rid].as_object().cloned().unwrap_or_default();
     for k in OVERRIDE_KEYS {
         if let Some(v) = data.get(k) {
-            if master.get(k) != Some(v) && !(v.is_null() && master.get(k).is_none_or(|x| x.is_null())) { o.insert(k.into(), v.clone()); }
+            o.retain(|key, _| key != k && key.split_once('/').is_none_or(|(parent, _)| parent != k));
+            if &master[k] != v { o.insert(k.into(), v.clone()); }
         }
     }
     let rid_t = parse_local(rid);
@@ -1225,6 +1270,7 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
     } else { None };
     match effective_scope(master, rid, choice) {
         0 => {
+            if let Some(reason) = single_edit_refusal(master, data) { return Err(reason.into()); }
             let ov = occurrence_override(master, rid, data, new_start);
             update(c, &mid, override_patch(master, rid, ov), send).map(|_| 0)
         }
@@ -1232,11 +1278,7 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
             let (original, state) = split_source.ok_or("The split has no current series.")?;
             save_split(c, &split_journal(c, &mid), split_plan(c, &original, rid, data, send, me), &state)
         }
-        _ => {
-            let mut d = data.clone();
-            d.insert("start".into(), json!(fmt_local(new_start)));
-            update(c, &mid, series_update(master, occ_start.unwrap_or(new_start), &d), send).map(|_| 0)
-        }
+        _ => update(c, &mid, series_update(master, occ_start.unwrap_or(form_start), data), send).map(|_| 0),
     }
 }
 
@@ -1844,7 +1886,7 @@ mod tests {
     fn form() -> Form {
         Form { title: " Review ".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:30:00"),
             all_day: false, tz: Some("Europe/Berlin".into()), calendar: "a".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
-            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), status: 0,
+            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
             me: vec!["me@x.org".into()] }
     }
 
@@ -2152,7 +2194,7 @@ mod wave3_tests {
     fn form() -> Form {
         Form { title: "Review".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:00:00"),
             all_day: false, tz: None, calendar: "c1".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
-            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), status: 0,
+            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
             me: vec!["me@x.org".into()] }
     }
 

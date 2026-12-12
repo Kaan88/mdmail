@@ -102,7 +102,14 @@ impl CalExpansion {
         let in_view = |e: &&Value| e["id"].as_str().is_some_and(|id| shown.contains(id));
         let split_masters = self.events.iter().filter(in_view).filter(|e| !recurrence::rules(e).is_empty() || e["recurrenceOverrides"].is_object())
             .filter_map(|e| Some((e["id"].as_str()?.into(), cal_editor::split_schedule(e)))).collect();
-        let ev_colors = self.events.iter().filter(in_view).filter_map(|e| Some((e["id"].as_str()?.to_string(), calendar::event_color(e).map(|c| [c.red(), c.green(), c.blue()])?))).collect();
+        let shown_events: HashMap<_, _> = self.events.iter().filter(in_view).filter_map(|e| e["id"].as_str().map(|id| (id, e))).collect();
+        let ev_colors = occs.iter().filter(|o| o.kind == 0).filter_map(|o| {
+            let event = shown_events.get(o.base.as_str())?;
+            let color = o.rid.as_deref().and_then(|rid| event["recurrenceOverrides"][rid].get("color"))
+                .unwrap_or(&event["color"]);
+            let color = calendar::hex_color(color.as_str()?)?;
+            Some((o.id.clone(), [color.red(), color.green(), color.blue()]))
+        }).collect();
         let tasks = self.tasks_enabled.then(|| {
             let (tasks, counts) = cal_extra::tasks_view(&self.events, &self.cals, &self.hidden, 0, None, self.today, &self.fmt);
             let own = cal_extra::own_lists(&self.cals, &self.subs);
@@ -172,11 +179,7 @@ fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, s
             next.insert("start".into(), json!(recurrence::fmt_local(form_start)));
             (vec![Step::Create(Value::Object(next)), Step::Update(mid, trunc)], dropped)
         }
-        _ => {
-            let mut d = data.clone();
-            d.insert("start".into(), json!(recurrence::fmt_local(new_start)));
-            (vec![Step::Update(mid, cal_editor::series_update(master, occ_start.unwrap_or(new_start), &d))], 0)
-        }
+        _ => (vec![Step::Update(mid, cal_editor::series_update(master, occ_start.unwrap_or(form_start), data))], 0),
     }
 }
 
@@ -670,8 +673,9 @@ impl Shell {
         let mut e = master.clone();
         if let Some(r) = rid {
             let (_, _, patch) = cal_editor::occurrence_of(master, Some(r));
-            if let (Some(p), Some(o)) = (patch.as_ref().and_then(|p| p.as_object()), e.as_object_mut()) {
-                for (k, v) in p { if k != "recurrenceId" { o.insert(k.clone(), v.clone()); } }
+            if let Some(Value::Object(mut patch)) = patch {
+                patch.remove("recurrenceId");
+                apply_patch(&mut e, &patch);
             }
         }
         e
@@ -705,7 +709,7 @@ impl Shell {
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
         self.cal_overlap_source(&mut ed);
         self.cal_sources(&mut ed);
-        if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
+        if let Some(p) = self.cal.page.as_mut() { p.close_preview(); p.editor = Some(ed); }
         Ok(())
     }
 
@@ -741,7 +745,7 @@ impl Shell {
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
         self.cal_overlap_source(&mut ed);
         self.cal_sources(&mut ed);
-        if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
+        if let Some(p) = self.cal.page.as_mut() { p.close_preview(); p.editor = Some(ed); }
         Ok(())
     }
 
@@ -752,7 +756,7 @@ impl Shell {
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
         self.cal_overlap_source(&mut ed);
         self.cal_sources(&mut ed);
-        if let Some(p) = self.cal.page.as_mut() { p.editor = Some(ed); }
+        if let Some(p) = self.cal.page.as_mut() { p.close_preview(); p.editor = Some(ed); }
         Ok(())
     }
 
@@ -784,10 +788,15 @@ impl Shell {
         // the Accept, Maybe and Decline buttons answer; without them (a calendar that does not let
         // the user answer) the organiser is reached by email
         let guests_note = if waiting_me && mine.is_none() { "You have not answered this invitation. This calendar does not let you answer here: reply to the organiser by email.".to_string() } else { String::new() };
+        let event = Self::cal_merged(master, o.rid.as_deref());
+        let duration = if o.all_day { None } else {
+            event["duration"].as_str().and_then(recurrence::duration_secs).and_then(chrono::Duration::try_seconds)
+        };
+        let color = calendar::event_color(&event).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_else(|| page.color_for(&o.calendar));
         Some(Details {
             id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat, location: o.location.to_string(),
-            calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color: page.ev_colors.get(&o.base).copied().unwrap_or_else(|| page.color_for(&o.calendar)),
-            guests, guests_line: line, guests_note, notes: cal_editor::description_text(master), editable: o.kind == 0 && page.writable(&o.calendar),
+            calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color, duration,
+            guests, guests_line: line, guests_note, notes: cal_editor::description_text(&event), editable: o.kind == 0 && page.writable(&o.calendar),
             rsvp_note: mine.as_ref().map(|m| m.2.clone()).unwrap_or_default(), rsvp: mine.map(|m| m.1),
         })
     }
@@ -855,6 +864,10 @@ impl Shell {
             }
             Act::New(s, e, all_day) => if let Err(t) = self.cal_open_new(s, e, all_day) { self.status = t.as_warning(); },
             Act::Edit(id) => if let Err(t) = self.cal_open_editor(&id) { self.status = t.as_warning(); },
+            Act::EditNote(id) => match self.cal_open_editor(&id) {
+                Ok(()) => if let Some(ed) = self.cal.page.as_mut().and_then(|p| p.editor.as_mut()) { ed.add_note(); },
+                Err(t) => self.status = t.as_warning(),
+            },
             Act::PreviewSplit(uid) => self.cal_preview_split(uid),
             Act::ConfirmSplit(uid, plan) => self.cal_resolve_split(&uid, plan.map_or(SplitDecision::DemoFinish, SplitDecision::Finish)),
             Act::KeepOriginalSplit(uid) => self.cal_resolve_split(&uid, SplitDecision::Keep),
@@ -926,7 +939,13 @@ impl Shell {
                     None => self.status = "You cannot answer this invitation here (you are not a guest, or the calendar does not let you answer).".into(),
                 }
             }
-            Act::Duplicate(id) => if let Err(t) = self.cal_open_duplicate(&id) { self.status = t.as_warning(); },
+            Act::Duplicate(id) => {
+                let dirty = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).is_some_and(Editor::has_unsaved_changes);
+                if !dirty || self.guard_editor_change(cx, super::dock::AccountChange::DuplicateEvent(id.clone())) {
+                    self.cal_duplicate(&id);
+                }
+            }
+            Act::OpenAttachment(url) => crate::platform::open_url(&url),
             Act::ExportIcs(id) => self.cal_export_ics(&id),
             Act::SetCalendar(id, cal) => {
                 let id = calendar::base_id(&id);
@@ -945,6 +964,10 @@ impl Shell {
         }
         self.cal_remember_view();
         cx.request_redraw_all();
+    }
+
+    pub(super) fn cal_duplicate(&mut self, id: &str) {
+        if let Err(t) = self.cal_open_duplicate(id) { self.status = t.as_warning(); }
     }
 
     fn cal_preview_split(&mut self, uid: String) {
@@ -1585,6 +1608,9 @@ impl Shell {
                         let master = self.cal.events[at].clone();
                         let (steps, dropped) = match (&out.occ, out.series) {
                             (Some((rid, start, _)), true) => {
+                                if scope == 0 {
+                                    if let Some(reason) = cal_editor::single_edit_refusal(&master, &data) { return Err(reason.into()); }
+                                }
                                 if cal_editor::effective_scope(&master, rid, scope) == 1 {
                                     if let Some(reason) = cal_editor::split_edit_refusal(&master, rid, &data) { return Err(reason.into()); }
                                 }
@@ -1733,7 +1759,7 @@ impl Shell {
         }
         // the editor's notes: a text area of the toolkit, given every event first
         let asking = page.has_ask_pub();
-        if let Some(ed) = page.editor.as_mut().filter(|e| !asking && !e.overlay_open()) {
+        if let Some(ed) = page.editor.as_mut().filter(|e| !asking && !e.overlay_open() && e.notes_event(event, self.pointer)) {
             let area = Area::new(ed.notes_rect, Face::Ui, 13.0, scale);
             let focused = ed.notes_focused() && keys_here;
             match ed.notes.on_event(cx, area, focused, event) {
@@ -1758,7 +1784,7 @@ impl Shell {
         let closing_more = page.more_open()
             && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Escape | KeyName::Tab)));
         let act = match *event {
-            // the pointer left the window, or the window lost the keyboard: no preview stays
+            // The hover card follows the pointer. A clicked preview stays until dismissed.
             Event::PointerLeave | Event::Focus(false) => {
                 if page.leave() { cx.request_redraw_all(); }
                 return false;
