@@ -311,7 +311,9 @@ impl Editor {
         let one = occ.as_ref().is_some_and(|o| !o.0.is_empty());
         let organizes = ce::user_organizes(&event, &me);
         let cal_id = crate::calendar::first_calendar(&event);
+        let visibility = ce::privacy_choice(&event).or_else(|| event["privacy"].is_string().then_some(1));
         let mut e = Editor::edit(event, String::new(), occ, cals, me);
+        e.privacy = visibility;
         // Editor::edit keeps the event's account only and names a read-only calendar; a new event
         // takes the writable ones of every account
         e.cals = Editor::base(cals, e.me.clone()).cals;
@@ -350,7 +352,7 @@ impl Editor {
     #[cfg(test)]
     pub fn calendar_ids(&self) -> Vec<String> { self.cals.iter().map(|c| c.0.clone()).collect() }
 
-    pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; }
+    pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; self.refresh_suggestions(); }
     pub(super) fn add_note(&mut self) {
         self.focus_notes();
         self.notes.set_caret(self.notes.text().len());
@@ -376,6 +378,8 @@ impl Editor {
     }
 
     pub fn request_save(&mut self) { self.act = EdAct::Save; }
+    #[cfg(test)]
+    pub(super) fn request_delete(&mut self) { self.activate(EHit::Delete); }
     pub fn set_title(&mut self, t: &str) { self.title.field_mut().set_text(t); }
     pub fn set_location(&mut self, t: &str) { self.location.field_mut().set_text(t); }
     pub fn set_link(&mut self, t: &str) { self.link.field_mut().set_text(t); }
@@ -553,7 +557,8 @@ impl Editor {
 
     /// The suggestions for what is typed in the guest field.
     fn refresh_suggestions(&mut self) {
-        let q = if self.focus == Foc::Guests { self.guest_tf.text().trim().to_string() } else { String::new() };
+        if self.focus != Foc::Guests { self.sug.clear(); self.sug_for.clear(); self.sug_at = 0; return; }
+        let q = self.guest_tf.text().trim().to_string();
         if q == self.sug_for { return; }
         self.sug_for = q.clone();
         self.sug_at = 0;
@@ -739,6 +744,7 @@ impl Editor {
         }
         let h = self.hit_at(x, y);
         self.pressed = h.clone();
+        if self.focus == Foc::Guests && h != Some(EHit::Guests) { self.focus = Foc::None; self.refresh_suggestions(); }
         match h {
             Some(EHit::Start) => {
                 self.focus = if self.start.parts(self.start_r).1.is_some_and(|t| t.contains(x, y)) { Foc::StartTime } else { Foc::StartDate };
@@ -759,6 +765,7 @@ impl Editor {
             Some(EHit::Notes) => { self.focus = Foc::Notes; }
             _ => {}
         }
+        self.refresh_suggestions();
         Act::Redraw
     }
 
@@ -921,6 +928,7 @@ impl Editor {
     }
 
     pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        if matches!(event, Event::Focus(false)) { self.sug.clear(); self.sug_for.clear(); }
         if let Some(c) = self.cust.as_mut() { c.observe_dropdown(event); return; }
         Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
     }
@@ -947,6 +955,7 @@ impl Editor {
         if out == InputOutcome::Focus {
             self.pressed = None;
             self.focus = Foc::None;
+            self.refresh_suggestions();
         }
         if let InputOutcome::Chosen(i) = out {
             self.dropdown_choice(kind, i);
@@ -1080,6 +1089,7 @@ impl Editor {
         if !self.all_day.on() { v.push(Field(Foc::StartTime)); }
         v.push(Field(Foc::EndDate));
         if !self.all_day.on() { v.push(Field(Foc::EndTime)); }
+        if self.hit_rect(&EHit::AllDay).w > 0.0 { v.push(Field(Foc::Button(EHit::AllDay))); }
         if !self.all_day.on() { v.push(Field(Foc::Zone)); }
         v.push(Dropdown(DropKind::Repeat));
         for kind in [DropKind::FreeBusy, DropKind::Visibility, DropKind::Color, DropKind::Status] {
@@ -1089,7 +1099,9 @@ impl Editor {
         let rows = if self.use_default { 0 } else { self.rows.len() };
         v.extend((0..rows).map(|i| Dropdown(DropKind::Reminder(Some(i)))));
         v.push(Dropdown(if rows == 0 { DropKind::Reminder(None) } else { DropKind::AddReminderButton }));
-        v.extend([Field(Foc::Location), Field(Foc::Link), Field(Foc::Guests), Field(Foc::Notes), Field(Foc::Attachment)]);
+        v.extend([Field(Foc::Location), Field(Foc::Link), Field(Foc::Guests)]);
+        if self.hit_rect(&EHit::Send).w > 0.0 { v.push(Field(Foc::Button(EHit::Send))); }
+        v.extend([Field(Foc::Notes), Field(Foc::Attachment)]);
         v.extend(self.hits.iter().filter_map(|(hit, _)| matches!(hit, EHit::AddAttachment | EHit::OpenAttachment(_) | EHit::RemoveAttachment(_)
             | EHit::Delete | EHit::Duplicate | EHit::Cancel | EHit::Save | EHit::FullView).then_some(Field(Foc::Button(*hit)))));
         v
@@ -1205,8 +1217,9 @@ impl Editor {
         let iw = (self.body.w - 8.0).max(0.0);
         let field_x = x0 + 32.0;
         let field_w = (iw - 32.0).max(0.0);
-        let wide = field_w >= 570.0;
         let timed = !self.all_day.on();
+        let date_w = if timed { 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W } else { 150.0 };
+        let wide = field_w >= 2.0 * date_w + 36.0 + 103.0;
         let show_send = self.organizer && !self.guests.is_empty();
         let guest_h = self.guest_tf.layout(p, Rect::new(field_x, 0.0, field_w, ROW)).height.max(ROW);
         let overlap = self.overlap_lines();
@@ -1233,7 +1246,6 @@ impl Editor {
         y += 40.0 + GAP;
         // when
         self.icon_row(p, pal, x0, y, icons::CLOCK);
-        let date_w = if timed { 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W } else { 150.0 };
         let pick_w = if wide { date_w } else { date_w.min((field_w - 145.0).max(90.0)) };
         if !wide {
             p.text(Face::Ui, m.text_small, field_x, y + ROW / 2.0, "Starts", pal.muted, 44.0);
@@ -1250,7 +1262,9 @@ impl Editor {
         let tg = Rect::new(x0 + iw - 91.0, y + 6.0, toggle::TOGGLE_W, toggle::TOGGLE_H);
         toggle::draw_toggle(p, pal, tg, &self.all_day, toggle::Look { hovered: self.hover == Some(EHit::AllDay), ..Default::default() });
         p.text(Face::Ui, tk::TEXT, tg.right() + 8.0, y + ROW / 2.0, "All day", pal.text, 60.0);
-        self.hits.push((EHit::AllDay, Rect::new(tg.x, y, tg.w + 70.0, ROW)));
+        let all_day = Rect::new(tg.x, y, tg.w + 70.0, ROW);
+        if focused && self.focus == Foc::Button(EHit::AllDay) { mdshared_ui::focus::draw_ring(p, pal, all_day, tk::RADIUS); }
+        self.hits.push((EHit::AllDay, all_day));
         y += ROW + GAP;
         if timed {
             self.icon_row(p, pal, x0, y, icons::GLOBE);
@@ -1338,7 +1352,7 @@ impl Editor {
         y = gf.bottom() + GAP;
         if show_send {
             let rr = checkbox::rect(p, Rect::new(x0 + 28.0, y - 4.0, iw - 28.0, 28.0), "Send invitations to participants");
-            let cl = ChoiceLook { hovered: self.hover == Some(EHit::Send), ..Default::default() };
+            let cl = ChoiceLook { hovered: self.hover == Some(EHit::Send), focused: focused && self.focus == Foc::Button(EHit::Send), ..Default::default() };
             checkbox::draw(p, pal, rr, "Send invitations to participants", if self.send { State::Checked } else { State::Unchecked }, cl);
             self.hits.push((EHit::Send, rr));
             y += 30.0;
@@ -1472,6 +1486,7 @@ impl Editor {
             TextKey::Guests => { self.focus = Foc::Guests; self.guest_tf.focus_text(); }
             TextKey::N | TextKey::Count => if let Some(c) = self.cust.as_deref_mut() { c.focus_text(if k == TextKey::N { RText::N } else { RText::Count }); },
         }
+        self.refresh_suggestions();
     }
 
     /// Where `h` was last drawn (nothing when it was not).
@@ -1599,6 +1614,47 @@ mod tests {
         let mut p = Painter::new(&mut bmp, gfx, 1.0);
         let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
         e.draw(&mut p, &mdshared_ui::theme::LIGHT, area, area, &crate::ui::metrics::Metrics::DEFAULT, true, NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+    }
+
+    #[test]
+    fn pr41_copy_keeps_conservative_visibility_for_an_unknown_value() {
+        let event = serde_json::json!({"id":"e", "privacy":"x-private", "calendarIds":{"c1":true}});
+        let mut ed = Editor::duplicate(event, None, &cals(), vec![]);
+        let out = ed.save_out().unwrap();
+        let (data, _) = ce::build_data(&out.form, None, None);
+        assert_eq!(data["privacy"], "private");
+    }
+
+    #[test]
+    fn pr41_full_view_date_pickers_do_not_overlap_all_day() {
+        let mut ed = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        ed.full_view = true;
+        let mut bmp = mdshared_text::Bitmap::new(850, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let win = Rect::new(0.0, 0.0, 850.0, 800.0);
+        let bounds = Rect::new(170.0, 0.0, 680.0, 800.0);
+        ed.draw(&mut p, &mdshared_ui::theme::LIGHT, win, bounds, &Metrics::DEFAULT, true, dt("2026-11-27T14:00:00").date());
+        assert!(ed.end_r.right() <= ed.hit_rect(&EHit::AllDay).x || ed.end_r.bottom() <= ed.hit_rect(&EHit::AllDay).y);
+    }
+
+    #[test]
+    fn pr41_all_day_and_send_invitations_are_keyboard_stops() {
+        let mut ed = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.test".into()], "UTC".into(), None);
+        ed.add_guest_text("guest@example.test").unwrap();
+        drawn(&mut ed, &mut mdshared_ui::gfx::Gfx::new());
+        for hit in [EHit::AllDay, EHit::Send] {
+            assert!(ed.stops().contains(&Stop::Field(Foc::Button(hit))), "missing {hit:?}");
+        }
+    }
+
+    #[test]
+    fn pr41_leaving_the_guest_field_closes_its_suggestions() {
+        let mut ed = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        ed.focus = Foc::Guests;
+        ed.sug.push(Suggestion { name: "Guest".into(), email: "guest@example.test".into(), group: None });
+        ed.focus_text(TextKey::Title);
+        assert!(ed.sug.is_empty());
     }
 
     /// Where the title's text has `prefix` before it (half a pixel past that stop).
@@ -1964,7 +2020,7 @@ mod tests {
         assert_eq!(patch["privacy"], "secret");
         assert_eq!(patch["color"], EVENT_COLORS[1].1);
         assert_eq!(patch["alerts"]["default"], calendars[0]["defaultAlertsWithTime"]["default"]);
-        assert_eq!(patch["links"]["attachment1"]["rel"], "enclosure");
+        assert_eq!(patch["links/attachment1"]["rel"], "enclosure");
         let mut saved = source;
         crate::calendar::apply_event_patch(&mut saved, &patch);
         let mut reopened = Editor::edit(saved.clone(), "e".into(), None, &calendars, vec![]);
@@ -1976,7 +2032,8 @@ mod tests {
         reopened.activate(EHit::Defaults);
         let clearing = ce::build_data(&reopened.form(), Some(&saved), None).0;
         assert!(clearing["color"].is_null() && clearing.contains_key("color"));
-        assert_eq!(clearing["links"], json!({"icon": saved["links"]["icon"]}));
+        assert_eq!(clearing.get("links/attachment1"), Some(&Value::Null));
+        assert!(!clearing.contains_key("links") && !clearing.contains_key("links/icon"));
         assert_eq!(clearing["useDefaultAlerts"], false);
         assert!(clearing["alerts"].is_null());
         reopened.zone.field_mut().set_text("Made/Up");

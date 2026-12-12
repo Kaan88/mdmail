@@ -103,7 +103,7 @@ impl CalExpansion {
         let split_masters = self.events.iter().filter(in_view).filter(|e| !recurrence::rules(e).is_empty() || e["recurrenceOverrides"].is_object())
             .filter_map(|e| Some((e["id"].as_str()?.into(), cal_editor::split_schedule(e)))).collect();
         let shown_events: HashMap<_, _> = self.events.iter().filter(in_view).filter_map(|e| e["id"].as_str().map(|id| (id, e))).collect();
-        let ev_colors = occs.iter().filter(|o| o.kind == 0).filter_map(|o| {
+        let ev_colors = occs.iter().filter(|o| o.kind != 2).filter_map(|o| {
             let event = shown_events.get(o.base.as_str())?;
             let color = o.rid.as_deref().and_then(|rid| event["recurrenceOverrides"][rid].get("color"))
                 .unwrap_or(&event["color"]);
@@ -155,6 +155,7 @@ enum Op {
     Rsvp { id: String, pid: String, status: String, note: Option<String> },
     /// Changes to an event as a whole (another calendar, a colour of its own), no messages sent.
     EventPatch(String, serde_json::Map<String, Value>),
+    EventColor(String, Option<String>, i32),
 }
 
 use crate::calendar::apply_event_patch as apply_patch;
@@ -164,22 +165,17 @@ use crate::calendar::apply_event_patch as apply_patch;
 enum Step { Update(String, serde_json::Map<String, Value>), Create(Value) }
 
 fn plan_save(master: &Value, rid: &str, data: &serde_json::Map<String, Value>, scope: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> (Vec<Step>, usize) {
+    if data.is_empty() { return (vec![], 0); }
     let mid = master["id"].as_str().unwrap_or("").to_string();
-    let series_zone = master["timeZone"].as_str().map(String::from);
-    let form_start = data.get("start").and_then(|v| v.as_str()).and_then(recurrence::parse_local).unwrap_or_default();
-    let form_zone = data.get("timeZone").and_then(|v| v.as_str()).map(String::from);
-    let new_start = if form_zone != series_zone && master["showWithoutTime"] != true && data.get("showWithoutTime") != Some(&json!(true)) {
-        recurrence::local_to_zone(recurrence::zone_to_local(form_start, form_zone.as_deref()), series_zone.as_deref())
-    } else { form_start };
+    let old_start = occ_start.unwrap_or_else(|| cal_editor::occurrence_of(master, Some(rid)).0);
     match cal_editor::effective_scope(master, rid, scope) {
-        0 => { let ov = cal_editor::occurrence_override(master, rid, data, new_start); (vec![Step::Update(mid, cal_editor::override_patch(master, rid, ov))], 0) }
+        0 => { let ov = cal_editor::occurrence_override(master, rid, data); (vec![Step::Update(mid, cal_editor::override_patch(master, rid, ov))], 0) }
         1 => {
             let trunc = cal_editor::truncate_patch(master, rid);
-            let (mut next, dropped) = cal_editor::following_series(master, rid, data, me);
-            next.insert("start".into(), json!(recurrence::fmt_local(form_start)));
+            let (next, dropped) = cal_editor::following_series(master, rid, data, me);
             (vec![Step::Create(Value::Object(next)), Step::Update(mid, trunc)], dropped)
         }
-        _ => (vec![Step::Update(mid, cal_editor::series_update(master, occ_start.unwrap_or(form_start), data))], 0),
+        _ => (vec![Step::Update(mid, cal_editor::scoped_series_update(master, rid, old_start, data, me))], 0),
     }
 }
 
@@ -194,6 +190,7 @@ fn run_save(c: &jmap::Client, out: &Out, master: Option<&Value>, scope: i32) -> 
         }
         Some(e) => {
             let (data, send) = cal_editor::build_data(&out.form, Some(e), out.occ.as_ref().map(|o| (o.1, o.2)));
+            if data.is_empty() { return Ok(0); }
             match (&out.occ, master) {
                 (Some((rid, start, _)), Some(m)) if out.series => cal_editor::save_scoped(c, m, rid, &data, send, scope, Some(*start), &out.form.me),
                 _ => cal_editor::update(c, e["id"].as_str().unwrap_or(""), data, send).map(|_| 0),
@@ -544,7 +541,7 @@ impl Shell {
             else { None };
         let retry = !self.cal.no_calendar && note.is_some();
         let loading = !self.cal.no_calendar && !self.cal.has_events() && self.cal.error.is_none();
-        let prefs = calendar::cal_prefs();
+        let prefs = calendar::CalPrefs { tasks: true, ..calendar::cal_prefs() };
         self.cal.prefs = Some(prefs.clone());
         let (today, now) = self.cal_today();
         let mock = demo::mockups();
@@ -670,15 +667,7 @@ impl Shell {
 
     /// The event with the occurrence's own changes put over it (what the editor shows).
     fn cal_merged(master: &Value, rid: Option<&str>) -> Value {
-        let mut e = master.clone();
-        if let Some(r) = rid {
-            let (_, _, patch) = cal_editor::occurrence_of(master, Some(r));
-            if let Some(Value::Object(mut patch)) = patch {
-                patch.remove("recurrenceId");
-                apply_patch(&mut e, &patch);
-            }
-        }
-        e
+        rid.map_or_else(|| master.clone(), |rid| cal_editor::occurrence_event(master, rid))
     }
 
     fn cal_me(&self) -> Vec<String> {
@@ -734,14 +723,29 @@ impl Shell {
         if let Some(ed) = self.cal.page.as_mut().and_then(|p| p.editor.as_mut()) { ed.set_sources(s.clone()); }
     }
 
-    /// Opens the editor on a copy of an occurrence (a new event; nothing is written before Save).
-    fn cal_open_duplicate(&mut self, id: &str) -> Result<(), String> {
+    fn cal_duplicate_source(&self, id: &str, saved: Option<&Out>) -> Result<(Value, Option<(String, NaiveDateTime, NaiveDateTime)>), String> {
+        if let Some(out) = saved.filter(|out| out.id.as_deref() == Some(id)) {
+            let mut event = out.event.clone().ok_or("That event is gone.")?;
+            let (data, _) = cal_editor::build_data(&out.form, Some(&event), out.occ.as_ref().map(|o| (o.1, o.2)));
+            apply_patch(&mut event, &data);
+            let occ = out.occ.as_ref().map(|(rid, start, _)| {
+                if !data.contains_key("start") { event["start"] = json!(recurrence::fmt_local(*start)); }
+                let (start, end, _) = cal_editor::occurrence_of(&event, None);
+                (rid.clone(), start, end)
+            });
+            return Ok((event, occ));
+        }
         let (master, occ) = self.cal_event(id).ok_or("That event is gone.")?;
-        if calendar::is_task(&master) { return Err("Tasks are not copied here.".into()); }
+        Ok((Self::cal_merged(&master, occ.as_ref().map(|o| o.0.as_str())), occ))
+    }
+
+    /// Opens the editor on a copy of an occurrence (a new event; nothing is written before Save).
+    fn cal_open_duplicate(&mut self, id: &str, saved: Option<&Out>) -> Result<(), String> {
+        let (event, occ) = self.cal_duplicate_source(id, saved)?;
+        if calendar::is_task(&event) { return Err("Tasks are not copied here.".into()); }
         if !self.cal.cals.iter().any(|c| cal_editor::writable(c, self.cal.subs.contains(&c["id"].as_str().unwrap_or("").to_string()))) { return Err("There is no calendar to add an event to.".into()); }
-        let merged = Self::cal_merged(&master, occ.as_ref().map(|o| o.0.as_str()));
         let own: Vec<Value> = self.cal.cals.iter().filter(|c| !self.cal.subs.iter().any(|s| c["id"] == s.as_str())).cloned().collect();
-        let mut ed = Editor::duplicate(merged, occ, &own, self.cal_me());
+        let mut ed = Editor::duplicate(event, occ, &own, self.cal_me());
         ed.set_week(self.cal.prefs.as_ref().map_or(1, |p| p.first_dow));
         self.cal_overlap_source(&mut ed);
         self.cal_sources(&mut ed);
@@ -790,7 +794,9 @@ impl Shell {
         let guests_note = if waiting_me && mine.is_none() { "You have not answered this invitation. This calendar does not let you answer here: reply to the organiser by email.".to_string() } else { String::new() };
         let event = Self::cal_merged(master, o.rid.as_deref());
         let duration = if o.all_day { None } else {
-            event["duration"].as_str().and_then(recurrence::duration_secs).and_then(chrono::Duration::try_seconds)
+            recurrence::occurrence_at(master, o.rid.as_deref()).and_then(|o| o.utc_span)
+                .and_then(|(start, end)| chrono::Duration::try_milliseconds(end - start))
+                .or_else(|| event["duration"].as_str().and_then(recurrence::duration_secs).and_then(chrono::Duration::try_seconds))
         };
         let color = calendar::event_color(&event).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_else(|| page.color_for(&o.calendar));
         Some(Details {
@@ -892,6 +898,7 @@ impl Shell {
                     return;
                 }
                 let SaveReq { out, scope } = *req;
+                self.capture_duplicate_save(&out);
                 let msg = if out.event.is_some() { "Event saved." } else { "Event created." };
                 self.cal_write(Op::Save(Box::new(out), scope), msg.into());
                 if self.demo {
@@ -941,8 +948,8 @@ impl Shell {
             }
             Act::Duplicate(id) => {
                 let dirty = self.cal.page.as_ref().and_then(|p| p.editor.as_ref()).is_some_and(Editor::has_unsaved_changes);
-                if !dirty || self.guard_editor_change(cx, super::dock::AccountChange::DuplicateEvent(id.clone())) {
-                    self.cal_duplicate(&id);
+                if !dirty || self.guard_editor_change(cx, super::dock::AccountChange::DuplicateEvent(id.clone(), None)) {
+                    self.cal_duplicate(&id, None);
                 }
             }
             Act::OpenAttachment(url) => crate::platform::open_url(&url),
@@ -956,18 +963,14 @@ impl Shell {
                     }
                 }
             }
-            Act::SetColor(id, c) => {
-                let mut m = serde_json::Map::new();
-                m.insert("color".into(), c.map_or(Value::Null, |c| json!(c)));
-                self.cal_write(Op::EventPatch(calendar::base_id(&id).to_string(), m), "Colour changed.".into());
-            }
+            Act::SetColor(id, color, scope) => self.cal_write(Op::EventColor(id, color, scope), "Colour changed.".into()),
         }
         self.cal_remember_view();
         cx.request_redraw_all();
     }
 
-    pub(super) fn cal_duplicate(&mut self, id: &str) {
-        if let Err(t) = self.cal_open_duplicate(id) { self.status = t.as_warning(); }
+    pub(super) fn cal_duplicate(&mut self, id: &str, saved: Option<&Out>) {
+        if let Err(t) = self.cal_open_duplicate(id, saved) { self.status = t.as_warning(); }
     }
 
     fn cal_preview_split(&mut self, uid: String) {
@@ -1099,7 +1102,7 @@ impl Shell {
         // only the editor's own save closes the editor (an answer, a colour or a move landing
         // while it is open leaves it alone)
         let save = matches!(op, Op::Save(..));
-        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::EventPatch(..) = op {
+        if let Op::Save(..) | Op::Delete { .. } | Op::Move { .. } | Op::Resize { .. } | Op::NewTask(..) | Op::NewSubtask(..) | Op::Rsvp { .. } | Op::EventPatch(..) | Op::EventColor(..) = op {
             if let Some(p) = self.cal.page.as_mut() { p.busy = Some("Saving\u{2026}".into()); }
         }
         let me = self.cal_me();
@@ -1202,8 +1205,9 @@ impl Shell {
                 let rid = calendar::rid_of(&id).map(String::from);
                 let occ = rid.as_deref().map(|r| { let (s, e, _) = cal_editor::occurrence_of(&m, Some(r)); (r.to_string(), s, e) });
                 let merged = Self::cal_merged(&m, rid.as_deref());
-                let ed = Editor::edit(merged.clone(), id.clone(), occ.clone(), cals, me.to_vec());
-                let out = ed.moved(Self::to_own_clock(&m, to, all_day));
+                let to = Self::to_own_clock(&merged, to, all_day);
+                let ed = Editor::edit(merged, id, occ, cals, me.to_vec());
+                let out = ed.moved(to);
                 return run_save(c, &out, Some(&m), scope);
             }
             Op::Resize { id, start, end, scope } => {
@@ -1245,6 +1249,14 @@ impl Shell {
                 calendar::create_in(c, &list, t)
             }
             Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
+            Op::EventColor(id, color, scope) => {
+                let patch = serde_json::Map::from_iter([("color".into(), json!(color))]);
+                if let Some(rid) = calendar::rid_of(&id) {
+                    let master = find(&id).ok_or("That event is gone.")?;
+                    return cal_editor::save_scoped(c, &master, rid, &patch, false, scope, None, me);
+                }
+                cal_editor::update(c, &id, patch, false)
+            }
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
         }.map(|_| 0)
     }
@@ -1255,8 +1267,9 @@ impl Shell {
         let rid = calendar::rid_of(id).map(String::from);
         let occ = rid.as_deref().map(|r| { let (s, e, _) = cal_editor::occurrence_of(m, Some(r)); (r.to_string(), s, e) });
         let merged = Self::cal_merged(m, rid.as_deref());
+        let (start, end) = (Self::to_own_clock(&merged, start, false), Self::to_own_clock(&merged, end, false));
         let ed = Editor::edit(merged, id.to_string(), occ, cals, me.to_vec());
-        ed.resized(Self::to_own_clock(m, start, false), Self::to_own_clock(m, end, false))
+        ed.resized(start, end)
     }
 
     // ---------------- import and subscriptions (G-004, G-006) ----------------
@@ -1609,7 +1622,7 @@ impl Shell {
                         let (steps, dropped) = match (&out.occ, out.series) {
                             (Some((rid, start, _)), true) => {
                                 if scope == 0 {
-                                    if let Some(reason) = cal_editor::single_edit_refusal(&master, &data) { return Err(reason.into()); }
+                                    if let Some(reason) = cal_editor::single_edit_refusal(e, &data) { return Err(reason.into()); }
                                 }
                                 if cal_editor::effective_scope(&master, rid, scope) == 1 {
                                     if let Some(reason) = cal_editor::split_edit_refusal(&master, rid, &data) { return Err(reason.into()); }
@@ -1646,8 +1659,9 @@ impl Shell {
                 let rid = calendar::rid_of(&id).map(String::from);
                 let occ = rid.as_deref().map(|r| { let (s, e, _) = cal_editor::occurrence_of(&m, Some(r)); (r.to_string(), s, e) });
                 let merged = Self::cal_merged(&m, rid.as_deref());
-                let ed = Editor::edit(merged, id.clone(), occ, &self.cal.cals, me.to_vec());
-                let out = ed.moved(Self::to_own_clock(&m, to, all_day));
+                let to = Self::to_own_clock(&merged, to, all_day);
+                let ed = Editor::edit(merged, id, occ, &self.cal.cals, me.to_vec());
+                let out = ed.moved(to);
                 self.cal_run_demo(Op::Save(Box::new(out), scope), me)
             }
             Op::Resize { id, start, end, scope } => {
@@ -1702,6 +1716,22 @@ impl Shell {
             }
             // the loaded copy has the answer already (Act::Rsvp)
             Op::Rsvp { id, pid, status, note } => { calendar::rsvp_local(std::sync::Arc::make_mut(&mut self.cal.events).as_mut_slice(), &id, &pid, &status, note.as_deref()); Ok(0) }
+            Op::EventColor(id, color, scope) => {
+                let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
+                let patch = serde_json::Map::from_iter([("color".into(), json!(color))]);
+                if let Some(rid) = calendar::rid_of(&id) {
+                    let event = &self.cal.events[at];
+                    if scope == 1 {
+                        if let Some(reason) = cal_editor::split_edit_refusal(event, rid, &patch) { return Err(reason.into()); }
+                    }
+                    let (steps, dropped) = plan_save(event, rid, &patch, scope, None, me);
+                    self.cal_steps(steps);
+                    Ok(dropped)
+                } else {
+                    apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
+                    Ok(0)
+                }
+            }
             Op::EventPatch(id, patch) => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
                 apply_patch(&mut Arc::make_mut(&mut self.cal.events)[at], &patch);
@@ -2183,6 +2213,76 @@ impl Shell {
 mod tests {
     use super::*;
     use super::super::status::StatusKind;
+
+    #[test]
+    fn pr41_duplicate_after_save_uses_the_submitted_event_before_reload() {
+        let mut shell = Shell::new(true);
+        let old = json!({"id":"e", "title":"Stale", "start":"2026-12-12T09:00:00", "duration":"PT1H", "calendarIds":{"c":true}});
+        let cals = vec![json!({"id":"c", "name":"Calendar"})];
+        shell.cal.events = Arc::new(vec![old.clone()]);
+        let mut ed = Editor::edit(old, "e".into(), None, &cals, vec![]);
+        ed.set_title("Acknowledged");
+        ed.set_notes("Saved note");
+        let out = ed.save_out().unwrap();
+        let from_cache = shell.cal_duplicate_source("e", None).unwrap().0;
+        let from_save = shell.cal_duplicate_source("e", Some(&out)).unwrap().0;
+        assert_eq!(from_cache["title"], "Stale");
+        assert_eq!(from_save["title"], "Acknowledged");
+        assert_eq!(from_save["description"], "Saved note");
+    }
+
+    #[test]
+    fn pr41_occurrence_guests_do_not_leak_into_a_series_edit() {
+        let rid = "2026-12-19T09:00:00";
+        let master = json!({"id":"e", "uid":"series", "title":"Review", "start":"2026-12-12T09:00:00",
+            "duration":"PT1H", "timeZone":"UTC", "calendarIds":{"c":true},
+            "recurrenceRules":[{"frequency":"weekly"}], "organizerCalendarAddress":"mailto:me@example.test",
+            "participants":{"org":{"email":"me@example.test", "roles":{"owner":true}},
+                "guest":{"email":"series@example.test", "roles":{"attendee":true}, "participationStatus":"accepted"}},
+            "recurrenceOverrides":{(rid):{"participants/extra":{"email":"once@example.test", "roles":{"attendee":true}}}}});
+        let (start, end, _) = cal_editor::occurrence_of(&master, Some(rid));
+        let merged = Shell::cal_merged(&master, Some(rid));
+        let me = vec!["me@example.test".into()];
+        let mut ed = Editor::edit(merged, format!("e|{rid}"), Some((rid.into(), start, end)), &[], me.clone());
+        assert!(ed.form().attendees.iter().any(|p| p.email == "once@example.test"));
+        ed.set_title("Renamed");
+        let out = ed.save_out().unwrap();
+        let (data, _) = cal_editor::build_data(&out.form, out.event.as_ref(), Some((start, end)));
+        let (steps, _) = plan_save(&master, rid, &data, 2, Some(start), &me);
+        let mut saved = master.clone();
+        let Step::Update(_, patch) = &steps[0] else { panic!("expected a series update") };
+        apply_patch(&mut saved, patch);
+        assert_eq!(saved["participants"], master["participants"]);
+        assert_eq!(saved["recurrenceOverrides"][rid], master["recurrenceOverrides"][rid]);
+        let (split, _) = cal_editor::following_series(&master, rid, &data, &me);
+        assert!(cal_editor::attendees_of(&Value::Object(split)).iter().all(|p| p.email != "once@example.test"));
+
+        ed.set_range(start + chrono::Duration::hours(1), end + chrono::Duration::hours(1));
+        ed.add_guest_text("new@example.test").unwrap();
+        let out = ed.save_out().unwrap();
+        let (data, _) = cal_editor::build_data(&out.form, out.event.as_ref(), Some((start, end)));
+        let patch = cal_editor::scoped_series_update(&master, rid, start, &data, &me);
+        apply_patch(&mut saved, &patch);
+        assert_eq!(saved["participants"]["guest"]["participationStatus"], "needs-action");
+        let attendees = cal_editor::attendees_of(&saved);
+        assert!(attendees.iter().any(|p| p.email == "new@example.test"));
+        assert!(attendees.iter().all(|p| p.email != "once@example.test"));
+    }
+
+    #[test]
+    fn pr41_task_colour_survives_calendar_expansion() {
+        let day = recurrence::parse_local("2026-12-12T09:00:00").unwrap().date();
+        let task = json!({"@type":"Task", "id":"t", "calendarIds":{"c":true}, "title":"Task",
+            "due":"2026-12-12T09:00:00", "color":"#123456"});
+        let mut shell = Shell::new(true);
+        let cals = vec![json!({"id":"c", "name":"Calendar"})];
+        let prefs = calendar::cal_prefs();
+        shell.cal.events = Arc::new(vec![task]);
+        let result = CalExpansion { events: shell.cal.events, people: Arc::new(vec![]), prefs, from: day,
+            to: day.succ_opt().unwrap(), hidden: HashSet::new(), query: String::new(), view: View::Day,
+            fmt: Default::default(), today: day, cals, subs: vec![], tasks_enabled: true }.build();
+        assert_eq!(result.ev_colors.get("task:t"), Some(&[0x12, 0x34, 0x56]));
+    }
 
     fn fixture_client(name: &str, password: &str) -> jmap::Client {
         crate::live_stalwart::connect(name, password)

@@ -605,7 +605,8 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
         let mut series_rows = 0;
         limited |= bounded;
         for o in occurrences {
-            let (s, en) = if all_day { (o.start, o.end) } else { (recurrence::zone_to_local(o.start, zone), recurrence::zone_to_local(o.end, zone)) };
+            let (s, en) = o.utc_span.and_then(|(s, en)| Some((recurrence::utc_ms_to_wall(s, None)?, recurrence::utc_ms_to_wall(en, None)?)))
+                .unwrap_or((o.start, o.end));
             if !(s < t && en > f) && !(s == en && s >= f && s < t) { continue; }
             let last = if en > s { (en - Duration::seconds(1)).date() } else { s.date() };
             let span = ((last.min(to - Duration::days(1)) - s.date().max(from)).num_days() + 1).max(1) as usize;
@@ -620,7 +621,7 @@ fn expand_in_budget(events: &[Value], people: &[Value], cp: &CalPrefs, from: Nai
                 id: match &o.rid { Some(r) => format!("{id}|{r}"), None => id.clone() },
                 base: id.clone(), rid: o.rid.clone(),
                 title: p.and_then(|p| p["title"].as_str()).filter(|x| !x.is_empty()).map(display_text).unwrap_or_else(|| title.clone()),
-                start: s, end: en, all_day,
+                start: s, end: en, all_day: o.all_day,
                 calendar: calendar.clone(),
                 location: p.filter(|p| p.get("locations").is_some()).map(|p| display_text(&location_of(p))).unwrap_or_else(|| location.clone()),
                 kind: 0, done: false,
@@ -793,6 +794,18 @@ pub fn grid_place(o: &Occ, hour_from: i32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr41_an_all_day_exception_uses_its_own_display_mode() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let event = serde_json::json!({"id":"e", "start":"2026-12-12T09:00:00", "duration":"PT1H", "timeZone":"UTC",
+            "recurrenceRules":[{"frequency":"daily", "count":2}],
+            "recurrenceOverrides":{"2026-12-13T09:00:00":{"start":"2026-12-13T00:00:00", "showWithoutTime":true,"duration":"P1D"}}});
+        let rows = expand(&[event], &[], &cal_prefs(), day, day + Duration::days(3));
+        let exception = rows.iter().find(|o| o.rid.as_deref() == Some("2026-12-13T09:00:00")).unwrap();
+        assert!(exception.all_day);
+        assert_eq!(exception.start, day.succ_opt().unwrap().and_hms_opt(0, 0, 0).unwrap());
+    }
 
     #[test]
     fn live_deltas_update_calendars_and_events_of_their_account_only() {
