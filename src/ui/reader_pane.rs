@@ -148,7 +148,7 @@ impl Details {
     }
 
     /// Fill the results after the message's ordered header block has been checked.
-    pub fn set_security(&mut self, mut auth: DetailRows, spam: Option<&crate::spam::Spam>, ai: Option<crate::spam::AiReview>) {
+    pub fn set_security(&mut self, mut auth: DetailRows, spam: Option<&crate::spam::Spam>, ai: Option<crate::spam::AiReview>, local_delivery: bool) {
         let mut rows = Vec::new();
         self.verdict = spam.map(|s| s.verdict);
         if let Some(s) = spam {
@@ -163,7 +163,9 @@ impl Details {
             rows.push(("Reported by".into(), s.header.to_string()));
         }
         self.ai_category = ai.as_ref().map(|a| a.category.clone());
-        if spam.is_some() || ai.is_some() {
+        if local_delivery {
+            rows.push(("Scan".into(), "Not scanned".into()));
+        } else if spam.is_some() || ai.is_some() {
             rows.push(("AI review".into(), ai.map_or_else(|| "not reported".into(), |a| a.text)));
         }
         self.fill(SPAM_ANALYSIS, rows);
@@ -3068,7 +3070,7 @@ mod tests {
         assert!(section(SPAM_ANALYSIS).is_empty());
         let mut d = head.details.clone();
         let spam = crate::spam::analyze(m["headers"].as_array().unwrap()).unwrap();
-        d.set_security(want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test")]), Some(&spam), None);
+        d.set_security(want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test")]), Some(&spam), None, false);
         assert_eq!(d.sections.iter().find(|(n, _)| *n == AUTHENTICATION).unwrap().1,
             want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test"), ("Spam Score", "1.3 · ham")]));
         assert_eq!(d.sections.iter().find(|(n, _)| *n == SPAM_ANALYSIS).unwrap().1, want(&[
@@ -3091,7 +3093,7 @@ mod tests {
         assert!(rd.landed(seq, "main", Ok(&msg), &[], false));
         rd.conv = Some(Conv::new(vec![tv::Card { id: "older".into(), ..Default::default() },
             tv::Card { id: "main".into(), ..Default::default() }], "main"));
-        rd.head.as_mut().unwrap().details.set_security(vec![("SPF".into(), "Pass · x.test".into())], None, None);
+        rd.head.as_mut().unwrap().details.set_security(vec![("SPF".into(), "Pass · x.test".into())], None, None, false);
         rd.toggle_recipients();
         let area = Rect::new(0.0, 0.0, 650.0, 800.0);
         draw_detail_test_pane(&mut rd, area);
@@ -3197,7 +3199,7 @@ mod tests {
         let mut d = details_of(&json!({}));
         let header = json!({"name": "X-Spam-AI", "value": "bulk_spam; tier=1; reason=\"repeated pitch\""});
         let ai = crate::spam::ai_review(&[header], None);
-        d.set_security(vec![], None, ai);
+        d.set_security(vec![], None, ai, false);
         assert_eq!(d.sections[2].1, vec![("AI review".into(), "BULK SPAM · repeated pitch".into())]);
         assert_eq!(d.ai_category.as_deref(), Some("BULK SPAM"));
         assert!(matches!(ai_tone("BULK SPAM"), Severity::Error));

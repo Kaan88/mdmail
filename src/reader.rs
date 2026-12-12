@@ -152,12 +152,11 @@ pub fn trust_of(id: &str, m: &Value, c: &Client) -> crate::auth::Trust {
     crate::auth::assess(m["headers"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles))
 }
 
-/// The headers of message `m` that `c`'s server wrote itself (the spam score and review are
-/// believed only from these): none for imported, sent or draft mail.
-pub fn spam_headers_of<'a>(id: &str, m: &'a Value, c: &Client) -> &'a [Value] {
+/// Authentication and spam checks to display for a message from its own account.
+pub fn message_checks<'a>(id: &str, m: &'a Value, c: &Client) -> (crate::auth::Trust, &'a [Value]) {
     let roles = mail::message_roles(id, m);
     let host = crate::avatars::host_of(&c.base);
-    crate::auth::server_block(m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles))
+    crate::auth::detail_checks(m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles))
 }
 
 /// [`trust_of`] for the message on screen; no verdict when there is no signed-in client.

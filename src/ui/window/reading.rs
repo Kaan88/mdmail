@@ -21,11 +21,11 @@ use mdshared_ui::infobar::Severity;
 
 pub(super) fn fill_security(head: &mut rp::Head, id: &str, m: &Value, client: Option<&jmap::Client>, demo: bool) {
     let (auth, headers) = if let Some(c) = client {
-        (crate::reader::trust_of(id, m, c), crate::reader::spam_headers_of(id, m, c))
+        crate::reader::message_checks(id, m, c)
     } else if demo {
         let origin = crate::auth::Origin::of(m, crate::ui::demo_senders::SERVER, &[]);
         let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        (crate::auth::assess(headers, &origin), crate::auth::server_block(headers, &origin))
+        crate::auth::detail_checks(headers, &origin)
     } else {
         return;
     };
@@ -36,9 +36,10 @@ pub(super) fn fill_security(head: &mut rp::Head, id: &str, m: &Value, client: Op
         h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("X-Spam-AI"))
     }).take(2).count();
     let ai_text = if ai_count == 1 { m[jmap::SPAM_AI_TEXT].as_str() } else { None };
-    let ai = head.spam.as_ref().filter(|s| s.header == "X-Spam-Status")
+    let local_delivery = head.spam.is_some() && crate::reader::header(headers, "Received").is_none();
+    let ai = head.spam.as_ref().filter(|s| !local_delivery && s.header == "X-Spam-Status")
         .and_then(|_| crate::spam::ai_review(headers, ai_text));
-    head.details.set_security(crate::auth::detail_rows(&auth), head.spam.as_ref(), ai);
+    head.details.set_security(crate::auth::detail_rows(&auth), head.spam.as_ref(), ai, local_delivery);
 }
 
 #[test]
@@ -122,6 +123,116 @@ fn smtp_ai_review_requires_a_verified_spam_status() {
     let mut head = rp::head_of(&msg, &[]);
     fill_security(&mut head, "sample", &msg, None, true);
     assert!(!head.details.sections.iter().flat_map(|(_, rows)| rows).any(|(name, _)| name == "AI review"));
+}
+
+#[cfg(test)]
+fn owner_stalwart_message(fields: &[(&str, &str)]) -> Value {
+    let headers: Vec<_> = fields.iter().map(|(name, value)| json!({"name": name, "value": value})).collect();
+    json!({"id": "stalwart-sample", "headers": headers})
+}
+
+#[cfg(test)]
+fn owner_stalwart_security(msg: &Value) -> rp::Head {
+    let client = jmap::Client::fake("https://mail.kweb.ovh", "owner", &[], |_| panic!("reader uses the fetched headers"));
+    let mut head = rp::head_of(msg, &[]);
+    fill_security(&mut head, "stalwart-sample", msg, Some(&client), false);
+    head
+}
+
+#[test]
+fn owner_stalwart_smtp_keeps_checks_between_received_and_return_path() {
+    let msg = owner_stalwart_message(&[
+        ("X-Original-To", "owner@example.test"),
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("Received", "from stripe.example.test by mail.kweb.ovh with ESMTPS"),
+        ("Authentication-Results", "mail.kweb.ovh; spf=pass smtp.mailfrom=stripe.example.test"),
+        ("Received-SPF", "pass"),
+        ("X-Spam-Result", "TRANSACTIONAL (0.1)"),
+        ("X-Spam-AI", "transactional; p=0.90; confidence=0.88; model=example; tier=1"),
+        ("X-Spam-Score", "1.3"),
+        ("Return-Path", "<bounce@stripe.example.test>"),
+        ("DKIM-Signature", "v=1; d=stripe.example.test"),
+        ("DKIM-Signature", "v=1; d=mailer.example.test"),
+        ("Date", "Mon, 30 Nov 2026 09:00:00 +0000"),
+        ("From", "billing@stripe.example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the receiving block reports a verdict");
+    assert_eq!((spam.verdict, spam.score, spam.header), ("clean", Some(1.3), "X-Spam-Status"));
+    let headers = msg["headers"].as_array().unwrap();
+    let origin = crate::auth::Origin::of(&msg, "mail.kweb.ovh", &[]);
+    let block = crate::auth::server_block(headers, &origin);
+    assert_eq!(block, &headers[..9]);
+    assert_eq!(crate::reader::header(block, "X-Spam-Result").as_deref(), Some("TRANSACTIONAL (0.1)"));
+    assert!(head.details.sections.iter().flat_map(|(_, rows)| rows)
+        .any(|(key, text)| key == "AI review" && text == "TRANSACTIONAL"));
+
+    // A claimed results header after Return-Path cannot stand in for the server's own.
+    let mut planted = msg.clone();
+    let headers = planted["headers"].as_array_mut().unwrap();
+    let results = headers.remove(4);
+    headers.insert(9, results);
+    let head = owner_stalwart_security(&planted);
+    assert_eq!(head.spam.unwrap().score, None);
+    assert!(head.details.sections.iter().flat_map(|(_, rows)| rows)
+        .all(|(key, text)| key != "SPF" && text != "TRANSACTIONAL"));
+}
+
+#[test]
+fn owner_stalwart_local_delivery_shows_clean_and_not_scanned() {
+    let msg = owner_stalwart_message(&[
+        ("Return-Path", "<local@example.test>"),
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("DKIM-Signature", "v=1; d=example.test"),
+        ("Message-Instance", "local-instance"),
+        ("DKIM2-Signature", "v=1; d=example.test"),
+        ("From", "local@example.test"),
+        ("To", "owner@example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the local delivery reports clean");
+    assert_eq!((spam.verdict, spam.score, spam.header), ("clean", None, "X-Spam-Status"));
+    let rows = &head.details.sections.iter().find(|(section, _)| *section == "Spam analysis").unwrap().1;
+    assert!(rows.iter().any(|(label, value)| label == "Scan" && value == "Not scanned"));
+    assert!(rows.iter().all(|(label, _)| label != "AI review" && label != "Score"));
+}
+
+#[test]
+fn owner_stalwart_forward_keeps_only_the_receiving_servers_results() {
+    let msg = owner_stalwart_message(&[
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("Received", "from mail.google.com by mail.kweb.ovh with ESMTPS"),
+        ("Authentication-Results", "mail.kweb.ovh; dkim=pass header.d=stripe.example.test"),
+        ("Received-SPF", "pass"),
+        ("X-Spam-Result", "TRANSACTIONAL (0.1)"),
+        ("X-Spam-AI", "transactional; p=0.9; tier=1"),
+        ("X-Spam-Score", "1.3"),
+        ("Return-Path", "<forwarding@google.com>"),
+        ("Received", "from stripe.example.test by mail.google.com with ESMTPS"),
+        ("ARC-Seal", "i=1; d=google.com"),
+        ("ARC-Message-Signature", "i=1; d=google.com"),
+        ("X-Spam-Status", "Yes, score=99 required=5"),
+        ("X-Spam-Score", "99"),
+        ("X-Spam-LLM", "SPAM (planted review)"),
+        ("Received", "from previous.example.test by relay.google.com with ESMTPS"),
+        ("Authentication-Results", "mx.google.com; spf=softfail smtp.mailfrom=older.example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the receiving server reports a verdict");
+    assert_eq!((spam.verdict, spam.score), ("clean", Some(1.3)));
+    let headers = msg["headers"].as_array().unwrap();
+    let origin = crate::auth::Origin::of(&msg, "mail.kweb.ovh", &[]);
+    let block = crate::auth::server_block(headers, &origin);
+    assert_eq!(block, &headers[..8]);
+    let without_return_path: Vec<_> = headers.iter().enumerate().filter(|(i, _)| *i != 8).map(|(_, h)| h.clone()).collect();
+    assert_eq!(crate::auth::server_block(&without_return_path, &origin), &headers[..8]);
+    let rows = head.details.sections.iter().flat_map(|(_, rows)| rows);
+    assert!(rows.clone().any(|(label, value)| label == "AI review" && value == "TRANSACTIONAL"));
+    assert!(rows.clone().any(|(label, value)| label == "DKIM" && value == "Pass · stripe.example.test"));
+    assert!(rows.clone().all(|(_, value)| !value.contains("older.example.test")));
 }
 
 /// What the window's menu is for: the account switcher, or a mail command.

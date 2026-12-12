@@ -51,9 +51,10 @@ planned, or delete it:
 - **Reader details and spam analysis (0.13.0, #33 and #35).** Show details has two columns with
   selectable values, authentication chips, spam scores and the Stalwart AI review. The collapsed
   header shows a verdict-only chip for spam. It shares the trusted spam verdict with the banner.
-  Spam headers come from the trace before the account's receiving hop, and `X-Spam-Status`
-  takes precedence over legacy score headers. Reader security and banner actions use the message's
-  account. Complete recipient lists are selectable, and clicking a detail value keeps the
+  Stalwart's SMTP checks stay trusted through the ordered fields before `Return-Path` or the next
+  `Received` hop. `X-Spam-Status` takes precedence over legacy score headers. Local delivery with
+  a bare `No` is shown as clean and not scanned. Reader security and banner actions use the
+  message's account. Complete recipient lists are selectable, and clicking a detail value keeps the
   conversation card open. Expanded recipients respect the card inset and clear the action buttons.
   The sender menu becomes active after loading.
 
@@ -212,10 +213,8 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
   disk; the page is parsed and first laid out on the UI thread (one very large block can stall
   briefly); the scroll position jumps when the width changes; syntect grows the binary.
 - **Spam header provenance (#35):** an SMTP hostname under a different registered domain from the
-  JMAP URL needs a way to identify it as the account's server. Local delivery without an incoming
-  `Received` hop and optional score and AI fields below the hop need independent server provenance.
-  The reader omits those fields while the server's additions and the original message are
-  indistinguishable there.
+  JMAP URL needs a way to identify it as the account's server. Supplemental SMTP checks without
+  the expected trusted trace and end marker need independent server provenance.
 
 ## Archived and deferred
 
