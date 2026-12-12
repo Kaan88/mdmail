@@ -1,10 +1,12 @@
 //! The opt-in compose body. The RTE editor owns the document and its history. Toolkit
 //! layouts map its per-block UTF-8 positions to what is drawn in the viewport.
 use std::{
+    cell::OnceCell,
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 
 use mdshared_ui::{
@@ -33,6 +35,15 @@ struct Projection {
     text: String,
     starts: Vec<usize>,
     revisions: Vec<u64>,
+    quote_regions: OnceCell<Arc<[String]>>,
+    quote_key: u64,
+}
+
+#[derive(Clone, Copy)]
+struct GhostInsertion<'a> {
+    at: usize,
+    text: &'a str,
+    mask: bool,
 }
 
 impl Projection {
@@ -50,6 +61,9 @@ impl Projection {
             block.hash(&mut hash);
             out.revisions.push(hash.finish());
         }
+        let mut hash = DefaultHasher::new();
+        for (i, _) in crate::rte::spell::document_quote_blocks(doc) { out.revisions[i].hash(&mut hash); }
+        out.quote_key = hash.finish();
         out
     }
 
@@ -88,7 +102,6 @@ struct Row {
 pub(super) struct Frame {
     rows: Vec<Row>,
     pub(super) caret: Rect,
-    pub(super) line: Rect,
     pub(super) candidate: Option<Rect>,
     /// Where a reply's "•••" pill goes: under the text (folded quote) or under the open quote.
     pub(super) pill_y: f32,
@@ -122,6 +135,39 @@ fn local(range: &Range<usize>, row: &Range<usize>) -> Range<usize> {
 
 fn translate(r: Rect, x: f32, y: f32) -> Rect {
     Rect::new(r.x + x, r.y + y, r.w, r.h)
+}
+
+/// Selection rectangles include leading above and below the glyphs. Measure the shaped ghost's
+/// pixel coverage in a small scratch bitmap with the surrounding text painted black on black.
+fn ghost_ink_bounds(p: &mut Painter, layout: &RichBlock, x: f32, y: f32, view: Rect, bounds: Rect, size: f32) -> Option<Rect> {
+    let scale = p.scale;
+    let px = |value: f32| (value * scale).round() as i32;
+    let pad = px(size * 0.5 + 2.0).max(2);
+    let visible = (px(view.x), px(view.y), px(view.right()), px(view.bottom()));
+    let (left, top, right, bottom) = (px(bounds.x), px(bounds.y), px(bounds.right()), px(bounds.bottom()));
+    if left < visible.0 - pad || top < visible.1 - pad || right > visible.2 + pad || bottom > visible.3 + pad {
+        return None;
+    }
+    let (left, top) = (left - pad, top - pad);
+    let width = (right + pad - left).max(1);
+    let height = (bottom + pad - top).max(1);
+    let mut bitmap = mdshared_text::Bitmap::new(width as u32, height as u32);
+    bitmap.clear([0; 3]);
+    let mut probe = Painter::new(&mut bitmap, p.gfx, scale);
+    probe.offset(-left as f32 / scale, -top as f32 / scale);
+    block::draw_text(&mut probe, layout, x, y);
+    let mut min = (left + width, top + height);
+    let mut max = (left, top);
+    for (i, pixel) in bitmap.pixels.chunks_exact(4).enumerate() {
+        if pixel[..3] == [0; 3] { continue; }
+        let (x, y) = (left + i as i32 % width, top + i as i32 / width);
+        min = (min.0.min(x), min.1.min(y));
+        max = (max.0.max(x + 1), max.1.max(y + 1));
+    }
+    if min.0 >= max.0 || min.1 >= max.1 || min.0 < visible.0 || min.1 < visible.1 || max.0 > visible.2 || max.1 > visible.3 {
+        return None;
+    }
+    Some(Rect::new(min.0 as f32 / scale, min.1 as f32 / scale, (max.0 - min.0) as f32 / scale, (max.1 - min.1) as f32 / scale))
 }
 
 fn position(offset: usize, affinity: Affinity) -> Caret {
@@ -196,6 +242,12 @@ impl RichBody {
 
     /// The whole document.
     pub(super) fn full_doc(&self) -> Doc { self.editor.doc.clone() }
+
+    pub(super) fn spelling_quote_regions(&self) -> Arc<[String]> {
+        self.projected.quote_regions.get_or_init(|| crate::rte::spell::document_quote_regions(&self.editor.doc).collect()).clone()
+    }
+
+    pub(super) fn spelling_quote_key(&self) -> u64 { self.projected.quote_key }
 
     fn quote_index(&self) -> Option<usize> {
         self.editor.doc.blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }))
@@ -303,7 +355,10 @@ impl RichBody {
 
     fn changed(&mut self) {
         self.discard_ime();
-        let next = Projection::new(&self.editor.doc);
+        let mut next = Projection::new(&self.editor.doc);
+        if next.quote_key == self.projected.quote_key {
+            next.quote_regions = std::mem::take(&mut self.projected.quote_regions);
+        }
         self.heights.resize(next.starts.len(), None);
         for (i, (height, revision)) in self.heights.iter_mut().zip(&next.revisions).enumerate() {
             if self.projected.revisions.get(i) != Some(revision) {
@@ -404,7 +459,11 @@ impl RichBody {
     }
 
     fn layout_row(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> (Rc<RichBlock>, Range<usize>) {
-        let comp = self.ime.composition().filter(|c| c.block == index as u64);
+        self.layout_row_with_ghost(gfx, style, index, None)
+    }
+
+    fn layout_row_with_ghost(&mut self, gfx: &mut Gfx, style: Style, index: usize, ghost: Option<GhostInsertion<'_>>) -> (Rc<RichBlock>, Range<usize>) {
+        let comp = self.ime.composition().filter(|c| c.block == index as u64 && ghost.is_none());
         let end = comp.map_or(index, |c| self.projected.position(self.projected.starts[index] + c.replace.end).b);
         let range = self.projected.starts[index]..self.projected.range(end).end;
         let paragraph = &self.editor.doc.blocks[index];
@@ -415,7 +474,9 @@ impl RichBody {
             Align::Justify => block::Align::Justify,
         };
         let heading = matches!(paragraph.kind, Kind::Heading(_));
-        let base = BlockStyle::new(self.row_size(style, index), style.colors.text, style.link)
+        let mask = ghost.is_some_and(|ghost| ghost.mask);
+        let (ink, link) = if mask { ([0; 3], [0; 3]) } else { (style.colors.text, style.link) };
+        let base = BlockStyle::new(self.row_size(style, index), ink, link)
             .line_height(if heading { 1.3 } else { super::composer::BODY_LINE })
             .align(align);
         let mut spans = Vec::new();
@@ -455,12 +516,34 @@ impl RichBody {
                     if let Some(highlight) = m.highlight.as_deref().and_then(rgb) {
                         style = style.highlight(highlight);
                     }
-                    spans.push(Span::new(at..next, style));
+                    if mask { style = style.ink(Ink::Rgb([0; 3])); }
+                    if let Some(ghost) = ghost {
+                        if at < ghost.at { spans.push(Span::new(at..next.min(ghost.at), style)); }
+                        if next > ghost.at {
+                            let n = ghost.text.len();
+                            spans.push(Span::new(at.max(ghost.at) + n..next + n, style));
+                        }
+                    } else {
+                        spans.push(Span::new(at..next, style));
+                    }
                 }
                 at = next;
             }
         }
         let width = (style.area.rect.w - 8.0 - self.row_gutter(style, index)).max(1.0);
+        if let Some(ghost) = ghost {
+            let mut full = self.projected.text[range.clone()].to_string();
+            full.insert_str(ghost.at, ghost.text);
+            let color = if ghost.mask { [255; 3] } else { style.colors.placeholder };
+            let paint = RunStyle::default().ink(Ink::Rgb(color));
+            spans.push(Span::new(ghost.at..ghost.at + ghost.text.len(), paint));
+            spans.sort_by_key(|span| span.range.start);
+            (ghost.at, ghost.text, ghost.mask, color).hash(&mut stamp);
+            let text = BlockText::new(&full, base).spans(&spans);
+            let slot = if ghost.mask { 1 << 42 } else { 1 << 41 };
+            let layout = self.layouts.layout(gfx, slot + index as u64, stamp.finish(), width, style.area.scale, &text);
+            return (layout, range);
+        }
         let text = BlockText::new(&self.projected.text[range.clone()], base).spans(&spans);
         let layout = if let Some(comp) = comp {
             self.layouts.compose(gfx, index as u64, stamp.finish(), width, style.area.scale, &text, comp)
@@ -626,7 +709,6 @@ impl RichBody {
         let y = view.y + self.tops[index] - self.scroll;
         let active_x = view.x + self.row_left(style, index, &active);
         let rect = translate(active.caret_rect(caret), active_x, y);
-        let line = translate(active.caret_line_box(caret), active_x, y);
         let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, active_x, y)), view);
         let mut rows = Vec::new();
         let (selection_pal, hc) = super::selection::palette(palette, hc);
@@ -710,11 +792,54 @@ impl RichBody {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
         }
         p.restore(clip);
-        Frame { rows, caret: rect, line, candidate, pill_y }
+        Frame { rows, caret: rect, candidate, pill_y }
     }
 
     fn bars(&self, view: Rect) -> Option<(Rect, Rect)> {
         mdshared_ui::scroll::scrollbar(view, self.content_height(), view.h, self.scroll)
+    }
+
+    pub(super) fn draw_ghost(&mut self, p: &mut Painter, frame: &Frame, shown: &str, palette: &Palette) -> bool {
+        let Some(style) = self.style else { return false; };
+        let (index, caret) = self.caret();
+        let text = &self.projected.text[self.projected.range(index)];
+        if caret.offset != text.len() && !text[caret.offset..].starts_with('\n') { return false; }
+        let ghost = GhostInsertion { at: caret.offset, text: shown, mask: true };
+        let (layout, _) = self.layout_row_with_ghost(p.gfx, style, index, Some(ghost));
+        let view = style.area.rect;
+        let x = view.x + self.row_left(style, index, &layout);
+        let y = view.y + self.tops[index] - self.scroll;
+        let ranges: Vec<_> = shown.char_indices().filter(|(_, ch)| !ch.is_whitespace()).map(|(at, ch)| {
+            let start = caret.offset + at;
+            start..start + ch.len_utf8()
+        }).collect();
+        let mut pieces = layout.range_rects(&ranges).into_iter().flatten().map(|part| translate(part.rect, x, y));
+        let Some(first) = pieces.next() else { return false; };
+        let bounds = pieces.fold(first, |r, s| {
+            let (left, top) = (r.x.min(s.x), r.y.min(s.y));
+            Rect::new(left, top, r.right().max(s.right()) - left, r.bottom().max(s.bottom()) - top)
+        });
+        let Some(ink) = ghost_ink_bounds(p, &layout, x, y, view, bounds, self.row_size(style, index)) else { return false; };
+        let (layout, _) = self.layout_row_with_ghost(p.gfx, style, index, Some(GhostInsertion { mask: false, ..ghost }));
+        let colors = BlockColors::from_palette(palette);
+        let viewport_clip = p.clip(view);
+        let mut painted = false;
+        for line in layout.range_rects(&[caret.offset..caret.offset + shown.len()]).into_iter().flatten() {
+            let rect = translate(line.rect, x, y);
+            let (mut left, mut right) = (rect.x.max(ink.x), rect.right().min(ink.right()));
+            let (top, bottom) = (rect.y.max(ink.y), rect.bottom().min(ink.bottom()));
+            if rect.y < frame.caret.bottom() && rect.bottom() > frame.caret.y {
+                if layout.base_rtl() { right = right.min(frame.caret.x); }
+                else { left = left.max(frame.caret.x); }
+            }
+            if right <= left || bottom <= top { continue; }
+            let clip = p.clip(Rect::new(left, top, right - left, bottom - top));
+            block::draw(p, &layout, x, y, &colors, &[], None);
+            p.restore(clip);
+            painted = true;
+        }
+        p.restore(viewport_clip);
+        painted
     }
 
     fn hit(&mut self, gfx: &mut Gfx, style: Style, x: f32, y: f32) -> (usize, Rc<RichBlock>, Caret) {
@@ -1300,6 +1425,77 @@ mod tests {
             colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
             link: [0, 0, 0],
         }
+    }
+
+    #[test]
+    fn rereview_42_07_an_indented_ghost_that_fits_the_rich_row_is_visible() {
+        use crate::rte::model::Block;
+        let mut gfx = Gfx::new();
+        let text = "The meeting works";
+        let mut row = Block::with_text(Kind::Bullet, text, Default::default());
+        row.indent = 1;
+        let mut accepted = row.clone();
+        accepted.runs[0].text.push('!');
+        let mut accepted = RichBody::new(Doc { blocks: vec![accepted] });
+        let mut preview = RichBody::new(Doc { blocks: vec![row] });
+        preview.editor.set_caret(Pos::new(0, text.len()));
+
+        // The narrowest viewport for the accepted row depends on the platform's font.
+        let mut style = style();
+        let mut wraps = 1;
+        let mut fits = style.area.rect.w.ceil() as u32;
+        let mut single_line = |width: u32| {
+            style.area.rect.w = width as f32;
+            accepted.layout_row(&mut gfx, style, 0).0.lines().len() == 1
+        };
+        while !single_line(fits) {
+            wraps = fits;
+            fits *= 2;
+            assert!(fits <= 4096, "accepted text never fit on a single line");
+        }
+        while fits - wraps > 1 {
+            let width = wraps + (fits - wraps) / 2;
+            if single_line(width) { fits = width; } else { wraps = width; }
+        }
+
+        style.area.rect.w = fits as f32;
+        let height = accepted.layout_row(&mut gfx, style, 0).0.height().ceil() as u32;
+        let mut bmp = mdshared_text::Bitmap::new(fits + 8, height);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let palette = &mdshared_ui::theme::LIGHT;
+        for width in fits..=fits + 8 {
+            style.area.rect = Rect::new(0.0, 0.0, width as f32, height as f32);
+            let layout = accepted.layout_row(painter.gfx, style, 0).0;
+            assert_eq!(layout.lines().len(), 1, "accepted text at width {width}");
+            let frame = preview.draw(&mut painter, style.area, palette, false, true, false, false, &[]);
+            assert!(preview.draw_ghost(&mut painter, &frame, "!", palette), "width {width}");
+        }
+    }
+
+    #[test]
+    fn third_review_42_03_ghost_is_visible_at_the_caret_before_a_soft_break() {
+        use crate::rte::model::Block;
+        let mut body = RichBody::new(Doc { blocks: vec![Block::para("The meeting works\nSee you there.")] });
+        body.editor.set_caret(Pos::new(0, "The meeting works".len()));
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(220, 100);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let palette = &mdshared_ui::theme::LIGHT;
+        let frame = body.draw(&mut painter, style().area, palette, false, true, false, false, &[]);
+        assert!(body.draw_ghost(&mut painter, &frame, "!", palette));
+    }
+
+    #[test]
+    fn third_review_42_03_clipping_to_the_line_gap_cannot_make_a_ghost_visible() {
+        let mut body = RichBody::new(Doc::from_text("The meeting works"));
+        body.editor.set_caret(Pos::new(0, "The meeting works".len()));
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(240, 50);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let palette = &mdshared_ui::theme::LIGHT;
+        let area = Area::new(Rect::new(0.0, 0.0, 230.0, 1.0), Face::Ui, 14.0, 1.0);
+        let frame = body.draw(&mut painter, area, palette, false, true, false, false, &[]);
+        assert!(!body.draw_ghost(&mut painter, &frame, ".", palette));
     }
 
     #[test]

@@ -13,6 +13,9 @@ pub struct Checked {
     pub text: Arc<str>,
     pub issues: Arc<[Range<usize>]>,
     pub revision: Revision,
+    pub(super) quote_regions: Arc<[String]>,
+    names: Arc<crate::rte::spell::Names>,
+    context: u64,
 }
 
 #[derive(Default)]
@@ -21,6 +24,8 @@ pub struct Spelling {
     pub checked: Checked,
     body_revision: u64,
     wanted_body: Option<u64>,
+    disabled: bool,
+    cached_names: Option<(u64, Arc<crate::rte::spell::Names>)>,
     views: std::collections::VecDeque<(View, Vec<Mark>)>,
 }
 
@@ -64,17 +69,38 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
 }
 
 impl Spelling {
-    pub fn want(&mut self) -> bool {
+    pub fn want(&mut self, context: u64) -> bool {
+        if !crate::settings::bool_pref("spellCheck", true) {
+            self.disable();
+            return false;
+        }
+        self.disabled = false;
         let revision = crate::rte::spell::revision();
-        if self.wanted_body == Some(self.body_revision) && self.wanted.revision == revision { return false; }
+        if self.wanted_body == Some(self.body_revision) && self.wanted.revision == revision && self.wanted.context == context { return false; }
         self.wanted_body = Some(self.body_revision);
-        self.wanted = Checked { revision, ..Checked::default() };
+        self.wanted = Checked { revision, context, ..Checked::default() };
         self.invalidate();
         true
     }
 
-    pub fn snapshot(&mut self, text: &str) -> Checked {
+    pub fn disable(&mut self) -> bool {
+        if self.disabled { return false; }
+        self.disabled = true;
+        self.wanted_body = None;
+        self.checked = Checked::default();
+        self.wanted = Checked::default();
+        self.invalidate();
+        true
+    }
+
+    pub fn cached_names(&self) -> Option<Arc<crate::rte::spell::Names>> {
+        self.cached_names.as_ref().filter(|(key, _)| *key == self.wanted.context).map(|(_, names)| names.clone())
+    }
+
+    pub fn snapshot(&mut self, text: &str, names: Arc<crate::rte::spell::Names>) -> Checked {
         self.wanted.text = Arc::from(text);
+        self.wanted.names = names.clone();
+        self.cached_names = Some((self.wanted.context, names));
         self.wanted.clone()
     }
 
@@ -87,6 +113,7 @@ impl Spelling {
 
     pub fn matches(&self, result: &Checked) -> bool {
         self.wanted_body == Some(self.body_revision) && self.wanted.revision == result.revision
+            && self.wanted.context == result.context
             && Arc::ptr_eq(&self.wanted.text, &result.text)
     }
 
@@ -96,7 +123,7 @@ impl Spelling {
 
     fn invalidate(&mut self) { self.views.clear(); }
 
-    pub fn pending(&self) -> bool { !self.matches(&self.checked) }
+    pub fn pending(&self) -> bool { !self.disabled && !self.matches(&self.checked) }
 
     pub fn issues(&self) -> &[Range<usize>] {
         if self.matches(&self.checked) { &self.checked.issues } else { &[] }
@@ -221,7 +248,8 @@ fn check_region(text: &str, check: &mut impl FnMut(&str) -> Vec<(usize, usize)>)
 
 fn update(before: &Checked, next: &mut Checked, mut check: impl FnMut(&str) -> Vec<(usize, usize)>) {
     let text = next.text.as_ref();
-    if before.revision != next.revision || before.text.is_empty() {
+    let names_changed = !Arc::ptr_eq(&before.names, &next.names) && before.names != next.names;
+    if before.revision != next.revision || names_changed || before.text.is_empty() {
         next.issues = check_region(text, &mut check).into();
         return;
     }
@@ -244,13 +272,70 @@ fn update(before: &Checked, next: &mut Checked, mut check: impl FnMut(&str) -> V
 }
 
 pub fn check(before: &Checked, mut next: Checked) -> Checked {
-    if crate::settings::bool_pref("spellCheck", true) { update(before, &mut next, crate::rte::spell::misspelled); }
+    if crate::settings::bool_pref("spellCheck", true) {
+        let mut quoted = crate::rte::spell::Names::new();
+        crate::rte::spell::add_marked_quoted_senders(&mut quoted, &next.text);
+        for region in next.quote_regions.iter() { crate::rte::spell::add_quoted_senders(&mut quoted, region); }
+        if quoted.iter().any(|name| !next.names.contains(name)) {
+            Arc::make_mut(&mut next.names).extend(quoted);
+        }
+        let names = next.names.clone();
+        update(before, &mut next, |text| crate::rte::spell::misspelled(text, &names));
+    }
     next
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn third_review_42_04_rich_quote_structure_reaches_the_spelling_worker() {
+        use crate::rte::model::{Block, Doc, Kind};
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let quote = Block::with_text(Kind::Quote, "From: Niamh", Default::default());
+        crate::rte::set_doc(Doc { blocks: vec![Block::para("From: Invented"), quote, Block::para("Reply to Niamh.")] });
+        let mut composer = crate::ui::composer::Composer::new("Reply", "", &Default::default());
+        assert!(composer.rich_body_active());
+        let result = check(&Checked::default(), composer.spelling_snapshot(None));
+        assert!(result.names.contains("niamh"));
+        assert!(!result.names.contains("invented"));
+    }
+
+    #[test]
+    fn rereview_42_08_only_quoted_from_headers_add_spelling_names() {
+        let text = "From: Invented\n\n> From: Niamh\n> This note is quoted.";
+        let result = check(&Checked::default(), Checked { text: Arc::from(text), ..Default::default() });
+        assert!(result.names.contains("niamh"));
+        assert!(!result.names.contains("invented"));
+    }
+
+    #[test]
+    fn review_42_11_disabled_spelling_does_not_queue_a_snapshot() {
+        let _scope = crate::settings::CacheScope::new();
+        let mut prefs = crate::settings::Settings::load();
+        prefs.prefs.insert("spellCheck".into(), serde_json::json!(false));
+        prefs.save();
+        let mut spelling = Spelling::default();
+        assert!(!spelling.want(1));
+        assert!(!spelling.pending());
+    }
+
+    #[test]
+    fn a_change_to_known_names_rechecks_unchanged_text_and_rejects_a_stale_result() {
+        let mut spelling = Spelling::default();
+        let text = "Please ask Eilidh.";
+        assert!(spelling.want(1));
+        let mut old = spelling.snapshot(text, Default::default());
+        update(&Checked::default(), &mut old, |_| vec![(11, 17)]);
+        assert!(spelling.accept(old.clone()));
+        assert!(spelling.want(2));
+        assert!(!spelling.accept(old.clone()));
+        let mut next = spelling.snapshot(text, Arc::new(["eilidh".into()].into_iter().collect()));
+        update(&old, &mut next, |_| Vec::new());
+        assert!(spelling.accept(next));
+        assert!(spelling.issues().is_empty());
+    }
 
     #[test]
     fn scrolled_spelling_marks_keep_their_original_issue_indexes() {
@@ -261,8 +346,8 @@ mod tests {
         let mut gfx = Gfx::new();
         assert_eq!(body.wheel(&mut gfx, area, (40.0, 40.0), (0.0, -250.0)), Outcome::Redraw);
         let mut spelling = Spelling::default();
-        assert!(spelling.want());
-        let mut checked = spelling.snapshot(&text);
+        assert!(spelling.want(0));
+        let mut checked = spelling.snapshot(&text, Default::default());
         checked.issues = text.match_indices("mispelled").map(|(at, word)| at..at + word.len()).collect();
         assert!(spelling.accept(checked));
         let mut bmp = mdshared_text::Bitmap::new(170, 80);
@@ -289,8 +374,8 @@ mod tests {
         let mut gfx = Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(170, 18);
         let mut spelling = Spelling::default();
-        assert!(spelling.want());
-        let mut checked = spelling.snapshot(text);
+        assert!(spelling.want(0));
+        let mut checked = spelling.snapshot(text, Default::default());
         checked.issues = vec![0..9, 10..18, 19..26].into();
         assert!(spelling.accept(checked));
 

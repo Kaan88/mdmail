@@ -280,6 +280,7 @@ pub fn recipients() -> crate::recipients::Sources {
         contacts,
         groups: vec![],
         recent: vec![("".into(), "orders@shop.example.net".into()), ("Quinn Avery".into(), "quinn@partner.example.org".into())],
+        ..Default::default()
     }
 }
 

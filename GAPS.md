@@ -164,7 +164,7 @@ planned, or delete it:
   (`procdump -ma <pid>`) to see the UI thread.
 - Done in 0.13.0: **AI panel toggle needs two clicks after another page.** The rail and reader
   drawer buttons use the panel's open state, so the first click closes it after returning to Mail.
-- **Smarter completion and name-aware spell check (owner, 2026-12-11).**
+- Done in 0.13.0: **Smarter completion and name-aware spell check (owner, 2026-12-11).**
   - *Completion:* Gmail-like ghost text for the owner's common replies and phrases ("I'm
     available …" and the like), learned from their own sent mail. Build on `src/smart_compose.rs`,
     which today completes only greetings and sign-offs and learns which ones the owner uses from
@@ -179,6 +179,24 @@ planned, or delete it:
   - *Owner (2026-12-11):* no AI for either. The learned data is backed up by device sync like
     other settings: extend `compose-style.json` (already synced, `device_sync/local.rs`) and keep
     learned names beside `spellingDictionary` (already synced), not in a new unsynced file.
+  - **Open after PR #42 review:** concurrent edits to the same learned count are last-writer-wins
+    in device sync. Two devices can undercount a phrase, reply, or name they both observed.
+  - **Later, from PR #42 re-review:** a cached copy of a message can count again if delayed
+    direct learning runs after the cache scan. Deduplicate those observations.
+  - **Later, from PR #42 re-review:** prevent sync apply from recreating a secondary login's
+    files if that login is removed mid-sync. Review compaction of paused or unmatched streams
+    and replay from offline devices after deletion stamps are compacted.
+  - **Later, from PR #42 re-review:** avoid repeating spelling context scans after ordinary
+    body edits, and tune the street-address filter for additional formats and false positives.
+  - **Later, from PR #42 third review:** the HTML tokenizer can misread an unquoted
+    `<blockquote cite=...>` URL ending in `/` as a self-closing tag. Cover that form in cached
+    Sent quote extraction.
+  - **Later, from PR #42 third review:** cached Sent messages lack a sending identity ID.
+    When identities share an address, matching by sender can select the wrong signature.
+  - **Later, from PR #42 third review:** review migration of experimental learned-name
+    records from literal to hashed keys. Learned names are new in PR #42, so released builds
+    have no legacy literal records.
+  - **Later, from PR #42 third review:** check ghost placement for centred and styled text.
 - Done in 0.13.0: **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class

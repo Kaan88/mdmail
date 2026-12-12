@@ -317,9 +317,10 @@ pub struct Composer {
     pub recovered_html: bool,
     pub recovered_keywords: Vec<String>,
     pub classification: Option<crate::classification::Label>,
-    /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
+    /// The completion suggested after the caret (`smart_compose`), drawn faint; Tab
     /// takes it.
     pub ghost: Option<crate::smart_compose::Ghost>,
+    ghost_visible: bool,
     /// The suggestion last taken (where, and `smart_compose::context_key` before it went in):
     /// after an undo it is not offered again at that place.
     pub ghost_taken: Option<(usize, u64)>,
@@ -499,6 +500,7 @@ impl Composer {
             recovered_keywords: Vec::new(),
             classification: None,
             ghost: None,
+            ghost_visible: false,
             ghost_taken: None,
             title: title.to_string(),
             of: of.to_string(),
@@ -2284,9 +2286,59 @@ impl Composer {
         }
     }
 
+    /// Fields and contact sources can change without an edit to the body.
+    pub(super) fn spelling_context(&self, contacts: Option<&std::rc::Rc<Sources>>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for field in [Fld::To, Fld::Cc] {
+            self.recip[field as usize].hash(&mut h);
+            self.input(field).hash(&mut h);
+        }
+        self.sender_name().hash(&mut h);
+        self.from_addr.hash(&mut h);
+        self.from_override.hash(&mut h);
+        self.quote.as_ref().map(|q| (&q.origin.lead, q.origin.text.as_ptr(), q.origin.text.len())).hash(&mut h);
+        self.rich_body.as_ref().map(|rich| rich.spelling_quote_key()).hash(&mut h);
+        contacts.map(std::rc::Rc::as_ptr).hash(&mut h);
+        h.finish()
+    }
+
+    pub(super) fn recipient_spellings(&self, sources: Option<&Sources>) -> crate::rte::spell::Names {
+        let mut names = sources.map(|s| (*s.contact_spellings).clone()).unwrap_or_default();
+        for field in [Fld::To, Fld::Cc] { crate::rte::spell::add_recipient_names(&mut names, &self.text(field)); }
+        names
+    }
+
+    pub(super) fn spelling_names(&self, sources: Option<&Sources>) -> crate::rte::spell::Names {
+        use crate::rte::spell::{add_display_name, add_quoted_senders, add_recipient_names};
+        let mut names = self.recipient_spellings(sources);
+        let sender = self.sender_name();
+        if sender.is_empty() {
+            let address = self.from_override.as_ref().map_or(self.from_addr.as_str(), |(_, email)| email.as_str());
+            add_recipient_names(&mut names, address);
+        } else {
+            add_display_name(&mut names, &sender);
+        }
+        if let Some(quote) = &self.quote {
+            for line in &quote.origin.lead { add_quoted_senders(&mut names, line); }
+            add_quoted_senders(&mut names, &quote.origin.text);
+        }
+        names
+    }
+
+    pub(super) fn spelling_snapshot(&mut self, sources: Option<&Sources>) -> super::composer_spell::Checked {
+        let names = self.spelling.cached_names().unwrap_or_else(|| std::sync::Arc::new(self.spelling_names(sources)));
+        let mut snapshot = self.spelling.snapshot(self.body.text(), names);
+        if let Some(rich) = &self.rich_body { snapshot.quote_regions = rich.spelling_quote_regions(); }
+        snapshot
+    }
+
     /// The user's own text, above and below a reply's or forward's quote (a reply may be written
     /// under the quote): what is learned from when it is sent.
     pub fn own_text(&self) -> String {
+        if let Some(rich) = &self.rich_body {
+            return crate::smart_compose::written_doc(&rich.full_doc());
+        }
         let t = self.body.text();
         match self.quote.as_ref().map(|q| q.span(t)) {
             Some((s, e)) => format!("{}\n{}", &t[..s], &t[e.max(s)..]),
@@ -2308,17 +2360,17 @@ impl Composer {
         crate::smart_compose::context_key(&self.text(Fld::To), &self.sender_name(), self.body.text())
     }
 
-    /// The greeting or sign-off to suggest at the caret (`smart_compose`), made again after an
+    /// The completion to suggest at the caret (`smart_compose`), made again after an
     /// edit; none while off, with a selection, an input method composing or the "@" list open,
     /// and not the one just taken and undone at the same place (Tab then moves on).
     pub fn ghost_refresh(&mut self, enabled: bool, contacts: &[(String, String)], style: &crate::smart_compose::Style) {
         use chrono::Timelike;
         self.ghost = None;
+        self.ghost_visible = false;
         if !enabled || self.body.has_selection() || self.body.preedit().is_some() { return; }
         let text = self.body.text();
         let caret = self.body.caret().0;
         let quote = self.quote.as_ref().map(|q| q.span(text));
-        // the cheap test first: only a word that can start a greeting or closing goes further
         if crate::smart_compose::spot(text, caret, quote).is_none() { return; }
         let to = self.text(Fld::To);
         let sender = self.sender_name();
@@ -2346,6 +2398,10 @@ impl Composer {
     pub fn ghost_shown(&self) -> Option<&crate::smart_compose::Ghost> {
         let g = self.ghost.as_ref()?;
         (!self.body_composing() && g.current(self.body.text(), self.body.caret().0, self.body.has_selection(), self.ghost_key())).then_some(g)
+    }
+
+    pub(super) fn visible_ghost(&self) -> bool {
+        self.ghost_visible && self.ghost_shown().is_some()
     }
 
     /// Takes the suggestion (Tab, or Right at the end of the line): its text goes in at the caret
@@ -3083,7 +3139,16 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret_on = super::caret::on(look.caret_on && focused, inner);
     let mut rich_pill = None;
-    let (caret, candidate, rich_line, bars) = if let Some(rich) = &mut c.rich_body {
+    c.ghost_visible = false;
+    if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
+    let ghost = c.ghost_shown().map(|g| {
+        let after = &c.body.text()[g.at..];
+        let next = after.strip_prefix('\n').map(|r| r.lines().next().unwrap_or(""));
+        let free = match next { Some(l) => l.trim().is_empty(), None => !c.quote_pill() };
+        let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
+        (g.at, shown)
+    });
+    let (candidate, bars) = if let Some(rich) = &mut c.rich_body {
         let frame = rich.draw(p, body_area, pal, look.high_contrast, focused, caret_on, hot(Part::Body), c.body.matches());
         if !rich.composing() {
             c.spelling.draw_mapped(p, body_area, Some((c.body.caret().0, frame.caret)), pal.danger, |_, issues| {
@@ -3092,31 +3157,21 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             });
         }
         rich_pill = Some(frame.pill_y);
-        (Some(frame.caret), frame.candidate, Some(frame.line), (None, None))
+        if let Some((_, shown)) = &ghost { c.ghost_visible = rich.draw_ghost(p, &frame, shown, pal); }
+        (frame.candidate, (None, None))
     } else {
         let caret = c.body.draw_highlighted(p, body_area, &colors, super::selection::highlight(pal, look.high_contrast), focused, caret_on);
         let bars = c.body.bars(p.gfx, body_area);
         c.spelling.draw(p, &mut c.body, body_area, caret, pal.danger);
         let candidate = caret.and_then(|r| mdshared_ui::richtext::ime::candidate_area(r, inner));
-        (caret, candidate, None, bars)
+        if let (Some((at, shown)), Some(caret)) = (&ghost, caret) {
+            if let Some(line) = c.body.caret_line_box(p.gfx, body_area) {
+                let prefix = &c.body.text()[c.body.text()[..*at].rfind('\n').map_or(0, |i| i + 1)..*at];
+                c.ghost_visible = draw_ghost(p, inner, m.composer_text_size(), line, caret.x, prefix, shown, &colors);
+            }
+        }
+        (candidate, bars)
     };
-    // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
-    // or another edit has made it stale: it goes)
-    // the body without the keyboard drops it too (it is not shown, and Tab is not its)
-    if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
-    let line = if focused && c.ghost.is_some() { rich_line.or_else(|| c.body.caret_line_box(p.gfx, body_area)) } else { None };
-    if let (Some(g), Some(line), Some(caret)) = (c.ghost_shown(), line, caret) {
-        // the name line goes under the caret's line when that is free; over text, or over the
-        // "•••" pill that sits right under the last line, it would hide them, so then it follows
-        // on the same line after a return mark
-        let after = &c.body.text()[g.at.min(c.body.text().len())..];
-        let next = after.strip_prefix('\n').map(|r| r.lines().next().unwrap_or(""));
-        let free = match next { Some(l) => l.trim().is_empty(), None => !c.quote_pill() };
-        let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
-        let at = g.at.min(c.body.text().len());
-        let prefix = &c.body.text()[c.body.text()[..at].rfind('\n').map_or(0, |i| i + 1)..at];
-        draw_ghost(p, inner, m.composer_text_size(), line, caret.x, prefix, &shown, &colors);
-    }
     let scrollbar_active = hot(Part::Body) || c.body.is_dragging();
     if let Some((track, thumb)) = bars.0 { mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, scrollbar_active); }
     if let Some((track, thumb)) = bars.1 { mdshared_ui::scroll::draw_hscrollbar(p, pal, track, thumb, scrollbar_active); }
@@ -3334,7 +3389,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
 /// width, placed where the paragraph is, and drawn clipped to what follows the caret: the very
 /// layout the line gets when the suggestion is taken (kerning, sub-pixel positions, wrapping and
 /// rounding included), at any display scale, whatever caret is drawn there.
-pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, caret_x: f32, prefix: &str, shown: &str, colors: &AreaColors) {
+pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, caret_x: f32, prefix: &str, shown: &str, colors: &AreaColors) -> bool {
     // The caret's toolkit line box gives the top at
     // very value the line was drawn at, so the rounding is the line's
     let top = line.y;
@@ -3345,7 +3400,7 @@ pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, caret_x: 
     let tall = |lines: f32| (lines + 2.0) * line_h;
     let lines = (prefix.len() as f32 / 4.0).max(1.0);
     let probe_area = Area::new(Rect::new(inner.x, 0.0, inner.w, tall(lines)), Face::Ui, size, p.scale);
-    let Some(at) = probe.caret_line_box(p.gfx, probe_area) else { return };
+    let Some(at) = probe.caret_line_box(p.gfx, probe_area) else { return false };
     let para_top = top - at.y;
     let ink = AreaColors { text: colors.placeholder, ..*colors };
     let full = format!("{prefix}{shown}");
@@ -3364,14 +3419,28 @@ pub fn draw_ghost(p: &mut Painter, inner: Rect, size: f32, line: Rect, caret_x: 
         let back = if prefix.ends_with(char::is_whitespace) { 1.0 } else { 0.0 };
         if (x - caret_x).abs() <= 1.0 { ((x * p.scale).floor() - back) / p.scale } else { caret_x }
     } else { caret_x };
+    let ink_ranges: Vec<_> = shown.char_indices().filter(|(_, c)| !c.is_whitespace()).map(|(at, c)| {
+        let start = prefix.len() + at;
+        start..start + c.len_utf8()
+    }).collect();
+    let glyph_rects = ta.range_rects_many(p.gfx, area, &ink_ranges);
+    let mut visible = false;
     for clip in [Rect::new(from, top, inner.right() - from, line_h), Rect::new(inner.x, top + line_h, inner.w, inner.bottom() - top - line_h)] {
-        if clip.w <= 0.0 || clip.h <= 0.0 { continue; }
+        let left = clip.x.max(inner.x);
+        let right = clip.right().min(inner.right());
+        let top = clip.y.max(inner.y);
+        let bottom = clip.bottom().min(inner.bottom());
+        if right <= left || bottom <= top || !glyph_rects.iter().flatten().any(|r| {
+            r.x < right && r.right() > left && r.y < bottom && r.bottom() > top
+        }) { continue; }
+        visible = true;
         let body = p.clip(inner);
         let c = p.clip(clip);
         ta.draw(p, area, &ink, false, false);
         p.restore(c);
         p.restore(body);
     }
+    visible
 }
 
 /// Draws the fields' and the body's edit menus (last, over everything).
@@ -5228,8 +5297,8 @@ mod tests {
         // A stale range drawn inside the multibyte İ must not panic or produce a menu word.
         let area = Area::new(Rect::new(0.0, 0.0, 160.0, 80.0), Face::Ui, 14.0, 1.0);
         c.body_rect = area.rect;
-        assert!(c.spelling.want());
-        let mut checked = c.spelling.snapshot(c.body.text());
+        assert!(c.spelling.want(0));
+        let mut checked = c.spelling.snapshot(c.body.text(), Default::default());
         checked.issues = vec![1..2].into();
         assert!(c.spelling.accept(checked));
         let mut bitmap = mdshared_text::Bitmap::new(160, 80);
@@ -5768,6 +5837,7 @@ mod tests {
             contacts: vec![("Ada Fernwood".into(), "ada@example.com".into()), ("Delia Marsh".into(), "delia@example.org".into())],
             groups: vec![],
             recent: vec![("".into(), "adam@other.test".into())],
+            ..Default::default()
         }
     }
 
@@ -5950,8 +6020,8 @@ mod tests {
         let _scope = crate::settings::CacheScope::new();
         crate::rte::set_doc(crate::rte::model::Doc::from_text("mispell"));
         let mut c = Composer::new("New message", "", &opening("", "", ""));
-        assert!(c.spelling.want());
-        let mut checked = c.spelling.snapshot(c.body.text());
+        assert!(c.spelling.want(0));
+        let mut checked = c.spelling.snapshot(c.body.text(), Default::default());
         checked.issues = vec![0..7].into();
         assert!(c.spelling.accept(checked.clone()));
         assert_eq!(c.spelling.issues(), &[0..7]);
@@ -5959,8 +6029,8 @@ mod tests {
         c.reload_body();
         assert!(c.spelling.issues().is_empty());
         assert!(!c.spelling.accept(checked));
-        assert!(c.spelling.want());
-        assert!(!c.spelling.want());
+        assert!(c.spelling.want(0));
+        assert!(!c.spelling.want(0));
     }
 
     #[test]

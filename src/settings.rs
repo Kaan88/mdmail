@@ -1238,6 +1238,7 @@ impl Settings {
                 _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
                 _ if k == crate::shared_mail::ALL_FOLDERS => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
+                _ if k == crate::rte::spell::LEARNED_NAMES => crate::rte::spell::valid_learned_names(&v),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
@@ -1316,7 +1317,7 @@ impl Settings {
             // desktop: local spell checking (Windows spell checker) where Bulwark's proofreading add-on was
             if key == "proofreading" {
                 out.push(toggle("spellCheck", "Underline misspelled words",
-                    &format!("Checks spelling on this computer with {}, in your writing language. Right-click a word for suggestions. Nothing is sent anywhere.", crate::platform::spell_engine_name()),
+                    &format!("Checks spelling on this computer with {}, in your writing language. Right-click a word for suggestions. Your dictionary and learned names are backed up when device sync is enabled.", crate::platform::spell_engine_name()),
                     self.bool("spellCheck", true)));
                 continue;
             }
@@ -1893,6 +1894,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rereview_42_09_compose_discloses_synced_completion_text_and_counts() {
+        let rows = Settings::load().schema_rows("composing");
+        let row = rows.iter().find(|row| row.key == crate::smart_compose::PREF).unwrap();
+        assert!(row.desc.contains("text") && row.desc.contains("counts") && row.desc.contains("device sync"));
+    }
+
+    #[test]
+    fn review_42_05_spelling_setting_discloses_device_sync() {
+        let rows = Settings::load().schema_rows("composing");
+        let row = rows.iter().find(|row| row.key == "spellCheck").unwrap();
+        assert!(row.desc.contains("device sync"), "{}", row.desc);
+    }
+
+    #[test]
     fn the_settings_sync_row_is_live() {
         let s = Settings::with_prefs(Map::new());
         let rows = s.rows("sync", &Config::default(), &Account::default());
@@ -2093,6 +2108,10 @@ mod tests {
         assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": dict}})).unwrap(), 0);
         assert_eq!(Settings::load().export()["settings"]["spellingDictionary"], dict);
         assert!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": {"en-US": {"invalid": false}}}})).is_err());
+        assert_eq!(s.export()["settings"]["spellingDictionary"], dict);
+        let names = json!({"eilidh": 3});
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"spellingLearnedNames": names}})).unwrap(), 0);
+        assert_eq!(Settings::load().export()["settings"]["spellingLearnedNames"], names);
         assert_eq!(s.export()["settings"]["spellingDictionary"], dict);
 
         // An older export's plugin keys are dropped; the rest of the file is imported.
