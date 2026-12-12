@@ -369,6 +369,8 @@ pub fn match_rank(query: &str, texts: &[&str]) -> i32 {
 pub struct Sources {
     /// (name, email) per contact address.
     pub contacts: Vec<(String, String)>,
+    /// Address book names that can be spell checked even without an email address.
+    pub contacts_without_email: Vec<String>,
     /// (id, name, members) per contact group (members with an address).
     pub groups: Vec<(String, String, Vec<Recipient>)>,
     /// (name, email) people written to, most recent first.
@@ -506,6 +508,7 @@ mod tests {
             contacts: vec![("Daniel".into(), "dan@x.io".into()), ("Anna".into(), "anna@x.io".into()), ("Jane <jane@x.io>".into(), "jane@x.io".into())],
             groups: vec![("g1".into(), "Annual team".into(), vec![Recipient::addr("", "a@x.io")]), ("g2".into(), "Empty an".into(), vec![])],
             recent: vec![("".into(), "anna@x.io".into()), ("Anders".into(), "and@y.io".into())],
+            ..Default::default()
         };
         let s = suggest("an", &src);
         let keys: Vec<String> = s.iter().map(|x| if x.group.is_some() { format!("g:{}", x.name) } else { x.email.clone() }).collect();

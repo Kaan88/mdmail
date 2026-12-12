@@ -7,6 +7,8 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+- Compose suggests your frequent phrases and short replies, and spell check recognises names from the conversation, your contacts, and your sent mail.
+
 ## 0.12.0 — 2026-12-11
 
 Clickable reader header with message details and the spam score, Not spam in the Spam folder, a task right-click menu, Markdown previews in Files, and AI fixes.

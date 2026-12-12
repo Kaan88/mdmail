@@ -1238,6 +1238,7 @@ impl Settings {
                 _ if k == "nestedTags" || k == crate::shared_mail::ALL_VIEW => v.is_boolean(),
                 _ if k == crate::shared_mail::ALL_FOLDERS => crate::shared_mail::valid_pref(&v),
                 _ if k == "subAddressDelimiter" => v.as_str().is_some_and(crate::identities::valid_delimiter),
+                _ if k == crate::rte::spell::LEARNED_NAMES => crate::rte::spell::valid_learned_names(&v),
                 None => k == "explicitSettings" && v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
                 Some("toggle") => v.is_boolean(),
                 Some("select") => (v.is_string() || v.is_number()) && self.select_allows(&k, &v),
@@ -2097,6 +2098,10 @@ mod tests {
         assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": dict}})).unwrap(), 0);
         assert_eq!(Settings::load().export()["settings"]["spellingDictionary"], dict);
         assert!(s.import(&json!({"app": "mdmail", "settings": {"spellingDictionary": {"en-US": {"invalid": false}}}})).is_err());
+        assert_eq!(s.export()["settings"]["spellingDictionary"], dict);
+        let names = json!({"eilidh": 3});
+        assert_eq!(s.import(&json!({"app": "mdmail", "settings": {"spellingLearnedNames": names}})).unwrap(), 0);
+        assert_eq!(Settings::load().export()["settings"]["spellingLearnedNames"], names);
         assert_eq!(s.export()["settings"]["spellingDictionary"], dict);
 
         // An older export's plugin keys are dropped; the rest of the file is imported.

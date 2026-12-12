@@ -1282,8 +1282,8 @@
     },
     {
      "kind": "toggle",
-     "label": "Suggest greetings and sign-offs",
-     "desc": "While you write, a faint suggestion completes \"Hi\" with the recipients' names and \"Kind regards\" with your name. Press Tab to take it. It is worked out on this device from your recipients and the mail you sent; nothing is sent anywhere.",
+     "label": "Suggest text as you type",
+     "desc": "Suggest greetings, sign-offs, and phrases or short replies you often write. Press Tab to accept or Esc to dismiss. mdmail learns on this device and backs up the counts with device sync.",
      "key": "smartGreetingsEnabled",
      "default": true
     },

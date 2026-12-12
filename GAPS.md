@@ -160,7 +160,7 @@ planned, or delete it:
   this layout (the owner's screenshot of Bulwark, 2026-12-11).
   **Owner's answer:** keep a header chip only when the verdict is spam; every score stays in the
   details.
-- **Smarter completion and name-aware spell check (owner, 2026-12-11).**
+- Done in 0.13.0: **Smarter completion and name-aware spell check (owner, 2026-12-11).**
   - *Completion:* Gmail-like ghost text for the owner's common replies and phrases ("I'm
     available …" and the like), learned from their own sent mail. Build on `src/smart_compose.rs`,
     which today completes only greetings and sign-offs and learns which ones the owner uses from

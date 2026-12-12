@@ -317,7 +317,7 @@ pub struct Composer {
     pub recovered_html: bool,
     pub recovered_keywords: Vec<String>,
     pub classification: Option<crate::classification::Label>,
-    /// The greeting or sign-off suggested after the caret (`smart_compose`), drawn faint; Tab
+    /// The completion suggested after the caret (`smart_compose`), drawn faint; Tab
     /// takes it.
     pub ghost: Option<crate::smart_compose::Ghost>,
     /// The suggestion last taken (where, and `smart_compose::context_key` before it went in):
@@ -2284,6 +2284,45 @@ impl Composer {
         }
     }
 
+    /// Fields and contact sources can change without an edit to the body.
+    pub(super) fn spelling_context(&self, contacts: Option<&std::rc::Rc<Sources>>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for field in [Fld::To, Fld::Cc] {
+            self.recip[field as usize].hash(&mut h);
+            self.input(field).hash(&mut h);
+        }
+        self.sender_name().hash(&mut h);
+        self.from_addr.hash(&mut h);
+        self.from_override.hash(&mut h);
+        self.quote.as_ref().map(|q| &q.origin.lead).hash(&mut h);
+        contacts.map(std::rc::Rc::as_ptr).hash(&mut h);
+        h.finish()
+    }
+
+    pub(super) fn spelling_names(&self, sources: Option<&Sources>) -> crate::rte::spell::Names {
+        use crate::rte::spell::{add_display_name, add_quoted_senders, add_recipient_names};
+        let mut names = crate::rte::spell::Names::new();
+        for field in [Fld::To, Fld::Cc] { add_recipient_names(&mut names, &self.text(field)); }
+        let sender = self.sender_name();
+        if sender.is_empty() {
+            let address = self.from_override.as_ref().map_or(self.from_addr.as_str(), |(_, email)| email.as_str());
+            add_recipient_names(&mut names, address);
+        } else {
+            add_display_name(&mut names, &sender);
+        }
+        if let Some(sources) = sources {
+            for (name, _) in &sources.contacts { add_display_name(&mut names, name); }
+            for name in &sources.contacts_without_email { add_display_name(&mut names, name); }
+        }
+        if let Some(quote) = &self.quote {
+            for line in &quote.origin.lead { add_quoted_senders(&mut names, line); }
+            add_quoted_senders(&mut names, &quote.origin.text);
+        }
+        add_quoted_senders(&mut names, self.body.text());
+        names
+    }
+
     /// The user's own text, above and below a reply's or forward's quote (a reply may be written
     /// under the quote): what is learned from when it is sent.
     pub fn own_text(&self) -> String {
@@ -2308,7 +2347,7 @@ impl Composer {
         crate::smart_compose::context_key(&self.text(Fld::To), &self.sender_name(), self.body.text())
     }
 
-    /// The greeting or sign-off to suggest at the caret (`smart_compose`), made again after an
+    /// The completion to suggest at the caret (`smart_compose`), made again after an
     /// edit; none while off, with a selection, an input method composing or the "@" list open,
     /// and not the one just taken and undone at the same place (Tab then moves on).
     pub fn ghost_refresh(&mut self, enabled: bool, contacts: &[(String, String)], style: &crate::smart_compose::Style) {
@@ -2318,7 +2357,6 @@ impl Composer {
         let text = self.body.text();
         let caret = self.body.caret().0;
         let quote = self.quote.as_ref().map(|q| q.span(text));
-        // the cheap test first: only a word that can start a greeting or closing goes further
         if crate::smart_compose::spot(text, caret, quote).is_none() { return; }
         let to = self.text(Fld::To);
         let sender = self.sender_name();
@@ -5228,8 +5266,8 @@ mod tests {
         // A stale range drawn inside the multibyte İ must not panic or produce a menu word.
         let area = Area::new(Rect::new(0.0, 0.0, 160.0, 80.0), Face::Ui, 14.0, 1.0);
         c.body_rect = area.rect;
-        assert!(c.spelling.want());
-        let mut checked = c.spelling.snapshot(c.body.text());
+        assert!(c.spelling.want(0));
+        let mut checked = c.spelling.snapshot(c.body.text(), Default::default());
         checked.issues = vec![1..2].into();
         assert!(c.spelling.accept(checked));
         let mut bitmap = mdshared_text::Bitmap::new(160, 80);
@@ -5768,6 +5806,7 @@ mod tests {
             contacts: vec![("Ada Fernwood".into(), "ada@example.com".into()), ("Delia Marsh".into(), "delia@example.org".into())],
             groups: vec![],
             recent: vec![("".into(), "adam@other.test".into())],
+            ..Default::default()
         }
     }
 
@@ -5950,8 +5989,8 @@ mod tests {
         let _scope = crate::settings::CacheScope::new();
         crate::rte::set_doc(crate::rte::model::Doc::from_text("mispell"));
         let mut c = Composer::new("New message", "", &opening("", "", ""));
-        assert!(c.spelling.want());
-        let mut checked = c.spelling.snapshot(c.body.text());
+        assert!(c.spelling.want(0));
+        let mut checked = c.spelling.snapshot(c.body.text(), Default::default());
         checked.issues = vec![0..7].into();
         assert!(c.spelling.accept(checked.clone()));
         assert_eq!(c.spelling.issues(), &[0..7]);
@@ -5959,8 +5998,8 @@ mod tests {
         c.reload_body();
         assert!(c.spelling.issues().is_empty());
         assert!(!c.spelling.accept(checked));
-        assert!(c.spelling.want());
-        assert!(!c.spelling.want());
+        assert!(c.spelling.want(0));
+        assert!(!c.spelling.want(0));
     }
 
     #[test]

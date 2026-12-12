@@ -2,7 +2,7 @@
 //! WebView2 use) or with Hunspell on Linux, in the writing language from settings.
 //! The composer's spelling worker keeps results outside the edit in its cached snapshot.
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}};
 
 /// Language tag for the `writingLanguage` setting ("auto" = the Windows user locale).
@@ -152,6 +152,137 @@ thread_local! {
 static IGNORED: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static DICTIONARY_CHANGE: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) const LEARNED_NAMES: &str = "spellingLearnedNames";
+const NAME_LIMIT: usize = 1024;
+const NAME_MIN_USES: u64 = 3;
+const NAME_BYTES: usize = 96;
+pub(crate) type Names = HashSet<String>;
+pub(crate) type NameCounts = BTreeMap<String, u32>;
+
+fn name_char(c: char) -> bool {
+    use icu_properties::{props::{GeneralCategory, GeneralCategoryGroup}, CodePointMapData};
+    c.is_alphabetic()
+        || (!c.is_ascii() && GeneralCategoryGroup::Mark.contains(CodePointMapData::<GeneralCategory>::new().get(c)))
+}
+
+fn name_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !name_char(c) && !matches!(c, '\'' | '’' | '-'))
+        .map(|word| word.trim_matches(['\'', '’', '-']))
+        .filter(|word| word.len() <= NAME_BYTES && word.chars().filter(|c| c.is_alphabetic()).take(2).count() == 2)
+}
+
+fn name_key(word: &str) -> String {
+    let normal = icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(word);
+    crate::smart_compose::fold(&normal).replace('’', "'")
+}
+
+pub(crate) fn add_display_name(names: &mut Names, display: &str) {
+    if display.contains('@') { return; }
+    for word in name_words(display) {
+        names.insert(name_key(word));
+        names.extend(word.split(['\'', '’', '-']).filter(|part| part.chars().count() >= 2).map(name_key));
+    }
+}
+
+pub(crate) fn add_recipient_names(names: &mut Names, recipients: &str) {
+    for recipient in crate::recipients::parse_list(recipients) {
+        if let Some(members) = recipient.group {
+            for member in members { add_display_name(names, &member.name); }
+        } else if recipient.name.is_empty() {
+            if let Some(name) = crate::smart_compose::first_from_address(&recipient.email) {
+                add_display_name(names, &name);
+            }
+        } else {
+            add_display_name(names, &recipient.name);
+        }
+    }
+}
+
+/// Read the reply attribution and forward headers, also inside older nested quotes.
+pub(crate) fn add_quoted_senders(names: &mut Names, text: &str) {
+    static AFTER_TIME: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?i:am|pm))?(?:,\s*|\s+)(\D.*)$").unwrap()
+    });
+    for line in text.lines() {
+        let line = line.trim_start_matches(|c: char| c == '>' || c.is_whitespace()).trim_end();
+        let mailbox = if let Some(from) = line.strip_prefix("From:") {
+            from.trim()
+        } else if let Some(attribution) = line.strip_prefix("On ").and_then(|line| line.strip_suffix(" wrote:")) {
+            // Preserve commas in the name when a timestamp identifies its start.
+            AFTER_TIME.captures(attribution).and_then(|m| m.get(1)).map(|m| m.as_str())
+                .or_else(|| attribution.rsplit_once(", ").map(|(_, sender)| sender)).unwrap_or("")
+        } else {
+            continue;
+        };
+        if mailbox.contains('@') {
+            let (display, address) = crate::recipients::split_mailbox(mailbox);
+            if display.is_empty() {
+                if let Some(name) = crate::smart_compose::first_from_address(&address) { add_display_name(names, &name); }
+            } else {
+                add_display_name(names, &display);
+            }
+        } else {
+            add_display_name(names, mailbox);
+        }
+    }
+}
+
+/// Count a capitalised word at most once in a sent message, before its quote or signature.
+pub(crate) fn observe_names(text: &str) -> Names {
+    let mut names = Names::new();
+    for word in crate::smart_compose::own_part(crate::smart_compose::learning_sample(text)).into_iter()
+        .flat_map(str::split_whitespace)
+        .filter(|word| !skip_word(word))
+        .flat_map(name_words)
+        .filter(|word| word.starts_with(char::is_uppercase)) {
+        add_display_name(&mut names, word);
+    }
+    names
+}
+
+pub(crate) fn count_names(counts: &mut NameCounts, words: &Names) {
+    for word in words {
+        let count = counts.entry(word.clone()).or_default();
+        *count = count.saturating_add(1);
+    }
+    crate::smart_compose::retain_frequent(counts, NAME_LIMIT, true);
+}
+
+fn name_count(key: &str, value: &serde_json::Value) -> Option<u32> {
+    let count = u32::try_from(value.as_u64()?).ok()?;
+    (count > 0 && name_words(key).next() == Some(key) && name_key(key) == key).then_some(count)
+}
+
+pub(crate) fn bounded_names(value: &serde_json::Value) -> NameCounts {
+    let mut counts: NameCounts = value.as_object().into_iter().flatten()
+        .filter_map(|(key, value)| Some((key.clone(), name_count(key, value)?))).collect();
+    crate::smart_compose::retain_frequent(&mut counts, NAME_LIMIT, false);
+    counts
+}
+
+pub(crate) fn valid_learned_names(value: &serde_json::Value) -> bool {
+    value.as_object().is_some_and(|names| names.len() <= NAME_LIMIT
+        && names.iter().all(|(key, count)| name_count(key, count).is_some()))
+}
+
+pub(crate) fn learn_names(words: &Names, cached: &NameCounts) {
+    if words.is_empty() && cached.is_empty() { return; }
+    let changed = crate::settings::with_live(|prefs| {
+        let mut counts = prefs.prefs.get(LEARNED_NAMES).map(bounded_names).unwrap_or_default();
+        for (key, count) in cached {
+            let saved = counts.entry(key.clone()).or_default();
+            *saved = (*saved).max(*count);
+        }
+        count_names(&mut counts, words);
+        let next = serde_json::json!(counts);
+        if prefs.prefs.get(LEARNED_NAMES) == Some(&next) { return false; }
+        prefs.prefs.insert(LEARNED_NAMES.into(), next);
+        prefs.save();
+        true
+    });
+    if changed { reload(); }
+}
+
 fn config(st: &mut State) -> (bool, String) {
     let on = crate::settings::bool_pref("spellCheck", true);
     let language = crate::settings::str_pref("writingLanguage", "auto");
@@ -188,7 +319,7 @@ pub fn revision() -> (u64, u64) {
 }
 
 /// Misspelled words of a paragraph as byte ranges (empty when spell checking is off).
-pub fn misspelled(text: &str) -> Vec<(usize, usize)> {
+pub fn misspelled(text: &str, names: &Names) -> Vec<(usize, usize)> {
     if text.trim().is_empty() { return vec![]; }
     let hits = with_checker(|c| utf16_to_bytes(text, &c.check(text))).unwrap_or_default();
     if hits.is_empty() { return hits; }
@@ -198,13 +329,23 @@ pub fn misspelled(text: &str) -> Vec<(usize, usize)> {
         let Some((_, _, lang)) = st.config.as_ref() else { return Vec::new() };
         let added = prefs.get("spellingDictionary").and_then(|v| v.get(lang));
         let ignored = IGNORED.lock().unwrap_or_else(|e| e.into_inner());
-        hits.into_iter().filter(|&(a, b)| {
-            if a >= b || skip_word(token(text, a, b)) { return false; }
-            let word = text[a..b].to_lowercase();
-            !ignored.contains(&(lang.clone(), word.clone()))
-                && added.and_then(|v| v.get(&word)).is_none()
-        }).collect()
+        filter_hits(text, hits, names, prefs.get(LEARNED_NAMES), added, &ignored, lang)
     })
+}
+
+fn filter_hits(text: &str, hits: Vec<(usize, usize)>, names: &Names, learned: Option<&serde_json::Value>,
+    added: Option<&serde_json::Value>, ignored: &HashSet<(String, String)>, lang: &str) -> Vec<(usize, usize)> {
+    hits.into_iter().filter(|&(a, b)| {
+        if a >= b || skip_word(token(text, a, b)) { return false; }
+        let word = &text[a..b];
+        let lower = word.to_lowercase();
+        let name = name_key(word);
+        let known = |name: &str| names.contains(name) || learned.and_then(|v| v.get(name))
+            .and_then(serde_json::Value::as_u64).is_some_and(|count| count >= NAME_MIN_USES);
+        !known(&name) && !name.split_once('\'').is_some_and(|(base, _)| known(base))
+            && !ignored.contains(&(lang.to_string(), lower.clone()))
+            && added.and_then(|v| v.get(&lower)).is_none()
+    }).collect()
 }
 
 pub fn suggestions(word: &str) -> Vec<String> { with_checker(|c| c.suggest(word)).unwrap_or_default() }
@@ -229,6 +370,41 @@ pub fn ignore(word: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_filter_checker_hits_alongside_the_dictionary_and_ignore_list() {
+        let mut names = Names::new();
+        add_recipient_names(&mut names, "Niamh Ó Briain <niamh@example.test>, Jędrzej <j@example.test>");
+        add_display_name(&mut names, "Aïssatou D’Arcy");
+        add_quoted_senders(&mut names, "On Mon 2 Mar 2026, 09:00, Szczęsny, Małgorzata <m@example.test> wrote:\n> From: İrem Şahin <i@example.test>\n> On Mon, Ximena wrote:");
+        let words = ["Niamh's", "Briain", "Jędrzej", "Ai\u{308}ssatou", "D'Arcy", "Szczęsny", "Małgorzata", "İrem", "Şahin", "Ximena",
+            "Eilidh", "Yzabel", "Localword", "Ignoreword", "mispelled"];
+        let text = words.join(" ");
+        let hits = words.iter().map(|word| { let start = text.find(word).unwrap(); (start, start + word.len()) }).collect();
+        let learned = serde_json::json!({"eilidh":3, "yzabel":2});
+        let dict = serde_json::json!({"localword":true});
+        let ignored = [("en-US".into(), "ignoreword".into())].into_iter().collect();
+        let actual = filter_hits(&text, hits, &names, Some(&learned), Some(&dict), &ignored, "en-US");
+        assert_eq!(actual.iter().map(|&(start, end)| &text[start..end]).collect::<Vec<_>>(), ["Yzabel", "mispelled"]);
+    }
+
+    #[test]
+    fn names_get_one_count_per_sent_message_and_exclude_quotes_and_addresses() {
+        let text = "I asked Ximena about İrem and Ximena. Write to Someone@example.test.\nOn Tue, Qarl wrote:\n> Another Name";
+        let words = observe_names(text);
+        assert!(words.contains("ximena") && words.contains("irem"));
+        for excluded in ["someone", "qarl", "name", "asked"] { assert!(!words.contains(excluded)); }
+        let mut counts = NameCounts::new();
+        count_names(&mut counts, &words);
+        assert_eq!(counts["ximena"], 1);
+        count_names(&mut counts, &words);
+        count_names(&mut counts, &words);
+        assert_eq!(counts["ximena"], 3);
+        let json = serde_json::json!(counts);
+        assert!(valid_learned_names(&json));
+        assert_eq!(bounded_names(&json), counts);
+        assert!(!valid_learned_names(&serde_json::json!({"not a name": 20, "irem": true})));
+    }
 
     #[test]
     fn tags() {

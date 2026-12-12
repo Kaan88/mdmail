@@ -183,12 +183,19 @@ fn card_emails(c: &Value) -> Vec<String> {
 
 fn bare(k: &str) -> &str { k.strip_prefix("urn:uuid:").unwrap_or(k) }
 
-/// Individual contacts with their first addresses for autocomplete.
-fn sources_from_cards(cards: &[Value]) -> Vec<(String, String)> {
-    cards.iter().filter(|card| !crate::contacts::is_group(card)).flat_map(|card| {
+/// Individual contacts for autocomplete and name-aware spelling.
+fn sources_from_cards(cards: &[Value]) -> Sources {
+    let mut sources = Sources::default();
+    for card in cards.iter().filter(|card| !crate::contacts::is_group(card)) {
         let name = card_name(card);
-        card_emails(card).into_iter().map(move |email| (name.clone(), email))
-    }).collect()
+        let emails = card_emails(card);
+        if emails.is_empty() && !name.is_empty() {
+            sources.contacts_without_email.push(name);
+        } else {
+            sources.contacts.extend(emails.into_iter().map(|email| (name.clone(), email)));
+        }
+    }
+    sources
 }
 
 /// People written to, newest first, one entry per address (Bulwark loadRecentRecipients).
@@ -222,7 +229,9 @@ pub fn fetch_sources(c: &Client) -> Sources {
         ]))?;
         Ok(r[1][1]["list"].as_array().cloned().unwrap_or_default())
     })().unwrap_or_default();
-    Sources { contacts: sources_from_cards(&cards), recent: recent_from_sent(&sent), ..Default::default() }
+    let mut sources = sources_from_cards(&cards);
+    sources.recent = recent_from_sent(&sent);
+    sources
 }
 
 #[cfg(test)]
@@ -247,7 +256,8 @@ mod tests {
             json!({"id": "g1", "kind": "group", "name": {"full": "Team"}, "members": {"urn:uuid:u1": true, "c2": true, "c3": true, "zz": false}}),
         ];
         let people = sources_from_cards(&cards);
-        assert_eq!(people, vec![("Ann Lee".into(), "lee@y.io".into()), ("Ann Lee".into(), "ann@x.io".into()), ("Bo Ek".into(), "bo@x.io".into())]);
+        assert_eq!(people.contacts, vec![("Ann Lee".into(), "lee@y.io".into()), ("Ann Lee".into(), "ann@x.io".into()), ("Bo Ek".into(), "bo@x.io".into())]);
+        assert_eq!(people.contacts_without_email, ["No Mail"]);
     }
 
     #[test]

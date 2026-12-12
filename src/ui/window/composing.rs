@@ -130,18 +130,20 @@ pub struct Sent {
     pub from_override: Option<(String, String)>,
     /// `compose`'s state (threading, attachments, identities) as it was sent.
     pub state: compose::Snapshot,
-    /// Its greeting, closing and sign-off, counted when the send can no longer be undone.
+    /// Its writing habits, counted when the send can no longer be undone.
     pub style: Option<crate::smart_compose::Obs>,
     pub style_login: String,
+    pub names: crate::rte::spell::Names,
     /// File in folder / Archive after replying, run when the send can no longer be undone.
     pub after: Option<AfterSend>,
 }
 
-/// A sent message's greeting, closing and sign-off counted (`smart_compose::learn`): called once
+/// Counts a sent message's writing habits once
 /// the send succeeded and can no longer be undone, never for a failed or undone one. What is to
 /// happen to the answered message then (`AfterSend`) runs now too.
 pub(super) fn learn_style(s: &Sent) {
     if let Some(o) = &s.style { crate::smart_compose::learn(&s.style_login, o); }
+    crate::rte::spell::learn_names(&s.names, &Default::default());
     if let Some(after) = &s.after { after.run(); }
 }
 
@@ -1014,7 +1016,8 @@ impl Shell {
     pub(super) fn schedule_spelling(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.view != RailItem::Mail { return; }
         let Some(composer) = self.composer.as_mut() else { return };
-        if composer.spelling.want() {
+        let context = composer.spelling_context(self.comp.rcpt.as_ref());
+        if composer.spelling.want(context) {
             use crate::ui::composer_spell::{DEBOUNCE, TIMER};
             cx.timer_at(TIMER, cx.now() + DEBOUNCE);
             cx.request_redraw_all();
@@ -1023,7 +1026,8 @@ impl Shell {
 
     pub(super) fn check_spelling(&mut self) {
         let Some(c) = self.composer.as_mut() else { return };
-        let (gen, old, wanted) = (c.gen, c.spelling.checked.clone(), c.spelling.snapshot(c.body.text()));
+        let names = c.spelling_names(self.comp.rcpt.as_deref());
+        let (gen, old, wanted) = (c.gen, c.spelling.checked.clone(), c.spelling.snapshot(c.body.text(), names));
         crate::ui::composer_spell::submit(move || {
             let checked = crate::ui::composer_spell::check(&old, wanted);
             post::hop(move |sh, cx| {
@@ -1285,7 +1289,7 @@ impl Shell {
         let Some(k) = self.composer.as_mut() else { return false };
         if k.ghost.is_some() && k.ghost_shown().is_none() { k.ghost = None; }
         let done = match (focused, name) {
-            // the suggested greeting or sign-off: Tab (or Right, as it shows only at the end of
+            // the suggested completion: Tab (or Right, as it shows only at the end of
             // the line) takes it, Escape drops it; anything else goes on to the text
             (Some(CPart::Body), name) if k.ghost.is_some() => {
                 use crate::smart_compose::{key_act, Key, KeyAct};
@@ -2053,17 +2057,21 @@ impl Shell {
         cx.request_redraw_all();
     }
 
-    /// The user's own sent mail already in memory teaches the greeting and sign-off style: each
-    /// message once, credited to the identity it came from (so it waits for the identities), read
-    /// off the UI thread; nothing with the setting off.
+    /// Learn from sent mail already in memory, once per message in this session.
     fn style_scan(&self) {
-        if !settings::bool_pref(crate::smart_compose::PREF, true) { return; }
+        let smart = settings::bool_pref(crate::smart_compose::PREF, true);
+        let spelling = settings::bool_pref("spellCheck", true);
+        if !smart && !spelling { return; }
         let ids: Vec<(String, String)> = compose::from_list().iter().map(|e| { let (n, a) = crate::recipients::split_mailbox(e); (a, n) }).collect();
         if ids.is_empty() { return; }
-        crate::smart_compose::scan_caches(&self.rec_account(), ids, crate::own_addresses());
+        let signatures = ids.iter().enumerate().map(|(i, (_, name))| (name.clone(), compose::signature_text(i))).collect();
+        let scope = mail::folder_scope();
+        let sent = mail::role_id("sent");
+        crate::smart_compose::scan_caches(&self.rec_account(), ids, crate::own_addresses(), signatures,
+            sent.as_deref().map(|id| (scope.as_str(), id)), smart, spelling);
     }
 
-    /// Makes the composer's greeting or sign-off suggestion again for the body as it is now.
+    /// Makes the composer's suggestion again for the body as it is now.
     pub(super) fn ghost_refresh(&mut self) {
         let src = self.comp.rcpt.clone();
         let login = self.rec_account();
@@ -2194,9 +2202,11 @@ impl Shell {
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
                 k.ghost = None;
-                // the greeting, closing and sign-off of what is sent rank the next suggestions,
-                // counted once it has really gone (`learn_style`)
-                let style = settings::bool_pref(crate::smart_compose::PREF, true).then(|| crate::smart_compose::observe_sent(&k.own_text(), &k.sender_name(), &compose::signature_text(k.from_index))).flatten();
+                let smart = at.is_none() && settings::bool_pref(crate::smart_compose::PREF, true);
+                let spelling = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref("spellCheck", true);
+                let written = (smart || spelling).then(|| crate::smart_compose::without_signature(&k.own_text(), &compose::signature_text(k.from_index))).unwrap_or_default();
+                let style = smart.then(|| crate::smart_compose::observe(&written, &k.sender_name())).filter(|o| *o != Default::default());
+                let names = spelling.then(|| crate::rte::spell::observe_names(&written)).unwrap_or_default();
                 let snap = Sent {
                     style_login: recovery_account.clone(),
                     submission: String::new(),
@@ -2213,6 +2223,7 @@ impl Shell {
                     from_override: k.from_override.clone(),
                     state: compose::snapshot(),
                     style,
+                    names,
                     after: AfterSend::plan(compose::answering(), k.file_in.as_ref().map(|(id, _)| id.clone()), archive_after_reply()),
                 };
                 let gen = crate::autosave::begin();

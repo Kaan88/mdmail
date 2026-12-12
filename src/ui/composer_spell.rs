@@ -13,6 +13,8 @@ pub struct Checked {
     pub text: Arc<str>,
     pub issues: Arc<[Range<usize>]>,
     pub revision: Revision,
+    names: Arc<crate::rte::spell::Names>,
+    context: u64,
 }
 
 #[derive(Default)]
@@ -64,17 +66,18 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
 }
 
 impl Spelling {
-    pub fn want(&mut self) -> bool {
+    pub fn want(&mut self, context: u64) -> bool {
         let revision = crate::rte::spell::revision();
-        if self.wanted_body == Some(self.body_revision) && self.wanted.revision == revision { return false; }
+        if self.wanted_body == Some(self.body_revision) && self.wanted.revision == revision && self.wanted.context == context { return false; }
         self.wanted_body = Some(self.body_revision);
-        self.wanted = Checked { revision, ..Checked::default() };
+        self.wanted = Checked { revision, context, ..Checked::default() };
         self.invalidate();
         true
     }
 
-    pub fn snapshot(&mut self, text: &str) -> Checked {
+    pub fn snapshot(&mut self, text: &str, names: crate::rte::spell::Names) -> Checked {
         self.wanted.text = Arc::from(text);
+        self.wanted.names = Arc::new(names);
         self.wanted.clone()
     }
 
@@ -87,6 +90,7 @@ impl Spelling {
 
     pub fn matches(&self, result: &Checked) -> bool {
         self.wanted_body == Some(self.body_revision) && self.wanted.revision == result.revision
+            && self.wanted.context == result.context
             && Arc::ptr_eq(&self.wanted.text, &result.text)
     }
 
@@ -221,7 +225,7 @@ fn check_region(text: &str, check: &mut impl FnMut(&str) -> Vec<(usize, usize)>)
 
 fn update(before: &Checked, next: &mut Checked, mut check: impl FnMut(&str) -> Vec<(usize, usize)>) {
     let text = next.text.as_ref();
-    if before.revision != next.revision || before.text.is_empty() {
+    if before.revision != next.revision || before.names != next.names || before.text.is_empty() {
         next.issues = check_region(text, &mut check).into();
         return;
     }
@@ -244,13 +248,32 @@ fn update(before: &Checked, next: &mut Checked, mut check: impl FnMut(&str) -> V
 }
 
 pub fn check(before: &Checked, mut next: Checked) -> Checked {
-    if crate::settings::bool_pref("spellCheck", true) { update(before, &mut next, crate::rte::spell::misspelled); }
+    if crate::settings::bool_pref("spellCheck", true) {
+        let names = next.names.clone();
+        update(before, &mut next, |text| crate::rte::spell::misspelled(text, &names));
+    }
     next
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_to_known_names_rechecks_unchanged_text_and_rejects_a_stale_result() {
+        let mut spelling = Spelling::default();
+        let text = "Please ask Eilidh.";
+        assert!(spelling.want(1));
+        let mut old = spelling.snapshot(text, Default::default());
+        update(&Checked::default(), &mut old, |_| vec![(11, 17)]);
+        assert!(spelling.accept(old.clone()));
+        assert!(spelling.want(2));
+        assert!(!spelling.accept(old.clone()));
+        let mut next = spelling.snapshot(text, ["eilidh".into()].into_iter().collect());
+        update(&old, &mut next, |_| Vec::new());
+        assert!(spelling.accept(next));
+        assert!(spelling.issues().is_empty());
+    }
 
     #[test]
     fn scrolled_spelling_marks_keep_their_original_issue_indexes() {
@@ -261,8 +284,8 @@ mod tests {
         let mut gfx = Gfx::new();
         assert_eq!(body.wheel(&mut gfx, area, (40.0, 40.0), (0.0, -250.0)), Outcome::Redraw);
         let mut spelling = Spelling::default();
-        assert!(spelling.want());
-        let mut checked = spelling.snapshot(&text);
+        assert!(spelling.want(0));
+        let mut checked = spelling.snapshot(&text, Default::default());
         checked.issues = text.match_indices("mispelled").map(|(at, word)| at..at + word.len()).collect();
         assert!(spelling.accept(checked));
         let mut bmp = mdshared_text::Bitmap::new(170, 80);
@@ -289,8 +312,8 @@ mod tests {
         let mut gfx = Gfx::new();
         let mut bmp = mdshared_text::Bitmap::new(170, 18);
         let mut spelling = Spelling::default();
-        assert!(spelling.want());
-        let mut checked = spelling.snapshot(text);
+        assert!(spelling.want(0));
+        let mut checked = spelling.snapshot(text, Default::default());
         checked.issues = vec![0..9, 10..18, 19..26].into();
         assert!(spelling.accept(checked));
 

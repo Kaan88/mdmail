@@ -54,6 +54,7 @@ const SCOPED: &[&str] = &[
 ];
 const EXTRA_PREFS: &[&str] = &[
     "spellingDictionary",
+    crate::rte::spell::LEARNED_NAMES,
     "filesSettings",
     "filesShowDetails",
     "subAddressTags",
@@ -279,7 +280,7 @@ fn pref_shape(key: &str) -> Shape {
     match key {
         "trustedSenders" | "explicitSettings" | "emailKeywords" | "myOtherAddresses"
         | "pinnedFolders" => Shape::Set,
-        "folderIcons" | "folderCountModes" | "spellingDictionary" => Shape::Tree,
+        "folderIcons" | "folderCountModes" | "spellingDictionary" | crate::rte::spell::LEARNED_NAMES => Shape::Tree,
         "filesSettings"
         | "sharedCalendarColors"
         | "trustedSendersFrom"
@@ -1060,7 +1061,10 @@ impl Snapshot {
                 if blocked(prefs, section) || current != block.value {
                     continue;
                 }
-                let next = resolved(name, block, items);
+                let mut next = resolved(name, block, items);
+                if matches!(&block.source, Source::Pref(key) if key == crate::rte::spell::LEARNED_NAMES) && !next.is_null() {
+                    next = json!(crate::rte::spell::bounded_names(&next));
+                }
                 match &block.source {
                     Source::Pref(key) if next != current => {
                         if next.is_null() {
@@ -1083,6 +1087,10 @@ impl Snapshot {
                 applied.insert(name.clone(), hashes(&block.shape, &applied_value));
             }
             if before != prefs.prefs {
+                if before.get(crate::rte::spell::LEARNED_NAMES) != prefs.prefs.get(crate::rte::spell::LEARNED_NAMES)
+                    || before.get("spellingDictionary") != prefs.prefs.get("spellingDictionary") {
+                    crate::rte::spell::reload();
+                }
                 prefs.save();
                 if !Settings::flush_checked() {
                     return Err("Could not save synced preferences locally.");
@@ -1101,7 +1109,10 @@ impl Snapshot {
             if blocked(&prefs, name.split('/').next().unwrap_or("")) {
                 continue;
             }
-            let next = resolved(name, block, items);
+            let mut next = resolved(name, block, items);
+            if matches!(&block.source, Source::File(path) if path.ends_with("compose-style.json")) && next != block.value {
+                next = crate::smart_compose::Style::from_json(&next).to_json();
+            }
             match &block.source {
                 Source::Assistant(key) => {
                     provider.push((key.clone(), block.value.clone(), next.clone()));

@@ -413,11 +413,13 @@ pub fn state(e: &Editor) -> RteState {
 /// until the caret leaves it, code and links are never flagged.
 pub fn spell_hits(e: &Editor) -> Vec<(usize, usize, usize)> {
     let mut hits = vec![];
+    let mut names = spell::Names::new();
+    spell::add_quoted_senders(&mut names, &html::to_text(&e.doc));
     let caret = e.sel.is_collapsed().then_some(e.sel.focus);
     for (i, b) in e.doc.blocks.iter().enumerate() {
         if !matches!(b.kind, Kind::Para | Kind::Heading(_) | Kind::Quote | Kind::Bullet | Kind::Ordered | Kind::Cell { .. }) || b.is_empty() { continue; }
         let text = b.text();
-        for (s, en) in spell::misspelled(&text) {
+        for (s, en) in spell::misspelled(&text, &names) {
             if caret.is_some_and(|c| c.b == i && c.o >= s && c.o <= en) { continue; }
             let m = b.marks_at(s + 1);
             if m.code || m.link.is_some() { continue; }

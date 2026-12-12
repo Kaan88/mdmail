@@ -1767,6 +1767,7 @@ mod tests {
             groups: vec![("g1".into(), "Project team".into(), vec![crate::recipients::Recipient { name: "Ada Fernwood".into(), email: "ada@example.org".into(), group: None },
                 crate::recipients::Recipient { name: "Basil Quarry".into(), email: "basil@example.org".into(), group: None }])],
             recent: vec![],
+            ..Default::default()
         })
     }
 
