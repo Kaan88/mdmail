@@ -1044,8 +1044,8 @@ impl Shell {
     pub(super) fn check_spelling(&mut self) {
         if !settings::bool_pref("spellCheck", true) { return; }
         let Some(c) = self.composer.as_mut() else { return };
-        let names = c.spelling.cached_names().unwrap_or_else(|| Arc::new(c.spelling_names(self.comp.rcpt.as_deref())));
-        let (gen, old, wanted) = (c.gen, c.spelling.checked.clone(), c.spelling.snapshot(c.body.text(), names));
+        let old = c.spelling.checked.clone();
+        let (gen, wanted) = (c.gen, c.spelling_snapshot(self.comp.rcpt.as_deref()));
         crate::ui::composer_spell::submit(move || {
             let checked = crate::ui::composer_spell::check(&old, wanted);
             post::hop(move |sh, cx| {
@@ -2783,10 +2783,10 @@ impl Shell {
     /// desktop.rs:156-186).
     /// Quits. A send still held for undo goes out on the server all the same: its greeting and
     /// sign-off count now.
-    fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>, wait_for_learning: bool) {
         self.cancel_transfer();
         if let Some(u) = self.undo.take() { learn_style(&u); }
-        crate::smart_compose::drain_learning();
+        if wait_for_learning { crate::smart_compose::drain_learning(Duration::from_secs(2)); }
         crate::device_sync::flush(std::time::Duration::from_secs(2));
         cx.exit();
     }
@@ -2801,14 +2801,14 @@ impl Shell {
         // a settings text row being typed is applied first
         self.leave_settings();
         self.save_layout(cx);
-        if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return self.exit_counting(cx); }
+        if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return self.exit_counting(cx, false); }
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
         let uploading = self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0);
         let open = self.composer.as_ref().map(|k| crate::parked::Open { blank: k.is_blank(), busy: k.busy.is_some() || uploading });
         // parked drafts the server does not hold yet are saved and waited for as well
         let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
-        if plan == crate::parked::Quit::Exit { return self.exit_counting(cx); }
+        if plan == crate::parked::Quit::Exit { return self.exit_counting(cx, true); }
         if self.comp.quitting { return; }
         self.comp.quitting = true;
         self.timers.arm(Timer::QuitWait, cx.now());
@@ -2845,7 +2845,7 @@ impl Shell {
     /// Quitting and the composer is gone (saved, or nothing to keep) and every parked draft is on
     /// the server: quit now.
     pub(super) fn quit_when_done(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { self.exit_counting(cx); }
+        if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { self.exit_counting(cx, true); }
     }
 
     /// The save at quit failed or did not finish in time: stay, and let a second quit go.

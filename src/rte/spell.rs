@@ -243,19 +243,25 @@ pub(crate) fn add_marked_quoted_senders(names: &mut Names, text: &str) {
     }
 }
 
-pub(crate) fn add_document_quoted_senders(names: &mut Names, doc: &super::model::Doc) {
+pub(crate) fn document_quote_blocks(doc: &super::model::Doc) -> impl Iterator<Item = (usize, &super::model::Block)> {
     use super::model::Kind;
-    let lead = super::quote::island_start(doc);
-    let mut in_lead = false;
-    for (index, block) in doc.blocks.iter().enumerate() {
-        if Some(index) == lead { in_lead = true; }
-        match &block.kind {
-            Kind::Quoted { text, .. } => { add_quoted_senders(names, text); in_lead = false; }
-            Kind::Quote => add_quoted_senders(names, &block.text()),
-            _ if in_lead => add_quoted_senders(names, &block.text()),
-            _ => add_marked_quoted_senders(names, &block.text()),
-        }
-    }
+    let island = super::quote::quote_blocks(&doc.blocks);
+    doc.blocks.iter().enumerate().filter(move |(index, block)| {
+        matches!(block.kind, Kind::Quote | Kind::Quoted { .. })
+            || island.is_some_and(|(lead, quote)| (lead..quote).contains(index))
+    })
+}
+
+pub(crate) fn document_quote_regions(doc: &super::model::Doc) -> impl Iterator<Item = String> + '_ {
+    document_quote_blocks(doc).map(|(_, block)| match &block.kind {
+        super::model::Kind::Quoted { text, .. } => text.clone(),
+        _ => block.text(),
+    })
+}
+
+pub(crate) fn add_document_quoted_senders(names: &mut Names, doc: &super::model::Doc) {
+    for text in document_quote_regions(doc) { add_quoted_senders(names, &text); }
+    for block in &doc.blocks { add_marked_quoted_senders(names, &block.text()); }
 }
 
 /// Count a capitalised word at most once in a sent message, before its quote or signature.
@@ -285,9 +291,15 @@ pub(crate) fn observe_names_with_known(text: &str, known: &Names) -> Names {
 }
 
 pub(crate) fn count_names(counts: &mut NameCounts, words: &Names) {
-    for word in words.iter().filter(|word| valid_name(word)) {
-        let count = counts.entry(word.clone()).or_default();
-        *count = count.saturating_add(1);
+    count_name_batch(counts, [words]);
+}
+
+pub(crate) fn count_name_batch<'a>(counts: &mut NameCounts, observations: impl IntoIterator<Item = &'a Names>) {
+    for words in observations {
+        for word in words.iter().filter(|word| valid_name(word)) {
+            let count = counts.entry(word.clone()).or_default();
+            *count = count.saturating_add(1);
+        }
     }
     crate::smart_compose::retain_frequent(counts, NAME_LIMIT, true);
 }

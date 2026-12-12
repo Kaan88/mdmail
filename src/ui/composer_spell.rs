@@ -13,6 +13,7 @@ pub struct Checked {
     pub text: Arc<str>,
     pub issues: Arc<[Range<usize>]>,
     pub revision: Revision,
+    pub(super) quote_regions: Arc<[String]>,
     names: Arc<crate::rte::spell::Names>,
     context: u64,
 }
@@ -274,6 +275,7 @@ pub fn check(before: &Checked, mut next: Checked) -> Checked {
     if crate::settings::bool_pref("spellCheck", true) {
         let mut quoted = crate::rte::spell::Names::new();
         crate::rte::spell::add_marked_quoted_senders(&mut quoted, &next.text);
+        for region in next.quote_regions.iter() { crate::rte::spell::add_quoted_senders(&mut quoted, region); }
         if quoted.iter().any(|name| !next.names.contains(name)) {
             Arc::make_mut(&mut next.names).extend(quoted);
         }
@@ -286,6 +288,19 @@ pub fn check(before: &Checked, mut next: Checked) -> Checked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn third_review_42_04_rich_quote_structure_reaches_the_spelling_worker() {
+        use crate::rte::model::{Block, Doc, Kind};
+        let _rich = crate::compose::RichEditorScope::enabled();
+        let quote = Block::with_text(Kind::Quote, "From: Niamh", Default::default());
+        crate::rte::set_doc(Doc { blocks: vec![Block::para("From: Invented"), quote, Block::para("Reply to Niamh.")] });
+        let mut composer = crate::ui::composer::Composer::new("Reply", "", &Default::default());
+        assert!(composer.rich_body_active());
+        let result = check(&Checked::default(), composer.spelling_snapshot(None));
+        assert!(result.names.contains("niamh"));
+        assert!(!result.names.contains("invented"));
+    }
 
     #[test]
     fn rereview_42_08_only_quoted_from_headers_add_spelling_names() {

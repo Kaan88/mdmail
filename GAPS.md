@@ -184,6 +184,15 @@ planned, or delete it:
     and replay from offline devices after deletion stamps are compacted.
   - **Later, from PR #42 re-review:** avoid repeating spelling context scans after ordinary
     body edits, and tune the street-address filter for additional formats and false positives.
+  - **Later, from PR #42 third review:** the HTML tokenizer can misread an unquoted
+    `<blockquote cite=...>` URL ending in `/` as a self-closing tag. Cover that form in cached
+    Sent quote extraction.
+  - **Later, from PR #42 third review:** cached Sent messages lack a sending identity ID.
+    When identities share an address, matching by sender can select the wrong signature.
+  - **Later, from PR #42 third review:** review migration of experimental learned-name
+    records from literal to hashed keys. Learned names are new in PR #42, so released builds
+    have no legacy literal records.
+  - **Later, from PR #42 third review:** check ghost placement for centred and styled text.
 - **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class

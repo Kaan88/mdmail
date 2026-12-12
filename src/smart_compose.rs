@@ -468,24 +468,49 @@ pub(crate) fn retain_frequent(counts: &mut BTreeMap<String, u32>, limit: usize, 
     counts.extend(ranked);
 }
 
+/// Give new promotions some room while ranking the rest by their updated counts.
+fn retain_promotions(counts: &mut BTreeMap<String, u32>, limit: usize, observed: &BTreeMap<String, u32>, promoted: &BTreeSet<String>) {
+    if counts.len() <= limit { return; }
+    let mut ranked: Vec<_> = std::mem::take(counts).into_iter().collect();
+    ranked.sort_unstable_by(|a, b| {
+        (Reverse(a.1), !observed.contains_key(&a.0), &a.0).cmp(&(Reverse(b.1), !observed.contains_key(&b.0), &b.0))
+    });
+    let mut reserved = promoted.len().min(limit / 4);
+    let mut open = limit - reserved;
+    counts.extend(ranked.into_iter().filter(|(text, _)| {
+        if reserved > 0 && promoted.contains(text) {
+            reserved -= 1;
+            true
+        } else if open > 0 {
+            open -= 1;
+            true
+        } else {
+            false
+        }
+    }));
+}
+
 impl Style {
     /// Counted with the counts kept small: the recent style wins over an old one.
     pub fn add(&mut self, o: &Obs) {
-        self.add_conventions(o);
-        if !o.phrases.is_empty() {
-            let phrases = Arc::make_mut(&mut self.phrases);
+        self.add_batch([o]);
+    }
+
+    fn add_batch<'a>(&mut self, observations: impl IntoIterator<Item = &'a Obs>) {
+        for o in observations {
+            self.add_conventions(o);
             for phrase in &o.phrases {
+                let phrases = Arc::make_mut(&mut self.phrases);
                 let count = phrases.entry(phrase.clone()).or_default();
                 *count = count.saturating_add(1);
             }
-            retain_frequent(phrases, PHRASE_LIMIT, true);
+            if let Some(reply) = &o.reply {
+                let count = Arc::make_mut(&mut self.replies).entry(reply.clone()).or_default();
+                *count = count.saturating_add(1);
+            }
         }
-        if let Some(reply) = &o.reply {
-            let replies = Arc::make_mut(&mut self.replies);
-            let count = replies.entry(reply.clone()).or_default();
-            *count = count.saturating_add(1);
-            retain_frequent(replies, REPLY_LIMIT, true);
-        }
+        retain_frequent(Arc::make_mut(&mut self.phrases), PHRASE_LIMIT, true);
+        retain_frequent(Arc::make_mut(&mut self.replies), REPLY_LIMIT, true);
     }
 
     fn add_conventions(&mut self, o: &Obs) {
@@ -984,19 +1009,20 @@ fn update_learning_file(path: &std::path::Path, sample: &Style, sent: Option<&Ob
         ("replies", &sample.replies, &mut style.replies, REPLY_LIMIT),
     ] {
         let saved = Arc::make_mut(saved);
-        for (text, &observed) in observed.iter().filter(|(text, _)| completion_text(text)) {
+        let mut promoted = BTreeSet::new();
+        for (text, &uses) in observed.iter().filter(|(text, _)| completion_text(text)) {
             let id = completion_key(kind, text);
             let count = saved.get(text).or_else(|| pending.get(&id)).copied().unwrap_or(0);
-            let next = if sent.is_some() { count.saturating_add(observed) } else { count.max(observed) };
+            let next = if sent.is_some() { count.saturating_add(uses) } else { count.max(uses) };
             if next >= MIN_USES {
-                if saved.len() >= cap && !saved.contains_key(text) { retain_frequent(saved, cap - 1, true); }
+                if !saved.contains_key(text) { promoted.insert(text.clone()); }
                 pending.remove(&id);
                 saved.insert(text.clone(), next);
             } else {
                 pending.insert(id, next);
             }
         }
-        retain_frequent(saved, cap, false);
+        retain_promotions(saved, cap, observed, &promoted);
     }
     let next = style.to_json();
     let committed = next != before;
@@ -1222,10 +1248,8 @@ fn learn_cached(owner: &str, found: Vec<Found>, gen: u64, signatures: Vec<Identi
 fn merge_session(slot: &mut Option<SessionLearning>, observations: Vec<(Obs, crate::rte::spell::Names)>, gen: u64, now: u64) -> Option<&SessionLearning> {
     if gen != now { return None; }
     let session = slot.get_or_insert_with(Default::default);
-    for (obs, names) in observations {
-        session.style.add(&obs);
-        crate::rte::spell::count_names(&mut session.names, &names);
-    }
+    session.style.add_batch(observations.iter().map(|(obs, _)| obs));
+    crate::rte::spell::count_name_batch(&mut session.names, observations.iter().map(|(_, names)| names));
     Some(session)
 }
 
@@ -1271,9 +1295,9 @@ pub(crate) fn enqueue_learning(job: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || { let _ticket = ticket; job(); });
 }
 
-pub(crate) fn drain_learning() {
+pub(crate) fn drain_learning(timeout: std::time::Duration) {
     let jobs = LEARNING_JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
-    drop(LEARNING_JOBS.1.wait_while(jobs, |jobs| *jobs > 0).unwrap_or_else(|e| e.into_inner()));
+    drop(LEARNING_JOBS.1.wait_timeout_while(jobs, timeout, |jobs| *jobs > 0).unwrap_or_else(|e| e.into_inner()));
 }
 
 /// Bumped when a session ends: a scan begun before it merges nothing.
@@ -1323,12 +1347,47 @@ mod tests {
             finished.send(()).unwrap();
         });
         let (drained, done) = std::sync::mpsc::channel();
-        let drain = std::thread::spawn(move || { drain_learning(); drained.send(()).unwrap(); });
+        let drain = std::thread::spawn(move || { drain_learning(std::time::Duration::from_secs(2)); drained.send(()).unwrap(); });
         let early = done.recv_timeout(std::time::Duration::from_millis(100));
         release.send(()).unwrap();
         drain.join().unwrap();
         result.recv().unwrap();
         assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn third_review_42_01_quit_drain_returns_by_its_deadline() {
+        use std::{sync::mpsc, time::Duration};
+        let (release, wait) = mpsc::channel();
+        enqueue_learning(move || { let _ = wait.recv(); });
+        let (drained, done) = mpsc::channel();
+        let drain = std::thread::spawn(move || {
+            drain_learning(Duration::from_millis(30));
+            drained.send(()).unwrap();
+        });
+        let result = done.recv_timeout(Duration::from_secs(1));
+        release.send(()).unwrap();
+        drain.join().unwrap();
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn third_review_42_02_promotion_uses_the_saved_count_for_the_entire_batch() {
+        let dir = std::env::temp_dir().join(crate::login_store::new_id());
+        let path = dir.join("compose-style.json");
+        let full: BTreeMap<_, _> = (0..REPLY_LIMIT).map(|n| {
+            let first = char::from(b'a' + (n / 26) as u8);
+            let second = char::from(b'a' + (n % 26) as u8);
+            (format!("A regular reply code{first}{second}."), 12)
+        }).collect();
+        let last = full.keys().next_back().unwrap().clone();
+        crate::settings::write_text(&path, &json!({"replies": full}).to_string()).unwrap();
+        let new = "A fresh reply.";
+        let sample = Style { replies: Arc::new(BTreeMap::from([(new.into(), 3), (last.clone(), 3)])), ..Default::default() };
+        let saved = update_learning_file(&path, &sample, None).unwrap();
+        assert_eq!(saved.replies.get(new), Some(&3));
+        assert_eq!(saved.replies.get(&last), Some(&12));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

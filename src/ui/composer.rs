@@ -2298,6 +2298,7 @@ impl Composer {
         self.from_addr.hash(&mut h);
         self.from_override.hash(&mut h);
         self.quote.as_ref().map(|q| (&q.origin.lead, q.origin.text.as_ptr(), q.origin.text.len())).hash(&mut h);
+        self.rich_body.as_ref().map(|rich| rich.spelling_quote_key()).hash(&mut h);
         contacts.map(std::rc::Rc::as_ptr).hash(&mut h);
         h.finish()
     }
@@ -2323,6 +2324,13 @@ impl Composer {
             add_quoted_senders(&mut names, &quote.origin.text);
         }
         names
+    }
+
+    pub(super) fn spelling_snapshot(&mut self, sources: Option<&Sources>) -> super::composer_spell::Checked {
+        let names = self.spelling.cached_names().unwrap_or_else(|| std::sync::Arc::new(self.spelling_names(sources)));
+        let mut snapshot = self.spelling.snapshot(self.body.text(), names);
+        if let Some(rich) = &self.rich_body { snapshot.quote_regions = rich.spelling_quote_regions(); }
+        snapshot
     }
 
     /// The user's own text, above and below a reply's or forward's quote (a reply may be written

@@ -185,7 +185,7 @@ fn floor(t: &str, mut i: usize) -> usize {
     i
 }
 
-fn quote_blocks(blocks: &[Block]) -> Option<(usize, usize)> {
+pub(super) fn quote_blocks(blocks: &[Block]) -> Option<(usize, usize)> {
     let qi = blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }))?;
     let cite = matches!(blocks[qi].kind, Kind::Quoted { cite: true, .. });
     let para = |i: usize| blocks[i].kind == Kind::Para && !blocks[i].signature;
