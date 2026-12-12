@@ -308,6 +308,17 @@ fn every_button_row_has_an_action() {
 "));
 }
 
+#[test]
+fn the_trusted_senders_book_is_read_and_follows_its_switch() {
+    // `trustbook::refresh` and `trustbook::toggled` do nothing until the window calls them
+    let read = |f: &str| strip_code(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap());
+    let window = read("src/ui/window.rs");
+    let view = read("src/ui/window/settings_view.rs");
+    assert!(window.contains("crate::trustbook::refresh("), "sign-in and an account switch read the book");
+    assert!(view.contains("== crate::settings::page::PRIVACY { crate::trustbook::refresh("), "opening Privacy reads the book");
+    assert!(view.contains("crate::trustbook::SETTING_KEY =>") && view.contains("crate::trustbook::toggled("), "the switch runs the migration");
+}
+
 fn acc() -> Account { Account::default() }
 
 /// What the Appearance page shows for `key`: the chosen option's label.

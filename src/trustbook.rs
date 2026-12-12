@@ -785,21 +785,24 @@ pub fn toggled(on: bool, done: Finished, c: Option<Arc<Client>>) {
         done(Some(Err("Turned off. There is no connection to the address book, so its senders were not copied to this computer.".into())));
         return;
     };
-    std::thread::spawn(move || {
-        let read = { let k = cache(); mine(&k, &c) && k.loaded };
-        let res = if read { Ok(()) } else { load(&c, false, gen, false) };
-        let copied = live(gen) && {
-            let (ok, emails, key) = { let k = cache(); (mine(&k, &c) && k.loaded && !k.unavailable, k.emails.clone(), k.key.clone()) };
-            if ok { let tag = account_tag(&key); crate::settings::trusted_state_update(|l, tags| copy_with_tags(l, tags, &emails, &tag)); }
-            ok
-        };
-        let msg = match (copied, res) {
-            (true, _) => None,
-            (false, Err(e)) if live(gen) => Some(Err(format!("Turned off, but the address book could not be read ({e}), so its senders were not copied to this computer."))),
-            _ => None,
-        };
-        done(msg);
-    });
+    std::thread::spawn(move || done(turned_off(&c, gen)));
+}
+
+/// The switch turned off, on the worker: read the book if this session has not, then copy its
+/// senders to the device's list, tagged with the account. What to tell the user, if anything.
+fn turned_off(c: &Client, gen: u64) -> Option<Result<String, String>> {
+    let read = { let k = cache(); mine(&k, c) && k.loaded };
+    let res = if read { Ok(()) } else { load(c, false, gen, false) };
+    let copied = live(gen) && {
+        let (ok, emails, key) = { let k = cache(); (mine(&k, c) && k.loaded && !k.unavailable, k.emails.clone(), k.key.clone()) };
+        if ok { let tag = account_tag(&key); crate::settings::trusted_state_update(|l, tags| copy_with_tags(l, tags, &emails, &tag)); }
+        ok
+    };
+    match (copied, res) {
+        (true, _) => None,
+        (false, Err(e)) if live(gen) => Some(Err(format!("Turned off, but the address book could not be read ({e}), so its senders were not copied to this computer."))),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1113,6 +1116,62 @@ b@example.test".into());
         assert!(view_list(&p).is_empty());
         clear();
         assert!(!session_is("acct-B"));
+    }
+
+    /// A fake account whose one "Trusted Senders" book (b1) holds bk@example.test; every card it is
+    /// sent is created, and its address noted in `filed`.
+    fn book_account(filed: Arc<Mutex<Vec<String>>>) -> Client {
+        Client::fake("https://book.example.test", "a", &[CONTACTS], move |calls| {
+            let args = &calls[0][1];
+            Ok(match calls[0][0].as_str().unwrap_or("") {
+                "AddressBook/get" => vec![json!(["AddressBook/get", {"list": [{"id": "b1", "name": BOOK_NAME}]}, "b"])],
+                "ContactCard/query" => {
+                    assert_eq!(args["filter"]["inAddressBook"], "b1");
+                    vec![json!(["ContactCard/query", {"ids": ["c1"], "total": 1}, "q"])]
+                }
+                "ContactCard/get" => vec![json!(["ContactCard/get", {"list": [{"id": "c1", "addressBookIds": {"b1": true}, "emails": {"e": {"address": "bk@example.test"}}}]}, "g0"])],
+                "ContactCard/set" => {
+                    let mut created = Map::new();
+                    for (k, card) in args["create"].as_object().cloned().unwrap_or_default() {
+                        assert_eq!(card["addressBookIds"], json!({"b1": true}));
+                        filed.lock().unwrap().push(card["emails"]["email"]["address"].as_str().unwrap_or("").into());
+                        created.insert(k, json!({"id": "new"}));
+                    }
+                    vec![json!(["ContactCard/set", {"created": created}, "f"])]
+                }
+                other => panic!("unexpected call {other}"),
+            })
+        })
+    }
+
+    #[test]
+    fn the_switch_files_the_device_list_and_copies_the_book_back() {
+        let _g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = crate::settings::CacheScope::new();
+        crate::settings::update_pref(crate::trust::TRUSTED_KEY, |_| json!(["loc@example.test"]));
+        let filed = Arc::new(Mutex::new(vec![]));
+        let c = book_account(filed.clone());
+        begin(&c);
+        // on (sign-in, the Privacy page, the switch turned on): the book is read and the device's
+        // list filed into it
+        assert!(!is_trusted(&crate::settings::snapshot(), "bk@example.test"), "nothing is read before the load");
+        load(&c, true, generation(), true).unwrap();
+        assert_eq!(*filed.lock().unwrap(), s(&["loc@example.test"]));
+        let prefs = crate::settings::snapshot();
+        assert!(trusted_list(&prefs).is_empty(), "what the book holds leaves the device's list");
+        assert!(is_trusted(&prefs, "bk@example.test"), "the loaded book feeds the trust check");
+        assert!(is_trusted(&prefs, "loc@example.test"));
+        // off: the book's senders come back to this computer, tagged with the account
+        crate::settings::update_pref(SETTING_KEY, |_| json!(false));
+        assert!(!is_trusted(&crate::settings::snapshot(), "bk@example.test"), "off: the book alone no longer trusts");
+        assert!(turned_off(&c, generation()).is_none());
+        let prefs = crate::settings::snapshot();
+        assert_eq!(trusted_list(&prefs), s(&["bk@example.test", "loc@example.test"]));
+        let tag = account_tag(&c.state_key());
+        assert_eq!(prefs[TAGS_KEY]["bk@example.test"], json!(tag));
+        assert!(is_trusted(&prefs, "bk@example.test") && is_trusted(&prefs, "loc@example.test"));
+        clear();
     }
 
     #[test]

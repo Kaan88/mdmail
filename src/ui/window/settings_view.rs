@@ -591,6 +591,8 @@ impl Shell {
             });
         }
         let Session::Live { client, .. } = &self.session else { return };
+        // Privacy: the Trusted Senders address book is read again (at most every ten seconds)
+        if tab == crate::settings::page::PRIVACY { crate::trustbook::refresh(trustbook_done(), client.clone(), false); }
         // a page this session lacks is not read: it shows why instead
         // (Recover is read anyway: a licence added since must bring it back)
         if tab != crate::settings::page::RECOVERY && self.settings_page.as_ref().is_some_and(|p| p.hidden_reason(&tab).is_some()) { return; }
@@ -789,6 +791,14 @@ impl Shell {
             }
             "toolbarPosition" => self.toolbar = ToolbarAt::from_setting(&settings::str_pref("toolbarPosition", "top")),
             "spam.showClean" => self.refresh_banners(),
+            // Privacy > Sync with address book: on files the device's list into the book, off copies
+            // the book's senders to this computer (the new value is stored already)
+            crate::trustbook::SETTING_KEY => {
+                if let Session::Live { client, .. } = &self.session {
+                    let on = crate::trustbook::setting_on(&settings::snapshot());
+                    crate::trustbook::toggled(on, trustbook_done(), Some(client.clone()));
+                }
+            }
             "enableCalendarTasks" => self.cal_sync(),
             "sidebarAccountHead" => self.show_head = settings::Settings::load().bool("sidebarAccountHead", false),
             "disableThreading" => {
@@ -1978,6 +1988,18 @@ pub(super) fn update_ready_notice(announced: &mut String, ready: bool, version: 
     Some(Status::info(format!("mdmail {version} is ready to install.")).with_action(super::status::StatusAction::Restart))
 }
 
+
+/// Where the Trusted Senders address book's background steps end (on the UI thread): what to tell
+/// the user, and the Privacy page drawn again from the book as read (unless something is being typed).
+pub(super) fn trustbook_done() -> crate::trustbook::Finished {
+    Arc::new(|msg: Option<Result<String, String>>| {
+        post::hop(move |sh, cx| {
+            if let Some(t) = msg { sh.status = match t { Ok(t) => Status::success(t), Err(t) => Status::warning(t) }; }
+            if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::PRIVACY && !p.busy_typing()) { p.load(); }
+            cx.request_redraw_all();
+        });
+    })
+}
 #[cfg(test)]
 mod tests {
     #[test]
