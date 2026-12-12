@@ -183,17 +183,16 @@ planned, or delete it:
   visible style winit needs during native modal loops. The installer signal and draft-save
   completions wake the main window directly, even when the proxy target is gone. A failed draft
   save requires explicit confirmation before mdmail can discard unsaved changes and quit.
-- **Search results act with the open folder's role.** While searching, Delete, Archive's label and
-  the shared-account permission check use the open folder's role, not each message's own folder
-  (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a
-  permanent delete. #27 fixed this for Spam/Not spam only (toolbar, `!`, selection bar, palette).
+- Done in 0.13.0: **Search results act with the open folder's role.** Delete and shared-account
+  permission checks use each result's own mailbox, including in mixed selections. Archive
+  offers Restore or Move to Inbox when the selection shares the corresponding folder role.
 
 ## Later (review follow-ups from the 0.12 todo PRs, 2026-12-11)
 
 Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 
 - **Copy to (#26):** none left.
-- **Not spam (#27):** none left beyond the search-role todo above.
+- **Not spam (#27):** none left.
 - **AI with long mail (#28):** none left.
 - **Task menu (#29):** right-clicking the circle (TaskBox) opens the menu without the Due date
   arrow; the write permission is captured when the menu opens.

@@ -40,7 +40,12 @@ impl Shell {
     /// One group's write of action `seq` failed: its rows and counts are back already, so they
     /// leave the undo; the entry (and its toast) stays while other groups' messages remain.
     pub(super) fn undo_failed_group(&mut self, seq: u64, ids: &[String], deltas: &[(String, i64, i64)]) {
-        if !self.undo_stack.drop_group(seq, ids, deltas) { self.hide_undo_mail_toast(seq); }
+        if !self.undo_stack.drop_group(seq, ids, deltas) {
+            self.hide_undo_mail_toast(seq);
+        } else if let Some(Entry::Mail(undo)) = self.undo_stack.get(seq) {
+            let keep = undo.ids();
+            self.refresh_undo_mail_toast(seq, glyph(&undo.action), actions::undo_text(&undo.action, &keep, keep.len()));
+        }
     }
 
     /// Ctrl+Z that no field took (`key`): the mail stack where mail has the keyboard

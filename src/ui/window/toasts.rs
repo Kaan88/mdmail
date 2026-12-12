@@ -67,6 +67,8 @@ pub(super) struct Toasts {
     undo_next: Option<(u64, &'static str)>,
     /// The mail action toasts up: (toast key, undo entry).
     undo_keys: Vec<(u64, u64)>,
+    /// The one visible mail Undo toast keeps its original deadline when its count changes.
+    undo_until: Option<Instant>,
     send_restore: Vec<(u64, String)>,
     send_restore_toast: Option<(u64, u64)>,
     /// The version whose "ready to install" notice was already said (once per version).
@@ -75,7 +77,7 @@ pub(super) struct Toasts {
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None, update_announced: String::new() }
+        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), undo_until: None, send_restore: Vec::new(), send_restore_toast: None, update_announced: String::new() }
     }
 
     /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
@@ -96,6 +98,16 @@ impl Toasts {
 
     /// The status line about to be set is mail action `seq`'s, shown with `glyph` and an Undo link.
     pub(super) fn offer_undo(&mut self, seq: u64, glyph: &'static str) { self.undo_next = Some((seq, glyph)); }
+
+    fn show_mail_undo(&mut self, seq: u64, glyph: &'static str, text: &str, now: Instant) {
+        // Keep only the latest mail Undo toast. Ctrl+Z can still reach the older entries.
+        for (key, _) in std::mem::take(&mut self.undo_keys) { self.stack.hide(key); }
+        let toast = Toast::new(text.to_string()).glyph(glyph).action("Undo").closable(true);
+        let until = now + UNDO_SHOWS;
+        self.status_changed(Some((toast, Some(until))), false);
+        self.undo_until = Some(until);
+        if let Some(key) = self.key { self.undo_keys.push((key, seq)); }
+    }
 
     /// Keep one visible Retry for the oldest pending restore, even if ordinary toasts
     /// bumped it out of the stack. Resolving it brings the next submission's Retry up.
@@ -147,12 +159,7 @@ impl Shell {
             // an Undo toast does not stay when something else is said
             if !undo { self.hide_undo_toast(); }
             if let (Some((seq, glyph)), false) = (mail_undo, self.status.is_empty()) {
-                // one mail Undo toast at a time: the newest (Ctrl+Z still reaches the older ones);
-                // it keeps its own 8 s whatever Notification duration says
-                for (k, _) in std::mem::take(&mut self.toasts.undo_keys) { self.toasts.stack.hide(k); }
-                let toast = Toast::new(self.status.text().to_string()).glyph(glyph).action("Undo").closable(true);
-                self.toasts.status_changed(Some((toast, Some(now + UNDO_SHOWS))), false);
-                if let Some(k) = self.toasts.key { self.toasts.undo_keys.push((k, seq)); }
+                self.toasts.show_mail_undo(seq, glyph, self.status.text(), now);
             } else {
                 // the line was cleared (Escape): its toast goes; said again: the old one keeps its
                 // time, or goes when it had none
@@ -318,7 +325,18 @@ impl Shell {
                     self.status = Status::warning("Switch back to that account to try again.");
                     return cx.request_redraw_all();
                 }
-                self.act_in(cx, r.ids, &r.action, &r.folder, r.confirmed, r.expanded);
+                if r.folder == mail::SEARCH && (r.action == "delete" || r.move_scope.is_some()) {
+                    // Retry the exact hits. Delete gets a fresh confirmation if their roles require one.
+                    if !r.ids.iter().all(|id| mail::has_email(id)) {
+                        self.status = Status::warning("The search results changed. Select the messages and try again.");
+                        return cx.request_redraw_all();
+                    }
+                    use super::reading::MailTargets;
+                    let targets = if r.expanded { MailTargets::Members(r.move_scope) } else { MailTargets::Messages };
+                    self.act_on_targets(cx, r.ids, &r.action, &r.folder, r.confirmed && r.action != "delete", targets);
+                } else {
+                    self.act_in(cx, r.ids, &r.action, &r.folder, r.confirmed, r.expanded);
+                }
             }
             StatusAction::Undo { login, op } => {
                 if login != self.retry_login() {
@@ -361,7 +379,15 @@ impl Shell {
 
     /// A mail action to offer again from a failure, for the account on screen.
     pub(super) fn mail_retry(&self, ids: Vec<String>, action: &str, folder: &str, expanded: bool, confirmed: bool) -> super::status::MailRetry {
-        super::status::MailRetry { ids, action: action.to_string(), expanded, folder: folder.to_string(), confirmed, login: self.retry_login() }
+        super::status::MailRetry { ids, action: action.to_string(), expanded, move_scope: None, folder: folder.to_string(), confirmed, login: self.retry_login() }
+    }
+
+    pub(super) fn retry_mail_plan(&self, ids: Vec<String>, plan: &mail::ApplyPlan, folder: &str) -> super::status::MailRetry {
+        let mut retry = self.mail_retry(ids, &plan.action, folder, plan.expanded, true);
+        if folder == mail::SEARCH && plan.expanded && mail::uses_move_scope(&plan.action) {
+            retry.move_scope = Some(select_retry_scope(&retry.ids, &plan.move_scope, crate::unified::real_id));
+        }
+        retry
     }
 
     /// The close button of toast `key`.
@@ -373,9 +399,26 @@ impl Shell {
     /// The toast of mail action `seq` goes (it was undone, or its write failed); when it was the
     /// status line's own, the line is empty again.
     pub(super) fn hide_undo_mail_toast(&mut self, seq: u64) {
+        if self.toasts.undo_next.is_some_and(|(pending, _)| pending == seq) { self.toasts.undo_next = None; }
         let Some(k) = self.toasts.undo_key(seq) else { return };
         self.toasts.undo_keys.retain(|x| x.0 != k);
         self.close_toast(k);
+    }
+
+    pub(super) fn refresh_undo_mail_toast(&mut self, seq: u64, glyph: &'static str, text: String) {
+        let now = Instant::now();
+        if self.toasts.undo_next.is_some_and(|(pending, _)| pending == seq) {
+            self.toasts.undo_next = None;
+            self.toasts.show_mail_undo(seq, glyph, &text, now);
+        } else {
+            let Some(key) = self.toasts.undo_key(seq) else { return };
+            let Some(until) = self.toasts.undo_until.filter(|until| now < *until) else { return };
+            if !self.toasts.stack.current().any(|(shown, _)| shown == key) { return; }
+            self.toasts.stack.replace(key, Toast::new(text.clone()).glyph(glyph).action("Undo").closable(true), Some(until));
+            if self.toasts.key != Some(key) { return; }
+        }
+        self.toasts.seen.clone_from(&text);
+        self.status = text.into();
     }
 
     /// The mail action toasts up, newest last: (text, undo entry), for the automation channel.
@@ -443,9 +486,24 @@ fn preview_has_latest_undo(stack: &crate::undo::Stack, now: Instant, send_live: 
     }
 }
 
+fn select_retry_scope<'a>(ids: &'a [String], scope: &[(String, String)], real_id: impl Fn(&'a str) -> &'a str) -> Vec<(String, String)> {
+    let ids: std::collections::HashSet<_> = ids.iter().map(|row| real_id(row)).collect();
+    scope.iter().filter(|(id, _)| ids.contains(id.as_str())).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rereview_retry_indexes_message_ids_once() {
+        let ids: Vec<_> = (0..32).map(|i| format!("m{i}")).collect();
+        let scope: Vec<_> = ids.iter().map(|id| (id.clone(), "inbox".to_string())).collect();
+        let count = std::cell::Cell::new(0);
+        let selected = select_retry_scope(&ids, &scope, |id| { count.set(count.get() + 1); id });
+        assert_eq!(selected, scope);
+        assert_eq!(count.get(), ids.len());
+    }
 
     #[test]
     fn the_zone_for_a_new_line_is_a_strip_at_the_foot_of_the_page() {
@@ -477,6 +535,26 @@ mod tests {
         let upper = Rect::new(upper.x, upper.y - 44.0, upper.w, upper.h);
         let both = toast_envelope([bounds, upper]).unwrap();
         assert!(both.y <= upper.y && both.bottom() >= bounds.bottom());
+    }
+
+    #[test]
+    fn search_review_partial_failure_updates_the_visible_undo_count() {
+        let mut shell = Shell::new(true);
+        let rows = vec![(0, json!({"id": "kept"})), (1, json!({"id": "failed"}))];
+        let undo = crate::undo::capture("delete", rows, 1, vec![], None, false, false).unwrap();
+        let seq = shell.record_undo(Some(undo)).unwrap();
+        let toast = Toast::new(shell.status.text().to_string()).glyph(icons::DELETE).action("Undo");
+        let until = Instant::now() + UNDO_SHOWS;
+        let key = shell.toasts.stack.push(toast, Some(until));
+        shell.toasts.undo_until = Some(until);
+        shell.toasts.key = Some(key);
+        shell.toasts.undo_keys.push((key, seq));
+        shell.toasts.undo_next = None;
+        shell.undo_failed_group(seq, &["failed".into()], &[]);
+        let expected = crate::undo::toast_text("delete", 1);
+        assert_eq!(shell.status.text(), expected);
+        assert_eq!(shell.undo_toasts(), vec![(expected, seq)]);
+        assert_eq!(shell.toasts.stack.deadline(), Some(until));
     }
 
     #[test]
@@ -546,7 +624,7 @@ mod tests {
         assert_eq!(texts, ["Could not save", "Saved."]);
     }
 
-fn mail_retry(ids: Vec<String>, action: &str, expanded: bool) -> super::super::status::MailRetry {        super::super::status::MailRetry { ids, action: action.into(), expanded, folder: String::new(), confirmed: true, login: "a@example.test".into() }    }
+fn mail_retry(ids: Vec<String>, action: &str, expanded: bool) -> super::super::status::MailRetry {        super::super::status::MailRetry { ids, action: action.into(), expanded, move_scope: None, folder: String::new(), confirmed: true, login: "a@example.test".into() }    }
     /// Every failure T2 names renders as a warning (a problem with the warning glyph), whatever its words.
     #[test]
     fn each_listed_failure_wears_the_warning_glyph() {

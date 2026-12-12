@@ -262,7 +262,11 @@ impl Shell {
                 let row = self.mlist.rows.get(i)?;
                 let box_rect = self.mlist.row_rect(self.list_body(&f), i)?;
                 let rect = mlist::RowControls::load().rect_of(box_rect, &self.m, row, action)?;
-                over(format!("row:{i}:{action:?}"), action.label(row).into(), rect)
+                let label = if action == mlist::RowAction::Archive && self.searching.is_some() {
+                    self.archive_slot(std::slice::from_ref(&row.id), self.mail_action_folder(), true)
+                        .map_or("Archive", |(_, label)| label)
+                } else { action.label(row) };
+                over(format!("row:{i}:{action:?}"), label.into(), rect)
             }
             Target::Comp(p) => {
                 let r = self.composer.as_ref()?.rect(p)?;
