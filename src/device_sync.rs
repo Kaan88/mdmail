@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) use local::{ACCOUNT, ENABLED, SECTIONS, preference_section};
+pub(crate) use local::{ACCOUNT, ENABLED, SECTIONS, mark_switches, preference_section, upgrade_switches};
 pub(crate) use worker::{
     account_choices, active, change_passphrase, changed, document_missing, flush, forget_login, init, is_selected,
     keys_ready, push, refresh, reupload, status, submit_passphrase,

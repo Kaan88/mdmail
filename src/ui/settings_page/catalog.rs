@@ -514,7 +514,7 @@ mod tests {
         let files = Scopes::new(&file_prefs, false, false);
         assert_eq!(files.row(&row("markAsReadDelay")), Some(Scope::Synced));
         assert_eq!(files.row(&row("calendarLimitHours")), Some(Scope::Device));
-        assert_eq!(files.row(&row("showWeekNumbers")), Some(Scope::Synced));
+        assert_eq!(files.row(&row("showWeekNumbers")), Some(Scope::Device), "a Calendar-page setting");
         assert_eq!(files.row(&row("workday:1")), Some(Scope::Device));
         assert_eq!(files.row(&row("trustedSenders")), Some(Scope::Synced));
         let offer = row("server.ident.offer:i1");
