@@ -19,7 +19,7 @@ steps = [
     "window close",
     "drop-files 335 780 docs/mockups/assets/team-offsite.ics ?? mdmail is closing.",
     "composer fixture-parked-upload fail",
-    "shell ?? Not attached: fixture.mkv (upload failed). Quit again",
+    "shell ?? Not attached: fixture.mkv (upload failed).",
     "composer resume 0",
     "composer state ?? Not attached: fixture.mkv (upload failed)",
     "composer state ?? \"attachments\":[\"team-offsite.ics\",\"mdmail-64.png\",\"team-offsite.ics\"]",

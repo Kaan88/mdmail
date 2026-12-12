@@ -41,10 +41,16 @@ impl Shell {
 
 impl Shell {
     #[cfg(windows)]
-    pub(super) fn start_windows_quit_listener(&self, cx: &Cx<'_, Msg>) {
+    pub(super) fn start_windows_post(&self, cx: &Cx<'_, Msg>) {
         use crate::platform::win;
         win::protect_winit_helper();
-        win::start_quit_listener(hwnd_of(cx.window()), || { post::post(Msg::Quit); });
+        if let Some(wake) = hwnd_of(cx.window()).and_then(win::main_window_waker) {
+            post::attach_window(wake);
+        } else {
+            crate::restore::log("Windows quit: could not subclass the main window");
+            post::attach(cx.proxy());
+        }
+        win::start_quit_listener(|| post::post(Msg::Quit));
     }
 
     /// From `App::start`: the notification handler and the tray.

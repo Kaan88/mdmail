@@ -186,9 +186,10 @@ planned, or delete it:
   `Msg::Quit` through the dead proxy, so nothing quits. The installer can't go on until the
   process is killed. A `WM_CLOSE` to the main window alone followed by the quit signal exits in
   0.5 s; one to the helper window, alone or with the main window, never exits (scratch test
-  `closetest.ps1`). **Fix:** mdmail hides and subclasses the helper window so it ignores `WM_CLOSE`.
-  The installer signal posts directly to the main window and runs the usual quit path even if
-  the winit proxy target is gone.
+  `closetest.ps1`). **Fix:** mdmail subclasses the helper to ignore `WM_CLOSE` and preserves the
+  visible style winit needs during native modal loops. The installer signal and draft-save
+  completions wake the main window directly, even when the proxy target is gone. A failed draft
+  save requires explicit confirmation before mdmail can discard unsaved changes and quit.
 - **Search results act with the open folder's role.** While searching, Delete, Archive's label and
   the shared-account permission check use the open folder's role, not each message's own folder
   (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a
