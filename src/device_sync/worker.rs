@@ -1461,7 +1461,7 @@ mod real_sync_tests {
     use crate::{device_sync::Document, files::CAP};
 
     const SLOTS: [&str; 4] = ["ai-ca-key", "ai-cb-key", "ai-cc-key", "ai-cd-key"];
-    const SECTIONS_OFF: [&str; 7] = ["preferences", "mail", "calendar", "history", "search", "compose", "mcp"];
+    const SECTIONS_OFF: [&str; 6] = ["preferences", "mail", "calendar", "history", "search", "compose"];
 
     #[derive(Default)]
     struct Cloud {
@@ -1748,6 +1748,47 @@ mod real_sync_tests {
             assert_eq!(prefs[key], here, "{section}: {key} stays as this device has it");
             assert_eq!(prefs["density"], "regular", "{section}: a Preferences setting still syncs");
         }
+    }
+
+    #[test]
+    fn sync_ignores_legacy_mcp_blocks_without_touching_the_profile_file_or_reuploading() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        Settings::put("deviceSync.only.preferences", None);
+        Settings::put("deviceSync.only.assistant", Some(json!(true)));
+        Settings::put("deviceSync.only.keys", Some(json!(true)));
+        let path = crate::config_dir().join("mcp.json");
+        let block = "mcp/mcp.json";
+        let record = |value| super::super::Record {
+            stamp: Stamp(1, "old-device".into()),
+            value: Some(value),
+        };
+        let legacy_items = Items::from([("example".into(), record(json!({"enabled": true})))]);
+        let mut document = Document::default();
+        document.items.insert(block.into(), legacy_items.clone());
+        document.items.insert(
+            "preferences/density".into(),
+            Items::from([(String::new(), record(json!("compact")))]),
+        );
+        assert!(!Document::decode(&document.encode().unwrap()).unwrap().items.contains_key(block));
+        world.set_document(&document);
+        assert!(!path.exists());
+        assert_eq!(sync(&world.client, None, false).unwrap().0.note, "Synced with your Files.");
+        assert_eq!(Settings::load().prefs["density"], "compact");
+        assert!(!path.exists());
+        let published = world.cloud.lock().unwrap().text.clone().unwrap();
+        assert!(serde_json::from_str::<Value>(&published).unwrap()["items"].get(block).is_none());
+
+        let original = r#"{"mcpServers":{"example":{"enabled":false}}}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut document = world.document();
+        document.items.insert(block.into(), legacy_items);
+        world.set_document(&document);
+        let state = world.cloud.lock().unwrap().state;
+        sync(&world.client, None, false).unwrap();
+        sync(&world.client, None, false).unwrap();
+        assert_eq!(world.cloud.lock().unwrap().state, state);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[test]

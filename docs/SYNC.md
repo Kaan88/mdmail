@@ -16,12 +16,7 @@ An upgrade keeps the existing Inbox settings sync until the first successful Fil
 | Assistant providers and preferences | Providers, endpoints, models, prompts, and assistant behavior. |
 | Assistant chat and memory | Per-account notes and saved chat transcripts. Chats finished while sync is enabled appear under **Assistant → Chat history**. The archive contains user-visible text without tool state, approvals or live Claude sessions. |
 | Search and compose | Per-account recent searches and learned compose-style statistics. |
-| MCP server list | Profile `mcp.json` entries under `mcpServers` with type, enabled state, description and an HTTP(S) URL without embedded credentials, query or fragment. Commands, arguments, environment and headers are local. The temporary Claude bridge configuration is separate. |
 | AI API keys | OpenAI-compatible and Anthropic key entries and each key’s bound provider origin, encrypted as described below. |
-
-Use **Sync now** after editing the profile’s `mcp.json` outside mdmail.
-
-An MCP URL with local credentials stays on its device. If a synced URL changes scheme, host or port, mdmail clears the previous endpoint’s local headers.
 
 Start at login, OS handler registrations, window and pane geometry, local CLI paths, command approvals, caches, recent Files activity, recovery drafts, account credentials and administrative keys are device-local. The profile’s login IDs are local as well. Per-account data uses a hash of the canonical server and authenticated principal to find the matching login on another install. Accounts present on only one device can keep their data in the shared document until a matching login is available on another device.
 
