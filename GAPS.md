@@ -141,11 +141,8 @@ planned, or delete it:
   while the composer closes and the undo toast animates; the review fixes added a page-hold wake
   (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
   (`procdump -ma <pid>`) to see the UI thread.
-- **AI panel toggle needs two clicks after another page (owner, 2026-12-11, after 0.12.0).** The
-  panel staying open across pages (#32) is wanted, but coming back to Mail from another page, the
-  rail button that opens and closes the assistant drawer takes two clicks to close it: the
-  button's state and the panel's disagree after the return (`ai.open` vs the kept panel,
-  `assistant_panel.rs`, `Shell::after`).
+- Done in 0.13.0: **AI panel toggle needs two clicks after another page.** The rail and reader
+  drawer buttons use the panel's open state, so the first click closes it after returning to Mail.
 - **Spam score: copy Bulwark 1:1 (owner, 2026-12-11, after 0.12.0).** mdmail shows the chip
   ("Clean · -3.40") in the header next to "to me" on every message; the owner doesn't want it
   there all the time. Bulwark shows no chip in the collapsed header. Its Show details is a two-
@@ -209,9 +206,9 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 - **Reply spacing (#31):** the draft round-trip test now ignores every empty paragraph, not only
   the added one; the plain-text composer loses its "Write your message" placeholder on a reply; a
   reply sent without typing starts with two blank lines; a reply reopened from Drafts loses the gap.
-- **AI chat across pages (#32):** after a sync reset hides the assistant, focus can stay on the
-  closed panel; one test only checks anything when no assistant is set up; the "Return to Mail"
-  refusal text reads oddly when already in Mail.
+- Done in 0.13.0: **AI chat across pages (#32).** A settings sync that closes the assistant
+  releases its focus, the unconfigured reset test uses explicit settings, and the draft refusal
+  explains what to do when a composer is already open in Mail.
 - **Reader header (#33):** the draw-side `to_w` in `draw_sender_header` lacks `.max(1.0)`; the
   sender shows a hand cursor while the message loads but a click does nothing; in a conversation
   the expanded To/Cc text runs to the card border (ignores the 15 px inner pad).

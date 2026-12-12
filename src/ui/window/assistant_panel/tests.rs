@@ -1073,9 +1073,9 @@ fn same_raw_id_cannot_use_the_loaded_identity_of_another_login_or_account() {
 
 #[test]
 fn pane_shortcut_refocuses_before_it_closes() {
-    assert_eq!(panel_shortcut(false, false), Shortcut::Open);
-    assert_eq!(panel_shortcut(true, false), Shortcut::Focus);
-    assert_eq!(panel_shortcut(true, true), Shortcut::Close);
+    assert_eq!(panel_shortcut(false, false), PanelAction::Open);
+    assert_eq!(panel_shortcut(true, false), PanelAction::Focus);
+    assert_eq!(panel_shortcut(true, true), PanelAction::Close);
 }
 
 #[test]
@@ -1136,6 +1136,23 @@ fn a_page_change_keeps_the_panel_with_its_chat_run_and_draft() {
 }
 
 #[test]
+fn the_first_drawer_click_closes_the_panel_after_returning_to_mail() {
+    let mut shell = Shell::new(true);
+    shell.session = Session::Demo { account: 0 };
+    let room = layout::ASSISTANT_MIN + 40.0;
+    assert_eq!(shell.ai_drawer_action(room), PanelAction::Open);
+    shell.ai.open = true;
+
+    shell.open_calendar();
+    assert_eq!(shell.ai_drawer_action(room), PanelAction::Open);
+    shell.switch_view(RailItem::Mail);
+
+    assert!(!shell.ai_has_keyboard());
+    assert!(!shell.ai.view.is_presented());
+    assert_eq!(shell.ai_drawer_action(room), PanelAction::Close);
+}
+
+#[test]
 fn the_draft_tool_is_refused_while_another_page_covers_the_panel() {
     let mut shell = Shell::new(true);
     shell.session = Session::Demo { account: 0 };
@@ -1146,20 +1163,43 @@ fn the_draft_tool_is_refused_while_another_page_covers_the_panel() {
     assert_eq!(shell.ai_compose_refusal(), Some("Return to Mail to open the draft."));
     shell.view = RailItem::Mail;
     assert_eq!(shell.ai_compose_refusal(), None);
+    shell.composer = Some(crate::ui::composer::Composer::new("New message", "", &Default::default()));
+    assert_eq!(shell.ai_compose_refusal(), Some("Close the current draft before opening another draft."));
+}
+
+#[test]
+fn a_signed_out_composer_refusal_is_reported_as_a_definite_failure() {
+    use tools::fake;
+    struct RefuseComposer(&'static str);
+    impl tools::Host for RefuseComposer {
+        fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { true }
+        fn compose(&self, _: &Value) -> Result<(), String> { Err(self.0.into()) }
+    }
+
+    let mut shell = Shell::new(true);
+    shell.ov.adding = true;
+    assert!(shell.signed_out());
+    let refusal = shell.ai_compose_refusal().unwrap();
+    let original = fake::email("source", "inbox", "a@example.test", "b@example.test", "Original",
+        "2026-11-30T09:05:00Z", "Original body", &[]);
+    let store = fake::store().email("a", original);
+    let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Ask, ..Default::default() },
+        Arc::new(RefuseComposer(refusal)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let call = ai::ToolCall { id: "refused".into(), name: "open_compose".into(),
+        args: json!({"replyTo": fake::message("source"), "body": "Response"}), invalid: false };
+    assert_eq!(tools::run_tool(&call, &ctx), Err("Sign in to open the draft.".into()));
 }
 
 #[test]
 fn an_unconfigured_assistant_is_closed_for_good_by_a_settings_refresh() {
     let mut shell = Shell::new(true);
     shell.session = Session::Demo { account: 0 };
-    shell.demo = false;
+    shell.assistant_configured = false;
     shell.ai.open = true;
     shell.ai.event(AnswerEvent::Text("old chat".into()));
-    shell.refresh_assistant_rail();
-    if !shell.assistant_configured {
-        assert!(!shell.ai.open);
-        assert!(shell.ai.log.rows.is_empty());
-    }
+    assert!(shell.ai_apply_refreshed_settings(config::Settings::default()));
+    assert!(!shell.ai.open);
+    assert!(shell.ai.log.rows.is_empty());
 }
 
 #[test]

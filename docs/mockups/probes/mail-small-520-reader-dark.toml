@@ -25,6 +25,7 @@ steps = [
   "resize 520 520", "sleep 0.5", "key Enter", "shell ?? \"reading\":true",
   "assistant state ?? \"open\":false", "assistant state ?? \"approval\":true",
   "click 496 63", "assistant state ?? \"approval\":true", "assistant state ?? \"close_confirmation\":false",
+  "shell ?? Widen the window to show the assistant.",
   "click 26 364", "assistant state ?? \"requested\":true", "assistant state ?? \"open\":false",
   "assistant state ?? \"controls_active\":true", "assistant state ?? \"approval\":true",
   "assistant state ?? \"close_confirmation\":false", "shell ?? Widen the window to show the assistant.",
