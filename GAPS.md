@@ -263,18 +263,10 @@ released 0.14.0 as is and chose to fix these later. Fix first:
   password + authenticator code or browser SSO saves a new oauth row; the old row and its
   login-scoped state stay, so the account is listed twice. #44 made this switch an ordinary path.
   Rebind the selected login id after checking server and principal match.
-- **`settings rows` diagnostic prints secrets (Low).** Only `password` rows are masked
-  (`src/ui/window/settings_view.rs:1907-1916`). The new app password or API key (`textarea`,
-  `src/security.rs:540`), the two-step secret and otpauth link (`details`, `:598-601`) and the typed
-  code (`:603`) print in clear. Only with `MDMAIL_AUTOMATION=1` on an `auto-<port>` profile. Mask by
-  key, and extend `settings_rows_diagnostic_masks_every_password_row`.
 - **Changelog 0.14.0 wording.** It doesn't mention the Filters recent-mail preview, the AI approval
   listing position and affected filters, or Password & sign-in's "How you sign in" and "Sign in
   again…". Full permissions depend on the Stalwart client allowing
   `urn:stalwart:oauth:scope:full`. "MCP server list is gone" means from device sync.
-- **Search can't find the own sign-in client (Low).** "Client ID", "Client secret" and "Your own
-  sign-in client" have no catalog entry; "sign in again" maps to Masked addresses
-  (`src/ui/settings_page/catalog.rs`, `src/security.rs:561-585`).
 - **All mail values arriving by sync don't refresh (Medium).** Only the local click handler refreshes
   the sidebar and the open All mail view (`src/ui/window/all_mail_settings.rs:5-10`); the Files apply
   arm and the Inbox callback don't (`src/ui/window.rs:5224-5241`).
@@ -302,16 +294,13 @@ Rare or pre-existing, recorded only:
   with a stale secret after a same-id secret change.
 - **Provider error text in sign-in errors.** Browser callback and token errors include the
   provider's `error_description` verbatim (`src/oauth.rs:336-338, 590-596`).
-- **Typed Client ID lost on reload.** Each Password & sign-in load re-reads the own client and
-  overwrites a half-typed id; no unsaved warning (`src/security.rs:719-745`,
-  `src/ui/window/settings_view.rs:594-596`).
 - **Hand-written Sieve blocks move on a structured save** (pre-existing): external blocks are
   rendered after managed rules (`src/sieve.rs:119-149, 781-789`).
 - **"Not run on this message" on older AI report formats.** Absence of a parsed verdict is shown as
   not run, though an older trusted format may carry evidence (`src/ui/window/reading.rs:43-47`,
   `src/ui/reader_pane.rs:179-185`).
-- **Weak or missing tests.** The diagnostic test supplies only password rows. The trustbook wiring
-  test is source-text only. The drag test runs in demo mode. The structured OAuth test calls helpers
+- **Weak or missing tests.** The trustbook wiring test is source-text only. The drag test runs in
+  demo mode. The structured OAuth test calls helpers
   directly. #52's landing test asserts a synthesised heading. No test yet for:
   - 0.13.0 `desktop.*`/DND/calendar-view/protocol records being preserved;
   - the MCP re-add by a 0.13.0 peer;

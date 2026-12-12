@@ -155,6 +155,7 @@ pub struct Cache {
     /// The domain picked for the next new address ("" the server's default), the domains the
     /// account has addresses on, and whether the session is a browser sign-in (a new one can cure a missing capability).
     pub masked_domain: String,
+    pub masked_create_open: bool,
     pub masked_domains: Vec<String>,
     pub masked_oauth: bool, // browser sign-in that signing in again can cure
     pub masked_notice: String,
@@ -223,6 +224,7 @@ fn reset_masked(k: &mut Cache) {
     (k.masked_no_create, k.masked_no_update, k.masked_no_delete, k.masked_needs_refresh) = (false, false, false, false);
     k.masked_open.clear(); k.masked_desc.clear(); k.masked_new_desc.clear(); k.masked_new_site.clear(); k.masked_notice.clear();
     k.masked_domain.clear(); k.masked_domains.clear(); k.masked_oauth = false;
+    k.masked_create_open = false;
 }
 
 /// Make `c`'s account the one the page holds; another account's identities, form and masked
@@ -314,7 +316,7 @@ pub(crate) fn security_missing_rows(oauth: bool) -> Vec<SettingRow> {
 
 fn masked_rows(k: &Cache) -> Vec<SettingRow> {
     use crate::masked::PAGE_SIZE;
-    let mut out = vec![row("section", "", "Masked addresses", "Receive mail without sharing your main address. Disabling an address rejects new mail to it. These addresses cannot be used to send mail.", "", false)];
+    let mut out = vec![row("section", "", "Masked addresses", "Hide your main address. Turning one off rejects new mail. Receive only.", "", false)];
     match k.masked_state {
         0 => out.push(row("value", "", "Loading masked addresses…", "", "", false)),
         2 | 3 => {
@@ -325,6 +327,9 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
         4 => out.push(row("value", "", "Could not load", "Could not load the complete address list. Refresh to try again.", "", false)),
         _ => {
             let n = k.masked.len();
+            if !k.masked_no_create && !k.masked_create_open {
+                out.push(row("button", "server.masked.new", "", "", "New masked address", false));
+            }
             out.push(row("value", "", &if n == 1 { "1 address".to_string() } else { format!("{n} addresses") }, "", "", false));
             if n == 0 { out.push(row("value", "", "No masked addresses yet.", "", "", false)); }
             let pages = n.div_ceil(PAGE_SIZE).max(1);
@@ -333,8 +338,9 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
                 let desc = format!("{} · {} · {}", m.description.as_deref().filter(|d| !d.is_empty()).unwrap_or("No description"),
                     m.for_domain.as_deref().filter(|d| !d.is_empty()).unwrap_or("Not specified"), if m.enabled { "Enabled" } else { "Disabled" });
                 let open = k.masked_open == m.id;
-                out.push(row("button", &format!("server.masked.open:{}", m.id), &m.email, &desc, if open { "Close" } else { "Edit" }, false));
-                out.push(row("button", &format!("server.masked.copy:{}", m.id), "", "", "Copy", false));
+                let mut item = row("button", &format!("server.masked.open:{}", m.id), &m.email, &desc, if open { "Close" } else { "Edit" }, m.enabled);
+                item.options.extend([m.for_domain.clone().unwrap_or_default(), m.description.clone().unwrap_or_default()]);
+                out.push(item);
                 if open {
                     if k.masked_no_update {
                         out.push(row("value", "", "Description", m.description.as_deref().unwrap_or(""), "", false));
@@ -358,10 +364,10 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
             }
             if k.masked_no_update { out.push(row("value", "", "Editing not allowed", "The server did not allow editing masked addresses with this session. You can still copy addresses.", "", false)); }
             if k.masked_no_delete { out.push(row("value", "", "Deleting not allowed", "Your current session is not allowed to delete masked addresses. Other permitted actions remain available.", "", false)); }
-            out.push(row("section", "", "Create masked address", "", "", false));
             if k.masked_no_create {
                 out.push(row("value", "", "Creating not allowed", "The server did not allow creating a masked address with this session.", "", false));
-            } else {
+            } else if k.masked_create_open {
+                out.push(row("section", "", "Create masked address", "", "", false));
                 out.push(row("text", "server.masked.newsite", "Website (optional)", "The site you will give the address to.", &k.masked_new_site, false));
                 out.push(row("text", "server.masked.newdesc", "Description (optional)", "", &k.masked_new_desc, false));
                 // one domain leaves nothing to choose; the server picks it
@@ -373,6 +379,7 @@ fn masked_rows(k: &Cache) -> Vec<SettingRow> {
                 let confirm = k.confirm_delete == "masked:create";
                 out.push(row("button", "server.masked.create", "", if confirm { "Mail sent to this new address will be delivered to your account." } else { "" },
                     if confirm { "Confirm masked address creation" } else { "Create masked address" }, false));
+                out.push(row("button", "server.masked.cancel", "", "", "Cancel", false));
             }
         }
     }
@@ -410,7 +417,7 @@ fn masked_job(cache: &Shared, kind: &'static str, op: impl FnOnce(&Client) -> Re
         match r {
             Ok(()) => {
                 g.masked_notice = if kind == "destroy" { "Address permanently deleted.".into() } else { "Change saved.".into() };
-                if kind == "create" { g.masked_new_desc.clear(); g.masked_new_site.clear(); }
+                if kind == "create" { g.masked_new_desc.clear(); g.masked_new_site.clear(); g.masked_create_open = false; }
                 if kind == "destroy" { g.masked_open.clear(); }
             }
             Err(e) => {
@@ -1110,7 +1117,9 @@ pub fn offline_note(part: &str) -> Option<SettingRow> {
 pub fn offline_rows(part: &str) -> Option<Vec<SettingRow>> {
     let mut out = vec![offline_note(part)?];
     if part == "security" {
+        out.push(row("section", "", "Sign-in", "Sign in to see how mdmail connects to your account.", "", false));
         out.push(row("section", "", "Two-step sign-in", "Sign in to manage verification codes for your account.", "", false));
+        out.push(row("section", "", "Your own sign-in client", "Sign in to set a Client ID and optional Client secret for your account.", "", false));
         out.push(row("section", "", "App passwords", "Sign in to create or remove passwords for other mail apps.", "", false));
         out.push(row("section", "", "API keys", "Keys for scripts and integrations that talk to the server directly.", "", false));
         out.push(row("value", "", "API keys", "They are created on your mail server. Sign in to an account to create and delete them.", "Needs a server", false));
@@ -1622,6 +1631,17 @@ fn identity_button(key: &str, cache: &Shared) -> Option<Option<Job>> {
         })));
     }
     // ---- masked addresses ----
+    if matches!(key, "server.masked.new" | "server.masked.cancel") {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if k.masked_state == 1 && !k.masked_busy && !k.masked_no_create {
+            k.masked_create_open = key == "server.masked.new";
+            if !k.masked_create_open {
+                k.masked_new_desc.clear(); k.masked_new_site.clear();
+                if k.confirm_delete == "masked:create" { k.confirm_delete.clear(); }
+            }
+        }
+        return Some(None);
+    }
     if let Some(id) = key.strip_prefix("server.masked.open:") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if k.masked_open == id { k.masked_open.clear(); } else {
@@ -1780,6 +1800,7 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
     if let Some(job) = identity_button(key, cache) { return job; }
     if let Some(what) = key.strip_prefix("server.sec.") {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::security::disclosure(&mut k.sec, what) { return None; }
         let job = crate::security::button(&mut k.sec, what);
         return if k.sec.confirm.is_empty() { job } else { None };
     }
@@ -2005,6 +2026,9 @@ pub struct UnsavedForm { pub page: &'static str, pub save: &'static str, pub lab
 pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = vec![];
+    if k.sec.own_client_dirty() {
+        out.push(UnsavedForm { page: crate::settings::page::SECURITY, save: "server.sec.client.save", label: "Your own sign-in client" });
+    }
     if vac_current(&k) && vacation_draft_dirty(&k) {
         // the reply switched while the message was typed: its Save confirms both, as on the page
         let save = if vac_switch_pending(&k) { "server.vacation.saveAndSwitch" } else { "server.vacation.saveMessage" };
@@ -2035,6 +2059,7 @@ pub fn unsaved(cache: &Shared) -> bool { !unsaved_forms(cache).is_empty() }
 /// saved is left to its answer.
 pub fn discard_unsaved(cache: &Shared) {
     let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    k.sec.discard_own_client();
     (k.vac_message, k.vac_message_switch) = (None, None);
     if k.rule_editor.as_ref().is_some_and(|e| e.dirty()) { k.rule_editor = None; }
     // a reply change not written: the page reads what the server has again
@@ -2596,6 +2621,7 @@ mod tests {
         let prefs = crate::settings::Settings::with_prefs(Default::default());
         let c = Shared::default();
         { let mut k = c.lock().unwrap(); (k.sec.checked, k.masked_state, k.masked_shown) = (true, 1, true); k.masked_domains = vec!["a.example".into()]; }
+        button("server.masked.new", &c);
         assert!(!rows("security", &c, &prefs).unwrap().iter().any(|x| x.key.as_str() == "server.masked.newdomain"), "one domain leaves nothing to choose");
         c.lock().unwrap().masked_domains = vec!["a.example".into(), "b.example".into()];
         let pick = |c: &Shared| rows("security", c, &prefs).unwrap().into_iter().find(|x| x.key.as_str() == "server.masked.newdomain").unwrap();
@@ -2606,7 +2632,6 @@ mod tests {
         assert_eq!(pick(&c).index, 2);
         edit("server.masked.newdomain", &serde_json::json!(0), &c);
         assert_eq!(c.lock().unwrap().masked_domain, "");
-        let _ = button;
     }
 
     #[test]
@@ -2706,6 +2731,8 @@ mod tests {
     #[test]
     fn masked_settings_create_confirms_the_current_form() {
         let cache: Shared = Arc::new(Mutex::new(Cache { masked_state: 1, masked_shown: true, ..Cache::default() }));
+        assert!(keys(&masked_rows(&cache.lock().unwrap())).iter().any(|row| row.ends_with("New masked address")));
+        assert!(button("server.masked.new", &cache).is_none());
         assert!(button("server.masked.create", &cache).is_some());
         assert!(!cache.lock().unwrap().masked_busy);
         assert!(keys(&masked_rows(&cache.lock().unwrap())).iter().any(|row| row.ends_with("Confirm masked address creation")));
@@ -3017,7 +3044,7 @@ mod tests {
         let c = masked_page(0);
         let r = rows("security", &c, &crate::settings::Settings::with_prefs(Default::default())).unwrap();
         assert!(r.iter().any(|x| x.label.as_str() == "No masked addresses yet."));
-        assert!(keys(&r).contains(&"server.masked.create=Create masked address".to_string()));
+        assert!(keys(&r).contains(&"server.masked.new=New masked address".to_string()));
         // a delete that could not be confirmed is not offered again before a fresh read
         let c = masked_page(1);
         { let mut k = c.lock().unwrap_or_else(|e| e.into_inner()); k.masked_needs_refresh = true; k.masked_open = "m0".into(); }

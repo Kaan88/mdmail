@@ -16,7 +16,9 @@ pub struct SettingRow {
 }
 
 pub(crate) fn secret_setting(key: &str) -> bool {
-    matches!(key, "ai.key" | "ai.openaiKey" | "ai.anthropicKey" | "admin.key") || (key.starts_with("ai.c.") && key.ends_with(".key"))
+    matches!(key, "ai.key" | "ai.openaiKey" | "ai.anthropicKey" | "admin.key" | "server.sec.shown" | "server.sec.pw.otp" | "server.sec.totp.code"
+        | crate::security::QR_KEY | crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY)
+        || (key.starts_with("ai.c.") && key.ends_with(".key"))
 }
 
 impl std::fmt::Debug for SettingRow {

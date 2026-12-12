@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 mod ai_split;
 mod catalog;
 mod filters;
+mod security;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
 pub mod commit;
@@ -80,6 +81,7 @@ fn action_help(r: &SettingRow) -> String {
         // the two-step setup's secret and link: the text itself, under the label
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             lines_preview(&r.text, &r.desc),
+        "details" if r.key == "server.sec.shown" => r.desc.clone(),
         "button" | "meter" | "identity" => r.desc.clone(),
         _ => String::new(),
     }
@@ -298,6 +300,7 @@ fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai
 pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
+        "section" if security::has_heading_action(r) => Row::header(" "),
         "section" | "empty" | "filter-space" => Row::header(r.label.clone()),
         "filter-code" => return None,
         "toggle" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
@@ -314,6 +317,9 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
                 (_, Some("model")) => "Model name",
                 (_, Some("claudeModel")) => crate::assistant::config::DEFAULT_CLAUDE_MODEL,
                 (_, Some("path")) => "Found automatically",
+                ("server.sec.client.id", _) => "Client ID",
+                ("server.sec.app.expires" | "server.sec.key.expires", _) => "YYYY-MM-DD",
+                ("server.sec.app.ips" | "server.sec.key.ips", _) => "10.0.0.5, 192.168.1.0/24",
                 ("ai.translateTo", _) => "English",
                 (OTHER_ADDRESS_INPUT, _) => "you@example.com",
                 _ => "",
@@ -326,7 +332,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "textarea" => Row::action(id, r.label.clone(), "Edit\u{2026}").help(lines_preview(&r.text, &r.desc)),
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             Row::action(id, r.label.clone(), "Show").help(lines_preview(&r.text, &r.desc)),
-        "details" => Row::action(id, r.label.clone(), if r.key == crate::security::QR_KEY { "Show" } else { "View details" }),
+        "details" => Row::action(id, r.label.clone(), if matches!(r.key.as_str(), crate::security::QR_KEY | "server.sec.shown") { "Show" } else { "View details" }),
         // a filter rule: on or off (its other parts are edited in the rule editor)
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         // an address: an action row with a help line, drawn by the form with its Edit button, its
@@ -375,7 +381,7 @@ fn lines_preview(text: &str, desc: &str) -> String {
 pub fn subtitle(id: &str) -> &'static str {
     match id {
         settings::page::ACCOUNT => "Your sign-ins, the addresses you send from, and mail across accounts.",
-        settings::page::SECURITY => "Passwords, sign-in and access to your mail account.",
+        settings::page::SECURITY => "How you sign in, and the passwords and keys other apps use.",
         settings::page::NOTIFICATIONS => "New mail, reminders and the sound they make.",
         settings::page::GENERAL => "Dates and times.",
         settings::page::DESKTOP => "Starting and closing, and opening mail and calendar links in mdmail.",
@@ -516,7 +522,7 @@ const OTHER_ADDRESS_REMOVE: &str = "other-address.remove:";
 
 /// The page's hand-hit buttons: they act on release over the one the press was on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetHit { Nav(usize), Back, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel }
+enum SetHit { Nav(usize), Back, AiSave, AiSplit(ai_split::Hit), LinesSave, LinesCancel, SecurityAdvanced }
 
 /// The settings view's state.
 pub struct Page {
@@ -528,6 +534,10 @@ pub struct Page {
     pub rows: Vec<SettingRow>,
     disabled: std::collections::HashSet<String>,
     reveal_match: bool,
+    security_focus: Option<&'static str>,
+    security_advanced: bool,
+    security_advanced_rect: Rect,
+    security_width: f32,
     match_flash: Option<usize>,
     scope: String,
     /// The keystore may be read and written (a live session outside the automation).
@@ -627,7 +637,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, security_advanced: true, security_advanced_rect: Rect::default(), security_width: security::COLUMN_W, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -802,7 +812,9 @@ impl Page {
             rows
         } else {
             let sections: Vec<_> = catalog::sections(&id, &self.query).collect();
-            let mut filtered = matching_rows(rows, &self.query, &sections);
+            let mut filtered = if id == settings::page::SECURITY {
+                security::search_rows(rows, &self.query, &sections)
+            } else { matching_rows(rows, &self.query, &sections) };
             if filtered.is_empty() && !self.shown.is_empty() {
                 let (heading, desc) = if self.server_loading {
                     ("Loading settings…", "Reading this page from your mail server.")
@@ -815,7 +827,7 @@ impl Page {
             filtered
         };
         for row in &mut rows {
-            if let Some(scope) = mixed.then(|| scopes.row(row)).flatten() {
+            if let Some(scope) = (mixed && id != settings::page::SECURITY).then(|| scopes.row(row)).flatten() {
                 let label = scope.label();
                 row.desc = if row.desc.is_empty() { format!("{label}.") }
                     else if row.desc.starts_with(ai::KEY_REENTRY) { format!("{} {label}.", row.desc) }
@@ -859,6 +871,10 @@ impl Page {
                 }
                 rows = results;
             }
+        }
+        if id == settings::page::SECURITY {
+            if !self.security_advanced && self.query.is_empty() { security::hide_advanced(&mut rows); }
+            security::prepare_rows(&mut rows);
         }
         self.title = if self.accounts_only { "Manage accounts".into() } else { s.title(&id) };
         self.set_form_rows(rows);
@@ -1052,19 +1068,20 @@ impl Page {
 
     fn set_form_rows(&mut self, mut rows: Vec<SettingRow>) {
         let tab = self.tab_id().to_string();
-        let editor = tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
-        if editor {
+        let stable_fields = tab == settings::page::SECURITY || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
+        if stable_fields {
             // A preview can arrive while another field still has local typing. When the
             // toolkit receives the same text under the same id it retains the field and caret.
             if let Some(pending) = self.pending.as_ref().filter(|p| p.tab == tab) {
-                if let Some(row) = rows.iter_mut().find(|row| row.key == pending.key && row.kind == "text") {
+                if let Some(row) = rows.iter_mut().find(|row| row.key == pending.key && matches!(row.kind.as_str(), "text" | "password")) {
                     row.text.clone_from(&pending.text);
                 }
             }
             // Transient messages, previews and warnings may insert or remove rows above a
             // focused field. Keep its id tied to its key for the life of the editor.
             let mut next = self.editor_ids.values().max().map_or(EDITOR_ID, |id| id + 1);
-            for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section") {
+            for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section" &&
+                (tab != settings::page::SECURITY || r.key.starts_with("server."))) {
                 self.editor_ids.entry(row.key.clone()).or_insert_with(|| {
                     let id = next;
                     next += 1;
@@ -1102,7 +1119,7 @@ impl Page {
             } else {
                 Form::new("", controls)
             };
-            self.form = form.inline(COLUMN_W).style(form_style(None));
+            self.form = form.inline(if tab == settings::page::SECURITY { self.security_width } else { COLUMN_W }).style(form_style(None));
             self.form.set_high_contrast(self.hc);
             self.form.set_undo(true);
         } else {
@@ -1348,7 +1365,7 @@ impl Page {
                 }
                 self.form.set_status(id, self.row_status(row));
             }
-            if row.kind == "section" && !row.desc.is_empty() {
+            if row.kind == "section" && !row.desc.is_empty() && !security::has_heading_action(row) {
                 let (h, d) = (row.label.clone(), row.desc.clone());
                 self.form.describe_group(&h, d);
             }
@@ -1367,6 +1384,14 @@ impl Page {
                     c = c.button(row.text.clone());
                     if has(crate::server_settings::IDENT_PRIMARY) { c = c.pill("Primary"); }
                     if has(crate::server_settings::IDENT_MORE) { c = c.more_items_full(identity_items(&row.options)); }
+                }
+                if self.tab_id() == settings::page::SECURITY {
+                    if let Some(controls) = security::controls(row) { c = controls; }
+                    if security::empty_credential(self.pending.as_ref().map(|t| (t.key.as_str(), t.text.as_str())), &self.rows, &row.key) {
+                        self.form.set_disabled(control.as_ref().and_then(Row::id).unwrap(), Some("Enter a name to create it.".into()));
+                    } else if security::is_create(&row.key) {
+                        self.form.set_disabled(control.as_ref().and_then(Row::id).unwrap(), None);
+                    }
                 }
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
@@ -1475,6 +1500,7 @@ impl Page {
     fn form_row_index(&self, id: u32) -> Option<usize> {
         if id == AI_MODEL { (self.tab_id() == settings::page::AI).then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
         else if id & EDITOR_ID != 0 {
+            let id = id & !(NOTE_ID | VALUE_ID | CHILD_ID);
             self.rows.iter().position(|r| self.editor_ids.get(&r.key) == Some(&id))
         }
         else { let index = (id & !CHILD_ID) as usize; self.rows.get(index).map(|_| index) }
@@ -1768,6 +1794,7 @@ impl Page {
                     return Act::Redraw;
                 }
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
+                self.update_security_create();
                 Act::Redraw
             }
             Outcome::Changed { id, value } => { self.flush_deferred(); self.apply(id, value) }
@@ -1799,7 +1826,9 @@ impl Page {
                             original: r.text.clone(), editable: r.kind != "details", login: self.login.clone(), ready: false });
                         Act::Redraw
                     }
-                    "button" | "memory-note" => Act::Button(r.key.clone()),
+                    "button" | "memory-note" => Act::Button(if matches!(press, Some(ControlPress { slot: Slot::Pill, .. })) {
+                        security::secondary_action(&r.key).unwrap_or_else(|| r.key.clone())
+                    } else { r.key.clone() }),
                     // An address's Edit button or chosen overflow action.
                     "identity" => match press {
                         Some(ControlPress { slot: Slot::Button, .. }) => Act::Button(r.key.clone()),
@@ -1810,6 +1839,19 @@ impl Page {
                 }
             }
             Outcome::Closed => { self.flush_deferred(); self.drop_refused(); Act::Close }
+        }
+    }
+
+    fn update_security_create(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let key = match pending.key.as_str() {
+            "server.sec.app.desc" => "server.sec.app.create",
+            "server.sec.key.desc" => "server.sec.key.create",
+            _ => return,
+        };
+        if let Some(i) = self.rows.iter().position(|row| row.key == key) {
+            let why = pending.text.trim().is_empty().then(|| "Enter a name to create it.".into());
+            self.form.set_disabled(self.control_id(i), why);
         }
     }
 
@@ -1845,7 +1887,7 @@ impl Page {
     /// Opens the editor of row `i` when it is a multi-line row (the automation's `lines N`).
     pub fn open_lines(&mut self, i: usize) -> Act {
         match self.rows.get(i) {
-            Some(r) if matches!(r.kind.as_str(), "textarea" | "filter-code") => self.outcome(Outcome::Action(i as u32)),
+            Some(r) if matches!(r.kind.as_str(), "textarea" | "filter-code") || r.key == "server.sec.shown" => self.outcome(Outcome::Action(self.control_id(i))),
             _ => Act::None,
         }
     }
@@ -1886,7 +1928,7 @@ impl Page {
             crate::trustbook::set_pending(&t);
             return Act::Button(crate::trustbook::SAVE_KEY.into());
         }
-        let a = self.apply(i as u32, FormValue::Text(t));
+        let a = self.apply(self.control_id(i), FormValue::Text(t));
         if matches!(a, Act::Say(_)) {
             // refused (the server data is not read yet, a wrong value): the editor stays
             self.stash_lines();
@@ -1920,6 +1962,9 @@ impl Page {
         if let Some(l) = self.lines.as_ref() {
             return if l.save.contains(x, y) { Some(SetHit::LinesSave) } else if l.cancel.contains(x, y) { Some(SetHit::LinesCancel) } else { None };
         }
+        if self.tab_id() == settings::page::SECURITY && self.query.is_empty() && self.security_advanced_rect.contains(x, y) {
+            return Some(SetHit::SecurityAdvanced);
+        }
         if !self.dropdown_open() {
             if let Some(hit) = self.ai_split.at(x, y) { return Some(SetHit::AiSplit(hit)); }
         }
@@ -1935,6 +1980,12 @@ impl Page {
             SetHit::AiSplit(hit) => self.ai_split_activate(hit),
             SetHit::LinesSave => self.close_lines(true),
             SetHit::LinesCancel => self.close_lines(false),
+            SetHit::SecurityAdvanced => {
+                self.flush_deferred();
+                self.security_advanced = !self.security_advanced;
+                self.load();
+                Act::Redraw
+            }
         }
     }
 
@@ -2079,6 +2130,10 @@ impl Page {
         if self.lines.is_some() && self.nav_at(x, y).is_none() { return self.lines_press(x, y); }
         // a page in the list and the AI page's Save act on release over the one the press was on
         if let Some(i) = self.nav_at(x, y) { self.press.arm(Some(SetHit::Nav(i))); return Act::Redraw; }
+        if self.button_at(x, y) == Some(SetHit::SecurityAdvanced) {
+            self.press.arm(Some(SetHit::SecurityAdvanced));
+            return Act::Redraw;
+        }
         if self.in_list() { return Act::None; }
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if let Some(action) = self.filter_press(x, y) { return action; }
@@ -2205,6 +2260,15 @@ impl Page {
         let fi = self.form_index(i)?;
         let rect = slot.map_or_else(|| self.form.control_rect(fi), |slot| self.form.slot_rect(fi, slot));
         (rect.w > 0.0 && rect.h > 0.0 && self.form.body_rect().contains(rect.cx(), rect.cy())).then_some(rect)
+    }
+
+    pub(super) fn security_action_done(&mut self, key: &str) {
+        if let Some(field) = security::field_after(key) { self.security_focus = Some(field); }
+    }
+
+    pub(super) fn security_copy_control(&self, key: &str) -> Option<(usize, Slot)> {
+        let (row, slot) = security::copy_row(key)?;
+        Some((self.row_by_key(settings::page::SECURITY, &row)?, slot))
     }
 
     /// The rectangle of the text row (one with a caret) the keyboard is on.
@@ -2413,7 +2477,14 @@ impl Page {
         self.find_rect = fr;
         let look = field::Look { focused: self.find_focus, ..field::Look::default() };
         crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.find, look, super::caret::on(caret_on && self.find_focus, fr));
-        let nav = Rect::new(area.x, fr.bottom() + 6.0, area.w, (area.bottom() - fr.bottom() - 6.0).max(0.0));
+        let mut bottom = area.bottom();
+        self.security_advanced_rect = Rect::default();
+        if self.tab_id() == settings::page::SECURITY && self.query.is_empty() && area.w >= 174.0 && area.h >= 160.0 {
+            bottom -= NAV_ROW;
+            self.security_advanced_rect = Rect::new(area.x + 4.0, bottom, area.w - 12.0, NAV_ROW);
+            security::draw_advanced(p, pal, self.security_advanced_rect, self.security_advanced, self.press.is(&SetHit::SecurityAdvanced));
+        }
+        let nav = Rect::new(area.x, fr.bottom() + 6.0, area.w, (bottom - fr.bottom() - 6.0).max(0.0));
         self.nav_area = nav;
         self.nav.clear();
         if self.shown.is_empty() {
@@ -2512,8 +2583,10 @@ impl Page {
             return;
         }
         let filters = self.tab_id() == settings::page::FILTERS;
+        let security = self.tab_id() == settings::page::SECURITY;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
-        let pad = if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
+        let pad = if security { ((page.w - security::COLUMN_W) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
+            else if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else { PAGE_PAD.min(page.w * 0.06).round() };
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
@@ -2525,13 +2598,17 @@ impl Page {
             p.text(Face::Ui, m.text, page.x + pad - 3.0, page.y + 64.0 + title_extra + subtitle_extra / 2.0, sub, pal.muted, width);
         }
         let scope_y = page.y + TITLE_H + title_extra + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
-        let chip_height = super::tokens::CHIP_H_LARGE * m.text_scale;
-        let chip_pad = super::tokens::CHIP_H / 2.0;
-        let chip_width = (p.measure(Face::Ui, m.text_small, &self.scope) + 2.0 * chip_pad).min(width);
-        let chip = Rect::new(page.x + pad, scope_y, chip_width, chip_height);
-        p.rbox(chip, super::tokens::RADIUS_CHIP, pal.on);
-        p.text(Face::Ui, m.text_small, chip.x + chip_pad, chip.cy(), &self.scope, pal.text, (chip.w - 2.0 * chip_pad).max(0.0));
-        let body_top = chip.bottom() + chip_pad;
+        let body_top = if security {
+            scope_y + 4.0
+        } else {
+            let chip_height = super::tokens::CHIP_H_LARGE * m.text_scale;
+            let chip_pad = super::tokens::CHIP_H / 2.0;
+            let chip_width = (p.measure(Face::Ui, m.text_small, &self.scope) + 2.0 * chip_pad).min(width);
+            let chip = Rect::new(page.x + pad, scope_y, chip_width, chip_height);
+            p.rbox(chip, super::tokens::RADIUS_CHIP, pal.on);
+            p.text(Face::Ui, m.text_small, chip.x + chip_pad, chip.cy(), &self.scope, pal.text, (chip.w - 2.0 * chip_pad).max(0.0));
+            chip.bottom() + chip_pad
+        };
         // the find box has the keyboard: no caret in the page (two carets otherwise)
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
@@ -2574,15 +2651,32 @@ impl Page {
         let id = ("settings-form", self.tab_id().to_string(), self.query.clone());
         // the colours of the segments and drop-downs follow the theme (no new layout)
         let mut style = form_style(Some(pal));
+        if security {
+            style.card_fill = Some(pal.page);
+            style.row_pad_y = Some(8.0);
+            style.row_pad_y_help = Some(8.0);
+            let width = (body.w - 20.0).clamp(1.0, security::COLUMN_W);
+            if width != self.security_width {
+                self.security_width = width;
+                self.form = std::mem::replace(&mut self.form, Form::new("", vec![])).inline(width);
+            }
+        }
         if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
+        if let Some(key) = self.security_focus.take().filter(|_| security) {
+            if let Some(index) = self.row_by_key(settings::page::SECURITY, key) {
+                self.form.layout(p, body);
+                self.form.focus_row(self.control_id(index));
+            }
+        }
         if let Some(id) = self.ai_reveal_focus.take().filter(|&id| self.form.focus_id() == Some(id)) {
             self.form.layout(p, body);
             self.form.focus_row(id);
         }
         if self.reveal_match {
             self.reveal_match = self.server_loading && self.rows.iter().any(|r| r.label == "Loading settings…");
-            let matched = self.rows.iter().position(|row| row.kind != "section" && catalog::row_hit(row, &self.query));
+            let preferred = security.then(|| security::search_target(&self.rows, &self.query)).flatten();
+            let matched = preferred.or_else(|| self.rows.iter().position(|row| row.kind != "section" && catalog::row_hit(row, &self.query)));
             let row = matched.or_else(|| self.rows.iter().position(|row| row.kind != "section")).unwrap_or_default();
             let index = self.form_index(row);
             self.form.layout(p, body);
@@ -2600,6 +2694,7 @@ impl Page {
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, row);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
+        if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
@@ -4077,18 +4172,65 @@ mod tests {
                 assert!(page.waits_for_key("server.sec.app.create"));
                 assert!(!page.waits_for_key("server.sec.client.save"));
                 let row = page.rows.iter().position(|r| r.key == "server.sec.client.id").unwrap();
-                assert_eq!(page.apply(row as u32, FormValue::Text("my-client".into())),
+                assert_eq!(page.apply(page.control_id(row), FormValue::Text("my-client".into())),
                     Act::Server("server.sec.client.id".into(), json!("my-client")));
                 server_settings::edit("server.sec.client.id", &json!("my-client"), &cache);
                 assert!(security::save_own_client_job(&mut cache.lock().unwrap().sec).is_some());
             } else {
                 assert!(page.server_ready);
                 assert!(!page.waits_for_key("server.sec.app.create"));
-                assert!(page.rows.iter().any(|r| r.key == "server.sec.app.create"));
+                assert!(page.rows.iter().any(|r| r.key == "server.sec.app.new"));
                 assert!(page.waits_for_key("server.sec.client.save"));
                 assert!(page.rows.iter().any(|r| r.key == "server.sec.client.reload"));
                 assert!(page.rows.iter().any(|r| r.label == "Credential store unavailable"));
             }
+        }
+    }
+
+    #[test]
+    fn security_search_lands_on_the_own_client_fields_and_reconnect() {
+        use crate::{jmap::Client, security as sec, server_settings};
+        let mut client = Client::fake("http://127.0.0.1:1", "a", &[], |_| unreachable!());
+        client.bind_login(client.login_descriptor(&client.base, &client.username).new(), false);
+        let cache = server_settings::Shared::default();
+        sec::read_own_client_with(&client, &cache, |_| Ok(None)).unwrap()(&client, &cache).unwrap();
+        {
+            let mut k = cache.lock().unwrap();
+            k.masked_shown = true;
+            k.masked_state = 2;
+            k.masked_oauth = true;
+            k.sec.cap = Some(sec::CAPABILITIES[0]);
+            k.sec.api_keys_available = true;
+            k.sec.crypto_available = true;
+        }
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(cache);
+        assert!(page.open_id(settings::page::SECURITY));
+        let mut bitmap = mdshared_text::Bitmap::new(990, 720);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let pal = super::super::metrics::Colours::new(false).pal;
+        for (query, key) in [
+            ("Client ID", "server.sec.client.id"), ("Client secret", "server.sec.client.secret"),
+            ("Your own sign-in client", "server.sec.client.id"),
+            ("Sign-in", "server.sec.client.again"), ("sign in again", "server.sec.client.again"),
+        ] {
+            assert!(catalog::page_has_rows(settings::page::SECURITY, query, false));
+            page.search(query);
+            assert_eq!(page.tab_id(), settings::page::SECURITY);
+            assert!(page.enter_search_result());
+            page.draw_page(&mut painter, &pal, Rect::new(0.0, 0.0, 990.0, 720.0), &Metrics::DEFAULT, false, &mut Animator::new());
+            let focused = page.form.focus_id().and_then(|id| page.form_row_index(id));
+            assert_eq!(focused.map(|i| page.rows[i].key.as_str()), Some(key), "{query}");
+            if query == "sign in again" { assert!(!page.rows.iter().any(|r| r.key == "server.signin.again.masked")); }
+        }
+        for (query, key) in [
+            ("change password", "server.sec.pw.open"), ("2fa", "server.sec.totp.start"),
+            ("app name", "server.sec.app.new"), ("key name", "server.sec.key.new"),
+            ("OpenPGP", "server.sec.pk.add"), ("refresh", "server.masked.refresh"),
+        ] {
+            page.search(query);
+            assert!(page.rows.iter().any(|row| row.key == key), "{query}");
         }
     }
 

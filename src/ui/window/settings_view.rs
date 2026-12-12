@@ -626,11 +626,24 @@ impl Shell {
             crate::security::read_own_client(&c, &srv)
         };
         if let Some(p) = self.settings_page.as_mut() { p.load(); }
-        let Some(job) = job else { return; };
+        let Some(job) = job else {
+            if save && srv.lock().unwrap_or_else(|e| e.into_inner()).sec.own_client_ready() {
+                self.fm.settings_write_failed = true;
+            }
+            return;
+        };
+        if save { self.settings_write_started(); }
         std::thread::spawn(move || {
-            let _ = job(&c, &srv);
+            let result = job(&c, &srv);
             post::hop(move |sh, cx| {
-                if !sh.is_live(&c) || sh.view != RailItem::Settings { return; }
+                let live = sh.is_live(&c);
+                if save {
+                    if let Err(error) = &result {
+                        if live { sh.status = Status::error(format!("Not saved: {error}")); }
+                    }
+                    sh.settings_write_done(cx, live && result.is_ok());
+                }
+                if !live || sh.view != RailItem::Settings { return; }
                 if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::SECURITY) {
                     p.load();
                     cx.request_redraw_all();
@@ -1267,6 +1280,7 @@ impl Shell {
                     self.settings_server_job(job, None);
                 } else if let Some(p) = self.settings_page.as_mut() {
                     p.load();
+                    p.security_action_done(k);
                 }
             }
             _ => {
@@ -1828,7 +1842,8 @@ impl Shell {
             // also accept their key so a probe does not depend on the account's folder order
             "press" => {
                 let test_key = page.rows.iter().position(|r| ai_setup::key_test(&r.key).as_deref() == Some(arg));
-                let Some(i) = test_key.or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
+                let copy = page.security_copy_control(arg);
+                let Some(i) = test_key.or_else(|| copy.map(|(i, _)| i)).or_else(|| arg.parse::<usize>().ok()).or_else(|| page.rows.iter().position(|r| r.key == arg)) else {
                     return "usage: settings press N|KEY".into();
                 };
                 // an address row: its Edit button
@@ -1837,7 +1852,7 @@ impl Shell {
                     self.settings_act(cx, a);
                     return format!("ok {}", self.status);
                 }
-                let slot = test_key.map(|_| mdshared_ui::settings::Slot::Button);
+                let slot = test_key.map(|_| mdshared_ui::settings::Slot::Button).or_else(|| copy.map(|(_, slot)| slot));
                 let Some(r) = page.control_rect_of(i, slot) else { return "error control is not drawn".into(); };
                 let a = page.press(r.cx(), r.cy(), Mods::default(), 1);
                 let b = page.release(r.cx(), r.cy());
@@ -1876,7 +1891,8 @@ impl Shell {
                 let a = page.open_lines(i);
                 self.settings_act(cx, a);
                 let p = self.settings_page.as_ref().unwrap();
-                p.lines.as_ref().map(|l| format!("editing {} {:?}", l.label, l.area.text())).unwrap_or_else(|| "error not a multi-line row".into())
+                p.lines.as_ref().map(|l| if crate::ui_types::secret_setting(&l.key) { format!("showing {}", l.label) }
+                    else { format!("editing {} {:?}", l.label, l.area.text()) }).unwrap_or_else(|| "error not a multi-line row".into())
             }
             "lines-set" => match page.lines.as_mut() {
                 Some(l) => { l.area.set_text(&arg.replace("\\n", "\n")); "ok".into() }
@@ -1907,7 +1923,7 @@ impl Shell {
 fn diagnostic_rows(page: &sp::Page) -> String {
     page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
         match r.kind.as_str() {
-            "password" => String::new(),
+            _ if r.kind == "password" || crate::ui_types::secret_setting(&r.key) => String::new(),
             "toggle" | "model" => r.on.to_string(),
             "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
             // Typed and refused, not the saved value.
@@ -2016,6 +2032,12 @@ mod tests {
             ("ai.key", "assistant-fixture", "password"),
             ("server.sec.client.secret", "client-fixture", "password"),
             ("server.sec.pw.cur", "account-fixture", "password"),
+            ("server.sec.shown", "created-fixture", "details"),
+            (crate::security::TOTP_SECRET_KEY, "totp-fixture", "details"),
+            (crate::security::TOTP_URI_KEY, "uri-fixture", "details"),
+            (crate::security::QR_KEY, "qr-fixture", "details"),
+            ("server.sec.totp.code", "code-fixture", "text"),
+            ("server.sec.pw.otp", "password-code-fixture", "text"),
             ("server.sec.client.id", "visible-client-id", "text"),
         ] {
             page.rows.push(SettingRow { kind: kind.into(), key: key.into(), text: value.into(), ..Default::default() });
