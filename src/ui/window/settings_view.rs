@@ -243,6 +243,9 @@ impl Shell {
                 let mut k = srv.lock().unwrap_or_else(|e| e.into_inner());
                 k.account = mail::folder_scope();
                 k.mailboxes = mail::mailboxes();
+                k.rules = crate::rule_settings::demo_rules();
+                k.script_text = crate::sieve::generate(&k.rules, "");
+                k.filters_loaded = true;
                 k.quota = demo::mail_quota_objects(*account);
                 k.calendars = crate::ui::demo_cal::data(*account, crate::ui::demo_cal::mock_today()).map(|d| d.cals.into_iter().map(|mut c| {
                     if let Some(col) = c["_color"].as_str().map(String::from) { c["color"] = json!(col); }
@@ -682,6 +685,7 @@ impl Shell {
                 self.settings_button(cx, &key);
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".as_info(); }
             }
+            Act::FilterDelete { key, epoch, state } => self.settings_delete(cx, &key, epoch, Some(state)),
         }
         self.settings_server_load();
         if local && self.status.is_empty() && self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out() {
@@ -1048,11 +1052,29 @@ impl Shell {
             }
             k if k.starts_with("server.rule.action.folder:") => self.open_rule_folder_picker(cx, k),
             k if k.starts_with("server.rule.") && !k.starts_with("server.rule.delete:") => {
+                let client = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                 let Some(page) = self.settings_page.as_mut() else { return };
                 if page.waits_for_key(k) { let t = page.wait_text(); self.status = if t == sp::SERVER_WAIT { t.as_info() } else { t.as_warning() }; return; }
                 let Some(cache) = &page.srv else { return };
                 let job = crate::server_settings::button(k, cache);
                 if k == "server.rule.new" || k.starts_with("server.rule.edit:") {
+                    if let Some(client) = client {
+                        let token = crate::rule_settings::preview_token(&cache.lock().unwrap_or_else(|e| e.into_inner()));
+                        if let Some(token) = token {
+                            let cache = cache.clone();
+                            std::thread::spawn(move || {
+                                let mail = crate::filters_x::recent_for_preview(&client);
+                                post::hop(move |sh, cx| {
+                                    if !sh.is_live(&client) { return; }
+                                    let updated = crate::rule_settings::set_preview(&mut cache.lock().unwrap_or_else(|e| e.into_inner()), &token, mail);
+                                    if let Some(p) = sh.settings_page.as_mut().filter(|p| updated && p.tab_id() == crate::settings::page::FILTERS) {
+                                        p.load();
+                                        cx.request_redraw_all();
+                                    }
+                                });
+                            });
+                        }
+                    }
                     page.find.field_mut().set_text("");
                     page.search("");
                 }
@@ -1558,7 +1580,7 @@ impl Shell {
                 // the I-beam over the search, the multi-line editor and the text rows
                 if ours(x, y) {
                     let in_lines = page.lines_area(self.m.text, scale).is_some_and(|a| a.rect.contains(x, y));
-                    let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) } else { page.form.pointer_cursor_at(x, y) };
+                    let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) } else { page.filter_cursor(x, y).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }
                 if a == Act::None { return ours(x, y); }

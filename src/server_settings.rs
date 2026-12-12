@@ -103,6 +103,7 @@ pub struct Cache {
     pub tpl_old: Option<Value>,
     pub rules: Vec<Value>,
     pub rules_locked: bool,
+    pub rules_compact: bool,
     pub filters_loaded: bool,
     pub filter_state: String,
     pub rule_editor: Option<crate::rule_settings::Editor>,
@@ -1141,11 +1142,12 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
         }
         "vacation" => return Some(vacation_rows(&k, out)),
         "filters" => {
-            out.push(row("section", "", "Filters", "Filters are applied to incoming mail from top to bottom.", "", false));
+            out.push(row("section", "", "Filters", "", "", false));
             if !k.rules_locked && k.rules.is_empty() && k.error.is_empty() && k.rule_editor.is_none() {
                 out.push(row("empty", "", "No filters yet", "Add a filter to act on incoming mail.", "filter", false));
             }
             if k.rules_locked {
+                if k.filters_loaded { out.push(row("section", "server.rule.toolbar", "Your filters", "", "", false)); }
                 out.push(row("value", "", "Edit the mail filter script", "These filters use options the rules editor does not recognise. The server still runs the script below.", "", false));
             } else if k.filters_loaded || k.demo || k.rule_editor.is_some() {
                 crate::rule_settings::rows(&k, &mut out);
@@ -1372,7 +1374,18 @@ pub fn edit(key: &str, value: &Value, cache: &Shared) -> Option<Box<dyn FnOnce(&
     }
     if let Some(field) = key.strip_prefix("server.vacation.") { return edit_vacation(field, value, &mut k, cache.clone()); }
     if let Some(field) = key.strip_prefix("server.rule.") {
+        if field == "details" {
+            if let Some(show) = value.as_bool() { k.rules_compact = !show; }
+            return None;
+        }
         if let Some(id) = field.strip_prefix("toggle:") {
+            if k.demo && !k.rules_locked {
+                if let Some(rule) = k.rules.iter_mut().find(|r| r["id"] == id) {
+                    rule["enabled"] = value.clone();
+                    k.script_text = crate::sieve::generate(&k.rules, "");
+                }
+                return None;
+            }
             if !k.filters_loaded || k.rules_locked { return None; }
             let id = id.to_string();
             let base = k.rules.iter().find(|r| r["id"] == id)?.clone();

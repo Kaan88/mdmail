@@ -47,9 +47,9 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
         ],
         settings::page::FILTERS => &[
-            ("Filters", "rules new filter add filter edit filter reload retry apply filter to matching messages cancel preview add condition remove condition add action remove action move up move down check inbox delete filter"),
+            ("Filters", "rules new filter add filter edit filter reload retry apply filter to matching messages cancel preview add condition remove condition add action remove action move up move down check inbox delete filter show each filter's conditions and actions drag reorder move above it"),
             ("Script", "Sieve active script edit the mail filter script"),
-            ("Filter options", "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter"),
+            ("Filter options", "enable filter condition action match field comparison header name value folder saved tag keyword keep a copy rejection message stop processing include spam active from active through save filter run on existing mail saved filter where in the list suggested placement at the top at the bottom"),
         ],
         settings::page::FOLDERS => &[
             ("Email tags", "new tag tag name rename tag colour color delete tag"),

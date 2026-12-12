@@ -89,6 +89,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
     let parsed = sieve::parse(&script.text);
     if parsed.locked { return Err("The script was edited by hand. Open the Settings script editor to change it.".into()); }
     let mut list = parsed.metadata["rules"].as_array().cloned().unwrap_or_default();
+    let mut placement = String::new();
     let rule = if add {
         let (conds, mut acts, any) = parse_rows(a, &script.extensions)?;
         let mut folders = vec![];
@@ -102,7 +103,9 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
         }
         let rule = rules::build_rule(&Value::Null, None, str_arg(a, "name"), any, &conds, &acts, &folders,
             a["stop"] == true, a["includeSpam"] == true, str_arg(a, "from_date"), str_arg(a, "to_date"))?;
-        list.push(rule.clone());
+        let (index, label) = rules::placement(&list, &rule, rules::Placement::Suggested);
+        list.insert(index, rule.clone());
+        placement = format!("\n\nSuggested placement: {label} (position {}).", index + 1);
         rule
     } else {
         let id = str_arg(a, "id");
@@ -121,7 +124,7 @@ fn prepare_filter(a: &mut Value, ctx: &Ctx, add: bool) -> Result<String, String>
         ("reject", " This rejects matching mail and can send a rejection response.")]
         .iter().filter(|(k, _)| kinds.contains(k)).map(|x| x.1).collect();
     let message = format!("{verb} filter “{}” on {}.{effect}", str_arg(&rule, "name"), describe_account(&t));
-    let details = format!("{}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
+    let details = format!("{}{placement}\n\n{}", rules::summary(&rule), sieve_diff(&script.text, &text));
     a["_target"] = records::pin(&t);
     a["_script"] = json!({"state": script.state, "before": script.text, "after": text, "rule": rule["id"], "add": add});
     a["_details"] = json!(details);
