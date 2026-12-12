@@ -3131,9 +3131,16 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     let clip = p.clip(Rect::new(x, y, w, body_h));
     let caret_on = super::caret::on(look.caret_on && focused, inner);
     let mut rich_pill = None;
-    let mut ghost_area = inner;
-    let mut ghost_size = m.composer_text_size();
-    let (caret, candidate, rich_line, bars) = if let Some(rich) = &mut c.rich_body {
+    c.ghost_visible = false;
+    if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
+    let ghost = c.ghost_shown().map(|g| {
+        let after = &c.body.text()[g.at..];
+        let next = after.strip_prefix('\n').map(|r| r.lines().next().unwrap_or(""));
+        let free = match next { Some(l) => l.trim().is_empty(), None => !c.quote_pill() };
+        let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
+        (g.at, shown)
+    });
+    let (candidate, bars) = if let Some(rich) = &mut c.rich_body {
         let frame = rich.draw(p, body_area, pal, look.high_contrast, focused, caret_on, hot(Part::Body), c.body.matches());
         if !rich.composing() {
             c.spelling.draw_mapped(p, body_area, Some((c.body.caret().0, frame.caret)), pal.danger, |_, issues| {
@@ -3142,34 +3149,21 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             });
         }
         rich_pill = Some(frame.pill_y);
-        ghost_area = frame.ghost_area;
-        ghost_size = frame.ghost_size;
-        (Some(frame.caret), frame.candidate, Some(frame.line), (None, None))
+        if let Some((_, shown)) = &ghost { c.ghost_visible = rich.draw_ghost(p, &frame, shown, pal); }
+        (frame.candidate, (None, None))
     } else {
         let caret = c.body.draw_highlighted(p, body_area, &colors, super::selection::highlight(pal, look.high_contrast), focused, caret_on);
         let bars = c.body.bars(p.gfx, body_area);
         c.spelling.draw(p, &mut c.body, body_area, caret, pal.danger);
         let candidate = caret.and_then(|r| mdshared_ui::richtext::ime::candidate_area(r, inner));
-        (caret, candidate, None, bars)
+        if let (Some((at, shown)), Some(caret)) = (&ghost, caret) {
+            if let Some(line) = c.body.caret_line_box(p.gfx, body_area) {
+                let prefix = &c.body.text()[c.body.text()[..*at].rfind('\n').map_or(0, |i| i + 1)..*at];
+                c.ghost_visible = draw_ghost(p, inner, m.composer_text_size(), line, caret.x, prefix, shown, &colors);
+            }
+        }
+        (candidate, bars)
     };
-    // the suggested greeting or sign-off after the caret, in the placeholder's ink (a moved caret
-    // or another edit has made it stale: it goes)
-    // the body without the keyboard drops it too (it is not shown, and Tab is not its)
-    c.ghost_visible = false;
-    if c.ghost.is_some() && (!focused || c.ghost_shown().is_none()) { c.ghost = None; }
-    let line = if focused && c.ghost.is_some() { rich_line.or_else(|| c.body.caret_line_box(p.gfx, body_area)) } else { None };
-    if let (Some(g), Some(line), Some(caret)) = (c.ghost_shown(), line, caret) {
-        // the name line goes under the caret's line when that is free; over text, or over the
-        // "•••" pill that sits right under the last line, it would hide them, so then it follows
-        // on the same line after a return mark
-        let after = &c.body.text()[g.at.min(c.body.text().len())..];
-        let next = after.strip_prefix('\n').map(|r| r.lines().next().unwrap_or(""));
-        let free = match next { Some(l) => l.trim().is_empty(), None => !c.quote_pill() };
-        let shown = if free { g.insert.clone() } else { g.insert.replace('\n', "  \u{21b5} ") };
-        let at = g.at.min(c.body.text().len());
-        let prefix = &c.body.text()[c.body.text()[..at].rfind('\n').map_or(0, |i| i + 1)..at];
-        c.ghost_visible = draw_ghost(p, ghost_area, ghost_size, line, caret.x, prefix, &shown, &colors);
-    }
     let scrollbar_active = hot(Part::Body) || c.body.is_dragging();
     if let Some((track, thumb)) = bars.0 { mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, scrollbar_active); }
     if let Some((track, thumb)) = bars.1 { mdshared_ui::scroll::draw_hscrollbar(p, pal, track, thumb, scrollbar_active); }

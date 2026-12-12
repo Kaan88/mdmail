@@ -443,6 +443,10 @@ pub fn import(html: &str) -> Vec<Block> {
 }
 
 fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
+    parse_blocks(html, preserve_empty_tail, false)
+}
+
+fn parse_blocks(html: &str, preserve_empty_tail: bool, omit_quotes: bool) -> Vec<Block> {
     let rich = crate::compose::rich_editor_enabled();
     let mut b = Builder {
         blocks: vec![], cur: None, marks: vec![], lists: vec![], quote: 0, pre: 0, aligns: vec![], table: None,
@@ -450,7 +454,29 @@ fn import_blocks(html: &str, preserve_empty_tail: bool) -> Vec<Block> {
         verbatim_spans: Vec::new(), keep_trailing_space: false,
     };
     let mut para_start = None;
+    let mut omitted: Option<(String, usize)> = None;
     for t in tokenize(html) {
+        if omit_quotes {
+            if let Some((tag, depth)) = &mut omitted {
+                match &t {
+                    Tok::Open { name, self_close: false, .. } if name == tag => *depth += 1,
+                    Tok::Close(name) if name == tag => *depth -= 1,
+                    _ => {}
+                }
+                if *depth == 0 { omitted = None; }
+                continue;
+            }
+            if let Tok::Open { name, attrs, self_close, .. } = &t {
+                let wrapper = name == "div" && attr(attrs, "class").is_some_and(|class|
+                    class.split_ascii_whitespace().any(|part| part.eq_ignore_ascii_case("gmail_quote")));
+                if name == "blockquote" || wrapper {
+                    b.block_break();
+                    b.flush();
+                    if !self_close { omitted = Some((name.clone(), 1)); }
+                    continue;
+                }
+            }
+        }
         match t {
             Tok::Text(s) => b.text(&s),
             Tok::Open { name, attrs, self_close, .. } => {
@@ -1787,34 +1813,48 @@ pub fn without_marks(h: &str) -> String {
 /// Import a whole message body (drafts): a top-level `<blockquote type="cite">`
 /// becomes the collapsible quoted block again.
 pub fn import_with_quotes(h: &str) -> Vec<Block> {
+    import_message(h, false)
+}
+
+/// Keep recognised reply and forward markers and omit ordinary blockquote subtrees before
+/// the importer turns their headings, lists and tables into independent editable blocks.
+pub(crate) fn import_for_learning(h: &str) -> Vec<Block> {
+    import_message(h, true)
+}
+
+fn import_message(h: &str, omit_quotes: bool) -> Vec<Block> {
     #[cfg(test)]
     super::work::step();
     // a forward's original comes first: it can hold blockquotes of its own
     // the marks carry this installation's secret: the first open and the last close are the composer's
     let preserve_empty_tail = crate::compose::rich_editor_enabled();
+    let import_part = |part: &str| parse_blocks(part, false, omit_quotes);
     let (fo, fc) = (fwd_open(), fwd_close());
     if let (Some(a), Some(b)) = (h.find(&fo), h.rfind(&fc)) {
         if a + fo.len() <= b {
             let inner = h[a + fo.len()..b].trim();
             let inner = inner.strip_prefix("<div>").and_then(|i| i.strip_suffix("</div>")).unwrap_or(inner).to_string();
-            let mut blocks = import(&h[..a]);
+            let mut blocks = import_part(&h[..a]);
             while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
             blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail), html: inner, open: true, cite: false }));
-            let tail = import(&h[b + fc.len()..]);
+            let tail = import_part(&h[b + fc.len()..]);
             if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
             return blocks;
         }
     }
+    // Quote matching below is for reconstructing editable drafts. A nested cite marker is
+    // not the start of the outer quote, so learning strips the complete trees in the tokenizer.
+    if omit_quotes { return parse_blocks(h, h.trim_start().starts_with(BODY_WRAPPER), true); }
     let lower = h.to_ascii_lowercase();
     let first = |p: &str| lower.find(p);
     let a = match (first(QUOTE_OPEN), first("<blockquote type=\"cite\"")) {
         (Some(x), Some(y)) => x.min(y),
         (Some(x), None) | (None, Some(x)) => x,
-        (None, None) => return import_blocks(h, h.trim_start().starts_with(BODY_WRAPPER)),
+        (None, None) => return parse_blocks(h, h.trim_start().starts_with(BODY_WRAPPER), omit_quotes),
     };
-    let Some(gt) = lower[a..].find('>') else { return import(h) };
+    let Some(gt) = lower[a..].find('>') else { return import_part(h) };
     let inner_start = a + gt + 1;
-    let Some((end, after)) = quote_end(&lower, inner_start) else { return import(h) };
+    let Some((end, after)) = quote_end(&lower, inner_start) else { return import_part(h) };
     // the wrapper div and its attribution, when the quote came from the composer
     let (head, attr) = match lower[..a].rfind("<div class=\"gmail_quote") {
         Some(w) if lower[w..a].contains("gmail_attr") && !lower[w..a].contains("<blockquote") => (&h[..w], Some(html_text(&h[w..a]))),
@@ -1823,12 +1863,12 @@ pub fn import_with_quotes(h: &str) -> Vec<Block> {
     let head = head.trim_end();
     let om = open_mark();
     let open = head.ends_with(&om);
-    let mut blocks = import(head.strip_suffix(om.as_str()).unwrap_or(head));
+    let mut blocks = import_part(head.strip_suffix(om.as_str()).unwrap_or(head));
     while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
     if let Some(t) = attr.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) { blocks.push(Block::para(&t)); }
     let inner = h[inner_start..end].to_string();
     blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail), html: inner, open, cite: true }));
-    let tail = import(&h[after..]);
+    let tail = import_part(&h[after..]);
     if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
     blocks
 }

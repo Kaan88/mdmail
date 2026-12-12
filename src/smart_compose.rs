@@ -608,8 +608,16 @@ fn observe_completions(lines: &[&str], obs: &mut Obs) {
 /// the signature separator.
 pub(crate) fn own_part(text: &str) -> Vec<&str> {
     let mut out = vec![];
-    for l in text.lines() {
-        if own_boundary(l) { break; }
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        let header = |line: &str| line.split_once(':').map_or(String::new(), |(key, _)| key.trim().to_ascii_lowercase());
+        let key = header(l);
+        let header_group = matches!(key.as_str(), "from" | "sent") && lines.clone()
+            .find(|line| !line.trim().is_empty()).is_some_and(|line| {
+                let next = header(line);
+                next != key && matches!(next.as_str(), "from" | "sent" | "date" | "to" | "cc" | "subject")
+            });
+        if own_boundary(l) || header_group { break; }
         out.push(l);
     }
     out
@@ -981,6 +989,7 @@ fn update_learning_file(path: &std::path::Path, sample: &Style, sent: Option<&Ob
             let count = saved.get(text).or_else(|| pending.get(&id)).copied().unwrap_or(0);
             let next = if sent.is_some() { count.saturating_add(observed) } else { count.max(observed) };
             if next >= MIN_USES {
+                if saved.len() >= cap && !saved.contains_key(text) { retain_frequent(saved, cap - 1, true); }
                 pending.remove(&id);
                 saved.insert(text.clone(), next);
             } else {
@@ -990,13 +999,31 @@ fn update_learning_file(path: &std::path::Path, sample: &Style, sent: Option<&Ob
         retain_frequent(saved, cap, false);
     }
     let next = style.to_json();
-    if next != before { crate::settings::write_text(path, &next.to_string())?; }
+    let committed = next != before;
+    if committed { crate::settings::write_text(path, &next.to_string())?; }
     retain_frequent(&mut pending, CANDIDATE_LIMIT, true);
     let pending = json!(pending);
     if pending != before_pending && (pending.as_object().is_some_and(|m| !m.is_empty()) || !before_pending.is_null()) {
-        crate::settings::write_text(&pending_path, &pending.to_string())?;
+        if let Err(error) = crate::settings::write_text(&pending_path, &pending.to_string()) {
+            // The style write is authoritative. Retry only the candidate write without replaying the observation.
+            retry_candidate_write(pending_path, before_pending, pending);
+            if !committed { return Err(error); }
+        }
     }
     Ok(style)
+}
+
+fn retry_candidate_write(path: std::path::PathBuf, before: Value, after: Value) {
+    let Some(dir) = path.parent() else { return; };
+    let Some(owner) = dir.file_name().and_then(|name| name.to_str()) else { return; };
+    if crate::login_data_dir(owner).as_deref() != Some(dir) { return; }
+    let owner = owner.to_string();
+    enqueue_learning(move || with_learning_login(&owner, |_| {
+        let _guard = crate::device_sync::lock_files();
+        if read_json(&path) == before {
+            let _ = crate::settings::write_text(&path, &after.to_string());
+        }
+    }));
 }
 
 /// What a message being sent says about the style (its own text, above and below the quote):
@@ -1009,9 +1036,12 @@ pub fn observe_sent(own_text: &str, sender: &str, signature: &str) -> Option<Obs
 /// with the "-- " line before them): with the separator off and the signature under the quote it
 /// would otherwise follow the closing and hide it from [`observe`].
 pub fn without_signature(text: &str, signature: &str) -> String {
+    without_signature_lines(text, &[signature])
+}
+
+fn signature_span(lines: &[&str], signature: &str) -> Option<(usize, usize)> {
     let sig: Vec<&str> = signature.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if sig.is_empty() { return text.to_string(); }
-    let lines: Vec<&str> = text.lines().collect();
+    if sig.is_empty() { return None; }
     for start in (0..lines.len()).rev() {
         if !fold_eq(lines[start].trim(), sig[0]) { continue; }
         let (mut k, mut j) = (1, start + 1);
@@ -1023,11 +1053,20 @@ pub fn without_signature(text: &str, signature: &str) -> String {
         }
         if k < sig.len() { continue; }
         let from = if start > 0 && lines[start - 1].trim_end() == "--" { start - 1 } else { start };
-        let mut out = lines[..from].to_vec();
-        out.extend(&lines[j..]);
-        return out.join("\n");
+        return Some((from, j));
     }
-    text.to_string()
+    None
+}
+
+fn without_signature_lines(text: &str, signatures: &[&str]) -> String {
+    let mut lines: Vec<_> = text.lines().collect();
+    if let Some((start, end)) = signatures.iter().filter_map(|sig| signature_span(&lines, sig))
+        .max_by_key(|&(start, end)| (end - start, end)) {
+        lines.drain(start..end);
+        lines.join("\n")
+    } else {
+        text.to_string()
+    }
 }
 
 /// Counts a message that went out (its send succeeded and can no longer be undone).
@@ -1066,6 +1105,7 @@ pub struct Found {
     /// The name of the identity it was sent from.
     sender: String,
     address: String,
+    identity_id: Option<String>,
     /// The greeting was counted from its preview already.
     greet_seen: bool,
     style: bool,
@@ -1109,7 +1149,8 @@ pub fn collect_cached(owner: &str, ids: &[(String, String)], login: &[String], s
         let names = spelling && sent && seen.insert(format!("n:{account}:{id}"));
         if !style && !phrases && !names { return; }
         let greet_seen = seen.contains(&format!("p:{account}:{id}"));
-        out.push(Found { body: Some(p.clone()), preview: String::new(), sender: sender_for(&from, ids), address: from, greet_seen, style, phrases, names });
+        out.push(Found { body: Some(p.clone()), preview: String::new(), sender: sender_for(&from, ids), address: from,
+            identity_id: m["identityId"].as_str().map(str::to_string), greet_seen, style, phrases, names });
     }));
     if !smart { return out; }
     crate::listcache::with(|c| c.each_login_row(owner, |account, m| {
@@ -1122,7 +1163,7 @@ pub fn collect_cached(owner: &str, ids: &[(String, String)], login: &[String], s
         if !own.contains(&from.to_lowercase()) { return; }
         let preview = m["preview"].as_str().unwrap_or("").to_string();
         if !preview.is_empty() {
-            out.push(Found { body: None, preview, sender: String::new(), address: from, greet_seen: false, style: true, phrases: false, names: false });
+            out.push(Found { body: None, preview, sender: String::new(), address: from, identity_id: None, greet_seen: false, style: true, phrases: false, names: false });
         }
     }));
     out
@@ -1130,26 +1171,30 @@ pub fn collect_cached(owner: &str, ids: &[(String, String)], login: &[String], s
 
 /// Reads what [`collect_cached`] found into the session's table (converting HTML bodies to
 /// text, so it runs on a worker).
-type Signatures = Vec<(String, (String, String))>;
-
-pub(crate) fn without_identity_signature(text: &str, address: &str, signatures: &Signatures) -> String {
-    let Some((_, (plain, html))) = signatures.iter().find(|(email, _)| email.eq_ignore_ascii_case(address)) else {
-        return text.to_string();
-    };
-    let text = without_signature(text, plain);
-    without_signature(&text, &crate::rte::html::html_text(html))
+pub(crate) struct IdentitySignature {
+    pub id: String,
+    pub address: String,
+    pub text: String,
+    pub html: String,
 }
 
-fn learn_cached(owner: &str, found: Vec<Found>, gen: u64, signatures: Signatures, smart: bool, spelling: bool) {
-    let observations: Vec<_> = found.into_iter().map(|f| {
+pub(crate) fn without_identity_signature(text: &str, identity: Option<&str>, address: &str, signatures: &[IdentitySignature]) -> String {
+    let candidates = signatures.iter().filter(|sig| {
+        identity.filter(|id| !id.is_empty()).map_or_else(|| sig.address.eq_ignore_ascii_case(address), |id| sig.id == id)
+    });
+    let variants: Vec<_> = candidates.flat_map(|sig| [sig.text.clone(), crate::rte::html::html_text(&sig.html)]).collect();
+    without_signature_lines(text, &variants.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn cached_observation(f: &Found, signatures: &[IdentitySignature]) -> (Obs, crate::rte::spell::Names) {
         match &f.body {
             Some(p) => {
                 let text = if let Some(html) = p.html.as_deref().filter(|_| p.text.trim().is_empty() || f.phrases || f.names) {
-                    written_doc(&crate::rte::model::Doc { blocks: crate::rte::html::import_with_quotes(html) })
+                    written_doc(&crate::rte::model::Doc { blocks: crate::rte::html::import_for_learning(html) })
                 } else {
                     p.text.clone()
                 };
-                let text = without_identity_signature(&text, &f.address, &signatures);
+                let text = without_identity_signature(&text, f.identity_id.as_deref(), &f.address, signatures);
                 let mut o = if f.style || f.phrases { observe_style(&text, &f.sender, f.phrases) } else { Obs::default() };
                 if f.greet_seen || !f.style { o.greet = None; }
                 if !f.style { o.close = None; o.first_only = None; }
@@ -1158,7 +1203,10 @@ fn learn_cached(owner: &str, found: Vec<Found>, gen: u64, signatures: Signatures
             }
             None => (Obs { greet: greeting_of(&f.preview), ..Obs::default() }, Default::default()),
         }
-    }).collect();
+}
+
+fn learn_cached(owner: &str, found: Vec<Found>, gen: u64, signatures: Vec<IdentitySignature>, smart: bool, spelling: bool) {
+    let observations: Vec<_> = found.iter().map(|f| cached_observation(f, &signatures)).collect();
     let (style, names) = {
         let mut g = SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let now = SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst);
@@ -1199,12 +1247,33 @@ fn save_cached_completions(owner: &str, dir: &std::path::Path, observed: &Style)
 
 /// Reads the user's own messages in memory into the session's table, off the UI thread when
 /// there is anything new: nothing is fetched for it.
-pub fn scan_caches(owner: &str, ids: Vec<(String, String)>, login: Vec<String>, signatures: Signatures, sent: Option<(&str, &str)>, smart: bool, spelling: bool) {
+pub fn scan_caches(owner: &str, ids: Vec<(String, String)>, login: Vec<String>, signatures: Vec<IdentitySignature>, sent: Option<(&str, &str)>, smart: bool, spelling: bool) {
     let gen = SESSION_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let found = collect_cached(owner, &ids, &login, sent, smart, spelling);
     if found.is_empty() { return; }
     let owner = owner.to_string();
-    std::thread::spawn(move || learn_cached(&owner, found, gen, signatures, smart, spelling));
+    enqueue_learning(move || learn_cached(&owner, found, gen, signatures, smart, spelling));
+}
+
+static LEARNING_JOBS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+struct LearningJob;
+impl Drop for LearningJob {
+    fn drop(&mut self) {
+        *LEARNING_JOBS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        LEARNING_JOBS.1.notify_all();
+    }
+}
+
+pub(crate) fn enqueue_learning(job: impl FnOnce() + Send + 'static) {
+    *LEARNING_JOBS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let ticket = LearningJob;
+    std::thread::spawn(move || { let _ticket = ticket; job(); });
+}
+
+pub(crate) fn drain_learning() {
+    let jobs = LEARNING_JOBS.0.lock().unwrap_or_else(|e| e.into_inner());
+    drop(LEARNING_JOBS.1.wait_while(jobs, |jobs| *jobs > 0).unwrap_or_else(|e| e.into_inner()));
 }
 
 /// Bumped when a session ends: a scan begun before it merges nothing.
@@ -1227,6 +1296,73 @@ mod tests {
     }
 
     fn sug(i: &Input) -> Option<String> { suggest(i, &Style::default()).map(|g| g.insert) }
+
+    #[test]
+    fn rereview_42_01_cached_html_drops_nested_quote_content_and_outlook_headers() {
+        let html = "<p>The meeting works.</p><blockquote><h2>Quoted heading</h2><blockquote type='cite'><ul><li>Nested quote</li></ul></blockquote><table><tr><td>Quoted table</td></tr></table></blockquote><div>From: Person</div><div>Sent: Thursday</div><p>Quoted Outlook body</p>";
+        let msg = Found { body: Some(Arc::new(crate::Prepared { html: Some(html.into()), text: String::new(), remote: false, sanitized: String::new() })), preview: String::new(), sender: String::new(), address: String::new(), identity_id: None, greet_seen: false, style: true, phrases: true, names: true };
+        let (obs, _) = cached_observation(&msg, &Vec::new());
+        assert_eq!(obs.reply.as_deref(), Some("The meeting works."));
+        assert!(obs.phrases.iter().all(|text| !text.contains("Quoted")));
+    }
+
+    #[test]
+    fn rereview_42_02_complete_html_signature_wins_over_its_plain_suffix() {
+        let pair = [IdentitySignature { id: "other".into(), address: "me@example.test".into(), text: "The meeting works.".into(), html: String::new() },
+            IdentitySignature { id: "selected".into(), address: "me@example.test".into(), text: "Robin Ashgrove".into(), html: "<p>Northwind Studio</p><p>Robin Ashgrove</p>".into() }];
+        let text = "The meeting works.\n\nNorthwind Studio\nRobin Ashgrove";
+        assert_eq!(without_identity_signature(text, Some("selected"), "me@example.test", &pair).trim(), "The meeting works.");
+    }
+
+    #[test]
+    fn rereview_42_04_quit_waits_until_queued_learning_is_finished() {
+        let (release, wait) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        enqueue_learning(move || {
+            wait.recv().unwrap();
+            finished.send(()).unwrap();
+        });
+        let (drained, done) = std::sync::mpsc::channel();
+        let drain = std::thread::spawn(move || { drain_learning(); drained.send(()).unwrap(); });
+        let early = done.recv_timeout(std::time::Duration::from_millis(100));
+        release.send(()).unwrap();
+        drain.join().unwrap();
+        result.recv().unwrap();
+        assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+    }
+
+    #[test]
+    fn rereview_42_05_new_promotion_survives_a_full_table() {
+        let dir = std::env::temp_dir().join(crate::login_store::new_id());
+        let path = dir.join("compose-style.json");
+        let full: BTreeMap<_, _> = (0..REPLY_LIMIT).map(|n| {
+            let first = char::from(b'a' + (n / 26) as u8);
+            let second = char::from(b'a' + (n % 26) as u8);
+            (format!("A regular reply code{first}{second}."), 12)
+        }).collect();
+        crate::settings::write_text(&path, &json!({"replies": full}).to_string()).unwrap();
+        let reply = "The meeting works.";
+        let obs = observe(reply, "");
+        for _ in 0..3 { add_to_file(&path, &obs).unwrap(); }
+        assert_eq!(read_file(&path).replies.get(reply), Some(&3));
+        add_to_file(&path, &obs).unwrap();
+        assert_eq!(read_file(&path).replies.get(reply), Some(&4));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rereview_42_06_a_failed_candidate_write_keeps_the_successful_style_result() {
+        let dir = std::env::temp_dir().join(crate::login_store::new_id());
+        let path = dir.join("compose-style.json");
+        let candidates = path.with_file_name(CANDIDATES_FILE);
+        std::fs::create_dir_all(&candidates).unwrap();
+        let reply = "The meeting works.";
+        crate::settings::write_text(&path, &json!({"replies": {(reply): 3}}).to_string()).unwrap();
+        let saved = add_to_file(&path, &observe(reply, ""));
+        assert_eq!(read_file(&path).replies[reply], 4);
+        assert_eq!(saved.unwrap().replies[reply], 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn review_42_01_candidates_are_private_until_promoted_and_sensitive_text_is_rejected() {

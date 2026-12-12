@@ -154,7 +154,7 @@ static IGNORED: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(|| Mu
 static DICTIONARY_CHANGE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const LEARNED_NAMES: &str = "spellingLearnedNames";
-const NAME_LIMIT: usize = 1024;
+pub(crate) const NAME_LIMIT: usize = 1024;
 const NAME_MIN_USES: u64 = 3;
 const NAME_BYTES: usize = 96;
 pub(crate) type Names = HashSet<String>;
@@ -232,6 +232,28 @@ pub(crate) fn add_quoted_senders(names: &mut Names, text: &str) {
             }
         } else {
             add_display_name(names, mailbox);
+        }
+    }
+}
+
+/// A plain body can contain arbitrary header-like text. Only quote-marked lines count.
+pub(crate) fn add_marked_quoted_senders(names: &mut Names, text: &str) {
+    for line in text.lines().filter(|line| line.trim_start().starts_with('>')) {
+        add_quoted_senders(names, line);
+    }
+}
+
+pub(crate) fn add_document_quoted_senders(names: &mut Names, doc: &super::model::Doc) {
+    use super::model::Kind;
+    let lead = super::quote::island_start(doc);
+    let mut in_lead = false;
+    for (index, block) in doc.blocks.iter().enumerate() {
+        if Some(index) == lead { in_lead = true; }
+        match &block.kind {
+            Kind::Quoted { text, .. } => { add_quoted_senders(names, text); in_lead = false; }
+            Kind::Quote => add_quoted_senders(names, &block.text()),
+            _ if in_lead => add_quoted_senders(names, &block.text()),
+            _ => add_marked_quoted_senders(names, &block.text()),
         }
     }
 }

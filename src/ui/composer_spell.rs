@@ -273,7 +273,7 @@ fn update(before: &Checked, next: &mut Checked, mut check: impl FnMut(&str) -> V
 pub fn check(before: &Checked, mut next: Checked) -> Checked {
     if crate::settings::bool_pref("spellCheck", true) {
         let mut quoted = crate::rte::spell::Names::new();
-        crate::rte::spell::add_quoted_senders(&mut quoted, &next.text);
+        crate::rte::spell::add_marked_quoted_senders(&mut quoted, &next.text);
         if quoted.iter().any(|name| !next.names.contains(name)) {
             Arc::make_mut(&mut next.names).extend(quoted);
         }
@@ -286,6 +286,14 @@ pub fn check(before: &Checked, mut next: Checked) -> Checked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rereview_42_08_only_quoted_from_headers_add_spelling_names() {
+        let text = "From: Invented\n\n> From: Niamh\n> This note is quoted.";
+        let result = check(&Checked::default(), Checked { text: Arc::from(text), ..Default::default() });
+        assert!(result.names.contains("niamh"));
+        assert!(!result.names.contains("invented"));
+    }
 
     #[test]
     fn review_42_11_disabled_spelling_does_not_queue_a_snapshot() {

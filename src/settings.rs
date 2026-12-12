@@ -1898,6 +1898,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rereview_42_09_compose_discloses_synced_completion_text_and_counts() {
+        let rows = Settings::load().schema_rows("composing");
+        let row = rows.iter().find(|row| row.key == crate::smart_compose::PREF).unwrap();
+        assert!(row.desc.contains("text") && row.desc.contains("counts") && row.desc.contains("device sync"));
+    }
+
+    #[test]
     fn review_42_05_spelling_setting_discloses_device_sync() {
         let rows = Settings::load().schema_rows("composing");
         let row = rows.iter().find(|row| row.key == "spellCheck").unwrap();

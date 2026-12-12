@@ -177,6 +177,13 @@ planned, or delete it:
     learned names beside `spellingDictionary` (already synced), not in a new unsynced file.
   - **Open after PR #42 review:** concurrent edits to the same learned count are last-writer-wins
     in device sync. Two devices can undercount a phrase, reply, or name they both observed.
+  - **Later, from PR #42 re-review:** a cached copy of a message can count again if delayed
+    direct learning runs after the cache scan. Deduplicate those observations.
+  - **Later, from PR #42 re-review:** prevent sync apply from recreating a secondary login's
+    files if that login is removed mid-sync. Review compaction of paused or unmatched streams
+    and replay from offline devices after deletion stamps are compacted.
+  - **Later, from PR #42 re-review:** avoid repeating spelling context scans after ordinary
+    body edits, and tune the street-address filter for additional formats and false positives.
 - **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class

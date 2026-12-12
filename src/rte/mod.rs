@@ -414,7 +414,7 @@ pub fn state(e: &Editor) -> RteState {
 pub fn spell_hits(e: &Editor) -> Vec<(usize, usize, usize)> {
     let mut hits = vec![];
     let mut names = spell::Names::new();
-    spell::add_quoted_senders(&mut names, &html::to_text(&e.doc));
+    spell::add_document_quoted_senders(&mut names, &e.doc);
     let caret = e.sel.is_collapsed().then_some(e.sel.focus);
     for (i, b) in e.doc.blocks.iter().enumerate() {
         if !matches!(b.kind, Kind::Para | Kind::Heading(_) | Kind::Quote | Kind::Bullet | Kind::Ordered | Kind::Cell { .. }) || b.is_empty() { continue; }

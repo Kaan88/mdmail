@@ -1283,7 +1283,7 @@
     {
      "kind": "toggle",
      "label": "Suggest text as you type",
-     "desc": "Suggest greetings, sign-offs, and phrases or short replies you often write. Press Tab to accept or Esc to dismiss. mdmail learns on this device and backs up the counts with device sync.",
+     "desc": "Suggest greetings, sign-offs, and phrases or short replies you often write. Press Tab to accept or Esc to dismiss. mdmail learns on this device. When device sync is enabled, it backs up the text of frequent phrases and replies along with their counts.",
      "key": "smartGreetingsEnabled",
      "default": true
     },

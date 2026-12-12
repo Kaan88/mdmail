@@ -88,9 +88,6 @@ struct Row {
 pub(super) struct Frame {
     rows: Vec<Row>,
     pub(super) caret: Rect,
-    pub(super) line: Rect,
-    pub(super) ghost_area: Rect,
-    pub(super) ghost_size: f32,
     pub(super) candidate: Option<Rect>,
     /// Where a reply's "•••" pill goes: under the text (folded quote) or under the open quote.
     pub(super) pill_y: f32,
@@ -406,7 +403,11 @@ impl RichBody {
     }
 
     fn layout_row(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> (Rc<RichBlock>, Range<usize>) {
-        let comp = self.ime.composition().filter(|c| c.block == index as u64);
+        self.layout_row_with_suffix(gfx, style, index, None)
+    }
+
+    fn layout_row_with_suffix(&mut self, gfx: &mut Gfx, style: Style, index: usize, suffix: Option<&str>) -> (Rc<RichBlock>, Range<usize>) {
+        let comp = self.ime.composition().filter(|c| c.block == index as u64 && suffix.is_none());
         let end = comp.map_or(index, |c| self.projected.position(self.projected.starts[index] + c.replace.end).b);
         let range = self.projected.starts[index]..self.projected.range(end).end;
         let paragraph = &self.editor.doc.blocks[index];
@@ -463,6 +464,16 @@ impl RichBody {
             }
         }
         let width = (style.area.rect.w - 8.0 - self.row_gutter(style, index)).max(1.0);
+        if let Some(suffix) = suffix {
+            let prefix = &self.projected.text[range.clone()];
+            let full = format!("{prefix}{suffix}");
+            let paint = RunStyle::default().ink(Ink::Rgb(style.colors.placeholder));
+            spans.push(Span::new(prefix.len()..full.len(), paint));
+            (suffix, style.colors.placeholder).hash(&mut stamp);
+            let text = BlockText::new(&full, base).spans(&spans);
+            let layout = self.layouts.layout(gfx, (1 << 41) + index as u64, stamp.finish(), width, style.area.scale, &text);
+            return (layout, range);
+        }
         let text = BlockText::new(&self.projected.text[range.clone()], base).spans(&spans);
         let layout = if let Some(comp) = comp {
             self.layouts.compose(gfx, index as u64, stamp.finish(), width, style.area.scale, &text, comp)
@@ -628,7 +639,6 @@ impl RichBody {
         let y = view.y + self.tops[index] - self.scroll;
         let active_x = view.x + self.row_left(style, index, &active);
         let rect = translate(active.caret_rect(caret), active_x, y);
-        let line = translate(active.caret_line_box(caret), active_x, y);
         let candidate = ime::candidate_area(active.ime_area().map_or(rect, |r| translate(r, active_x, y)), view);
         let mut rows = Vec::new();
         let (selection_pal, hc) = super::selection::palette(palette, hc);
@@ -712,14 +722,51 @@ impl RichBody {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
         }
         p.restore(clip);
-        let width = (view.w - 8.0 - self.row_gutter(style, index)).max(1.0);
-        let ghost_area = Rect::new(active_x, view.y, width, view.h);
-        let ghost_size = self.row_size(style, index);
-        Frame { rows, caret: rect, line, ghost_area, ghost_size, candidate, pill_y }
+        Frame { rows, caret: rect, candidate, pill_y }
     }
 
     fn bars(&self, view: Rect) -> Option<(Rect, Rect)> {
         mdshared_ui::scroll::scrollbar(view, self.content_height(), view.h, self.scroll)
+    }
+
+    pub(super) fn draw_ghost(&mut self, p: &mut Painter, frame: &Frame, shown: &str, palette: &Palette) -> bool {
+        let Some(style) = self.style else { return false; };
+        let (index, caret) = self.caret();
+        if caret.offset != self.projected.range(index).len() { return false; }
+        let (layout, _) = self.layout_row_with_suffix(p.gfx, style, index, Some(shown));
+        let view = style.area.rect;
+        let x = view.x + self.row_left(style, index, &layout);
+        let y = view.y + self.tops[index] - self.scroll;
+        let ranges: Vec<_> = shown.char_indices().filter(|(_, ch)| !ch.is_whitespace()).map(|(at, ch)| {
+            let start = caret.offset + at;
+            start..start + ch.len_utf8()
+        }).collect();
+        let colors = BlockColors::from_palette(palette);
+        let mut clips: Vec<Rect> = Vec::new();
+        for placement in layout.range_rects(&ranges).into_iter().flatten() {
+            let rect = translate(placement.rect, x, y);
+            let mut left = rect.x.max(view.x);
+            let mut right = rect.right().min(view.right());
+            let top = rect.y.max(view.y);
+            let bottom = rect.bottom().min(view.bottom());
+            if rect.y < frame.caret.bottom() && rect.bottom() > frame.caret.y {
+                if layout.base_rtl() { right = right.min(frame.caret.x); }
+                else { left = left.max(frame.caret.x); }
+            }
+            if right <= left || bottom <= top { continue; }
+            if let Some(line) = clips.iter_mut().find(|line| line.y == top && line.bottom() == bottom) {
+                let first = line.x.min(left);
+                *line = Rect::new(first, top, line.right().max(right) - first, bottom - top);
+            } else {
+                clips.push(Rect::new(left, top, right - left, bottom - top));
+            }
+        }
+        for &rect in &clips {
+            let clip = p.clip(rect);
+            block::draw(p, &layout, x, y, &colors, &[], None);
+            p.restore(clip);
+        }
+        !clips.is_empty()
     }
 
     fn hit(&mut self, gfx: &mut Gfx, style: Style, x: f32, y: f32) -> (usize, Rc<RichBlock>, Caret) {
@@ -1305,6 +1352,34 @@ mod tests {
             colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
             link: [0, 0, 0],
         }
+    }
+
+    #[test]
+    fn rereview_42_07_an_indented_ghost_that_fits_the_rich_row_is_visible() {
+        use crate::rte::model::Block;
+        let mut gfx = Gfx::new();
+        let mut bmp = mdshared_text::Bitmap::new(220, 30);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut row = Block::with_text(Kind::Bullet, "The meeting works", Default::default());
+        row.indent = 1;
+        let mut accepted = row.clone();
+        accepted.runs[0].text.push('!');
+        let mut accepted = RichBody::new(Doc { blocks: vec![accepted] });
+        let mut preview = RichBody::new(Doc { blocks: vec![row] });
+        preview.editor.set_caret(Pos::new(0, "The meeting works".len()));
+        let mut checked = 0;
+        for width in 115..190 {
+            let mut style = style();
+            style.area.rect = Rect::new(0.0, 0.0, width as f32, 18.0);
+            let layout = accepted.layout_row(painter.gfx, style, 0).0;
+            let first = layout.caret_line_box(Caret::at(0));
+            let last = layout.caret_line_box(Caret::at("The meeting works!".len()));
+            if last.y != first.y { continue; }
+            let frame = preview.draw(&mut painter, style.area, &mdshared_ui::theme::LIGHT, false, true, false, false, &[]);
+            assert!(preview.draw_ghost(&mut painter, &frame, "!", &mdshared_ui::theme::LIGHT), "width {width}");
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 
     #[test]

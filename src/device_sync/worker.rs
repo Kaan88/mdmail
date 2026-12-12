@@ -1692,6 +1692,35 @@ mod real_sync_tests {
     }
 
     #[test]
+    fn rereview_42_03_real_sync_migrates_literal_name_records_and_bounds_the_merge() {
+        let _serial = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let mut prefs = Settings::load();
+        prefs.prefs.remove("deviceSync.only.preferences");
+        prefs.prefs.insert(crate::rte::spell::LEARNED_NAMES.into(), json!({"niamh": 3}));
+        prefs.save();
+        sync(&world.client, None, false).unwrap();
+        let mut document = world.document();
+        let key = "preferences/spellingLearnedNames";
+        let remote = document.items.entry(key.into()).or_default();
+        for index in 0..1050 {
+            let letters: String = [index / 676, index / 26 % 26, index % 26].into_iter().map(|n| char::from(b'a' + n as u8)).collect();
+            remote.insert(json!([format!("zname{letters}")]).to_string(), crate::device_sync::Record {
+                stamp: crate::device_sync::Stamp(1, "old-device".into()), value: Some(json!(3)),
+            });
+        }
+        world.set_document(&document);
+        sync(&world.client, None, false).unwrap();
+        let document = world.document();
+        let records = &document.items[key];
+        assert_eq!(records.values().filter(|r| r.value.is_some()).count(), 1024);
+        assert!(records.keys().all(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())));
+        let names = Settings::load().prefs[crate::rte::spell::LEARNED_NAMES].clone();
+        assert_eq!(names["niamh"], 3);
+        assert_eq!(names.as_object().unwrap().len(), 1024);
+    }
+
+    #[test]
     fn a_refused_write_reads_and_merges_again() {
         let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let world = World::new();

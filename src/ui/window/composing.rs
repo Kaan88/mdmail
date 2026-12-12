@@ -144,14 +144,15 @@ pub struct Sent {
 pub(super) fn learn_style(s: &Sent) {
     if s.style.is_some() || !s.names.is_empty() {
         let (login, style, names) = (s.style_login.clone(), s.style.clone(), s.names.clone());
-        std::thread::spawn(move || crate::smart_compose::learn(&login, style.as_ref(), &names));
+        crate::smart_compose::enqueue_learning(move || crate::smart_compose::learn(&login, style.as_ref(), &names));
     }
     if let Some(after) = &s.after { after.run(); }
 }
 
-fn learning_signatures(ids: &[(String, String)]) -> Vec<(String, (String, String))> {
+fn learning_signatures(ids: &[(String, String)]) -> Vec<crate::smart_compose::IdentitySignature> {
     ids.iter().enumerate().filter_map(|(index, (address, _))| {
-        Some((address.clone(), compose::identity_signature(index)?))
+        let (text, html) = compose::identity_signature(index)?;
+        Some(crate::smart_compose::IdentitySignature { id: compose::identity_id_at(index), address: address.clone(), text, html })
     }).collect()
 }
 
@@ -2230,7 +2231,8 @@ impl Shell {
                         let (name, email) = crate::recipients::split_mailbox(entry);
                         (email, name)
                     }).collect();
-                    crate::smart_compose::without_identity_signature(&text, &address, &learning_signatures(&ids))
+                    let identity = o.identity_id.as_deref().filter(|_| o.from_override.is_none());
+                    crate::smart_compose::without_identity_signature(&text, identity, &address, &learning_signatures(&ids))
                 }).unwrap_or_default();
                 let style = smart.then(|| crate::smart_compose::observe(&written, &k.sender_name())).filter(|o| *o != Default::default());
                 let names = spelling.then(|| {
@@ -2784,6 +2786,7 @@ impl Shell {
     fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>) {
         self.cancel_transfer();
         if let Some(u) = self.undo.take() { learn_style(&u); }
+        crate::smart_compose::drain_learning();
         crate::device_sync::flush(std::time::Duration::from_secs(2));
         cx.exit();
     }
