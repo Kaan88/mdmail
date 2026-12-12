@@ -683,13 +683,13 @@ impl tools::Host for UiHost {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Shortcut { Open, Focus, Close }
+enum PanelAction { Open, Focus, Close }
 
-fn panel_shortcut(open: bool, focused: bool) -> Shortcut {
+fn panel_shortcut(open: bool, focused: bool) -> PanelAction {
     match (open, focused) {
-        (false, _) => Shortcut::Open,
-        (true, false) => Shortcut::Focus,
-        (true, true) => Shortcut::Close,
+        (false, _) => PanelAction::Open,
+        (true, false) => PanelAction::Focus,
+        (true, true) => PanelAction::Close,
     }
 }
 
@@ -742,14 +742,27 @@ impl Shell {
         self.ai.run.as_ref().is_some_and(|r| Arc::ptr_eq(&r.id, id))
     }
 
+    fn ai_drawer_action(&self) -> PanelAction {
+        if self.ai_open_intent() { PanelAction::Close } else { PanelAction::Open }
+    }
+
+    pub(super) fn ai_toggle_drawer(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.ai_activate_panel(cx, self.ai_drawer_action());
+    }
+
     pub(super) fn ai_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
-        match panel_shortcut(self.ai_panel_visible(&self.frame(cx)), self.ai_has_keyboard()) {
-            Shortcut::Open => self.ai_open(cx),
-            Shortcut::Focus => {
+        let action = panel_shortcut(self.ai_panel_visible(&self.frame(cx)), self.ai_has_keyboard());
+        self.ai_activate_panel(cx, action);
+    }
+
+    fn ai_activate_panel(&mut self, cx: &mut Cx<'_, Msg>, action: PanelAction) {
+        match action {
+            PanelAction::Open => self.ai_open(cx),
+            PanelAction::Focus => {
                 self.ai_focus_pane(cx);
                 self.ai.view.offer_close(self.ai.log.pending);
             }
-            Shortcut::Close => self.ai_request_close(cx),
+            PanelAction::Close => self.ai_request_close(cx),
         }
         cx.request_redraw_all();
     }
@@ -864,14 +877,22 @@ impl Shell {
         !demo && !crate::automation::enabled() && config::assistant_configured()
     }
 
-    pub(super) fn refresh_assistant_rail(&mut self) {
+    pub(super) fn refresh_assistant_rail(&mut self, cx: &mut Cx<'_, Msg>) {
         self.assistant_configured = Self::read_assistant_configured(self.demo);
         // the panel kept under Settings follows what Settings just saved: hidden or without a
         // connection it closes, otherwise its provider reads the new settings
-        if !self.demo && self.ai.open {
-            let settings = config::Settings::load();
-            if settings.hidden || !self.assistant_configured { self.ai.reset(); }
-            else { self.ai.configure(settings); }
+        if !self.demo && self.ai.open && self.ai_apply_refreshed_settings(config::Settings::load()) {
+            self.ai_clear_focus(cx);
+        }
+    }
+
+    fn ai_apply_refreshed_settings(&mut self, settings: config::Settings) -> bool {
+        if settings.hidden || !self.assistant_configured {
+            self.ai.reset();
+            true
+        } else {
+            self.ai.configure(settings);
+            false
         }
     }
 
@@ -924,7 +945,10 @@ impl Shell {
     /// The draft opens the composer and takes the keyboard: only from Mail, never from behind
     /// another page the panel is kept under.
     pub(super) fn ai_compose_refusal(&self) -> Option<&'static str> {
-        (!self.ai_available_view()).then_some("Return to Mail to open the draft.")
+        if self.signed_out() { Some(tools::LOGGED_OUT) }
+        else if self.view != RailItem::Mail { Some("Return to Mail to open the draft.") }
+        else if self.composer.is_some() { Some("Close the current draft before opening another draft.") }
+        else { None }
     }
 
     pub(super) fn ai_open_intent(&self) -> bool {

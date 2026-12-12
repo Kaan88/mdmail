@@ -2997,8 +2997,8 @@ impl Shell {
                 let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
-            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle(cx),
-            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle(cx),
+            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle_drawer(cx),
+            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle_drawer(cx),
             Target::AssistantDrawer => {},
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(cx),
@@ -5101,7 +5101,7 @@ impl App for Shell {
                     for key in keys {
                         if crate::retention::role_of_key(&key).is_none() { shell.settings_applied(cx, &key); }
                     }
-                    shell.refresh_assistant_rail();
+                    shell.refresh_assistant_rail(cx);
                     shell.cal_sync();
                     if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || page.tab_id() == crate::settings::page::AI) { page.load(); }
                     cx.request_redraw_all();
@@ -5502,7 +5502,7 @@ impl App for Shell {
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete))
                         | Target::RowControl(_, mlist::RowAction::Delete)) if clicks > 1 => { self.pressed = None; }
                     Some(t) => {
-                        // The Assistant toggle needs the panel's focus as it was before the click.
+                        // The Assistant toggle moves focus as part of opening or closing the panel.
                         if let Target::Rail(i) = t {
                             if i != RailItem::Assistant { self.focus.focus(Fid::Rail(i)); }
                         }
