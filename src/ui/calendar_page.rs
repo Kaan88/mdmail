@@ -317,6 +317,7 @@ fn dragged_minutes(dy: f32, hour_h: f32) -> i64 {
 
 /// Where a resize of `r` lands after `mins` minutes of drag, inside the shown hours `(h0, h1)`.
 fn resized(r: &Resize, mins: i64, hours: (i32, i32)) -> (NaiveDateTime, NaiveDateTime) {
+    if mins == 0 { return (r.start, r.end); }
     let day = r.start.date().and_hms_opt(0, 0, 0).unwrap_or(r.start);
     let (g0, g1) = (day + Duration::hours(hours.0 as i64), day + Duration::hours(hours.1 as i64));
     let q = Duration::minutes(SNAP_MIN);
@@ -415,6 +416,9 @@ pub struct Page {
     pub month_days: Option<std::sync::Arc<std::collections::HashMap<NaiveDate, Vec<usize>>>>,
     pub(super) split_review: Vec<crate::cal_editor::SplitNotice>,
     pub split_masters: std::collections::HashMap<String, serde_json::Value>,
+    scope_calendars: Vec<serde_json::Value>,
+    scope_me: Vec<String>,
+    pending_editor_delete: Option<String>,
     following_refusal: Option<&'static str>,
     single_refusal: Option<&'static str>,
     /// The calendars are on their way (no note): the page keeps its frame, and shows its
@@ -661,6 +665,7 @@ impl Page {
         Page {
             view: View::Week, anchor: today, today, now, first_dow: 1, h12: false, week_numbers: false, month_time: false,
             cals: vec![], occs: vec![], agenda: vec![], tasks: vec![], task_counts: vec![], note: None, note_retry: false, recurrence_limited: false, month_days: None, split_review: vec![], split_masters: Default::default(), following_refusal: None, single_refusal: None, loading: false, skel: None, busy: None, sel: None, details: None, preview: None, editor: None, dlg: None,
+            scope_calendars: vec![], scope_me: vec![], pending_editor_delete: None,
             mini: today.with_day(1).unwrap_or(today), scroll: FIRST_HOUR as f32 * HOUR, bar: crate::ui::kit::scroll::Scroll::new("calendar-bar"), scroll_area: Rect::default(), scroll_height: 0.0, event_motion: EventMotion::default(), scroll_set: false, hover: None, pressed: None, hits: vec![], cols: vec![],
             grid_body: Rect::default(), grid_top: 0.0, content: Rect::default(), ask: None, confirm_focus: Default::default(), drag: None, resize: None, menu: None, sections_open: [true, true, true, true],
             task_field, task_focus: false, tasks_enabled: true, query: String::new(), task_sel: None, task_links: vec![], new_subtasks: vec![], task_panel: None, task_notes: Default::default(), task_list: None, task_lists: vec![], win: Rect::default(), frozen: false,
@@ -1028,7 +1033,7 @@ impl Page {
             TAct::Delete(id) => {
                 if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
                 self.confirm_focus = super::confirm::Choice::Cancel;
-                self.ask = Some(Ask::Delete(id));
+                self.open_question(Ask::Delete(id));
                 Act::Redraw
             }
             TAct::Patch(id, m) => Act::TaskPatch(id, m),
@@ -1065,6 +1070,24 @@ impl Page {
     pub fn answer(&mut self, n: i32) -> Act { self.answer_scope(n) }
 
     pub fn cancel_ask(&mut self) { self.ask = None; if let Some(ed) = self.editor.as_mut() { ed.take_pending(); } }
+
+    fn open_question(&mut self, ask: Ask) {
+        self.drag = None;
+        self.resize = None;
+        self.pressed = None;
+        self.card_press = None;
+        self.hover = None;
+        self.ctx = None;
+        self.menu = None;
+        self.unpeek();
+        self.close_preview();
+        self.ask = Some(ask);
+    }
+
+    pub(super) fn set_scope_context(&mut self, calendars: Vec<serde_json::Value>, me: Vec<String>) {
+        self.scope_calendars = calendars;
+        self.scope_me = me;
+    }
 
     pub fn ask_move_pub(&mut self, id: String, to: NaiveDateTime, all_day: bool) -> Act { self.ask_move(id, to, all_day) }
 
@@ -1170,7 +1193,7 @@ impl Page {
 
     pub(super) fn confirm_split(&mut self, uid: String, summary: String, plan: Option<crate::cal_editor::FinishSplit>) {
         self.confirm_focus = super::confirm::Choice::Cancel;
-        self.ask = Some(Ask::FinishSplit { uid, summary, plan });
+        self.open_question(Ask::FinishSplit { uid, summary, plan });
     }
 
     /// Every icon-only button on screen with its tip, in reading order: the keyboard's stops of
@@ -1645,8 +1668,7 @@ impl Page {
             if r.to == (r.start, r.end) { return Act::Redraw; }
             let series = self.occ(&r.id).is_some_and(|o| o.rid.is_some());
             if series {
-                let start_changed = self.occ(&r.id).is_some_and(|occ| occ.start != r.to.0);
-                self.set_scope(ScopeFor::Resize(r.id, r.to.0, r.to.1), start_changed);
+                self.set_scope(ScopeFor::Resize(r.id, r.to.0, r.to.1));
                 return Act::Redraw;
             }
             return Act::Resize(r.id, r.to.0, r.to.1, 2);
@@ -1732,30 +1754,39 @@ impl Page {
         if o.kind != 0 { return Act::Say("Delete it from its own view.".into()); }
         if !self.writable(&o.calendar) { return Act::Say("This calendar is read-only.".into()); }
         self.confirm_focus = super::confirm::Choice::Cancel;
-        if o.rid.is_some() { self.set_scope(ScopeFor::Delete(id), false); }
-        else { self.ask = Some(Ask::Delete(id)); }
+        if o.rid.is_some() { self.set_scope(ScopeFor::Delete(id)); }
+        else { self.open_question(Ask::Delete(id)); }
         Act::Redraw
     }
 
     fn ask_move(&mut self, id: String, to: NaiveDateTime, all_day: bool) -> Act {
         let series = self.occ(&id).is_some_and(|o| o.rid.is_some());
         if series {
-            let start_changed = self.occ(&id).is_some_and(|occ| occ.start != to || occ.all_day != all_day);
-            self.set_scope(ScopeFor::Move(id, to, all_day), start_changed);
+            self.set_scope(ScopeFor::Move(id, to, all_day));
             Act::Redraw
         } else { Act::Move(id, to, all_day, 2) }
     }
 
-    fn set_scope(&mut self, scope: ScopeFor, start_changed: bool) {
+    fn set_scope(&mut self, scope: ScopeFor) {
         use crate::{cal_editor as ce, calendar};
         let id = match &scope { ScopeFor::Delete(id) | ScopeFor::Move(id, ..) | ScopeFor::Resize(id, ..) | ScopeFor::Color(id, ..) => id };
-        self.following_refusal = self.split_masters.get(calendar::base_id(id)).and_then(|master| {
-            let rid = calendar::rid_of(id)?;
-            let refusal = if matches!(scope, ScopeFor::Delete(_)) { ce::split_date_refusal(master, rid) }
-                else { ce::split_edit_refusal(master, rid, &serde_json::Map::new()) };
-            refusal.or_else(|| (start_changed && ce::has_exclusion_rules(master)).then_some(ce::SPLIT_EXCLUSION))
-        });
-        self.ask = Some(Ask::Scope(scope));
+        self.single_refusal = None;
+        self.following_refusal = None;
+        if let (Some(master), Some(rid)) = (self.split_masters.get(calendar::base_id(id)), calendar::rid_of(id)) {
+            let out = match &scope {
+                ScopeFor::Move(id, to, all_day) => Some(Editor::move_occurrence(master, id, *to, *all_day, &self.scope_calendars, &self.scope_me)),
+                ScopeFor::Resize(id, start, end) => Some(Editor::resize_occurrence(master, id, *start, *end, &self.scope_calendars, &self.scope_me)),
+                _ => None,
+            };
+            if let Some(out) = out {
+                let (data, _) = ce::build_data(&out.form, out.event.as_ref(), out.occ.as_ref().map(|(_, s, e)| (*s, *e)));
+                self.single_refusal = out.event.as_ref().and_then(|event| ce::single_edit_refusal(event, &data));
+                self.following_refusal = ce::split_edit_refusal(master, rid, &data);
+            } else if matches!(scope, ScopeFor::Delete(_)) {
+                self.following_refusal = ce::split_date_refusal(master, rid);
+            }
+        }
+        self.open_question(Ask::Scope(scope));
     }
 
     fn answer_scope(&mut self, n: i32) -> Act {
@@ -1777,8 +1808,20 @@ impl Page {
     }
 
     fn confirm_delete(&mut self, id: String, scope: i32) -> Act {
-        if self.editor.as_ref().and_then(Editor::event_id) == Some(crate::calendar::base_id(&id)) { self.editor = None; }
+        if let Some(ed) = self.editor.as_mut().filter(|ed| ed.event_id() == Some(crate::calendar::base_id(&id))) {
+            ed.busy = true;
+            ed.error = None;
+            self.pending_editor_delete = Some(id.clone());
+        }
         Act::Delete(id, scope)
+    }
+
+    pub(super) fn editor_delete_done(&mut self, id: &str, result: &Result<(), String>) {
+        if self.pending_editor_delete.as_deref() != Some(id) { return; }
+        self.pending_editor_delete = None;
+        if self.editor.as_ref().and_then(Editor::event_id) == Some(crate::calendar::base_id(id)) {
+            self.editor_done(result.clone());
+        }
     }
 
     fn confirm_action(&mut self) -> Act {
@@ -1792,7 +1835,8 @@ impl Page {
 
     fn scope_refusal(&self, n: i32) -> Option<&'static str> {
         match (&self.ask, n) {
-            (Some(Ask::SaveScope), 0) => self.single_refusal,
+            (Some(Ask::SaveScope | Ask::Scope(ScopeFor::Move(..) | ScopeFor::Resize(..))), 0) => self.single_refusal,
+            (Some(Ask::Scope(ScopeFor::Color(..))), 1) => Some(crate::cal_editor::COLOR_SCOPE_REFUSAL),
             (Some(Ask::Scope(_) | Ask::SaveScope), 1) => self.following_refusal,
             _ => None,
         }
@@ -1818,7 +1862,7 @@ impl Page {
                     self.following_refusal = out.id.as_deref().and_then(|id| self.split_masters.get(crate::calendar::base_id(id)))
                         .zip(out.occ.as_ref()).and_then(|(master, (rid, _, _))| crate::cal_editor::split_edit_refusal(master, rid, &data));
                     ed.keep_pending(out);
-                    self.ask = Some(Ask::SaveScope);
+                    self.open_question(Ask::SaveScope);
                     Act::Redraw
                 }
                 Some(out) => { ed.busy = true; ed.error = None; Act::Save(Box::new(SaveReq { out, scope: 2 })) }
@@ -2505,7 +2549,7 @@ impl Page {
             Ask::Scope(ScopeFor::Delete(_)) => ("Delete a repeating event", "Which events do you want to delete?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Move(..)) => ("Move a repeating event", "Which events do you want to move?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Scope(ScopeFor::Resize(..)) => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
-            Ask::Scope(ScopeFor::Color(..)) => ("Recolour a repeating event", "Which events do you want to recolour?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
+            Ask::Scope(ScopeFor::Color(..)) => ("Recolour a repeating event", "Which events do you want to recolour?", vec![("This event", 0), ("All events", 2)]),
             Ask::SaveScope => ("Change a repeating event", "Which events do you want to change?", vec![("This event", 0), ("This and following events", 1), ("All events", 2)]),
             Ask::Delete(id) if self.tasks.iter().any(|t| &t.id == id) => ("Delete this task?", "It is removed from its list.", vec![]),
             Ask::Delete(_) => ("Delete this event?", "If you organise it, guests are told.\nThe event is removed from the calendar.", vec![]),
@@ -3498,14 +3542,14 @@ impl Page {
             CtxAct::Color(id, color) => {
                 if self.occ(&id).is_some_and(|o| o.rid.is_some()) {
                     self.close_preview();
-                    self.set_scope(ScopeFor::Color(id, color), false);
+                    self.set_scope(ScopeFor::Color(id, color));
                     Act::Redraw
                 } else { Act::SetColor(id, color, 2) }
             }
             CtxAct::New(t, all_day) => Act::New(t, t + self.length(), all_day),
             CtxAct::SubRefresh(id) => Act::SubRefresh(id),
             CtxAct::SubEdit(id) => Act::SubEdit(id),
-            CtxAct::SubRemove(id) => { self.confirm_focus = super::confirm::Choice::Cancel; self.ask = Some(Ask::Unsubscribe(id)); Act::Redraw }
+            CtxAct::SubRemove(id) => { self.confirm_focus = super::confirm::Choice::Cancel; self.open_question(Ask::Unsubscribe(id)); Act::Redraw }
             CtxAct::TaskOpen(id) => self.select_task(Some(id)),
             CtxAct::TaskDone(id, done) => Act::TaskDone(id, done),
             CtxAct::TaskSubtask(id) => {
@@ -3524,7 +3568,7 @@ impl Page {
             CtxAct::TaskDelete(id) => {
                 if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
                 self.confirm_focus = super::confirm::Choice::Cancel;
-                self.ask = Some(Ask::Delete(id));
+                self.open_question(Ask::Delete(id));
                 Act::Redraw
             }
             CtxAct::DueMenu(id) => {
@@ -3845,7 +3889,7 @@ mod tests {
         p.split_masters.insert("series".into(), serde_json::json!({"start":"2026-11-23T09:00:00",
             "recurrenceRule":{"frequency":"weekly"},"recurrenceOverrides":{rid:{}}}));
         let from = crate::recurrence::parse_local(rid).unwrap();
-        p.set_scope(ScopeFor::Move(id.clone(), from, false), false);
+        p.set_scope(ScopeFor::Move(id.clone(), from, false));
         drawn(&mut p);
         let rect = p.hits.iter().find(|(hit, _)| *hit == Hit::ScopeOpt(1)).unwrap().1;
         assert_eq!(p.tip_at(rect.cx(), rect.cy()).unwrap().1, "This occurrence is outside the main repeat rule.");
@@ -3854,7 +3898,7 @@ mod tests {
         assert!(matches!(p.key(&KeyName::Char('2'), Mods::default(), None), Act::Redraw));
         assert!(p.has_ask());
         assert!(matches!(p.key(&KeyName::Char('1'), Mods::default(), None), Act::Move(_, _, _, 0)));
-        p.set_scope(ScopeFor::Move(id, from, false), false);
+        p.set_scope(ScopeFor::Move(id, from, false));
         assert!(matches!(p.key(&KeyName::Char('3'), Mods::default(), None), Act::Move(_, _, _, 2)));
     }
 
@@ -3986,6 +4030,76 @@ mod tests {
         p.pointer_move(r.cx() + 20.0, r.cy());
         p.release(r.cx() + 20.0, r.cy());
         assert!(p.preview.is_none());
+    }
+
+    #[test]
+    fn rereview_horizontal_edge_motion_does_not_resize_a_short_event() {
+        let mut p = with_event(None);
+        p.set_view(View::Week);
+        p.occs[0].start = p.today.and_hms_opt(9, 0, 0).unwrap();
+        p.occs[0].end = p.occs[0].start + Duration::minutes(10);
+        drawn(&mut p);
+        let edge = p.hits.iter().find(|(h, _)| *h == Hit::Resize("e".into(), false)).unwrap().1;
+        p.press(edge.cx(), edge.cy(), 1);
+        p.pointer_move(edge.cx() + 20.0, edge.cy());
+        assert!(matches!(p.release(edge.cx() + 20.0, edge.cy()), Act::Redraw));
+        assert!(p.preview.is_none());
+    }
+
+    #[test]
+    fn rereview_a_confirmation_cancels_drags_and_resizes_before_the_next_release() {
+        for resizing in [false, true] {
+            let mut p = with_event(None);
+            p.set_view(View::Week);
+            p.occs[0].start = p.today.and_hms_opt(9, 0, 0).unwrap();
+            p.occs[0].end = p.occs[0].start + Duration::hours(1);
+            drawn(&mut p);
+            let r = if resizing { p.hits.iter().find(|(h, _)| *h == Hit::Resize("e".into(), false)).unwrap().1 }
+                else { p.rect_of_event("e").unwrap() };
+            let (x, y) = (r.cx(), r.cy());
+            p.press(x, y, 1);
+            p.pointer_move(x, y + p.hour_h);
+            assert!(matches!(p.key(&KeyName::Delete, Mods::default(), None), Act::Redraw) && p.has_ask());
+            p.key(&KeyName::Escape, Mods::default(), None);
+            let result = p.release(x, y + p.hour_h);
+            assert!(!matches!(result, Act::Move(..) | Act::Resize(..)), "{result:?}");
+            assert!(!p.has_ask());
+        }
+    }
+
+    #[test]
+    fn rereview_confirmed_delete_keeps_the_editor_until_the_write_succeeds() {
+        let mut p = with_event(None);
+        let event = serde_json::json!({"id":"e", "title":"Old", "start":"2026-12-12T09:00:00", "calendarIds":{"a":true}});
+        let mut ed = Editor::edit(event, "e".into(), None, &[], vec![]);
+        ed.set_title("Draft");
+        p.editor = Some(ed);
+        drawn(&mut p);
+        let r = p.editor.as_ref().unwrap().delete_rect();
+        p.press(r.cx(), r.cy(), 1);
+        p.release(r.cx(), r.cy());
+        assert!(p.has_ask());
+        drawn(&mut p);
+        let r = p.hits.iter().find(|(hit, _)| *hit == Hit::ConfirmYes).unwrap().1;
+        p.press(r.cx(), r.cy(), 1);
+        assert!(matches!(p.release(r.cx(), r.cy()), Act::Delete(id, 2) if id == "e"));
+        assert_eq!(p.editor.as_ref().map(|ed| ed.form().title), Some("Draft".into()));
+        assert!(p.editor.as_ref().unwrap().busy);
+        p.editor_delete_done("e", &Err("Server refused deletion".into()));
+        let ed = p.editor.as_ref().unwrap();
+        assert_eq!(ed.form().title, "Draft");
+        assert_eq!(ed.error.as_deref(), Some("Server refused deletion"));
+        assert!(!ed.busy);
+        drawn(&mut p);
+        let r = p.editor.as_ref().unwrap().delete_rect();
+        p.press(r.cx(), r.cy(), 1);
+        p.release(r.cx(), r.cy());
+        drawn(&mut p);
+        let r = p.hits.iter().find(|(hit, _)| *hit == Hit::ConfirmYes).unwrap().1;
+        p.press(r.cx(), r.cy(), 1);
+        assert!(matches!(p.release(r.cx(), r.cy()), Act::Delete(id, 2) if id == "e"));
+        p.editor_delete_done("e", &Ok(()));
+        assert!(p.editor.is_none());
     }
 
     #[test]

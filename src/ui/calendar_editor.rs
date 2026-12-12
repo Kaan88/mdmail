@@ -272,7 +272,8 @@ impl Editor {
         let notes = ce::description_text(&event);
         e.notes.set_text(&notes);
         if !all_day { e.zone.field_mut().set_text(event["timeZone"].as_str().unwrap_or("")); }
-        e.set_times(start, if all_day && end > start { end - Duration::days(1) } else { end }, all_day);
+        let picker_end = if all_day { ce::all_day_last_date(start, end).and_time(chrono::NaiveTime::MIN) } else { end };
+        e.set_times(start, picker_end, all_day);
         let (rep, custom) = ce::repeat_choice(&event);
         e.repeat = rep;
         e.custom = custom;
@@ -380,6 +381,8 @@ impl Editor {
     pub fn request_save(&mut self) { self.act = EdAct::Save; }
     #[cfg(test)]
     pub(super) fn request_delete(&mut self) { self.activate(EHit::Delete); }
+    #[cfg(test)]
+    pub(super) fn delete_rect(&self) -> Rect { self.hit_rect(&EHit::Delete) }
     pub fn set_title(&mut self, t: &str) { self.title.field_mut().set_text(t); }
     pub fn set_location(&mut self, t: &str) { self.location.field_mut().set_text(t); }
     pub fn set_link(&mut self, t: &str) { self.link.field_mut().set_text(t); }
@@ -428,6 +431,28 @@ impl Editor {
     pub fn set_range(&mut self, start: NaiveDateTime, end: NaiveDateTime) {
         let all = self.all_day.on();
         self.set_times(start, end, all);
+    }
+
+    fn for_gesture(master: &Value, id: &str, cals: &[Value], me: &[String]) -> Editor {
+        let rid = crate::calendar::rid_of(id);
+        let occ = rid.map(|rid| {
+            let (start, end, _) = ce::occurrence_of(master, Some(rid));
+            (rid.to_owned(), start, end)
+        });
+        let event = rid.map_or_else(|| master.clone(), |rid| ce::occurrence_event(master, rid));
+        Editor::edit(event, id.to_owned(), occ, cals, me.to_vec())
+    }
+
+    pub(super) fn move_occurrence(master: &Value, id: &str, to: NaiveDateTime, all_day: bool, cals: &[Value], me: &[String]) -> Out {
+        let ed = Self::for_gesture(master, id, cals, me);
+        let start = if all_day { to } else { crate::recurrence::local_to_zone(to, ed.time_zone()) };
+        ed.moved(start)
+    }
+
+    pub(super) fn resize_occurrence(master: &Value, id: &str, start: NaiveDateTime, end: NaiveDateTime, cals: &[Value], me: &[String]) -> Out {
+        let ed = Self::for_gesture(master, id, cals, me);
+        let own_clock = |wall| crate::recurrence::local_to_zone(wall, ed.time_zone());
+        ed.resized(own_clock(start), own_clock(end))
     }
 
     /// The save of the occurrence moved to `start` (the event's own clock), its length kept.
@@ -1614,6 +1639,19 @@ mod tests {
         let mut p = Painter::new(&mut bmp, gfx, 1.0);
         let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
         e.draw(&mut p, &mdshared_ui::theme::LIGHT, area, area, &crate::ui::metrics::Metrics::DEFAULT, true, NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+    }
+
+    #[test]
+    fn rereview_hidden_time_notes_only_save_keeps_imported_duration() {
+        for (start, duration) in [("2026-11-27T09:30:00", "PT3H"), ("2026-11-27T09:30:00", "P1DT2H")] {
+            let event = serde_json::json!({"id":"e", "title":"Review", "start":start, "duration":duration,
+                "showWithoutTime":true, "calendarIds":{"c1":true}});
+            let mut ed = Editor::edit(event, "e".into(), None, &cals(), vec![]);
+            ed.set_notes("Updated notes");
+            let out = ed.save_out().unwrap();
+            let (data, _) = ce::build_data(&out.form, out.event.as_ref(), None);
+            assert_eq!(serde_json::Value::Object(data), serde_json::json!({"description":"Updated notes"}));
+        }
     }
 
     #[test]

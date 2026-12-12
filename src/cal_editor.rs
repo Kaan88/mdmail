@@ -280,8 +280,7 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     };
     let start_changed = type_changed || old_times.is_none_or(|(s, _)| if f.all_day { s.date() != start.date() } else { !same_picker_time(s, start) });
     let end_changed = type_changed || old_times.is_none_or(|(s, en)| if f.all_day {
-        let last = if en > s { (en - Duration::seconds(1)).date() } else { s.date() };
-        last != f.end.date()
+        all_day_last_date(s, en) != f.end.date()
     } else { !same_picker_time(en, f.end) });
     let old_zone = event.and_then(|e| e["timeZone"].as_str()).map(str::trim).filter(|zone| !zone.is_empty());
     let tz_changed = type_changed || !f.all_day && old_zone != f.tz.as_deref();
@@ -456,6 +455,27 @@ pub fn description_text(e: &Value) -> String {
 
 const OVERRIDE_KEYS: [&str; 13] = ["title", "description", "descriptionContentType", "locations", "virtualLocations",
     "freeBusyStatus", "participants", "alerts", "useDefaultAlerts", "color", "status", "showWithoutTime", "timeZone"];
+
+pub(crate) const COLOR_SCOPE_REFUSAL: &str = "Choose this event or all events to change the colour.";
+
+pub(crate) fn color_only(data: &Map<String, Value>) -> Option<&Value> {
+    data.get("color").filter(|_| data.len() == 1)
+}
+
+/// Recolouring never creates a successor series or writes an unchanged colour.
+pub(crate) fn color_patch(master: &Value, rid: Option<&str>, color: &Value, scope: i32) -> Result<Map<String, Value>, &'static str> {
+    let original = if let Some(rid) = rid.filter(|_| scope != 2) {
+        recurrence::override_entry(master, rid).and_then(|(_, p)| p.get("color")).unwrap_or(&master["color"])
+    } else { &master["color"] };
+    let same_color = original == color || original.as_str().zip(color.as_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if same_color { return Ok(Map::new()); }
+    let data = Map::from_iter([("color".into(), color.clone())]);
+    match (rid, scope) {
+        (Some(rid), 0) => Ok(override_patch(master, rid, occurrence_override(master, rid, &data))),
+        (Some(_), 1) => Err(COLOR_SCOPE_REFUSAL),
+        _ => Ok(data),
+    }
+}
 
 pub fn single_edit_refusal(event: &Value, data: &Map<String, Value>) -> Option<&'static str> {
     if data.contains_key("privacy") { return Some("Visibility applies to a series. Choose this and following events or all events."); }
@@ -741,6 +761,11 @@ pub fn occurrence_of(e: &Value, rid: Option<&str>) -> (NaiveDateTime, NaiveDateT
     if let Some(o) = recurrence::occurrence_at(e, rid) { return (o.start, o.end, o.patch); }
     let start = e["start"].as_str().and_then(parse_local).unwrap_or_else(|| Local::now().naive_local());
     (start, start.checked_add_signed(recurrence::event_duration(e)).unwrap_or(start), None)
+}
+
+/// The editor shows an inclusive end date for an event with an exclusive end time.
+pub fn all_day_last_date(start: NaiveDateTime, end: NaiveDateTime) -> NaiveDate {
+    if end > start { (end - Duration::nanoseconds(1)).date() } else { start.date() }
 }
 
 /// The editor's repeat choice for an event's first rule: 0 none, 1 daily, 2 weekly, 3 monthly,
@@ -1283,6 +1308,7 @@ pub(crate) fn has_exclusion_rules(master: &Value) -> bool {
 }
 
 pub(crate) fn split_edit_refusal(master: &Value, rid: &str, data: &Map<String, Value>) -> Option<&'static str> {
+    if color_only(data).is_some() { return Some(COLOR_SCOPE_REFUSAL); }
     if let Some(reason) = split_date_refusal(master, rid) { return Some(reason); }
     let key = rule_key(master);
     let desired = rule_edit(data, key);
@@ -1348,6 +1374,11 @@ pub fn effective_scope(master: &Value, rid: &str, choice: i32) -> i32 {
 pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, choice: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> Result<usize, String> {
     if data.is_empty() { return Ok(0); }
     let mid = master["id"].as_str().unwrap_or("").to_string();
+    if let Some(color) = color_only(data) {
+        let patch = color_patch(master, Some(rid), color, choice)?;
+        if !patch.is_empty() { update(c, &mid, patch, false)?; }
+        return Ok(0);
+    }
     let old_start = occ_start.unwrap_or_else(|| occurrence_of(master, Some(rid)).0);
     let split_source = if choice == 1 {
         if let Some(reason) = split_edit_refusal(master, rid, data) { return Err(reason.into()); }

@@ -95,13 +95,21 @@ planned, or delete it:
     visibility with a hint, calendar colour or a swatch, calendar-default reminders, linked
     attachments and a Duplicate footer action. Custom colour entry and managed file uploads
     remain outside this change.
-  - The editor shows the calendar's current default reminders. The local scheduler still
-    uses the server's stored copy for events using calendar defaults when one exists. Changing
-    that precedence needs verification of Stalwart's acknowledgement and default-alert IDs.
+  - Later: Verify the default-reminder source. The editor shows the calendar's current defaults.
+    The local scheduler still uses the server's stored copy for events using calendar defaults
+    when one exists. Changing that precedence needs verification of Stalwart's acknowledgement
+    and default-alert IDs.
   - *Task, edit:* side panel only, no full view. Fields: title, description, add subtask, due date
     with "Include time", recurrence, priority, status, reminder; Delete, Cancel, Save.
   - *Task row right-click menu (done in 0.12.0, #29):* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
     (Del). mdmail's task rows have no context menu.
+  - Later: Normalize surrounding whitespace in guest names and rebase one-off guest overrides when splitting a series.
+  - Later: Preserve the intended instant when moving or duplicating an event in the repeated hour at the end of daylight saving time.
+  - Later: Verify which saved occurrence or series should supply the copy when Duplicate first saves a recurring event.
+  - Later: Handle attachment ID collisions when another edit adds a link while the editor is open.
+  - Later: Bound the alarm expansion padding budget and handle active exceptions to cancelled master events.
+  - Later: Add a keyboard shortcut for event previews and review when the editor labels its action Save or Save and send.
+  - Later: Handle movement within the same agenda row.
 - Done in 0.12.0 (#27): **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
   Spam; there it must be Not spam (`notspam`, which mail.rs already supports).
 - Done in 0.12.0 (#35): **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients
