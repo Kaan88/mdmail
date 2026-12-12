@@ -48,6 +48,16 @@ planned, or delete it:
 
 ## Completed
 
+- **Reader details and spam analysis (0.13.0, #33 and #35).** Show details has two columns with
+  selectable values, authentication chips, spam scores and the Stalwart AI review. The collapsed
+  header shows a verdict-only chip for spam. It shares the trusted spam verdict with the banner.
+  Stalwart's SMTP checks stay trusted through the ordered fields before `Return-Path` or the next
+  `Received` hop. `X-Spam-Status` takes precedence over legacy score headers. Local delivery with
+  a bare `No` is shown as clean and not scanned. Reader security and banner actions use the
+  message's account. Complete recipient lists are selectable, and clicking a detail value keeps the
+  conversation card open. Expanded recipients respect the card inset and clear the action buttons.
+  The sender menu becomes active after loading.
+
 - **Filterable folder destinations [T-003].** Message Move and Copy to account use the toolkit
   folder picker, including the list and reader cascades. Folder reparenting, Files Move and mail
   rule destinations use it too. Searches match accented names with or without diacritics.
@@ -141,25 +151,8 @@ planned, or delete it:
   while the composer closes and the undo toast animates; the review fixes added a page-hold wake
   (`Timer::PageHold`) after that build. Next time: leave it frozen and take a dump
   (`procdump -ma <pid>`) to see the UI thread.
-- **AI panel toggle needs two clicks after another page (owner, 2026-12-11, after 0.12.0).** The
-  panel staying open across pages (#32) is wanted, but coming back to Mail from another page, the
-  rail button that opens and closes the assistant drawer takes two clicks to close it: the
-  button's state and the panel's disagree after the return (`ai.open` vs the kept panel,
-  `assistant_panel.rs`, `Shell::after`).
-- **Spam score: copy Bulwark 1:1 (owner, 2026-12-11, after 0.12.0).** mdmail shows the chip
-  ("Clean · -3.40") in the header next to "to me" on every message; the owner doesn't want it
-  there all the time. Bulwark shows no chip in the collapsed header. Its Show details is a two-
-  column panel:
-  - left: *Recipients & routing* (From with name over address, To, Sent, Received),
-    *Identifiers & threading* (Message ID, Thread ID, monospace), *Spam analysis* (Verdict pill,
-    Score, Level stars, Header);
-  - right: *Authentication & security* as green pass chips with their domain (SPF, DKIM, DMARC
-    with its policy, Reverse DNS with the IP, and "Spam Score 1.3 · ham" as one of the chips),
-    *Message properties* (Subject, Size · type).
-  Header line: "To: <address>" and "^ Hide details". Move the chip into the details and match
-  this layout (the owner's screenshot of Bulwark, 2026-12-11).
-  **Owner's answer:** keep a header chip only when the verdict is spam; every score stays in the
-  details.
+- Done in 0.13.0: **AI panel toggle needs two clicks after another page.** The rail and reader
+  drawer buttons use the panel's open state, so the first click closes it after returning to Mail.
 - Done in 0.13.0: **Smarter completion and name-aware spell check (owner, 2026-12-11).**
   - *Completion:* Gmail-like ghost text for the owner's common replies and phrases ("I'm
     available …" and the like), learned from their own sent mail. Build on `src/smart_compose.rs`,
@@ -193,7 +186,7 @@ planned, or delete it:
     records from literal to hashed keys. Learned names are new in PR #42, so released builds
     have no legacy literal records.
   - **Later, from PR #42 third review:** check ghost placement for centred and styled text.
-- **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
+- Done in 0.13.0: **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
   `Winit Thread Event Target`, which `EventLoopProxy` posts to) is marked visible, so Hub's
@@ -204,10 +197,10 @@ planned, or delete it:
   `Msg::Quit` through the dead proxy, so nothing quits. The installer can't go on until the
   process is killed. A `WM_CLOSE` to the main window alone followed by the quit signal exits in
   0.5 s; one to the helper window, alone or with the main window, never exits (scratch test
-  `closetest.ps1`). **Fix:** swallow `WM_CLOSE` on the helper window (subclass it in the toolkit's
-  Windows host, so mdview, mdedit and the other toolkit apps under Hub are covered too; or in
-  `src/platform/win.rs` for mdmail alone). As a backstop, `start_quit_listener` could post to the
-  main window itself rather than through the proxy.
+  `closetest.ps1`). **Fix:** mdmail subclasses the helper to ignore `WM_CLOSE` and preserves the
+  visible style winit needs during native modal loops. The installer signal and draft-save
+  completions wake the main window directly, even when the proxy target is gone. A failed draft
+  save requires explicit confirmation before mdmail can discard unsaved changes and quit.
 - **Search results act with the open folder's role.** While searching, Delete, Archive's label and
   the shared-account permission check use the open folder's role, not each message's own folder
   (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a
@@ -227,30 +220,16 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 - **Reply spacing (#31):** the draft round-trip test now ignores every empty paragraph, not only
   the added one; the plain-text composer loses its "Write your message" placeholder on a reply; a
   reply sent without typing starts with two blank lines; a reply reopened from Drafts loses the gap.
-- **AI chat across pages (#32):** after a sync reset hides the assistant, focus can stay on the
-  closed panel; one test only checks anything when no assistant is set up; the "Return to Mail"
-  refusal text reads oddly when already in Mail.
-- **Reader header (#33):** the draw-side `to_w` in `draw_sender_header` lacks `.max(1.0)`; the
-  sender shows a hand cursor while the message loads but a click does nothing; in a conversation
-  the expanded To/Cc text runs to the card border (ignores the 15 px inner pad).
+- Done in 0.13.0: **AI chat across pages (#32).** A settings sync that closes the assistant
+  releases its focus, the unconfigured reset test uses explicit settings, and the draft refusal
+  explains what to do when a composer is already open in Mail.
 - **Markdown in Files (#34):** dead `#anchor` and relative links still show a hand cursor; a link
   opens on release even if the press started elsewhere; absolute local image paths are read from
   disk; the page is parsed and first laid out on the UI thread (one very large block can stall
   briefly); the scroll position jumps when the width changes; syntect grows the binary.
-- **Show details (#35):** the spam banner still reads every spam header in the message, so a
-  planted header can raise it; conversation cards no longer show a spam chip; a server whose SMTP
-  hostname has a different registered domain from the JMAP URL gets no chip; demo mode loses its
-  chip (demo headers have no Received); in a conversation a click on the open card's details text
-  collapses the card, and detail values (Message-ID) can't be selected or copied; "Reported by"
-  can name the wrong header; a bare SPF result is labelled "SPF (HELO)"; Bcc-only mail has no way
-  to open the details.
-- **Spam reading, same-server limits (#35, Fable):** the trusted top run accepts any `X-Spam*`
-  name, while Stalwart's ingest writes only `Delivered-To` and `X-Spam-Status`; a user of the same
-  server sending over JMAP from an unsigned domain can put `X-Spam-Score`, `X-Spam-LLM` or
-  `X-Spam-Result` first and have it read (and `X-Spam-Score`'s word wins over the server's
-  `X-Spam-Status: Yes`). Narrow the run to the two names or prefer `X-Spam-Status`. The chip for
-  JMAP own-account mail still needs a score header in the top run (ingest writes none). No test for
-  current `X-Spam-Status: Yes` with an old numeric `X-Spam-Score`.
+- **Spam header provenance (#35):** an SMTP hostname under a different registered domain from the
+  JMAP URL needs a way to identify it as the account's server. Supplemental SMTP checks without
+  the expected trusted trace and end marker need independent server provenance.
 
 ## Archived and deferred
 

@@ -1,20 +1,23 @@
-//! The worker -> UI path: any thread hands the UI thread a message through the window host's
-//! `Proxy` (`mdshared_ui::host::Proxy::send`), which wakes the loop and delivers it to
-//! `App::message` on the UI thread. `app.rs`'s sign-in and restore, the push stream, the folder
-//! and list loads and the automation channel post here.
+//! The worker -> UI path. Windows posts a wake to the main window, which reads the next
+//! message from the outbox. Other hosts use their event-loop proxy to deliver messages.
+//! Sign-in and restore, the push stream, the folder and list loads and automation post here.
 //!
 //! What is posted before the window exists (a worker started early, an automation line that
 //! arrives while the window is being made) waits in a bounded queue and goes out, in order,
-//! when the window attaches its proxy. After the window is gone nothing is queued: the message
+//! when the window attaches. After the window is gone nothing is queued: the message
 //! is dropped and `post` answers false, so a worker can stop.
 use std::collections::VecDeque;
 
 /// How many messages wait for the window at most; past that the oldest go.
 pub const QUEUE_MAX: usize = 256;
 
-type Sink<M> = Box<dyn Fn(M) -> bool + Send>;
+enum Sink<M> {
+    Proxy(Box<dyn Fn(M) -> bool + Send>),
+    #[cfg(windows)]
+    Window(Box<dyn Fn() -> bool + Send>),
+}
 
-/// Where messages go: the window's proxy once attached, a queue before.
+/// Holds messages until the window attaches. A Windows window also reads messages from this queue.
 pub struct Outbox<M> {
     sink: Option<Sink<M>>,
     queue: VecDeque<M>,
@@ -32,12 +35,24 @@ impl<M> Outbox<M> {
     /// its loop refused the message) and it was dropped.
     pub fn post(&mut self, m: M) -> bool {
         if self.closed { return false; }
-        if let Some(sink) = &self.sink {
-            if sink(m) { return true; }
-            // the loop is gone: nothing more will be delivered
-            self.closed = true;
-            self.sink = None;
-            return false;
+        match &self.sink {
+            Some(Sink::Proxy(send)) => {
+                if send(m) { return true; }
+                self.close();
+                return false;
+            }
+            #[cfg(windows)]
+            Some(Sink::Window(wake)) => {
+                // One wake is outstanding for a nonempty queue. Hold the outbox lock across
+                // posting and enqueueing so the UI cannot read before the message is stored.
+                if self.queue.is_empty() && !wake() {
+                    self.close();
+                    return false;
+                }
+                self.queue.push_back(m);
+                return true;
+            }
+            None => {}
         }
         if self.queue.len() >= QUEUE_MAX {
             self.queue.pop_front();
@@ -54,7 +69,26 @@ impl<M> Outbox<M> {
         for m in self.queue.drain(..) {
             if !sink(m) { self.closed = true; return; }
         }
-        self.sink = Some(Box::new(sink));
+        self.sink = Some(Sink::Proxy(Box::new(sink)));
+    }
+
+    #[cfg(windows)]
+    fn attach_window(&mut self, wake: impl Fn() -> bool + Send + 'static) {
+        if self.closed { return; }
+        if !self.queue.is_empty() && !wake() {
+            self.close();
+            return;
+        }
+        self.sink = Some(Sink::Window(Box::new(wake)));
+    }
+
+    #[cfg(windows)]
+    fn receive(&mut self) -> Option<M> {
+        let Some(Sink::Window(wake)) = &self.sink else { return None };
+        let message = self.queue.pop_front();
+        // Let the host dispatch one message at a time so it can honor Cx::exit between them.
+        if !self.queue.is_empty() && !wake() { self.close(); }
+        message
     }
 
     /// The window is gone: drop what waits and refuse what comes.
@@ -90,6 +124,14 @@ pub fn hop(f: impl FnOnce(&mut super::window::Shell, &mut mdshared_ui::host::Cx<
 pub(super) fn attach(proxy: mdshared_ui::host::Proxy<super::Msg>) {
     outbox().attach(move |m| proxy.send(m));
 }
+
+#[cfg(windows)]
+pub(super) fn attach_window(wake: impl Fn() -> bool + Send + 'static) {
+    outbox().attach_window(wake);
+}
+
+#[cfg(windows)]
+pub(super) fn receive() -> Option<super::Msg> { outbox().receive() }
 
 /// The window closed (UI thread, at exit).
 pub(super) fn close() { outbox().close(); }

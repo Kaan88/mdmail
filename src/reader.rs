@@ -146,23 +146,25 @@ pub fn dkim_pass(trust: &crate::auth::Trust, from: &str) -> bool {
 }
 
 /// The trust in the Authentication-Results of message `m` read through `c`'s server.
-pub fn trust_of(m: &Value, c: &Client) -> crate::auth::Trust {
-    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+pub fn trust_of(id: &str, m: &Value, c: &Client) -> crate::auth::Trust {
+    let roles = mail::message_roles(id, m);
     let host = crate::avatars::host_of(&c.base);
     crate::auth::assess(m["headers"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles))
 }
 
-/// The headers of message `m` that `c`'s server wrote itself (the spam score and review are
-/// believed only from these): none for imported, sent or draft mail.
-pub fn spam_headers_of(m: &Value, c: &Client) -> Vec<Value> {
-    let roles: Vec<String> = m["mailboxIds"].as_object().map(|o| o.keys().map(|k| mail::mailbox_role(k)).collect()).unwrap_or_default();
+/// Authentication and spam checks to display for a message from its own account.
+pub fn message_checks<'a>(id: &str, m: &'a Value, c: &Client) -> (crate::auth::Trust, &'a [Value]) {
+    let roles = mail::message_roles(id, m);
     let host = crate::avatars::host_of(&c.base);
-    crate::auth::server_block(m["headers"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles)).to_vec()
+    crate::auth::detail_checks(m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]), &crate::auth::Origin::of(m, &host, &roles))
 }
 
 /// [`trust_of`] for the message on screen; no verdict when there is no signed-in client.
 pub fn open_trust(m: &Value) -> crate::auth::Trust {
-    ST.with(|s| s.borrow().client.clone()).map(|c| trust_of(m, &c)).unwrap_or_default()
+    ST.with(|s| {
+        let s = s.borrow();
+        s.client.as_ref().map(|c| trust_of(&s.id, m, c)).unwrap_or_default()
+    })
 }
 
 /// Whether an address is on the public internet (not loopback, private, link-local, CGNAT,
@@ -416,7 +418,7 @@ pub fn loaded(c: Arc<Client>, m: &Value, id: &str, prefs: &crate::settings::Snap
     }
     if let Some(part) = invite_part {
         // only the results our server wrote count; a header that is there but not ours reads as "present, unverified"
-        let trust = trust_of(m, &c);
+        let trust = trust_of(id, m, &c);
         f.invite = Some(InviteJob {
             client: c.clone(),
             id: id.to_string(),
@@ -558,7 +560,7 @@ fn banner(id: &str, tone: &str, icon: &str, kicker: &str, title: &str, detail: &
 /// SPF/DKIM/DMARC results do not back the From. "Details" opens the checks themselves.
 fn sender_check_banner(s: &State) -> Option<RxBannerData> {
     let c = s.client.as_ref()?;
-    let t = trust_of(&s.msg, c);
+    let t = trust_of(&s.id, &s.msg, c);
     let from = s.msg["from"][0]["email"].as_str().unwrap_or("");
     let check = crate::auth::sender_check(&t, from)?;
     let tone = match check.status { crate::auth::CheckStatus::Failed => "rose", crate::auth::CheckStatus::Unverified => "amber" };
@@ -887,9 +889,12 @@ pub enum UnsubHow {
 /// How to unsubscribe from the open message's list: one click only when the sender's own aligned
 /// DKIM signature vouches for the message, else the page; a mailto link sends a mail.
 pub fn unsub_how() -> Option<UnsubHow> {
-    let (unsub, m, c) = ST.with(|s| (s.borrow().unsub.clone(), s.borrow().msg.clone(), s.borrow().client.clone()));
+    let (unsub, id, m, c) = ST.with(|s| {
+        let s = s.borrow();
+        (s.unsub.clone(), s.id.clone(), s.msg.clone(), s.client.clone())
+    });
     let un = unsub?;
-    let trust = c.map(|c| trust_of(&m, &c)).unwrap_or_default();
+    let trust = c.map(|c| trust_of(&id, &m, &c)).unwrap_or_default();
     Some(if un.prefers_http() {
         let url = un.http.clone().unwrap_or_default();
         if !valid_unsub_url(&url) { UnsubHow::Invalid("The link is not a web address.".into()) }
