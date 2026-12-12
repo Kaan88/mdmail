@@ -235,6 +235,73 @@ planned, or delete it:
   permission checks use each result's own mailbox, including in mixed selections. Archive
   offers Restore or Move to Inbox when the selection shares the corresponding folder role.
 
+## Later (0.14.0 release review, 2026-12-13)
+
+Whole-release reviews by z.ai and GPT Sol of `v0.13.0...main`, checked against the code. The owner
+released 0.14.0 as is and chose to fix these later. Fix first:
+
+- **Switching sign-in method adds a second account (Medium, confirmed).** Saved logins match by
+  principal, kind and server (`src/login_store.rs:40`), and `save` ignores the repair id
+  (`:612-613`; `src/app.rs:140-168`). "Sign in again" on a password or app-password account with
+  password + authenticator code or browser SSO saves a new oauth row; the old row and its
+  login-scoped state stay, so the account is listed twice. #44 made this switch an ordinary path.
+  Rebind the selected login id after checking server and principal match.
+- **`settings rows` diagnostic prints secrets (Low).** Only `password` rows are masked
+  (`src/ui/window/settings_view.rs:1907-1916`). The new app password or API key (`textarea`,
+  `src/security.rs:540`), the two-step secret and otpauth link (`details`, `:598-601`) and the typed
+  code (`:603`) print in clear. Only with `MDMAIL_AUTOMATION=1` on an `auto-<port>` profile. Mask by
+  key, and extend `settings_rows_diagnostic_masks_every_password_row`.
+- **Changelog 0.14.0 wording.** It doesn't mention the Filters recent-mail preview, the AI approval
+  listing position and affected filters, or Password & sign-in's "How you sign in" and "Sign in
+  again…". Full permissions depend on the Stalwart client allowing
+  `urn:stalwart:oauth:scope:full`. "MCP server list is gone" means from device sync.
+- **Search can't find the own sign-in client (Low).** "Client ID", "Client secret" and "Your own
+  sign-in client" have no catalog entry; "sign in again" maps to Masked addresses
+  (`src/ui/settings_page/catalog.rs`, `src/security.rs:561-585`).
+- **All mail values arriving by sync don't refresh (Medium).** Only the local click handler refreshes
+  the sidebar and the open All mail view (`src/ui/window/all_mail_settings.rs:5-10`); the Files apply
+  arm and the Inbox callback don't (`src/ui/window.rs:5224-5241`).
+
+Rare or pre-existing, recorded only:
+
+- **Trust in the unified mailbox uses the active account (Sol: High; owner's own accounts).**
+  `allow_remote` and "Always from this sender" read the active session's book, not the message's
+  account (`src/main.rs:592-610`, `src/trustbook.rs:403-407`, `src/ui/window/reading.rs:1261-1271`).
+  Turning book sync off copies the book into the device-wide list, whose account tags are ignored
+  on lookup (`src/trustbook.rs:793-805`). The device list was already device-wide before 0.14.0.
+- **Trusted-senders switch race.** Off can copy the book before an in-flight On migration has filed
+  and removed local entries; those senders end up only in the book, which Off doesn't read
+  (`src/trustbook.rs:520-550, 793-805`).
+- **MCP blocks and 0.13.0 peers.** 0.14.0 drops `mcp/` on decode, so a 0.13.0 peer that edits one
+  entry later can rebuild `mcp.json` from a partial map. No impact: the owner has no `mcp.json`.
+- **Mixed-version "Tell accounts apart" and All mail.** Between 0.13.0 and 0.14.0 devices, the marker
+  value can revert (0.13.0 rejects the other build's type), and an old Inbox push omits the new All
+  mail keys. Ends when every device runs 0.14.0.
+- **Save with both forwarding and a filter draft dirty.** Forwarding is written first, the filter
+  job then sees a changed Sieve state and refuses; the filter text stays in the draft
+  (`src/server_settings.rs:2005-2027, 808-823`).
+- **Refresh with a rotated client secret.** Saved-token adoption compares endpoint and client id,
+  not the bound secret (`src/oauth.rs:790-820`); a running instance can pair a new refresh token
+  with a stale secret after a same-id secret change.
+- **Provider error text in sign-in errors.** Browser callback and token errors include the
+  provider's `error_description` verbatim (`src/oauth.rs:336-338, 590-596`).
+- **Typed Client ID lost on reload.** Each Password & sign-in load re-reads the own client and
+  overwrites a half-typed id; no unsaved warning (`src/security.rs:719-745`,
+  `src/ui/window/settings_view.rs:594-596`).
+- **Hand-written Sieve blocks move on a structured save** (pre-existing): external blocks are
+  rendered after managed rules (`src/sieve.rs:119-149, 781-789`).
+- **"Not run on this message" on older AI report formats.** Absence of a parsed verdict is shown as
+  not run, though an older trusted format may carry evidence (`src/ui/window/reading.rs:43-47`,
+  `src/ui/reader_pane.rs:179-185`).
+- **Weak or missing tests.** The diagnostic test supplies only password rows. The trustbook wiring
+  test is source-text only. The drag test runs in demo mode. The structured OAuth test calls helpers
+  directly. #52's landing test asserts a synthesised heading. No test yet for:
+  - 0.13.0 `desktop.*`/DND/calendar-view/protocol records being preserved;
+  - the MCP re-add by a 0.13.0 peer;
+  - the switch upgrade with Mail previously synced;
+  - `restore::connect` with `passwordCode`/`clientSecret`;
+  - two accounts with different trust books.
+
 ## Later (0.13.0 release review, 2026-12-12)
 
 - Reader Show details link has no accessibility-tree node (name, expanded state, activation); PR #45 review, deferred with the a11y stage.
