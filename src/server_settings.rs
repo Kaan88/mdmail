@@ -58,6 +58,9 @@ pub struct Cache {
     /// The forwarding address was typed and not stored yet (a save with forwarding off and
     /// nothing stored keeps it in the field only, as Bulwark does).
     pub fwd_typed: bool,
+    /// The typed address went out with a write that failed or was refused: it waits again (a
+    /// forwarding change whose write is only on its way does not).
+    fwd_waits: bool,
     /// The last write switched the reply off on the server but the filters script still runs it
     /// (the page shows "Still running"). Cleared by the next write of the filters part that works.
     pub vac_off_failed: bool,
@@ -101,6 +104,9 @@ pub struct Cache {
     pub tpl_gen: u64,
     /// The template the form edits, as it was loaded (its `updatedAt` is what a save checks).
     pub tpl_old: Option<Value>,
+    /// The template form's Save is on its way, for the form as it was then (`tpl_gen`); its
+    /// answer clears this, and typing after it counts as unsaved again.
+    pub tpl_saving: Option<u64>,
     pub rules: Vec<Value>,
     pub rules_locked: bool,
     pub rules_compact: bool,
@@ -433,6 +439,26 @@ fn form_fields(k: &Cache) -> crate::templates::Fields {
     }
 }
 
+/// The template form holds typing its Save has not sent: what it shows differs from the
+/// template being edited, or from an empty form.
+fn tpl_dirty(k: &Cache) -> bool {
+    // the stored recipients as the form shows and reads them back (joined, then split again)
+    let mut old = k.tpl_old.as_ref().map(crate::templates::fields_of).unwrap_or_default();
+    for l in [&mut old.to, &mut old.cc, &mut old.bcc] { *l = crate::templates::split_addrs(&l.join(", ")); }
+    format!("{:?}", form_fields(k)) != format!("{:?}", old)
+}
+
+/// The template form holds typing that no Save on its way carries.
+fn tpl_unsaved(k: &Cache) -> bool { k.tpl_saving != Some(k.tpl_gen) && tpl_dirty(k) }
+
+/// A forwarding address typed on the out-of-office page and not stored, which Save forwarding
+/// would store (with forwarding off and nothing stored, it only stays in the field).
+fn fwd_unsaved(k: &Cache) -> bool {
+    let stored = k.vac_filters.as_ref().and_then(|f| f.forward.as_ref());
+    vac_current(k) && k.fwd_typed && (k.fwd_enabled || stored.is_some()) && (!k.vac_forward_dirty || k.fwd_waits)
+        && k.fwd_to != stored.and_then(|x| x["to"].as_str()).unwrap_or("")
+}
+
 fn clear_tpl_form(k: &mut Cache) {
     k.tpl_open = false;
     k.tpl_old = None;
@@ -540,7 +566,7 @@ fn keep_vacation(g: &mut Cache, old: Cache) {
     g.vac_src = old.vac_src;
     (g.vac_from_txt, g.vac_to_txt, g.vac_from_pending, g.vac_to_pending) = (old.vac_from_txt, old.vac_to_txt, old.vac_from_pending, old.vac_to_pending);
     (g.vac_reply_dirty, g.vac_forward_dirty, g.vac_audience_dirty) = (old.vac_reply_dirty, old.vac_forward_dirty, old.vac_audience_dirty);
-    g.vac_reply_waits = old.vac_reply_waits;
+    (g.vac_reply_waits, g.fwd_waits) = (old.vac_reply_waits, old.fwd_waits);
     (g.vac_sync_dirty, g.fwd_typed, g.vac_off_failed) = (old.vac_sync_dirty, old.fwd_typed, old.vac_off_failed);
 }
 
@@ -577,6 +603,7 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.script_text.clear();
     k.rules_locked = false;
     clear_tpl_form(&mut k);
+    k.tpl_saving = None;
     (k.templates, k.tpl_state) = (vec![], 0);
     (k.archived, k.archived_pos, k.archived_more, k.archived_oauth) = (vec![], 0, false, false);
     k.archive_unlicensed = None;
@@ -602,7 +629,7 @@ fn clear_vacation(k: &mut Cache) {
     (k.vac_from_txt, k.vac_to_txt, k.vac_from_pending, k.vac_to_pending) = (None, None, false, false);
     (k.vac_reply_dirty, k.vac_forward_dirty, k.vac_audience_dirty) = (false, false, None);
     (k.vac_sync_dirty, k.fwd_typed, k.vac_off_failed) = (false, false, false);
-    k.vac_reply_waits = false;
+    (k.vac_reply_waits, k.fwd_waits) = (false, false);
 }
 
 /// The out-of-office fields are loaded and belong to the account the pages are for.
@@ -826,7 +853,7 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
                     // what is typed and not written yet stays (a write still waiting, or one that failed)
                     let mut filters = filters;
                     if !(ours && k.vac_forward_dirty) {
-                        k.vac_forward_dirty = false;
+                        (k.vac_forward_dirty, k.fwd_waits) = (false, false);
                         let f = filters.as_ref().and_then(|f| f.forward.as_ref());
                         k.fwd_enabled = f.is_some_and(|f| f["enabled"] == true);
                         k.fwd_keep = f.is_some_and(|f| f["keepCopy"] == true);
@@ -1811,7 +1838,7 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if k.tpl_edit == id { return Some(Box::new(|_, _| Ok(()))); }
         // what is half typed is not thrown away by one click
-        let dirty = format!("{:?}", form_fields(&k)) != format!("{:?}", k.tpl_old.as_ref().map(crate::templates::fields_of).unwrap_or_default());
+        let dirty = tpl_dirty(&k);
         let ask = format!("edit:{id}");
         if dirty && k.confirm_delete != ask { k.confirm_delete = ask; return Some(Box::new(|_, _| Ok(()))); }
         k.confirm_delete.clear();
@@ -1832,11 +1859,15 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
             if !k.tpl_edit.is_empty() && k.tpl_old.is_none() { return Some(Box::new(|_, k: &Shared| { let e = "This template is no longer in the list; reload and try again.".to_string(); k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) })); }
             (k.tpl_old.clone().filter(|_| !k.tpl_edit.is_empty()), form_fields(&k), k.tpl_gen)
         };
+        cache.lock().unwrap_or_else(|e| e.into_inner()).tpl_saving = Some(generation);
         return Some(Box::new(move |c: &Client, k: &Shared| {
-            match crate::templates::save(c, old.as_ref(), &f) {
+            let res = crate::templates::save(c, old.as_ref(), &f);
+            let mut k = k.lock().unwrap_or_else(|e| e.into_inner());
+            if k.tpl_saving == Some(generation) { k.tpl_saving = None; }
+            match res {
                 // only when the form still holds what was saved (the user may have moved to another template)
-                Ok(()) => { let mut k = k.lock().unwrap_or_else(|e| e.into_inner()); if k.tpl_gen == generation { clear_tpl_form(&mut k); } Ok(()) }
-                Err(e) => { k.lock().unwrap_or_else(|e| e.into_inner()).tpl_error = e.clone(); Err(e) }
+                Ok(()) => { if k.tpl_gen == generation { clear_tpl_form(&mut k); } Ok(()) }
+                Err(e) => { k.tpl_error = e.clone(); Err(e) }
             }
         }));
     }
@@ -1968,7 +1999,8 @@ fn vacation_draft_dirty(k: &Cache) -> bool {
 pub struct UnsavedForm { pub page: &'static str, pub save: &'static str, pub label: &'static str }
 
 /// What the server pages hold that their own Save has not sent yet: the out-of-office message
-/// (subject and text), a reply change not written, and the address form. Only what the cache holds for the account shown;
+/// (subject and text), a reply change not written, a typed forwarding address, the address
+/// form and the email template form. Only what the cache holds for the account shown;
 /// a form whose save is on its way is not counted.
 pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
     let k = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1981,11 +2013,17 @@ pub fn unsaved_forms(cache: &Shared) -> Vec<UnsavedForm> {
         // a reply change not written (refused, or its write failed): written again with the rest
         out.push(UnsavedForm { page: crate::settings::page::VACATION, save: "server.vacation.retry", label: "Automatic reply" });
     }
+    if fwd_unsaved(&k) {
+        out.push(UnsavedForm { page: crate::settings::page::VACATION, save: "server.vacation.forwardSave", label: "Forward to" });
+    }
     if !k.rules_locked && k.rule_editor.as_ref().is_some_and(|e| e.dirty()) {
         out.push(UnsavedForm { page: crate::settings::page::FILTERS, save: "server.rule.save", label: "Filter" });
     }
     if !k.id_busy && form_dirty(&k) {
         out.push(UnsavedForm { page: crate::settings::page::ACCOUNT, save: "server.ident.save", label: "Address" });
+    }
+    if tpl_unsaved(&k) {
+        out.push(UnsavedForm { page: crate::settings::page::COMPOSING, save: "server.tpl.create", label: "Email template" });
     }
     out
 }
@@ -2005,6 +2043,18 @@ pub fn discard_unsaved(cache: &Shared) {
         k.id_form = None;
         k.id_gen += 1;
         if k.confirm_delete.starts_with("ident") { k.confirm_delete.clear(); }
+    }
+    // a typed address: the field shows the stored one again; one whose write failed: the page
+    // reads what the server has again, as for the reply
+    if fwd_unsaved(&k) {
+        if k.fwd_waits { clear_vacation(&mut k); } else {
+            k.fwd_to = k.vac_filters.as_ref().and_then(|f| f.forward.as_ref()).and_then(|x| x["to"].as_str()).unwrap_or("").to_string();
+            k.fwd_typed = false;
+        }
+    }
+    if tpl_unsaved(&k) {
+        clear_tpl_form(&mut k);
+        if k.confirm_delete.starts_with("edit:") { k.confirm_delete.clear(); }
     }
 }
 
@@ -2243,6 +2293,7 @@ pub fn take_run_plan(k: &mut Cache) -> Result<Option<RunPlan>, String> {
     (k.vac_reply_dirty, k.vac_forward_dirty, k.vac_sync_dirty) = (false, refused.is_some(), false);
     // an address that goes to the server is stored from now on; one a save drops stays typed
     if matches!(forward, Some(Some(_))) { k.fwd_typed = false; }
+    k.fwd_waits = refused.is_some();
     let enabled_changed = on != saved.is_enabled;
     Ok(Some(RunPlan {
         reply_dirty,
@@ -2275,7 +2326,7 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
             match take_run_plan(&mut k) {
                 Ok(Some(p)) => { k.vac_reply_waits = false; (p, epoch) }
                 Ok(None) => return Ok(()),
-                Err(e) => { k.vac_reply_waits |= k.vac_reply_dirty; return Err(e) }
+                Err(e) => { k.vac_reply_waits |= k.vac_reply_dirty; k.fwd_waits |= k.vac_forward_dirty; return Err(e) }
             }
         };
         if !plan.patch.is_empty() {
@@ -2336,7 +2387,7 @@ pub fn vacation_run(c: &Client, shared: &Shared) -> Result<(), String> {
 fn wait_again(k: &mut Cache, plan: &RunPlan, reply: bool) {
     if reply { k.vac_reply_dirty |= plan.reply_dirty; k.vac_reply_waits |= plan.reply_dirty; }
     k.vac_forward_dirty |= plan.forward.is_some();
-    if matches!(plan.forward, Some(Some(_))) { k.fwd_typed = true; }
+    if matches!(plan.forward, Some(Some(_))) { (k.fwd_typed, k.fwd_waits) = (true, true); }
     if k.vac_audience_dirty.is_none() { k.vac_audience_dirty = plan.audience.clone(); }
     k.vac_sync_dirty |= plan.touches_filters;
 }
@@ -3275,6 +3326,127 @@ mod tests {
         assert!(!ids.lock().unwrap().id_form.as_ref().unwrap().error.is_empty());
         discard_unsaved(&ids);
         assert!(!unsaved(&ids) && ids.lock().unwrap().id_form.is_none());
+    }
+
+    #[test]
+    fn an_email_template_counts_as_unsaved_until_its_save_answers() {
+        let shared: Shared = Arc::new(Mutex::new(Cache::default()));
+        let forms = |sh: &Shared| unsaved_forms(sh).iter().map(|f| (f.page, f.save)).collect::<Vec<_>>();
+        // the form opened and empty is nothing; typed, it is
+        assert!(button("server.tpl.new", &shared).is_none());
+        assert!(!unsaved(&shared));
+        edit("server.tpl.name", &json!("Weekly"), &shared);
+        edit("server.tpl.body", &json!("Hello"), &shared);
+        assert_eq!(forms(&shared), [(crate::settings::page::COMPOSING, "server.tpl.create")]);
+        // its Save on its way is not counted; refused, it counts again with the reason on the form
+        let job = button("server.tpl.create", &shared).expect("the template's Save");
+        assert!(!unsaved(&shared), "a save on its way is not counted");
+        assert!(job(&fake("A", &Log::default(), |_, _| json!({})), &shared).is_err(), "no metadata here");
+        assert_eq!(forms(&shared), [(crate::settings::page::COMPOSING, "server.tpl.create")]);
+        assert!(!shared.lock().unwrap().tpl_error.is_empty());
+        // saved: the form closes, nothing left
+        let log = Log::default();
+        let c = fake_with("A", &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:metadata"], &log, |m, _| match m {
+            "Mailbox/get" => json!({"list": [{"id": "mb1", "name": "Inbox", "role": "inbox"}]}),
+            "Mailbox/set" => json!({"updated": {"mb1": null}}),
+            _ => json!({}),
+        });
+        button("server.tpl.create", &shared).expect("the template's Save")(&c, &shared).unwrap();
+        assert!(log.lock().unwrap().iter().any(|(m, _)| m == "Mailbox/set"));
+        assert!(!unsaved(&shared));
+        // an edit opened unchanged is nothing; typed into, Discard drops it and closes the form
+        shared.lock().unwrap().templates = vec![json!({"id": "t1", "name": "Weekly", "subject": "Status", "body": "Hello"})];
+        button("server.tpl.edit:t1", &shared);
+        assert!(!unsaved(&shared));
+        edit("server.tpl.subject", &json!("Status (draft)"), &shared);
+        assert!(unsaved(&shared));
+        discard_unsaved(&shared);
+        assert!(!unsaved(&shared));
+        {
+            let k = shared.lock().unwrap();
+            assert!(k.tpl_edit.is_empty() && k.tpl_subject.is_empty());
+        }
+        // a Save whose job never runs does not hide typing after it, nor outlive an account change
+        button("server.tpl.new", &shared);
+        edit("server.tpl.name", &json!("Draft"), &shared);
+        let dropped = button("server.tpl.create", &shared).expect("the template's Save");
+        drop(dropped);
+        assert!(!unsaved(&shared));
+        edit("server.tpl.body", &json!("More"), &shared);
+        assert!(unsaved(&shared), "typed after the Save: not carried by it");
+        let _on_its_way = button("server.tpl.create", &shared).expect("the template's Save");
+        set_account(&shared, "B");
+        assert_eq!(shared.lock().unwrap().tpl_saving, None);
+        // recipients stored as the form cannot show them one to one (a comma in a name, spaces) are
+        // not typing: the template opened untouched is nothing to save
+        shared.lock().unwrap().templates = vec![json!({"id": "t2", "name": "Team", "subject": "", "body": "",
+            "defaultRecipients": {"to": ["Smith, Ann <ann@example.test>", "  bob@example.test "], "cc": [], "bcc": []}})];
+        button("server.tpl.edit:t2", &shared);
+        assert!(!unsaved(&shared));
+        edit("server.tpl.cc", &json!("cat@example.test"), &shared);
+        assert!(unsaved(&shared));
+    }
+
+    #[test]
+    fn a_typed_forwarding_address_counts_as_unsaved_until_stored_or_discarded() {
+        let stored = json!({"enabled": true, "to": "old@example.test", "keepCopy": false});
+        let page = || {
+            let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "x")));
+            {
+                let mut k = shared.lock().unwrap();
+                k.vac_filters = Some(crate::vacation::Filters { forward_available: true, forward: Some(stored.clone()), ..Default::default() });
+                (k.fwd_enabled, k.fwd_to) = (true, "old@example.test".into());
+            }
+            shared
+        };
+        let forms = |sh: &Shared| unsaved_forms(sh).iter().map(|f| (f.page, f.save)).collect::<Vec<_>>();
+        let shared = page();
+        assert!(!unsaved(&shared));
+        assert!(edit("server.vacation.forwardTo", &json!("new@example.test"), &shared).is_none(), "the address waits for its Save");
+        assert_eq!(forms(&shared), [(crate::settings::page::VACATION, "server.vacation.forwardSave")]);
+        // typed back to the stored one: nothing to save
+        edit("server.vacation.forwardTo", &json!("old@example.test"), &shared);
+        assert!(!unsaved(&shared));
+        // Discard: the field shows the stored address again
+        edit("server.vacation.forwardTo", &json!("new@example.test"), &shared);
+        discard_unsaved(&shared);
+        {
+            let k = shared.lock().unwrap();
+            assert_eq!(k.fwd_to, "old@example.test");
+            assert!(!k.fwd_typed && k.vacation.is_some());
+        }
+        assert!(!unsaved(&shared));
+        // with the message typed too, the guard presses the message's Save first, then this one
+        edit("server.vacation.forwardTo", &json!("new@example.test"), &shared);
+        edit("server.vacation.subject", &json!("Back Monday"), &shared);
+        assert_eq!(forms(&shared).iter().map(|f| f.1).collect::<Vec<_>>(), ["server.vacation.saveMessage", "server.vacation.forwardSave"]);
+        for save in ["server.vacation.saveMessage", "server.vacation.forwardSave"] { assert!(button(save, &shared).is_some()); }
+        assert!(!unsaved(&shared), "both on their way");
+        // a write that fails leaves it waiting, counted again; Discard then reads the server again
+        let shared = page();
+        edit("server.vacation.forwardTo", &json!("new@example.test"), &shared);
+        let job = button("server.vacation.forwardSave", &shared).expect("Save forwarding");
+        assert!(!unsaved(&shared), "a save on its way is not counted");
+        let script = crate::sieve::generate_meta(&json!({"version": 1, "rules": [], "vacationForward": stored}), "", &[]);
+        let c = fake_with("A", &SIEVE_CAPS, &Log::default(), sieve_server(script, json!({"isEnabled": false, "subject": "Away", "textBody": "x"})));
+        assert!(job(&c, &shared).is_err(), "the fake takes no filters write");
+        assert_eq!(forms(&shared), [(crate::settings::page::VACATION, "server.vacation.forwardSave")]);
+        discard_unsaved(&shared);
+        assert!(!unsaved(&shared) && shared.lock().unwrap().vacation.is_none());
+        // an unusable address refuses a forwarding change (Keep in inbox): what is typed next still counts
+        let shared = page();
+        edit("server.vacation.forwardTo", &json!("abc"), &shared);
+        let job = edit("server.vacation.forwardKeep", &json!(true), &shared).expect("the keep switch writes");
+        assert!(job(&fake("A", &Log::default(), |_, _| json!({}))).is_err(), "no usable address");
+        edit("server.vacation.forwardTo", &json!("new@example.test"), &shared);
+        assert_eq!(forms(&shared), [(crate::settings::page::VACATION, "server.vacation.forwardSave")]);
+        discard_unsaved(&shared);
+        assert!(!unsaved(&shared));
+        // nothing stored and forwarding off: Save forwarding keeps no address, so it is not asked about
+        let shared: Shared = Arc::new(Mutex::new(vac_cache(false, "x")));
+        shared.lock().unwrap().vac_filters = Some(crate::vacation::Filters { forward_available: true, ..Default::default() });
+        edit("server.vacation.forwardTo", &json!("ann@example.test"), &shared);
+        assert!(!unsaved(&shared));
     }
 
     #[test]
