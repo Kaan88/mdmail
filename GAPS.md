@@ -208,6 +208,14 @@ planned, or delete it:
   permission checks use each result's own mailbox, including in mixed selections. Archive
   offers Restore or Move to Inbox when the selection shares the corresponding folder role.
 
+## Later (0.13.0 release review, 2026-12-12)
+
+- **Quit Anyway skips learning (#43 review, Low):** a send still held for Undo is queued for
+  learning, but Quit Anyway exits without `drain_learning` (by design since #42's third review), so
+  that message may not be learned. Learned-phrase data only; mail is unaffected.
+- **Before relying on 0.13.0:** a real Hub → Inno Setup quit smoke test, and a look at the calendar
+  preview and side editor on screen; neither was done before release.
+
 ## Later (review follow-ups from the 0.12 todo PRs, 2026-12-11)
 
 Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
