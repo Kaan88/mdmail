@@ -7,6 +7,19 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.13.0 — 2026-12-12
+
+Calendar event previews and a side-panel editor, task ticks with Undo and no flicker, completion that learns your own phrases, clearer spam details, and a fix for Hub updates getting stuck.
+
+- Calendar: one click on an event opens a preview; a double click opens the editor in a side panel, which can switch to a full view without losing what you typed. The editor gains time zone, visibility, colour, the calendar's default reminders, attachments and Duplicate.
+- Tasks: ticking a task strikes it through in place for a few seconds with Undo before it moves, and Calendar and Tasks no longer flicker when they refresh.
+- Completion suggests the phrases and short replies you use often (Tab accepts, Esc dismisses). It learns only from your own sent text, never quotes, forwards or signatures, stays on this computer, and is backed up only through your own device sync. No AI is involved.
+- Spell check no longer underlines the names of people you write to.
+- Show details uses a two-column layout with selectable values; the spam chip in the header now appears only for spam, and Stalwart's new AI spam verdict is shown (for example "TRANSACTIONAL").
+- Search results: Delete, Archive and shared-account permission checks use each message's own folder, including mixed selections.
+- Windows: Hub and the installer can close mdmail for an update again, instead of waiting until it is ended by hand. A draft that fails to save still asks before quitting.
+- The AI assistant button closes the panel in one click after you return to Mail.
+
 ## 0.12.0 — 2026-12-11
 
 Clickable reader header with message details and the spam score, Not spam in the Spam folder, a task right-click menu, Markdown previews in Files, and AI fixes.
