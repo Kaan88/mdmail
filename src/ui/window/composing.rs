@@ -48,9 +48,6 @@ fn inline_thumbnail(bytes: &[u8]) -> Option<crate::ui_types::Raster> {
     Some(Arc::new(bitmap))
 }
 
-/// After a draft save failed or took too long at quit, a second quit within this quits anyway
-/// (old desktop.rs:156-186).
-const QUIT_AGAIN: Duration = Duration::from_secs(60);
 /// The status line while a sent message can be taken back (the Undo link follows it).
 const SENT_LINE: &str = "Message sent.";
 
@@ -267,8 +264,6 @@ pub struct CompState {
     ids_reply: Option<compose::ReplyFrom>,
     /// Quitting waits for the draft save.
     pub quitting: bool,
-    /// A save at quit failed or took too long: a quit before this quits anyway.
-    pub quit_anyway: Option<Instant>,
     /// Where the status line's Undo link was drawn.
     pub undo_link: Option<Rect>,
     undo_retry: HashMap<u64, Sent>,
@@ -2735,9 +2730,6 @@ impl Shell {
 
     // ---------------- quitting ----------------
 
-    /// Quit (the tray, the installer's signal, the window's close without the tray): a composer
-    /// with content is saved as a draft first; a failed or slow save asks to quit again (old
-    /// desktop.rs:156-186).
     /// Quits. A send still held for undo goes out on the server all the same: its greeting and
     /// sign-off count now.
     fn exit_counting(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2747,7 +2739,7 @@ impl Shell {
         cx.exit();
     }
 
-    pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+    fn prepare_to_quit(&mut self, cx: &mut Cx<'_, Msg>) {
         // the user's quit asked about unsaved Settings edits already (`quit_asking`); a quit from
         // outside (Hub's installer, an update) never asks: they are in memory only and go
         self.drop_settings_drafts();
@@ -2757,7 +2749,11 @@ impl Shell {
         // a settings text row being typed is applied first
         self.leave_settings();
         self.save_layout(cx);
-        if self.comp.quit_anyway.is_some_and(|t| Instant::now() < t) { return self.exit_counting(cx); }
+    }
+
+    /// A normal quit saves open and parked drafts before exiting.
+    pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.prepare_to_quit(cx);
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
         let uploading = self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0);
@@ -2792,9 +2788,14 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    /// Used only by the affirmative answer to the quit-without-saving dialog.
+    pub(super) fn quit_without_saving(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.prepare_to_quit(cx);
+        self.exit_counting(cx);
+    }
+
     #[cfg(unix)]
     pub(crate) fn quit_for_update(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.comp.quit_anyway = None;
         self.quit(cx);
     }
 
@@ -2804,14 +2805,13 @@ impl Shell {
         if self.comp.quitting && crate::parked::quit_ready(self.composer.is_some(), self.dock.unsaved()) { self.exit_counting(cx); }
     }
 
-    /// The save at quit failed or did not finish in time: stay, and let a second quit go.
+    /// Stay after a failed or slow save and offer an explicit confirmation for discarding changes.
     pub(super) fn quit_refused(&mut self, cx: &mut Cx<'_, Msg>, why: &str) {
         #[cfg(unix)]
         crate::updater::cancel_restart();
         self.comp.quitting = false;
-        self.comp.quit_anyway = Some(Instant::now() + QUIT_AGAIN);
         self.timers.cancel(Timer::QuitWait);
-        self.status = format!("{why}. Quit again within a minute to quit without it.").as_warning();
+        self.status = format!("{why}.").as_warning().with_action(super::status::StatusAction::QuitWithoutSaving);
         self.show_main(cx);
         cx.request_redraw_all();
     }

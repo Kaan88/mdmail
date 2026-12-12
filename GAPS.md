@@ -175,7 +175,7 @@ planned, or delete it:
   - *Owner (2026-12-11):* no AI for either. The learned data is backed up by device sync like
     other settings: extend `compose-style.json` (already synced, `device_sync/local.rs`) and keep
     learned names beside `spellingDictionary` (already synced), not in a new unsynced file.
-- **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
+- Done in 0.13.0: **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class
   `Winit Thread Event Target`, which `EventLoopProxy` posts to) is marked visible, so Hub's
@@ -186,10 +186,10 @@ planned, or delete it:
   `Msg::Quit` through the dead proxy, so nothing quits. The installer can't go on until the
   process is killed. A `WM_CLOSE` to the main window alone followed by the quit signal exits in
   0.5 s; one to the helper window, alone or with the main window, never exits (scratch test
-  `closetest.ps1`). **Fix:** swallow `WM_CLOSE` on the helper window (subclass it in the toolkit's
-  Windows host, so mdview, mdedit and the other toolkit apps under Hub are covered too; or in
-  `src/platform/win.rs` for mdmail alone). As a backstop, `start_quit_listener` could post to the
-  main window itself rather than through the proxy.
+  `closetest.ps1`). **Fix:** mdmail subclasses the helper to ignore `WM_CLOSE` and preserves the
+  visible style winit needs during native modal loops. The installer signal and draft-save
+  completions wake the main window directly, even when the proxy target is gone. A failed draft
+  save requires explicit confirmation before mdmail can discard unsaved changes and quit.
 - **Search results act with the open folder's role.** While searching, Delete, Archive's label and
   the shared-account permission check use the open folder's role, not each message's own folder
   (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a

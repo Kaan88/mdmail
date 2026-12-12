@@ -5060,6 +5060,9 @@ impl App for Shell {
     }
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(windows)]
+        self.start_windows_post(cx);
+        #[cfg(not(windows))]
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
         crate::set_dark(self.dark());
@@ -5119,6 +5122,12 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        #[cfg(windows)]
+        if matches!(event, Event::CloseRequested) && crate::platform::win::take_outbox_wake() {
+            // A worker message must still run when the window is hidden or input is blocked.
+            if let Some(message) = post::receive() { self.message(cx, message); }
+            return;
+        }
         if interrupts_assistant_link_check(&event) && self.ai_cancel_link_check() {
             cx.request_redraw_all();
         }

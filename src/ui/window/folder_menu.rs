@@ -78,6 +78,7 @@ pub enum Ask {
     MaskedAddress(u64),
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
     RepeatUnconfirmedSend,
+    QuitWithoutSaving,
     Recovered(Vec<String>),
     RemoveLogin { login: crate::oauth::LoginId, count: usize },
     RemoveOldSignIns,
@@ -132,7 +133,7 @@ impl Ask {
         match self {
             Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
             | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
-            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) => Destructive,
+            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving => Destructive,
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, .. } => if permanent.is_empty() && action == "archive" { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
@@ -981,6 +982,11 @@ impl Shell {
                 "Mail sent to the new address will be delivered to your account.".into(), "Create address"),
             Ask::CancelSend { .. } => ("Cancel this scheduled send?".into(), "The message will not be sent. It goes back to Drafts.".into(), "Cancel send"),
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::QuitWithoutSaving => (
+                "Quit without saving?".into(),
+                "Unsaved draft changes may be lost.".into(),
+                "Quit without saving",
+            ),
             Ask::Recovered(ids) => (
                 if ids.len() == 1 { "Discard the recovered draft?".into() } else { format!("Discard {} recovered drafts?", ids.len()) },
                 "Unsaved changes will be lost for good.".into(), "Discard",
@@ -1168,6 +1174,7 @@ impl Shell {
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
             Ask::SendWithoutRecovery { gen, key, at } => self.send_without_recovery(cx, gen, key, at),
+            Ask::QuitWithoutSaving => self.quit_without_saving(cx),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::RemoveLogin { login, .. } => self.remove_login_confirmed(cx, &login),
             Ask::RemoveOldSignIns => self.remove_old_signins(cx),

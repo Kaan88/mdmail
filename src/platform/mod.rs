@@ -191,15 +191,6 @@ pub fn attach_parent_console() {
     unsafe { let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS); }
 }
 
-/// Windows: listen for the installer's quit signal (`Local\mdmail.Quit.<pid>`); `on_signal`
-/// runs on a background thread. Elsewhere nothing.
-pub fn start_quit_listener(on_signal: fn()) {
-    #[cfg(windows)]
-    win::start_quit_listener(on_signal);
-    #[cfg(not(windows))]
-    let _ = on_signal;
-}
-
 /// Whether this is the first mdmail of this profile to start (Windows: decided by the
 /// profile's own mutex, so a second instance of another profile does not count). Elsewhere
 /// always true for now.
