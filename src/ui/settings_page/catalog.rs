@@ -36,7 +36,7 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
             ("Use your mail in other apps", "mail apps IMAP SMTP CalDAV CardDAV WebDAV server host hostname port user name username incoming outgoing Thunderbird Apple Mail Outlook phone mail app setup copy"),
             ("App passwords", "application passwords app name expires allowed IPs create app password revoke"),
             ("API keys", "key name expires allowed IPs create API key revoke"),
-            ("Encryption at rest", "encryption algorithm encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
+            ("Encryption at rest", "encrypt new emails on upload allow spam training before encrypting emails turn on encryption turn off encryption"),
             ("Public keys", "S/MIME PGP public key name add public key delete key use for encryption smime OpenPGP certificate"),
             ("Masked addresses", "edit copy enable disable delete masked address description save description not available not allowed sign in again"),
             ("Create masked address", "new masked address website (optional) domain description (optional) refresh"),

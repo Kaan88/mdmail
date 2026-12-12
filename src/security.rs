@@ -1509,22 +1509,30 @@ mod tests {
         let r = rows(&st).unwrap();
         assert!(r.iter().any(|x| x.key == "server.sec.enc.enable"));
         assert!(!r.iter().any(|x| x.key == "server.sec.enc.algo"), "Stalwart v1.2.4 chooses the algorithm itself");
-        // asked for Enabled; only a server that refuses that type is asked for AES-256
-        for (refuse_enabled, want) in [(false, vec!["Enabled"]), (true, vec!["Enabled", "Aes256"])] {
+        // asked for Enabled; only a server that refuses that type is asked for AES-256, and any
+        // other refusal is an error with no second try
+        let refusal = |t: &str, d: &str| Some(json!({"type": t, "description": d}));
+        for (refuse_enabled, ok, want) in [
+            (None, true, vec!["Enabled"]),
+            (refusal("invalidProperties", "invalid '@type'"), true, vec!["Enabled", "Aes256"]),
+            (refusal("invalidProperties", "invalid 'encryptionAtRest'"), false, vec!["Enabled"]),
+            (refusal("forbidden", "invalid '@type'"), false, vec!["Enabled"]),
+        ] {
             let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = sent.clone();
             let mut c = Client::fake("https://mail.example.test", "test", &[], move |calls| {
                 let call = &calls[0];
                 let kind = call[1]["update"]["singleton"]["encryptionAtRest"]["@type"].as_str().unwrap().to_string();
-                let refused = refuse_enabled && kind == "Enabled";
+                let refused = refuse_enabled.clone().filter(|_| kind == "Enabled");
                 seen.lock().unwrap().push(kind);
-                let answer = if refused {
-                    json!({"notUpdated": {"singleton": {"type": "invalidProperties", "description": "invalid '@type'"}}})
-                } else { json!({"updated": {"singleton": null}}) };
+                let answer = match refused {
+                    Some(e) => json!({"notUpdated": {"singleton": e}}),
+                    None => json!({"updated": {"singleton": null}}),
+                };
                 Ok(vec![json!([call[0], answer, call[2]])])
             });
             c.session["accounts"]["test"]["accountCapabilities"]["urn:stalwart:jmap"] = json!({});
-            assert_eq!(enable_encryption(&c, "k1", false, false), Ok(()));
+            assert_eq!(enable_encryption(&c, "k1", false, false).is_ok(), ok, "{want:?}");
             assert_eq!(*sent.lock().unwrap(), want);
         }
     }

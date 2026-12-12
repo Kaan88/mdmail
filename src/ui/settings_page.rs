@@ -77,6 +77,9 @@ fn form_style(pal: Option<&Palette>) -> Style {
 fn action_help(r: &SettingRow) -> String {
     match r.kind.as_str() {
         "textarea" => lines_preview(&r.text, &r.desc),
+        // the two-step setup's secret and link: the text itself, under the label
+        "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
+            lines_preview(&r.text, &r.desc),
         "button" | "meter" | "identity" => r.desc.clone(),
         _ => String::new(),
     }
@@ -3474,6 +3477,8 @@ mod tests {
         page.rows.push(SettingRow { kind: "details".into(), key: crate::security::TOTP_SECRET_KEY.into(), label: "Secret key".into(),
             desc: "Type this into your authenticator app.".into(), text: "MZXW 6YTB OI".into(), ..Default::default() });
         assert!(matches!(form_row(0, &page.rows[index]), Some(Row::Action { .. })));
+        // the secret shows under its label (an action row's line comes from `action_help`)
+        assert_eq!(action_help(&page.rows[index]), "MZXW 6YTB OI");
         assert_eq!(page.outcome(Outcome::Action(index as u32)), Act::Redraw);
         let l = page.lines.as_ref().unwrap();
         assert!(!l.editable && l.secret(), "read-only, and never kept as a draft");
