@@ -1,8 +1,10 @@
 //! Windows pieces of the platform layer: registry reads/writes in HKCU, the app id that
 //! groups toasts, and the taskbar's unread overlay.
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{WM_APP, WM_CLOSE, WM_NCDESTROY};
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -335,16 +337,93 @@ pub fn set_overlay(hwnd: isize, rgba: Option<(&[u8], u32)>, label: &str) {
 
 // ---- the quit signal (the installer asks a running mdmail to quit, tray or not) ----
 
+/// Keep external close requests away from winit's proxy target. Call on the event-loop thread.
+pub fn protect_winit_helper() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    let Some(helper) = winit_helper() else { return };
+    unsafe {
+        let _ = SetWindowSubclass(helper, Some(helper_subclass), 0, 0);
+        // The helper has WS_VISIBLE even though it draws nothing. Hide it from window pickers.
+        let _ = SetWindowPos(helper, None, 0, 0, 0, 0,
+            SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    }
+}
+
+fn winit_helper() -> Option<HWND> {
+    use windows::core::BOOL;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW};
+
+    unsafe extern "system" fn find(hwnd: HWND, result: LPARAM) -> BOOL {
+        let mut class = [0; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        if class[..len].iter().copied().eq("Winit Thread Event Target".encode_utf16()) {
+            // EnumThreadWindows calls back synchronously with the pointer to `helper` below.
+            unsafe { *(result.0 as *mut HWND) = hwnd; }
+            return false.into();
+        }
+        true.into()
+    }
+
+    let mut helper = HWND::default();
+    unsafe { let _ = EnumThreadWindows(GetCurrentThreadId(), Some(find), LPARAM(&mut helper as *mut HWND as isize)); }
+    (!helper.is_invalid()).then_some(helper)
+}
+
+unsafe extern "system" fn helper_subclass(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    match msg {
+        WM_CLOSE => return LRESULT(0),
+        WM_NCDESTROY => { unsafe { let _ = RemoveWindowSubclass(hwnd, Some(helper_subclass), id); } }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+const WM_INSTALLER_QUIT: u32 = WM_APP + 1;
+
+thread_local! {
+    // Winit can buffer CloseRequested until it can call the app, so keep the flag until consumed.
+    static INSTALLER_QUIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called on the UI thread when winit delivers CloseRequested for the main window.
+pub fn take_installer_quit() -> bool {
+    INSTALLER_QUIT.with(|pending| pending.replace(false))
+}
+
+unsafe extern "system" fn main_subclass(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    match msg {
+        WM_INSTALLER_QUIT => {
+            INSTALLER_QUIT.with(|pending| pending.set(true));
+            // Winit delivers this to the app even when the main window is hidden.
+            return unsafe { DefSubclassProc(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        WM_NCDESTROY => { unsafe { let _ = RemoveWindowSubclass(hwnd, Some(main_subclass), id); } }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
 /// Name of the auto-reset event a mdmail process listens on for "quit gracefully".
 /// The installer (packaging/inno/mdmail.iss Stopmdmail) opens `Local\mdmail.Quit.<pid>` and sets it.
 pub fn quit_event_name(pid: u32) -> String { format!(r"Local\mdmail.Quit.{pid}") }
 
-/// Create this process's quit event and wait for it on a background thread. Each signal calls
-/// `on_signal` on that thread (it must hand the work to the UI thread itself). A failure to create
-/// the event only means the installer falls back to closing the window.
-pub fn start_quit_listener(on_signal: fn()) {
+/// Start on the UI thread. The waiter posts directly to the main window so quitting survives
+/// a lost winit proxy target. Use the proxy if the direct post is unavailable.
+pub fn start_quit_listener(main_hwnd: Option<isize>, post_via_proxy: fn()) {
     use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    let main_hwnd = main_hwnd.filter(|&raw| unsafe {
+        SetWindowSubclass(HWND(raw as *mut _), Some(main_subclass), 0, 0).as_bool()
+    });
     let name = wide(&quit_event_name(std::process::id()));
     // auto-reset, not signalled; the handle lives as long as the process
     let Ok(h) = (unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())) }) else { return };
@@ -352,7 +431,10 @@ pub fn start_quit_listener(on_signal: fn()) {
     let _ = std::thread::Builder::new().name("quit-signal".into()).spawn(move || loop {
         let h = HANDLE(raw as *mut _);
         if unsafe { WaitForSingleObject(h, INFINITE) } != WAIT_OBJECT_0 { return; }
-        on_signal();
+        let posted = main_hwnd.is_some_and(|raw| unsafe {
+            PostMessageW(Some(HWND(raw as *mut _)), WM_INSTALLER_QUIT, WPARAM(0), LPARAM(0)).is_ok()
+        });
+        if !posted { post_via_proxy(); }
     });
 }
 
@@ -367,16 +449,88 @@ mod tests {
     }
 
     #[test]
-    fn quit_event_can_be_signalled_from_outside() {
+    fn helper_ignores_close_and_installer_quit_survives_its_loss() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static HIT: AtomicBool = AtomicBool::new(false);
-        start_quit_listener(|| HIT.store(true, Ordering::SeqCst));
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindow, IsWindowVisible, PostMessageW};
+        use winit::application::ApplicationHandler;
+        use winit::event::WindowEvent;
+        use winit::event_loop::{ActiveEventLoop, EventLoop};
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use winit::window::{Window, WindowId};
+
+        #[derive(Default)]
+        struct TestApp {
+            window: Option<Window>,
+            proxy_received: usize,
+            ordinary_close: bool,
+            installer_quit: bool,
+        }
+
+        impl ApplicationHandler for TestApp {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                self.window = Some(event_loop.create_window(Window::default_attributes().with_visible(false)).unwrap());
+            }
+
+            fn user_event(&mut self, _: &ActiveEventLoop, _: ()) {
+                self.proxy_received += 1;
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+                if matches!(event, WindowEvent::CloseRequested) {
+                    if take_installer_quit() {
+                        self.installer_quit = true;
+                    } else {
+                        self.ordinary_close = true;
+                    }
+                }
+            }
+        }
+
+        let mut event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
+        let mut app = TestApp::default();
+        event_loop.pump_app_events(Some(Duration::ZERO), &mut app);
+        let RawWindowHandle::Win32(handle) = app.window.as_ref().unwrap().window_handle().unwrap().as_raw() else {
+            panic!("expected a Win32 window");
+        };
+        let main = HWND(handle.hwnd.get() as *mut _);
+        let helper = winit_helper().expect("winit's helper exists on the event-loop thread");
+        protect_winit_helper();
+        assert!(!unsafe { IsWindowVisible(helper) }.as_bool());
+        start_quit_listener(Some(handle.hwnd.get()), || {});
+
+        unsafe {
+            PostMessageW(Some(helper), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+            PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        let proxy = event_loop.create_proxy();
+        proxy.send_event(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(app.proxy_received == 1 && app.ordinary_close) && Instant::now() < deadline {
+            event_loop.pump_app_events(Some(Duration::from_millis(20)), &mut app);
+        }
+        assert!(unsafe { IsWindow(Some(helper)) }.as_bool(), "WM_CLOSE left the helper alive");
+        assert_eq!(app.proxy_received, 1, "the hidden helper still delivers proxy messages");
+        assert!(app.ordinary_close && !app.installer_quit, "ordinary close stays distinct from quit");
+
+        unsafe { DestroyWindow(helper).unwrap(); }
+        assert!(!unsafe { IsWindow(Some(helper)) }.as_bool());
+        // Winit reports success after enqueueing even when it cannot post the wakeup.
+        proxy.send_event(()).unwrap();
+        assert!(!unsafe { IsWindowVisible(main) }.as_bool());
         let name = wide(&quit_event_name(std::process::id()));
         let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) }.expect("event exists");
-        unsafe { SetEvent(h).unwrap(); let _ = windows::Win32::Foundation::CloseHandle(h); }
-        for _ in 0..100 { if HIT.load(Ordering::SeqCst) { break; } std::thread::sleep(std::time::Duration::from_millis(50)); }
-        assert!(HIT.load(Ordering::SeqCst), "the listener ran");
+        unsafe { SetEvent(h).unwrap(); CloseHandle(h).unwrap(); }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.installer_quit && Instant::now() < deadline {
+            event_loop.pump_app_events(Some(Duration::from_millis(20)), &mut app);
+        }
+        assert!(app.installer_quit, "the hidden main window received the installer quit");
+        assert_eq!(app.proxy_received, 1, "the dead helper did not deliver the queued event");
+        assert!(!take_installer_quit(), "the quit flag was consumed");
     }
 
     #[test]
