@@ -3115,7 +3115,7 @@ mod tests {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let look = Look { toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
             pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-            blocked_tools: vec![], not_spam: false, idle: Idle::Choose };
+            blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose };
         let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
             pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
         draw_pane(&mut p, &Colours::new(false), &Metrics::default(), area, rd, &look, &senders);
