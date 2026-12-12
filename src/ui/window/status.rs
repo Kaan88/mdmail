@@ -27,6 +27,8 @@ pub(super) enum StatusAction {
     Undo { login: String, op: UndoOp },
     /// Restart now: the update that was downloaded is ready.
     Restart,
+    /// Offer a confirmation after a draft could not be saved at quit.
+    QuitWithoutSaving,
     /// Move the message of canceled scheduled send `submission` back to Drafts again (the cancel
     /// went through, the move did not).
     RetryDraftRestore(String),
@@ -56,6 +58,8 @@ pub(super) struct MailRetry {
     pub ids: Vec<String>,
     pub action: String,
     pub expanded: bool,
+    /// The original memberships checked by a search move, including a reversible Delete.
+    pub move_scope: Option<Vec<(String, String)>>,
     pub folder: String,
     /// The question before the action (a delete for good) was already answered.
     pub confirmed: bool,
@@ -66,7 +70,13 @@ pub(super) struct MailRetry {
 impl StatusAction {
     /// The label of the toast's link.
     pub(super) fn label(&self) -> &'static str {
-        match self { StatusAction::RetryMail(_) | StatusAction::RetryDraftRestore(_) => "Retry", StatusAction::Undo { .. } => "Undo", StatusAction::Restart => "Restart to update", StatusAction::MoveToDrafts(_) => "Move to Drafts" }
+        match self {
+            StatusAction::RetryMail(_) | StatusAction::RetryDraftRestore(_) => "Retry",
+            StatusAction::Undo { .. } => "Undo",
+            StatusAction::Restart => "Restart to update",
+            StatusAction::QuitWithoutSaving => "Quit without saving…",
+            StatusAction::MoveToDrafts(_) => "Move to Drafts",
+        }
     }
 }
 

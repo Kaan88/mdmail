@@ -78,6 +78,17 @@ pub fn duration_string(secs: i64) -> String {
     if out == "P" { "PT0S".into() } else { out }
 }
 
+/// A timed edit measures elapsed time, including when it lasts more than 24 hours.
+pub fn elapsed_duration_string(secs: i64) -> String {
+    let secs = secs.max(0);
+    let mut out = String::from("PT");
+    for (n, unit) in [(secs / 3600, 'H'), (secs % 3600 / 60, 'M'), (secs % 60, 'S')] {
+        if n > 0 { out.push_str(&format!("{n}{unit}")); }
+    }
+    if secs == 0 { out.push_str("0S"); }
+    out
+}
+
 // ---------------- time zones ----------------
 
 pub fn tz_of(name: &str) -> Option<chrono_tz::Tz> { name.parse::<chrono_tz::Tz>().ok() }
@@ -101,6 +112,12 @@ pub fn zone_to_utc_ms(wall: NaiveDateTime, zone: Option<&str>) -> i64 {
             .map(|t| t.timestamp_millis()).unwrap_or_else(|| wall.and_utc().timestamp_millis()),
         None => Local.from_local_datetime(&wall).earliest().map(|t| t.timestamp_millis()).unwrap_or_else(|| wall.and_utc().timestamp_millis()),
     }
+}
+
+pub fn utc_ms_to_wall(ms: i64, zone: Option<&str>) -> Option<NaiveDateTime> {
+    let utc = chrono::DateTime::from_timestamp_millis(ms)?.naive_utc();
+    let offset = zone.and_then(tz_of).map_or_else(|| Local.offset_from_utc_datetime(&utc).fix(), |z| z.offset_from_utc_datetime(&utc).fix());
+    utc.checked_add_offset(offset)
 }
 
 /// The local wall clock as the wall clock of `zone`.
@@ -437,6 +454,9 @@ pub struct Occurrence {
     pub end: NaiveDateTime,
     pub rid: Option<String>,
     pub patch: Option<Value>,
+    pub all_day: bool,
+    /// Exact instants for zoned events, including the repeated hour of a DST fold.
+    pub utc_span: Option<(i64, i64)>,
 }
 
 /// The event's duration, an all-day event at least one day.
@@ -445,6 +465,41 @@ pub fn event_duration(e: &Value) -> Duration {
     let default = if all_day { Duration::days(1) } else { Duration::hours(1) };
     let duration = e["duration"].as_str().and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(default);
     if all_day && duration <= Duration::zero() { default } else { duration.max(Duration::zero()) }
+}
+
+/// Resolve an override by recurrence id even if its edited start is outside the current view.
+pub fn occurrence_at(e: &Value, rid: Option<&str>) -> Option<Occurrence> {
+    let id = match rid { Some(rid) => Some(parse_local(rid)?), None => None };
+    let patch = rid.and_then(|rid| override_entry(e, rid)).map(|(_, value)| value);
+    let start = id.or_else(|| e["start"].as_str().and_then(parse_local))?;
+    event_occurrence(e, start, id, patch)
+}
+
+pub(crate) fn override_entry<'a>(e: &'a Value, rid: &str) -> Option<(&'a String, &'a Value)> {
+    let overrides = e["recurrenceOverrides"].as_object()?;
+    let parsed = parse_local(rid)?;
+    overrides.get_key_value(rid).or_else(|| overrides.iter().find(|(key, _)| parse_local(key) == Some(parsed)))
+}
+
+fn event_occurrence(e: &Value, seed: NaiveDateTime, rid: Option<NaiveDateTime>, patch: Option<&Value>) -> Option<Occurrence> {
+    let get = |key: &str| patch.and_then(|p| p.get(key)).unwrap_or(&e[key]);
+    let start = patch.and_then(|p| p["start"].as_str()).and_then(parse_local).unwrap_or(seed);
+    let all_day = get("showWithoutTime").as_bool() == Some(true);
+    let raw = get("duration").as_str();
+    let default = if all_day { Duration::days(1) } else { Duration::hours(1) };
+    let dur = raw.and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(default);
+    let dur = if all_day && dur <= Duration::zero() { default } else { dur.max(Duration::zero()) };
+    let zone = get("timeZone").as_str().filter(|z| !all_day && tz_of(z).is_some());
+    let (end, utc_span) = if let Some(zone) = zone {
+        // JSCalendar adds weeks/days on the wall clock and hours/minutes/seconds as elapsed time.
+        let days = raw.filter(|s| duration_secs(s).is_some_and(|n| n > 0))
+            .and_then(|s| duration_secs(s.split('T').next()?)).unwrap_or(0);
+        let wall = start.checked_add_signed(Duration::try_seconds(days)?)?;
+        let first = zone_to_utc_ms(start, Some(zone));
+        let last = zone_to_utc_ms(wall, Some(zone)).checked_add((dur.num_seconds() - days).checked_mul(1000)?)?;
+        (utc_ms_to_wall(last, Some(zone))?, Some((first, last)))
+    } else { (start.checked_add_signed(dur)?, None) };
+    Some(Occurrence { start, end, rid: rid.map(fmt_local), patch: patch.cloned(), all_day, utc_span })
 }
 
 /// The occurrences of `e` whose wall-clock span overlaps [from, to) (wall clock of the event's
@@ -482,12 +537,15 @@ fn collect_occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime, limit:
             if let Some(date) = parse_local(key) { overrides.entry(date).or_insert(value); }
         }
     }
-    let overlap = |s, end| s < to && (end > from || (s == end && s >= from));
+    let overlap = |o: &Occurrence| {
+        let (s, end) = (o.start.min(o.end), o.start.max(o.end));
+        s < to && (end > from || (s == end && s >= from))
+    };
     if rules.is_empty() && excluded.is_empty() && overrides.is_empty() {
-        return (start.checked_add_signed(dur).filter(|end| overlap(start, *end))
-            .map(|end| Occurrence { start, end, rid: None, patch: None }).into_iter().collect(), limited);
+        return (event_occurrence(e, start, None, None).filter(overlap).into_iter().collect(), limited);
     }
-    let lower = from.checked_sub_signed(dur).unwrap_or(NaiveDateTime::MIN);
+    let pad = if e["timeZone"].is_string() && dur > Duration::zero() { Duration::days(1) } else { Duration::zero() };
+    let lower = from.checked_sub_signed(dur).and_then(|d| d.checked_sub_signed(pad)).unwrap_or(NaiveDateTime::MIN);
     let expand = |rule: &Value, seed| {
         let (starts, bounded) = bounded_rule_starts(start, &Rule::parse(rule), lower, to, limit, seed, deadline);
         let oversized = SELECTORS.iter().any(|key| rule[*key].as_array().is_some_and(|s| s.len() > MAX_SELECTOR_ENTRIES));
@@ -519,11 +577,9 @@ fn collect_occurrences(e: &Value, from: NaiveDateTime, to: NaiveDateTime, limit:
         // Keep confirmed cancellations in the reminder timeline so an absolute alert for one
         // cannot be reassigned to the next event. The displayed calendar omits them as usual.
         let excluded = reminders && patch.is_none() && excl.contains(&rid);
-        let s = patch.and_then(|p| p["start"].as_str()).and_then(parse_local).unwrap_or(rid);
-        let d = patch.and_then(|p| p["duration"].as_str()).and_then(duration_secs).and_then(Duration::try_seconds).unwrap_or(dur).max(Duration::zero());
-        let end = s.checked_add_signed(d)?;
-        overlap(s, end).then(|| Occurrence { start: s, end, rid: Some(fmt_local(rid)),
-            patch: if excluded { Some(json!({"excluded":true})) } else { patch.cloned() } })
+        let excluded_patch = excluded.then(|| json!({"excluded":true}));
+        let patch = excluded_patch.as_ref().or(patch);
+        event_occurrence(e, rid, Some(rid), patch).filter(overlap)
     }).collect();
     out.sort_by_key(|o| o.start);
     (out, limited)

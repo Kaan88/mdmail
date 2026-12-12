@@ -156,7 +156,19 @@ impl Shell {
                 None => { let n = groups.len() as u8; groups.push((n, name.to_string())); n }
             }
         };
-        for c in cmds::commands(&self.palette_ctx()) {
+        let from_list = self.mail_commands_use_list();
+        let targets = self.targets(from_list);
+        let folder = self.mail_action_folder();
+        for mut c in cmds::commands(&self.palette_ctx()) {
+            if folder == mail::SEARCH && matches!(c.id.as_str(), "mail:archive" | "mail:delete") {
+                let action = if c.id == "mail:archive" { super::reading::SLOT } else { "delete" };
+                let error = if from_list { self.list_action_error(&targets, action) }
+                    else { self.shared_action_error(&targets, action, folder) };
+                if error.is_some() { continue; }
+                if action == super::reading::SLOT {
+                    if let Some((_, label)) = self.archive_slot(&targets, folder, from_list) { c.label = label.into(); }
+                }
+            }
             let g = group_of(&c.group, &mut groups);
             entries.push(PEntry::new(entries.len() as u32, c.label.clone()).icon(path_of(c.icon)).hint(c.shortcut.clone()).group(g));
             acts.push(PAct::Cmd(c.id));
@@ -384,7 +396,7 @@ impl Shell {
             "mail:reply" => self.compose(cx, crate::ui::actions::Kind::Reply, from_list),
             "mail:reply-all" => self.compose(cx, crate::ui::actions::Kind::ReplyAll, from_list),
             "mail:forward" => self.compose(cx, crate::ui::actions::Kind::Forward, from_list),
-            "mail:archive" => self.command_mail_action(cx, "archive"),
+            "mail:archive" => self.command_mail_action(cx, if self.searching.is_some() { super::reading::SLOT } else { "archive" }),
             "mail:delete" => self.command_mail_action(cx, "delete"),
             "mail:read" => self.command_mail_action(cx, "read!"),
             "mail:unread" => self.command_mail_action(cx, "unread!"),

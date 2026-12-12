@@ -1320,6 +1320,13 @@ pub fn is_virtual_folder(id: &str) -> bool { id.starts_with("__") || id == crate
 /// Trash; it is not deleted for good).
 pub const CONV: &str = "__conv";
 
+/// The action source for search results, which can belong to any mailbox.
+pub const SEARCH: &str = "__search";
+
+pub fn action_folder(folder: &str, searching: bool) -> &str {
+    if searching { SEARCH } else { folder }
+}
+
 thread_local! {
     /// The open conversation's messages (the thread list: ids and mailboxes), for the roles of
     /// cards that are not rows of the list.
@@ -1337,12 +1344,8 @@ pub fn conv_message(id: &str) -> Option<Value> {
 
 /// The role an action on `ids` acts from: the open folder's, or in a view over several
 /// mailboxes the messages' own mailbox's (when they share one role; "" when they do not).
-pub fn acting_role(folder: &str, ids: &[String]) -> String { acting_role_in(folder, ids, false) }
-
-/// [`acting_role`], where `searching` says the list shows search results: from every folder,
-/// so the open folder is not where the messages are and each one's own mailbox decides.
-pub fn acting_role_in(folder: &str, ids: &[String], searching: bool) -> String {
-    if !is_virtual_folder(folder) && !searching { return mailbox_role(folder); }
+pub fn acting_role(folder: &str, ids: &[String]) -> String {
+    if !is_virtual_folder(folder) { return mailbox_role(folder); }
     let mut roles = ids.iter().map(|i| message_role(i));
     let Some(first) = roles.next() else { return String::new() };
     if roles.all(|r| r == first) { first } else { String::new() }
@@ -2176,8 +2179,16 @@ pub fn conversation_row_of(id: &str) -> Option<String> {
 }
 
 pub fn action_ids(ids: &[String]) -> Vec<String> {
+    #[cfg(test)]
+    ACTION_ID_EXPANSIONS.with(|n| n.set(n.get() + 1));
     LIST.with(|l| crate::thread_rows::action_ids(&l.borrow().emails, ids))
 }
+
+#[cfg(test)]
+thread_local! { static ACTION_ID_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(crate) fn take_action_id_expansions() -> usize { ACTION_ID_EXPANSIONS.with(|n| n.replace(0)) }
 
 /// The conversation represented by each list target while its menu is open.
 pub fn menu_threads(ids: &[String]) -> HashMap<String, String> {
@@ -2455,6 +2466,8 @@ pub struct ApplyPlan {
     pub expanded: bool,
     pub move_scope: Vec<(String, String)>,
     pub failures: Vec<(String, String)>,
+    /// A plain move was interrupted. Only these messages are known to have gone unsent.
+    pub not_sent: Option<Vec<String>>,
     pub restore_patches: HashMap<String, Value>,
     /// The destination folder or exact memberships the action gave each message.
     pub restore_destinations: HashMap<String, Value>,
@@ -2476,6 +2489,18 @@ pub struct ApplyPlan {
     pub close_reader: bool,
     /// returnToListAfterAction off: the message to open instead.
     pub open_next: Option<String>,
+}
+
+impl ApplyPlan {
+    /// An expanded Archive can encounter a message already in the destination it would use.
+    pub fn unchanged_archive_rows(&self, rows: &[String]) -> Vec<String> {
+        if !self.expanded || self.action != "archive" { return vec![]; }
+        let refused: HashSet<_> = self.failures.iter().map(|(id, _)| id.as_str()).collect();
+        rows.iter().filter(|row| {
+            let id = crate::unified::real_id(row);
+            !self.restore_destinations.contains_key(id) && !refused.contains(id)
+        }).cloned().collect()
+    }
 }
 
 /// Apply an already confirmed and resolved action to `ids` locally (optimistic UI: a keyword mark
@@ -2523,7 +2548,7 @@ pub fn apply_local(ids: &[String], action: &str, folder: &str, open: &str, selec
     }
     let read_after = action == "delete" && !permanent && crate::settings::str_pref("deleteAction", "trash") == "trash-and-read";
     ApplyPlan { action: action.to_string(), ids: real_ids(ids), shared, permanent, confirmed_delete, read_after, received, archive_mode, removed, close_reader, open_next,
-        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new(), restore_destinations: HashMap::new() }
+        expanded: false, move_scope: vec![], failures: vec![], not_sent: None, restore_patches: HashMap::new(), restore_destinations: HashMap::new() }
 }
 
 /// Note the folder each of `ids` is in as it goes to Trash ([`crate::trash_origin`]).
@@ -2645,6 +2670,23 @@ pub fn settle_partial(r: &Revert, failed: &[String]) {
     // decides which rows to show. A refused keyword reverts only that message.
     missed.rows = Arc::default();
     settle(&missed, false);
+}
+
+/// Restore only messages known to have stayed put, keeping a partial thread at its old position.
+pub fn restore_move_rows(r: &Revert, ids: &[String]) -> bool {
+    let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
+    let mut rows = Vec::new();
+    for (index, row) in r.rows.iter() {
+        let mut members = crate::thread_rows::members(row)
+            .filter(|m| m["id"].as_str().is_some_and(|id| selected.contains(id))).cloned();
+        let Some(mut kept) = members.next() else { continue; };
+        if crate::thread_rows::is_conversation(row) {
+            if kept["id"] != row["id"] { crate::thread_rows::transfer_view(&mut row.clone(), &mut kept); }
+            kept["__threadMembers"] = Value::Array(members.collect());
+        }
+        rows.push((*index, kept));
+    }
+    insert_rows(r.generation, &rows, false)
 }
 
 pub fn settle(r: &Revert, ok: bool) -> bool {
@@ -2791,6 +2833,28 @@ pub fn conversation_move_scope(ids: &[String]) -> Vec<(String, String)> {
 
 pub fn replaces_mailboxes(action: &str) -> bool { matches!(action, "delete" | "spam" | "notspam") }
 
+pub fn uses_move_scope(action: &str) -> bool { crate::undo::moves(action) || action.starts_with("moveto:") }
+
+/// A plain Archive would keep this message's sole membership exactly as it is.
+pub fn already_in_single_archive(id: &str) -> bool {
+    crate::settings::str_pref("archiveMode", "single") == "single"
+        && email(id).or_else(|| conv_message(id)).is_some_and(|message| message_roles(id, &message) == ["archive"])
+}
+
+/// For the adaptive Archive control, remove the membership that gave the control its meaning.
+pub fn archive_move_scope(ids: &[String], role: &str) -> Vec<(String, String)> {
+    ids.iter().filter_map(|id| {
+        let message = email(id).or_else(|| conv_message(id))?;
+        let source = message["mailboxIds"].as_object()?.iter()
+            .find(|(folder, member)| **member == true && mailbox_role(folder) == role)?.0;
+        Some((crate::unified::real_id(id).to_string(), source.clone()))
+    }).collect()
+}
+
+pub fn records_plain_move(action: &str) -> bool {
+    matches!(action, "delete" | "archive") || action.starts_with("move:")
+}
+
 pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     if p.permanent && p.action == "delete" {
         let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
@@ -2799,6 +2863,9 @@ pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> 
         return Ok(());
     }
     if !p.expanded {
+        if let Some(target) = p.action.strip_prefix("move:").map(str::to_owned) {
+            return plain_named_move(c, p, &target);
+        }
         if matches!(p.action.as_str(), "delete" | "archive") {
             let (destinations, failures) = plain_move(c, p)?;
             p.restore_destinations = destinations;
@@ -2812,7 +2879,7 @@ pub fn apply_remote_record(c: &Client, p: &mut ApplyPlan) -> Result<(), String> 
         let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({path.clone(): if on { json!(true) } else { Value::Null }}))).collect();
         p.failures = c.email_set_report(&updates, &[]);
 
-    } else if crate::undo::moves(&p.action) || p.action.starts_with("moveto:") {
+    } else if uses_move_scope(&p.action) {
         scoped_move(c, p)?;
     } else { return apply_remote(c, p); }
     Ok(())
@@ -2897,10 +2964,7 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
             updates.push((id.to_string(), Value::Object(changes)));
             p.restore_patches.insert(id.to_string(), Value::Object(restore));
             p.restore_destinations.insert(id.to_string(), json!(target));
-        } else if archive {
-            p.restore_patches.insert(id.to_string(), json!({}));
-            p.restore_destinations.insert(id.to_string(), json!(target));
-        } else {
+        } else if !archive {
             p.failures.push((id.to_string(), "The message is already in the destination folder.".into()));
         }
     }
@@ -2908,6 +2972,32 @@ fn scoped_move(c: &Client, p: &mut ApplyPlan) -> Result<(), String> {
     let failures: HashSet<_> = p.failures.iter().map(|(id, _)| id.as_str()).collect();
     p.restore_patches.retain(|id, _| !failures.contains(id.as_str()));
     p.restore_destinations.retain(|id, _| !failures.contains(id.as_str()));
+    Ok(())
+}
+
+fn plain_named_move(c: &Client, p: &mut ApplyPlan, target: &str) -> Result<(), String> {
+    let scoped = p.shared.as_deref().filter(|account| *account != c.account).map(|account| c.scoped(account));
+    let client = scoped.as_ref().unwrap_or(c);
+    let destination = json!({target: true});
+    let updates: Vec<_> = p.ids.iter().map(|id| (id.clone(), json!({"mailboxIds": destination}))).collect();
+    let mut batches = updates.chunks(client.max_set());
+    while let Some(batch) = batches.next() {
+        match client.email_update_batch(batch) {
+            Ok(refused) => {
+                let failed: HashSet<_> = refused.iter().map(|(id, _)| id.as_str()).collect();
+                p.restore_destinations.extend(batch.iter().filter(|(id, _)| !failed.contains(id.as_str()))
+                    .map(|(id, _)| (id.clone(), destination.clone())));
+                p.failures.extend(refused);
+            }
+            Err(error) => {
+                let mut unsent = Vec::new();
+                if crate::writeq::connect_failed(&error) { unsent.extend(batch.iter().map(|(id, _)| id.clone())); }
+                unsent.extend(batches.flatten().map(|(id, _)| id.clone()));
+                p.not_sent = Some(unsent);
+                return Err(error);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2986,7 +3076,7 @@ fn permanent_delete_skips_messages_moved_to_another_mailbox() {
         permanent: true, confirmed_delete: ["held", "moved"].map(|id| (id.into(),
             crate::jmap::DeleteConfirmation::new(&json!({"mailboxIds": {"junk": true}}), crate::jmap::DeleteReason::FolderRole("junk".into())).unwrap())).into(),
         read_after: false, received: vec![], archive_mode: String::new(), removed: true, close_reader: false,
-        open_next: None, expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new(),
+        open_next: None, expanded: false, move_scope: vec![], failures: vec![], not_sent: None, restore_patches: HashMap::new(),
         restore_destinations: HashMap::new() };
     apply_remote_record(&client, &mut plan).unwrap();
     assert_eq!(plan.failures.len(), 1);
@@ -3015,7 +3105,7 @@ fn shared_trash_and_read_is_one_write_and_a_permanent_plan_only_destroys() {
     });
     let mut plan = ApplyPlan { action: "delete".into(), ids: vec!["soft".into()], shared: Some("shared".into()),
         permanent: false, confirmed_delete: vec![], read_after: true, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None,
-        expanded: false, move_scope: vec![], failures: vec![], restore_patches: HashMap::new(), restore_destinations: HashMap::new() };
+        expanded: false, move_scope: vec![], failures: vec![], not_sent: None, restore_patches: HashMap::new(), restore_destinations: HashMap::new() };
     assert_eq!(apply_remote(&c, &plan), Ok(()));
     plan.ids = vec!["hard".into()];
     plan.permanent = true;
@@ -3835,7 +3925,7 @@ mod tests {
         let mut junk_msg = rich("m-jk", "Bob", "2026-12-03T10:01:00Z", true, false, None);
         junk_msg["mailboxIds"] = json!({"jk": true});
         LIST.with(|l| *l.borrow_mut() = list_state(vec![inbox_msg, junk_msg]));
-        let key = |folder: &str, id: &str, searching: bool| spam_action("spam", &acting_role_in(folder, &[id.to_string()], searching)).to_string();
+        let key = |folder: &str, id: &str, searching: bool| spam_action("spam", &acting_role(action_folder(folder, searching), &[id.to_string()])).to_string();
         assert_eq!(key("jk", "m-jk", false), "notspam", "in Junk");
         assert_eq!(key("in", "m-in", false), "spam", "in the Inbox");
         assert_eq!(key("jk", "m-in", true), "spam", "a search from Junk, an Inbox result");

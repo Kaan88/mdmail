@@ -21,6 +21,7 @@ pub(super) enum AccountChange {
     Remove(crate::oauth::LoginId),
     /// Esc or Cancel on a changed editor: nothing more to do once it is saved or discarded.
     CloseEditor,
+    DuplicateEvent(String, Option<Box<crate::ui::calendar_editor::Out>>),
 }
 
 struct EditorChange { source: String, editor: EditorKind, change: AccountChange }
@@ -513,6 +514,16 @@ impl Shell {
     }
 
     fn editor_change_prompt(&mut self, change: AccountChange) -> Result<Option<Ask>, &'static str> {
+        if matches!(&change, AccountChange::DuplicateEvent(..)) {
+            let page = self.cal.page.as_ref();
+            let editor = page.and_then(|p| p.editor.as_ref());
+            if self.dock.editor_change.is_some() || page.is_some_and(|p| p.has_ask()) || editor.is_some_and(|e| e.busy) {
+                return Err("Finish editing the event before duplicating it.");
+            }
+            if !editor.is_some_and(|e| e.has_unsaved_changes()) { return Ok(None); }
+            self.dock.editor_change = Some(EditorChange { source: self.editor_change_source(), editor: EditorKind::Calendar, change });
+            return Ok(Some(Ask::SaveEditor(EditorKind::Calendar)));
+        }
         self.settings_drop_foreign_drafts();
         self.settings_commit_typing();
         let contact = self.contacts.page.as_mut().filter(|page| page.editing());
@@ -549,7 +560,14 @@ impl Shell {
 
     /// Whether the editor question is about closing the editor (not changing accounts).
     pub(super) fn editor_change_is_close(&self) -> bool {
-        self.dock.editor_change.as_ref().is_some_and(|p| matches!(p.change, AccountChange::CloseEditor))
+        self.dock.editor_change.as_ref().is_some_and(|p| matches!(p.change, AccountChange::CloseEditor | AccountChange::DuplicateEvent(..)))
+    }
+
+    /// Only a successful write resumes the pending copy. Keep its input through the reload.
+    pub(super) fn capture_duplicate_save(&mut self, out: &crate::ui::calendar_editor::Out) {
+        if let Some(EditorChange { change: AccountChange::DuplicateEvent(id, source), .. }) = self.dock.editor_change.as_mut() {
+            if out.id.as_ref() == Some(id) { *source = Some(Box::new(out.clone())); }
+        }
     }
 
     fn editor_change_source(&self) -> String {
@@ -630,6 +648,7 @@ impl Shell {
             AccountChange::SignOut => self.sign_out(cx),
             AccountChange::Remove(login) => self.request_remove_login(cx, &login),
             AccountChange::CloseEditor => {}
+            AccountChange::DuplicateEvent(id, saved) => self.cal_duplicate(&id, saved.as_deref()),
         }
     }
 
@@ -1294,7 +1313,8 @@ mod tests {
         assert!(window.contains("Msg::Quit => self.quit(cx)"));
         let composing = include_str!("composing.rs");
         let quit = composing.split("pub(super) fn quit(&mut self").nth(1).unwrap().split("fn quit_for_update").next().unwrap();
-        assert!(!quit.contains("settings_may_leave") && quit.contains("drop_settings_drafts"), "{quit}");
+        let prepare = composing.split("fn prepare_to_quit(").nth(1).unwrap().split("pub(super) fn quit(").next().unwrap();
+        assert!(quit.contains("self.prepare_to_quit(cx)") && !prepare.contains("settings_may_leave") && prepare.contains("drop_settings_drafts"), "{prepare}");
         assert!(composing.split("fn quit_for_update").nth(1).unwrap().split("fn quit_when_done").next().unwrap().contains("self.quit(cx)"));
         let settings = include_str!("settings_view.rs");
         assert!(settings.split("fn finish_update_install").nth(1).unwrap().split("fn refresh_update_settings").next().unwrap().contains("Ok(()) => self.quit(cx)"));
@@ -1474,6 +1494,24 @@ mod tests {
         assert!(shell.cal.page.as_ref().unwrap().has_scope_question(), "Cancel can return to this question");
         shell.cal.page.as_mut().unwrap().editor.as_mut().unwrap().busy = true;
         assert!(shell.editor_change_prompt(AccountChange::Add).is_err(), "an in-flight save still blocks changing accounts");
+    }
+
+    #[test]
+    fn pr41_duplicate_prompts_for_the_event_even_when_a_contact_is_dirty() {
+        let mut shell = Shell::new(true);
+        let mut contact = crate::ui::contacts_page::Page::new();
+        contact.start_new();
+        let crate::ui::contacts_page::Mode::Edit(ed) = &mut contact.mode else { panic!("missing contact editor") };
+        ed.notes.set_text("Contact draft");
+        shell.contacts.page = Some(contact);
+        let mut page = shell.cal_new_page();
+        let event = json!({"id":"e", "title":"Old", "start":"2040-02-07T09:00:00", "calendarIds":{"c":true}});
+        let mut editor = crate::ui::calendar_editor::Editor::edit(event, "e".into(), None, &[], vec![]);
+        editor.set_title("Event draft");
+        page.editor = Some(editor);
+        shell.cal.page = Some(page);
+        assert!(matches!(shell.editor_change_prompt(AccountChange::DuplicateEvent("e".into(), None)), Ok(Some(Ask::SaveEditor(EditorKind::Calendar)))));
+        assert!(shell.contacts.page.as_mut().unwrap().has_unsaved_changes());
     }
 
     #[test]

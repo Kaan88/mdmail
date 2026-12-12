@@ -877,7 +877,7 @@ impl Shell {
                     let prepared = crate::prepare_message_body(&m);
                     (Arc::new(m), prepared)
                 }).ok_or_else(|| "The demo has no such message.".to_string());
-                self.card_landed(cx, id, res, hide_inline);
+                self.card_landed(cx, id, res, hide_inline, None);
             }
             Session::Live { .. } => {
                 // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the
@@ -923,7 +923,7 @@ impl Shell {
                 };
                 post::hop(move |sh, cx| {
                     sh.rx.cards.flying.remove(&id);
-                    if sh.is_live(&session) { sh.card_landed(cx, &id, res, hide_inline); sh.pump_loads(); }
+                    if sh.is_live(&session) { sh.card_landed(cx, &id, res, hide_inline, row.as_deref()); sh.pump_loads(); }
                 });
             });
         }
@@ -931,7 +931,7 @@ impl Shell {
 
     /// Card `id`'s message landed: its body (if the card is still expanded), then what waited
     /// for it (an answer, a draft).
-    fn card_landed(&mut self, cx: &mut Cx<'_, Msg>, id: &str, res: Result<(Arc<Value>, crate::Prepared), String>, hide_inline: bool) {
+    fn card_landed(&mut self, cx: &mut Cx<'_, Msg>, id: &str, res: Result<(Arc<Value>, crate::Prepared), String>, hide_inline: bool, client: Option<&jmap::Client>) {
         let me = self.me();
         match res {
             Ok((m, prep)) => {
@@ -939,6 +939,7 @@ impl Shell {
                 if let Some(b) = self.reader.cards.get_mut(id) {
                     b.landed(m.clone(), &me, hide_inline);
                     b.head.avatar_sender.id = id.into();
+                    super::reading::fill_security(&mut b.head, id, &m, client, self.demo);
                 }
                 self.rx.cards.prepared.insert(id.to_string(), prep);
                 self.update_card_page_intents(cx.child_window_capabilities().embedding);

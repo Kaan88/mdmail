@@ -1995,24 +1995,17 @@ impl Shell {
         if self.reader.guard.current().is_some() { self.reader_context_changed(cx, mode, None); }
         self.reader.clear(self.mlist.selected_count());
         self.reader.many_from = self.selected_from();
-        self.reader.many_unread = self.sel_unread();
         self.reader_closed();
         self.timers.cancel(Timer::MarkRead);
         self.timers.cancel(Timer::Open);
     }
 
-    /// Whether any selected message is unread (the summary's "Mark as read" or "Mark as unread").
-    fn sel_unread(&self) -> bool {
-        self.targets(true).iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true)
-    }
-
-    /// The selection summary follows the live selection: its count, who, and the read toggle; with
+    /// The selection summary follows the live selection's count and senders. With
     /// fewer than two selected it is gone (the list lost them, or a delete took them).
     fn sync_many(&mut self, cx: &mut Cx<'_, Msg>) {
         let rp::Shown::Many(n) = self.reader.shown else { return };
         if self.mlist.selected_count() != n { return self.selection_changed(cx); }
         self.reader.many_from = self.selected_from();
-        self.reader.many_unread = self.sel_unread();
     }
 
     /// The list's selection changed: one message opens (with the pane on), several show their
@@ -3010,8 +3003,8 @@ impl Shell {
                 let r = self.rail_items(self.frame(cx).rail).into_iter().find(|(i, _)| *i == RailItem::Account).map(|(_, r)| r);
                 if let Some(r) = r { self.open_menu(r, cx.size().1, cx.high_contrast()); }
             }
-            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle(cx),
-            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle(cx),
+            Target::Rail(RailItem::Assistant) if self.assistant_rail_on() => self.ai_toggle_drawer(cx),
+            Target::AssistantDrawer if self.reader_drawer_on() => self.ai_toggle_drawer(cx),
             Target::AssistantDrawer => {},
             Target::Rail(RailItem::Notifications) => self.centre_toggle(cx),
             Target::Rail(RailItem::Settings) => self.open_settings(cx),
@@ -3305,7 +3298,9 @@ impl Shell {
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name, k.mods),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
                 Some(Fid::Rail(it)) => match name {
-                    KeyName::Enter | KeyName::Space => self.activate(cx, Target::Rail(it)),
+                    KeyName::Enter | KeyName::Space if it != RailItem::Assistant || !k.repeat => {
+                        self.activate(cx, Target::Rail(it));
+                    }
                     KeyName::Down | KeyName::Up => {
                         let all = RailItem::all(self.admin_on(), self.assistant_rail_on());
                         let i = all.iter().position(|x| *x == it).unwrap_or(0);
@@ -3493,6 +3488,7 @@ impl Shell {
         if !self.reader_shown() { return; }
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
+            if matches!(name, KeyName::Char('a' | 'A')) { cx.request_redraw_all(); }
             return;
         }
         if self.focus.focused() == Some(Fid::Reader) && self.reader.refine_selection(name, mods) { return cx.request_redraw_all(); }
@@ -4790,14 +4786,19 @@ impl Shell {
                 high_contrast: hc,
                 labels: settings::bool_pref("showToolbarLabels", true),
                 quick_reply: settings::bool_pref("quickReplyEnabled", true),
-                    blocked_tools: Vec::new(),
+                blocked_tools: if self.searching.is_some() {
+                    [Tool::Archive, Tool::Delete].into_iter().filter(|&tool| self.shared_tool_error(tool).is_some()).collect()
+                } else { Vec::new() },
+                selection_actions: if matches!(self.reader.shown, rp::Shown::Many(_)) {
+                    self.selection_summary_actions(&self.targets(true))
+                } else { [("", false); 5] },
                 // Not spam in Junk (`window/reading.rs` names the key and the menus the same way)
                 not_spam: self.acting_role(&open_ids) == "junk",
                 idle: self.reader_idle(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             // the Archive button is Move to Inbox in Archive and Restore in Trash
-            rp::set_archive_as(self.archive_slot(&open_ids, self.open.as_deref().unwrap_or_default()).map(|(_, label)| label));
+            rp::set_archive_as(self.archive_slot(&open_ids, self.mail_action_folder(), false).map(|(_, label)| label));
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }
@@ -4834,7 +4835,7 @@ impl Shell {
         let (px, py) = self.content_pointer();
         self.mlist.set_avatar(m.list_avatar);
         let avatar_hot = hover.filter(|&r| self.mlist.on_avatar(body, r, px, py));
-        let blocked_buttons = Vec::new();
+        let blocked_buttons = hover.map(|i| self.row_blocked_buttons(i)).unwrap_or_default();
         let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
@@ -5073,6 +5074,9 @@ impl App for Shell {
     }
 
     fn start(&mut self, cx: &mut Cx<'_, Msg>) {
+        #[cfg(windows)]
+        self.start_windows_post(cx);
+        #[cfg(not(windows))]
         post::attach(cx.proxy());
         crate::avatars::sweep_startup();
         crate::set_dark(self.dark());
@@ -5114,7 +5118,7 @@ impl App for Shell {
                     for key in keys {
                         if crate::retention::role_of_key(&key).is_none() { shell.settings_applied(cx, &key); }
                     }
-                    shell.refresh_assistant_rail();
+                    shell.refresh_assistant_rail(cx);
                     shell.cal_sync();
                     if let Some(page) = shell.settings_page.as_mut().filter(|page| page.tab_id() == crate::settings::page::BACKUP || page.tab_id() == crate::settings::page::AI) { page.load(); }
                     cx.request_redraw_all();
@@ -5132,6 +5136,12 @@ impl App for Shell {
     }
 
     fn event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
+        #[cfg(windows)]
+        if matches!(event, Event::CloseRequested) && crate::platform::win::take_outbox_wake() {
+            // A worker message must still run when the window is hidden or input is blocked.
+            if let Some(message) = post::receive() { self.message(cx, message); }
+            return;
+        }
         if interrupts_assistant_link_check(&event) && self.ai_cancel_link_check() {
             cx.request_redraw_all();
         }
@@ -5218,6 +5228,16 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        if self.cal_on() {
+            if let Event::Press { x, y, .. } = event {
+                let f = self.frame(cx);
+                let side_x = if self.folded() { f.content.x } else { f.side.x };
+                let calendar = Rect::new(side_x, f.content.y, f.content.right() - side_x, f.content.h);
+                if !calendar.contains(x, y) && self.cal.page.as_mut().is_some_and(|p| p.close_preview()) {
+                    cx.request_redraw_all();
+                }
+            }
+        }
         if let Some(c) = self.composer.as_mut() {
             match &event {
                 Event::Key(key) if !key.repeat => c.body_menu_choice_key = None,
@@ -5520,7 +5540,7 @@ impl App for Shell {
                     Some(Target::Tool(Tool::Delete) | Target::ListHead(HeadPart::Sel(list_head::SelAct::Delete))
                         | Target::RowControl(_, mlist::RowAction::Delete)) if clicks > 1 => { self.pressed = None; }
                     Some(t) => {
-                        // The Assistant toggle needs the panel's focus as it was before the click.
+                        // The Assistant toggle moves focus as part of opening or closing the panel.
                         if let Target::Rail(i) = t {
                             if i != RailItem::Assistant { self.focus.focus(Fid::Rail(i)); }
                         }

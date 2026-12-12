@@ -9,8 +9,8 @@ fn task_panel_bar_blocked(blocked: bool, view: CalView) -> bool {
 
 impl Shell {
     pub(super) fn page_scroll(&mut self, cx: &mut Cx<'_, Msg>, input: Input<'_>) -> bool {
-        let blocked = self.signed_out() || self.specimen || self.popups().any()
-            || self.modal_open() || self.cal_modal()
+        let modal_blocked = self.signed_out() || self.specimen || self.popups().any() || self.modal_open();
+        let blocked = modal_blocked || self.cal_modal()
             || (self.view == RailItem::Files && self.files_bar_blocked());
         let obstructed = match input {
             Input::Event(event @ (Event::Press { .. } | Event::PointerMove { .. })) => {
@@ -58,6 +58,10 @@ impl Shell {
             }
         }
         if let Some(page) = self.cal.page.as_mut() {
+            let editor_blocked = modal_blocked || self.view != RailItem::Calendar || page.has_ask() || page.dlg.is_some();
+            if let Some(editor) = page.editor.as_mut() {
+                if editor.bar_event(cx, input, editor_blocked, obstructed) { return true; }
+            }
             let blocked = blocked || self.view != RailItem::Calendar || page.popup_open();
             let panel_blocked = task_panel_bar_blocked(blocked, page.view);
             if let Some(panel) = page.task_panel.as_mut() {

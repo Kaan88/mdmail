@@ -175,6 +175,11 @@ impl Dialog {
         let alpha = if self.nested { tk::scrim_nested_alpha(pal.dark) } else { tk::scrim_alpha(pal.dark) };
         p.fill_a(win, tk::SCRIM, alpha);
         let (card, title_size, title_extra) = self.card(p, win, font);
+        (self.frame_at(p, pal, card, title_size, title_extra, look, key), ground)
+    }
+
+    /// Draw the same heading and footer on a card positioned by its surface.
+    pub(super) fn frame_at(&self, p: &mut Painter, pal: &Palette, card: Rect, title_size: f32, title_extra: f32, look: Look, key: u64) -> Frame {
         let foot = super::elevation::dialog_card(p, pal, card);
         let x = card.x + overlay::DIALOG_PAD;
         let width = card.w - 2.0 * overlay::DIALOG_PAD;
@@ -182,7 +187,7 @@ impl Dialog {
         let body_y = card.y + self.head(title_extra);
         let content = Rect::new(x, body_y, width, (foot.y - body_y - 8.0).max(0.0));
         let rects = self.place(p, foot);
-        (Frame { card, content, foot, buttons: rects, look, key }, ground)
+        Frame { card, content, foot, buttons: rects, look, key }
     }
 
     /// Draws the buttons of a frame, after the caller's content (so content that does not fit a

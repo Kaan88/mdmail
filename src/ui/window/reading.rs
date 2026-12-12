@@ -19,6 +19,222 @@ use crate::ui::press::Pressed;
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
 
+pub(super) fn fill_security(head: &mut rp::Head, id: &str, m: &Value, client: Option<&jmap::Client>, demo: bool) {
+    let (auth, headers) = if let Some(c) = client {
+        crate::reader::message_checks(id, m, c)
+    } else if demo {
+        let origin = crate::auth::Origin::of(m, crate::ui::demo_senders::SERVER, &[]);
+        let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        crate::auth::detail_checks(headers, &origin)
+    } else {
+        return;
+    };
+    head.spam = crate::spam::analyze(headers);
+    // The named JMAP property has no position. When a message has duplicates, read the
+    // trusted occurrence from the ordered list instead of using the server's unindexed value.
+    let ai_count = m["headers"].as_array().into_iter().flatten().filter(|h| {
+        h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("X-Spam-AI"))
+    }).take(2).count();
+    let ai_text = if ai_count == 1 { m[jmap::SPAM_AI_TEXT].as_str() } else { None };
+    let local_delivery = head.spam.is_some() && crate::reader::header(headers, "Received").is_none();
+    let ai = head.spam.as_ref().filter(|s| !local_delivery && s.header == "X-Spam-Status")
+        .and_then(|_| crate::spam::ai_review(headers, ai_text));
+    head.details.set_security(crate::auth::detail_rows(&auth), head.spam.as_ref(), ai, local_delivery);
+}
+
+#[test]
+fn the_demo_banner_and_details_use_the_same_trusted_headers() {
+    let mut shell = Shell::new(true);
+    let mut msg = json!({"id": "sample", "header:X-Spam-AI:asText": "spam; tier=1", "headers": [
+        {"name": "X-Spam-Status", "value": "No"},
+        {"name": "X-Spam-AI", "value": "transactional; tier=1"},
+        {"name": "Received", "value": "from relay.example.test by mail.example.com with ESMTP"},
+        {"name": "From", "value": "from@example.test"},
+        {"name": "X-Spam-Status", "value": "Yes, score=9 required=5"},
+        {"name": "X-Spam-AI", "value": "spam; tier=1"}
+    ]});
+    for verdict in ["No", "Yes"] {
+        msg["headers"][0]["value"] = json!(verdict);
+        let mut head = rp::head_of(&msg, &[]);
+        fill_security(&mut head, "sample", &msg, None, true);
+        let analysis = &head.details.sections.iter().find(|(name, _)| *name == "Spam analysis").unwrap().1;
+        assert!(analysis.iter().any(|(key, value)| key == "AI review" && value == "TRANSACTIONAL"));
+        shell.reader.head = Some(head);
+        shell.rx.shown_row = Some("sample".into());
+        shell.rx.msg = Some(Arc::new(msg.clone()));
+        shell.refresh_banners();
+        assert_eq!(shell.reader.banners.iter().any(|b| b.key == "spam"), verdict == "Yes");
+    }
+}
+
+#[test]
+fn reader_security_uses_the_shared_account_folder_roles() {
+    let login = "security-test@example.test";
+    let account = "shared-security-test";
+    let row = crate::unified::row_id(login, Some(account), "email");
+    let key = crate::unified::source_key(login, Some(account));
+    mail::install_mailboxes("active", "test", vec![json!({"id": "collision", "role": "sent"})]);
+    crate::unified::remember_boxes(&key, vec![json!({"id": "collision", "role": "inbox"})]);
+    let msg = json!({"id": "email", "mailboxIds": {"collision": true}, "headers": [
+        {"name": "X-Spam-Status", "value": "Yes, score=8 required=5"},
+        {"name": "Received", "value": "from relay.example.test by mx.example.test with ESMTP"},
+        {"name": "Authentication-Results", "value": "mx.example.test; spf=pass smtp.mailfrom=example.test"}
+    ]});
+    let client = jmap::Client::fake("https://mx.example.test", account, &[], |_| panic!("reader uses the loaded mailbox roles"));
+    let mut head = rp::head_of(&msg, &[]);
+    fill_security(&mut head, &row, &msg, Some(&client), false);
+    let trusted_auth = head.details.sections.iter().flat_map(|(_, rows)| rows).any(|(name, value)| name == "SPF" && value == "Pass · example.test");
+    crate::unified::forget_boxes(&key);
+    mail::install_mailboxes("active", "test", vec![]);
+    assert_eq!(head.spam.map(|s| s.verdict), Some("spam"));
+    assert!(trusted_auth);
+}
+
+#[test]
+fn the_spam_banner_uses_the_qualified_row_for_its_junk_action() {
+    let login = "banner-test@example.test";
+    let account = "shared-banner-test";
+    let row = crate::unified::row_id(login, Some(account), "email");
+    let key = crate::unified::source_key(login, Some(account));
+    let mut shell = Shell::new(true);
+    shell.searching = Some("mail".into());
+    mail::install_mailboxes("active", "test", vec![json!({"id": "collision", "role": "inbox"})]);
+    crate::unified::remember_boxes(&key, vec![json!({"id": "collision", "role": "junk"})]);
+    let msg = json!({"id": "email", "mailboxIds": {"collision": true}});
+    mail::set_conv_messages(vec![msg.clone()]);
+    shell.rx.shown_row = Some(row);
+    shell.rx.msg = Some(Arc::new(msg));
+    shell.reader.head = Some(rp::Head { spam: crate::spam::analyze(&[json!({"name": "X-Spam-Status", "value": "Yes"})]), ..rp::Head::default() });
+    shell.refresh_banners();
+    crate::unified::forget_boxes(&key);
+    mail::set_conv_messages(vec![]);
+    mail::install_mailboxes("active", "test", vec![]);
+    let banner = shell.reader.banners.iter().find(|b| b.key == "spam").unwrap();
+    assert_eq!(banner.actions[0].0, "notspam");
+}
+
+#[test]
+fn smtp_ai_review_requires_a_verified_spam_status() {
+    let msg = json!({"id": "sample", "headers": [
+        {"name": "X-Spam-AI", "value": "transactional; tier=1"},
+        {"name": "Received", "value": "from relay.example.test by mail.example.com with ESMTP"},
+        {"name": "Authentication-Results", "value": "mail.example.com; spf=pass smtp.mailfrom=example.test"}
+    ]});
+    let mut head = rp::head_of(&msg, &[]);
+    fill_security(&mut head, "sample", &msg, None, true);
+    assert!(!head.details.sections.iter().flat_map(|(_, rows)| rows).any(|(name, _)| name == "AI review"));
+}
+
+#[cfg(test)]
+fn owner_stalwart_message(fields: &[(&str, &str)]) -> Value {
+    let headers: Vec<_> = fields.iter().map(|(name, value)| json!({"name": name, "value": value})).collect();
+    json!({"id": "stalwart-sample", "headers": headers})
+}
+
+#[cfg(test)]
+fn owner_stalwart_security(msg: &Value) -> rp::Head {
+    let client = jmap::Client::fake("https://mail.kweb.ovh", "owner", &[], |_| panic!("reader uses the fetched headers"));
+    let mut head = rp::head_of(msg, &[]);
+    fill_security(&mut head, "stalwart-sample", msg, Some(&client), false);
+    head
+}
+
+#[test]
+fn owner_stalwart_smtp_keeps_checks_between_received_and_return_path() {
+    let msg = owner_stalwart_message(&[
+        ("X-Original-To", "owner@example.test"),
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("Received", "from stripe.example.test by mail.kweb.ovh with ESMTPS"),
+        ("Authentication-Results", "mail.kweb.ovh; spf=pass smtp.mailfrom=stripe.example.test"),
+        ("Received-SPF", "pass"),
+        ("X-Spam-Result", "TRANSACTIONAL (0.1)"),
+        ("X-Spam-AI", "transactional; p=0.90; confidence=0.88; model=example; tier=1"),
+        ("X-Spam-Score", "1.3"),
+        ("Return-Path", "<bounce@stripe.example.test>"),
+        ("DKIM-Signature", "v=1; d=stripe.example.test"),
+        ("DKIM-Signature", "v=1; d=mailer.example.test"),
+        ("Date", "Mon, 30 Nov 2026 09:00:00 +0000"),
+        ("From", "billing@stripe.example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the receiving block reports a verdict");
+    assert_eq!((spam.verdict, spam.score, spam.header), ("clean", Some(1.3), "X-Spam-Status"));
+    let headers = msg["headers"].as_array().unwrap();
+    let origin = crate::auth::Origin::of(&msg, "mail.kweb.ovh", &[]);
+    let block = crate::auth::server_block(headers, &origin);
+    assert_eq!(block, &headers[..9]);
+    assert_eq!(crate::reader::header(block, "X-Spam-Result").as_deref(), Some("TRANSACTIONAL (0.1)"));
+    assert!(head.details.sections.iter().flat_map(|(_, rows)| rows)
+        .any(|(key, text)| key == "AI review" && text == "TRANSACTIONAL"));
+
+    // A claimed results header after Return-Path cannot stand in for the server's own.
+    let mut planted = msg.clone();
+    let headers = planted["headers"].as_array_mut().unwrap();
+    let results = headers.remove(4);
+    headers.insert(9, results);
+    let head = owner_stalwart_security(&planted);
+    assert_eq!(head.spam.unwrap().score, None);
+    assert!(head.details.sections.iter().flat_map(|(_, rows)| rows)
+        .all(|(key, text)| key != "SPF" && text != "TRANSACTIONAL"));
+}
+
+#[test]
+fn owner_stalwart_local_delivery_shows_clean_and_not_scanned() {
+    let msg = owner_stalwart_message(&[
+        ("Return-Path", "<local@example.test>"),
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("DKIM-Signature", "v=1; d=example.test"),
+        ("Message-Instance", "local-instance"),
+        ("DKIM2-Signature", "v=1; d=example.test"),
+        ("From", "local@example.test"),
+        ("To", "owner@example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the local delivery reports clean");
+    assert_eq!((spam.verdict, spam.score, spam.header), ("clean", None, "X-Spam-Status"));
+    let rows = &head.details.sections.iter().find(|(section, _)| *section == "Spam analysis").unwrap().1;
+    assert!(rows.iter().any(|(label, value)| label == "Scan" && value == "Not scanned"));
+    assert!(rows.iter().all(|(label, _)| label != "AI review" && label != "Score"));
+}
+
+#[test]
+fn owner_stalwart_forward_keeps_only_the_receiving_servers_results() {
+    let msg = owner_stalwart_message(&[
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("Received", "from mail.google.com by mail.kweb.ovh with ESMTPS"),
+        ("Authentication-Results", "mail.kweb.ovh; dkim=pass header.d=stripe.example.test"),
+        ("Received-SPF", "pass"),
+        ("X-Spam-Result", "TRANSACTIONAL (0.1)"),
+        ("X-Spam-AI", "transactional; p=0.9; tier=1"),
+        ("X-Spam-Score", "1.3"),
+        ("Return-Path", "<forwarding@google.com>"),
+        ("Received", "from stripe.example.test by mail.google.com with ESMTPS"),
+        ("ARC-Seal", "i=1; d=google.com"),
+        ("ARC-Message-Signature", "i=1; d=google.com"),
+        ("X-Spam-Status", "Yes, score=99 required=5"),
+        ("X-Spam-Score", "99"),
+        ("X-Spam-LLM", "SPAM (planted review)"),
+        ("Received", "from previous.example.test by relay.google.com with ESMTPS"),
+        ("Authentication-Results", "mx.google.com; spf=softfail smtp.mailfrom=older.example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the receiving server reports a verdict");
+    assert_eq!((spam.verdict, spam.score), ("clean", Some(1.3)));
+    let headers = msg["headers"].as_array().unwrap();
+    let origin = crate::auth::Origin::of(&msg, "mail.kweb.ovh", &[]);
+    let block = crate::auth::server_block(headers, &origin);
+    assert_eq!(block, &headers[..8]);
+    let without_return_path: Vec<_> = headers.iter().enumerate().filter(|(i, _)| *i != 8).map(|(_, h)| h.clone()).collect();
+    assert_eq!(crate::auth::server_block(&without_return_path, &origin), &headers[..8]);
+    let rows = head.details.sections.iter().flat_map(|(_, rows)| rows);
+    assert!(rows.clone().any(|(label, value)| label == "AI review" && value == "TRANSACTIONAL"));
+    assert!(rows.clone().any(|(label, value)| label == "DKIM" && value == "Pass · stripe.example.test"));
+    assert!(rows.clone().all(|(_, value)| !value.contains("older.example.test")));
+}
+
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
@@ -873,19 +1089,21 @@ impl Shell {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
             head.avatar_sender.id = id.to_owned();
-            // the details' Authentication rows need the server's verdict on its own results
-            if let Some(c) = client.as_deref() {
-                head.details.set_auth(crate::auth::detail_rows(&crate::reader::trust_of(&m, c)));
-                // the spam chip and analysis read only the headers the server itself wrote
-                let own = crate::reader::spam_headers_of(&m, c);
-                head.score_chip = crate::spam::chip(&own);
-                head.details.set_spam(crate::ui::reader_pane::spam_rows(&own));
-            }
+            fill_security(head, id, &m, client.as_deref(), self.demo);
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
         self.ai_note_link_policy(id, crate::assistant::tools::mail::message_links_off(&m));
         self.ai_note_thread_policy(id, &thread);
+        // The image policy reads the reader's client and qualified row. Install this message
+        // before deciding whether any remote content can load.
+        let followup = match &client {
+            Some(c) => Some(crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt)),
+            None => {
+                crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now));
+                None
+            }
+        };
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
         let allow = crate::allow_remote(&m);
         let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();
@@ -898,13 +1116,7 @@ impl Shell {
         // a line about the message before (a refused link, an action) goes with it; the note that
         // the reply under it was kept as a draft (`window/dock.rs`) is about this very click: it stays
         if self.status != super::dock::PARKED_NOTE { self.status.clear(); }
-        match &client {
-            Some(c) => {
-                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt);
-                self.followup(f);
-            }
-            None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
-        }
+        if let Some(f) = followup { self.followup(f); }
         // the conversation as cards in date order (`window/thread_web.rs`); first, so the page
         // takes the card's colour
         self.conv_open(cx, id, &thread, false);
@@ -963,21 +1175,19 @@ impl Shell {
     /// (phishing, long message, invitation, read receipt, mailing list).
     pub(crate) fn refresh_banners(&mut self) {
         let mut v: Vec<BannerView> = Vec::new();
-        self.reader.show_clean_spam = crate::ai::Config::load_local().show_clean_spam;
-        if let Some(m) = self.rx.msg.clone() {
-            let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(sp) = crate::spam::visible(headers, false).filter(|_| !self.rx.closed.contains("spam")) {
-                let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
-                let junk = self.acting_role(&id) == "junk";
+        if let Some(id) = self.rx.shown_row.as_ref().filter(|_| self.rx.msg.is_some()) {
+            let verdict = self.reader.head.as_ref().and_then(|h| h.spam.as_ref()).map(|s| s.verdict);
+            if let Some(verdict) = verdict.filter(|v| *v != "clean" && !self.rx.closed.contains("spam")) {
+                let junk = self.acting_role(std::slice::from_ref(id)) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
-                let (severity, title) = if sp.verdict == "spam" {
+                let (severity, title) = if verdict == "spam" {
                     (Severity::Error, "Spam verdict: this message is likely spam")
                 } else { (Severity::Warning, "Spam verdict: this message looks suspicious") };
                 v.push(BannerView {
                     key: "spam".into(),
                     severity,
                     title: title.into(),
-                    message: sp.detail,
+                    message: String::new(),
                     actions: vec![(a.into(), l.into(), true)],
                     closable: true,
                 });
@@ -1266,15 +1476,25 @@ impl Shell {
     }
 
     pub(super) fn act_with_confirm(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, confirmed: bool, expand: bool) -> bool {
-        let folder = self.open.clone().unwrap_or_default();
+        let folder = self.mail_action_folder().to_string();
         // the `!` key names the folder's own action ("Report spam"); in Junk it means Not spam,
         // as the context menu and the toolbar say there (`actions::group_actions` filters the rest)
-        let action = mail::spam_action(action, &self.acting_role(&ids));
+        let action = mail::spam_action(action, &mail::acting_role(&folder, &ids));
         self.act_in(cx, ids, action, &folder, confirmed, expand)
     }
 
     pub(super) fn shared_action_error(&self, ids: &[String], action: &str, folder: &str) -> Option<&'static str> {
+        let slot = (action == SLOT).then(|| self.archive_slot(ids, folder, false)).flatten();
+        let action = slot_action(action, &slot);
         self.resolved_shared_action_error(ids, &mail::resolve_toggle(ids, action), folder)
+    }
+
+    /// Check the same messages an action on whole list rows will expand to.
+    pub(super) fn list_action_error(&self, ids: &[String], action: &str) -> Option<&'static str> {
+        if !ids.iter().any(|id| crate::shared_mail::is_shared(id)) { return None; }
+        let folder = self.mail_action_folder();
+        let slot = (action == SLOT).then(|| self.archive_slot(ids, folder, true)).flatten();
+        self.shared_action_error(&mail::action_ids(ids), slot_action(action, &slot), folder)
     }
 
     pub(super) fn resolved_shared_action_error(&self, ids: &[String], action: &str, folder: &str) -> Option<&'static str> {
@@ -1298,24 +1518,56 @@ impl Shell {
         None
     }
 
-    /// [`mail::acting_role`] for `ids` in the open folder; while searching, each message's own
-    /// (the results come from every folder, whichever one is open).
+    pub(super) fn mail_action_folder(&self) -> &str {
+        mail::action_folder(self.open.as_deref().unwrap_or_default(), self.searching.is_some())
+    }
+
     pub(super) fn acting_role(&self, ids: &[String]) -> String {
-        mail::acting_role_in(self.open.as_deref().unwrap_or_default(), ids, self.searching.is_some())
+        mail::acting_role(self.mail_action_folder(), ids)
     }
 
     /// The Archive slot's action and label for `ids` in `folder` ([`mail::archive_slot`]).
-    pub(super) fn archive_slot(&self, ids: &[String], folder: &str) -> Option<(String, &'static str)> {
-        let own = super::reader_actions::by_source(ids).iter().all(|(source, _)| source.is_empty());
+    pub(super) fn archive_slot(&self, ids: &[String], folder: &str, expand: bool) -> Option<(String, &'static str)> {
+        let expanded;
+        let ids = if folder == mail::SEARCH && expand {
+            if !mail::partial_conversations(ids).is_empty() { return None; }
+            expanded = mail::action_ids(ids);
+            &expanded
+        } else { ids };
+        let own = ids.iter().all(|id| !mail::foreign(id));
         mail::archive_slot(&mail::acting_role(folder, ids), own, ids)
+    }
+
+    fn archive_slot_command(&self, ids: &[String], action: &str, folder: &str, from_rows: bool) -> String {
+        if action == SLOT && folder == mail::SEARCH && from_rows && !mail::partial_conversations(ids).is_empty() {
+            return action.to_string();
+        }
+        let slot = (action == SLOT).then(|| self.archive_slot(ids, folder, from_rows)).flatten();
+        slot_action(action, &slot).to_string()
+    }
+
+    fn completed_archive_question(&self, ids: &[String], folder: &str, completed: bool) -> Option<&'static str> {
+        if !completed || folder != mail::SEARCH { return None; }
+        self.archive_slot(ids, folder, true).map(|(_, label)| label)
+    }
+
+    fn preflight_retry_status(&self, why: String, ids: Vec<String>, action: &str, folder: &str,
+                              expanded: bool, move_scope: Option<Vec<(String, String)>>) -> Status {
+        let moving = mail::uses_move_scope(action) || action.starts_with("movein:");
+        if folder == mail::SEARCH && expanded && moving && move_scope.is_none() {
+            return Status::error(format!("{why} Select the messages again to retry."));
+        }
+        let mut retry = self.mail_retry(ids, action, folder, expanded, false);
+        retry.move_scope = move_scope;
+        says::mail_write_failed(why, retry)
     }
 
     pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
         let id = self.command_reader_id()?;
         if !crate::shared_mail::is_shared(id) { return None; }
-        let folder = self.open.as_deref().unwrap_or(mail::CONV);
+        let folder = self.mail_action_folder();
         let action = match tool {
-            Tool::Archive => "archive", Tool::Delete => "delete", Tool::Move => "move", Tool::Tag => "tag",
+            Tool::Archive => SLOT, Tool::Delete => "delete", Tool::Move => "move", Tool::Tag => "tag",
             Tool::Unread => "unread", Tool::Star => "star",
             Tool::Spam => if self.acting_role(&[id.to_string()]) == "junk" { "notspam" } else { "spam" },
             _ => return None,
@@ -1327,26 +1579,56 @@ impl Shell {
     /// message from its own mailbox, never from the folder the conversation was opened in).
     /// Returns true once the action was applied locally, rather than waiting for a confirmation.
     pub(super) fn act_in(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool, expand: bool) -> bool {
+        let targets = match (confirmed, expand) {
+            (_, false) => MailTargets::Messages,
+            (false, true) => MailTargets::Rows,
+            (true, true) => MailTargets::Members(None),
+        };
+        self.act_on_targets(cx, ids, action, folder, confirmed, targets)
+    }
+
+    pub(super) fn act_on_targets(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, action: &str, folder: &str, confirmed: bool, targets: MailTargets) -> bool {
         if ids.is_empty() { return false; }
         // "slot": the controls labelled by [`Self::archive_slot`] (reader toolbar, message menus,
         // selection bar): Move to Inbox in Archive, Restore in Trash, else Archive. Every other
         // control says Archive and sends "archive", which stays Archive.
-        let slot = (action == SLOT).then(|| self.archive_slot(&ids, folder)).flatten();
-        let action = if action == SLOT { slot.as_ref().map_or("archive", |(a, _)| a.as_str()) } else { action };
-        let from_rows = expand && !confirmed;
+        let from_rows = matches!(targets, MailTargets::Rows | MailTargets::CompletedArchiveRows);
+        let command = self.archive_slot_command(&ids, action, folder, from_rows);
         if from_rows {
-            let (selection, command, view) = (ids.clone(), action.to_string(), folder.to_string());
+            let (selection, command, view) = (ids.clone(), command.clone(), folder.to_string());
             if self.with_complete_rows(cx, &ids, move |sh, cx| {
-                sh.act_in(cx, selection, &command, &view, false, true);
+                let targets = if command == SLOT { MailTargets::CompletedArchiveRows } else { MailTargets::Rows };
+                sh.act_on_targets(cx, selection, &command, &view, false, targets);
             }) {
                 return false;
             }
         }
+        let adaptive_move = folder == mail::SEARCH && action == SLOT && command.starts_with("move:");
+        let archive_label = self.completed_archive_question(&ids, folder, matches!(targets, MailTargets::CompletedArchiveRows));
+        let action = command.as_str();
         let conversations = (from_rows && mail::all_conversation_rows(&ids)).then_some(ids.len());
-        let expanded = conversations.is_some() || (confirmed && expand);
+        let expanded = adaptive_move || conversations.is_some() || matches!(targets, MailTargets::Members(_));
         let action = if from_rows { mail::resolve_row_toggle(&ids, action) }
             else if confirmed { action.to_string() } else { mail::resolve_toggle(&ids, action) };
-        let ids = if from_rows { mail::action_ids(&ids) } else { ids };
+        let mut ids = if from_rows { mail::action_ids(&ids) } else { ids };
+        if folder == mail::SEARCH && action == "archive" && !expanded {
+            ids.retain(|id| !mail::already_in_single_archive(id));
+            if ids.is_empty() {
+                self.status = "The selected messages are already in Archive.".into();
+                cx.request_redraw_all();
+                return false;
+            }
+        }
+        let move_scope = match targets {
+            MailTargets::Members(scope) => scope,
+            _ if adaptive_move => Some(mail::archive_move_scope(&ids, &mail::acting_role(folder, &ids))),
+            _ => None,
+        };
+        if move_scope.as_ref().is_some_and(|scope| !all_original_sources_present(&ids, scope)) {
+            self.status = "The messages have left their original folders. Check the selection and try again.".as_warning();
+            cx.request_redraw_all();
+            return false;
+        }
         if let Some(error) = self.resolved_shared_action_error(&ids, &action, folder) {
             self.status = error.as_warning();
             cx.request_redraw_all();
@@ -1360,15 +1642,17 @@ impl Shell {
         let action = match self.write_plan(&ids, &action) {
             Ok(a) => a,
             Err(why) => {
-                self.status = if why == super::reader_actions::OTHER_ACCOUNT_FOLDER { Status::error(why) }
-                    else { says::mail_write_failed(why, self.mail_retry(ids.clone(), &asked, folder, expanded, false)) };
+                self.status = if why == super::reader_actions::OTHER_ACCOUNT_FOLDER { Status::error(why) } else {
+                    let retry_scope = if archive_label.is_some() { None } else { move_scope };
+                    self.preflight_retry_status(why, ids, &asked, folder, expanded, retry_scope)
+                };
                 cx.request_redraw_all();
                 return false;
             }
         };
         let action = action.as_str();
         let folder = folder.to_string();
-        // a view over several mailboxes (Starred): each group of messages acts from its own
+        // in a view over several mailboxes (Starred or search), each group acts from its own
         // folder's role (Delete in Trash is permanent, through the usual question; Spam in
         // Spam is Not spam); each of those groups goes out account by account
         let open = self.command_reader_id().unwrap_or("").to_string();
@@ -1376,12 +1660,15 @@ impl Shell {
             .flat_map(|(role, g)| super::reader_actions::by_source(&g).into_iter().map(move |(_, g)| (role.clone(), g)))
             .collect();
         let permanent = permanent_confirmations(&groups, action);
-        if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
+        if !confirmed && (archive_label.is_some() || !permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
             // the action as asked: the answer comes back through here and is checked again
-            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), card: folder == mail::CONV, permanent, conversations });
+            let targets = if expanded { MailTargets::Members(move_scope) } else { MailTargets::Messages };
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), folder, permanent, conversations, targets, archive_label });
             cx.request_redraw_all();
             return false;
         }
+        let plan_rows = |group: &[String]| actions::run_resolved_rows_scoped(
+            group, action, &folder, &open, &ids, expanded, move_scope.as_deref());
         if groups.len() > 1 {
             // star / read flip once, from the whole selection, for every group alike
             // one question for the whole selection, then every group unasked; the next message
@@ -1394,8 +1681,8 @@ impl Shell {
             let mut planned: Vec<(actions::Planned, Vec<String>)> = Vec::new();
             let mut undo: Option<crate::undo::MailUndo> = None;
             for (_, g) in groups {
-                let mut p = actions::run_resolved_rows(&g, action, &folder, &open, &ids, expanded);
-                if (expanded || matches!(p.plan.action.as_str(), "delete" | "archive")) && !self.demo {
+                let mut p = plan_rows(&g);
+                if (p.plan.expanded || mail::records_plain_move(&p.plan.action)) && !self.demo {
                     if let Some(u) = p.undo.as_mut() { u.pending = g.clone(); }
                 }
                 if let Some(u) = p.undo.take() { match undo.as_mut() { Some(all) => all.merge(u), None => undo = Some(u) } }
@@ -1415,8 +1702,8 @@ impl Shell {
             cx.request_redraw_all();
             return true;
         }
-        let mut p = actions::run_resolved_rows(&ids, action, &folder, &open, &ids, expanded);
-        if (expanded || matches!(p.plan.action.as_str(), "delete" | "archive")) && !self.demo {
+        let mut p = plan_rows(&ids);
+        if (p.plan.expanded || mail::records_plain_move(&p.plan.action)) && !self.demo {
             if let Some(u) = p.undo.as_mut() { u.pending = ids.clone(); }
         }
         self.status.clear();
@@ -1445,7 +1732,7 @@ impl Shell {
         // the server as they were made, and a mark-read on opening goes first
         let (c, deltas, revert, group) = (session.clone(), p.deltas.clone(), p.revert.clone(), ids.to_vec());
         let count_changes = p.count_changes;
-        let (retry_action, retry_expanded) = (p.plan.action.clone(), p.plan.expanded);
+        let retry = self.retry_mail_plan(ids.to_vec(), &p.plan, folder);
         // Retry acts from the folder the action ran from, not the one on screen when the server answers
         let retry_folder = folder.to_string();
         let queued = super::reader_actions::queue_mail(crate::writeq::global(), &session, &user, ids, p.plan, super::reader_actions::pool_login, move |plan, res| {
@@ -1454,30 +1741,57 @@ impl Shell {
                 match res {
                     Ok(()) => {
                         if let Some(seq) = seq { sh.undo_stack.completed(seq, &group, &plan.restore_patches, &plan.restore_destinations); }
-                        if plan.failures.is_empty() {
+                        let failures: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
+                        let failed: Vec<_> = group.iter().filter(|id| failures.contains(crate::unified::real_id(id))).cloned().collect();
+                        let unchanged = plan.unchanged_archive_rows(&group);
+                        if !failed.is_empty() || !unchanged.is_empty() {
+                            let dropped: Vec<_> = failed.iter().chain(&unchanged).cloned().collect();
+                            let changes = deltas_for_rows(&count_changes, &dropped);
+                            if let Some(seq) = seq { sh.undo_failed_group(seq, &dropped, &changes); }
+                            actions::undo_counts(&changes);
+                            mail::settle_partial(&revert, &failed);
+                            mail::restore_move_rows(&revert, &unchanged);
+                            sh.rows_put_back();
+                        } else {
                             mail::settle(&revert, true);
+                        }
+                        if failed.is_empty() {
                             sh.writes_ok();
                             sh.reload_folders();
                             sh.sync_list();
                         } else {
-                            let failures: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
-                            let failed: Vec<_> = group.iter().filter(|id| failures.contains(crate::unified::real_id(id))).cloned().collect();
-                            let changes: Vec<_> = count_changes.iter().filter(|(id, _)| failures.contains(crate::unified::real_id(id))).flat_map(|(_, changes)| changes.iter().cloned()).collect();
-                            if let Some(seq) = seq { sh.undo_failed_group(seq, &failed, &changes); }
-                            actions::undo_counts(&changes);
-                            mail::settle_partial(&revert, &failed);
-                            sh.rows_put_back();
                             sh.reload_folders();
                             sh.reload_list();
                             let reasons = plan.failures.iter().take(3).map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n");
-                            sh.status = says::mail_rows_failed(plan.permanent, group.len(), &reasons, sh.mail_retry(failed.clone(), &plan.action, &retry_folder, plan.expanded, true));
+                            sh.status = says::mail_rows_failed(plan.permanent, group.len() - unchanged.len(), &reasons, sh.retry_mail_plan(failed, &plan, &retry_folder));
                         }
                     }
                     Err(e) => {
-                        if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
-                        sh.write_failed(cx, &deltas, &revert, &e);
-                        // a selection split by account: which account's part failed
-                        sh.status = says::mail_write_failed(format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group)), sh.mail_retry(group.clone(), &plan.action, &retry_folder, plan.expanded, true));
+                        let retry_ids = if let Some(not_sent) = &plan.not_sent {
+                            let not_sent: HashSet<_> = not_sent.iter().map(String::as_str).collect();
+                            let refused: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
+                            let unsent: Vec<_> = group.iter().filter(|id| not_sent.contains(crate::unified::real_id(id))).cloned().collect();
+                            let rejected: Vec<_> = group.iter().filter(|id| refused.contains(crate::unified::real_id(id))).cloned().collect();
+                            let unconfirmed: Vec<_> = group.iter().filter(|id| !plan.restore_destinations.contains_key(crate::unified::real_id(id))).cloned().collect();
+                            if let Some(seq) = seq {
+                                sh.undo_stack.completed(seq, &group, &plan.restore_patches, &plan.restore_destinations);
+                                sh.undo_failed_group(seq, &unconfirmed, &deltas_for_rows(&count_changes, &unconfirmed));
+                            }
+                            actions::undo_counts(&deltas_for_rows(&count_changes, &rejected));
+                            actions::undo_counts(&deltas_for_rows(&count_changes, &unsent));
+                            if mail::restore_move_rows(&revert, &unsent) { sh.rows_put_back(); }
+                            sh.writes_stale.failed();
+                            sh.folders_changed(cx);
+                            if !crate::writeq::unreachable(&e) { sh.writes_ok(); }
+                            unsent
+                        } else {
+                            if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
+                            sh.write_failed(cx, &deltas, &revert, &e);
+                            group.clone()
+                        };
+                        let message = format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group));
+                        sh.status = if retry_ids.is_empty() { Status::error(message) }
+                            else { says::mail_write_failed(message, sh.retry_mail_plan(retry_ids, &plan, &retry_folder)) };
                         sh.rx.last = format!("{} failed: {e}", plan.action);
                     }
                 }
@@ -1488,7 +1802,7 @@ impl Shell {
             // a login gone since the change was checked: the rows go back, nothing is sent
             if let Some(seq) = seq { self.undo_failed_group(seq, ids, &p.deltas); }
             self.write_failed(cx, &p.deltas, &p.revert, &e);
-            self.status = says::mail_write_failed(e, self.mail_retry(ids.to_vec(), &retry_action, folder, retry_expanded, true));
+            self.status = says::mail_write_failed(e, retry);
             cx.request_redraw_all();
             return false;
         }
@@ -1611,7 +1925,11 @@ impl Shell {
         }
         match actions::action_do(action) {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
-            Some(Do::Mail(a)) => { let ids = self.targets(from_list); self.act(cx, ids, &a, from_list); }
+            Some(Do::Mail(a)) => {
+                let ids = self.targets(from_list);
+                let action = if a == "archive" && self.searching.is_some() { SLOT } else { &a };
+                self.act(cx, ids, action, from_list);
+            }
             None => return false,
         }
         true
@@ -1686,12 +2004,13 @@ impl Shell {
                 items.push(Item::new(d(Cmd::EditAsNew), "Edit as &new").icon(icons::EDIT).into());
             }
         }
-        let folder = self.open.as_deref().unwrap_or(mail::CONV);
-        let enabled = |action| self.shared_action_error(ids, action, folder).is_none();
+        let folder = self.mail_action_folder();
+        let enabled = |action| if from_list { self.list_action_error(ids, action).is_none() }
+            else { self.shared_action_error(ids, action, folder).is_none() };
         // Archive in Archive is Move to Inbox; in Trash, Restore comes first after answering
-        let slot = self.archive_slot(ids, folder).map(|(_, label)| label);
+        let slot = self.archive_slot(ids, folder, from_list).map(|(_, label)| label);
         if slot == Some("Restore") {
-            let mut restore = Item::new(d(Cmd::Mail(SLOT.into())), "Rest&ore").icon(icons::RECENT).enabled(enabled("move"));
+            let mut restore = Item::new(d(Cmd::Mail(SLOT.into())), "Rest&ore").icon(icons::RECENT).enabled(enabled(SLOT));
             if !items.is_empty() { restore = restore.sep(); }
             items.push(restore.into());
         }
@@ -1713,14 +2032,14 @@ impl Shell {
         items.push(Item::new(d(Cmd::Tag), "&Tag").icon(icons::TAG).enabled(enabled("tag")).into());
         match slot {
             Some("Restore") => {}
-            Some(_) => items.push(Item::new(d(Cmd::Mail(SLOT.into())), "Move to &Inbox").icon(icons::INBOX).hint("E").enabled(enabled("move")).into()),
-            None => items.push(Item::new(d(Cmd::Mail("archive".into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled("archive")).into()),
+            Some(_) => items.push(Item::new(d(Cmd::Mail(SLOT.into())), "Move to &Inbox").icon(icons::INBOX).hint("E").enabled(enabled(SLOT)).into()),
+            None => items.push(Item::new(d(Cmd::Mail(SLOT.into())), "Arc&hive").icon(icons::ARCHIVE).hint("E").enabled(enabled(SLOT)).into()),
         }
         items.push(Item::new(d(Cmd::Mail(if junk { "notspam" } else { "spam" }.into())), if junk { "&Not spam" } else { "Report s&pam" }).icon(icons::SPAM).hint("!").enabled(enabled(if junk { "notspam" } else { "spam" })).into());
         items.push(Item::new(d(Cmd::Mail("delete".into())), "&Delete").icon(icons::DELETE).hint("Delete").enabled(enabled("delete")).danger());
         // right under Delete, in the reader: the whole conversation (Bulwark 1.22.1 delete_conversation)
         if let Some(label) = self.delete_conversation_label(ids, from_list) {
-            items.push(Item::new(d(Cmd::Mail(DELETE_CONVERSATION.into())), label).icon(icons::DELETE).enabled(enabled("delete")).danger());
+            items.push(Item::new(d(Cmd::Mail(DELETE_CONVERSATION.into())), label).icon(icons::DELETE).enabled(self.delete_conversation_allowed(ids)).danger());
         }
         // "Find emails from <sender>": the search box with from:
         if let Some(addr) = first["from"][0]["email"].as_str().filter(|_| one) {
@@ -1748,15 +2067,21 @@ impl Shell {
     /// destroy, as Bulwark's `bulkDeleteIsPermanent`).
     pub(super) fn delete_conversation_label(&self, ids: &[String], from_list: bool) -> Option<&'static str> {
         if from_list || ids.len() != 1 { return None; }
-        mail::conversation_row_of(&ids[0])?;
-        let role = mail::acting_role(self.open.as_deref().unwrap_or(mail::CONV), ids);
-        Some(if mail::delete_destroys(&role) { "Delete conversation &forever" } else { "Delete &conversation" })
+        let row = mail::conversation_row_of(&ids[0])?;
+        let members = mail::action_ids(&[row]);
+        let forever = mail::role_groups(self.mail_action_folder(), &members).iter().all(|(role, _)| mail::delete_destroys(role));
+        Some(if forever { "Delete conversation &forever" } else { "Delete &conversation" })
+    }
+
+    fn delete_conversation_allowed(&self, ids: &[String]) -> bool {
+        ids.first().and_then(|id| mail::conversation_row_of(id))
+            .is_some_and(|row| self.list_action_error(&[row], "delete").is_none())
     }
 
     fn more_menu(&mut self, cx: &mut Cx<'_, Msg>, at: (f32, f32)) {
         let ids = self.targets(false);
         let d = |c: Cmd| Pick::Do(c);
-        let folder = self.open.as_deref().unwrap_or(mail::CONV);
+        let folder = self.mail_action_folder();
         let enabled = |action| self.shared_action_error(&ids, action, folder).is_none();
         let overflow = self.reader.hidden_tools();
         let message = menu_message(&ids, |id| mail::email(id), self.rx.msg.as_deref());
@@ -1786,7 +2111,7 @@ impl Shell {
         }
         // after the tools, where Delete is when the toolbar has no room for it (Bulwark: right under Delete)
         if let Some(label) = self.delete_conversation_label(&ids, false) {
-            items.push(Item::new(d(Cmd::Mail(DELETE_CONVERSATION.into())), label).icon(icons::DELETE).enabled(enabled("delete")).danger());
+            items.push(Item::new(d(Cmd::Mail(DELETE_CONVERSATION.into())), label).icon(icons::DELETE).enabled(self.delete_conversation_allowed(&ids)).danger());
         }
         let base_items = items.len();
         if let Some(id) = ids.first().filter(|id| self.can_write_row(id)) {
@@ -1908,7 +2233,7 @@ impl Shell {
     /// The tag flyout for `ids` (`from_list`: placed at `at`, else under the reader's Tag button).
     pub(super) fn tag_menu_ids(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, from_list: bool, at: (f32, f32)) {
         if ids.is_empty() { return; }
-        if let Some(error) = self.shared_action_error(&ids, "tag", self.open.as_deref().unwrap_or(mail::CONV)) {
+        if let Some(error) = self.shared_action_error(&ids, "tag", self.mail_action_folder()) {
             self.status = error.as_warning();
             return cx.request_redraw_all();
         }
@@ -2128,7 +2453,7 @@ impl Shell {
 
     pub(super) fn open_picker_for(&mut self, cx: &mut Cx<'_, Msg>, ids: Vec<String>, expand: bool) {
         if ids.is_empty() || (!expand && !self.reader_shown()) { return; }
-        if let Some(error) = self.shared_action_error(&ids, "move", self.open.as_deref().unwrap_or(mail::CONV)) {
+        if let Some(error) = self.shared_action_error(&ids, "move", self.mail_action_folder()) {
             self.status = error.as_warning();
             return cx.request_redraw_all();
         }
@@ -2534,7 +2859,7 @@ impl Shell {
     pub(super) fn save_eml(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some((m, id)) = self.rx.eml_export_source() else { return };
         let source = self.row_client(&id);
-        let folder = self.open.clone().unwrap_or_default();
+        let folder = self.mail_action_folder().to_string();
         let name = crate::dlnames::eml_save_name(&m);
         let Some(path) = crate::automation::save_file(&name, "Email message", &["eml"]) else { self.rx.last = "save cancelled".into(); return };
         let shown = path.display().to_string();
@@ -2940,8 +3265,29 @@ impl Shell {
     }
 }
 
-/// The ids a menu was opened for that are still here (`here`), or None when none is: the menu's
-/// command then does nothing rather than fall back to the selection.
+/// Whether to act on the given messages, expand whole rows, or use already expanded members.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum MailTargets {
+    Messages,
+    Rows,
+    CompletedArchiveRows,
+    Members(Option<Vec<(String, String)>>),
+}
+
+pub(super) fn all_original_sources_present(ids: &[String], scope: &[(String, String)]) -> bool {
+    let scope: std::collections::HashMap<_, _> = scope.iter().map(|(id, folder)| (id.as_str(), folder.as_str())).collect();
+    ids.iter().all(|id| {
+        let Some(message) = mail::email(id).or_else(|| mail::conv_message(id)) else { return false };
+        scope.get(crate::unified::real_id(id)).is_some_and(|folder| message["mailboxIds"][*folder] == true)
+    })
+}
+
+fn deltas_for_rows(count_changes: &[(String, Vec<(String, i64, i64)>)], ids: &[String]) -> Vec<(String, i64, i64)> {
+    let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+    count_changes.iter().filter(|(id, _)| ids.contains(id.as_str()))
+        .flat_map(|(_, changes)| changes.iter().cloned()).collect()
+}
+
 pub(super) fn permanent_confirmations(groups: &[(String, Vec<String>)], action: &str)
     -> Vec<(String, Option<jmap::DeleteConfirmation>)>
 {
@@ -2951,6 +3297,7 @@ pub(super) fn permanent_confirmations(groups: &[(String, Vec<String>)], action: 
         .collect()
 }
 
+/// The ids still present for a menu command. An empty result cancels the command.
 pub(super) fn still_here(ids: &[String], here: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let live: Vec<String> = ids.iter().filter(|i| here(i)).cloned().collect();
     (!live.is_empty()).then_some(live)
@@ -3178,8 +3525,12 @@ fn load_full_completion_cannot_install_into_a_same_id_row_in_another_account() {
     assert!(!full_body_owner(&a, "same-id", &other, "same-id"));
 }
 /// "Edit as new" is offered on a message in Sent that is not a draft (Bulwark message-actions).
-/// The action of the controls labelled Restore / Move to Inbox / Archive by the folder.
+/// The action of the controls labelled Restore / Move to Inbox / Archive by the folder role.
 pub(super) const SLOT: &str = "archive-slot";
+
+fn slot_action<'a>(action: &'a str, slot: &'a Option<(String, &'static str)>) -> &'a str {
+    if action == SLOT { slot.as_ref().map_or("archive", |(a, _)| a.as_str()) } else { action }
+}
 
 pub(super) fn edit_as_new_offered(role: &str, m: &Value) -> bool {
     role == "sent" && m["keywords"]["$draft"] != true
@@ -3260,6 +3611,325 @@ mod delete_conversation_tests {
         mail::set_rows_for_test(false, vec![json!({"id": "a", "threadId": "t1"})]);
         assert_eq!(sh.delete_conversation_label(&one("a"), false), None);
         mail::set_rows_for_test(false, vec![]);
+    }
+}
+
+#[cfg(test)]
+mod search_action_tests {
+    use super::*;
+
+    fn mailboxes() {
+        mail::install_mailboxes("own", "search-action-tests", vec![
+            json!({"id": "in", "role": "inbox"}), json!({"id": "ar", "role": "archive"}),
+            json!({"id": "tr", "role": "trash"}),
+        ]);
+    }
+
+    fn search_from_trash() -> Shell {
+        let mut shell = Shell::new(true);
+        shell.open = Some("tr".into());
+        shell.searching = Some("meeting".into());
+        shell
+    }
+
+    #[test]
+    fn search_delete_confirms_and_destroys_only_trash_hits_in_a_mixed_selection() {
+        let _prefs = settings::CacheScope::new();
+        settings::set_pref("deleteAction", json!("trash"));
+        mailboxes();
+        mail::set_rows_for_test(false, vec![
+            json!({"id": "in-hit", "mailboxIds": {"in": true}}),
+            json!({"id": "tr-hit", "mailboxIds": {"tr": true}}),
+        ]);
+        let mut shell = search_from_trash();
+        let ids = vec!["in-hit".into(), "tr-hit".into()];
+        let folder = shell.mail_action_folder();
+        let groups = mail::role_groups(folder, &ids);
+        assert_eq!(groups, vec![("inbox".to_string(), vec![ids[0].clone()]), ("trash".to_string(), vec![ids[1].clone()])]);
+        let confirmations = permanent_confirmations(&groups, "delete");
+        assert_eq!(confirmations.len(), 1);
+        assert_eq!(confirmations[0].0, "tr-hit");
+        assert!(confirmations[0].1.is_some());
+        for (role, hits) in groups {
+            let planned = actions::run_resolved_rows(&hits, "delete", folder, "", &ids, false);
+            assert_eq!(planned.plan.permanent, role == "trash");
+            assert_eq!(planned.undo.is_some(), role == "inbox");
+            if role == "inbox" {
+                assert!(planned.deltas.iter().any(|(id, total, _)| id == "tr" && *total == 1));
+            }
+        }
+        shell.searching = None;
+        assert_eq!(shell.mail_action_folder(), "tr");
+        mail::set_rows_for_test(false, vec![]);
+        mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn search_archive_labels_follow_all_targeted_hits() {
+        let _prefs = settings::CacheScope::new();
+        mailboxes();
+        let mut thread = json!({"id": "ar-hit", "threadId": "thread", "mailboxIds": {"ar": true}});
+        let inbox = json!({"id": "in-hit", "threadId": "thread", "mailboxIds": {"in": true}});
+        crate::thread_rows::attach(&mut thread, vec![inbox], "ar-hit");
+        mail::set_rows_for_test(true, vec![thread, json!({"id": "tr-hit", "mailboxIds": {"tr": true}})]);
+        let shell = search_from_trash();
+        let slot = |ids: &[&str], expand| {
+            let ids = ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+            shell.archive_slot(&ids, shell.mail_action_folder(), expand)
+        };
+        assert_eq!(slot(&["ar-hit"], false), Some(("move:in".into(), "Move to Inbox")));
+        assert_eq!(slot(&["tr-hit"], false), Some(("move:in".into(), "Restore")));
+        assert_eq!(slot(&["in-hit"], false), None);
+        assert_eq!(slot(&["ar-hit", "tr-hit"], false), None);
+        assert_eq!(slot(&["ar-hit"], true), None, "the list row also targets an Inbox hit");
+        mail::set_rows_for_test(false, vec![]);
+        mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn search_review_archive_waits_for_an_entire_conversation() {
+        mailboxes();
+        let shell = search_from_trash();
+        for folder in ["tr", "ar"] {
+            let mut head = json!({"id": "head", "threadId": "thread", "mailboxIds": {folder: true}});
+            head["__threadPartial"] = json!(true);
+            let sibling = json!({"id": "other", "threadId": "thread", "mailboxIds": {folder: true}});
+            mail::set_rows_for_test(true, vec![head]);
+            let ids = vec!["head".into()];
+            let deferred = shell.archive_slot_command(&ids, SLOT, mail::SEARCH, true);
+            assert!(mail::complete_conversations(mail::list_generation(), vec![("head".into(), vec![sibling])]));
+            assert_eq!(shell.archive_slot_command(&ids, &deferred, mail::SEARCH, true), "move:in");
+        }
+        mail::set_rows_for_test(false, vec![]);
+        mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn rereview_archive_asks_when_hydration_changes_the_label() {
+        let _prefs = settings::CacheScope::new();
+        settings::set_pref("confirmArchive", json!(true));
+        mailboxes();
+        let shell = search_from_trash();
+        for (folder, label) in [("tr", "Restore"), ("ar", "Move to Inbox")] {
+            let head = json!({"id": "head", "threadId": "thread", "mailboxIds": {folder: true}, "__threadPartial": true});
+            let sibling = json!({"id": "other", "threadId": "thread", "mailboxIds": {folder: true}});
+            mail::set_rows_for_test(true, vec![head]);
+            let ids = vec!["head".into()];
+            let deferred = shell.archive_slot_command(&ids, SLOT, mail::SEARCH, true);
+            assert!(shell.archive_slot(&ids, mail::SEARCH, true).is_none());
+            assert!(mail::complete_conversations(mail::list_generation(), vec![("head".into(), vec![sibling])]));
+            assert_eq!(shell.archive_slot_command(&ids, &deferred, mail::SEARCH, true), "move:in");
+            assert_eq!(shell.completed_archive_question(&ids, mail::SEARCH, true), Some(label));
+            assert_eq!(shell.completed_archive_question(&ids, mail::SEARCH, false), None);
+        }
+    }
+
+    #[test]
+    fn rereview_disconnected_search_move_requires_reselection_without_original_sources() {
+        let mut shell = search_from_trash();
+        let client = jmap::Client::fake("https://preflight.example.test", "own", &[], |_| panic!("preflight must stay local"));
+        shell.session = Session::Live { client: Arc::new(client) };
+        let row = crate::unified::row_id("other@example.test", None, "hit");
+        let ids = vec![row];
+        let move_in = super::super::reader_actions::move_in("other@example.test", "work");
+        for action in ["delete", "archive", move_in.as_str()] {
+            let error = shell.write_plan(&ids, action).unwrap_err();
+            let refusal = shell.preflight_retry_status(error, ids.clone(), action, mail::SEARCH, true, None);
+            assert!(refusal.action().is_none());
+            assert!(refusal.text().contains("Select the messages again"));
+        }
+    }
+
+    #[test]
+    fn rereview_retry_checks_all_original_sources_before_confirmation() {
+        mailboxes();
+        let ids = vec!["still".into(), "moved".into()];
+        mail::set_rows_for_test(false, vec![
+            json!({"id": "still", "mailboxIds": {"in": true}}),
+            json!({"id": "moved", "mailboxIds": {"tr": true}}),
+        ]);
+        let scope = vec![("still".to_string(), "in".to_string()), ("moved".to_string(), "in".to_string())];
+        assert!(!all_original_sources_present(&ids, &scope));
+    }
+
+    #[test]
+    fn search_review_archive_keeps_the_membership_used_by_the_search_filter() {
+        let _prefs = settings::CacheScope::new();
+        mailboxes();
+        mail::set_rows_for_test(true, vec![
+            json!({"id": "hit", "threadId": "thread", "mailboxIds": {"work": true, "ar": true}, "__viewMailbox": "work"}),
+        ]);
+        let ids = vec!["hit".into()];
+        assert_eq!(mail::message_role("hit"), "archive");
+        let scope = mail::archive_move_scope(&ids, "archive");
+        assert_eq!(scope, vec![("hit".to_string(), "ar".to_string())]);
+        let mut plan = actions::run_resolved_rows_scoped(&ids, "move:in", mail::SEARCH, "", &ids, true, Some(&scope)).plan;
+        let client = jmap::Client::fake("https://search-archive.example.test", "own", &[], |request| {
+            let args = &request[0][1];
+            let tag = &request[0][2];
+            Ok(vec![match request[0][0].as_str() {
+                Some("Email/get") => json!(["Email/get", {"list": [{"id": "hit", "mailboxIds": {"work": true, "ar": true}}]}, tag]),
+                Some("Email/set") => {
+                    assert_eq!(args["update"]["hit"], json!({"mailboxIds/ar": null, "mailboxIds/in": true}));
+                    json!(["Email/set", {"updated": {"hit": null}}, tag])
+                }
+                _ => panic!("unexpected Archive request: {request}"),
+            }])
+        });
+        mail::apply_remote_record(&client, &mut plan).unwrap();
+        assert!(plan.failures.is_empty());
+        mail::set_rows_for_test(false, vec![]);
+        mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn search_review_retry_carries_the_original_delete_scope() {
+        let _prefs = settings::CacheScope::new();
+        settings::set_pref("deleteAction", json!("trash"));
+        mailboxes();
+        mail::set_rows_for_test(false, vec![json!({"id": "hit", "mailboxIds": {"in": true}, "__viewMailbox": "in"})]);
+        let shell = search_from_trash();
+        let ids = vec!["hit".into()];
+        let plan = actions::run_resolved_rows(&ids, "delete", mail::SEARCH, "", &ids, true).plan;
+        let retry = shell.retry_mail_plan(ids, &plan, mail::SEARCH);
+        assert_eq!(retry.move_scope, Some(vec![("hit".to_string(), "in".to_string())]));
+        mail::set_rows_for_test(false, vec![json!({"id": "hit", "mailboxIds": {"later": true}, "__viewMailbox": "later"})]);
+        let scope = retry.move_scope.as_deref().unwrap();
+        assert!(!all_original_sources_present(&retry.ids, scope));
+        let mut plan = actions::run_resolved_rows_scoped(&retry.ids, "delete", mail::SEARCH, "", &retry.ids, true, Some(scope)).plan;
+        let client = jmap::Client::fake("https://search-retry.example.test", "own", &[], |request| {
+            let tag = &request[0][2];
+            Ok(vec![match request[0][0].as_str() {
+                Some("Mailbox/get") => json!(["Mailbox/get", {"list": [{"id": "tr", "role": "trash"}]}, tag]),
+                Some("Email/get") => json!(["Email/get", {"list": [{"id": "hit", "mailboxIds": {"later": true}}]}, tag]),
+                _ => panic!("retry must skip the moved message: {request}"),
+            }])
+        });
+        mail::apply_remote_record(&client, &mut plan).unwrap();
+        assert_eq!(plan.failures, vec![("hit".into(), "The message has left its original folder.".into())]);
+        mail::set_rows_for_test(false, vec![]);
+        mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn search_review_selection_summary_uses_the_adaptive_archive_label() {
+        mailboxes();
+        let shell = search_from_trash();
+        for (folder, label) in [("tr", "Restore"), ("ar", "Move to Inbox"), ("in", "Archive")] {
+            mail::set_rows_for_test(false, vec![json!({"id": "hit", "mailboxIds": {folder: true}})]);
+            let ids = vec!["hit".into()];
+            let buttons = shell.selection_summary_actions(&ids);
+            assert_eq!(buttons[0], (label, true));
+        }
+        mail::set_rows_for_test(false, vec![]);
+        mail::install_mailboxes("", "", vec![]);
+    }
+
+    #[test]
+    fn search_shared_delete_checks_remove_and_destroy_rights_for_their_own_hits() {
+        let _prefs = settings::CacheScope::new();
+        settings::set_pref("deleteAction", json!("trash"));
+        let client = jmap::Client::fake("https://search-acl.example.test", "own", &[], |_| panic!("permission check must be local"));
+        client.set_live_session(json!({"accounts": {"team": {"isReadOnly": false,
+            "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
+        let login = client.login_key().to_string();
+        let inbox = crate::unified::row_id(&login, Some("team"), "in-hit");
+        let trash = crate::unified::row_id(&login, Some("team"), "tr-hit");
+        let install = |may_remove: bool, may_add| crate::shared_mail::install("search-acl".into(), login.clone(), vec![crate::shared_mail::Account {
+            id: "team".into(), name: "Team".into(), error: None,
+            boxes: vec![
+                json!({"id": "in", "role": "inbox", "myRights": {"mayRemoveItems": true, "mayDelete": false}}),
+                json!({"id": "tr", "role": "trash", "myRights": {"mayRemoveItems": may_remove, "mayDelete": !may_remove, "mayAddItems": may_add}}),
+                json!({"id": "ar", "role": "archive", "myRights": {"mayAddItems": false}}),
+            ],
+        }]);
+        install(true, true);
+        mail::set_rows_for_test(false, vec![
+            json!({"id": inbox, "mailboxIds": {"in": true}}),
+            json!({"id": trash, "mailboxIds": {"tr": true}}),
+        ]);
+        let mut shell = search_from_trash();
+        shell.open = Some(crate::unified::row_id(&login, Some("team"), "tr"));
+        shell.session = Session::Live { client: Arc::new(client) };
+        let ids = [inbox, trash];
+        assert_eq!(shell.list_action_error(&ids, "delete"), None);
+        assert!(shell.list_action_error(&ids[..1], SLOT).unwrap().contains("destination"));
+        install(false, true);
+        assert!(shell.list_action_error(&ids, "delete").unwrap().contains("remove mail"));
+        install(true, false);
+        assert!(shell.list_action_error(&ids, "delete").unwrap().contains("destination"));
+        crate::shared_mail::clear();
+        mail::set_rows_for_test(false, vec![]);
+    }
+
+    fn search_with_restricted_sibling() -> (Shell, String) {
+        let client = jmap::Client::fake("https://search-buttons.example.test", "own", &[], |_| panic!("permission check must be local"));
+        client.set_live_session(json!({"accounts": {"team": {"isReadOnly": false,
+            "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}}}));
+        let login = client.login_key();
+        let head = crate::unified::row_id(login, Some("team"), "head");
+        let sibling = crate::unified::row_id(login, Some("team"), "sibling");
+        crate::shared_mail::install("search-buttons".into(), login.into(), vec![crate::shared_mail::Account {
+            id: "team".into(), name: "Team".into(), error: None,
+            boxes: vec![
+                json!({"id": "in", "role": "inbox", "myRights": {"mayRemoveItems": true}}),
+                json!({"id": "restricted", "myRights": {"mayRemoveItems": false}}),
+                json!({"id": "ar", "role": "archive", "myRights": {"mayAddItems": true}}),
+                json!({"id": "tr", "role": "trash", "myRights": {"mayAddItems": true}}),
+            ],
+        }]);
+        let mut row = json!({"id": head, "threadId": "thread", "mailboxIds": {"in": true}});
+        let other = json!({"id": sibling, "threadId": "thread", "mailboxIds": {"restricted": true}});
+        crate::thread_rows::attach(&mut row, vec![other], &head);
+        mail::set_rows_for_test(true, vec![row]);
+        let mut shell = search_from_trash();
+        shell.session = Session::Live { client: Arc::new(client) };
+        shell.mlist.rebuild(mail::list_rows());
+        (shell, head)
+    }
+
+    #[test]
+    fn search_review_selection_summary_checks_shared_permissions() {
+        let _prefs = settings::CacheScope::new();
+        let (shell, head) = search_with_restricted_sibling();
+        let buttons = shell.selection_summary_actions(&[head]);
+        assert_eq!(buttons[0], ("Archive", false));
+        assert_eq!(buttons[1], ("Delete", false));
+    }
+
+    #[test]
+    fn search_review_row_buttons_check_shared_permissions() {
+        let _prefs = settings::CacheScope::new();
+        let (shell, _) = search_with_restricted_sibling();
+        let blocked = shell.row_blocked_buttons(0);
+        assert!(blocked.contains(&mlist::RowAction::Delete));
+        assert!(blocked.contains(&mlist::RowAction::Archive));
+    }
+
+    #[test]
+    fn rereview_disabled_hover_buttons_do_not_activate() {
+        let _prefs = settings::CacheScope::new();
+        let (shell, _) = search_with_restricted_sibling();
+        assert!(!shell.row_action_enabled(0, mlist::RowAction::Delete));
+        assert!(shell.row_action_enabled(0, mlist::RowAction::More));
+    }
+
+    #[test]
+    fn rereview_hover_expands_the_row_once_for_all_permissions() {
+        let _prefs = settings::CacheScope::new();
+        let (shell, _) = search_with_restricted_sibling();
+        mail::take_action_id_expansions();
+        let blocked = shell.row_blocked_buttons(0);
+        assert!(blocked.contains(&mlist::RowAction::Archive));
+        assert_eq!(mail::take_action_id_expansions(), 1);
+    }
+
+    #[test]
+    fn search_review_delete_conversation_checks_every_member() {
+        let _prefs = settings::CacheScope::new();
+        let (shell, head) = search_with_restricted_sibling();
+        assert!(shell.shared_action_error(std::slice::from_ref(&head), "delete", mail::SEARCH).is_none());
+        assert!(!shell.delete_conversation_allowed(&[head]));
     }
 }
 
