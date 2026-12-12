@@ -111,7 +111,9 @@ $p.WaitForExit()
         let result = claude::run(&s, &p, "system", &[Entry::User { text: "test".into() }], None, &work_cancel, &mut Record::default());
         let _ = tx.send(result);
     });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Two PowerShell starts beside the whole parallel suite: a busy CI runner needed more than
+    // 10 s. Stays under the child's 60 s sleep.
+    let deadline = Instant::now() + Duration::from_secs(45);
     let pid = loop {
         if let Ok(s) = fs::read_to_string(dir.path().join("child.pid")) {
             if let Ok(pid) = s.trim().parse::<u32>() { break pid; }
