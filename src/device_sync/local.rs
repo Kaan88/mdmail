@@ -128,12 +128,8 @@ fn pref_section(key: &str) -> &'static str {
 }
 
 /// The "This device only" switch that covers a stored preference: by the settings page that
-/// shows it, so each switch covers the pages its label names. All mail's folders go with its
-/// switch and the other Multiple accounts settings.
+/// shows it, so each switch covers the pages its label names.
 fn switch_section(key: &str) -> &'static str {
-    if key == crate::shared_mail::ALL_FOLDERS {
-        return "preferences";
-    }
     match settings::page_tab(page_key(key)).as_deref() {
         Some("calendar" | "calendars") => "calendar",
         Some("message_list" | "reading" | "composing" | "organize" | "files") => "mail",
@@ -160,6 +156,33 @@ fn block_switch<'a>(name: &'a str, source: &Source) -> &'a str {
 /// The section that carries this stored preference, including per-login preferences.
 pub(crate) fn preference_section(key: &str) -> Option<&'static str> {
     (pref_allowed(key) || SCOPED.contains(&key)).then(|| switch_section(key))
+}
+
+/// Set with the Preferences "This device only" switch once it follows the settings pages
+/// ([`switch_section`]). Never synced or exported, like every `deviceSync.` key.
+pub(crate) const SWITCHES_BY_PAGE: &str = "deviceSync.switchesByPage";
+const ONLY_PREFERENCES: &str = "deviceSync.only.preferences";
+
+/// When the prefs are first read: an earlier build's Preferences switch also kept the Message
+/// list, Reading, Composing, Folders and Calendar pages' settings on this device. They now go with
+/// the Mail and Calendar switches, so those are turned on too and nothing kept here starts to
+/// sync. Says whether it changed the prefs.
+pub(crate) fn upgrade_switches(prefs: &mut Map<String, Value>) -> bool {
+    if prefs.contains_key(SWITCHES_BY_PAGE) || !settings::get_bool(prefs, ONLY_PREFERENCES, false) {
+        return false;
+    }
+    for section in ["mail", "calendar"] {
+        prefs.insert(format!("deviceSync.only.{section}"), json!(true));
+    }
+    prefs.insert(SWITCHES_BY_PAGE.into(), json!(true));
+    true
+}
+
+/// On every save: a Preferences switch this build saves already follows the pages.
+pub(crate) fn mark_switches(prefs: &mut Map<String, Value>) {
+    if settings::get_bool(prefs, ONLY_PREFERENCES, false) && !prefs.contains_key(SWITCHES_BY_PAGE) {
+        prefs.insert(SWITCHES_BY_PAGE.into(), json!(true));
+    }
 }
 
 pub(super) fn blocked(prefs: &Settings, section: &str) -> bool {
@@ -2354,9 +2377,11 @@ fn each_device_only_switch_covers_the_pages_its_label_names() {
         assert_eq!(preference_section(key), Some("mail"), "{key}");
     }
     for key in ["theme", "fontSize", "plainTextFont", "emailNotificationsEnabled", "dateFormat", "enableUnifiedMailbox",
-        crate::shared_mail::ALL_VIEW, crate::shared_mail::ALL_FOLDERS] {
+        crate::shared_mail::ALL_VIEW] {
         assert_eq!(preference_section(key), Some("preferences"), "{key}");
     }
+    // All mail's folders stay with Mail, as before, so a device with Mail on keeps them here
+    assert_eq!(preference_section(crate::shared_mail::ALL_FOLDERS), Some("mail"));
     // records keep the names earlier builds read
     for (key, record) in [("showWeekNumbers", "preferences"), ("markAsReadDelay", "preferences"),
         (crate::shared_mail::ALL_FOLDERS, "mail"), ("calendarLimitHours", "calendar")] {
@@ -2375,4 +2400,33 @@ fn each_device_only_switch_covers_the_pages_its_label_names() {
     assert_eq!(with("preferences"), ["preferences/markAsReadDelay", "preferences/showWeekNumbers"]);
     assert_eq!(block_switch("preferences/showWeekNumbers", &Source::Pref("showWeekNumbers".into())), "calendar");
     assert_eq!(block_switch("history/memory/x", &Source::Memory("x".into())), "history");
+}
+
+#[test]
+fn an_earlier_preferences_switch_keeps_its_pages_on_this_device_after_the_upgrade() {
+    let prefs = |pairs: &[(&str, bool)]| Map::from_iter(pairs.iter().map(|(k, v)| (k.to_string(), json!(v))));
+    let mut earlier = prefs(&[(ONLY_PREFERENCES, true)]);
+    assert!(upgrade_switches(&mut earlier));
+    assert_eq!(earlier, prefs(&[(ONLY_PREFERENCES, true), ("deviceSync.only.mail", true),
+        ("deviceSync.only.calendar", true), (SWITCHES_BY_PAGE, true)]));
+    let upgraded = Settings::with_prefs(earlier.clone());
+    for key in ["markAsReadDelay", "deleteAction", "retentionTrashDays", "permanentlyDeleteJunk", "sendDelaySeconds", "showWeekNumbers"] {
+        assert!(blocked(&upgraded, preference_section(key).unwrap()), "{key} stays on this device");
+    }
+    assert!(!upgrade_switches(&mut earlier), "once");
+    // a Preferences switch saved by this build is marked, so the next start leaves Mail and Calendar alone
+    let mut later = prefs(&[(ONLY_PREFERENCES, true)]);
+    mark_switches(&mut later);
+    assert!(!upgrade_switches(&mut later));
+    assert_eq!(later, prefs(&[(ONLY_PREFERENCES, true), (SWITCHES_BY_PAGE, true)]));
+    // without the Preferences switch nothing changes, and nothing is marked
+    let mut other = prefs(&[("deviceSync.only.mail", true), (ONLY_PREFERENCES, false)]);
+    mark_switches(&mut other);
+    assert!(!upgrade_switches(&mut other));
+    assert_eq!(other, prefs(&[("deviceSync.only.mail", true), (ONLY_PREFERENCES, false)]));
+    // a device with Mail on keeps All mail's folders here, as before
+    assert!(blocked(&Settings::with_prefs(other), preference_section(crate::shared_mail::ALL_FOLDERS).unwrap()));
+    // the marker never syncs, by either engine
+    assert!(!pref_allowed(SWITCHES_BY_PAGE) && preference_section(SWITCHES_BY_PAGE).is_none());
+    assert!(!crate::settings_sync::is_preference(SWITCHES_BY_PAGE));
 }
