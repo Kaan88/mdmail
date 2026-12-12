@@ -411,6 +411,16 @@ pub fn qr_modules(text: &str) -> Option<(usize, Vec<bool>)> {
 pub struct Shown { pub label: String, pub secret: String, pub kind: Kind }
 
 #[derive(Default)]
+enum OwnClientState {
+    #[default]
+    Unavailable,
+    Reading,
+    ReadFailed(String),
+    Ready,
+    Saving,
+}
+
+#[derive(Default)]
 pub struct State {
     /// The page has been loaded for this account at least once.
     pub checked: bool,
@@ -426,7 +436,8 @@ pub struct State {
     /// Password sessions only: a single-sign-on or token session has no password to change.
     pub password_session: bool,
     sign_in_method: &'static str,
-    can_configure_client: bool,
+    own_client: OwnClientState,
+    client_status: String,
     client_id: String,
     client_secret: zeroize::Zeroizing<String>,
     client_has_secret: bool,
@@ -456,6 +467,22 @@ pub struct State {
 }
 
 impl State {
+    pub fn own_client_ready(&self) -> bool { matches!(self.own_client, OwnClientState::Ready) }
+
+    fn attach(&mut self, c: &Client, key: &str) {
+        if !self.owner.is_empty() && self.owner != key { self.reset(); }
+        let tokens = c.tokens();
+        self.password_session = tokens.is_none();
+        self.sign_in_method = match tokens {
+            Some(t) if t.password_code => "Password and authenticator code",
+            Some(_) => "Single sign-on in your browser",
+            None if c.app_password => "App password",
+            None => "Password or app password",
+        };
+        self.account.clone_from(&c.username);
+        self.owner = key.into();
+    }
+
     /// Drop everything typed or shown: passwords, codes, the new secret, the TOTP secret.
     /// Everything of this page session goes: the account it was for, what was typed, the secrets and
     /// the lists. The epoch moves on, so a job or load still running for the old page cannot write
@@ -525,10 +552,11 @@ fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
 /// The page's rows; `None` when the account has no management capability (the page keeps only what
 /// it had before: the section is hidden, as in Bulwark).
 pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
-    if st.cap.is_none() && !st.can_configure_client { return None; }
+    let show_own_client = !matches!(st.own_client, OwnClientState::Unavailable);
+    if st.cap.is_none() && !show_own_client { return None; }
     let mut out = vec![];
     if !st.status.is_empty() { out.push(row("value", "", &st.status, "", "", false)); }
-    if st.can_configure_client {
+    if show_own_client {
         out.push(row("section", "", "Sign-in", &format!("How mdmail signs in to {}.", st.account), "", false));
         out.push(row("value", "", "How you sign in", st.sign_in_method, "", false));
         out.push(row("button", "server.sec.client.again", "", "", "Sign in again…", false));
@@ -536,14 +564,17 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
             out.push(row("value", "", "Two-step sign-in", if st.otp_enabled { "On" } else { "Off" }, "", false));
         }
         out.push(row("section", "", "Your own sign-in client", "Advanced. Use a client registered in Stalwart with full access to grant AI and archive permissions to app passwords and API keys. Register the redirect address http://127.0.0.1:8791/callback.", "", false));
-        out.push(row("text", "server.sec.client.id", "Client ID", "Leave blank to use mdmail’s client.", &st.client_id, false));
-        let hint = if st.client_has_secret { "A secret is saved. Leave blank to keep it for this client ID." }
-            else { "Optional. Enter it if the Stalwart client requires one." };
-        out.push(row("password", "server.sec.client.secret", "Client secret", hint, &st.client_secret, false));
-        if st.client_has_secret {
-            out.push(row("toggle", "server.sec.client.remove-secret", "Clear the saved secret", "", "", st.client_remove_secret));
+        if !st.client_status.is_empty() { out.push(row("value", "", &st.client_status, "", "", false)); }
+        match &st.own_client {
+            OwnClientState::Reading => out.push(row("value", "", "Reading the sign-in client…", "", "", false)),
+            OwnClientState::ReadFailed(error) => {
+                out.push(row("value", "", error, "", "", false));
+                out.push(row("button", "server.sec.client.reload", "", "", "Retry reading sign-in client", false));
+            }
+            OwnClientState::Saving => out.push(row("value", "", "Saving the sign-in client…", "", "", false)),
+            OwnClientState::Ready => own_client_rows(st, &mut out),
+            OwnClientState::Unavailable => {}
         }
-        out.push(row("button", "server.sec.client.save", "", "", "Save sign-in client", false));
     }
     if st.cap.is_none() { return Some(out); }
     if st.password_session {
@@ -581,6 +612,17 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
     if st.api_keys_available { credential_rows(&mut out, st, Kind::ApiKey); }
     if st.crypto_available { crypto_rows(&mut out, st); }
     Some(out)
+}
+
+fn own_client_rows(st: &State, out: &mut Vec<SettingRow>) {
+    out.push(row("text", "server.sec.client.id", "Client ID", "Leave blank to use mdmail’s client.", &st.client_id, false));
+    let hint = if st.client_has_secret { "A secret is saved. Leave blank to keep it for this client ID." }
+        else { "Optional. Enter it if the Stalwart client requires one." };
+    out.push(row("password", "server.sec.client.secret", "Client secret", hint, &st.client_secret, false));
+    if st.client_has_secret {
+        out.push(row("toggle", "server.sec.client.remove-secret", "Clear the saved secret", "", "", st.client_remove_secret));
+    }
+    out.push(row("button", "server.sec.client.save", "", "", "Save sign-in client", false));
 }
 
 fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
@@ -630,13 +672,21 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
 
 /// Typing in a field of the page. Nothing is sent.
 pub fn edit(st: &mut State, field: &str, value: &Value) {
+    let text = || value.as_str().unwrap_or("").to_string();
+    if field.starts_with("client.") {
+        if st.own_client_ready() {
+            match field {
+                "client.id" => st.client_id = text(),
+                "client.secret" => st.client_secret = zeroize::Zeroizing::new(text()),
+                "client.remove-secret" => st.client_remove_secret = value.as_bool().unwrap_or(false),
+                _ => {}
+            }
+        }
+        return;
+    }
     st.confirm.clear();
     st.confirm_at = None;
-    let text = || value.as_str().unwrap_or("").to_string();
     match field {
-        "client.id" => st.client_id = text(),
-        "client.secret" => st.client_secret = zeroize::Zeroizing::new(text()),
-        "client.remove-secret" => st.client_remove_secret = value.as_bool().unwrap_or(false),
         "pw.cur" => st.pw_cur = text(),
         "pw.new" => st.pw_new = text(),
         "pw.confirm" => st.pw_confirm = text(),
@@ -660,6 +710,75 @@ pub fn edit(st: &mut State, field: &str, value: &Value) {
 }
 
 pub type Job = Box<dyn FnOnce(&Client, &Shared) -> Result<(), String> + Send>;
+
+pub fn read_own_client(c: &Client, cache: &Shared) -> Option<Job> {
+    read_own_client_with(c, cache, |login| crate::oauth::own_client(&login.server, &login.user))
+}
+
+pub(crate) fn read_own_client_with(c: &Client, cache: &Shared, read: impl FnOnce(&crate::oauth::LoginId) -> Result<Option<crate::oauth::OwnClient>, String> + Send + 'static) -> Option<Job> {
+    let login = c.sync_login()?.clone();
+    let owner = c.state_key();
+    let epoch = {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        g.sec.attach(c, &owner);
+        if matches!(g.sec.own_client, OwnClientState::Reading | OwnClientState::Saving) { return None; }
+        g.sec.own_client = OwnClientState::Reading;
+        g.sec.client_status.clear();
+        g.sec.epoch
+    };
+    Some(Box::new(move |c, cache| {
+        let own = read(&login);
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !owns(&g.sec, epoch, &owner, &c.state_key()) { return Ok(()); }
+        g.sec.own_client = match own {
+            Ok(own) => {
+                g.sec.client_has_secret = own.as_ref().is_some_and(|c| c.secret.is_some());
+                g.sec.client_id = own.map_or_else(String::new, |c| c.id);
+                OwnClientState::Ready
+            }
+            Err(error) => OwnClientState::ReadFailed(error),
+        };
+        Ok(())
+    }))
+}
+
+pub fn save_own_client_job(st: &mut State) -> Option<Job> {
+    if !st.own_client_ready() { return None; }
+    let id = st.client_id.trim().to_owned();
+    let secret = std::mem::take(&mut st.client_secret);
+    let remove_secret = st.client_remove_secret;
+    if id.len() > 256 || id.chars().any(char::is_control) || secret.len() > 1024 {
+        st.client_status = "Check the length and characters of the client ID and secret.".into();
+        return None;
+    }
+    if id.is_empty() && !secret.is_empty() {
+        st.client_status = "Enter the client ID for this secret.".into();
+        return None;
+    }
+    st.own_client = OwnClientState::Saving;
+    st.client_status.clear();
+    let (epoch, owner) = (st.epoch, st.owner.clone());
+    Some(Box::new(move |c, cache| {
+        let key = c.state_key();
+        if !owns(&cache.lock().unwrap_or_else(|e| e.into_inner()).sec, epoch, &owner, &key) { return Ok(()); }
+        let saved = c.sync_login().ok_or_else(|| "Open Password & sign-in from a signed-in account.".to_owned())
+            .and_then(|login| crate::oauth::save_own_client(login, &id, &secret, remove_secret));
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !owns(&g.sec, epoch, &owner, &key) { return Ok(()); }
+        g.sec.own_client = OwnClientState::Ready;
+        match saved {
+            Ok(has_secret) => {
+                g.sec.client_id = id;
+                g.sec.client_has_secret = has_secret;
+                g.sec.client_remove_secret = false;
+                g.sec.client_status = "Sign-in client saved. Sign in again to use it.".into();
+            }
+            Err(error) => g.sec.client_status = error,
+        }
+        Ok(())
+    }))
+}
+
 /// What a finished job changes on the page; dropped when the page was reset while it ran.
 type Update = Box<dyn FnOnce(&mut State) + Send>;
 
@@ -795,26 +914,6 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
     st.status.clear();
     let epoch = st.epoch;
     match what {
-        "client.save" if st.can_configure_client => {
-            let id = st.client_id.trim().to_owned();
-            let secret = std::mem::take(&mut st.client_secret);
-            let remove_secret = st.client_remove_secret;
-            if id.len() > 256 || id.chars().any(char::is_control) || secret.len() > 1024 {
-                return refuse(st, "Check the length and characters of the client ID and secret.");
-            }
-            if id.is_empty() && !secret.is_empty() { return refuse(st, "Enter the client ID for this secret."); }
-            run(st, move |c| {
-                let login = c.sync_login().ok_or("Open Password & sign-in from a signed-in account.")?;
-                let has_secret = crate::oauth::save_own_client(login, &id, &secret, remove_secret)?;
-                Ok(Box::new(move |s: &mut State| {
-                    s.client_id = id;
-                    s.client_secret = Default::default();
-                    s.client_has_secret = has_secret;
-                    s.client_remove_secret = false;
-                    s.status = "Sign-in client saved. Sign in again to use it.".into();
-                }) as Update)
-            })
-        }
         "pw.change" => {
             if st.pw_cur.is_empty() { return refuse(st, "Enter your current password."); }
             if let Err(e) = check_new_password(&st.pw_new, &st.pw_confirm) { return refuse(st, &e); }
@@ -1031,35 +1130,14 @@ fn store_mail_apps(cache: &Shared, epoch: u64, apps: Option<crate::mail_apps::Ma
 
 fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     let cap = management_capability(&c.session, &c.account);
-    let tokens = c.tokens();
-    let password_session = tokens.is_none();
-    let sign_in_method = match tokens {
-        Some(t) if t.password_code => "Password and authenticator code",
-        Some(_) => "Single sign-on in your browser",
-        None if c.app_password => "App password",
-        None => "Password or app password",
-    };
-    let login = c.sync_login();
-    let own = login.map(|id| crate::oauth::own_client(&id.server, &id.user)).transpose();
     let key = c.state_key();
     let epoch = {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        // another account than the one this page state was made for: nothing of it stays
-        if !g.sec.owner.is_empty() && g.sec.owner != key { g.sec.reset(); }
+        g.sec.attach(c, &key);
         g.sec.checked = true;
         g.sec.cap = cap;
-        g.sec.password_session = password_session;
-        g.sec.sign_in_method = sign_in_method;
-        g.sec.can_configure_client = login.is_some();
-        if let Ok(own) = &own {
-            g.sec.client_id = own.as_ref().and_then(Option::as_ref).map_or_else(String::new, |c| c.id.clone());
-            g.sec.client_has_secret = own.as_ref().and_then(Option::as_ref).is_some_and(|c| c.secret.is_some());
-        }
-        g.sec.account = c.username.clone();
-        g.sec.owner = key;
         g.sec.epoch
     };
-    own?;
     let Some(cap) = cap else {
         store_mail_apps(cache, epoch, None);
         return Ok(());

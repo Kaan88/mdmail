@@ -87,12 +87,23 @@ pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, ge
     finish_oauth_sign_in(server, &base, tokens, remember)
 }
 
-pub fn sign_in_password_code(server: &str, user: &str, password: zeroize::Zeroizing<String>, code: zeroize::Zeroizing<String>, remember: bool, gen: u64) -> Result<(jmap::Client, security::FormEntry), String> {
-    restore::check_login(server, user)?;
+fn check_sign_in(gen: u64) -> Result<(), String> {
+    if is_attempt(gen) { Ok(()) } else { Err("Sign-in cancelled.".into()) }
+}
+
+pub fn prepare_password_code(server: &str, user: &str, gen: u64) -> Result<oauth::PreparedPasswordCode, String> {
+    check_sign_in(gen)?;
     let base = jmap::normalize_base(server);
+    oauth::check_password_code_transport(&base)?;
+    restore::check_login(server, user)?;
     let own = oauth::own_client(server, user)?;
-    let tokens = oauth::sign_in_password_code(&base, user, password, code, own.as_ref(), gen)?;
-    finish_oauth_sign_in(server, &base, tokens, remember)
+    oauth::prepare_password_code(&base, user, own, &|| check_sign_in(gen))
+}
+
+pub fn sign_in_password_code(prepared: &oauth::PreparedPasswordCode, password: zeroize::Zeroizing<String>, code: zeroize::Zeroizing<String>, remember: bool, gen: u64) -> Result<(jmap::Client, security::FormEntry), String> {
+    let tokens = oauth::sign_in_password_code(prepared, password, code, &|| check_sign_in(gen))?;
+    check_sign_in(gen)?;
+    finish_oauth_sign_in(&prepared.base, &prepared.base, tokens, remember)
 }
 
 fn finish_oauth_sign_in(server: &str, base: &str, tokens: oauth::Tokens, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {

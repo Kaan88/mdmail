@@ -148,9 +148,14 @@ pub fn discover(base: &str, account: &str) -> Result<Meta, String> {
 }
 
 fn discover_for(base: &str, account: &str, local: bool) -> Result<Meta, String> {
+    discover_checked(base, account, local, &|| Ok(()))
+}
+
+fn discover_checked(base: &str, account: &str, local: bool, check: &dyn Fn() -> Result<(), String>) -> Result<Meta, String> {
     let c = http();
     let mut own_doc: Option<Value> = None;
     for wk in ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"] {
+        check()?;
         if let Ok(r) = c.get(format!("{base}{wk}")).send() {
             if r.status().is_success() {
                 if let Ok(v) = r.json::<Value>() { own_doc = Some(v); break; }
@@ -158,6 +163,7 @@ fn discover_for(base: &str, account: &str, local: bool) -> Result<Meta, String> 
         }
     }
     if !account.trim().is_empty() {
+        check()?;
         if let Ok(r) = c.get(format!("{base}/api/discover/{}", urlencode(account.trim()))).send() {
             if r.status().is_success() {
                 if let Ok(doc) = r.json::<Value>() {
@@ -275,6 +281,7 @@ pub fn sign_in(base: &str, account: &str, fallback_client: &str, own: Option<&Ow
                 update(BrowserUpdate::Note(REDUCED_NOTE));
             }
             Err(e) if own.is_some() && e.contains("invalid_scope") => return Err(login_refusal("invalid_scope", true)),
+            Err(e) if own.is_some() && e.contains("invalid_request") => return Err(login_refusal("invalid_request", true)),
             r => return r,
         }
     }
@@ -432,6 +439,7 @@ fn login_refusal(error: &str, own: bool) -> String {
     match error {
         "mfa_required" => WRONG_CODE,
         "invalid_credentials" => PASSWORD_OR_CODE,
+        "invalid_request" if own => return format!("Check that the redirect URI for Your own sign-in client in Stalwart is exactly {REDIRECT}."),
         "invalid_client" | "invalid_scope" if own =>
             "Stalwart refused your sign-in client. Check its client ID, redirect address and allowed scopes in Stalwart, then check Your own sign-in client in Password & sign-in.",
         "invalid_client" => "Stalwart didn't accept mdmail's sign-in client. Check whether OAuth client registration is enabled, or use browser sign-in.",
@@ -439,9 +447,17 @@ fn login_refusal(error: &str, own: bool) -> String {
         "state_mismatch" => "Sign-in state mismatch. Start sign-in again.",
         "endpoint_missing" => "This server doesn't offer password and authenticator code sign-in here. Use your browser or an app password.",
         "unreachable" => "Couldn't reach the server to check your password and code. Try again.",
+        "insecure_transport" => PASSWORD_CODE_HTTPS,
         "rate_limited" => "Too many sign-in attempts. Wait a moment and try again.",
         _ => "The server couldn't complete password and authenticator code sign-in. Try again or sign in with your browser.",
     }.into()
+}
+
+pub const PASSWORD_CODE_HTTPS: &str = "Password and authenticator code sign-in requires HTTPS. HTTP is allowed only on this computer. Enter an HTTPS server address and try again.";
+
+pub fn check_password_code_transport(base: &str) -> Result<(), String> {
+    let url = Url::parse(base).map_err(|_| "Enter a valid mail server address.".to_owned())?;
+    if crate::jmap::secure_or_loopback(&url) { Ok(()) } else { Err(PASSWORD_CODE_HTTPS.into()) }
 }
 
 struct LoginBody(Zeroizing<Vec<u8>>);
@@ -450,6 +466,9 @@ impl AsRef<[u8]> for LoginBody {
 }
 
 fn request_password_code(base: &str, login: &PasswordLogin<'_>, state: &str) -> LoginAnswer {
+    if check_password_code_transport(base).is_err() {
+        return LoginAnswer::Refused("insecure_transport".into());
+    }
     let mut bytes = Zeroizing::new(Vec::new());
     if serde_json::to_writer(&mut *bytes, login).is_err() {
         return LoginAnswer::Refused("invalid_request".into());
@@ -470,48 +489,95 @@ fn request_password_code(base: &str, login: &PasswordLogin<'_>, state: &str) -> 
     }
 }
 
-/// Stalwart's local structured login. Its authorization code uses the same exchanger as browser SSO.
-pub fn sign_in_password_code(base: &str, account: &str, password: Zeroizing<String>, otp: Zeroizing<String>, own: Option<&OwnClient>, gen: u64) -> Result<Tokens, String> {
-    let check = || if crate::app::is_attempt(gen) { Ok(()) } else { Err("Sign-in cancelled.".to_owned()) };
+struct PasswordCodeGrant {
+    client: String,
+    scope: String,
+}
+
+/// Server and client information resolved before showing the authenticator-code field.
+pub struct PreparedPasswordCode {
+    pub base: String,
+    account: String,
+    token: String,
+    own: Option<OwnClient>,
+    grant: PasswordCodeGrant,
+    reduced: Option<PasswordCodeGrant>,
+    use_reduced: std::sync::atomic::AtomicBool,
+}
+
+impl PreparedPasswordCode {
+    fn new(base: &str, account: &str, token: String, own: Option<OwnClient>, grant: PasswordCodeGrant, reduced: Option<PasswordCodeGrant>) -> Self {
+        Self { base: base.into(), account: account.into(), token, own, grant, reduced, use_reduced: false.into() }
+    }
+
+    pub fn demo() -> Self {
+        Self::new("https://example.test", "", String::new(), None,
+            PasswordCodeGrant { client: String::new(), scope: String::new() }, None)
+    }
+}
+
+pub fn prepare_password_code(base: &str, account: &str, own: Option<OwnClient>, check: &dyn Fn() -> Result<(), String>) -> Result<PreparedPasswordCode, String> {
     check()?;
-    let meta = discover_for(base, account, true).unwrap_or_else(|_| Meta {
+    check_password_code_transport(base)?;
+    let discovered = discover_checked(base, account, true, check);
+    check()?;
+    let mut meta = discovered.unwrap_or_else(|_| Meta {
         authorization: String::new(), token: format!("{base}/auth/token"),
         registration: None, revocation: None, scope: LOGIN_SCOPE.into(), external: false,
     });
-    let mut scope = requested_scope(if meta.scope.is_empty() { LOGIN_SCOPE } else { &meta.scope }, own.is_some());
+    meta.registration.get_or_insert_with(|| format!("{base}/auth/register"));
+    let scope = requested_scope(if meta.scope.is_empty() { LOGIN_SCOPE } else { &meta.scope }, own.is_some());
+    let client = client_id(&meta, REDIRECT, "mdmail", &scope, own.as_ref());
+    check()?;
+    // A registration with broader scopes also allows fewer. If registration failed, prepare
+    // a second registration without the optional Stalwart scopes while the user has no code yet.
+    let reduced = if own.is_none() && has_stalwart_scope(&scope) {
+        let scope = without_stalwart_scopes(&scope);
+        let alternate = if client == "mdmail" { client_id(&meta, REDIRECT, "mdmail", &scope, None) } else { client.clone() };
+        Some(PasswordCodeGrant { client: alternate, scope })
+    } else { None };
+    check()?;
+    Ok(PreparedPasswordCode::new(base, account, meta.token, own, PasswordCodeGrant { client, scope }, reduced))
+}
+
+/// The structured login uses the prepared grant. Only credentials and fresh PKCE material
+/// change on retry.
+pub fn sign_in_password_code(prepared: &PreparedPasswordCode, password: Zeroizing<String>, otp: Zeroizing<String>, check: &dyn Fn() -> Result<(), String>) -> Result<Tokens, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    check()?;
+    let own = prepared.own.as_ref();
     let verifier = Zeroizing::new(random(48));
     let challenge = pkce_challenge(&verifier);
     let state = random(16);
-    let mut client = client_id(&meta, REDIRECT, "mdmail", &scope, own);
-    let mut tried_register = false;
+    let mut grant = &prepared.grant;
+    let mut reduced = prepared.reduced.as_ref();
+    if prepared.use_reduced.load(Relaxed) {
+        if let Some(known) = reduced.take() { grant = known; }
+    }
     let code = loop {
         check()?;
-        let login = PasswordLogin::new(account, &password, &otp, &client, &challenge, &scope, &state);
-        match request_password_code(base, &login, &state) {
+        let login = PasswordLogin::new(&prepared.account, &password, &otp, &grant.client, &challenge, &grant.scope, &state);
+        match request_password_code(&prepared.base, &login, &state) {
             LoginAnswer::Code(code) => break code,
             // Stalwart 1.0 checks the client before it checks the credentials.
-            LoginAnswer::Refused(e) if e == "invalid_client" && own.is_none() && client == "mdmail" && !tried_register => {
-                tried_register = true;
-                let mut registration = meta.clone();
-                registration.registration.get_or_insert_with(|| format!("{base}/auth/register"));
-                client = client_id(&registration, REDIRECT, "mdmail", &scope, None);
-                if client == "mdmail" { return Err(login_refusal(&e, false)); }
+            LoginAnswer::Refused(e) => {
+                let alternate = reduced.take().filter(|alternate| {
+                    e == "invalid_scope" || (e == "invalid_client" && grant.client == "mdmail" && alternate.client != grant.client)
+                });
+                let Some(alternate) = alternate else { return Err(login_refusal(&e, own.is_some())); };
+                grant = alternate;
+                prepared.use_reduced.store(true, Relaxed);
             }
-            LoginAnswer::Refused(e) if e == "invalid_scope" && own.is_none() && has_stalwart_scope(&scope) => {
-                scope = without_stalwart_scopes(&scope);
-                client = client_id(&meta, REDIRECT, "mdmail", &scope, None);
-                tried_register = false;
-            }
-            LoginAnswer::Refused(e) => return Err(login_refusal(&e, own.is_some())),
         }
     };
     drop(password);
     drop(otp);
     check()?;
     let secret = own.and_then(|c| c.secret.as_ref());
-    let mut tokens = exchange_code(&meta.token, &client, secret, &code, REDIRECT, &verifier, &scope)
+    let mut tokens = exchange_code(&prepared.token, &grant.client, secret, &code, REDIRECT, &verifier, &grant.scope)
         .map_err(|e| {
             if e.contains("invalid_client") { login_refusal("invalid_client", own.is_some()) }
+            else if own.is_some() && e.contains("invalid_request") { login_refusal("invalid_request", true) }
             else { "The server couldn't finish signing you in. Enter your password and a fresh code to try again.".into() }
         })?;
     if tokens.refresh.as_deref().is_none_or(str::is_empty) {
@@ -1054,6 +1120,90 @@ pub fn remembered() -> Option<Value> {
 mod tests {
     use super::*;
 
+    fn read_fixture_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        use std::io::{BufRead, BufReader};
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut request = BufReader::new(sock);
+        let mut header = String::new();
+        request.read_line(&mut header).unwrap();
+        let mut length = 0;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" { break; }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut bytes = vec![0; length];
+        request.read_exact(&mut bytes).unwrap();
+        (header, bytes)
+    }
+
+    fn fixture_reply(sock: &mut std::net::TcpStream, status: &str, body: &str) {
+        write!(sock, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    #[test]
+    fn password_code_retries_reuse_discovery_and_registration() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (i, (target, status, body)) in [
+                ("GET /.well-known/oauth-authorization-server", "200 OK",
+                 r#"{"authorization_endpoint":"/login","token_endpoint":"/auth/token","registration_endpoint":"/auth/register","scopes_supported":["openid","urn:stalwart:oauth:scope:security"]}"#),
+                ("GET /api/discover/fixture", "404 Not Found", "{}"),
+                ("POST /auth/register", "201 Created", r#"{"client_id":"registered"}"#),
+                ("POST /api/auth", "200 OK", r#"{"type":"invalid","error":"invalid_scope"}"#),
+                ("POST /api/auth", "200 OK", r#"{"type":"mfaRequired"}"#),
+                ("POST /api/auth", "200 OK", r#"{"type":"mfaRequired"}"#),
+            ].into_iter().enumerate() {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (request, data) = read_fixture_request(&mut sock);
+                assert_eq!(request, format!("{target} HTTP/1.1\r\n"));
+                if i >= 3 {
+                    let login: Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(login["clientId"], "registered");
+                    assert_eq!(login["scope"].as_str().unwrap().contains(STALWART_SCOPES[0]), i == 3);
+                    assert_eq!(login["mfaToken"], if i == 5 { "123457" } else { "123456" });
+                }
+                fixture_reply(&mut sock, status, body);
+            }
+        });
+        let cancelled = std::cell::Cell::new(false);
+        let check = || if cancelled.get() { Err("Sign-in cancelled.".to_owned()) } else { Ok(()) };
+        let prepared = prepare_password_code(&base, "fixture", None, &check).unwrap();
+        let submit = |otp: &str| sign_in_password_code(&prepared, Zeroizing::new("fixture".into()), Zeroizing::new(otp.into()), &check);
+        cancelled.set(true);
+        assert_eq!(submit("000000").unwrap_err(), "Sign-in cancelled.");
+        cancelled.set(false);
+        assert_eq!(submit("123456").unwrap_err(), WRONG_CODE);
+        assert_eq!(submit("123457").unwrap_err(), WRONG_CODE);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn password_code_transport_refuses_cleartext_except_on_loopback() {
+        for base in ["https://mail.example.test", "http://127.0.0.1", "http://127.77.6.5:8080", "http://[::1]", "http://localhost:9090"] {
+            assert!(check_password_code_transport(base).is_ok(), "{base}");
+        }
+        let login = PasswordLogin::new("fixture", "fixture", "012345", "mdmail", "challenge", "openid", "state");
+        for base in ["http://mail.example.test", "http://localhost.example.test", "http://192.168.1.2", "http://[::2]", "ftp://localhost"] {
+            assert_eq!(check_password_code_transport(base).unwrap_err(), PASSWORD_CODE_HTTPS);
+            assert!(matches!(request_password_code(base, &login, "state"), LoginAnswer::Refused(reason) if reason == "insecure_transport"));
+        }
+    }
+
+    #[test]
+    fn invalid_request_for_an_own_client_names_the_exact_redirect_uri() {
+        let body = json!({"type": "invalid", "error": "invalid_request", "description": "Redirect URI does not match the client registration."});
+        let LoginAnswer::Refused(error) = password_login_answer(&body, "fixture") else { panic!("expected a refusal") };
+        let advice = login_refusal(&error, true);
+        assert!(advice.contains("Your own sign-in client") && advice.contains(REDIRECT));
+        assert!(!login_refusal(&error, false).contains(REDIRECT));
+    }
+
     #[test]
     fn structured_login_request_serves_both_stalwart_versions() {
         let request = PasswordLogin::new("a@example.test", "pass$word", "012345", "client & id", "challenge", LOGIN_SCOPE, "expected");
@@ -1124,7 +1274,6 @@ mod tests {
 
     #[test]
     fn structured_login_exchanges_the_code_and_refreshes_with_the_same_client() {
-        use std::io::{BufRead, BufReader};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -1135,22 +1284,8 @@ mod tests {
                 ("/token", "refresh_token", r#"{"access_token":"renewed","refresh_token":"rotated","expires_in":1800}"#),
             ] {
                 let (mut sock, _) = listener.accept().unwrap();
-                sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let mut request = BufReader::new(&mut sock);
-                let mut length = None;
-                let mut line = String::new();
-                request.read_line(&mut line).unwrap();
-                assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
-                loop {
-                    line.clear();
-                    assert_ne!(request.read_line(&mut line).unwrap(), 0);
-                    if line == "\r\n" { break; }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = Some(value.trim().parse::<usize>().unwrap());
-                    }
-                }
-                let mut bytes = vec![0; length.unwrap()];
-                request.read_exact(&mut bytes).unwrap();
+                let (request, bytes) = read_fixture_request(&mut sock);
+                assert_eq!(request, format!("POST {path} HTTP/1.1\r\n"));
                 if path == "/api/auth" {
                     let login: Value = serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(login["accountSecret"], "fixture password");
@@ -1171,7 +1306,7 @@ mod tests {
                         assert_eq!(form["refresh_token"], "refresh");
                     }
                 }
-                write!(sock, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                fixture_reply(&mut sock, "200 OK", body);
             }
         });
         let challenge = pkce_challenge("verifier");

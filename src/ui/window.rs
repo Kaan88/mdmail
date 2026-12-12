@@ -1464,6 +1464,7 @@ impl Shell {
 
     fn submit_signin(&mut self, cx: &mut Cx<'_, Msg>, method: signin::Method) {
         match self.signin.submit(method) {
+            Ok(Some(Attempt::PreparePasswordCode { server, user })) => self.prepare_signin_code(cx, server, user),
             Ok(Some(attempt)) => {
                 if self.signin.can_cancel() { self.focus.focus(Fid::Sign(signin::Part::Cancel)); }
                 self.sign_in(cx, attempt);
@@ -1477,11 +1478,40 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn prepare_signin_code(&mut self, cx: &mut Cx<'_, Msg>, server: String, user: String) {
+        let id = self.signin.attempt;
+        if self.demo {
+            if self.signin.prepared_for(id, Ok(crate::oauth::PreparedPasswordCode::demo())) {
+                self.focus.focus(Fid::Sign(signin::Part::Code));
+            }
+            return;
+        }
+        let Some(gen) = self.begin_account_transition(cx, "Preparing authenticator sign-in…".into()) else {
+            self.signin.prepared_for(id, Err(self.status.text().to_owned()));
+            return;
+        };
+        self.focus.focus(Fid::Sign(signin::Part::Cancel));
+        std::thread::spawn(move || {
+            let prepared = app::prepare_password_code(&server, &user, gen);
+            post::hop(move |sh, cx| {
+                if !app::is_attempt(gen) || !sh.signin.prepared_for(id, prepared) { return; }
+                // Preparation keeps the account transition open for a later submission.
+                let settings_tab = sh.switch_settings_tab.take();
+                sh.finish_account_transition();
+                sh.switch_settings_tab = settings_tab;
+                let part = sh.signin.next_focus().unwrap_or(signin::Part::Field(signin::Field::Password));
+                sh.focus.focus(Fid::Sign(part));
+                cx.request_redraw_all();
+            });
+        });
+    }
+
     /// The sign-in form asked for `a`: the demo answers at once (the password "demo"); the
     /// server path signs in on a worker, then brings the session up as a restore does.
     fn sign_in(&mut self, cx: &mut Cx<'_, Msg>, a: Attempt) {
         let (user, server) = match &a {
             Attempt::Form { user, server, .. } | Attempt::Sso { user, server, .. } | Attempt::PasswordCode { user, server, .. } => (user, server),
+            Attempt::PreparePasswordCode { .. } => unreachable!("preparation does not open an account"),
         };
         let label = crate::restore::who(user, server);
         let Some(gen) = self.begin_account_transition(cx, format!("Switching to {label}…")) else {
@@ -1495,6 +1525,7 @@ impl Shell {
                 Attempt::Form { .. } => Err("Wrong username or password (the demo's password is \"demo\").".to_string()),
                 Attempt::Sso { .. } => Err("Single sign-on is not available in the demo.".to_string()),
                 Attempt::PasswordCode { .. } => Err("Authenticator sign-in is not available in the demo.".into()),
+                Attempt::PreparePasswordCode { .. } => unreachable!("preparation does not open an account"),
             };
             let ok = res.is_ok();
             self.signin.landed(res);
@@ -1512,6 +1543,7 @@ impl Shell {
         let id = self.signin.attempt;
         let repair = self.signin.repair_login.clone();
         let app_password = self.signin.app_password();
+        let prepared_code = self.signin.prepared_code();
         std::thread::spawn(move || {
             let fail = move |e: String| {
                 post::hop(move |sh, cx| {
@@ -1531,9 +1563,11 @@ impl Shell {
                     (server, user, r)
                 }
                 Attempt::PasswordCode { server, user, pass, code, remember } => {
-                    let r = app::sign_in_password_code(&server, &user, pass, code, remember, gen);
+                    let r = prepared_code.as_ref().ok_or_else(|| "Start password and authenticator code sign-in again.".to_owned())
+                        .and_then(|prepared| app::sign_in_password_code(prepared, pass, code, remember, gen));
                     (server, user, r)
                 }
+                Attempt::PreparePasswordCode { .. } => unreachable!("preparation does not open an account"),
                 Attempt::Sso { server, user, remember } => {
                     let update = move |event: crate::oauth::BrowserUpdate<'_>| {
                         let (url, note) = match event {
@@ -1555,6 +1589,7 @@ impl Shell {
                 Ok(session) => session,
                 Err(e) => return fail(e),
             };
+            if !app::is_attempt(gen) { return; }
             let load = match mail::fetch_initial_mailboxes(&c) {
                 Ok(load) => load,
                 Err(error) => {

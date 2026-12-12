@@ -21,6 +21,9 @@ partial, 55 deferred and 59 wont-do.
    To release, add the `## 0.5.0` heading and notes to the changelog and push the `v0.5.0` tag.
    The actual install and Hub's quit signal are post-release checks [G-087, G-088].
    See [RELEASING.md](docs/RELEASING.md).
+4. **Reset a sign-in client while signed out (S).** The repair screen has no control to clear a
+   bad saved sign-in client. Leave the username blank and use browser single sign-on to get back
+   into the account, then clear the client in Password & sign-in [#44, L1].
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].

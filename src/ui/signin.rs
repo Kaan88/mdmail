@@ -52,6 +52,7 @@ enum Discovery {
 pub enum Attempt {
     Form { server: String, user: String, pass: String, remember: bool },
     Sso { server: String, user: String, remember: bool },
+    PreparePasswordCode { server: String, user: String },
     PasswordCode { server: String, user: String, pass: Zeroizing<String>, code: Zeroizing<String>, remember: bool },
 }
 
@@ -63,6 +64,7 @@ impl std::fmt::Debug for Attempt {
                 .field("server", server).field("user", user).field("pass", &"<hidden>")
                 .field("remember", remember).finish(),
             Attempt::Sso { server, user, remember } => f.debug_struct("Sso").field("server", server).field("user", user).field("remember", remember).finish(),
+            Attempt::PreparePasswordCode { .. } => f.debug_struct("PreparePasswordCode").finish_non_exhaustive(),
             Attempt::PasswordCode { .. } => f.debug_struct("PasswordCode").finish_non_exhaustive(),
         }
     }
@@ -77,6 +79,7 @@ pub struct SignIn {
     stage: Stage,
     two_step: bool,
     pending_password: Option<Zeroizing<String>>,
+    prepared_code: Option<Arc<crate::oauth::PreparedPasswordCode>>,
     code: Zeroizing<[u8; 6]>,
     digit: usize,
     pub busy: bool,
@@ -139,7 +142,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, stage: Stage::Form, two_step: false, pending_password: None, code: Zeroizing::new([0; 6]), digit: 0, show_password: false, remember: true, busy: false, attempt: 0, sso_busy: false, browser_url: None, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
+        SignIn { fields, stage: Stage::Form, two_step: false, pending_password: None, prepared_code: None, code: Zeroizing::new([0; 6]), digit: 0, show_password: false, remember: true, busy: false, attempt: 0, sso_busy: false, browser_url: None, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -207,6 +210,7 @@ impl SignIn {
         self.hide_password();
         self.fields[Field::Password as usize].0.field_mut().clear();
         self.pending_password = None;
+        self.prepared_code = None;
         self.code.zeroize();
         self.digit = 0;
     }
@@ -271,7 +275,25 @@ impl SignIn {
 
     fn code_complete(&self) -> bool { self.code.iter().all(u8::is_ascii_digit) }
 
-    pub fn can_cancel(&self) -> bool { self.sso_busy || self.busy && self.stage == Stage::Code }
+    pub fn is_preparing_code(&self) -> bool { self.busy && self.stage == Stage::Password && self.pending_password.is_some() }
+
+    pub fn can_cancel(&self) -> bool { self.sso_busy || self.busy && self.stage == Stage::Code || self.is_preparing_code() }
+
+    pub fn prepared_code(&self) -> Option<Arc<crate::oauth::PreparedPasswordCode>> { self.prepared_code.clone() }
+
+    pub fn prepared_for(&mut self, id: u64, result: Result<crate::oauth::PreparedPasswordCode, String>) -> bool {
+        if id != self.attempt || !self.is_preparing_code() { return false; }
+        match result {
+            Ok(prepared) => {
+                self.prepared_code = Some(Arc::new(prepared));
+                self.stage = Stage::Code;
+                self.busy = false;
+                self.clear_note();
+            }
+            Err(error) => self.landed(Err(error)),
+        }
+        true
+    }
 
     fn actions(&self) -> Vec<(Part, &'static str)> {
         if self.sso_busy && self.stage != Stage::Form {
@@ -286,6 +308,7 @@ impl SignIn {
             ), (Part::UseCode, "Password and authenticator code"), (Part::UseAppPassword, "App password")],
             Stage::Choose => vec![(Part::Sso, "Sign in with your browser"),
                 (Part::UseCode, "Password and authenticator code"), (Part::UseAppPassword, "App password"), (Part::Change, "Change account")],
+            Stage::Password if self.is_preparing_code() => vec![(Part::Cancel, "Cancel")],
             Stage::Password => vec![(Part::SignIn, "Continue"), (Part::OtherWays, "Other ways to sign in")],
             Stage::Code if self.busy => vec![(Part::SignIn, "Signing in…"), (Part::Cancel, "Cancel")],
             Stage::Code | Stage::AppPassword => vec![(Part::SignIn, "Sign in"), (Part::OtherWays, "Other ways to sign in")],
@@ -359,12 +382,22 @@ impl SignIn {
                 return self.fail("Enter your mail server or use a full email address to find it.");
             };
             if matches!(self.discovery, Discovery::Missing) { return self.fail(&no_server(domain)); }
-        } else if let Err(e) = check_secure(&server) { return self.fail(&e); }
+        } else {
+            if matches!(method, Method::PrepareCode | Method::PasswordCode) {
+                if let Err(e) = crate::oauth::check_password_code_transport(&crate::jmap::normalize_base(&server)) {
+                    return self.fail(&e);
+                }
+            }
+            if let Err(e) = check_secure(&server) { return self.fail(&e); }
+        }
         if method != Method::Sso && self.pending_password.is_none() && self.text(Field::Password).is_empty() {
             return self.fail("Enter your password.");
         }
         if method == Method::PasswordCode && !self.code_complete() {
             return self.fail("Enter all six digits from your authenticator app.");
+        }
+        if method == Method::PasswordCode && self.prepared_code.is_none() {
+            return self.fail("Start password and authenticator code sign-in again.");
         }
         if let Discovery::Found { present_at, review: true, acknowledged } = &mut self.discovery {
             if present_at.is_some() || !*acknowledged {
@@ -381,14 +414,12 @@ impl SignIn {
             self.status.clear();
             return Ok(None);
         }
+        self.attempt += 1;
         if method == Method::PrepareCode {
             self.pending_password = Some(self.take_password());
-            self.stage = Stage::Code;
-            self.busy = false;
-            self.clear_note();
-            return Ok(None);
+            self.status = "Preparing authenticator sign-in…".into();
+            return Ok(Some(Attempt::PreparePasswordCode { server, user }));
         }
-        self.attempt += 1;
         self.sso_busy = method == Method::Sso;
         let remember = self.remember;
         let attempt = if self.sso_busy {
@@ -411,6 +442,7 @@ impl SignIn {
 
     /// The attempt's answer. A failure shows its message and keeps what was typed.
     pub fn landed(&mut self, res: Result<(), String>) {
+        if self.is_preparing_code() && res.is_err() { self.clear_secrets(); }
         self.busy = false;
         self.sso_busy = false;
         self.browser_url = None;
@@ -434,6 +466,10 @@ impl SignIn {
         if self.can_cancel() {
             // the cancelled attempt's answer, whenever it comes, is nobody's
             self.attempt += 1;
+            if !self.sso_busy {
+                self.clear_secrets();
+                self.stage = Stage::Password;
+            }
             self.landed(Err("Sign-in cancelled.".into()));
         }
     }
@@ -895,6 +931,22 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
 #[cfg(test)]
 mod tests {
     #[test]
+    fn cancelled_password_code_preparation_cannot_open_the_code_step() {
+        use super::*;
+        let mut form = SignIn::new("mail.example.test", "robin@example.test");
+        form.start_code();
+        form.set_text(Field::Password, "fixture password");
+        assert!(matches!(form.submit(Method::PrepareCode), Ok(Some(Attempt::PreparePasswordCode { .. }))));
+        let cancelled = form.attempt;
+        assert!(form.can_cancel());
+        form.cancel();
+        assert!(!form.prepared_for(cancelled, Ok(crate::oauth::PreparedPasswordCode::demo())));
+        assert!(form.pending_password.is_none());
+        assert!(form.prepared_code().is_none());
+        assert!(!form.stops().contains(&Part::Code));
+    }
+
+    #[test]
     fn mfa_choice_code_paste_and_retry_release_both_credentials() {
         use super::*;
         let mut form = SignIn::new("mail.example.test", "robin@example.test");
@@ -907,7 +959,9 @@ mod tests {
         form.change_method(false);
         form.start_code();
         form.set_text(Field::Password, "fixture password");
-        assert!(form.submit(Method::PrepareCode).unwrap().is_none());
+        assert!(matches!(form.submit(Method::PrepareCode).unwrap(), Some(Attempt::PreparePasswordCode { .. })));
+        assert!(!form.stops().contains(&Part::Code));
+        assert!(form.prepared_for(form.attempt, Ok(crate::oauth::PreparedPasswordCode::demo())));
         assert!(form.text(Field::Password).is_empty());
         assert_eq!(form.next_focus(), Some(Part::Code));
         form.code_input("012 345\n");
@@ -966,6 +1020,7 @@ mod tests {
             Attempt::Form { .. } => Err(crate::jmap::PASSWORD_REJECTED.into()),
             Attempt::Sso { server, .. } if server.ends_with("example.com") => Ok(()),
             Attempt::Sso { .. } => Err("The server has no single sign-on.".into()),
+            Attempt::PreparePasswordCode { .. } => unreachable!("preparation does not check the credentials"),
             Attempt::PasswordCode { .. } => Err(crate::oauth::WRONG_CODE.into()),
         }
     }
