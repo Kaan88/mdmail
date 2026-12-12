@@ -1036,11 +1036,12 @@ impl Shell {
             self.add_account_back(cx);
             self.status = message.as_info();
         } else if matches!(self.session, Session::SignIn(_)) {
-            if self.signin.sso_busy {
-                // single sign-on's Cancel, as the form's own: a plain note, and the focus goes back
+            if self.signin.can_cancel() {
+                let browser = self.signin.sso_busy;
                 self.signin.cancel();
                 self.signin.error = false;
-                self.focus.focus(Fid::Sign(signin::Part::Sso));
+                let part = if browser { signin::Part::Sso } else { signin::Part::Field(signin::Field::Password) };
+                self.focus.focus(Fid::Sign(part));
             } else {
                 self.signin.landed(Err(message));
             }
@@ -1246,10 +1247,20 @@ impl Shell {
         let (server, user) = (lines.next().unwrap_or("").trim().to_string(), lines.next().unwrap_or("").trim().to_string());
         self.signin = if self.demo { SignIn::new("", "robin@example.com") } else { SignIn::new(&server, &user) };
         self.signin.manage_accounts = self.old_signins || !self.accounts.is_empty();
-        if !status.is_empty() { self.signin.status = status.clone(); self.signin.error = true; }
+        if !status.is_empty() {
+            if status == crate::jmap::MFA_REQUIRED && !server.is_empty() && !user.is_empty() {
+                self.signin.landed(Err(status.clone()));
+            } else {
+                self.signin.status = status.clone();
+                self.signin.error = true;
+            }
+        }
         self.session = Session::SignIn(status);
         self.timers.arm(Timer::SigninDiscovery, cx.now());
-        self.focus.focus(Fid::Sign(signin::Part::Field(if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password })));
+        let part = self.signin.next_focus().unwrap_or_else(|| signin::Part::Field(
+            if self.signin.text(signin::Field::Email).is_empty() { signin::Field::Email } else { signin::Field::Password }
+        ));
+        self.focus.focus(Fid::Sign(part));
         cx.set_title("mdmail");
         self.update_badge(cx);
         cx.request_redraw_all();
@@ -1454,10 +1465,13 @@ impl Shell {
     fn submit_signin(&mut self, cx: &mut Cx<'_, Msg>, method: signin::Method) {
         match self.signin.submit(method) {
             Ok(Some(attempt)) => {
-                if method == signin::Method::Sso { self.focus.focus(Fid::Sign(signin::Part::Cancel)); }
+                if self.signin.can_cancel() { self.focus.focus(Fid::Sign(signin::Part::Cancel)); }
                 self.sign_in(cx, attempt);
             }
-            Ok(None) => self.discover_signin_server(cx),
+            Ok(None) => {
+                if let Some(part) = self.signin.next_focus() { self.focus.focus(Fid::Sign(part)); }
+                self.discover_signin_server(cx);
+            }
             Err(_) => {}
         }
         cx.request_redraw_all();
@@ -1467,7 +1481,7 @@ impl Shell {
     /// server path signs in on a worker, then brings the session up as a restore does.
     fn sign_in(&mut self, cx: &mut Cx<'_, Msg>, a: Attempt) {
         let (user, server) = match &a {
-            Attempt::Form { user, server, .. } | Attempt::Sso { user, server, .. } => (user, server),
+            Attempt::Form { user, server, .. } | Attempt::Sso { user, server, .. } | Attempt::PasswordCode { user, server, .. } => (user, server),
         };
         let label = crate::restore::who(user, server);
         let Some(gen) = self.begin_account_transition(cx, format!("Switching to {label}…")) else {
@@ -1480,6 +1494,7 @@ impl Shell {
                 Attempt::Form { pass, .. } if pass == "demo" => Ok(()),
                 Attempt::Form { .. } => Err("Wrong username or password (the demo's password is \"demo\").".to_string()),
                 Attempt::Sso { .. } => Err("Single sign-on is not available in the demo.".to_string()),
+                Attempt::PasswordCode { .. } => Err("Authenticator sign-in is not available in the demo.".into()),
             };
             let ok = res.is_ok();
             self.signin.landed(res);
@@ -1496,25 +1511,45 @@ impl Shell {
         // comes up
         let id = self.signin.attempt;
         let repair = self.signin.repair_login.clone();
+        let app_password = self.signin.app_password();
         std::thread::spawn(move || {
             let fail = move |e: String| {
                 post::hop(move |sh, cx| {
                     if app::is_attempt(gen) && sh.signin.landed_for(id, Err(e)) {
                         sh.finish_account_transition();
+                        if let Some(part) = sh.signin.next_focus() { sh.focus.focus(Fid::Sign(part)); }
                         cx.request_redraw_all();
                     }
                 });
             };
             let (server, user, res) = match a {
                 Attempt::Form { server, user, pass, remember } => {
-                    let r = app::sign_in_form(&server, &user, &pass, remember);
+                    let r = app::sign_in_form(&server, &user, &pass, remember).map(|(mut client, entry)| {
+                        client.app_password = app_password;
+                        (client, entry)
+                    });
                     (server, user, r)
                 }
-                Attempt::Sso { server, user, remember } => { let note = move |m: &str| {
-                    let m = m.to_string();
-                    post::hop(move |sh, cx| { if app::is_attempt(gen) && sh.signin.attempt == id { sh.signin.status = m; cx.request_redraw_all(); } });
-                };
-                let r = app::sign_in_sso(&server, &user, "", remember, gen, &note); (server, user, r) }
+                Attempt::PasswordCode { server, user, pass, code, remember } => {
+                    let r = app::sign_in_password_code(&server, &user, pass, code, remember, gen);
+                    (server, user, r)
+                }
+                Attempt::Sso { server, user, remember } => {
+                    let update = move |event: crate::oauth::BrowserUpdate<'_>| {
+                        let (url, note) = match event {
+                            crate::oauth::BrowserUpdate::Opened(url) => (Some(url.to_owned()), None),
+                            crate::oauth::BrowserUpdate::Note(note) => (None, Some(note.to_owned())),
+                        };
+                        post::hop(move |sh, cx| {
+                            if !app::is_attempt(gen) || sh.signin.attempt != id { return; }
+                            sh.signin.browser_url = url;
+                            if let Some(note) = note { sh.signin.status = note; }
+                            cx.request_redraw_all();
+                        });
+                    };
+                    let r = app::sign_in_sso(&server, &user, "", remember, gen, &update);
+                    (server, user, r)
+                }
             };
             let (c, entry) = match res {
                 Ok(session) => session,
@@ -3521,19 +3556,32 @@ impl Shell {
     fn sign_part(&mut self, cx: &mut Cx<'_, Msg>, p: signin::Part) {
         use signin::Part;
         if self.signing_out && !matches!(p, Part::Field(_)) { return; }
-        if self.signin.busy && !matches!(p, Part::Field(_) | Part::Cancel) { return; }
+        if self.signin.busy && !matches!(p, Part::Field(_) | Part::Cancel | Part::ReopenBrowser) { return; }
         match p {
             Part::Cancel => {
                 // lets the browser wait go: its answer is dropped
-                if self.signin.sso_busy && app::cancel_pending() { self.signin.cancel(); self.focus.focus(Fid::Sign(Part::Sso)); }
+                if self.signin.can_cancel() { self.cancel_account_transition(cx); }
             }
             Part::Retry => self.retry_restore(cx),
             Part::Manage => self.manage_accounts(cx),
             Part::Field(f) => { self.focus.focus(Fid::Sign(Part::Field(f))); }
             Part::ShowPassword => self.signin.toggle_password(),
             Part::Remember => self.signin.remember = !self.signin.remember,
-            Part::SignIn => self.submit_signin(cx, signin::Method::Password),
+            Part::SignIn => self.submit_signin(cx, self.signin.primary_method()),
             Part::Sso => self.submit_signin(cx, signin::Method::Sso),
+            Part::UseCode => { let part = self.signin.start_code(); self.focus.focus(Fid::Sign(part)); }
+            Part::UseAppPassword => {
+                let part = self.signin.start_app_password();
+                self.focus.focus(Fid::Sign(part));
+            }
+            Part::Code => { self.focus.focus(Fid::Sign(Part::Code)); }
+            Part::ReopenBrowser => {
+                if let Some(url) = &self.signin.browser_url { crate::oauth::open_browser(url); }
+            }
+            Part::Change | Part::OtherWays => {
+                let part = self.signin.change_method(p == Part::Change);
+                self.focus.focus(Fid::Sign(part));
+            }
         }
         cx.request_redraw_all();
     }
@@ -3543,8 +3591,8 @@ impl Shell {
     fn sign_key(&mut self, cx: &mut Cx<'_, Msg>, p: signin::Part, name: &KeyName) {
         use signin::Part;
         match (p, name) {
-            (Part::Field(_), KeyName::Enter) => self.sign_part(cx, Part::SignIn),
-            (Part::Field(_), _) => {}
+            (Part::Field(_) | Part::Code, KeyName::Enter) => self.sign_part(cx, Part::SignIn),
+            (Part::Field(_) | Part::Code, _) => {}
             (p, KeyName::Enter | KeyName::Space) => self.sign_part(cx, p),
             _ => {}
         }
@@ -3555,6 +3603,34 @@ impl Shell {
     fn signin_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         use signin::Part;
         if self.signin.busy { return false; }
+        if let Event::Press { x, y, button: Button::Left, .. } = event {
+            if self.signin.part_at(*x, *y) == Some(Part::Code) {
+                self.signin.code_click(*x, *y);
+                self.focus.focus(Fid::Sign(Part::Code));
+                self.focus.pointer_used();
+                cx.request_redraw_all();
+                return true;
+            }
+        }
+        if self.focus.is_focused(Fid::Sign(Part::Code)) {
+            let edited = match event {
+                Event::Key(key) if key.mods.ctrl && key.name == Some(KeyName::Char('v')) => {
+                    if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                        let text = zeroize::Zeroizing::new(text);
+                        self.signin.code_input(&text);
+                    }
+                    true
+                }
+                Event::Key(key) if !key.mods.ctrl && !key.mods.alt => {
+                    if key.name.as_ref().is_some_and(|k| self.signin.code_key(k)) { true }
+                    else if let Some(text) = key.text.as_deref().filter(|s| s.bytes().any(|b| b.is_ascii_digit())) { self.signin.code_input(text); true }
+                    else { false }
+                }
+                Event::Text(text) => { self.signin.code_input(text); true }
+                _ => false,
+            };
+            if edited { cx.request_redraw_all(); return true; }
+        }
         // a field's open edit menu has the pointer, over whatever it covers
         let menu = self.signin.shown().into_iter().find(|f| self.signin.fields[*f as usize].1.menu_open())
             .filter(|_| matches!(event, Event::PointerMove { .. } | Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. }));
@@ -4244,17 +4320,7 @@ impl Shell {
         let inline = self.view == RailItem::Mail && self.composer.is_some() && !self.comp_full();
         let keep = |id: Fid| !(inline && composing::inline_skips(id));
         let has_search = frame.search.is_some() && keep(Fid::Search);
-        let sign: Vec<signin::Part> = if self.signed_out() {
-            let mut v: Vec<signin::Part> = Vec::new();
-            for fld in self.signin.shown() {
-                v.push(signin::Part::Field(fld));
-                if fld == signin::Field::Password { v.push(signin::Part::ShowPassword); }
-            }
-            if self.signin.retry { v.insert(0, signin::Part::Retry); }
-            v.extend([signin::Part::Remember, signin::Part::SignIn, if self.signin.sso_busy { signin::Part::Cancel } else { signin::Part::Sso }]);
-            if self.signin.manage_accounts && !self.signin.busy { v.push(signin::Part::Manage); }
-            v
-        } else { Vec::new() };
+        let sign = if self.signed_out() { self.signin.stops() } else { Vec::new() };
         let comp = self.composer.as_ref().filter(|_| self.view == RailItem::Mail).map(|k| k.stops()).unwrap_or_default();
         let settings_on = self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out();
         let head_stops = if list { self.head_stops() } else { Vec::new() };
@@ -5172,12 +5238,32 @@ impl App for Shell {
         if self.account_transition_active() {
             self.ai.native_input.take();
             // no window to click: Escape is the way out of a slow switch
-            // single sign-on's own Cancel (the form is the progress view there) works as it looks
-            let sso = self.switching && self.signin.sso_busy && self.signed_out();
+            let form_cancel = self.switching && self.signin.can_cancel() && self.signed_out();
+            if form_cancel && self.signin.stops().contains(&signin::Part::ReopenBrowser) {
+                use signin::Part;
+                match &event {
+                    Event::Release { x, y, button: Button::Left } if self.signin.part_at(*x, *y) == Some(Part::ReopenBrowser) => {
+                        self.sign_part(cx, Part::ReopenBrowser);
+                        return;
+                    }
+                    Event::Key(key) if key.name == Some(KeyName::Tab) => {
+                        self.focus.key_used();
+                        self.focus.tab(key.mods.shift);
+                        cx.request_redraw_all();
+                        return;
+                    }
+                    Event::Key(key) if !key.repeat && matches!(key.name, Some(KeyName::Enter | KeyName::Space))
+                        && self.focus.is_focused(Fid::Sign(Part::ReopenBrowser)) => {
+                        self.sign_part(cx, Part::ReopenBrowser);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             let cancel = match event {
                 Event::Key(ref key) => !key.repeat && (matches!(key.name, Some(KeyName::Escape))
-                    || sso && matches!(key.name, Some(KeyName::Enter | KeyName::Space)) && self.focus.focused() == Some(Fid::Sign(signin::Part::Cancel))),
-                Event::Release { x, y, button: Button::Left } => sso && self.signin.part_at(x, y) == Some(signin::Part::Cancel),
+                    || form_cancel && matches!(key.name, Some(KeyName::Enter | KeyName::Space)) && self.focus.focused() == Some(Fid::Sign(signin::Part::Cancel))),
+                Event::Release { x, y, button: Button::Left } => form_cancel && self.signin.part_at(x, y) == Some(signin::Part::Cancel),
                 Event::Resize { .. } | Event::Scale(_) => { cx.request_redraw_all(); false }
                 _ => false,
             };

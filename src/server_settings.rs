@@ -1129,12 +1129,10 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             let sec = crate::security::rows(&k.sec);
             let masked = k.masked_shown.then(|| masked_rows(&k));
             if sec.is_none() && masked.is_none() { return None; }
-            match sec {
-                Some(rows) => out.extend(rows),
-                // the server answered and the account has no management capability: say so
-                // (a browser sign-in without the Stalwart scopes is the usual cause on v1.2.4)
-                None if k.sec.checked && k.masked_state != 0 => out.extend(security_missing_rows(k.masked_oauth)),
-                None => {}
+            out.extend(sec.unwrap_or_default());
+            // A sign-in can offer local client settings even without the server-side capability.
+            if k.sec.cap.is_none() && k.sec.checked && k.masked_state != 0 {
+                out.extend(security_missing_rows(k.masked_oauth));
             }
             out.extend(masked.unwrap_or_default());
             return Some(out);

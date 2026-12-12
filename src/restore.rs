@@ -76,6 +76,8 @@ pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
             expires: None,
             token_endpoint: v["endpoint"].as_str().unwrap_or("").into(),
             client_id: v["client"].as_str().unwrap_or("").into(),
+            client_secret: crate::oauth::saved_client_secret(v, "clientSecret"),
+            password_code: v["passwordCode"] == true,
             scope: v["scope"].as_str().unwrap_or("").into(),
             scopes_offered: v["scopesOffered"].as_bool().unwrap_or(false),
             scopes_requested: v["scopesRequested"].as_str().map(String::from),
@@ -86,7 +88,9 @@ pub fn connect(v: &Value) -> Result<crate::jmap::Client, String> {
         // a password that was cleared (it cannot sign in on its own): nothing to try
         Err(e)
     } else {
-        crate::jmap::Client::connect(server, v["authUser"].as_str().unwrap_or(user), v["pass"].as_str().unwrap_or(""))
+        let mut client = crate::jmap::Client::connect(server, v["authUser"].as_str().unwrap_or(user), v["pass"].as_str().unwrap_or(""))?;
+        client.app_password = v["appPassword"] == true;
+        Ok(client)
     }
 }
 

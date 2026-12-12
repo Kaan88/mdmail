@@ -1042,6 +1042,19 @@ impl Shell {
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
             crate::security::SIGN_IN_AGAIN_KEY => self.sign_in_again(cx, "Sign in with your password or an app password to use that page."),
+            "server.sec.client.again" => {
+                let Some(account) = self.accounts.get(self.active).cloned() else { return; };
+                let two_step = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.otp_enabled;
+                self.repair_account_row(cx, &account);
+                if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
+                    self.signin.remember = !account.login.sign_again;
+                    if two_step {
+                        self.signin.landed(Err(crate::jmap::MFA_REQUIRED.into()));
+                        self.focus.focus(Fid::Sign(signin::Part::Sso));
+                    }
+                    self.switch_settings_tab = Some(crate::settings::page::SECURITY.into());
+                }
+            }
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();

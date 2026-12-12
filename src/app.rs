@@ -78,11 +78,25 @@ pub fn sign_in_form(server: &str, user: &str, pass: &str, remember: bool) -> Res
 }
 
 /// Single sign-on in the browser (blocking). `client_id` empty: mdmail's own.
-pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64, note: &dyn Fn(&str)) -> Result<(jmap::Client, security::FormEntry), String> {
+pub fn sign_in_sso(server: &str, user: &str, client_id: &str, remember: bool, gen: u64, update: &dyn Fn(oauth::BrowserUpdate<'_>)) -> Result<(jmap::Client, security::FormEntry), String> {
     if user.is_empty() { restore::check_server(server)?; } else { restore::check_login(server, user)?; }
     let client = if client_id.trim().is_empty() { "mdmail" } else { client_id.trim() };
     let base = jmap::normalize_base(server);
-    let client = oauth::sign_in(&base, user, client, gen, note).and_then(|t| jmap::Client::connect_oauth(&base, t))?;
+    let own = oauth::own_client(server, user)?;
+    let tokens = oauth::sign_in(&base, user, client, own.as_ref(), gen, update)?;
+    finish_oauth_sign_in(server, &base, tokens, remember)
+}
+
+pub fn sign_in_password_code(server: &str, user: &str, password: zeroize::Zeroizing<String>, code: zeroize::Zeroizing<String>, remember: bool, gen: u64) -> Result<(jmap::Client, security::FormEntry), String> {
+    restore::check_login(server, user)?;
+    let base = jmap::normalize_base(server);
+    let own = oauth::own_client(server, user)?;
+    let tokens = oauth::sign_in_password_code(&base, user, password, code, own.as_ref(), gen)?;
+    finish_oauth_sign_in(server, &base, tokens, remember)
+}
+
+fn finish_oauth_sign_in(server: &str, base: &str, tokens: oauth::Tokens, remember: bool) -> Result<(jmap::Client, security::FormEntry), String> {
+    let client = jmap::Client::connect_oauth(base, tokens)?;
     let resolved_user = &client.username;
     restore::check_login(server, resolved_user)?;
     let entry = if remember { security::FormEntry::Remember(json!({"kind": "oauth"})) } else { security::FormEntry::Nothing };
@@ -125,6 +139,8 @@ pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
                     value["refresh"] = json!(tokens.refresh);
                     value["endpoint"] = json!(tokens.token_endpoint);
                     value["client"] = json!(tokens.client_id);
+                    if let Some(secret) = &tokens.client_secret { value["clientSecret"] = json!(secret.as_str()); }
+                    if tokens.password_code { value["passwordCode"] = json!(true); }
                     value["scope"] = json!(tokens.scope);
                     value["scopesOffered"] = json!(tokens.scopes_offered);
                     if let Some(requested) = &tokens.scopes_requested {
@@ -132,6 +148,7 @@ pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
                     }
                 } else {
                     value["authUser"] = json!(user);
+                    if c.app_password { value["appPassword"] = json!(true); }
                 }
                 value
             }
@@ -139,8 +156,10 @@ pub fn begin_session_for(mut c: jmap::Client, server: &str, user: &str,
         if descriptor.kind == "password" && value["pass"].is_null() { value["authUser"] = Value::Null; }
         lock.save_login(&descriptor, &value).map_err(failed)?
     };
-    let mut notice = (login.kind == "oauth" && !user.is_empty() && user != login.user)
-        .then(|| format!("The browser signed in as {}.", login.user));
+    let mut notice = (login.kind == "oauth" && !user.is_empty() && user != login.user).then(|| {
+        if c.tokens().is_some_and(|t| t.password_code) { format!("Signed in as {}.", login.user) }
+        else { format!("The browser signed in as {}.", login.user) }
+    });
     if restored.is_some() {
         if let Some(warning) = lock.flush_saved_tokens(&login.key) {
             notice = Some(notice.map_or_else(|| warning.into(), |msg| format!("{msg} {warning}")));

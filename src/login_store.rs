@@ -194,6 +194,28 @@ impl<'a> Store<'a> {
 
     fn target(&self, key: &str) -> String { self.name(&format!("login/{key}")) }
 
+    fn own_client_target(&self, server: &str, user: &str) -> String {
+        use sha2::Digest;
+        let identity = json!([canonical_server(server), user]).to_string();
+        self.name(&format!("own-client/{}", crate::hex_lower(sha2::Sha256::digest(identity))))
+    }
+
+    pub(crate) fn own_client(&self, server: &str, user: &str) -> Result<Option<Value>, Error> {
+        self.decode(&self.own_client_target(server, user))
+    }
+
+    pub(crate) fn save_own_client(&self, login: &LoginId, value: &Value) -> Result<(), Error> {
+        let index = self.read()?.ok_or(Error::Read)?;
+        if !index.rows.iter().any(|row| row.key == login.key && row.matches(&login.user, &login.server)) {
+            return Err(Error::Removed);
+        }
+        self.write(&self.own_client_target(&login.server, &login.user), value)
+    }
+
+    pub(crate) fn erase_own_client(&self, server: &str, user: &str) -> Result<(), Error> {
+        self.erase(&self.own_client_target(server, user))
+    }
+
     fn marker_target(&self) -> String { self.name("login-journal") }
     fn record_target(&self, key: &str) -> String {
         self.name(&format!("login-history/{key}"))
@@ -261,7 +283,7 @@ impl<'a> Store<'a> {
 
     fn credential(v: &Value) -> Value {
         let mut secret = serde_json::Map::new();
-        for key in ["pass", "refresh", "endpoint", "client", "scope", "scopesOffered", "scopesRequested", "authUser"] {
+        for key in ["pass", "refresh", "endpoint", "client", "clientSecret", "passwordCode", "scope", "scopesOffered", "scopesRequested", "authUser", "appPassword"] {
             if let Some(value) = v.get(key) { secret.insert(key.into(), value.clone()); }
         }
         Value::Object(secret)
@@ -739,6 +761,27 @@ mod tests {
 
     fn oauth(refresh: &str) -> Value {
         json!({"refresh":refresh,"endpoint":"https://mx.example.test/token","client":"fixture"})
+    }
+
+    #[test]
+    fn an_own_client_belongs_to_the_account_across_auth_kinds() {
+        let dir = Temp::new();
+        let backend = Fake::default();
+        let store = Store::new(&backend, "fixture", &dir.0);
+        let server = "https://mx.example.test";
+        let user = "robin@example.test";
+        let row = store.save(&account(user, server, "password"), &json!({})).unwrap();
+        assert!(row.sign_again);
+        let setting = json!({"id": "owned", "secret": "fixture"});
+        store.save_own_client(&row, &setting).unwrap();
+        assert!(store.entry(&row).unwrap().get("clientSecret").is_none());
+        let oauth = store.save(&account(user, server, "oauth"), &oauth("fixture-token")).unwrap();
+        assert_ne!(row.key, oauth.key);
+        assert_eq!(store.own_client(&oauth.server, &oauth.user).unwrap(), Some(setting));
+        assert_eq!(store.own_client(server, "someone-else").unwrap(), None);
+        assert_eq!(store.own_client("https://other.example.test", user).unwrap(), None);
+        store.erase_own_client(server, user).unwrap();
+        assert_eq!(store.own_client(server, user).unwrap(), None);
     }
 
     #[test]
