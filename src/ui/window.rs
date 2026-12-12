@@ -1655,8 +1655,9 @@ impl Shell {
         self.session = Session::Live { client: client.clone() };
         app::install_session(&self.shared, &s);
         // the Trusted Senders address book of this account (read in the background; files the
-        // device's list into it while Privacy > Sync with address book is on)
-        crate::trustbook::refresh(settings_view::trustbook_done(), client.clone(), false);
+        // device's list into it while Privacy > Sync with address book is on). Forced: a load of
+        // the last account still running would otherwise drop it, not run it afterwards
+        crate::trustbook::refresh(settings_view::trustbook_done(), client.clone(), true);
         crate::server_settings::reset(&self.srv);
         crate::unified::set_active(client.clone());
         crate::settings_sync::begin(client.clone());

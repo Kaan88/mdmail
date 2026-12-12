@@ -314,9 +314,17 @@ fn the_trusted_senders_book_is_read_and_follows_its_switch() {
     let read = |f: &str| strip_code(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap());
     let window = read("src/ui/window.rs");
     let view = read("src/ui/window/settings_view.rs");
-    assert!(window.contains("crate::trustbook::refresh("), "sign-in and an account switch read the book");
+    // forced: a load of the last account still running would drop an unforced one
+    assert!(window.contains("crate::trustbook::refresh(settings_view::trustbook_done(), client.clone(), true);"), "sign-in and an account switch read the book");
     assert!(view.contains("== crate::settings::page::PRIVACY { crate::trustbook::refresh("), "opening Privacy reads the book");
-    assert!(view.contains("crate::trustbook::SETTING_KEY =>") && view.contains("crate::trustbook::toggled("), "the switch runs the migration");
+    let arm = view.split_once("crate::trustbook::SETTING_KEY =>").map(|(_, rest)| rest).expect("settings_applied has an arm for the switch");
+    let arm = &arm[..arm.find("\"enableCalendarTasks\"").expect("the next arm")];
+    assert!(arm.contains("crate::trustbook::toggled(on, trustbook_done(), c);"), "the switch runs the migration");
+    assert!(!arm.contains("if let Session::Live"), "off with no live session still says that nothing was copied");
+    // the book read (or the switch turned off) decides the open message's images again
+    let done = view.split_once("fn trustbook_done()").map(|(_, rest)| rest).expect("trustbook_done");
+    let done = &done[..done.find("\nfn ").or_else(|| done.find("mod tests")).unwrap_or(done.len())];
+    assert!(done.contains("if crate::redecide_remote() { sh.show_page(); }") && done.contains("sh.refresh_banners();"), "a loaded book reaches the open message");
 }
 
 fn acc() -> Account { Account::default() }

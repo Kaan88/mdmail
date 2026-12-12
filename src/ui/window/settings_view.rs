@@ -793,10 +793,12 @@ impl Shell {
             "spam.showClean" => self.refresh_banners(),
             // Privacy > Sync with address book: on files the device's list into the book, off copies
             // the book's senders to this computer (the new value is stored already)
+            // (with no live session, off says that nothing was copied; the demo has no book)
             crate::trustbook::SETTING_KEY => {
-                if let Session::Live { client, .. } = &self.session {
+                if !matches!(self.session, Session::Demo { .. }) {
+                    let c = match &self.session { Session::Live { client, .. } => Some(client.clone()), _ => None };
                     let on = crate::trustbook::setting_on(&settings::snapshot());
-                    crate::trustbook::toggled(on, trustbook_done(), Some(client.clone()));
+                    crate::trustbook::toggled(on, trustbook_done(), c);
                 }
             }
             "enableCalendarTasks" => self.cal_sync(),
@@ -1990,11 +1992,15 @@ pub(super) fn update_ready_notice(announced: &mut String, ready: bool, version: 
 
 
 /// Where the Trusted Senders address book's background steps end (on the UI thread): what to tell
-/// the user, and the Privacy page drawn again from the book as read (unless something is being typed).
+/// the user, the open message's images decided again (the book read or the switch turned off
+/// changes who is trusted), and the Privacy page drawn again from the book as read (unless
+/// something is being typed).
 pub(super) fn trustbook_done() -> crate::trustbook::Finished {
     Arc::new(|msg: Option<Result<String, String>>| {
         post::hop(move |sh, cx| {
             if let Some(t) = msg { sh.status = match t { Ok(t) => Status::success(t), Err(t) => Status::warning(t) }; }
+            if crate::redecide_remote() { sh.show_page(); }
+            sh.refresh_banners();
             if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::PRIVACY && !p.busy_typing()) { p.load(); }
             cx.request_redraw_all();
         });

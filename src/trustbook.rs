@@ -1175,6 +1175,34 @@ b@example.test".into());
     }
 
     #[test]
+    fn a_refresh_asked_while_the_last_accounts_load_runs_is_kept_only_when_forced() {
+        let _g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let _files = crate::settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = crate::settings::CacheScope::new();
+        let c = Arc::new(book_account(Arc::new(Mutex::new(vec![]))));
+        begin(&c);
+        let done: Finished = Arc::new(|_| {});
+        // the account before this one is still being read (sign-in and switch must force)
+        LOADING.store(true, Ordering::SeqCst);
+        refresh(done.clone(), c.clone(), false);
+        assert!(AGAIN.lock().unwrap().is_none(), "unforced: dropped");
+        refresh(done, c.clone(), true);
+        let parked = AGAIN.lock().unwrap().take();
+        LOADING.store(false, Ordering::SeqCst);
+        assert!(parked.is_some_and(|(gen, a)| gen == generation() && Arc::ptr_eq(&a, &c)), "forced: run when that load ends");
+        clear();
+    }
+
+    #[test]
+    fn turned_off_with_no_session_says_nothing_was_copied() {
+        let said = Arc::new(Mutex::new(None));
+        let to = said.clone();
+        toggled(false, Arc::new(move |m| *to.lock().unwrap() = Some(m)), None);
+        let said = said.lock().unwrap().clone();
+        assert!(matches!(&said, Some(Some(Err(t))) if t.contains("not copied")), "{said:?}");
+    }
+
+    #[test]
     fn the_cache_is_forgotten_on_clear_and_decides_trust() {
         let _g = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         clear();
