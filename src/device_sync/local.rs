@@ -111,9 +111,6 @@ fn pref_section(key: &str) -> &'static str {
         )
     {
         "calendar"
-    } else if key == crate::shared_mail::ALL_FOLDERS {
-        // All mail's folders go with its switch and the other Multiple accounts settings
-        "preferences"
     } else if SCOPED.contains(&key)
         || key.starts_with("files")
         || key.starts_with("trustedSenders")
@@ -2272,7 +2269,7 @@ mod saved_search_tests {
 
 #[test]
 fn all_mail_travels_with_the_other_multiple_accounts_settings() {
-    for key in ["enableUnifiedMailbox", "unifiedCrossAccount", crate::shared_mail::ALL_VIEW, crate::shared_mail::ALL_FOLDERS] {
+    for key in ["enableUnifiedMailbox", "unifiedCrossAccount", crate::shared_mail::ALL_VIEW] {
         assert_eq!(preference_section(key), Some("preferences"), "{key}");
     }
     assert!(SCOPED.contains(&crate::shared_mail::ALL_FOLDERS), "its folders stay per login");
