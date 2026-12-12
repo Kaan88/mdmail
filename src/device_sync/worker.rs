@@ -1721,6 +1721,36 @@ mod real_sync_tests {
     }
 
     #[test]
+    fn a_device_only_switch_keeps_its_pages_settings_when_a_newer_record_arrives() {
+        let _serial = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let cases = [("calendar", "showWeekNumbers", json!(true), json!(false)), ("mail", "markAsReadDelay", json!(5000), json!(0))];
+        for (section, key, here, there) in cases {
+            let world = World::new();
+            let mut prefs = Settings::load();
+            for off in ["preferences", "mail", "calendar"] {
+                prefs.prefs.remove(&format!("deviceSync.only.{off}"));
+            }
+            prefs.prefs.insert(format!("deviceSync.only.{section}"), json!(true));
+            prefs.prefs.insert(key.into(), here.clone());
+            prefs.prefs.insert("density".into(), json!("compact"));
+            prefs.save();
+            sync(&world.client, None, false).unwrap();
+            // another device, on an earlier build, wrote both under Preferences later
+            let mut document = world.document();
+            for (name, value) in [(key, there), ("density", json!("regular"))] {
+                document.items.entry(format!("preferences/{name}")).or_default().insert(String::new(), crate::device_sync::Record {
+                    stamp: crate::device_sync::Stamp(i64::MAX / 2, "old-device".into()), value: Some(value),
+                });
+            }
+            world.set_document(&document);
+            sync(&world.client, None, false).unwrap();
+            let prefs = Settings::load().prefs;
+            assert_eq!(prefs[key], here, "{section}: {key} stays as this device has it");
+            assert_eq!(prefs["density"], "regular", "{section}: a Preferences setting still syncs");
+        }
+    }
+
+    #[test]
     fn a_refused_write_reads_and_merges_again() {
         let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let world = World::new();

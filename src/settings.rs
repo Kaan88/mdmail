@@ -193,7 +193,8 @@ fn fill(cell: &std::sync::Arc<CacheCell>, p: &std::path::Path) -> Snapshot {
     let (mut m, untrusted) = match read { Read::Prefs(m) => (m, false), Read::Damaged => (Map::new(), false), Read::Unusable => (Map::new(), true) };
     drop_plugin_keys(&mut m);
     legacy_mail_layout(&mut m);
-    let migrated = crate::shared_mail::migrate_all_folders(&mut m, None);
+    let mut migrated = crate::shared_mail::migrate_all_folders(&mut m, None);
+    migrated |= crate::device_sync::upgrade_switches(&mut m);
     let prefs: Snapshot = std::sync::Arc::new(m);
     *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: migrated, untrusted, write_error: None });
     drop(c);
@@ -644,6 +645,23 @@ pub const HOME: &[(&str, &str)] = &[
     ("retentionTrashDays", "message_list"), ("retentionJunkDays", "message_list"),
 ];
 
+/// The schema tab of the page that shows `key`: its home when Bulwark shows it on two pages, the
+/// page whose layout names it, or the schema tab that holds its row. For Files sync's "This
+/// device only" switches, which follow the pages.
+pub(crate) fn page_tab(key: &str) -> Option<String> {
+    if let Some((_, tab)) = HOME.iter().find(|(k, _)| *k == key) { return Some((*tab).into()); }
+    let named = |w: &str| !key.is_empty() && (key == w || (w.ends_with(':') && key.starts_with(w)));
+    for tab in ["appearance", "message_list", "reading", "composing", "calendar", "notifications"] {
+        if layout(tab).is_some_and(|groups| groups.iter().any(|(_, _, keys)| keys.iter().any(|w| named(w)))) {
+            return Some(tab.into());
+        }
+    }
+    let schema = schema();
+    schema["tabs"].as_array().into_iter().flatten()
+        .find(|tab| tab["rows"].as_array().into_iter().flatten().any(|row| row["key"] == key))
+        .and_then(|tab| tab["id"].as_str().map(String::from))
+}
+
 fn home_elsewhere(key: &str, tab: &str) -> bool { HOME.iter().any(|(k, h)| *k == key && *h != tab) }
 
 /// Bulwark's interface layout. It has no row and moves nothing here; a profile that chose its
@@ -1030,7 +1048,9 @@ impl Settings {
         let (cell, p) = (cache(), path());
         // the session's one read of the file comes first: it decides whether the file may be written
         let _ = fill(&cell, &p);
-        let (seq, untrusted) = begin_save(&cell, p, std::sync::Arc::new(self.prefs.clone()));
+        let mut prefs = self.prefs.clone();
+        crate::device_sync::mark_switches(&mut prefs);
+        let (seq, untrusted) = begin_save(&cell, p, std::sync::Arc::new(prefs));
         // Trash / Spam retention set to 0 by any way (this page, sync, an import, a reset): every
         // account's yes for that folder goes (`retention`)
         crate::retention::settings_saved(self);
@@ -2368,6 +2388,23 @@ mod cache_tests {
 
     /// What the scope's prefs file holds now.
     fn on_disk(scope: &CacheScope) -> Map<String, Value> { file_prefs(scope.file()) }
+
+    #[test]
+    fn an_earlier_preferences_only_switch_is_upgraded_on_the_first_read() {
+        let scope = CacheScope::new();
+        std::fs::write(scope.file(), r#"{"deviceSync.only.preferences": true, "theme": "dark"}"#).unwrap();
+        let s = Settings::load();
+        for key in ["deviceSync.only.preferences", "deviceSync.only.mail", "deviceSync.only.calendar"] {
+            assert!(s.bool(key, false), "{key}");
+        }
+        // this build's own switch is saved marked: the next start upgrades nothing
+        Settings::load().remember("deviceSync.only.mail", json!(false));
+        let disk = on_disk(&scope);
+        assert_eq!(disk["deviceSync.only.mail"], false);
+        let mut again = disk.clone();
+        assert!(!crate::device_sync::upgrade_switches(&mut again));
+        assert_eq!(again, disk);
+    }
 
     #[test]
     fn folder_appearance_follows_the_account_in_settings_sidebar_and_backup() {

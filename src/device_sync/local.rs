@@ -60,8 +60,6 @@ const EXTRA_PREFS: &[&str] = &[
     "subAddressTags",
     "nestedTags",
     "enableCrossAllView",
-    "desktop.closeToTray",
-    "desktop.autoUpdate",
 ];
 
 fn pref_kinds() -> &'static BTreeMap<String, String> {
@@ -93,6 +91,10 @@ fn pref_allowed(key: &str) -> bool {
             | "adminKey"
             | "defaultMailApp"
             | "defaultCalendarApp"
+            // device state, as in Inbox sync's DENY list
+            | "doNotDisturb"
+            | "calendarViewMode"
+            | "protocolOpenMode"
     ) {
         return false;
     }
@@ -103,6 +105,9 @@ fn pref_allowed(key: &str) -> bool {
             .is_some_and(|kind| matches!(kind.as_str(), "toggle" | "select" | "text" | "textarea"))
 }
 
+/// The section in a stored preference's record name. Kept as earlier builds named it, so devices
+/// on different builds still read each other's records; [`switch_section`] says which "This
+/// device only" switch covers it.
 fn pref_section(key: &str) -> &'static str {
     if key.starts_with("calendar")
         || matches!(
@@ -122,9 +127,62 @@ fn pref_section(key: &str) -> &'static str {
     }
 }
 
+/// The "This device only" switch that covers a stored preference: by the settings page that
+/// shows it, so each switch covers the pages its label names.
+fn switch_section(key: &str) -> &'static str {
+    match settings::page_tab(page_key(key)).as_deref() {
+        Some("calendar" | "calendars") => "calendar",
+        Some("message_list" | "reading" | "composing" | "organize" | "files") => "mail",
+        _ => pref_section(key),
+    }
+}
+
+/// The row key a stored preference is shown under, where they differ.
+fn page_key(key: &str) -> &str {
+    match key {
+        "hoverActions" => "hoverAction:",
+        _ => key,
+    }
+}
+
+/// The switch section of a block: a preference's own, else the section its name starts with.
+fn block_switch<'a>(name: &'a str, source: &Source) -> &'a str {
+    match source {
+        Source::Pref(key) | Source::Scoped(key, _) => switch_section(key),
+        _ => name.split('/').next().unwrap_or(""),
+    }
+}
+
 /// The section that carries this stored preference, including per-login preferences.
 pub(crate) fn preference_section(key: &str) -> Option<&'static str> {
-    (pref_allowed(key) || SCOPED.contains(&key)).then(|| pref_section(key))
+    (pref_allowed(key) || SCOPED.contains(&key)).then(|| switch_section(key))
+}
+
+/// Set with the Preferences "This device only" switch once it follows the settings pages
+/// ([`switch_section`]). Never synced or exported, like every `deviceSync.` key.
+pub(crate) const SWITCHES_BY_PAGE: &str = "deviceSync.switchesByPage";
+const ONLY_PREFERENCES: &str = "deviceSync.only.preferences";
+
+/// When the prefs are first read: an earlier build's Preferences switch also kept the Message
+/// list, Reading, Composing, Folders and Calendar pages' settings on this device. They now go with
+/// the Mail and Calendar switches, so those are turned on too and nothing kept here starts to
+/// sync. Says whether it changed the prefs.
+pub(crate) fn upgrade_switches(prefs: &mut Map<String, Value>) -> bool {
+    if prefs.contains_key(SWITCHES_BY_PAGE) || !settings::get_bool(prefs, ONLY_PREFERENCES, false) {
+        return false;
+    }
+    for section in ["mail", "calendar"] {
+        prefs.insert(format!("deviceSync.only.{section}"), json!(true));
+    }
+    prefs.insert(SWITCHES_BY_PAGE.into(), json!(true));
+    true
+}
+
+/// On every save: a Preferences switch this build saves already follows the pages.
+pub(crate) fn mark_switches(prefs: &mut Map<String, Value>) {
+    if settings::get_bool(prefs, ONLY_PREFERENCES, false) && !prefs.contains_key(SWITCHES_BY_PAGE) {
+        prefs.insert(SWITCHES_BY_PAGE.into(), json!(true));
+    }
 }
 
 pub(super) fn blocked(prefs: &Settings, section: &str) -> bool {
@@ -717,6 +775,21 @@ fn add(
     }
 }
 
+/// A preference's block: named by its record section, left out when its switch is on.
+fn add_pref(
+    blocks: &mut BTreeMap<String, Block>,
+    prefs: &Settings,
+    key: &str,
+    name: &str,
+    source: Source,
+    shape: Shape,
+    value: Value,
+) {
+    if !blocked(prefs, switch_section(key)) {
+        blocks.insert(format!("{}/{name}", pref_section(key)), Block { source, shape, value });
+    }
+}
+
 fn compose_blocks(value: &Value) -> Vec<(&'static str, Shape, Value)> {
     vec![(LEGACY_COMPOSE, Shape::Tree, compose_projection(&Shape::Tree, value)),
         (COMPLETIONS, Shape::Completions, compose_projection(&Shape::Completions, value))]
@@ -886,10 +959,10 @@ impl Snapshot {
         keys.sort_unstable();
         keys.dedup();
         for key in keys.into_iter().filter(|key| pref_allowed(key)) {
-            add(
+            add_pref(
                 &mut blocks,
                 &prefs,
-                pref_section(key),
+                key,
                 key,
                 Source::Pref(key.into()),
                 pref_shape(key),
@@ -946,10 +1019,10 @@ impl Snapshot {
                 continue;
             }
             for key in SCOPED {
-                add(
+                add_pref(
                     &mut blocks,
                     &prefs,
-                    pref_section(key),
+                    key,
                     &format!("{key}/{id}"),
                     Source::Scoped((*key).into(), Box::new(login.clone())),
                     pref_shape(key),
@@ -1143,9 +1216,7 @@ impl Snapshot {
             }
             let before = prefs.prefs.clone();
             for (name, block) in &self.blocks {
-                let Some(section) = name.split('/').next() else {
-                    continue;
-                };
+                let section = block_switch(name, &block.source);
                 let current = match &block.source {
                     Source::Pref(key) => prefs.prefs.get(key).cloned().unwrap_or_default(),
                     Source::Scoped(key, login) => scoped_read(&prefs.prefs, key, login),
@@ -1199,7 +1270,7 @@ impl Snapshot {
         }
         let mut provider = Vec::new();
         for (name, block) in &self.blocks {
-            if blocked(&prefs, name.split('/').next().unwrap_or("")) {
+            if blocked(&prefs, block_switch(name, &block.source)) {
                 continue;
             }
             let next = resolved(name, block, items);
@@ -1568,12 +1639,8 @@ fn resolved(name: &str, block: &Block, items: &Blocks<Record>) -> Value {
 fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_credentials() {
     for key in [
         "theme",
-        "doNotDisturb",
-        "calendarViewMode",
         "trustedSenders",
         "filesSettings",
-        "protocolOpenMode",
-        "desktop.closeToTray",
     ] {
         assert!(pref_allowed(key), "{key}");
     }
@@ -1583,6 +1650,14 @@ fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_crede
         "admin.key",
         "desktop.startAtLogin",
         "desktop.startMinimized",
+        // device state, as in Inbox sync, and every Desktop app setting
+        "doNotDisturb",
+        "calendarViewMode",
+        "protocolOpenMode",
+        "desktop.closeToTray",
+        "desktop.autoUpdate",
+        "desktop.notificationsEnabled",
+        "desktop.notificationPreview",
         "windowBounds",
         "windowState",
         "assistantWidth",
@@ -1605,7 +1680,7 @@ fn sync_allowlist_accepts_owner_preferences_and_excludes_machine_state_and_crede
     {
         assert_eq!(
             pref_allowed(key) || SCOPED.contains(&key),
-            !matches!(key, "settingsSyncDisabled" | "replyDockShare"),
+            !matches!(key, "settingsSyncDisabled" | "replyDockShare" | "doNotDisturb" | "calendarViewMode" | "protocolOpenMode"),
             "{key}"
         );
     }
@@ -2287,4 +2362,71 @@ mod saved_search_tests {
         let out = assemble(&Shape::Set, &items, &local);
         assert_eq!(out, json!([saved("a", "Renamed")]));
     }
+}
+
+#[test]
+fn each_device_only_switch_covers_the_pages_its_label_names() {
+    // the six Calendar-page settings that kept syncing under Preferences
+    for key in ["defaultEventLength", "showWeekNumbers", "showTimeInMonthView", "showBirthdayCalendar",
+        "enableCalendarTasks", "showTasksOnCalendar", "calendarLimitHours", "calendarWorkingDays"] {
+        assert_eq!(preference_section(key), Some("calendar"), "{key}");
+    }
+    // Message list, Reading, Composing and Folders & tags go with Mail
+    for key in ["disableThreading", "hoverActions", "hoverActionsMode", "markAsReadDelay", "filenameLowercase",
+        "plainTextMode", "defaultReplyMode", "spellCheck", "nestedTags", "hideUnsubscribedFolders", "trustedSenders"] {
+        assert_eq!(preference_section(key), Some("mail"), "{key}");
+    }
+    for key in ["theme", "fontSize", "plainTextFont", "emailNotificationsEnabled", "dateFormat", "enableUnifiedMailbox",
+        crate::shared_mail::ALL_VIEW] {
+        assert_eq!(preference_section(key), Some("preferences"), "{key}");
+    }
+    // All mail's folders stay with Mail, as before, so a device with Mail on keeps them here
+    assert_eq!(preference_section(crate::shared_mail::ALL_FOLDERS), Some("mail"));
+    // records keep the names earlier builds read
+    for (key, record) in [("showWeekNumbers", "preferences"), ("markAsReadDelay", "preferences"),
+        (crate::shared_mail::ALL_FOLDERS, "mail"), ("calendarLimitHours", "calendar")] {
+        assert_eq!(pref_section(key), record, "{key}");
+    }
+    let with = |section: &str| {
+        let prefs = Settings::with_prefs(Map::from_iter([(format!("deviceSync.only.{section}"), json!(true))]));
+        let mut blocks = BTreeMap::new();
+        for key in ["showWeekNumbers", "markAsReadDelay", "theme"] {
+            add_pref(&mut blocks, &prefs, key, key, Source::Pref(key.into()), Shape::Value, json!(1));
+        }
+        blocks.into_keys().collect::<Vec<_>>()
+    };
+    assert_eq!(with("calendar"), ["preferences/markAsReadDelay", "preferences/theme"]);
+    assert_eq!(with("mail"), ["preferences/showWeekNumbers", "preferences/theme"]);
+    assert_eq!(with("preferences"), ["preferences/markAsReadDelay", "preferences/showWeekNumbers"]);
+    assert_eq!(block_switch("preferences/showWeekNumbers", &Source::Pref("showWeekNumbers".into())), "calendar");
+    assert_eq!(block_switch("history/memory/x", &Source::Memory("x".into())), "history");
+}
+
+#[test]
+fn an_earlier_preferences_switch_keeps_its_pages_on_this_device_after_the_upgrade() {
+    let prefs = |pairs: &[(&str, bool)]| Map::from_iter(pairs.iter().map(|(k, v)| (k.to_string(), json!(v))));
+    let mut earlier = prefs(&[(ONLY_PREFERENCES, true)]);
+    assert!(upgrade_switches(&mut earlier));
+    assert_eq!(earlier, prefs(&[(ONLY_PREFERENCES, true), ("deviceSync.only.mail", true),
+        ("deviceSync.only.calendar", true), (SWITCHES_BY_PAGE, true)]));
+    let upgraded = Settings::with_prefs(earlier.clone());
+    for key in ["markAsReadDelay", "deleteAction", "retentionTrashDays", "permanentlyDeleteJunk", "sendDelaySeconds", "showWeekNumbers"] {
+        assert!(blocked(&upgraded, preference_section(key).unwrap()), "{key} stays on this device");
+    }
+    assert!(!upgrade_switches(&mut earlier), "once");
+    // a Preferences switch saved by this build is marked, so the next start leaves Mail and Calendar alone
+    let mut later = prefs(&[(ONLY_PREFERENCES, true)]);
+    mark_switches(&mut later);
+    assert!(!upgrade_switches(&mut later));
+    assert_eq!(later, prefs(&[(ONLY_PREFERENCES, true), (SWITCHES_BY_PAGE, true)]));
+    // without the Preferences switch nothing changes, and nothing is marked
+    let mut other = prefs(&[("deviceSync.only.mail", true), (ONLY_PREFERENCES, false)]);
+    mark_switches(&mut other);
+    assert!(!upgrade_switches(&mut other));
+    assert_eq!(other, prefs(&[("deviceSync.only.mail", true), (ONLY_PREFERENCES, false)]));
+    // a device with Mail on keeps All mail's folders here, as before
+    assert!(blocked(&Settings::with_prefs(other), preference_section(crate::shared_mail::ALL_FOLDERS).unwrap()));
+    // the marker never syncs, by either engine
+    assert!(!pref_allowed(SWITCHES_BY_PAGE) && preference_section(SWITCHES_BY_PAGE).is_none());
+    assert!(!crate::settings_sync::is_preference(SWITCHES_BY_PAGE));
 }
