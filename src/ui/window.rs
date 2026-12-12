@@ -5374,6 +5374,11 @@ impl App for Shell {
             self.after(cx);
             return;
         }
+        // The Calendar page handles presses itself, so the toast over it gets the pointer first.
+        if self.cal_on() && !self.cal_modal() && !popup_owns_pointer && self.toast_event(cx, &event) {
+            self.after(cx);
+            return;
+        }
         if self.menu.is_none() && !composer_modal && !self.signed_out() && self.calendar_event(cx, &event) {
             self.after(cx);
             return;
@@ -5742,6 +5747,10 @@ impl App for Shell {
             Some(Timer::Prefetch) => self.prefetch_hovered(),
             // the preview's wait or its grace ran out; a grace may hand over to another event's wait
             Some(Timer::CalImportResult) => self.cal_check_import_results(cx, true),
+            Some(Timer::TaskTicks) => {
+                self.cal_flush_task_ticks();
+                cx.request_redraw_all();
+            }
             Some(Timer::CalPeek) => {
                 let (changed, arm, redraw) = match self.cal.page.as_mut() {
                     Some(p) => {

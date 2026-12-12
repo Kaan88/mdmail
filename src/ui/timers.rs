@@ -68,6 +68,7 @@ pub enum Timer {
     /// The pointer rests on a calendar event: its preview shows (Event hover preview's delay,
     /// `calendar_page::Page::peek_fire`).
     CalPeek,
+    TaskTicks,
     CalImportResult,
     /// A page held out of view while it lays out another message has reached its limit
     /// (`window/reading.rs` `PAGE_HOLD_MAX`): the window is drawn again and the page shows.
@@ -90,8 +91,19 @@ fn sign_in_ignores_a_domain_prefix_typed_during_the_pause() {
     assert_eq!(timers.fired(timer.name(), edit + Duration::from_millis(800)), Some(timer));
 }
 
+#[test]
+fn task_ticks_wait_four_seconds_after_the_latest_tick() {
+    let mut timers = Timers::new();
+    let now = Instant::now();
+    let timer = Timer::TaskTicks;
+    timers.arm(timer, now);
+    timers.arm(timer, now + Duration::from_secs(3));
+    assert_eq!(timers.fired(timer.name(), now + Duration::from_secs(4)), None);
+    assert_eq!(timers.fired(timer.name(), now + Duration::from_secs(7)), Some(timer));
+}
+
 impl Timer {
-    pub const ALL: [Timer; 27] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 28] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -122,6 +134,7 @@ impl Timer {
             Timer::Prefetch => "mdmail.prefetch",
             Timer::Tip => "mdmail.tip",
             Timer::CalPeek => "mdmail.cal-peek",
+            Timer::TaskTicks => "mdmail.task-ticks",
             Timer::CalImportResult => "mdmail.cal-import-result",
             Timer::PageHold => "mdmail.page-hold",
         }
@@ -161,6 +174,7 @@ impl Timer {
             Timer::Tip => crate::ui::tips::DELAY,
             // the caller names the delay (the setting); this is its default
             Timer::CalPeek => Duration::from_millis(500),
+            Timer::TaskTicks => Duration::from_secs(4),
             Timer::CalImportResult => crate::ui::cal_dialogs::IMPORT_RESULT_GRACE,
             // the caller names the moment (the hold's start and `PAGE_HOLD_MAX`)
             Timer::PageHold => Duration::from_millis(2500),
@@ -172,6 +186,7 @@ impl Timer {
             Timer::Push => Policy::Coalesce,
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Updates => Policy::Repeat,
+            Timer::TaskTicks => Policy::Debounce,
             Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold => Policy::Once,
         }
     }
@@ -223,8 +238,8 @@ impl Timers {
     pub fn fired(&mut self, name: &str, now: Instant) -> Option<Timer> {
         let t = Timer::from_name(name)?;
         let at = *self.due.get(&t)?;
-        // An older host wake can already be queued when an address edit rearms this timer.
-        if t == Timer::SigninDiscovery && now < at {
+        // An older host wake can already be queued when these timers are rearmed.
+        if matches!(t, Timer::SigninDiscovery | Timer::TaskTicks) && now < at {
             self.changes.push(Change::Set(t, at));
             return None;
         }
