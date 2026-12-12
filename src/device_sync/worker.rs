@@ -1778,6 +1778,27 @@ mod real_sync_tests {
         assert!(world.document().items.contains_key(local::CONNECTION_ITEMS));
     }
 
+    #[test]
+    fn the_retired_clean_spam_switch_no_longer_syncs() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let mut a = Device::new(&[conn("ca", "A")]);
+        a.settings["showCleanSpam"] = json!(false);
+        a.sync(&world);
+        let items = world.document().items;
+        assert!(items.contains_key(local::CONNECTION_ITEMS), "the sync ran");
+        assert!(!items.keys().any(|k| k.contains("showCleanSpam")), "{:?}", items.keys().collect::<Vec<_>>());
+        // an older device's record is neither applied here nor removed for it
+        let key = "preferences/showCleanSpam";
+        let record = crate::device_sync::Record { stamp: crate::device_sync::Stamp(1, "old-device".into()), value: Some(json!(true)) };
+        let mut document = world.document();
+        document.items.entry(key.into()).or_default().insert(String::new(), record.clone());
+        world.set_document(&document);
+        a.sync(&world);
+        assert_eq!(a.settings["showCleanSpam"], json!(false), "not applied");
+        assert_eq!(world.document().items[key].get(""), Some(&record), "not tombstoned");
+    }
+
     /// Two installations that synced `ca` and `cb`, keys included.
     pub(super) fn pair(world: &World) -> (Device, Device) {
         let mut a = Device::new(&[conn("ca", "A"), conn("cb", "B")]);

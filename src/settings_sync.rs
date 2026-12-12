@@ -95,7 +95,8 @@ fn denied(key: &str) -> bool {
 }
 
 /// Kept as this device has them once it holds several logins (Bulwark CROSS_ACCOUNT_VIEW_KEYS).
-const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "unifiedCrossAccount"];
+/// mdmail's All mail switch sits with them.
+const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "unifiedCrossAccount", crate::shared_mail::ALL_VIEW];
 
 fn retired_pending(key: &str) -> bool { !denied(key) && crate::settings::retired_key(key) }
 
@@ -104,7 +105,7 @@ fn journal_key(key: &str) -> bool { is_synced(key) || retired_pending(key) }
 fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
 /// carries only it (Bulwark PER_ACCOUNT_MAP_KEYS).
-const PER_ACCOUNT: &[&str] = &["preferredIdentityIds", crate::identities::KEY_REPLY_ONLY];
+const PER_ACCOUNT: &[&str] = &["preferredIdentityIds", crate::identities::KEY_REPLY_ONLY, crate::shared_mail::ALL_FOLDERS];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static str]), Days, Retention, Delimiter, Obj, Arr }
@@ -113,7 +114,10 @@ enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static 
 const EXTRA: &[(&str, &str)] = &[
     ("theme", "oneof"), ("hoverActions", "hover"), ("hoverActionsMode", "oneof"), ("hoverActionsCorner", "oneof"),
     ("calendarWorkingDays", "days"), ("calendarDayStartHour", "oneof"),
+    // retired: nothing reads it, but older devices still send it
     ("showAccountDot", "bool"),
+    // the All mail switch, beside Unified mailbox, and its folders (no schema rows: the page builds them)
+    (crate::shared_mail::ALL_VIEW, "bool"), (crate::shared_mail::ALL_FOLDERS, "obj"),
     // no row; only its Mountain View value still means something (`settings::inbox_type`)
     (crate::settings::INTERFACE_LAYOUT, "text"),
     ("calendarNarrowWeekAllDays", "bool"), ("spellCheck", "bool"),
@@ -151,7 +155,12 @@ fn kinds() -> &'static HashMap<String, Kind> {
                     "text" | "info" => Kind::Text,
                     _ => continue,
                 };
-                let k = if key == "subAddressDelimiter" { Kind::Delimiter } else { k };
+                let k = match key {
+                    "subAddressDelimiter" => Kind::Delimiter,
+                    // mdmail's select stores dot / tint / none; Bulwark keeps a boolean (`mail::account_mark`)
+                    "tintListRowsByAccount" => Kind::OneOf(vec![json!("dot"), json!("tint"), json!("none"), json!(true), json!(false)]),
+                    _ => k,
+                };
                 m.entry(key.to_string()).or_insert(k);
             }
         }
@@ -218,7 +227,9 @@ pub fn validate(raw: &Map<String, Value>) -> Map<String, Value> {
             if v.is_null() || fits(kind, v) {
                 if let Some(list) = crate::other_addresses::checked_synced(v) { out.insert(k.clone(), list); }
             }
-        } else if v.is_null() || fits(kind, v) { out.insert(k.clone(), v.clone()); }
+        } else if v.is_null() || fits(kind, v) && (k != crate::shared_mail::ALL_FOLDERS || crate::shared_mail::valid_pref(v)) {
+            out.insert(k.clone(), v.clone());
+        }
     }
     out
 }
@@ -1071,6 +1082,13 @@ pub(crate) struct LocalPending {
     edited_at: i64,
 }
 
+#[cfg(test)]
+impl LocalPending {
+    pub(crate) fn new(owner: &str, key: &str, common: Value, value: Option<Value>) -> Self {
+        LocalPending { owner: owner.into(), key: key.into(), common, value, edited_at: 0 }
+    }
+}
+
 pub(crate) fn log_handoff_error(message: &str) {
     let path = crate::config_dir().join("device-sync-migration.log");
     let line = format!("{} {message}\n", chrono::Utc::now().to_rfc3339());
@@ -1528,6 +1546,27 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn obj(v: Value) -> Map<String, Value> { v.as_object().cloned().unwrap() }
+
+    #[test]
+    fn tell_accounts_apart_and_all_mail_sync_with_their_neighbours() {
+        // the select stores dot / tint / none, Bulwark a boolean: those pass, nothing else does
+        for mark in [json!("dot"), json!("tint"), json!("none"), json!(true), json!(false)] {
+            let v = obj(json!({"tintListRowsByAccount": mark}));
+            assert_eq!(validate(&v), v, "{mark}");
+        }
+        for bad in [json!("garbage"), json!(1)] {
+            assert!(validate(&obj(json!({"tintListRowsByAccount": bad}))).is_empty(), "{bad}");
+        }
+        // the retired dot switch is still accepted from older devices
+        assert_eq!(validate(&obj(json!({"showAccountDot": false}))).len(), 1);
+        // All mail's switch syncs like Unified mailbox, and stays per device with several logins
+        let all = crate::shared_mail::ALL_VIEW;
+        assert_eq!(validate(&obj(json!({ (all): true }))).len(), 1);
+        for key in ["enableUnifiedMailbox", all] {
+            assert!(inbox_syncs(key, false), "{key}");
+            assert!(!inbox_syncs(key, true), "{key}");
+        }
+    }
     fn blob(settings: Value, updated: &str) -> Remote {
         Remote::Blob { manifest: Manifest { updated: updated.into(), updated_ms: ms_of(updated).unwrap(), gen: "ab".into() }, settings: validate(&obj(settings)), opaque: Map::new() }
     }
@@ -1834,7 +1873,8 @@ mod tests {
         for off in [false, true] {
             let mut prefs = obj(json!({DISABLED_KEY:off,"theme":"dark","emailKeywords":[{"id":"secret-tag"}],
                 "sharedCalendarColors":{"a|b|c":"#fff"},"birthdayCalendarColor":"#fff","folderIcons":{"one":"box"},
-                "folderCountModes":{"one":"all"},"preferredIdentityIds":{"a":"from"},"notificationMutes":{"mailboxes":{}}}));
+                "folderCountModes":{"one":"all"},"preferredIdentityIds":{"a":"from"},"allMailFolderIds":{"a":["inbox"]},
+                "notificationMutes":{"mailboxes":{}}}));
             assert!(reset_last_login(&mut prefs));
             assert_eq!(prefs.contains_key("theme"), off);
             assert_eq!(prefs.keys().filter(|k| k.as_str() != "theme").map(String::as_str).collect::<std::collections::HashSet<_>>(),
@@ -2291,6 +2331,74 @@ mod tests {
         assert!(p.changed);
         assert_eq!((p.blob["theme"].as_str(), p.blob["density"].as_str()), (Some("dark"), Some("compact")));
         assert_eq!(p.updated, "2026-11-23T00:00:01.000Z");
+    }
+
+    #[test]
+    fn all_mail_folders_travel_for_this_account_only() {
+        let key = crate::shared_mail::ALL_FOLDERS;
+        // push: only this login's entry, under Bulwark's account id
+        let prefs = obj(json!({ (key): {"A": ["inbox", "work"], "B": ["other"]} }));
+        let b = blob_for(&prefs, "a@x", "A");
+        assert_eq!(b[key], json!({"a@x": ["inbox", "work"]}));
+        // pull: back under this login's own key, the other logins' entries kept
+        let mut st = state(Some("A"), None);
+        let mut pulled = obj(json!({ (key): {"A": ["old"], "B": ["other"]} }));
+        st.settle(&mut pulled, "A", "a@x", Ok(blob(json!({ (key): b[key].clone() }), "2026-11-25T00:00:00.000Z")), false);
+        assert_eq!(pulled[key], json!({"A": ["inbox", "work"], "B": ["other"]}));
+        // a list of folder ids per account, nothing else
+        assert!(validate(&obj(json!({ (key): {"a@x": "inbox"} }))).is_empty());
+        assert!(validate(&obj(json!({ (key): ["inbox"] }))).is_empty());
+        assert!(inbox_syncs(key, true), "its folders stay per login, so they sync with several logins too");
+    }
+
+    #[test]
+    fn all_mail_folders_of_one_device_are_not_wiped_by_a_device_that_never_chose() {
+        // A device without an entry for this account sends no All mail folders at all, so a
+        // device that never chose can't wipe another's choice. The cost, as with the other
+        // per-account lists: "Use defaults" doesn't travel, and the next push from a device
+        // that still has a selection brings it back (pinned at the end).
+        let key = crate::shared_mail::ALL_FOLDERS;
+        let t1 = "2026-11-25T00:00:00.000Z";
+        let start = blob(json!({"theme": "light"}), t1);
+        let (mut a, mut b) = (state(Some("OA"), None), state(Some("OB"), None));
+        let mut prefs_a = obj(json!({ (key): {"OA": ["inbox", "work"]} }));
+        let mut prefs_b = obj(json!({"theme": "light"}));
+        a.settle(&mut prefs_a, "OA", "a@x", Ok(start.clone()), false);
+        b.settle(&mut prefs_b, "OB", "a@x", Ok(start.clone()), false);
+        prefs_b.insert("theme".into(), json!("dark"));
+        assert!(b.saved(&prefs_b, ms_of(t1).unwrap() + 1_000).dirty);
+        let q = b.prepare(&mut prefs_b, "OB", "a@x", &start, ms_of(t1).unwrap() + 1_000, false).unwrap();
+        assert!(!q.blob.contains_key(key));
+        b.pushed("OB", "a@x", &q);
+        a.settle(&mut prefs_a, "OA", "a@x", Ok(blob(Value::Object(q.blob.clone()), &q.updated)), false);
+        assert_eq!(prefs_a[key], json!({"OA": ["inbox", "work"]}));
+        assert_eq!(prefs_a["theme"], "dark");
+        // B takes A's choice once A pushes, then resets: the reset stays on B until A's next push
+        let r = blob(Value::Object(q.blob.clone()), &q.updated);
+        prefs_a.insert("theme".into(), json!("light"));
+        let t2 = ms_of(&q.updated).unwrap() + 1_000;
+        assert!(a.saved(&prefs_a, t2).dirty);
+        let pa = a.prepare(&mut prefs_a, "OA", "a@x", &r, t2, false).unwrap();
+        a.pushed("OA", "a@x", &pa);
+        let ra = blob(Value::Object(pa.blob.clone()), &pa.updated);
+        b.settle(&mut prefs_b, "OB", "a@x", Ok(ra.clone()), false);
+        assert_eq!(prefs_b[key], json!({"OB": ["inbox", "work"]}));
+        prefs_b.insert(key.into(), json!({}));
+        let t3 = ms_of(&pa.updated).unwrap() + 1_000;
+        assert!(b.saved(&prefs_b, t3).dirty);
+        let pb = b.prepare(&mut prefs_b, "OB", "a@x", &ra, t3, false).unwrap();
+        assert!(!pb.blob.contains_key(key));
+        b.pushed("OB", "a@x", &pb);
+        let rb = blob(Value::Object(pb.blob.clone()), &pb.updated);
+        a.settle(&mut prefs_a, "OA", "a@x", Ok(rb.clone()), false);
+        assert_eq!(prefs_a[key], json!({"OA": ["inbox", "work"]}), "A keeps its choice");
+        prefs_a.insert("theme".into(), json!("dark"));
+        let t4 = ms_of(&pb.updated).unwrap() + 1_000;
+        assert!(a.saved(&prefs_a, t4).dirty);
+        let pa2 = a.prepare(&mut prefs_a, "OA", "a@x", &rb, t4, false).unwrap();
+        a.pushed("OA", "a@x", &pa2);
+        b.settle(&mut prefs_b, "OB", "a@x", Ok(blob(Value::Object(pa2.blob.clone()), &pa2.updated)), false);
+        assert_eq!(prefs_b[key], json!({"OB": ["inbox", "work"]}), "A's push brings the choice back to B");
     }
 
     #[test]

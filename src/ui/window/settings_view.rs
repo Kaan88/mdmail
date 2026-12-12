@@ -19,10 +19,9 @@ fn escape_clears_status(name: &KeyName, status: &str, popup_open: bool) -> bool 
 }
 
 /// The settings that change how a message list row reads: a change builds the rows again.
-const LIST_KEYS: [&str; 12] = [
+const LIST_KEYS: [&str; 11] = [
     "groupListByDate", "showPreview", "dateFormat", "dateLocale", "timeFormat", "showTagChips", "showAttachmentChips",
     "showVerificationCodes", "tintListRowsByTag", "tintListRowsByAccount", "hideInlineImageAttachments",
-    "showAccountDot",
 ];
 
 fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate::ui_types::SettingRow> {

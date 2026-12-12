@@ -992,20 +992,6 @@ impl Snapshot {
                 );
             }
         }
-        if !blocked(&prefs, "preferences") {
-            let desktop = config::sync_desktop()?;
-            for key in config::SYNC_DESKTOP {
-                add(
-                    &mut blocks,
-                    &prefs,
-                    "preferences",
-                    key,
-                    Source::Assistant((*key).into()),
-                    Shape::Value,
-                    desktop[*key].clone(),
-                );
-            }
-        }
         let mut seen = std::collections::BTreeSet::new();
         let memory_path = crate::account_data_dir().join("ai-memory.json");
         let memories = if blocked(&prefs, "history") {
@@ -1156,8 +1142,13 @@ impl Snapshot {
                         else {
                             continue;
                         };
-                        if key == "preferredIdentityIds"
-                            || folders::APPEARANCE_KEYS.contains(&key.as_str())
+                        // Inbox sync's journal keeps these as this account's entry alone
+                        if matches!(
+                            key.as_str(),
+                            crate::identities::KEY_PREFERRED
+                                | crate::identities::KEY_REPLY_ONLY
+                                | crate::shared_mail::ALL_FOLDERS
+                        ) || folders::APPEARANCE_KEYS.contains(&key.as_str())
                         {
                             if !login.accounts.iter().any(|id| id == account) {
                                 continue;
@@ -1361,20 +1352,12 @@ impl Snapshot {
             applied.insert(name.clone(), hashes(&block.shape, &next));
         }
         for (field, value) in config::apply_sync_settings(&provider)? {
-            let desktop = config::SYNC_DESKTOP.contains(&field.as_str());
             if provider
                 .iter()
                 .any(|(key, before, _)| *key == field && *before != value)
             {
-                changed.push(
-                    match field.as_str() {
-                        "showCleanSpam" => "spam.showClean",
-                        _ => "deviceSync.assistant",
-                    }
-                    .into(),
-                );
+                changed.push("deviceSync.assistant".into());
             }
-            let section = if desktop { "preferences" } else { "assistant" };
             if field == "connections" {
                 // `value` is the list as applied, by id (see `config::connections_by_id`). The
                 // whole-list baseline is kept too, for an older build of this profile (and the
@@ -1390,7 +1373,7 @@ impl Snapshot {
                 applied.insert(CONNECTION_ITEMS.into(), hashes(&Shape::Set, &value));
                 continue;
             }
-            applied.insert(format!("{section}/{field}"), hashes(&Shape::Value, &value));
+            applied.insert(format!("assistant/{field}"), hashes(&Shape::Value, &value));
         }
         Ok((applied, changed))
     }
@@ -1404,7 +1387,12 @@ impl Snapshot {
         let mut imported = Blocks::new();
         for (key, mut value) in settings {
             if SCOPED.contains(&key.as_str()) {
-                if key == "preferredIdentityIds" {
+                if matches!(
+                    key.as_str(),
+                    crate::identities::KEY_PREFERRED
+                        | crate::identities::KEY_REPLY_ONLY
+                        | crate::shared_mail::ALL_FOLDERS
+                ) {
                     let legacy_key = crate::identities::account_key(&client.username, &client.base);
                     value = value
                         .get(legacy_key)
@@ -2365,6 +2353,14 @@ mod saved_search_tests {
 }
 
 #[test]
+fn all_mail_travels_with_the_other_multiple_accounts_settings() {
+    for key in ["enableUnifiedMailbox", "unifiedCrossAccount", crate::shared_mail::ALL_VIEW] {
+        assert_eq!(preference_section(key), Some("preferences"), "{key}");
+    }
+    assert!(SCOPED.contains(&crate::shared_mail::ALL_FOLDERS), "its folders stay per login");
+}
+
+#[test]
 fn each_device_only_switch_covers_the_pages_its_label_names() {
     // the six Calendar-page settings that kept syncing under Preferences
     for key in ["defaultEventLength", "showWeekNumbers", "showTimeInMonthView", "showBirthdayCalendar",
@@ -2429,4 +2425,87 @@ fn an_earlier_preferences_switch_keeps_its_pages_on_this_device_after_the_upgrad
     // the marker never syncs, by either engine
     assert!(!pref_allowed(SWITCHES_BY_PAGE) && preference_section(SWITCHES_BY_PAGE).is_none());
     assert!(!crate::settings_sync::is_preference(SWITCHES_BY_PAGE));
+}
+
+#[cfg(test)]
+mod legacy_identity_keys {
+    use super::*;
+    use crate::identities::{account_key, KEY_PREFERRED, KEY_REPLY_ONLY};
+    use crate::settings_sync::LocalPending;
+    use crate::shared_mail::ALL_FOLDERS;
+
+    fn client() -> crate::jmap::Client {
+        let base = "https://mail.example.test";
+        let mut client = crate::jmap::Client::fake(base, "b", &[], |_| Ok(Vec::new()));
+        client.bind_login(client.login_descriptor(base, "").new(), false);
+        client
+    }
+
+    #[test]
+    fn the_inbox_copy_keeps_reply_only_addresses_as_it_keeps_the_default_sender() {
+        let client = client();
+        let id = stream(client.sync_login().unwrap());
+        let block = |key: &str| {
+            assert_eq!(pref_section(key), "mail");
+            (
+                format!("mail/{key}/{id}"),
+                Block { source: Source::Pref(key.into()), shape: pref_shape(key), value: json!({}) },
+            )
+        };
+        let snapshot = Snapshot {
+            blocks: BTreeMap::from([block(KEY_PREFERRED), block(KEY_REPLY_ONLY), block(ALL_FOLDERS)]),
+            values: Default::default(),
+        };
+        // Inbox sync keeps these maps under Bulwark's account id (`user@host`).
+        let legacy = account_key(&client.username, &client.base);
+        let settings = Map::from_iter([
+            (KEY_PREFERRED.to_string(), json!({ (legacy.clone()): "id1" })),
+            (KEY_REPLY_ONLY.to_string(), json!({ (legacy.clone()): ["team"] })),
+            (ALL_FOLDERS.to_string(), json!({ (legacy): ["inbox", "work"] })),
+        ]);
+        let imported = snapshot.migration(&client, settings);
+        for (key, want) in [
+            (KEY_PREFERRED, json!("id1")),
+            (KEY_REPLY_ONLY, json!(["team"])),
+            (ALL_FOLDERS, json!(["inbox", "work"])),
+        ] {
+            let items = &imported[&format!("mail/{key}/{id}")];
+            assert_eq!(items.len(), 1, "{key}: {items:?}");
+            assert_eq!(items["b"].value.as_ref(), Some(&want), "{key} moves to this account");
+        }
+    }
+
+    #[test]
+    fn a_pending_inbox_edit_of_an_account_list_reaches_the_files_copy() {
+        let client = client();
+        let login = client.sync_login().unwrap().clone();
+        let id = stream(&login);
+        let block = |key: &str| {
+            (
+                format!("mail/{key}/{id}"),
+                Block {
+                    source: Source::Scoped(key.into(), Box::new(login.clone())),
+                    shape: pref_shape(key),
+                    value: json!({}),
+                },
+            )
+        };
+        let snapshot = Snapshot {
+            blocks: BTreeMap::from([block(KEY_PREFERRED), block(KEY_REPLY_ONLY), block(ALL_FOLDERS)]),
+            values: Default::default(),
+        };
+        // Inbox sync's journal holds this account's entry alone, not the whole map.
+        let owner = client.account_scope();
+        let pending = [
+            LocalPending::new(&owner, KEY_PREFERRED, Value::Null, Some(json!("id1"))),
+            LocalPending::new(&owner, KEY_REPLY_ONLY, Value::Null, Some(json!(["team"]))),
+            LocalPending::new(&owner, ALL_FOLDERS, Value::Null, Some(json!(["inbox"]))),
+        ];
+        let mut items = Blocks::new();
+        snapshot.merge_pending_inbox(&pending, &mut items, &crate::device_sync::Stamp::default());
+        for (key, want) in [(KEY_PREFERRED, json!("id1")), (KEY_REPLY_ONLY, json!(["team"])), (ALL_FOLDERS, json!(["inbox"]))] {
+            let records = items.get(&format!("mail/{key}/{id}")).unwrap_or_else(|| panic!("{key}: {items:?}"));
+            assert_eq!(records["b"].value.as_ref(), Some(&want), "{key}");
+        }
+    }
 }

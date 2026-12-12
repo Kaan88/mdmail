@@ -203,7 +203,7 @@ mod tests {
         std::fs::create_dir_all(root.join("mail-operations")).unwrap();
         std::fs::write(root.join("mail-operations/bad.json"), [0xff, 0, 13, 10]).unwrap();
         std::fs::write(root.join("calendar.json"), b"{not parsed").unwrap();
-        std::fs::write(root.join("prefs.json"), br#"{"theme":"dark","preferredIdentityIds":{"old":"alice"}}"#).unwrap();
+        std::fs::write(root.join("prefs.json"), br#"{"theme":"dark","preferredIdentityIds":{"old":"alice"},"replyOnlyIdentities":{"old":["bob"]},"allMailFolderIds":{"old":["inbox"]}}"#).unwrap();
         prepare(root).unwrap();
         let receipt: Receipt = load(&root.join(RECEIPT)).unwrap().unwrap();
         let dest = root.join(receipt.backup.unwrap());
@@ -212,7 +212,7 @@ mod tests {
         assert!(!root.join("calendar.json").exists());
         let prefs: serde_json::Value = load(&prefs_path(root)).unwrap().unwrap();
         assert_eq!(prefs["theme"], "dark");
-        assert!(prefs["preferredIdentityIds"].is_null());
+        for key in ["preferredIdentityIds", "replyOnlyIdentities", "allMailFolderIds"] { assert!(prefs[key].is_null(), "{key}"); }
         let prompt = take_notice(root).unwrap();
         assert!(prompt.contains(&dest.display().to_string()));
         prepare(root).unwrap();
