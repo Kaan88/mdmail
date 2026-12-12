@@ -19,6 +19,50 @@ use crate::ui::press::Pressed;
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
 
+pub(super) fn fill_security(head: &mut rp::Head, m: &Value, client: Option<&jmap::Client>, demo: bool) {
+    let (auth, headers) = if let Some(c) = client {
+        (crate::reader::trust_of(m, c), crate::reader::spam_headers_of(m, c))
+    } else if demo {
+        let origin = crate::auth::Origin::of(m, crate::ui::demo_senders::SERVER, &[]);
+        let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        (crate::auth::assess(headers, &origin), crate::auth::server_block(headers, &origin))
+    } else {
+        return;
+    };
+    head.spam = crate::spam::analyze(headers);
+    // The named JMAP property has no position. When a message has duplicates, read the
+    // trusted occurrence from the ordered list instead of using the server's unindexed value.
+    let ai_count = m["headers"].as_array().into_iter().flatten().filter(|h| {
+        h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("X-Spam-AI"))
+    }).take(2).count();
+    let ai_text = if ai_count == 1 { m[jmap::SPAM_AI_TEXT].as_str() } else { None };
+    let ai = crate::spam::ai_review(headers, ai_text);
+    head.details.set_security(crate::auth::detail_rows(&auth), head.spam.as_ref(), ai);
+}
+
+#[test]
+fn the_demo_banner_and_details_use_the_same_trusted_headers() {
+    let mut shell = Shell::new(true);
+    let mut msg = json!({"id": "sample", "header:X-Spam-AI:asText": "spam; tier=1", "headers": [
+        {"name": "X-Spam-Status", "value": "No"},
+        {"name": "X-Spam-AI", "value": "transactional; tier=1"},
+        {"name": "From", "value": "from@example.test"},
+        {"name": "X-Spam-Status", "value": "Yes, score=9 required=5"},
+        {"name": "X-Spam-AI", "value": "spam; tier=1"}
+    ]});
+    for verdict in ["No", "Yes"] {
+        msg["headers"][0]["value"] = json!(verdict);
+        let mut head = rp::head_of(&msg, &[]);
+        fill_security(&mut head, &msg, None, true);
+        let analysis = &head.details.sections.iter().find(|(name, _)| *name == "Spam analysis").unwrap().1;
+        assert!(analysis.iter().any(|(key, value)| key == "AI review" && value == "TRANSACTIONAL"));
+        shell.reader.head = Some(head);
+        shell.rx.msg = Some(Arc::new(msg.clone()));
+        shell.refresh_banners();
+        assert_eq!(shell.reader.banners.iter().any(|b| b.key == "spam"), verdict == "Yes");
+    }
+}
+
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
@@ -873,14 +917,7 @@ impl Shell {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
             head.avatar_sender.id = id.to_owned();
-            // the details' Authentication rows need the server's verdict on its own results
-            if let Some(c) = client.as_deref() {
-                head.details.set_auth(crate::auth::detail_rows(&crate::reader::trust_of(&m, c)));
-                // the spam chip and analysis read only the headers the server itself wrote
-                let own = crate::reader::spam_headers_of(&m, c);
-                head.score_chip = crate::spam::chip(&own);
-                head.details.set_spam(crate::ui::reader_pane::spam_rows(&own));
-            }
+            fill_security(head, &m, client.as_deref(), self.demo);
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
@@ -963,21 +1000,20 @@ impl Shell {
     /// (phishing, long message, invitation, read receipt, mailing list).
     pub(crate) fn refresh_banners(&mut self) {
         let mut v: Vec<BannerView> = Vec::new();
-        self.reader.show_clean_spam = crate::ai::Config::load_local().show_clean_spam;
         if let Some(m) = self.rx.msg.clone() {
-            let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(sp) = crate::spam::visible(headers, false).filter(|_| !self.rx.closed.contains("spam")) {
+            let verdict = self.reader.head.as_ref().and_then(|h| h.spam.as_ref()).map(|s| s.verdict);
+            if let Some(verdict) = verdict.filter(|v| *v != "clean" && !self.rx.closed.contains("spam")) {
                 let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
                 let junk = self.acting_role(&id) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
-                let (severity, title) = if sp.verdict == "spam" {
+                let (severity, title) = if verdict == "spam" {
                     (Severity::Error, "Spam verdict: this message is likely spam")
                 } else { (Severity::Warning, "Spam verdict: this message looks suspicious") };
                 v.push(BannerView {
                     key: "spam".into(),
                     severity,
                     title: title.into(),
-                    message: sp.detail,
+                    message: String::new(),
                     actions: vec![(a.into(), l.into(), true)],
                     closable: true,
                 });

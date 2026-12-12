@@ -3480,6 +3480,7 @@ impl Shell {
         if !self.reader_shown() { return; }
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
+            if matches!(name, KeyName::Char('a' | 'A')) { cx.request_redraw_all(); }
             return;
         }
         if self.focus.focused() == Some(Fid::Reader) && self.reader.refine_selection(name, mods) { return cx.request_redraw_all(); }

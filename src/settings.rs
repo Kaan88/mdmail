@@ -805,7 +805,7 @@ const MESSAGE_LIST: [Group; 4] = [
 ];
 const READING: [Group; 4] = [
     ("Opening messages", "", &["markAsReadDelay", "markReadOnReply", "returnToListAfterAction"]),
-    ("Message display", "", &["messageSpacing", "emailAlwaysLightMode", "spam.showClean"]),
+    ("Message display", "", &["messageSpacing", "emailAlwaysLightMode"]),
     ("Attachments", "", &["mailAttachmentAction", "attachmentImagePreviewsEnabled", "hideInlineImageAttachments"]),
     ("Downloads", "How a message's file is named when you save or export it, and what happens to the message after an export.", &["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"]),
 ];
@@ -1444,18 +1444,18 @@ impl Settings {
 
     /// The rows of one source: a tab of the schema with what mdmail adds to it, or a page mdmail
     /// builds itself (account, ai, backup, desktop, mailapp).
-    pub(crate) fn source_rows(&self, tab: &str, cfg: &Config, acc: &Account) -> Vec<SettingRow> {
-        self.source_rows_for(tab, cfg, acc, false)
+    pub(crate) fn source_rows(&self, tab: &str, _cfg: &Config, acc: &Account) -> Vec<SettingRow> {
+        self.source_rows_for(tab, acc, false)
     }
 
     /// Build the fixed row descriptions without consulting the account, OS or credential store.
     pub(crate) fn index_rows(&self, def: &PageDef) -> Vec<SettingRow> {
         def.parts.iter().flat_map(|part| {
-            part.pick(self.source_rows_for(part.tab, &Config::default(), &Account::default(), true))
+            part.pick(self.source_rows_for(part.tab, &Account::default(), true))
         }).collect()
     }
 
-    fn source_rows_for(&self, tab: &str, cfg: &Config, acc: &Account, indexing: bool) -> Vec<SettingRow> {
+    fn source_rows_for(&self, tab: &str, acc: &Account, indexing: bool) -> Vec<SettingRow> {
         let mut out = vec![];
         match tab {
             "account" => {
@@ -1671,10 +1671,6 @@ impl Settings {
                         r.label = "Dates & times".into();
                         r.desc = "mdmail is in English; the time zone follows your device.".into();
                     }
-                }
-                if tab == "reading" {
-                    // Spam score sits under Message display (settings-plan.md §3); the row is mdmail's
-                    out.push(toggle("spam.showClean", "Show spam score on clean mail too", "Shows the spam analysis of a message from its spam headers. This also shows a small score badge on clean mail; spam and suspicious warnings always appear.", cfg.show_clean_spam));
                 }
                 out = self.arrange(tab, out);
             }

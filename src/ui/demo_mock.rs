@@ -141,8 +141,9 @@ pub fn message(k: usize, mailbox: &str, now: i64) -> Value {
     if k == 3 {
         m["headers"] = json!([
             {"name": "Received", "value": "from mx.brand.example.test by mail.example.com with ESMTPS"},
-            {"name": "Authentication-Results", "value": "mail.example.com; dmarc=pass header.from=brand.example.test"},
-            {"name": "X-Spam-Status", "value": "No, score=-0.3 required=5.0"},
+            {"name": "Authentication-Results", "value": "mail.example.com; spf=pass smtp.mailfrom=brand.example.test; dkim=pass header.d=brand.example.test; dmarc=pass header.from=brand.example.test policy.dmarc=reject; iprev=pass policy.iprev=192.0.2.1"},
+            {"name": "X-Spam-Status", "value": "No, score=1.3 required=5.0"},
+            {"name": "X-Spam-AI", "value": "transactional; p=0.90; confidence=0.88; model=demo; tier=1"},
         ]);
         crate::auth::prepare_sender_row(&mut m, super::demo_senders::SERVER, &[], true);
     }
