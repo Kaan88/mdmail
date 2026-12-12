@@ -24,7 +24,6 @@ pub(crate) const SECTIONS: &[(&str, &str)] = &[
     ("history", "Assistant memory and recent chats"),
     ("search", "Search history"),
     ("compose", "Compose style"),
-    ("mcp", "MCP server list"),
     ("keys", "AI API keys"),
 ];
 
@@ -394,7 +393,6 @@ enum Source {
     File(PathBuf),
     Compose(PathBuf),
     Memory(String),
-    Mcp(PathBuf),
 }
 
 fn stream(id: &LoginId) -> String {
@@ -662,81 +660,6 @@ pub(super) fn cap_chat(items: &mut Blocks<Record>) -> usize {
         }
     }
     dropped
-}
-
-fn public_mcp_url(value: &Value) -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(value.as_str()?).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none())
-    .then_some(url)
-}
-
-fn mcp_list(value: &Value) -> Value {
-    Value::Object(
-        value["mcpServers"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(id, entry)| {
-                let entry = entry.as_object()?;
-                let mut public = Map::new();
-                for key in ["type", "enabled", "description"] {
-                    if let Some(value) = entry
-                        .get(key)
-                        .filter(|value| value.is_boolean() || value.is_string())
-                    {
-                        public.insert(key.into(), value.clone());
-                    }
-                }
-                if let Some(url) = entry.get("url").and_then(public_mcp_url) {
-                    public.insert("url".into(), json!(url.as_str()));
-                }
-                Some((id.clone(), Value::Object(public)))
-            })
-            .collect(),
-    )
-}
-
-fn merge_mcp(local: &Value, updated: &Value) -> Value {
-    let public = mcp_list(&json!({"mcpServers": updated}));
-    let mut file = local.as_object().cloned().unwrap_or_default();
-    let mut servers = Map::new();
-    for (id, entry) in public.as_object().into_iter().flatten() {
-        let original = &local["mcpServers"][id];
-        let mut old = original.as_object().cloned().unwrap_or_default();
-        for key in ["type", "enabled", "description"] {
-            old.remove(key);
-        }
-        let old_url = public_mcp_url(&original["url"]);
-        let new_url = public_mcp_url(&entry["url"]);
-        let local_only_url =
-            original["url"].as_str().is_some_and(|url| !url.is_empty()) && old_url.is_none();
-        if !local_only_url {
-            old.remove("url");
-            if let Some(url) = &new_url {
-                old.insert("url".into(), json!(url.as_str()));
-            }
-            if old_url.as_ref().map(reqwest::Url::origin)
-                != new_url.as_ref().map(reqwest::Url::origin)
-            {
-                old.remove("headers");
-            }
-        }
-        old.extend(
-            entry
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| key.as_str() != "url")
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
-        servers.insert(id.clone(), Value::Object(old));
-    }
-    file.insert("mcpServers".into(), Value::Object(servers));
-    Value::Object(file)
 }
 
 pub(super) fn logins(client: &Client) -> Vec<LoginId> {
@@ -1071,19 +994,6 @@ impl Snapshot {
                 value,
             );
         }
-        if !blocked(&prefs, "mcp") {
-            let path = crate::config_dir().join("mcp.json");
-            let value = mcp_list(&read_file(&path)?);
-            add(
-                &mut blocks,
-                &prefs,
-                "mcp",
-                "mcp.json",
-                Source::Mcp(path),
-                Shape::Map,
-                value,
-            );
-        }
         let values = blocks
             .iter()
             .map(|(name, block)| (name.clone(), split(&block.shape, &block.value)))
@@ -1329,23 +1239,6 @@ impl Snapshot {
                             name.split('/').next().unwrap_or("")
                         ));
                     }
-                }
-                Source::Mcp(path) => {
-                    let current = read_file(path)?;
-                    if mcp_list(&current) != block.value {
-                        continue;
-                    }
-                    if next == block.value {
-                        applied.insert(name.clone(), hashes(&block.shape, &next));
-                        continue;
-                    }
-                    let mcp = merge_mcp(&current, &next);
-                    if mcp != current {
-                        let object = mcp.as_object().expect("MCP registry object");
-                        settings::write_file(path, object).map_err(|e| e.to_string())?;
-                    }
-                    applied.insert(name.clone(), hashes(&block.shape, &mcp_list(&mcp)));
-                    continue;
                 }
                 _ => continue,
             }
@@ -1608,9 +1501,6 @@ fn resolved(name: &str, block: &Block, items: &Blocks<Record>) -> Value {
             list.extend(kept);
         }
     }
-    if matches!(block.source, Source::Mcp(_)) {
-        return mcp_list(&json!({"mcpServers": candidate}));
-    }
     if let Source::Pref(key) = &block.source {
         if !candidate.is_null() && crate::settings_sync::is_synced(key) {
             let checked =
@@ -1825,47 +1715,6 @@ fn an_older_cloud_document_cannot_restore_reply_pane_geometry() {
 }
 
 #[test]
-fn mcp_keeps_private_urls_and_only_keeps_headers_at_the_same_origin() {
-    let headers = json!({"Authorization": "fixture key"});
-    for private in [
-        "https://name:pass@mcp.example.test/api",
-        "https://mcp.example.test/api?token=secret",
-        "https://mcp.example.test/api#token",
-    ] {
-        let local = json!({"mcpServers":{"example":{"url":private,"headers":headers}}});
-        let incoming = json!({"example":{"url":"https://other.example.test/api","enabled":true,"headers":{"Authorization":"remote secret"}}});
-        let merged = merge_mcp(&local, &incoming);
-        assert_eq!(
-            merged["mcpServers"]["example"],
-            json!({"url":private,"headers":headers,"enabled":true})
-        );
-        assert!(!mcp_list(&merged)["example"]
-            .as_object()
-            .unwrap()
-            .contains_key("url"));
-    }
-    let local = json!({"mcpServers":{"example":{"url":"https://mcp.example.test/api","headers":headers,"env":{"LOCAL":"setting"}}}});
-    for url in [
-        "https://other.example.test/api",
-        "http://mcp.example.test/api",
-        "https://mcp.example.test:8443/api",
-    ] {
-        let merged = merge_mcp(&local, &json!({"example":{"url":url}}));
-        assert_eq!(
-            merged["mcpServers"]["example"],
-            json!({"url":url,"env":{"LOCAL":"setting"}})
-        );
-    }
-    let merged = merge_mcp(
-        &local,
-        &json!({"example":{"url":"https://mcp.example.test:443/new"}}),
-    );
-    assert_eq!(merged["mcpServers"]["example"]["headers"], headers);
-    let removed = merge_mcp(&local, &json!({"example":{"enabled":false}}));
-    assert!(removed["mcpServers"]["example"].get("headers").is_none());
-}
-
-#[test]
 fn mail_preferences_survive_different_local_login_ids() {
     let login = |id| {
         LoginId::from_entry(
@@ -1927,19 +1776,6 @@ x": ["keep"]}))]);
     assert_eq!(crate::identities::reply_only_ids(remote.get(key), &scope_b), ["team"]);
     assert_eq!(remote[key]["account:other
 x"], json!(["keep"]), "another login's entry stays");
-}
-
-#[test]
-fn mcp_registry_projection_leaves_credentials_and_local_process_arguments_out() {
-    let config = json!({"mcpServers": {
-        "local": {"type": "stdio", "command": "C:/Programs/local.exe", "args": ["token"], "env": {"PASSWORD": "token"}},
-        "remote": {"type": "http", "url": "https://mcp.example.test/api", "headers": {"Authorization": "token"}},
-        "private": {"url": "https://name:password@mcp.example.test/api?secret=1"}
-    }});
-    assert_eq!(
-        mcp_list(&config),
-        json!({"local":{"type":"stdio"},"remote":{"type":"http","url":"https://mcp.example.test/api"},"private":{}})
-    );
 }
 
 #[cfg(test)]

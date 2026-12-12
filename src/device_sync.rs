@@ -67,11 +67,14 @@ impl Document {
         if bytes.len() > MAX_BYTES {
             return Err("The device sync file exceeds 4 MiB.".into());
         }
-        let document: Self =
+        let mut document: Self =
             serde_json::from_slice(bytes).map_err(|_| "The device sync file could not be read.")?;
         if document.format != FORMAT {
             return Err("This device sync format needs a different version of mdmail.".into());
         }
+        // Filter the retired section before comparing remote and merged content, so an
+        // older device publishing it does not trigger an upload to remove it.
+        document.items.retain(|name, _| !name.starts_with("mcp/"));
         Ok(document)
     }
 

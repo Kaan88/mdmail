@@ -195,6 +195,7 @@ fn fill(cell: &std::sync::Arc<CacheCell>, p: &std::path::Path) -> Snapshot {
     legacy_mail_layout(&mut m);
     let mut migrated = crate::shared_mail::migrate_all_folders(&mut m, None);
     migrated |= crate::device_sync::upgrade_switches(&mut m);
+    migrated |= m.remove(RETIRED_MCP_SWITCH).is_some();
     let prefs: Snapshot = std::sync::Arc::new(m);
     *c = Some(Cache { path: p.to_path_buf(), prefs: prefs.clone(), seq: 0, pending: migrated, untrusted, write_error: None });
     drop(c);
@@ -537,8 +538,10 @@ pub const NOT_APPLICABLE: [(&str, &str); 1] = [
 /// with the retired settings it skips); a sync never publishes it again.
 pub(crate) fn removed_key(key: &str) -> bool { REMOVED_KEYS.contains(&key) }
 
+const RETIRED_MCP_SWITCH: &str = "deviceSync.only.mcp";
+
 /// The keys [`removed_key`] knows.
-pub(crate) const REMOVED_KEYS: [&str; 44] = [
+pub(crate) const REMOVED_KEYS: [&str; 45] = [
     // accessibility keys of Bulwark that were imported, defaulted and synced but never read
     "reduceTransparency", "showColorNames", "appFont", "readingMask", "pauseAnimatedImages",
     "focusRing", "focusAlwaysVisible", "largeTargets", "largeCursor", "openOnHover",
@@ -557,6 +560,7 @@ pub(crate) const REMOVED_KEYS: [&str; 44] = [
     "backdrop",
     // the Corner radius choice: it reached only part of the mail window, so it is gone
     "cornerRadius",
+    RETIRED_MCP_SWITCH,
 ];
 
 /// Whether `key`'s row is left out (see [`NOT_APPLICABLE`]).
@@ -2404,6 +2408,18 @@ mod cache_tests {
         let mut again = disk.clone();
         assert!(!crate::device_sync::upgrade_switches(&mut again));
         assert_eq!(again, disk);
+    }
+
+    #[test]
+    fn the_retired_device_sync_switch_is_removed_from_stored_prefs() {
+        let scope = CacheScope::new();
+        let old = json!({(RETIRED_MCP_SWITCH): true, "theme": "dark"});
+        std::fs::write(scope.file(), old.to_string()).unwrap();
+        let prefs = Settings::load().prefs;
+        assert!(!prefs.contains_key(RETIRED_MCP_SWITCH));
+        assert_eq!(prefs["theme"], "dark");
+        assert!(Settings::flush_checked());
+        assert_eq!(on_disk(&scope), prefs);
     }
 
     #[test]
