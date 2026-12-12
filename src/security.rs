@@ -396,6 +396,9 @@ pub const TOTP_ISSUER: &str = "Stalwart";
 
 /// The settings row that opens the two-step setup QR code (its text is the otpauth link).
 pub const QR_KEY: &str = "server.sec.totp.qr";
+/// The two-step sign-in setup's secret and link rows: read-only text to select or copy.
+pub const TOTP_SECRET_KEY: &str = "server.sec.totp.secret";
+pub const TOTP_URI_KEY: &str = "server.sec.totp.uri";
 
 /// The modules of a QR code for `text`, row by row (`true` is dark), and its side in modules.
 /// `None` when the text is too long for a code.
@@ -463,7 +466,7 @@ pub struct State {
     pub confirm: String,
     pub pk_desc: String, pub pk_key: String,
     pub enc_pick: Option<String>,
-    pub enc_algo: i32, pub enc_append: bool, pub enc_spam: bool,
+    pub enc_append: bool, pub enc_spam: bool,
 }
 
 impl State {
@@ -519,6 +522,10 @@ fn credential_desc(c: &Credential) -> String {
     parts.join(" · ")
 }
 
+/// How the page names the encryption a server reports. Stalwart v1.2.4 (the release mdmail tracks)
+/// takes only `Disabled` or `Enabled` and chooses the algorithm itself
+/// (`crates/registry/src/schema/structs.rs`, `EncryptionAtRest`), so mdmail only ever asks for
+/// `Enabled`; the AES names are for an older server that reports one.
 pub const ALGOS: [(&str, &str); 3] = [("Enabled", "Server default"), ("Aes256", "AES-256"), ("Aes128", "AES-128")];
 
 fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
@@ -587,9 +594,10 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
 
         out.push(row("section", "", "Two-step sign-in", "Add an extra layer of security with a time-based one-time password.", "", false));
         if let Some(t) = &st.totp {
-            out.push(row("textarea", "server.sec.totp.secret", "Secret key", "Type this into your authenticator app (Google Authenticator, Authy, ...), or copy the link below into it.", &t.grouped(), false));
+            // read-only: shown and selectable, never saved (the setup has nothing to edit)
+            out.push(row("details", TOTP_SECRET_KEY, "Secret key", "Type this into your authenticator app (Google Authenticator, Authy, ...), or copy the link below into it.", &t.grouped(), false));
             out.push(row("details", QR_KEY, "QR code", "Scan it with your authenticator app instead of typing the secret.", &t.uri, false));
-            out.push(row("textarea", "server.sec.totp.uri", "Setup link", "", &t.uri, false));
+            out.push(row("details", TOTP_URI_KEY, "Setup link", "", &t.uri, false));
             out.push(row("button", "server.sec.totp.copy", "", "", "Copy link", false));
             out.push(row("password", "server.sec.totp.pw", "Current password", "", &st.totp_pw, false));
             out.push(row("text", "server.sec.totp.code", "Verification code", "The 6-digit code your app shows now.", &st.totp_code, false));
@@ -653,10 +661,6 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
     }
     if st.enc_pick.is_some() {
         out.push(row("section", "", "Turn on encryption with this key", "", "", false));
-        let mut r = row("select", "server.sec.enc.algo", "Encryption algorithm", "The server default also works on servers that choose the algorithm themselves.", "", false);
-        r.options = ALGOS.iter().map(|a| s(a.1)).collect::<Vec<_>>();
-        r.index = st.enc_algo;
-        out.push(r);
         out.push(row("toggle", "server.sec.enc.append", "Encrypt new emails on upload", "", "", st.enc_append));
         out.push(row("toggle", "server.sec.enc.spam", "Allow spam training before encrypting emails", "", "", st.enc_spam));
         out.push(row("button", "server.sec.enc.enable", "", "", if st.confirm == "server.sec.enc.enable" { "Click again to turn on" } else { "Turn on" }, false));
@@ -701,7 +705,6 @@ pub fn edit(st: &mut State, field: &str, value: &Value) {
         "key.ips" => st.key_ips = text(),
         "pk.desc" => st.pk_desc = text(),
         "pk.key" => st.pk_key = text(),
-        "enc.algo" => st.enc_algo = value.as_i64().unwrap_or(0).clamp(0, ALGOS.len() as i64 - 1) as i32,
         "enc.append" => st.enc_append = value.as_bool().unwrap_or(false),
         "enc.spam" => st.enc_spam = value.as_bool().unwrap_or(false),
         // read-only text (the secret and link being shown): ignore edits
@@ -802,17 +805,16 @@ fn send(c: &Client, calls: Value) -> Result<Vec<Value>, String> {
     c.request_using(&using(cap), calls)
 }
 
-fn enable_encryption(c: &Client, kind: &str, key: &str, append: bool, spam: bool) -> Result<(), String> {
+/// Turn encryption at rest on with the server's own algorithm (`Enabled`, all Stalwart v1.2.4
+/// accepts). An older server that refuses that `@type` is asked for AES-256 instead.
+fn enable_encryption(c: &Client, key: &str, append: bool, spam: bool) -> Result<(), String> {
     const METHOD: &str = "x:AccountSettings/set";
     const FAILURE: &str = "Failed to update encryption settings";
     let request = |kind| send(c, update_encryption_calls(&c.account, kind, Some(key), append, spam)?);
-    let response = request(kind)?;
+    let response = request("Enabled")?;
     let error = &result_of(&response, METHOD)?["notUpdated"]["singleton"];
     if error["type"] == "invalidProperties" && error["description"].as_str().is_some_and(|s| s.contains("invalid '@type'")) {
-        // The write was explicitly refused. Older servers need an AES variant; newer ones
-        // choose it on the server. Preserve an explicit user's algorithm choice.
-        if kind == "Enabled" { return check_singleton_set(&request("Aes256")?, METHOD, FAILURE); }
-        return Err("This server chooses the algorithm. Select Server default and try again.".into());
+        return check_singleton_set(&request("Aes256")?, METHOD, FAILURE);
     }
     check_singleton_set(&response, METHOD, FAILURE)
 }
@@ -1075,15 +1077,14 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 Ok(Box::new(|s: &mut State| s.status = "Public key deleted.".into()) as Update)
             })
         }
-        w if w.starts_with("enc.pick:") => { st.enc_pick = Some(w.split_once(':')?.1.to_string()); st.enc_algo = 0; st.enc_append = false; st.enc_spam = false; noop() }
+        w if w.starts_with("enc.pick:") => { st.enc_pick = Some(w.split_once(':')?.1.to_string()); st.enc_append = false; st.enc_spam = false; noop() }
         "enc.cancel" => { st.enc_pick = None; noop() }
         "enc.enable" => {
             let key = st.enc_pick.clone()?;
             if !confirmed { arm(st); st.status = ENCRYPT_WARNING.into(); return noop(); }
-            let kind = ALGOS[st.enc_algo.clamp(0, ALGOS.len() as i32 - 1) as usize].0;
             let (a, sp) = (st.enc_append, st.enc_spam);
             run(st, move |c| {
-                enable_encryption(c, kind, &key, a, sp)?;
+                enable_encryption(c, &key, a, sp)?;
                 Ok(Box::new(|s: &mut State| { s.enc_pick = None; s.status = "Encryption at rest is on.".into(); }) as Update)
             })
         }
@@ -1502,6 +1503,33 @@ mod tests {
     }
 
     #[test]
+    fn encryption_offers_only_what_the_server_accepts() {
+        let mut st = page();
+        st.enc_pick = Some("k1".into());
+        let r = rows(&st).unwrap();
+        assert!(r.iter().any(|x| x.key == "server.sec.enc.enable"));
+        assert!(!r.iter().any(|x| x.key == "server.sec.enc.algo"), "Stalwart v1.2.4 chooses the algorithm itself");
+        // asked for Enabled; only a server that refuses that type is asked for AES-256
+        for (refuse_enabled, want) in [(false, vec!["Enabled"]), (true, vec!["Enabled", "Aes256"])] {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = sent.clone();
+            let mut c = Client::fake("https://mail.example.test", "test", &[], move |calls| {
+                let call = &calls[0];
+                let kind = call[1]["update"]["singleton"]["encryptionAtRest"]["@type"].as_str().unwrap().to_string();
+                let refused = refuse_enabled && kind == "Enabled";
+                seen.lock().unwrap().push(kind);
+                let answer = if refused {
+                    json!({"notUpdated": {"singleton": {"type": "invalidProperties", "description": "invalid '@type'"}}})
+                } else { json!({"updated": {"singleton": null}}) };
+                Ok(vec![json!([call[0], answer, call[2]])])
+            });
+            c.session["accounts"]["test"]["accountCapabilities"]["urn:stalwart:jmap"] = json!({});
+            assert_eq!(enable_encryption(&c, "k1", false, false), Ok(()));
+            assert_eq!(*sent.lock().unwrap(), want);
+        }
+    }
+
+    #[test]
     fn turning_encryption_on_warns_and_needs_a_second_press() {
         let mut st = page();
         st.enc_pick = Some("k1".into());
@@ -1528,6 +1556,11 @@ mod tests {
         let qr = r.iter().find(|x| x.key == QR_KEY).expect("the QR row");
         assert_eq!((qr.kind.as_str(), qr.text.as_str()), ("details", uri.as_str()));
         assert!(r.iter().any(|x| x.key == "server.sec.totp.secret"), "the secret stays for typing in");
+        // the secret and the link are read-only text (no editor whose edits are thrown away)
+        for key in [TOTP_SECRET_KEY, TOTP_URI_KEY] {
+            assert_eq!(r.iter().find(|x| x.key == key).map(|x| x.kind.as_str()), Some("details"), "{key}");
+        }
+        assert_eq!(r.iter().find(|x| x.key == TOTP_URI_KEY).unwrap().text, uri);
         // the modules are a square, with the three finder squares in the corners
         let (n, m) = qr_modules(&uri).unwrap();
         assert_eq!(m.len(), n * n);
