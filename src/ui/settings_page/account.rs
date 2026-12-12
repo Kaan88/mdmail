@@ -9,6 +9,7 @@ pub(super) const ALL_MAIL_VIEW: &str = "all-mail:all:";
 pub(super) const FOLDERS: &str = "Folders in the unified lists";
 pub(super) const DETAILS: &str = "account.details";
 pub(super) const COLUMN: f32 = 720.0;
+pub(super) const SCROLLBAR_LANE: f32 = 14.0;
 
 #[derive(Default)]
 pub(super) struct View {
@@ -16,6 +17,7 @@ pub(super) struct View {
     folder_query: String,
     pub reveal_name: bool,
     pub reveal_addresses: bool,
+    pub column_width: f32,
 }
 
 impl View {

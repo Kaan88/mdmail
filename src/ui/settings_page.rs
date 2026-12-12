@@ -1157,6 +1157,7 @@ impl Page {
                 settings::page::SECURITY => self.security_width,
                 _ => COLUMN_W,
             };
+            if tab == settings::page::ACCOUNT { self.account_view.column_width = column; }
             self.form = form.inline(column).style(form_style(None));
             self.form.set_high_contrast(self.hc);
             self.form.set_undo(true);
@@ -2712,6 +2713,12 @@ impl Page {
         let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
         if account {
             body.w = (body.w - 6.0).max(0.0);
+            let column = (body.w - account::SCROLLBAR_LANE).clamp(1.0, account::COLUMN);
+            if self.account_view.column_width != column {
+                self.account_view.column_width = column;
+                let form = std::mem::replace(&mut self.form, Form::new("", vec![]));
+                self.form = form.inline(column);
+            }
         }
         let mut editor_palette = *pal;
         let pal = if filter_editor {
@@ -3942,7 +3949,7 @@ mod tests {
             page.draw_page(&mut painter, &pal, area, &Metrics::DEFAULT, false, &mut anim);
             let column = page.form.column_rect();
             assert!(column.w <= account::COLUMN);
-            assert!(column.right() <= area.right() - 14.0);
+            assert!(column.right() <= page.form.body_rect().right() - account::SCROLLBAR_LANE);
             if width > account::COLUMN { assert!((column.cx() - area.cx()).abs() <= 2.0); }
             let last = page.form.rows().last();
             assert!(matches!(last, Some(Row::Header(title)) if title.is_empty()));
