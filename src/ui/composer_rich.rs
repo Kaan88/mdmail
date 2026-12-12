@@ -1431,28 +1431,45 @@ mod tests {
     fn rereview_42_07_an_indented_ghost_that_fits_the_rich_row_is_visible() {
         use crate::rte::model::Block;
         let mut gfx = Gfx::new();
-        let mut bmp = mdshared_text::Bitmap::new(220, 30);
-        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
-        let mut row = Block::with_text(Kind::Bullet, "The meeting works", Default::default());
+        let text = "The meeting works";
+        let mut row = Block::with_text(Kind::Bullet, text, Default::default());
         row.indent = 1;
         let mut accepted = row.clone();
         accepted.runs[0].text.push('!');
         let mut accepted = RichBody::new(Doc { blocks: vec![accepted] });
         let mut preview = RichBody::new(Doc { blocks: vec![row] });
-        preview.editor.set_caret(Pos::new(0, "The meeting works".len()));
-        let mut checked = 0;
-        for width in 115..190 {
-            let mut style = style();
-            style.area.rect = Rect::new(0.0, 0.0, width as f32, 18.0);
-            let layout = accepted.layout_row(painter.gfx, style, 0).0;
-            let first = layout.caret_line_box(Caret::at(0));
-            let last = layout.caret_line_box(Caret::at("The meeting works!".len()));
-            if last.y != first.y { continue; }
-            let frame = preview.draw(&mut painter, style.area, &mdshared_ui::theme::LIGHT, false, true, false, false, &[]);
-            assert!(preview.draw_ghost(&mut painter, &frame, "!", &mdshared_ui::theme::LIGHT), "width {width}");
-            checked += 1;
+        preview.editor.set_caret(Pos::new(0, text.len()));
+
+        // The narrowest viewport for the accepted row depends on the platform's font.
+        let mut style = style();
+        let mut wraps = 1;
+        let mut fits = style.area.rect.w.ceil() as u32;
+        let mut single_line = |width: u32| {
+            style.area.rect.w = width as f32;
+            accepted.layout_row(&mut gfx, style, 0).0.lines().len() == 1
+        };
+        while !single_line(fits) {
+            wraps = fits;
+            fits *= 2;
+            assert!(fits <= 4096, "accepted text never fit on a single line");
         }
-        assert!(checked > 0);
+        while fits - wraps > 1 {
+            let width = wraps + (fits - wraps) / 2;
+            if single_line(width) { fits = width; } else { wraps = width; }
+        }
+
+        style.area.rect.w = fits as f32;
+        let height = accepted.layout_row(&mut gfx, style, 0).0.height().ceil() as u32;
+        let mut bmp = mdshared_text::Bitmap::new(fits + 8, height);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let palette = &mdshared_ui::theme::LIGHT;
+        for width in fits..=fits + 8 {
+            style.area.rect = Rect::new(0.0, 0.0, width as f32, height as f32);
+            let layout = accepted.layout_row(painter.gfx, style, 0).0;
+            assert_eq!(layout.lines().len(), 1, "accepted text at width {width}");
+            let frame = preview.draw(&mut painter, style.area, palette, false, true, false, false, &[]);
+            assert!(preview.draw_ghost(&mut painter, &frame, "!", palette), "width {width}");
+        }
     }
 
     #[test]

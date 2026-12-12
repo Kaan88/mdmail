@@ -502,8 +502,77 @@ mod tests {
     }
 
     fn plan(action: &str, ids: &[&str]) -> crate::mail::ApplyPlan {
-        crate::mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(), ids: ids.iter().map(|s| s.to_string()).collect(), shared: None, permanent: false, confirmed_delete: vec![], read_after: false,
+        crate::mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], not_sent: None, restore_patches: Default::default(), restore_destinations: Default::default(), ids: ids.iter().map(|s| s.to_string()).collect(), shared: None, permanent: false, confirmed_delete: vec![], read_after: false,
             received: vec![], archive_mode: String::new(), removed: false, close_reader: false, open_next: None }
+    }
+
+    #[test]
+    fn rereview_plain_move_connection_failure_reaches_the_account_lane() {
+        let queues = Queues::default();
+        let (started_tx, started_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        let release_rx = Mutex::new(release_rx);
+        let error = format!("{} offline", crate::redirect::NO_CONNECTION);
+        let client_error = error.clone();
+        let client = Arc::new(crate::jmap::Client::fake("https://move-offline.example.test", "own", &[], move |calls| {
+            assert_eq!(calls[0][0], "Email/set");
+            started_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(client_error.clone())
+        }));
+        let (result_tx, result_rx) = channel();
+        let ids = vec!["one".into(), "two".into()];
+        crate::mail::set_rows_for_test(false, vec![json!({"id": "one"}), json!({"id": "two"})]);
+        let planned = crate::ui::actions::run_resolved(&ids, "move:in", "", "", &ids);
+        mail(&queues, &client, planned.plan, false, move |p, result| {
+            result_tx.send((p, result)).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (tx, rx) = channel();
+        queues.push(&key(&client), Write::new(|| Ok(()), noted(&tx, "queued")));
+        release_tx.send(()).unwrap();
+        let (p, result) = result_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result, Err(error.clone()));
+        assert!(p.restore_destinations.is_empty());
+        assert!(!crate::mail::has_email("one") && !crate::mail::has_email("two"));
+        assert_eq!(p.not_sent.as_deref(), Some(ids.as_slice()));
+        assert!(crate::mail::restore_move_rows(&planned.revert, &ids));
+        assert!(crate::mail::has_email("one") && crate::mail::has_email("two"));
+        assert_eq!(wait(&rx, 1)[0], ("queued".into(), Err(error)));
+    }
+
+    #[test]
+    fn rereview_plain_move_keeps_earlier_receipts_and_restores_only_unsent_rows() {
+        let client = Arc::new(crate::jmap::Client::fake("https://move-timeout.example.test", "own", &[], |calls| {
+            let update = calls[0][1]["update"].as_object().unwrap();
+            assert_eq!(update.len(), 1);
+            if update.contains_key("sent") {
+                Ok(vec![json!(["Email/set", {"updated": {"sent": null}}, calls[0][2]])])
+            } else {
+                assert!(update.contains_key("uncertain"), "the remaining batch must never be sent");
+                Err("The request timed out.".into())
+            }
+        }));
+        client.set_live_session(json!({"capabilities": {"urn:ietf:params:jmap:core": {"maxObjectsInSet": 1}}}));
+        let mut row = json!({"id": "sent", "threadId": "thread", "mailboxIds": {"work": true}});
+        crate::thread_rows::attach(&mut row, vec![
+            json!({"id": "uncertain", "threadId": "thread", "mailboxIds": {"work": true}}),
+            json!({"id": "unsent", "threadId": "thread", "mailboxIds": {"work": true}}),
+        ], "");
+        crate::mail::set_rows_for_test(true, vec![row]);
+        let ids = vec!["sent".into(), "uncertain".into(), "unsent".into()];
+        let planned = crate::ui::actions::run_resolved(&ids, "move:in", "", "", &ids);
+        let (tx, rx) = channel();
+        let queues = Queues::default();
+        mail(&queues, &client, planned.plan, false, move |plan, result| { tx.send((plan, result)).unwrap(); });
+        let (plan, result) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result, Err("The request timed out.".into()));
+        assert_eq!(plan.restore_destinations.len(), 1);
+        assert_eq!(plan.restore_destinations.get("sent"), Some(&json!({"in": true})));
+        let unsent = plan.not_sent.unwrap();
+        assert_eq!(unsent, ["unsent"]);
+        assert!(crate::mail::restore_move_rows(&planned.revert, &unsent));
+        assert_eq!(crate::mail::list_ids(), ["unsent"]);
     }
 
     #[test]

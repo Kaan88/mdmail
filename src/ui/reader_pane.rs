@@ -704,7 +704,6 @@ pub struct Reader {
     /// "Ada Fernwood, Hana Ito and Elio Brandt": who the selected messages are from.
     pub many_from: String,
     /// Some selected message is unread (the summary offers "Mark as read", else "Mark as unread").
-    pub many_unread: bool,
     /// The signed-in account's display name (the quick reply bar's avatar).
     pub me_name: String,
     pub selecting: bool,
@@ -809,7 +808,6 @@ impl Reader {
             hover: None,
             hover_part: None,
             many_from: String::new(),
-            many_unread: true,
             me_name: String::new(),
             selecting: false,
             drag_at: None,
@@ -1390,7 +1388,8 @@ pub struct Look {
     /// Settings > Composing > Quick reply: the reply bar under a conversation's open message.
     pub quick_reply: bool,
     pub blocked_tools: Vec<Tool>,
-    /// The open message is in Junk: the Spam button is Not spam (`mail::acting_role_in`).
+    pub selection_actions: [(&'static str, bool); 5],
+    /// The open message is in Junk: the Spam button is Not spam.
     pub not_spam: bool,
     /// What the pane says with no message in it, from the list's state.
     pub idle: Idle,
@@ -1531,15 +1530,13 @@ fn draw_tools(p: &mut Painter, cols: &Colours, m: &Metrics, tools: &[(Tool, Rect
 
 /// The selection summary (mockup mail-multiselect): three stacked cards, "N emails selected", who
 /// they are from, the actions as buttons and the selection keys.
-fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, n: usize) {
+fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut Reader, n: usize, actions: &[(&str, bool); 5]) {
     let pal = cols.pal;
     let gap = 14.0;
     // the buttons: (icon, label, a chevron after it); wrapped at 420 px with 8 px between
-    let read_label = if rd.many_unread { "Mark as read" } else { "Mark as unread" };
-    let acts: [(&str, &str, bool); 5] = [(icons::ARCHIVE, "Archive", false), (icons::DELETE, "Delete", false),
-        (icons::UNREAD, read_label, false), (icons::MOVE_TO, "Move to", true), (icons::TAG, "Tag", true)];
+    let acts = [(icons::ARCHIVE, false), (icons::DELETE, false), (icons::UNREAD, false), (icons::MOVE_TO, true), (icons::TAG, true)];
     let (bh, bgap, maxw) = (32.0, 8.0, 420.0);
-    let widths: Vec<f32> = acts.iter().map(|(_, l, chev)| 41.0 + 16.0 + 8.0 + p.measure(Face::Ui, m.text, l) + if *chev { 21.0 } else { 0.0 }).collect();
+    let widths: Vec<f32> = acts.iter().zip(actions).map(|((_, chev), (label, _))| 41.0 + 16.0 + 8.0 + p.measure(Face::Ui, m.text, label) + if *chev { 21.0 } else { 0.0 }).collect();
     let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
     let mut x = 0.0;
     for (i, w) in widths.iter().enumerate() {
@@ -1567,13 +1564,15 @@ fn draw_many(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         let mut x = area.cx() - w / 2.0;
         for &i in row {
             let r = Rect::new(x, y, widths[i], bh);
-            let hot = rd.hover_part == Some(Part::Sel(i as u8));
+            let (label, enabled) = actions[i];
+            let hot = enabled && rd.hover_part == Some(Part::Sel(i as u8));
             p.frame(r, m.radius, if hot { pal.hover } else { pal.pane }, pal.line);
-            let (icon, label, chev) = acts[i];
-            p.icon(icon, 16.0, r.x + 20.5 + 8.0, r.cy(), pal.text);
-            p.text(Face::Ui, m.text, r.x + 20.5 + 24.0, r.cy(), label, pal.text, r.w);
-            if chev { p.icon(icons::DOWN, 10.0, r.right() - 20.5 - 4.0, r.cy(), pal.muted); }
-            rd.geo.parts.push((Part::Sel(i as u8), r));
+            let (icon, chev) = acts[i];
+            let ink = if enabled { pal.text } else { pal.faint };
+            p.icon(icon, 16.0, r.x + 20.5 + 8.0, r.cy(), ink);
+            p.text(Face::Ui, m.text, r.x + 20.5 + 24.0, r.cy(), label, ink, r.w);
+            if chev { p.icon(icons::DOWN, 10.0, r.right() - 20.5 - 4.0, r.cy(), if enabled { pal.muted } else { ink }); }
+            if enabled { rd.geo.parts.push((Part::Sel(i as u8), r)); }
             x += widths[i] + bgap;
         }
         y += bh + bgap;
@@ -1802,7 +1801,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         Shown::Many(n) => {
             rd.geo = Geo::default();
             rd.geo.view = area;
-            draw_many(p, cols, m, area, rd, n);
+            draw_many(p, cols, m, area, rd, n, &look.selection_actions);
             p.restore(clip);
             return;
         }
@@ -3116,7 +3115,7 @@ mod tests {
         let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let look = Look { toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
             pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-            blocked_tools: vec![], not_spam: false, idle: Idle::Choose };
+            blocked_tools: vec![], selection_actions: [("", false); 5], not_spam: false, idle: Idle::Choose };
         let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
             pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
         draw_pane(&mut p, &Colours::new(false), &Metrics::default(), area, rd, &look, &senders);

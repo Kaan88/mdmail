@@ -96,7 +96,7 @@ pub enum Ask {
     OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
-    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>, conversations: Option<usize> },
+    Mail { ids: Vec<String>, action: String, generation: u64, folder: String, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>, conversations: Option<usize>, targets: reading::MailTargets, archive_label: Option<&'static str> },
     CopyConversation { ids: Vec<String>, dest: crate::copymsg::Dest, generation: u64, conversations: usize },
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
@@ -135,7 +135,7 @@ impl Ask {
             | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
             | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving => Destructive,
             // the opt-in archive question guards against stray keys: Cancel stays its default
-            Ask::Mail { action, permanent, .. } => if permanent.is_empty() && action == "archive" { Careful } else { Destructive },
+            Ask::Mail { action, permanent, archive_label, .. } => if permanent.is_empty() && (action == "archive" || archive_label.is_some()) { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
@@ -1036,14 +1036,20 @@ impl Shell {
                 "Only messages saved in this file will be moved.".into(),
                 if *action == "archive" { "Archive" } else { "Move to Trash" },
             ),
-            Ask::Mail { ids, action, permanent, conversations, .. } => {
+            Ask::Mail { ids, action, permanent, conversations, archive_label, .. } => {
                 let what = match conversations {
                     Some(1) => "this conversation".into(),
                     Some(n) => format!("{n} conversations"),
                     None if ids.len() == 1 => "this message".into(),
                     None => format!("{} messages", ids.len()),
                 };
-                if !permanent.is_empty() && permanent.len() != ids.len() {
+                if let Some(label) = archive_label {
+                    if *label == "Restore" {
+                        (format!("Restore {what}?"), "These messages will leave Trash and return to their original folder or Inbox.".into(), *label)
+                    } else {
+                        (format!("Move {what} to Inbox?"), "These messages will leave Archive and appear in Inbox.".into(), *label)
+                    }
+                } else if !permanent.is_empty() && permanent.len() != ids.len() {
                     (format!("Delete {what}?"),
                         format!("Messages deleted for good cannot be restored. {} will be deleted for good and {} moved to Trash.",
                             permanent.len(), ids.len() - permanent.len()), "Delete messages")
@@ -1194,17 +1200,20 @@ impl Shell {
             }
             Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
             Ask::ReplaceContact { name, address } => self.open_sender_contact(cx, &name, &address),
-            Ask::Mail { ids, action, generation, card, permanent, conversations } => {
+            Ask::Mail { ids, action, generation, folder, permanent, targets, .. } => {
+                let card = folder == mail::CONV;
+                let scoped = match &targets { reading::MailTargets::Members(Some(scope)) => Some(scope), _ => None };
+                let original_len = ids.len();
                 let ids = (generation == mail::list_generation())
                     .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::has_email(id) })).flatten();
-                let folder = if card { mail::CONV } else { self.open.as_deref().unwrap_or_default() };
                 let ids = ids.filter(|ids| {
-                    let now = reading::permanent_confirmations(&mail::role_groups(folder, ids), &action);
+                    if scoped.is_some_and(|scope| ids.len() != original_len || !reading::all_original_sources_present(ids, scope)) { return false; }
+                    let now = reading::permanent_confirmations(&mail::role_groups(&folder, ids), &action);
                     now.len() == permanent.len() && permanent.iter().all(|entry| now.contains(entry))
                 });
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
-                    Some(ids) => { self.act_with_confirm(cx, ids, &action, true, conversations.is_some()); }
+                    Some(ids) => { self.act_on_targets(cx, ids, &action, &folder, true, targets); }
                     None => self.status = "The list changed. Check the selection and try again.".as_warning(),
                 }
             }
@@ -1786,7 +1795,7 @@ mod careful_tests {
         let sh = Shell::new(true);
         let login = || crate::login_store::LoginId::from_entry(&json!({"user": "ann@example.com", "loginId": "k"}));
         let dest = crate::copymsg::Dest { place: crate::copymsg::Place { login: "k".into(), account: "a".into() }, mailbox: "m".into() };
-        let mail = |action: &str, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>| Ask::Mail { ids: vec!["m1".into(), "m2".into()], action: action.into(), generation: 0, card: false, permanent, conversations: None };
+        let mail = |action: &str, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>| Ask::Mail { ids: vec!["m1".into(), "m2".into()], action: action.into(), generation: 0, folder: String::new(), permanent, conversations: None, targets: reading::MailTargets::Messages, archive_label: None };
         // (question, tone, Enter at the default focus runs the action)
         let table: Vec<(Ask, Tone)> = vec![
             (Ask::Empty { folder: "t".into(), ids: Arc::from([]) }, Tone::Destructive),

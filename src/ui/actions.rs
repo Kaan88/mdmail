@@ -117,6 +117,11 @@ pub fn run_resolved(ids: &[String], action: &str, folder: &str, open: &str, sele
 }
 
 pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String], expanded: bool) -> Planned {
+    run_resolved_rows_scoped(ids, action, folder, open, selection, expanded, None)
+}
+
+pub fn run_resolved_rows_scoped(ids: &[String], action: &str, folder: &str, open: &str, selection: &[String],
+                                expanded: bool, original_scope: Option<&[(String, String)]>) -> Planned {
     let action = action.to_string();
     let msgs = mail::messages_for_counts(ids);
     let role = mail::acting_role(folder, ids);
@@ -125,7 +130,10 @@ pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str,
     let read_after = action == "delete" && !permanent && delete_how == "trash-and-read";
     // the folder counts on screen are the active account's: another account's message (a unified
     // row) is in folders of its own, whose ids may be the same short ids as folders here
-    let move_scope = if expanded && (crate::undo::moves(&action) || action.starts_with("moveto:")) {
+    let move_scope = if let Some(original) = original_scope {
+        let ids: std::collections::HashSet<_> = ids.iter().map(|row| crate::unified::real_id(row)).collect();
+        original.iter().filter(|(id, _)| ids.contains(id.as_str())).cloned().collect()
+    } else if expanded && mail::uses_move_scope(&action) {
         mail::conversation_move_scope(ids)
     } else { vec![] };
     let target = mail::action_target(&action);
@@ -155,6 +163,10 @@ pub fn run_resolved_rows(ids: &[String], action: &str, folder: &str, open: &str,
     if let Some(u) = undo.as_mut() { u.text = undo_text(&action, ids, u.rows.len()); }
     let revert = mail::revert_for(ids, &action);
     let mut plan = mail::apply_local(ids, &action, folder, open, selection);
+    if plan.permanent && original_scope.is_some() {
+        plan.confirmed_delete.retain(|(id, confirmed)|
+            sources.get(id.as_str()).is_some_and(|mailbox| confirmed.mailboxes().contains(mailbox)));
+    }
     plan.expanded = expanded;
     plan.move_scope = move_scope;
     Planned { plan, deltas, count_changes, revert, undo }

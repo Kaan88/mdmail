@@ -94,22 +94,33 @@ planned, or delete it:
   Proposed: the ticked task stays in place, filled and struck through, for about 4 s after the
   last tick (clicking again unticks it there, and further ticks restart the wait), then the ticked
   tasks move to Done together; a "Task completed · Undo" toast; a hover outline on the circle.
-  Owner approved this design (2026-12-11). Single click
-  on an event still does not open the preview popover, and double click does not open the side
-  panel: both below are still to do.
+  Owner approved this design (2026-12-11).
   **Copy Bulwark's behaviour** (owner, 2026-12-11, replaces "both as a window"):
-  - *Event, one click:* a preview popover beside the event: colour, title, date and time with the
-    duration ("3 hr"), calendar, description, "Add a note…"; icons edit, delete, print, more, close.
-  - *Event, edit:* a side panel ("Edit event"); its full-view button turns it into a window (and
-    back). Fields: title, all-day, start/end date and time, time zone, recurrence, show as,
-    visibility (with its hint), status, colour (calendar colour or a swatch, custom +), location,
-    meeting link, participants (address or contacts search), reminders (add / use calendar
-    defaults), description, attachments; footer delete, duplicate, Cancel, Save.
+  - Done in 0.13.0: One click on an event opens a preview beside it with its colour, title,
+    date and time, duration, calendar and description. The Edit, Delete, More and Close icons
+    are available, and Add a note opens the description for editing. Escape or an outside click
+    dismisses the preview. Printing was cut.
+  - Done in 0.13.0: Double-click or Edit opens the event in a side panel. Full view uses the
+    calendar workspace and returns to the same draft. The editor adds an IANA time-zone field,
+    visibility with a hint, calendar colour or a swatch, calendar-default reminders, linked
+    attachments and a Duplicate footer action. Custom colour entry and managed file uploads
+    remain outside this change.
+  - Later: Verify the default-reminder source. The editor shows the calendar's current defaults.
+    The local scheduler still uses the server's stored copy for events using calendar defaults
+    when one exists. Changing that precedence needs verification of Stalwart's acknowledgement
+    and default-alert IDs.
   - *Task, edit:* side panel only, no full view. Fields: title, description, add subtask, due date
     with "Include time", recurrence, priority, status, reminder; Delete, Cancel, Save.
   - *Task row right-click menu (done in 0.12.0, #29):* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
     (Del). mdmail's task rows have no context menu.
-  - Compare mdmail's event and task editors field by field with the above and add what is missing.
+  - Later: Normalize surrounding whitespace in guest names and rebase one-off guest overrides when splitting a series.
+  - Later: Preserve the intended instant when moving or duplicating an event in the repeated hour at the end of daylight saving time.
+  - Later: Verify which saved occurrence or series should supply the copy when Duplicate first saves a recurring event.
+  - Later: Handle attachment ID collisions when another edit adds a link while the editor is open.
+  - Later: Bound the alarm expansion padding budget and handle active exceptions to cancelled master events.
+  - Later: Add a keyboard shortcut for event previews and review when the editor labels its action Save or Save and send.
+  - Later: Handle movement within the same agenda row.
+  - Later: Track preview and editor deletes separately when both target the same occurrence, so each completion reaches the originating action.
 - Done in 0.12.0 (#27): **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
   Spam; there it must be Not spam (`notspam`, which mail.rs already supports).
 - Done in 0.12.0 (#35): **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients
@@ -201,17 +212,16 @@ planned, or delete it:
   visible style winit needs during native modal loops. The installer signal and draft-save
   completions wake the main window directly, even when the proxy target is gone. A failed draft
   save requires explicit confirmation before mdmail can discard unsaved changes and quit.
-- **Search results act with the open folder's role.** While searching, Delete, Archive's label and
-  the shared-account permission check use the open folder's role, not each message's own folder
-  (Fable, #27 review). Example: deleting an Inbox result while searching from Trash counts as a
-  permanent delete. #27 fixed this for Spam/Not spam only (toolbar, `!`, selection bar, palette).
+- Done in 0.13.0: **Search results act with the open folder's role.** Delete and shared-account
+  permission checks use each result's own mailbox, including in mixed selections. Archive
+  offers Restore or Move to Inbox when the selection shares the corresponding folder role.
 
 ## Later (review follow-ups from the 0.12 todo PRs, 2026-12-11)
 
 Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 
 - **Copy to (#26):** none left.
-- **Not spam (#27):** none left beyond the search-role todo above.
+- **Not spam (#27):** none left.
 - **AI with long mail (#28):** none left.
 - **Task menu (#29):** right-clicking the circle (TaskBox) opens the menu without the Due date
   arrow; the write permission is captured when the menu opens.

@@ -1,21 +1,14 @@
-//! The event editor dialog (mockup `cal-event-editor.html`, Bulwark components/calendar/
-//! event-modal.tsx): title and calendar, all day, start and end (the toolkit's date picker with
-//! its time field), repeat, reminders, location, meeting link, guests, notes, a warning when the
-//! event overlaps another one, and the footer (Delete, Show as, Status, Cancel, Save). It builds a `cal_editor::Form`; what a save writes is `cal_editor`'s
-//! (`build_data`, `save_scoped`), run by the window (`window/calendar_view.rs`).
+//! The event editor's side panel and full view share a single draft. It builds a
+//! `cal_editor::Form`; the window runs the resulting calendar writes.
 //!
 //! The custom repeat has its own small dialog over this one (every N units, the weekdays, the
 //! day of the month or the nth weekday, how it ends). The guests are the toolkit's `TokenField`
 //! (chips inside the field's frame) with suggestions from the contacts and the people written to
 //! (`recipients::suggest`).
-//!
-//! Not here: the time zone picker (the mockup cuts it: a new event is in the local zone; an event
-//! in another zone keeps it and the editor says so, with "Your time"). The meeting link is typed
-//! or pasted (Bulwark's field; its plugins that fill it are not in mdmail).
 
 use crate::ui::tokens as tk;
 use crate::ui::textin::UndoPass;
-use super::calendar_page::Act;
+use super::calendar_page::{Act, EVENT_COLORS};
 use super::icons;
 use super::metrics::Metrics;
 use crate::cal_editor::{self as ce, Form, Person};
@@ -32,7 +25,6 @@ use super::calendar_dropdown::{self, Drop, Route, Stop};
 use mdshared_ui::dropdown::InputOutcome;
 use mdshared_ui::host::{Cx, Event};
 use mdshared_ui::datepicker::{self, CalendarHit, Date, DatePicker, Labels, Outcome, Time, TimeList};
-use mdshared_ui::focus::draw_ring;
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay;
@@ -50,9 +42,11 @@ use std::rc::Rc;
 fn time_list() -> TimeList { TimeList::new().with_step(15) }
 
 const W: f32 = 760.0;
+const SIDE_W: f32 = 490.0;
 const ROW: f32 = 32.0;
 const GAP: f32 = 16.0;
 const NOTES_H: f32 = 56.0;
+const EDITOR_BAR_TIMER: &str = "mdmail.scroll.cal-editor";
 
 const REPEATS: [&str; 5] = ["Does not repeat", "Daily", "Weekly", "Monthly", "Yearly"];
 /// The reminder choices: (amount, unit) as `reminders::Row` reads them.
@@ -81,24 +75,26 @@ pub enum EdAct {
     Save,
     /// Delete the event (its occurrence id).
     Delete(String),
+    Duplicate(String),
+    OpenAttachment(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Location, Link, Guests, Notes }
+enum Foc { None, Title, StartDate, StartTime, EndDate, EndTime, Zone, Location, Link, Guests, Notes, Attachment, Button(EHit) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum EHit {
-    Title, Cal, AllDay, Start, End, Repeat, Reminder(usize), RemoveReminder(usize), AddReminder, AddReminderButton, Location, Link, Guests, Notes, Send,
-    Delete, FreeBusy, Status, Cancel, Save, Backdrop, Sugg(usize),
+    Title, Cal, AllDay, Start, End, Zone, Repeat, Defaults, Reminder(usize), RemoveReminder(usize), AddReminder, AddReminderButton,
+    Location, Link, Guests, Notes, Send, Visibility, Color, Attachment, AddAttachment, OpenAttachment(usize), RemoveAttachment(usize),
+    Delete, Duplicate, FreeBusy, Status, Cancel, Save, FullView, Error, Sugg(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum DropKind { Calendar, Repeat, Reminder(Option<usize>), AddReminderButton, FreeBusy, Status }
+enum DropKind { Calendar, Repeat, Reminder(Option<usize>), AddReminderButton, FreeBusy, Status, Visibility, Color }
 
 pub(super) const GRANT_REVOKED: &str = "You no longer have access to this shared calendar. Your edits are still here.";
 
-/// The event editor: no title of its own (its first row is the title field), Cancel then Save in
-/// the accent; Delete, Show as busy and the rest of the footer are the editor's own, at its left.
+/// Header and footer shared by the side panel and the full editor.
 pub(super) fn event_dialog(content_h: f32, label: &str) -> super::dialog::Dialog {
     super::dialog::Dialog::new("", "").width(W).content(content_h)
         .button(super::dialog::Role::Cancel, "Cancel").button(super::dialog::Role::Primary, label)
@@ -107,6 +103,7 @@ pub(super) fn event_dialog(content_h: f32, label: &str) -> super::dialog::Dialog
 pub struct Editor {
     initial: Option<Form>,
     event: Option<Value>,
+    copied_hidden_timing: Option<ce::HiddenTiming>,
     occ: Option<(String, NaiveDateTime, NaiveDateTime)>,
     occ_id: Option<String>,
     series: bool,
@@ -114,6 +111,8 @@ pub struct Editor {
     location: FramedField,
     /// Bulwark's "Meeting link" (the event's virtual location).
     link: FramedField,
+    zone: FramedField,
+    attachment: FramedField,
     pub notes: TextArea,
     pub notes_rect: Rect,
     send: bool,
@@ -124,6 +123,8 @@ pub struct Editor {
     title_in: FieldInput,
     location_in: FieldInput,
     link_in: FieldInput,
+    zone_in: FieldInput,
+    attachment_in: FieldInput,
     guest_in: FieldInput,
     guests: Vec<Person>,
     sources: Option<Rc<Sources>>,
@@ -135,11 +136,11 @@ pub struct Editor {
     organizer: bool,
     organizer_email: String,
     cals: Vec<(String, String, Rgb)>,
+    calendar_records: Vec<Value>,
     cal: usize,
     all_day: Toggle,
     start: DatePicker,
     end: DatePicker,
-    tz: Option<String>,
     repeat: i32,
     custom: Option<Rule>,
     rows: Vec<EdRow>,
@@ -149,6 +150,8 @@ pub struct Editor {
     default_alerts: Option<Value>,
     freebusy: i32,
     privacy: Option<i32>,
+    color: Option<String>,
+    links: Map<String, Value>,
     /// 0 confirmed, 1 tentative, 2 cancelled (`ce::STATUSES`); only the organizer sets it.
     status: i32,
     /// The loaded occurrences the overlap warning compares with, and the clock it writes.
@@ -165,6 +168,13 @@ pub struct Editor {
     start_r: Rect,
     end_r: Rect,
     area: Rect,
+    panel: Rect,
+    body: Rect,
+    full_view: bool,
+    scroll: f32,
+    scroll_height: f32,
+    bar: super::kit::scroll::Scroll,
+    reveal_notes: bool,
     ptr: (f32, f32),
     pub error: Option<String>,
     pub busy: bool,
@@ -178,6 +188,7 @@ pub struct Editor {
 fn date_of(d: NaiveDate) -> Date { Date::new(d.year(), d.month() as u8, d.day() as u8).unwrap_or_else(|| Date::from_days(0)) }
 fn naive_date(d: Date) -> NaiveDate { NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day() as u32).unwrap_or_default() }
 fn time_of(t: NaiveDateTime) -> Time { Time::new(t.hour() as u8, t.minute() as u8).unwrap_or_else(|| Time::new(9, 0).unwrap()) }
+fn color_dot(hex: &str) -> Option<Rgb> { crate::calendar::hex_color(hex).map(|c| [c.red(), c.green(), c.blue()]) }
 
 fn plain(label: &str, text: &str) -> FramedField {
     let mut f = FramedField::new().with_undo().with_placeholder(label);
@@ -203,17 +214,22 @@ impl Editor {
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();
         Editor {
             initial: None,
-            event: None, occ: None, occ_id: None, series: false,
+            event: None, copied_hidden_timing: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_undo().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
-            location: plain("Add a place", ""), link: plain("Meeting link: https://meet.example.com/\u{2026}", ""), notes: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus).placeholder("Add notes").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
+            location: plain("Add a place", ""), link: plain("Meeting link: https://meet.example.com/\u{2026}", ""),
+            zone: plain("Time zone (floating)", ""), attachment: plain("Add attachment link", ""),
+            notes: crate::ui::caret::style(TextArea::new()).tab_key(TabKey::MoveFocus).placeholder("Add a description").menu_look(crate::ui::elevation::menu_look()).timer_name("mdmail.area.cal-notes"), notes_rect: Rect::default(), send: true,
             guest_tf: TokenField::new().removable().with_placeholder("Add guests by email"), guest_layout: tokenfield::Layout::default(), guest_frame: Rect::default(),
             title_in: textin::input("mdmail.field.cal-title"), location_in: textin::input("mdmail.field.cal-location"), link_in: textin::input("mdmail.field.cal-link"), guest_in: textin::input("mdmail.field.cal-guests"),
+            zone_in: textin::input("mdmail.field.cal-zone"), attachment_in: textin::input("mdmail.field.cal-attachment"),
             guests: vec![], sources: None, sug: vec![], sug_at: 0, sug_for: String::new(), cust: None, organizer: true, organizer_email: me.first().cloned().unwrap_or_default(),
-            cals: list, cal: 0, all_day: Toggle::new(false),
+            cals: list, calendar_records: cals.to_vec(), cal: 0, all_day: Toggle::new(false),
             start: DatePicker::new(None).with_time(Time::new(9, 0).unwrap()).with_time_list(time_list()), end: DatePicker::new(None).with_time(Time::new(10, 0).unwrap()).with_time_list(time_list()),
-            tz: None, repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None, status: 0, others: vec![], h12: false,
+            repeat: 0, custom: None, rows: vec![], kept: Map::new(), reserved: vec![], use_default: true, default_alerts: None, freebusy: 0, privacy: None, color: None, links: Map::new(), status: 0, others: vec![], h12: false,
             me, first_weekday: 0, focus: Foc::Title, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(),
-            area: Rect::default(), ptr: (0.0, 0.0), error: None, busy: false, grant_revoked: false, pending: None,
+            area: Rect::default(), panel: Rect::default(), body: Rect::default(), full_view: false, scroll: 0.0, scroll_height: 0.0,
+            bar: super::kit::scroll::Scroll::new(EDITOR_BAR_TIMER), reveal_notes: false,
+            ptr: (0.0, 0.0), error: None, busy: false, grant_revoked: false, pending: None,
             today: NaiveDate::default(), act: EdAct::None,
         }
     }
@@ -224,12 +240,9 @@ impl Editor {
         e.cal = default_cal.and_then(|d| e.cals.iter().position(|c| c.0 == d))
             .or_else(|| cals.iter().find(|c| c["isDefault"] == true).and_then(|c| e.cals.iter().position(|x| Some(x.0.as_str()) == c["id"].as_str())))
             .unwrap_or(0);
-        e.tz = Some(tz);
+        e.zone.field_mut().set_text(&tz);
         e.set_times(start, if all_day { start } else { end }, all_day);
-        let id = e.cals.get(e.cal).map(|c| c.0.clone()).unwrap_or_default();
-        let c = cals.iter().find(|c| c["id"] == id.as_str());
-        e.default_alerts = ce::editor_defaults(None, c, &id, all_day);
-        e.reserved = ce::reserved_alert_ids(cals, &id, None);
+        e.refresh_defaults();
         e.initial = Some(e.form());
         e
     }
@@ -259,8 +272,9 @@ impl Editor {
         e.status = ce::status_choice(&event);
         let notes = ce::description_text(&event);
         e.notes.set_text(&notes);
-        e.tz = event["timeZone"].as_str().filter(|z| !z.is_empty() && !all_day).map(String::from);
-        e.set_times(start, if all_day && end > start { end - Duration::days(1) } else { end }, all_day);
+        if !all_day { e.zone.field_mut().set_text(event["timeZone"].as_str().unwrap_or("")); }
+        let picker_end = if all_day { ce::all_day_last_date(start, end).and_time(chrono::NaiveTime::MIN) } else { end };
+        e.set_times(start, picker_end, all_day);
         let (rep, custom) = ce::repeat_choice(&event);
         e.repeat = rep;
         e.custom = custom;
@@ -271,20 +285,20 @@ impl Editor {
         e.guests = ce::attendees_of(&event);
         e.sync_tokens();
         e.organizer_email = ce::event_organizer(&event).map(|p| p.email).unwrap_or_else(|| e.me.first().cloned().unwrap_or_default());
-        let c = cals.iter().find(|c| c["id"] == cal_id.as_str());
-        e.default_alerts = ce::editor_defaults(Some(&event), c, &cal_id, all_day);
         e.use_default = event["useDefaultAlerts"] == true;
         if !e.use_default {
             let (rows, kept) = reminders::rows_of(event.get("alerts"));
             e.rows = rows;
             e.kept = kept;
         }
-        e.reserved = ce::reserved_alert_ids(cals, &cal_id, Some(&event));
         e.freebusy = if event["freeBusyStatus"] == "free" { 1 } else { 0 };
-        e.privacy = match event["privacy"].as_str() { Some("private") => Some(1), Some("secret") => Some(2), Some("public") => Some(0), _ => None };
+        e.privacy = ce::privacy_choice(&event);
+        e.color = event["color"].as_str().map(String::from);
+        e.links = event["links"].as_object().cloned().unwrap_or_default();
         e.occ_id = Some(occ_id);
         e.occ = occ;
         e.event = Some(event);
+        e.refresh_defaults();
         e.initial = Some(e.form());
         e
     }
@@ -299,7 +313,11 @@ impl Editor {
         let one = occ.as_ref().is_some_and(|o| !o.0.is_empty());
         let organizes = ce::user_organizes(&event, &me);
         let cal_id = crate::calendar::first_calendar(&event);
+        let visibility = ce::privacy_choice(&event).or_else(|| event["privacy"].is_string().then_some(1));
+        let timing = ce::HiddenTiming::from_event(&event, occ.as_ref().map(|(_, start, end)| (*start, *end)));
         let mut e = Editor::edit(event, String::new(), occ, cals, me);
+        e.privacy = visibility;
+        e.copied_hidden_timing = timing;
         // Editor::edit keeps the event's account only and names a read-only calendar; a new event
         // takes the writable ones of every account
         e.cals = Editor::base(cals, e.me.clone()).cals;
@@ -309,6 +327,10 @@ impl Editor {
         if organizes { let me = e.me.clone(); e.guests.retain(|g| !me.iter().any(|m| m.eq_ignore_ascii_case(g.email.trim()))); } else { e.guests.clear(); }
         e.sync_tokens();
         e.event = None;
+        // Blob identifiers belong to the source account. Linked files can be copied anywhere.
+        e.links.retain(|_, link| link["href"].is_string());
+        for link in e.links.values_mut().filter_map(Value::as_object_mut) { link.remove("blobId"); }
+        e.refresh_defaults();
         e.occ = None;
         e.occ_id = None;
         e.series = false;
@@ -326,24 +348,44 @@ impl Editor {
     pub fn is_new(&self) -> bool { self.event.is_none() }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        !self.guest_tf.text().trim().is_empty() || self.cust.is_some() || self.initial.as_ref() != Some(&self.form())
+        !self.guest_tf.text().trim().is_empty() || !self.attachment.field().text().trim().is_empty()
+            || self.cust.is_some() || self.initial.as_ref() != Some(&self.form())
     }
 
     /// The calendars the editor's list offers (tests).
     #[cfg(test)]
     pub fn calendar_ids(&self) -> Vec<String> { self.cals.iter().map(|c| c.0.clone()).collect() }
 
-    pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; }
+    pub fn focus_notes(&mut self) { self.focus = Foc::Notes; self.drop = None; self.refresh_suggestions(); }
+    pub(super) fn add_note(&mut self) {
+        self.focus_notes();
+        self.notes.set_caret(self.notes.text().len());
+        self.reveal_notes = true;
+    }
     pub fn notes_focused(&self) -> bool { self.focus == Foc::Notes }
+    pub(super) fn notes_event(&self, event: &Event, pointer: (f32, f32)) -> bool {
+        if self.busy { return false; }
+        match event {
+            Event::Press { x, y, .. } | Event::PointerMove { x, y } => self.body.contains(*x, *y),
+            Event::Wheel { .. } => self.body.contains(pointer.0, pointer.1),
+            _ => true,
+        }
+    }
     /// A list, a calendar or the custom dialog is open over the notes: they must not take its presses.
     pub fn overlay_open(&self) -> bool { !self.sug.is_empty() || self.drop.as_ref().is_some_and(Drop::is_open) || self.cust.is_some() || self.start.is_open() || self.end.is_open() }
     /// What the editor holds, for the automation channel.
     pub fn summary(&self) -> Value {
         let f = self.form();
-        serde_json::json!({"title": f.title, "start": f.start.to_string(), "end": f.end.to_string(), "repeat": f.repeat, "calendar": f.calendar, "guests": f.attendees.len(), "reminders": f.rows.len(), "grant_revoked": self.grant_revoked})
+        serde_json::json!({"title": f.title, "start": f.start.to_string(), "end": f.end.to_string(), "repeat": f.repeat, "calendar": f.calendar, "guests": f.attendees.len(), "reminders": f.rows.len(), "grant_revoked": self.grant_revoked,
+            "full_view": self.full_view, "time_zone": f.tz, "visibility": f.privacy, "color": f.color,
+            "use_default_alerts": f.use_default_alerts, "attachments": self.attachment_ids().count()})
     }
 
     pub fn request_save(&mut self) { self.act = EdAct::Save; }
+    #[cfg(test)]
+    pub(super) fn request_delete(&mut self) { self.activate(EHit::Delete); }
+    #[cfg(test)]
+    pub(super) fn delete_rect(&self) -> Rect { self.hit_rect(&EHit::Delete) }
     pub fn set_title(&mut self, t: &str) { self.title.field_mut().set_text(t); }
     pub fn set_location(&mut self, t: &str) { self.location.field_mut().set_text(t); }
     pub fn set_link(&mut self, t: &str) { self.link.field_mut().set_text(t); }
@@ -379,7 +421,9 @@ impl Editor {
     pub fn set_all_day_on(&mut self, on: bool) { self.set_all_day(on); }
     pub fn set_repeat(&mut self, n: i32) { if (0..=4).contains(&n) { self.repeat = n; } }
     pub fn set_calendar_named(&mut self, name: &str) -> bool {
-        match self.cals.iter().position(|c| c.1.eq_ignore_ascii_case(name) || c.0 == name) { Some(i) => { self.cal = i; true } None => false }
+        let Some(i) = self.cals.iter().position(|c| c.1.eq_ignore_ascii_case(name) || c.0 == name) else { return false };
+        self.choose(DropKind::Calendar, i);
+        true
     }
     /// A reminder of `min` minutes before (None: none, the calendar's own no longer stand in).
     pub fn set_reminder_minutes(&mut self, min: Option<i64>) {
@@ -390,6 +434,28 @@ impl Editor {
     pub fn set_range(&mut self, start: NaiveDateTime, end: NaiveDateTime) {
         let all = self.all_day.on();
         self.set_times(start, end, all);
+    }
+
+    fn for_gesture(master: &Value, id: &str, cals: &[Value], me: &[String]) -> Editor {
+        let rid = crate::calendar::rid_of(id);
+        let occ = rid.map(|rid| {
+            let (start, end, _) = ce::occurrence_of(master, Some(rid));
+            (rid.to_owned(), start, end)
+        });
+        let event = rid.map_or_else(|| master.clone(), |rid| ce::occurrence_event(master, rid));
+        Editor::edit(event, id.to_owned(), occ, cals, me.to_vec())
+    }
+
+    pub(super) fn move_occurrence(master: &Value, id: &str, to: NaiveDateTime, all_day: bool, cals: &[Value], me: &[String]) -> Out {
+        let ed = Self::for_gesture(master, id, cals, me);
+        let start = if all_day { to } else { crate::recurrence::local_to_zone(to, ed.time_zone()) };
+        ed.moved(start)
+    }
+
+    pub(super) fn resize_occurrence(master: &Value, id: &str, start: NaiveDateTime, end: NaiveDateTime, cals: &[Value], me: &[String]) -> Out {
+        let ed = Self::for_gesture(master, id, cals, me);
+        let own_clock = |wall| crate::recurrence::local_to_zone(wall, ed.time_zone());
+        ed.resized(own_clock(start), own_clock(end))
     }
 
     /// The save of the occurrence moved to `start` (the event's own clock), its length kept.
@@ -439,11 +505,14 @@ impl Editor {
         let description = self.notes.text().to_string();
         Form {
             title: self.title.text().to_string(), description, location: self.location.text().to_string(), link: self.link.text().to_string(),
-            start: self.start_dt(), end: self.end_dt(), all_day: self.all_day.on(), tz: if self.all_day.on() { None } else { self.tz.clone() },
+            start: self.start_dt(), end: self.end_dt(), all_day: self.all_day.on(), tz: self.time_zone().map(String::from),
+            copied_hidden_timing: self.copied_hidden_timing.clone(),
             calendar: self.cals.get(self.cal).map(|c| c.0.clone()).unwrap_or_default(), repeat: self.repeat, custom: self.custom.clone(),
-            use_default_alerts: self.use_default, default_alerts: self.default_alerts.clone(), rows: self.rows.clone(), kept: self.kept.clone(),
+            use_default_alerts: self.use_default, default_alerts: self.default_alerts.clone(),
+            rows: if self.use_default { vec![] } else { self.rows.clone() },
+            kept: if self.use_default { Map::new() } else { self.kept.clone() },
             reserved_alert_ids: self.reserved.clone(), attendees: self.guests.clone(), send: self.send, organizer: self.organizer,
-            freebusy: self.freebusy, privacy: self.privacy, status: self.status, me: self.me.clone(),
+            freebusy: self.freebusy, privacy: self.privacy, color: self.color.clone(), links: self.links.clone(), status: self.status, me: self.me.clone(),
         }
     }
 
@@ -454,8 +523,41 @@ impl Editor {
     /// The save the window runs: None while an address is still being typed wrong.
     pub fn save_out(&mut self) -> Option<Out> {
         if !self.can_save() || (!self.guest_tf.text().trim().is_empty() && !self.add_guest()) { return None; }
+        if self.time_zone().is_some_and(|z| crate::recurrence::tz_of(z).is_none()
+            && self.event.as_ref().and_then(|e| e["timeZone"].as_str()) != Some(z)) {
+            self.error = Some("Enter an IANA time zone such as Europe/Istanbul, or clear the field for floating time.".into());
+            self.focus = Foc::Zone;
+            self.reveal_focused();
+            return None;
+        }
+        if !self.add_attachment() { return None; }
         self.error = None;
         Some(self.out())
+    }
+
+    fn time_zone(&self) -> Option<&str> {
+        let zone = self.zone.field().text().trim();
+        (!self.all_day.on() && !zone.is_empty()).then_some(zone)
+    }
+
+    fn refresh_defaults(&mut self) {
+        let id = self.cals.get(self.cal).map_or("", |c| c.0.as_str());
+        let cal = self.calendar_records.iter().find(|c| c["id"] == id);
+        self.default_alerts = ce::editor_defaults(self.event.as_ref(), cal, id, self.all_day.on());
+        self.reserved = ce::reserved_alert_ids(&self.calendar_records, id, self.event.as_ref());
+    }
+
+    fn attachment_ids(&self) -> impl Iterator<Item = &str> {
+        self.links.iter().filter(|(_, link)| link["rel"] == "enclosure").map(|(id, _)| id.as_str())
+    }
+
+    fn add_attachment(&mut self) -> bool {
+        let text = self.attachment.field().text().trim();
+        if text.is_empty() { return true; }
+        match ce::add_link_attachment(&mut self.links, text) {
+            Ok(()) => { self.attachment.field_mut().set_text(""); self.error = None; true }
+            Err(error) => { self.error = Some(error.into()); self.focus = Foc::Attachment; self.reveal_focused(); false }
+        }
     }
 
     pub fn keep_pending(&mut self, out: Out) { self.pending = Some(out); }
@@ -484,7 +586,8 @@ impl Editor {
 
     /// The suggestions for what is typed in the guest field.
     fn refresh_suggestions(&mut self) {
-        let q = if self.focus == Foc::Guests { self.guest_tf.text().trim().to_string() } else { String::new() };
+        if self.focus != Foc::Guests { self.sug.clear(); self.sug_for.clear(); self.sug_at = 0; return; }
+        let q = self.guest_tf.text().trim().to_string();
         if q == self.sug_for { return; }
         self.sug_for = q.clone();
         self.sug_at = 0;
@@ -567,12 +670,60 @@ impl Editor {
 
     fn deletable(&self) -> bool { self.event.is_some() && !self.grant_revoked }
 
+    fn visibility_index(&self) -> usize {
+        self.privacy.map_or_else(|| usize::from(self.event.as_ref().is_some_and(|e| e["privacy"].is_string())), |p| p as usize)
+    }
+
+    fn color_index(&self) -> usize {
+        self.color.as_ref().map_or(0, |color| EVENT_COLORS.iter().position(|(_, hex)| hex.eq_ignore_ascii_case(color))
+            .map_or(EVENT_COLORS.len() + 1, |i| i + 1))
+    }
+
     fn send_label(&self) -> &'static str { if self.organizer && !self.guests.is_empty() { "Save and send" } else { "Save" } }
 
     // ---------------- input ----------------
 
-    /// The wheel over an open time list scrolls it. True: it moved.
-    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool { self.start.time_list_wheel(x, y, dy) | self.end.time_list_wheel(x, y, dy) }
+    fn extent(&self) -> super::kit::scroll::Extent {
+        super::kit::scroll::Extent::vertical(self.body, self.scroll_height, self.scroll)
+    }
+
+    pub(super) fn bar_event<M: 'static>(&mut self, cx: &mut Cx<'_, M>, input: super::kit::scroll::Input<'_>, blocked: bool, obstructed: bool) -> bool {
+        if blocked || self.overlay_open() || textin::Fields::text_menu_open(self) { self.bar.block(cx); return false; }
+        if obstructed && !self.bar.holding() { return false; }
+        let extent = self.extent();
+        let out = input.handle(cx, &mut self.bar, extent, self.panel);
+        if let Some(offset) = out.offset { self.scroll = offset as f32; }
+        out.taken
+    }
+
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if self.start.time_list_wheel(x, y, dy) | self.end.time_list_wheel(x, y, dy) { return true; }
+        if !self.panel.contains(x, y) || self.overlay_open() { return false; }
+        let next = (self.scroll + dy).clamp(0.0, (self.scroll_height - self.body.h).max(0.0));
+        let moved = next != self.scroll;
+        self.scroll = next;
+        moved
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<EHit> {
+        self.hits.iter().rev().find_map(|(hit, r)| {
+            let chrome = matches!(hit, EHit::FullView | EHit::Cancel | EHit::Save | EHit::Delete | EHit::Duplicate | EHit::Sugg(_));
+            (r.contains(x, y) && (chrome || self.body.contains(x, y))).then_some(*hit)
+        })
+    }
+
+    pub(super) fn tip_at(&self, x: f32, y: f32) -> Option<(String, String, Rect)> {
+        if self.overlay_open() { return None; }
+        let hit = self.hit_at(x, y)?;
+        let label = match hit {
+            EHit::Delete => "Delete event",
+            EHit::Duplicate => "Duplicate event",
+            EHit::RemoveAttachment(_) => "Remove attachment",
+            EHit::RemoveReminder(_) => "Remove reminder",
+            _ => return None,
+        };
+        Some((format!("{hit:?}"), label.into(), self.hit_rect(&hit)))
+    }
 
     /// Where the pointer last was.
     pub fn pointer(&self) -> (f32, f32) { self.ptr }
@@ -580,7 +731,7 @@ impl Editor {
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
         self.ptr = (x, y);
         if let Some(c) = self.cust.as_mut() { return c.pointer_move(x, y); }
-        let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
+        let h = self.hit_at(x, y);
         let open = self.start.is_open() || self.end.is_open();
         let listed = self.start.time_list_pointer(x, y) | self.end.time_list_pointer(x, y);
         let changed = h != self.hover || open || listed;
@@ -600,8 +751,9 @@ impl Editor {
     pub fn press(&mut self, x: f32, y: f32, clicks: u8) -> Act {
         let _ = clicks;
         self.ptr = (x, y);
+        if self.busy { return Act::Redraw; }
         if let Some(c) = self.cust.as_mut() { c.press(x, y); return Act::Redraw; }
-        if let Some(EHit::Sugg(i)) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone()) {
+        if let Some(EHit::Sugg(i)) = self.hit_at(x, y) {
             self.pick_suggestion(i);
             return Act::Redraw;
         }
@@ -619,8 +771,9 @@ impl Editor {
                 if o != Outcome::ClosedOutside { return Act::Redraw; }
             }
         }
-        let h = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
+        let h = self.hit_at(x, y);
         self.pressed = h.clone();
+        if self.focus == Foc::Guests && h != Some(EHit::Guests) { self.focus = Foc::None; self.refresh_suggestions(); }
         match h {
             Some(EHit::Start) => {
                 self.focus = if self.start.parts(self.start_r).1.is_some_and(|t| t.contains(x, y)) { Foc::StartTime } else { Foc::StartDate };
@@ -635,10 +788,13 @@ impl Editor {
             Some(EHit::Title) => { self.focus = Foc::Title; }
             Some(EHit::Location) => { self.focus = Foc::Location; }
             Some(EHit::Link) => { self.focus = Foc::Link; }
+            Some(EHit::Zone) => { self.focus = Foc::Zone; }
+            Some(EHit::Attachment) => { self.focus = Foc::Attachment; }
             Some(EHit::Guests) => { self.focus = Foc::Guests; let (l, f) = (self.guest_layout.clone(), self.guest_frame); self.guest_tf.press(&l, f, x, y); }
             Some(EHit::Notes) => { self.focus = Foc::Notes; }
             _ => {}
         }
+        self.refresh_suggestions();
         Act::Redraw
     }
 
@@ -647,18 +803,38 @@ impl Editor {
 
     pub fn release(&mut self, x: f32, y: f32) -> Act {
         self.ptr = (x, y);
+        if self.busy { return Act::Redraw; }
         if let Some(c) = self.cust.as_mut() { let o = c.release(x, y); return self.cust_out(o); }
         self.start.release(self.start_r, x, y);
         self.end.release(self.end_r, x, y);
         let l = self.guest_layout.clone();
         if let tokenfield::Outcome::Removed(i, _) = self.guest_tf.release(&l, x, y) { if i < self.guests.len() { self.guests.remove(i); } }
         let Some(p) = self.pressed.take() else { return Act::Redraw };
-        let over = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h.clone());
+        let over = self.hit_at(x, y);
         if over.as_ref() != Some(&p) { return Act::Redraw; }
+        self.activate(p)
+    }
+
+    fn activate(&mut self, p: EHit) -> Act {
         match p {
             EHit::Cancel => return self.finish(EdAct::Close),
             EHit::Save => return self.finish(EdAct::Save),
             EHit::Delete => { if let Some(id) = self.occ_id.clone().filter(|_| self.deletable()) { return self.finish(EdAct::Delete(id)); } }
+            EHit::Duplicate => { if let Some(id) = self.occ_id.clone().filter(|_| self.deletable()) { return self.finish(EdAct::Duplicate(id)); } }
+            EHit::FullView => self.full_view = !self.full_view,
+            EHit::Defaults => { self.use_default = !self.use_default; self.drop = None; }
+            EHit::AddAttachment => { self.add_attachment(); }
+            EHit::OpenAttachment(i) => {
+                let url = self.attachment_ids().nth(i).and_then(|id| self.links[id]["href"].as_str()).and_then(ce::attachment_url);
+                if let Some(url) = url {
+                    return self.finish(EdAct::OpenAttachment(url.into()));
+                }
+            }
+            EHit::RemoveAttachment(i) => {
+                let id = self.attachment_ids().nth(i).map(String::from);
+                if let Some(id) = id { self.links.remove(&id); }
+                self.focus = Foc::Attachment;
+            }
             EHit::Send => self.send = !self.send,
             EHit::AllDay => { let on = !self.all_day.on(); self.set_all_day(on); }
             EHit::RemoveReminder(i) => { self.touch_reminders(); if i < self.rows.len() { self.rows.remove(i); } }
@@ -680,22 +856,21 @@ impl Editor {
             self.end.set_time(Some(time_of(st + Duration::hours(1))));
             if e.date() < s.date() { self.end.set_date(Some(date_of(s.date()))); }
             // a timed event needs a zone; without one it would save as floating time
-            if self.tz.is_none() { self.tz = Some(crate::platform::local_tz().to_string()); }
+            if self.zone.field().text().is_empty() { self.zone.field_mut().set_text(&crate::platform::local_tz()); }
         }
         if self.focus == Foc::StartTime { self.focus = Foc::StartDate; }
         if self.focus == Foc::EndTime { self.focus = Foc::EndDate; }
+        self.refresh_defaults();
     }
 
     /// The reminders the user touches are theirs: the calendar's defaults no longer stand in.
     fn touch_reminders(&mut self) {
-        if self.use_default {
-            self.use_default = false;
-            let (rows, kept) = reminders::rows_of(self.default_alerts.as_ref());
+        if self.use_default && self.rows.is_empty() && self.kept.is_empty() {
+            let (rows, _) = reminders::rows_of(self.default_alerts.as_ref());
             // defaults are copied as new alerts, not as the calendar's own ones
             self.rows = rows.into_iter().map(|r| EdRow { row: r.row, source: None }).collect();
-            if self.kept.is_empty() { self.kept = Map::new(); }
-            let _ = kept;
         }
+        self.use_default = false;
     }
 
     fn drop_kind(hit: &EHit) -> Option<DropKind> {
@@ -704,6 +879,8 @@ impl Editor {
             EHit::Repeat => DropKind::Repeat,
             EHit::FreeBusy => DropKind::FreeBusy,
             EHit::Status => DropKind::Status,
+            EHit::Visibility => DropKind::Visibility,
+            EHit::Color => DropKind::Color,
             EHit::Reminder(i) => DropKind::Reminder(Some(i)),
             EHit::AddReminder => DropKind::Reminder(None),
             EHit::AddReminderButton => DropKind::AddReminderButton,
@@ -721,6 +898,13 @@ impl Editor {
             }
             DropKind::FreeBusy => (vec!["Show as busy".into(), "Show as free".into()], self.freebusy as usize),
             DropKind::Status => (ce::STATUS_LABELS.iter().map(|s| s.to_string()).collect(), self.status as usize),
+            DropKind::Visibility => (ce::PRIVACY_LABELS.iter().map(|s| s.to_string()).collect(), self.visibility_index()),
+            DropKind::Color => {
+                let mut colors = vec!["Calendar colour".into()];
+                colors.extend(EVENT_COLORS.iter().map(|(label, _)| label.to_string()));
+                if self.color_index() > EVENT_COLORS.len() { colors.push(self.color.clone().unwrap_or_default()); }
+                (colors, self.color_index())
+            }
             DropKind::Reminder(None) | DropKind::AddReminderButton => (
                 PRESETS.iter().map(|&(value, unit)| reminders::row_label(&Row { value, unit, action: 0 })).collect(), 0,
             ),
@@ -739,13 +923,18 @@ impl Editor {
             }
         };
         let options = items.into_iter().enumerate().map(|(i, name)| {
-            let dot = if kind == DropKind::Calendar { self.cals.get(i).map(|c| c.2) } else { None };
+            let dot = match kind {
+                DropKind::Calendar => self.cals.get(i).map(|c| c.2),
+                DropKind::Color if i == 0 => self.cals.get(self.cal).map(|c| c.2),
+                DropKind::Color => EVENT_COLORS.get(i - 1).map(|c| c.1).or(self.color.as_deref()).and_then(color_dot),
+                _ => None,
+            };
             (name, dot)
         }).collect();
         let drop = Drop::new(kind, anchor, options, sel);
         match kind {
             DropKind::Reminder(None) | DropKind::AddReminderButton => drop.reselect().with_placeholder(self.reminder_placeholder()),
-            DropKind::Repeat | DropKind::Reminder(Some(_)) => drop.reselect(),
+            DropKind::Repeat | DropKind::Visibility | DropKind::Reminder(Some(_)) => drop.reselect(),
             _ => drop,
         }
     }
@@ -762,12 +951,13 @@ impl Editor {
     }
 
     fn dropdown_at(&self, x: f32, y: f32) -> Option<(DropKind, Rect)> {
-        let (hit, anchor) = self.hits.iter().rev().find(|(_, r)| r.contains(x, y))?;
+        let hit = self.hit_at(x, y)?;
         if self.cust.is_some() { return None; }
-        Some((Self::drop_kind(hit)?, *anchor))
+        Some((Self::drop_kind(&hit)?, self.hit_rect(&hit)))
     }
 
     pub(super) fn observe_dropdown(&mut self, event: &Event) {
+        if matches!(event, Event::Focus(false)) { self.sug.clear(); self.sug_for.clear(); }
         if let Some(c) = self.cust.as_mut() { c.observe_dropdown(event); return; }
         Drop::observe(&mut self.drop, &mut self.dismissed_drop, event);
     }
@@ -794,6 +984,7 @@ impl Editor {
         if out == InputOutcome::Focus {
             self.pressed = None;
             self.focus = Foc::None;
+            self.refresh_suggestions();
         }
         if let InputOutcome::Chosen(i) = out {
             self.dropdown_choice(kind, i);
@@ -819,11 +1010,16 @@ impl Editor {
     fn choose(&mut self, kind: DropKind, i: usize) {
         match kind {
             DropKind::Calendar => {
-                if i < self.cals.len() { self.cal = i; }
+                if i < self.cals.len() { self.cal = i; self.refresh_defaults(); }
             }
             DropKind::Repeat => { if i < 5 { self.repeat = i as i32; self.custom = None; } else { self.open_cust(); } }
             DropKind::FreeBusy => self.freebusy = i as i32,
             DropKind::Status => { if i < 3 { self.status = i as i32; } }
+            DropKind::Visibility => { if i < ce::PRIVACY.len() { self.privacy = Some(i as i32); } }
+            DropKind::Color => {
+                if i == 0 { self.color = None; }
+                else if let Some((_, hex)) = EVENT_COLORS.get(i - 1) { self.color = Some((*hex).into()); }
+            }
             DropKind::Reminder(None) | DropKind::AddReminderButton => {
                 if let Some(&(value, unit)) = PRESETS.get(i) {
                     self.touch_reminders();
@@ -894,6 +1090,10 @@ impl Editor {
             Foc::Title => { if *name == KeyName::Enter { self.focus = Foc::StartDate; } else { self.text_key(Foc::Title, name, mods, typed); } }
             Foc::Location => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Location, name, mods, typed); } }
             Foc::Link => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Link, name, mods, typed); } }
+            Foc::Zone => { if *name == KeyName::Enter { self.tab(false); } else { self.text_key(Foc::Zone, name, mods, typed); } }
+            Foc::Attachment => { if *name == KeyName::Enter { self.add_attachment(); } else { self.text_key(Foc::Attachment, name, mods, typed); } }
+            Foc::Button(hit) if matches!(*name, KeyName::Enter | KeyName::Space) => return self.activate(hit),
+            Foc::Button(_) => {}
             Foc::Notes => { self.text_key(Foc::Notes, name, mods, typed); }
             Foc::Guests => self.guest_key(name, mods, typed),
         }
@@ -907,7 +1107,8 @@ impl Editor {
 
     fn text_key(&mut self, f: Foc, name: &KeyName, mods: Mods, typed: Option<&str>) {
         if f == Foc::Notes { return; }
-        let fld = match f { Foc::Title => &mut self.title, Foc::Link => &mut self.link, _ => &mut self.location };
+        let fld = match f { Foc::Title => &mut self.title, Foc::Link => &mut self.link, Foc::Zone => &mut self.zone,
+            Foc::Attachment => &mut self.attachment, _ => &mut self.location };
         let _ = fld.key_pass(name, mods, typed);
     }
 
@@ -917,11 +1118,21 @@ impl Editor {
         if !self.all_day.on() { v.push(Field(Foc::StartTime)); }
         v.push(Field(Foc::EndDate));
         if !self.all_day.on() { v.push(Field(Foc::EndTime)); }
+        if self.hit_rect(&EHit::AllDay).w > 0.0 { v.push(Field(Foc::Button(EHit::AllDay))); }
+        if !self.all_day.on() { v.push(Field(Foc::Zone)); }
         v.push(Dropdown(DropKind::Repeat));
-        v.extend((0..self.rows.len()).map(|i| Dropdown(DropKind::Reminder(Some(i)))));
-        v.push(Dropdown(if self.rows.is_empty() { DropKind::Reminder(None) } else { DropKind::AddReminderButton }));
-        v.extend([Field(Foc::Location), Field(Foc::Link), Field(Foc::Guests), Field(Foc::Notes), Dropdown(DropKind::FreeBusy)]);
-        if self.organizer { v.push(Dropdown(DropKind::Status)); }
+        for kind in [DropKind::FreeBusy, DropKind::Visibility, DropKind::Color, DropKind::Status] {
+            if self.dropdown_stop(kind).is_some() { v.push(Dropdown(kind)); }
+        }
+        if self.hit_rect(&EHit::Defaults).w > 0.0 { v.push(Field(Foc::Button(EHit::Defaults))); }
+        let rows = if self.use_default { 0 } else { self.rows.len() };
+        v.extend((0..rows).map(|i| Dropdown(DropKind::Reminder(Some(i)))));
+        v.push(Dropdown(if rows == 0 { DropKind::Reminder(None) } else { DropKind::AddReminderButton }));
+        v.extend([Field(Foc::Location), Field(Foc::Link), Field(Foc::Guests)]);
+        if self.hit_rect(&EHit::Send).w > 0.0 { v.push(Field(Foc::Button(EHit::Send))); }
+        v.extend([Field(Foc::Notes), Field(Foc::Attachment)]);
+        v.extend(self.hits.iter().filter_map(|(hit, _)| matches!(hit, EHit::AddAttachment | EHit::OpenAttachment(_) | EHit::RemoveAttachment(_)
+            | EHit::Delete | EHit::Duplicate | EHit::Cancel | EHit::Save | EHit::FullView).then_some(Field(Foc::Button(*hit)))));
         v
     }
 
@@ -938,6 +1149,22 @@ impl Editor {
         }
         self.guest_tf.focus_text();
         self.refresh_suggestions();
+        self.reveal_focused();
+    }
+
+    fn reveal_focused(&mut self) {
+        let r = if let Some(drop) = self.drop.as_ref() { drop.anchor() } else {
+            let hit = match self.focus {
+                Foc::Title => EHit::Title, Foc::StartDate | Foc::StartTime => EHit::Start, Foc::EndDate | Foc::EndTime => EHit::End,
+                Foc::Zone => EHit::Zone, Foc::Location => EHit::Location, Foc::Link => EHit::Link, Foc::Guests => EHit::Guests,
+                Foc::Notes => EHit::Notes, Foc::Attachment => EHit::Attachment, Foc::Button(hit) => hit, Foc::None => return,
+            };
+            if matches!(hit, EHit::FullView | EHit::Cancel | EHit::Save | EHit::Delete | EHit::Duplicate) { return; }
+            self.hit_rect(&hit)
+        };
+        if r.h <= 0.0 || self.body.h <= 0.0 { return; }
+        let delta = if r.y < self.body.y { r.y - self.body.y - 8.0 } else { (r.bottom() + 8.0 - self.body.bottom()).max(0.0) };
+        self.scroll = (self.scroll + delta).clamp(0.0, (self.scroll_height - self.body.h).max(0.0));
     }
 
     // ---------------- drawing ----------------
@@ -974,38 +1201,73 @@ impl Editor {
         self.hits.push((EHit::AddReminderButton, r));
     }
 
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, m: &Metrics, focused: bool, today: NaiveDate) {
+    fn action_button(&mut self, p: &mut Painter, pal: &Palette, r: Rect, hit: EHit, icon: Option<&str>, label: &str) {
+        use super::kit::{self, Ix, Role};
+        let ix = Ix::of(self.hover == Some(hit), self.pressed == Some(hit));
+        let key = kit::key(("event-editor", hit));
+        if label.is_empty() {
+            kit::fill(p, key, r, tk::RADIUS, pal.hover, pal.press, ix);
+            if let Some(icon) = icon { p.icon(icon, 14.0, r.cx(), r.cy(), pal.muted); }
+        } else {
+            kit::button(p, pal, key, r, icon, label, Role::Subtle, ix);
+        }
+        if self.focus == Foc::Button(hit) { mdshared_ui::focus::draw_ring(p, pal, r, tk::RADIUS); }
+        self.hits.push((hit, r));
+    }
+
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, win: Rect, bounds: Rect, m: &Metrics, focused: bool, today: NaiveDate) {
         self.today = today;
         self.hits.clear();
         self.area = win;
         let labels = self.labels();
         let td = date_of(today);
-        let n_rows = self.rows.len().max(1);
-        // the rows under the (absent) title: the title field, when, repeat and reminders, where, guests, notes
-        // the guest field is as high as its chips need at the card's width
-        let card_w = W.min(win.w - 32.0).max(200.0);
-        let guest_lay = self.guest_tf.layout(p, Rect::new(0.0, 0.0, card_w - 2.0 * overlay::DIALOG_PAD - 32.0, ROW));
-        let guest_h = guest_lay.height.max(ROW);
-        let overlap = self.overlap_lines();
-        let content_h = 40.0 + GAP + ROW + GAP + ROW + (n_rows.saturating_sub(1)) as f32 * (ROW + 8.0) + GAP + ROW + GAP + ROW + GAP + guest_h + GAP + NOTES_H
-            + if overlap.is_empty() { 0.0 } else { 8.0 + overlap.len() as f32 * 18.0 }
-            + if self.organizer && !self.guests.is_empty() { 30.0 } else { 0.0 }
-            + if self.grant_revoked || self.error.is_some() { 24.0 } else { 0.0 };
+        let card_w = if self.full_view { W } else { SIDE_W }.min(bounds.w);
+        let card_x = if self.full_view { bounds.cx() - card_w / 2.0 } else { bounds.right() - card_w };
+        let card = Rect::new(card_x, bounds.y, card_w, bounds.h);
+        self.panel = card;
+        if self.full_view { p.fill(bounds, pal.page); }
+        let n_rows = if self.use_default { 0 } else { self.rows.len() };
         let can_save = self.can_save();
         let label = if !can_save && self.busy { "Saving\u{2026}" } else { self.send_label() };
-        let dlg = event_dialog(content_h, label);
+        let mut dlg = event_dialog(0.0, label);
+        dlg.title = if self.is_new() { "New event" } else { "Edit event" }.into();
         let at = |a: EHit, b: EHit| if self.hover == Some(a) { Some(0) } else if self.hover == Some(b) { Some(1) } else { None };
-        let look = super::dialog::Look { disabled: 0, hover: at(EHit::Cancel, EHit::Save), pressed: if self.pressed == Some(EHit::Cancel) { Some(0) } else if self.pressed == Some(EHit::Save) { Some(1) } else { None }, focus: None };
-        let look = super::dialog::Look { disabled: u32::from(!can_save) << 1, ..look };
-        let (fr, _) = dlg.frame(p, pal, win, m.text, look, 1.0, super::kit::key("cal-event-editor"));
-        let (card, foot) = (fr.card, fr.foot);
-        let x0 = fr.content.x;
-        let iw = fr.content.w;
-        let mut y = fr.content.y;
+        let look = super::dialog::Look {
+            disabled: u32::from(!can_save) << 1, hover: at(EHit::Cancel, EHit::Save),
+            pressed: match self.pressed { Some(EHit::Cancel) => Some(0), Some(EHit::Save) => Some(1), _ => None },
+            focus: match self.focus { Foc::Button(EHit::Cancel) => Some(0), Foc::Button(EHit::Save) => Some(1), _ => None },
+        };
+        let fr = dlg.frame_at(p, pal, card, m.text + 4.0, super::dialog::Dialog::title_extra(m.text), look, super::kit::key("cal-event-editor"));
+        let (view_icon, view_label) = if self.full_view { (icons::SIDEBAR_RIGHT, "Side panel") } else { (icons::MONITOR, "Full view") };
+        let view_w = button::width_with_icon(p, view_label, button::Kind::Subtle);
+        self.action_button(p, pal, Rect::new(card.right() - view_w - 18.0, card.y + 17.0, view_w, ROW), EHit::FullView, Some(view_icon), view_label);
+        self.body = fr.content;
+        let x0 = self.body.x;
+        let iw = (self.body.w - 8.0).max(0.0);
+        let field_x = x0 + 32.0;
+        let field_w = (iw - 32.0).max(0.0);
+        let timed = !self.all_day.on();
+        let date_w = if timed { 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W } else { 150.0 };
+        let wide = field_w >= 2.0 * date_w + 36.0 + 103.0;
+        let show_send = self.organizer && !self.guests.is_empty();
+        let guest_h = self.guest_tf.layout(p, Rect::new(field_x, 0.0, field_w, ROW)).height.max(ROW);
+        let overlap = self.overlap_lines();
+        let notes_offset = 40.0 + GAP + if wide { ROW + GAP } else { 2.0 * ROW + 8.0 + GAP }
+            + if timed { ROW + GAP + 17.0 } else { 0.0 }
+            + ROW + GAP + ROW + 22.0 + GAP + ROW + n_rows.max(1) as f32 * (ROW + 6.0) + GAP
+            + 2.0 * (ROW + GAP) + guest_h + GAP + if show_send { 30.0 } else { 0.0 };
+        self.scroll_height = notes_offset + NOTES_H + GAP + ROW + GAP + self.attachment_ids().count() as f32 * (ROW + 6.0)
+            + if overlap.is_empty() { 0.0 } else { 8.0 + overlap.len() as f32 * 18.0 } + 8.0;
+        if std::mem::take(&mut self.reveal_notes) {
+            self.scroll = (notes_offset + NOTES_H + GAP - self.body.h).max(0.0);
+        }
+        self.scroll = self.scroll.clamp(0.0, (self.scroll_height - self.body.h).max(0.0));
+        let content_clip = p.clip(self.body);
+        let mut y = self.body.y - self.scroll;
         let ring = true;
         // title and calendar
-        let cal_w = 170.0;
-        let tr = Rect::new(x0, y, iw - cal_w - GAP, 40.0);
+        let cal_w = (iw * 0.38).min(170.0);
+        let tr = Rect::new(x0, y, (iw - cal_w - GAP).max(0.0), 40.0);
         crate::ui::fieldstyle::draw_framed(p, pal, tr, &mut self.title, field::Look { focused: self.focus == Foc::Title, ..Default::default() }, crate::ui::caret::on(self.focus == Foc::Title && focused, tr));
         self.hits.push((EHit::Title, tr));
         let cal = self.cals.get(self.cal).cloned().unwrap_or_default();
@@ -1013,58 +1275,86 @@ impl Editor {
         y += 40.0 + GAP;
         // when
         self.icon_row(p, pal, x0, y, icons::CLOCK);
-        let mut x = x0 + 32.0;
-        let pick_w = if self.all_day.on() { 150.0 } else { 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W };
-        self.start_r = Rect::new(x, y, pick_w, ROW);
+        let pick_w = if wide { date_w } else { date_w.min((field_w - 145.0).max(90.0)) };
+        if !wide {
+            p.text(Face::Ui, m.text_small, field_x, y + ROW / 2.0, "Starts", pal.muted, 44.0);
+            p.text(Face::Ui, m.text_small, field_x, y + ROW * 1.5 + 8.0, "Ends", pal.muted, 44.0);
+        }
+        self.start_r = Rect::new(field_x + if wide { 0.0 } else { 45.0 }, y, pick_w, ROW);
         datepicker::draw(p, pal, self.start_r, &mut self.start, &labels, datepicker::Look { date_focused: self.focus == Foc::StartDate && focused, time_focused: self.focus == Foc::StartTime && focused, ring, ..Default::default() });
         self.hits.push((EHit::Start, self.start_r));
-        x = self.start_r.right() + 10.0;
-        p.text(Face::Ui, tk::TEXT, x, y + ROW / 2.0, "to", pal.muted, 20.0);
-        x += 26.0;
-        self.end_r = Rect::new(x, y, pick_w, ROW);
+        if wide { p.text(Face::Ui, tk::TEXT, self.start_r.right() + 10.0, y + ROW / 2.0, "to", pal.muted, 20.0); }
+        else { y += ROW + 8.0; }
+        self.end_r = Rect::new(if wide { self.start_r.right() + 36.0 } else { self.start_r.x }, y, pick_w, ROW);
         datepicker::draw(p, pal, self.end_r, &mut self.end, &labels, datepicker::Look { date_focused: self.focus == Foc::EndDate && focused, time_focused: self.focus == Foc::EndTime && focused, ring, ..Default::default() });
         self.hits.push((EHit::End, self.end_r));
-        // all day: right-aligned when it fits, else under
-        let tg = Rect::new((card.right() - overlay::DIALOG_PAD - 40.0 - 66.0).max(self.end_r.right() + 12.0), y + 6.0, toggle::TOGGLE_W, toggle::TOGGLE_H);
+        let tg = Rect::new(x0 + iw - 91.0, y + 6.0, toggle::TOGGLE_W, toggle::TOGGLE_H);
         toggle::draw_toggle(p, pal, tg, &self.all_day, toggle::Look { hovered: self.hover == Some(EHit::AllDay), ..Default::default() });
         p.text(Face::Ui, tk::TEXT, tg.right() + 8.0, y + ROW / 2.0, "All day", pal.text, 60.0);
-        self.hits.push((EHit::AllDay, Rect::new(tg.x, y, tg.w + 70.0, ROW)));
-        let hint = if self.all_day.on() { String::new() } else { match &self.tz { Some(z) if z.as_str() != crate::platform::local_tz() => format!("{z} · {}", ce::your_time(self.start_dt(), self.end_dt(), false, z)), _ => String::new() } };
-        if !hint.is_empty() { p.text(Face::Ui, tk::TEXT_SMALL, x0 + 32.0, y + ROW + 8.0, &hint, pal.muted, 520.0); }
+        let all_day = Rect::new(tg.x, y, tg.w + 70.0, ROW);
+        if focused && self.focus == Foc::Button(EHit::AllDay) { mdshared_ui::focus::draw_ring(p, pal, all_day, tk::RADIUS); }
+        self.hits.push((EHit::AllDay, all_day));
         y += ROW + GAP;
-        // repeat and reminders
+        if timed {
+            self.icon_row(p, pal, x0, y, icons::GLOBE);
+            let zone = Rect::new(field_x + 78.0, y, (field_w - 78.0).max(0.0), ROW);
+            p.text(Face::Ui, m.text_small, field_x, zone.cy(), "Time zone", pal.muted, 76.0);
+            let on = self.focus == Foc::Zone && focused;
+            crate::ui::fieldstyle::draw_framed(p, pal, zone, &mut self.zone, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, zone));
+            self.hits.push((EHit::Zone, zone));
+            let hint = self.time_zone().filter(|z| *z != crate::platform::local_tz() && crate::recurrence::tz_of(z).is_some())
+                .map(|z| ce::your_time(self.start_dt(), self.end_dt(), false, z))
+                .unwrap_or_else(|| "IANA time zone, e.g. Europe/Istanbul".into());
+            p.text(Face::Ui, m.text_small, field_x, y + ROW + 11.0, &hint, pal.muted, field_w);
+            y += ROW + GAP + 17.0;
+        }
+        let half = (field_w - 8.0) / 2.0;
+        let third = (field_w - 16.0) / 3.0;
+        // repeat, availability and visibility
         self.icon_row(p, pal, x0, y, icons::RELOAD);
         let rep = match self.repeat { 5 => self.custom.as_ref().map(|r| r.summary()).unwrap_or_else(|| "Custom".into()), i => REPEATS[(i as usize).min(4)].to_string() };
-        self.dropdown(p, pal, Rect::new(x0 + 32.0, y, 260.0, ROW), &rep, EHit::Repeat, None);
-        let bx = x0 + 32.0 + 260.0 + 24.0;
-        p.icon(icons::BELL, 16.0, bx + 8.0, y + ROW / 2.0, pal.muted);
-        let mut ry = y;
-        if self.rows.is_empty() {
-            self.dropdown(p, pal, Rect::new(bx + 32.0, ry, 220.0, ROW), &self.reminder_placeholder(), EHit::AddReminder, None);
+        self.dropdown(p, pal, Rect::new(field_x, y, half, ROW), &rep, EHit::Repeat, None);
+        let fb = if self.freebusy == 1 { "Show as free" } else { "Show as busy" };
+        self.dropdown(p, pal, Rect::new(field_x + half + 8.0, y, half, ROW), fb, EHit::FreeBusy, None);
+        y += ROW + GAP;
+        self.icon_row(p, pal, x0, y, icons::EYE);
+        let privacy = self.visibility_index();
+        let visibility = format!("Visibility · {}", ce::PRIVACY_LABELS[privacy]);
+        let option_w = if self.organizer { third } else { half };
+        self.dropdown(p, pal, Rect::new(field_x, y, option_w, ROW), &visibility, EHit::Visibility, None);
+        let color_name = match self.color_index() {
+            0 => "Calendar colour",
+            i => EVENT_COLORS.get(i - 1).map_or("Custom colour", |c| c.0),
+        };
+        let swatch = self.color.as_deref().and_then(color_dot).or(Some(cal.2));
+        self.dropdown(p, pal, Rect::new(field_x + option_w + 8.0, y, option_w, ROW), color_name, EHit::Color, swatch);
+        if self.organizer {
+            let status = ce::STATUS_LABELS[self.status.clamp(0, 2) as usize];
+            self.dropdown(p, pal, Rect::new(field_x + 2.0 * (option_w + 8.0), y, option_w, ROW), status, EHit::Status, None);
+        }
+        p.text(Face::Ui, m.text_small, field_x, y + ROW + 14.0, ce::PRIVACY_HINTS[privacy], pal.muted, field_w);
+        y += ROW + 22.0 + GAP;
+        self.icon_row(p, pal, x0, y, icons::BELL);
+        let defaults = "Use calendar default reminders";
+        let dr = checkbox::rect(p, Rect::new(field_x, y, field_w, ROW), defaults);
+        checkbox::draw(p, pal, dr, defaults, if self.use_default { State::Checked } else { State::Unchecked },
+            ChoiceLook { hovered: self.hover == Some(EHit::Defaults), focused: self.focus == Foc::Button(EHit::Defaults), ..Default::default() });
+        self.hits.push((EHit::Defaults, dr));
+        y += ROW;
+        let add_w = button::width_with_icon(p, "Add", button::Kind::Subtle);
+        let reminder_w = (field_w - add_w - 40.0).max(0.0);
+        if n_rows == 0 {
+            self.dropdown(p, pal, Rect::new(field_x, y, reminder_w, ROW), &self.reminder_placeholder(), EHit::AddReminder, None);
         } else {
-            for i in 0..self.rows.len() {
+            for i in 0..n_rows {
+                let ry = y + i as f32 * (ROW + 6.0);
                 let label = reminders::row_label(&self.rows[i].row);
-                self.dropdown(p, pal, Rect::new(bx + 32.0, ry, 220.0, ROW), &label, EHit::Reminder(i), None);
-                let xr = Rect::new(bx + 32.0 + 224.0, ry, 28.0, ROW);
-                let hit = EHit::RemoveReminder(i);
-                super::kit::fill(p, super::kit::key(("event-editor", hit)), xr.inset(2.0), tk::RADIUS, pal.hover, pal.press,
-                    super::kit::Ix::of(self.hover == Some(hit), self.pressed == Some(hit)));
-                p.icon(icons::CROSS, 12.0, xr.cx(), xr.cy(), pal.muted);
-                self.hits.push((EHit::RemoveReminder(i), xr));
-                if i == 0 {
-                    let w = button::width_with_icon(p, "Add", button::Kind::Subtle);
-                    let ar = Rect::new(xr.right() + 4.0, ry, w, ROW);
-                    self.draw_add_reminder(p, pal, ar);
-                }
-                ry += ROW + 8.0;
+                self.dropdown(p, pal, Rect::new(field_x, ry, reminder_w, ROW), &label, EHit::Reminder(i), None);
+                self.action_button(p, pal, Rect::new(field_x + reminder_w + 4.0, ry, 28.0, ROW), EHit::RemoveReminder(i), Some(icons::CROSS), "");
             }
         }
-        if self.rows.is_empty() {
-            let w = button::width_with_icon(p, "Add", button::Kind::Subtle);
-            let ar = Rect::new(bx + 32.0 + 224.0, y, w, ROW);
-            self.draw_add_reminder(p, pal, ar);
-        }
-        y = ry.max(y + ROW) + if self.rows.len() > 1 { 0.0 } else { 0.0 } + GAP - if self.rows.len() > 1 { 8.0 } else { 0.0 };
+        self.draw_add_reminder(p, pal, Rect::new(field_x + field_w - add_w, y, add_w, ROW));
+        y += n_rows.max(1) as f32 * (ROW + 6.0) + GAP;
         // where
         self.icon_row(p, pal, x0, y, icons::INFO);
         let lr = Rect::new(x0 + 32.0, y, iw - 32.0, ROW);
@@ -1089,9 +1379,9 @@ impl Editor {
         self.guest_frame = gf;
         self.guest_layout = lay;
         y = gf.bottom() + GAP;
-        if self.organizer && !self.guests.is_empty() {
+        if show_send {
             let rr = checkbox::rect(p, Rect::new(x0 + 28.0, y - 4.0, iw - 28.0, 28.0), "Send invitations to participants");
-            let cl = ChoiceLook { hovered: self.hover == Some(EHit::Send), ..Default::default() };
+            let cl = ChoiceLook { hovered: self.hover == Some(EHit::Send), focused: focused && self.focus == Foc::Button(EHit::Send), ..Default::default() };
             checkbox::draw(p, pal, rr, "Send invitations to participants", if self.send { State::Checked } else { State::Unchecked }, cl);
             self.hits.push((EHit::Send, rr));
             y += 30.0;
@@ -1107,6 +1397,26 @@ impl Editor {
         self.notes.draw_bars(p, pal, Area::new(self.notes_rect, Face::Ui, tk::TEXT, p.scale), false);
         self.hits.push((EHit::Notes, nr));
         y = nr.bottom() + GAP;
+        self.icon_row(p, pal, x0, y, icons::CLIP);
+        let ar = Rect::new(field_x, y, (field_w - add_w - 8.0).max(0.0), ROW);
+        let on = self.focus == Foc::Attachment && focused;
+        crate::ui::fieldstyle::draw_framed(p, pal, ar, &mut self.attachment, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, ar));
+        self.hits.push((EHit::Attachment, ar));
+        self.action_button(p, pal, Rect::new(ar.right() + 8.0, y, add_w, ROW), EHit::AddAttachment, Some(icons::PLUS), "Add");
+        y += ROW + GAP;
+        let attachments: Vec<_> = self.attachment_ids().map(|id| {
+            let link = &self.links[id];
+            let href = link["href"].as_str();
+            let label = link["title"].as_str().or(href).unwrap_or("Attachment").to_string();
+            (label, href.and_then(ce::attachment_url).is_some())
+        }).collect();
+        for (i, (label, can_open)) in attachments.iter().enumerate() {
+            let link = Rect::new(field_x, y, (field_w - 36.0).max(0.0), ROW);
+            if *can_open { self.action_button(p, pal, link, EHit::OpenAttachment(i), Some(icons::CLIP), label); }
+            else { p.text(Face::Ui, m.text, link.x + 8.0, link.cy(), label, pal.text, link.w - 8.0); }
+            self.action_button(p, pal, Rect::new(link.right() + 6.0, y, 30.0, ROW), EHit::RemoveAttachment(i), Some(icons::CROSS), "");
+            y += ROW + 6.0;
+        }
         // the overlap warning: a notice, not a block (Bulwark #1685)
         if !overlap.is_empty() {
             let ink = pal.warn;
@@ -1115,31 +1425,28 @@ impl Editor {
                 if i == 0 { p.icon(icons::WARN, 14.0, x0 + 8.0, ly, ink); }
                 p.text(Face::Ui, m.text_small, x0 + 32.0, ly, line, pal.text, iw - 32.0);
             }
-            y += 8.0 + overlap.len() as f32 * 18.0;
         }
+        p.restore(content_clip);
+        self.bar.draw(p, pal, self.extent(), false);
         let error = if self.grant_revoked { Some(GRANT_REVOKED) } else { self.error.as_deref() };
         if let Some(e) = error {
-            p.text(Face::Ui, m.text_small, x0, y + 8.0, e, tk::danger_ink(pal), iw);
+            let r = Rect::new(x0, self.body.bottom() - 38.0, iw, 38.0);
+            p.frame(r, tk::RADIUS, pal.popup, pal.line);
+            p.paragraph_wrapped(Face::Ui, m.text_small, r.x + 8.0, r.y + 4.0, (r.w - 16.0).max(0.0), e, tk::danger_ink(pal), mdshared_ui::gfx::Wrap::Anywhere);
+            self.hits.push((EHit::Error, r));
         }
         // the footer
+        let foot = fr.foot;
+        let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
         let by = foot.y + (overlay::DIALOG_FOOTER - 32.0) / 2.0;
         let mut fx = foot.x + overlay::DIALOG_PAD;
         if self.deletable() {
-            let w = button::width_with_icon(p, "Delete", button::Kind::Subtle);
-            let dr = Rect::new(fx, by, w, 32.0);
-            super::kit::button(p, pal, super::kit::key(("event-editor", EHit::Delete)), dr, Some(icons::DELETE), "Delete",
-                super::kit::Role::Subtle, super::kit::Ix::of(self.hover == Some(EHit::Delete), self.pressed == Some(EHit::Delete)));
-            self.hits.push((EHit::Delete, dr));
-            fx = dr.right() + 8.0;
-        }
-        let fb = if self.freebusy == 1 { "Show as free" } else { "Show as busy" };
-        self.dropdown(p, pal, Rect::new(fx, by + 2.0, 140.0, 28.0), fb, EHit::FreeBusy, None);
-        // only the organizer sets an event's status: an invitation's is theirs (Bulwark #1909)
-        let (cancel, save) = (fr.buttons[0], fr.buttons[1]);
-        // never over Cancel and Save on a narrow card
-        if self.organizer && fx + 148.0 + 124.0 + 8.0 <= cancel.x {
-            let st = ce::STATUS_LABELS[self.status.clamp(0, 2) as usize];
-            self.dropdown(p, pal, Rect::new(fx + 148.0, by + 2.0, 124.0, 28.0), st, EHit::Status, None);
+            let narrow = cancel.x - fx < 200.0;
+            for (hit, icon, label) in [(EHit::Delete, icons::DELETE, "Delete"), (EHit::Duplicate, icons::PLUS, "Duplicate")] {
+                let w = if narrow { 32.0 } else { button::width_with_icon(p, label, button::Kind::Subtle) };
+                self.action_button(p, pal, Rect::new(fx, by, w, ROW), hit, Some(icon), if narrow { "" } else { label });
+                fx += w + 6.0;
+            }
         }
         dlg.finish(p, pal, &fr);
         if can_save { self.hits.push((EHit::Save, save)); }
@@ -1185,13 +1492,12 @@ impl Editor {
         }
         if let Some(c) = self.cust.as_mut() { c.draw(p, pal, win, focused, today); }
         if let Some(d) = self.drop.as_mut() { d.draw_menu(p, pal, self.area); }
-        if self.focus == Foc::Notes || self.focus == Foc::Location { let _ = draw_ring; }
     }
 }
 
 /// The editor's single-line fields, for the pointer's editing (`ui::textin`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextKey { Title, Location, Link, Guests, N, Count }
+pub enum TextKey { Title, Zone, Location, Link, Guests, Attachment, N, Count }
 
 fn text_key(k: RText) -> TextKey { match k { RText::N => TextKey::N, RText::Count => TextKey::Count } }
 
@@ -1202,11 +1508,14 @@ impl Editor {
         self.drop = None;
         match k {
             TextKey::Title => self.focus = Foc::Title,
+            TextKey::Zone => self.focus = Foc::Zone,
+            TextKey::Attachment => self.focus = Foc::Attachment,
             TextKey::Location => self.focus = Foc::Location,
             TextKey::Link => self.focus = Foc::Link,
             TextKey::Guests => { self.focus = Foc::Guests; self.guest_tf.focus_text(); }
             TextKey::N | TextKey::Count => if let Some(c) = self.cust.as_deref_mut() { c.focus_text(if k == TextKey::N { RText::N } else { RText::Count }); },
         }
+        self.refresh_suggestions();
     }
 
     /// Where `h` was last drawn (nothing when it was not).
@@ -1219,10 +1528,12 @@ impl textin::Fields for Editor {
     fn text_at(&self, x: f32, y: f32) -> Option<TextKey> {
         // a list, a calendar or the custom dialog's until date open takes the press first
         if self.busy || self.drop.as_ref().is_some_and(Drop::is_open) || self.start.is_open() || self.end.is_open() { return None; }
-        let top = self.hits.iter().rev().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h);
+        let top = self.hit_at(x, y);
         if let Some(c) = self.cust.as_ref() { return c.text_at(x, y).map(text_key); }
         match (self.cust.as_ref(), top) {
             (None, Some(EHit::Title)) => Some(TextKey::Title),
+            (None, Some(EHit::Zone)) => Some(TextKey::Zone),
+            (None, Some(EHit::Attachment)) => Some(TextKey::Attachment),
             (None, Some(EHit::Location)) => Some(TextKey::Location),
             (None, Some(EHit::Link)) => Some(TextKey::Link),
             (None, Some(EHit::Guests)) => Some(TextKey::Guests),
@@ -1238,6 +1549,8 @@ impl textin::Fields for Editor {
         }
         match self.focus {
             Foc::Title => Some(TextKey::Title),
+            Foc::Zone => Some(TextKey::Zone),
+            Foc::Attachment => Some(TextKey::Attachment),
             Foc::Location => Some(TextKey::Location),
             Foc::Link => Some(TextKey::Link),
             Foc::Guests if self.guest_tf.focused_token().is_none() => Some(TextKey::Guests),
@@ -1247,8 +1560,11 @@ impl textin::Fields for Editor {
 
     fn text_slots(&mut self) -> Vec<Slot<'_, TextKey>> {
         let (tr, lr, kr) = (self.hit_rect(&EHit::Title), self.hit_rect(&EHit::Location), self.hit_rect(&EHit::Link));
+        let (zr, ar) = (self.hit_rect(&EHit::Zone), self.hit_rect(&EHit::Attachment));
         let mut v = vec![
             Slot { key: TextKey::Title, field: Field::Framed(&mut self.title), input: &mut self.title_in, r: tr },
+            Slot { key: TextKey::Zone, field: Field::Framed(&mut self.zone), input: &mut self.zone_in, r: zr },
+            Slot { key: TextKey::Attachment, field: Field::Framed(&mut self.attachment), input: &mut self.attachment_in, r: ar },
             Slot { key: TextKey::Location, field: Field::Framed(&mut self.location), input: &mut self.location_in, r: lr },
             Slot { key: TextKey::Link, field: Field::Framed(&mut self.link), input: &mut self.link_in, r: kr },
             Slot { key: TextKey::Guests, field: Field::Token(&mut self.guest_tf, self.guest_layout.clone()), input: &mut self.guest_in, r: self.guest_frame },
@@ -1268,12 +1584,14 @@ impl textin::Fields for Editor {
             TextKey::N | TextKey::Count => {
                 if let Some(c) = self.cust.as_deref_mut() { c.text_edited(if k == TextKey::N { RText::N } else { RText::Count }); }
             }
+            TextKey::Zone | TextKey::Attachment => self.error = None,
             TextKey::Title | TextKey::Location | TextKey::Link => {}
         }
     }
 
     fn text_menu_open(&self) -> bool {
         self.title_in.menu_open() || self.location_in.menu_open() || self.link_in.menu_open() || self.guest_in.menu_open()
+            || self.zone_in.menu_open() || self.attachment_in.menu_open()
             || self.cust.as_ref().is_some_and(|c| c.text_menu_open())
     }
 }
@@ -1323,7 +1641,62 @@ mod tests {
     fn drawn(e: &mut Editor, gfx: &mut mdshared_ui::gfx::Gfx) {
         let mut bmp = mdshared_text::Bitmap::new(1280, 800);
         let mut p = Painter::new(&mut bmp, gfx, 1.0);
-        e.draw(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(0.0, 0.0, 1280.0, 800.0), &crate::ui::metrics::Metrics::DEFAULT, true, NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+        let area = Rect::new(0.0, 0.0, 1280.0, 800.0);
+        e.draw(&mut p, &mdshared_ui::theme::LIGHT, area, area, &crate::ui::metrics::Metrics::DEFAULT, true, NaiveDate::from_ymd_opt(2026, 11, 27).unwrap());
+    }
+
+    #[test]
+    fn rereview_hidden_time_notes_only_save_keeps_imported_duration() {
+        for (start, duration) in [("2026-11-27T09:30:00", "PT3H"), ("2026-11-27T09:30:00", "P1DT2H")] {
+            let event = serde_json::json!({"id":"e", "title":"Review", "start":start, "duration":duration,
+                "showWithoutTime":true, "calendarIds":{"c1":true}});
+            let mut ed = Editor::edit(event, "e".into(), None, &cals(), vec![]);
+            ed.set_notes("Updated notes");
+            let out = ed.save_out().unwrap();
+            let (data, _) = ce::build_data(&out.form, out.event.as_ref(), None);
+            assert_eq!(serde_json::Value::Object(data), serde_json::json!({"description":"Updated notes"}));
+        }
+    }
+
+    #[test]
+    fn pr41_copy_keeps_conservative_visibility_for_an_unknown_value() {
+        let event = serde_json::json!({"id":"e", "privacy":"x-private", "calendarIds":{"c1":true}});
+        let mut ed = Editor::duplicate(event, None, &cals(), vec![]);
+        let out = ed.save_out().unwrap();
+        let (data, _) = ce::build_data(&out.form, None, None);
+        assert_eq!(data["privacy"], "private");
+    }
+
+    #[test]
+    fn pr41_full_view_date_pickers_do_not_overlap_all_day() {
+        let mut ed = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        ed.full_view = true;
+        let mut bmp = mdshared_text::Bitmap::new(850, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let win = Rect::new(0.0, 0.0, 850.0, 800.0);
+        let bounds = Rect::new(170.0, 0.0, 680.0, 800.0);
+        ed.draw(&mut p, &mdshared_ui::theme::LIGHT, win, bounds, &Metrics::DEFAULT, true, dt("2026-11-27T14:00:00").date());
+        assert!(ed.end_r.right() <= ed.hit_rect(&EHit::AllDay).x || ed.end_r.bottom() <= ed.hit_rect(&EHit::AllDay).y);
+    }
+
+    #[test]
+    fn pr41_all_day_and_send_invitations_are_keyboard_stops() {
+        let mut ed = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec!["me@example.test".into()], "UTC".into(), None);
+        ed.add_guest_text("guest@example.test").unwrap();
+        drawn(&mut ed, &mut mdshared_ui::gfx::Gfx::new());
+        for hit in [EHit::AllDay, EHit::Send] {
+            assert!(ed.stops().contains(&Stop::Field(Foc::Button(hit))), "missing {hit:?}");
+        }
+    }
+
+    #[test]
+    fn pr41_leaving_the_guest_field_closes_its_suggestions() {
+        let mut ed = Editor::new_event(dt("2026-11-27T14:00:00"), dt("2026-11-27T15:00:00"), false, &cals(), vec![], "UTC".into(), None);
+        ed.focus = Foc::Guests;
+        ed.sug.push(Suggestion { name: "Guest".into(), email: "guest@example.test".into(), group: None });
+        ed.focus_text(TextKey::Title);
+        assert!(ed.sug.is_empty());
     }
 
     /// Where the title's text has `prefix` before it (half a pixel past that stop).
@@ -1509,7 +1882,7 @@ mod tests {
     fn an_event_in_another_zone_says_so_and_shows_your_time() {
         let ev = json!({"@type": "Event", "title": "NY", "start": "2026-06-10T09:00:00", "duration": "PT1H", "timeZone": "America/New_York", "calendarIds": {"c1": true}});
         let e = Editor::edit(ev, String::new(), None, &cals(), vec![]);
-        assert_eq!(e.tz.as_deref(), Some("America/New_York"));
+        assert_eq!(e.time_zone(), Some("America/New_York"));
         let hint = ce::your_time(e.start_dt(), e.end_dt(), false, "America/New_York");
         if crate::platform::local_tz() == "America/New_York" { assert!(hint.is_empty()); } else { assert!(hint.starts_with("Your time: "), "{hint}"); }
     }
@@ -1532,9 +1905,9 @@ mod tests {
         let l = crate::calendar::fetch_all(&c).unwrap();
         let ev = l.events.iter().find(|e| e["title"] == "Zone probe").cloned().expect("event read back");
         let e = Editor::edit(ev, String::new(), None, &l.cals, vec![]);
-        let hint = ce::your_time(e.start_dt(), e.end_dt(), false, e.tz.as_deref().unwrap());
+        let hint = ce::your_time(e.start_dt(), e.end_dt(), false, e.time_zone().unwrap());
         eprintln!("zone {zone}, local {local}: editor shows {} with hint {hint:?}", e.start_dt());
-        assert_eq!(e.tz.as_deref(), Some(zone));
+        assert_eq!(e.time_zone(), Some(zone));
         assert_eq!(e.start_dt().time().hour(), 9);
         assert!(hint.starts_with("Your time: "));
         let task = l.events.iter().find(|e| e["title"] == "Task probe").cloned().expect("task read back");
@@ -1665,6 +2038,87 @@ mod tests {
         assert_eq!(reminders::row_label(&f.rows[0].row), "15 minutes before");
         e.choose(DropKind::Reminder(Some(0)), 0);
         assert!(e.form().rows.is_empty(), "No reminder removes the row");
+    }
+
+    #[test]
+    fn editor_options_round_trip_and_clearing_an_option_keeps_other_links() {
+        let mut calendars = cals();
+        calendars[0]["defaultAlertsWithTime"] = json!({"default": {"trigger": {"@type": "OffsetTrigger", "offset": "-PT15M", "relativeTo": "start"}}});
+        let source = json!({"id":"e", "title":"Review", "start":"2026-11-27T14:00:00", "duration":"PT1H",
+            "timeZone":"Europe/Berlin", "privacy":"private", "calendarIds":{"c1":true}, "color":"#5e3d72",
+            "useDefaultAlerts":false, "links":{"icon":{"href":"https://example.org/icon.png", "rel":"icon"}}});
+        let mut editor = Editor::edit(source.clone(), "e".into(), None, &calendars, vec![]);
+        let unchanged = ce::build_data(&editor.form(), Some(&source), None).0;
+        assert!(unchanged.get("color").is_none() && unchanged.get("privacy").is_none() && unchanged.get("links").is_none());
+
+        editor.zone.field_mut().set_text("Europe/Istanbul");
+        editor.choose(DropKind::Visibility, 2);
+        editor.choose(DropKind::Color, 2);
+        editor.activate(EHit::Defaults);
+        editor.attachment.field_mut().set_text("https://example.org/agenda.pdf");
+        let out = editor.save_out().unwrap();
+        let (patch, _) = ce::build_data(&out.form, out.event.as_ref(), None);
+        assert_eq!(patch["timeZone"], "Europe/Istanbul");
+        assert_eq!(patch["privacy"], "secret");
+        assert_eq!(patch["color"], EVENT_COLORS[1].1);
+        assert_eq!(patch["alerts"]["default"], calendars[0]["defaultAlertsWithTime"]["default"]);
+        assert_eq!(patch["links/attachment1"]["rel"], "enclosure");
+        let mut saved = source;
+        crate::calendar::apply_event_patch(&mut saved, &patch);
+        let mut reopened = Editor::edit(saved.clone(), "e".into(), None, &calendars, vec![]);
+        assert_eq!(reopened.form(), out.form);
+        assert!(!reopened.has_unsaved_changes());
+
+        reopened.choose(DropKind::Color, 0);
+        reopened.activate(EHit::RemoveAttachment(0));
+        reopened.activate(EHit::Defaults);
+        let clearing = ce::build_data(&reopened.form(), Some(&saved), None).0;
+        assert!(clearing["color"].is_null() && clearing.contains_key("color"));
+        assert_eq!(clearing.get("links/attachment1"), Some(&Value::Null));
+        assert!(!clearing.contains_key("links") && !clearing.contains_key("links/icon"));
+        assert_eq!(clearing["useDefaultAlerts"], false);
+        assert!(clearing["alerts"].is_null());
+        reopened.zone.field_mut().set_text("Made/Up");
+        assert!(reopened.save_out().is_none());
+        reopened.zone.field_mut().set_text("");
+        reopened.attachment.field_mut().set_text("file:///tmp/agenda.pdf");
+        assert!(reopened.save_out().is_none());
+    }
+
+    #[test]
+    fn side_and_full_view_keep_the_same_draft_and_only_visible_fields_take_hits() {
+        let event = json!({"id":"e", "title":"Review", "start":"2026-11-27T14:00:00", "duration":"PT1H", "calendarIds":{"c1":true}});
+        let mut editor = Editor::edit(event, "e".into(), None, &cals(), vec![]);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        editor.set_title("Updated review");
+        editor.set_notes("Notes in progress");
+        let draft = editor.form();
+        let mut bmp = mdshared_text::Bitmap::new(1200, 480);
+        let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let bounds = Rect::new(260.0, 40.0, 940.0, 440.0);
+        let win = Rect::new(0.0, 0.0, 1200.0, 480.0);
+        let mut draw = |ed: &mut Editor| ed.draw(&mut painter, &mdshared_ui::theme::LIGHT, win, bounds, &Metrics::DEFAULT, false, dt("2026-11-27T14:00:00").date());
+        draw(&mut editor);
+        let side = editor.panel;
+        assert_eq!(side.right(), bounds.right());
+        let hidden = editor.hit_rect(&EHit::Attachment);
+        assert_ne!(editor.hit_at(hidden.cx(), hidden.cy()), Some(EHit::Attachment));
+        let full = editor.hit_rect(&EHit::FullView);
+        editor.press(full.cx(), full.cy(), 1);
+        editor.release(full.cx(), full.cy());
+        draw(&mut editor);
+        assert!(editor.full_view && editor.panel.w > side.w);
+        assert_eq!(editor.form(), draft);
+        editor.activate(EHit::FullView);
+        draw(&mut editor);
+        assert_eq!(editor.panel, side);
+        assert_eq!(editor.form(), draft);
+        editor.add_note();
+        draw(&mut editor);
+        assert!(editor.body.contains(editor.notes_rect.cx(), editor.notes_rect.cy()));
+        assert!(editor.notes_focused());
+        editor.activate(EHit::Duplicate);
+        assert_eq!(editor.take_act(), EdAct::Duplicate("e".into()));
     }
 
     #[test]
