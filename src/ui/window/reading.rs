@@ -36,10 +36,15 @@ pub(super) fn fill_security(head: &mut rp::Head, id: &str, m: &Value, client: Op
         h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("X-Spam-AI"))
     }).take(2).count();
     let ai_text = if ai_count == 1 { m[jmap::SPAM_AI_TEXT].as_str() } else { None };
-    let local_delivery = head.spam.is_some() && crate::reader::header(headers, "Received").is_none();
+    let received = crate::reader::header(headers, "Received");
+    if let Some(host) = received.as_deref().and_then(crate::auth::receiving_host) {
+        head.details.set_receiving_host(&host);
+    }
+    let local_delivery = head.spam.is_some() && received.is_none();
     let ai = head.spam.as_ref().filter(|s| !local_delivery && s.header == "X-Spam-Status")
         .and_then(|_| crate::spam::ai_review(headers, ai_text));
-    head.details.set_security(crate::auth::detail_rows(&auth), head.spam.as_ref(), ai, local_delivery);
+    let ai_reported = ["X-Spam-AI", "X-Spam-LLM"].iter().any(|name| crate::reader::header(headers, name).is_some());
+    head.details.set_security(crate::auth::detail_rows(&auth), head.spam.as_ref(), ai, ai_reported, local_delivery);
 }
 
 #[test]
@@ -58,7 +63,7 @@ fn the_demo_banner_and_details_use_the_same_trusted_headers() {
         let mut head = rp::head_of(&msg, &[]);
         fill_security(&mut head, "sample", &msg, None, true);
         let analysis = &head.details.sections.iter().find(|(name, _)| *name == "Spam analysis").unwrap().1;
-        assert!(analysis.iter().any(|(key, value)| key == "AI review" && value == "TRANSACTIONAL"));
+        assert!(analysis.iter().any(|(key, value)| key == "AI verdict" && value == "TRANSACTIONAL"));
         shell.reader.head = Some(head);
         shell.rx.shown_row = Some("sample".into());
         shell.rx.msg = Some(Arc::new(msg.clone()));
@@ -122,7 +127,33 @@ fn smtp_ai_review_requires_a_verified_spam_status() {
     ]});
     let mut head = rp::head_of(&msg, &[]);
     fill_security(&mut head, "sample", &msg, None, true);
-    assert!(!head.details.sections.iter().flat_map(|(_, rows)| rows).any(|(name, _)| name == "AI review"));
+    assert!(!head.details.sections.iter().flat_map(|(_, rows)| rows).any(|(name, _)| name == "AI verdict"));
+}
+
+#[test]
+fn the_details_distinguish_missing_ai_from_an_error_and_name_the_receiving_host() {
+    let msg = json!({"receivedAt": "2026-12-10T09:00:05Z", "headers": [
+        {"name": "X-Spam-Status", "value": "No, score=4.00 required=5.00"},
+        {"name": "Received", "value": "from relay.test (by ignored.test) by mail.example.com with ESMTP"}
+    ]});
+    for value in [None, Some("error; tier=1; error=timeout"), Some("phishing; reason=look-alike site")] {
+        let mut msg = msg.clone();
+        if let Some(value) = value {
+            msg["headers"].as_array_mut().unwrap().insert(1, json!({"name": "X-Spam-AI", "value": value}));
+        }
+        let mut head = rp::head_of(&msg, &[]);
+        fill_security(&mut head, "sample", &msg, None, true);
+        let rows = || head.details.sections.iter().flat_map(|(_, rows)| rows);
+        assert!(rows().any(|(label, value)| label == "Received" && value.ends_with("\nby mail.example.com")));
+        assert!(rows().any(|(label, value)| label == "Verdict" && value == "Suspicious"));
+        assert!(rows().any(|(label, value)| label == "Server header" && value == "X-Spam-Status: No"));
+        let ai = rows().find(|(label, _)| label == "AI verdict").map(|(_, value)| value.as_str());
+        assert_eq!(ai, match value {
+            None => Some("Not run on this message"),
+            Some(v) if v.starts_with("error") => None,
+            _ => Some("PHISHING · look-alike site"),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -166,7 +197,7 @@ fn owner_stalwart_smtp_keeps_checks_between_received_and_return_path() {
     assert_eq!(block, &headers[..9]);
     assert_eq!(crate::reader::header(block, "X-Spam-Result").as_deref(), Some("TRANSACTIONAL (0.1)"));
     assert!(head.details.sections.iter().flat_map(|(_, rows)| rows)
-        .any(|(key, text)| key == "AI review" && text == "TRANSACTIONAL"));
+        .any(|(key, text)| key == "AI verdict" && text == "TRANSACTIONAL"));
 
     // A claimed results header after Return-Path cannot stand in for the server's own.
     let mut planted = msg.clone();
@@ -195,8 +226,7 @@ fn owner_stalwart_local_delivery_shows_clean_and_not_scanned() {
     let spam = head.spam.expect("the local delivery reports clean");
     assert_eq!((spam.verdict, spam.score, spam.header), ("clean", None, "X-Spam-Status"));
     let rows = &head.details.sections.iter().find(|(section, _)| *section == "Spam analysis").unwrap().1;
-    assert!(rows.iter().any(|(label, value)| label == "Scan" && value == "Not scanned"));
-    assert!(rows.iter().all(|(label, _)| label != "AI review" && label != "Score"));
+    assert_eq!(*rows, [("Verdict".into(), "Not scanned".into()), ("Server header".into(), "X-Spam-Status: No".into())]);
 }
 
 #[test]
@@ -230,7 +260,7 @@ fn owner_stalwart_forward_keeps_only_the_receiving_servers_results() {
     let without_return_path: Vec<_> = headers.iter().enumerate().filter(|(i, _)| *i != 8).map(|(_, h)| h.clone()).collect();
     assert_eq!(crate::auth::server_block(&without_return_path, &origin), &headers[..8]);
     let rows = head.details.sections.iter().flat_map(|(_, rows)| rows);
-    assert!(rows.clone().any(|(label, value)| label == "AI review" && value == "TRANSACTIONAL"));
+    assert!(rows.clone().any(|(label, value)| label == "AI verdict" && value == "TRANSACTIONAL"));
     assert!(rows.clone().any(|(label, value)| label == "DKIM" && value == "Pass · stripe.example.test"));
     assert!(rows.clone().all(|(_, value)| !value.contains("older.example.test")));
 }
@@ -2710,7 +2740,7 @@ impl Shell {
             Part::Star => self.reader_tool(cx, Tool::Star),
             // the sender's avatar, name or address: its menu (copy, contacts, write, search)
             Part::Sender => self.sender_menu(cx),
-            // the "to me" line shows or folds the full To/Cc list; "Hide details" folds the same
+            // The recipient line and the visible link toggle the same details.
             Part::ToMe | Part::Details => self.reader.toggle_recipients(),
             // each card's buttons answer that message; the reply bar answers the newest
             Part::CardReply(i) => self.card_answer(cx, Kind::Reply, i as usize),

@@ -25,10 +25,12 @@ use crate::ui_types::Raster;
 use mdshared_ui::controls::{button, menu_button};
 use mdshared_ui::gfx::{Face, Line, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::infobar::{self, InfoBar, Severity};
+use mdshared_ui::richtext::{self, parley::{FontContext, FontFamily, FontWeight, Layout, LayoutContext, LineHeight, OverflowWrap, StyleProperty}};
 use mdshared_ui::scrollarea::ScrollArea;
 use mdshared_ui::seltext::{self, SelectableText};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -119,6 +121,7 @@ const PROPERTIES: &str = "Message properties";
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Details {
     pub sections: Vec<(&'static str, DetailRows)>,
+    address_ranges: HashMap<&'static str, Vec<Range<usize>>>,
     ai_category: Option<String>,
     verdict: Option<&'static str>,
 }
@@ -142,32 +145,46 @@ impl Details {
         }
     }
 
-    fn recipient(&self, label: &str) -> Option<&str> {
-        self.sections.iter().find(|(name, _)| *name == ROUTING)?.1.iter()
-            .find(|(key, _)| key == label).map(|(_, value)| value.as_str())
+    pub fn set_receiving_host(&mut self, host: &str) {
+        if let Some((_, rows)) = self.sections.iter_mut().find(|(name, _)| *name == ROUTING) {
+            if let Some((_, received)) = rows.iter_mut().find(|(key, _)| key == "Received") {
+                if let Some(end) = received.find('\n') { received.truncate(end); }
+                received.push_str(&format!("\nby {}", tidy(host)));
+            }
+        }
     }
 
     /// Fill the results after the message's ordered header block has been checked.
-    pub fn set_security(&mut self, mut auth: DetailRows, spam: Option<&crate::spam::Spam>, ai: Option<crate::spam::AiReview>, local_delivery: bool) {
+    pub fn set_security(&mut self, mut auth: DetailRows, spam: Option<&crate::spam::Spam>,
+        ai: Option<crate::spam::AiReview>, ai_reported: bool, local_delivery: bool) {
+        fn score(n: f64, precision: usize) -> String { format!("{n:.precision$}").replace('-', "−") }
+
         let mut rows = Vec::new();
-        self.verdict = spam.map(|s| s.verdict);
+        self.verdict = spam.filter(|_| !local_delivery).map(|s| s.verdict);
+        if local_delivery {
+            rows.push(("Verdict".into(), "Not scanned".into()));
+            auth.retain(|(label, value)| label != "Results" || value != "none reported");
+            auth.insert(0, ("Delivered".into(), "Local".into()));
+        }
         if let Some(s) = spam {
-            rows.push(("Verdict".into(), s.label().to_string()));
-            if let Some(score) = s.score {
-                let label = s.threshold.map_or_else(|| format!("{score:.2}"), |r| format!("{score:.2} / {r:.2} threshold"));
-                rows.push(("Score".into(), label));
+            if !local_delivery { rows.push(("Verdict".into(), s.label().into())); }
+            if let Some(n) = s.score {
+                let mut value = score(n, 2);
+                if let Some(r) = s.threshold { value.push_str(&format!(" (spam at {})", score(r, 2))); }
+                rows.push(("Score".into(), value));
                 let verdict = match s.verdict { "clean" => "ham", "spam" => "spam", _ => "suspicious" };
-                auth.push(("Spam Score".into(), format!("{score:.1} · {verdict}")));
+                auth.push(("Spam score".into(), format!("{} · {verdict}", score(n, 1))));
             }
-            if s.level != 0 { rows.push(("Level".into(), "★".repeat(s.level))); }
-            rows.push(("Reported by".into(), s.header.to_string()));
         }
         self.ai_category = ai.as_ref().map(|a| a.category.clone());
-        if local_delivery {
-            rows.push(("Scan".into(), "Not scanned".into()));
-        } else if spam.is_some() || ai.is_some() {
-            rows.push(("AI review".into(), ai.map_or_else(|| "not reported".into(), |a| a.text)));
+        if !local_delivery {
+            if let Some(a) = ai {
+                rows.push(("AI verdict".into(), a.text));
+            } else if spam.is_some() && !ai_reported {
+                rows.push(("AI verdict".into(), "Not run on this message".into()));
+            }
         }
+        if let Some(s) = spam { rows.push(("Server header".into(), s.server_header())); }
         self.fill(SPAM_ANALYSIS, rows);
         self.fill(AUTHENTICATION, auth);
     }
@@ -222,16 +239,30 @@ pub fn head_of(m: &Value, me: &[String]) -> Head {
     }
 }
 
-/// "Ann Example <ann@x.test>, bob@y.test": a JMAP address list as the header carries it.
-fn addr_list(m: &Value, k: &str) -> String {
-    m[k].as_array().map(|a| a.iter().map(|x| {
-        let e = x["email"].as_str().unwrap_or("");
-        match x["name"].as_str().filter(|n| !n.trim().is_empty()) {
-            Some(n) if e.is_empty() => n.to_string(),
-            Some(n) => format!("{n} <{e}>"),
-            None => e.to_string(),
+/// Keep each complete address list in a single selectable value, with addresses styled separately.
+fn routing_addresses(addresses: &[Value], from: bool) -> (String, Vec<Range<usize>>) {
+    let stacked = from || addresses.len() == 1;
+    let mut text = String::new();
+    let mut secondary = Vec::new();
+    for address in addresses {
+        let field = |key: &str| if from { tidy(address[key].as_str().unwrap_or("")) }
+            else { detail_line(address[key].as_str().unwrap_or("")) };
+        let name = field("name");
+        let email = field("email");
+        if name.is_empty() && email.is_empty() { continue; }
+        if !text.is_empty() { text.push_str(if from { "\n" } else { ", " }); }
+        if name.is_empty() || (from && name == email) { text.push_str(&email); }
+        else if email.is_empty() { text.push_str(&name); }
+        else {
+            text.push_str(&name);
+            text.push_str(if stacked { "\n" } else { " " });
+            let start = text.len();
+            if stacked { text.push_str(&email); }
+            else { text.push_str(&format!("<{email}>")); }
+            secondary.push(start..text.len());
         }
-    }).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+    }
+    (text, secondary)
 }
 
 /// A header of the message by name, unfolded (the first one wins).
@@ -251,16 +282,13 @@ fn stamp(m: &Value, k: &str) -> Option<String> {
 fn details_of(m: &Value) -> Details {
     let row = |k: &'static str, v: String| (k.to_string(), tidy(&v));
     let mut routing: DetailRows = vec![];
-    let from = m["from"].as_array().map(|addresses| addresses.iter().map(|a| {
-        let name = tidy(a["name"].as_str().unwrap_or(""));
-        let email = tidy(a["email"].as_str().unwrap_or(""));
-        if name.is_empty() || name == email { email }
-        else if email.is_empty() { name }
-        else { format!("{name}\n{email}") }
-    }).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-    if !from.is_empty() { routing.push(("From".into(), from)); }
-    for (k, v) in [("To", addr_list(m, "to")), ("Cc", addr_list(m, "cc")), ("Bcc", addr_list(m, "bcc"))] {
-        if !v.is_empty() { routing.push((k.into(), detail_line(&v))); }
+    let mut address_ranges = HashMap::new();
+    for (key, label) in [("from", "From"), ("to", "To"), ("cc", "Cc"), ("bcc", "Bcc")] {
+        if let Some(addresses) = m[key].as_array() {
+            let (value, ranges) = routing_addresses(addresses, key == "from");
+            if !value.is_empty() { routing.push((label.into(), value)); }
+            if !ranges.is_empty() { address_ranges.insert(label, ranges); }
+        }
     }
     if let Some(v) = stamp(m, "sentAt") { routing.push(row("Sent", v)); }
     if let Some(v) = stamp(m, "receivedAt") { routing.push(row("Received", v)); }
@@ -281,10 +309,10 @@ fn details_of(m: &Value) -> Details {
     // Authentication and Spam analysis stay empty: whether those headers are the server's is
     // judged when the load lands (the window fills them)
     let sections = vec![
-        (ROUTING, routing), (IDENTIFIERS, ids), (SPAM_ANALYSIS, vec![]),
-        (AUTHENTICATION, vec![]), (PROPERTIES, props),
+        (ROUTING, routing), (AUTHENTICATION, vec![]), (IDENTIFIERS, ids),
+        (PROPERTIES, props), (SPAM_ANALYSIS, vec![]),
     ];
-    Details { sections, ..Details::default() }
+    Details { sections, address_ranges, ..Details::default() }
 }
 
 fn spam_chip(head: &Head) -> Option<&'static str> {
@@ -532,7 +560,7 @@ pub enum Part {
     Sender,
     /// The header's "to me" line: shows or folds the full To/Cc recipient list.
     ToMe,
-    /// The details block's "Hide details" link (folds what the to-me line opened).
+    /// The visible "Show details" / "Hide details" link beside the recipients.
     Details,
     /// In a conversation, card `i`'s reply and more buttons, and the quick reply bar.
     CardReply(u16),
@@ -1877,9 +1905,13 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     // where the date sits, as draw_sender_header places it: left of the star, or of the open
     // card's reply and more buttons (card_buttons' reply is 36 and 12 in from the card's edge)
     let date_right = if conv { w - pad - 95.0 } else { w - pad - 44.0 };
-    let (_, date_below) = date_w_below(p, m, &head, (date_right - bx).max(0.0));
     let detail_w = (w - bx - pad - if conv { 15.0 } else { 0.0 }).max(1.0);
-    let lines_h = if rd.recipients_open() { open_header_height(p, m, &head, detail_w, date_below) } else { sender_header_height(m, &head) };
+    let open = rd.recipients_open();
+    let meta = header_meta(p, m, &head, (date_right - bx).max(0.0), detail_w, open, rd.is_ready() || open);
+    let detail_x = if conv { pad + 15.0 } else { pad };
+    let panel_w = (w - 2.0 * detail_x).max(1.0);
+    let details = open.then(|| layout_details(p, cols, m, &head.details, panel_w, sender_look.high_contrast));
+    let lines_h = meta.height + details.as_ref().map_or(0.0, |(_, height)| *height);
     let av_h = if conv { 32.0 } else { m.reader_avatar };
     y += if conv { 15.0 + lines_h.max(av_h) + 6.0 + 4.0 } else { lines_h.max(av_h) + 16.0 };
     let head_bottom = if conv { from_y + lines_h.max(av_h) + 6.0 } else { y };
@@ -2063,6 +2095,10 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
         };
         draw_sender_header(p, cols, m, rd, &head, &geo_c,
             FromLine { av, tx, date_right, card: None, visible: !conv || av.y < main_card.bottom() }, to_screen);
+        if let Some((items, _)) = details {
+            let panel = Rect::new(detail_x, from_y + meta.height, panel_w, 0.0);
+            draw_details(p, cols, m, rd, items, panel, &geo_c, to_screen);
+        }
         // With details open, only the sender row can collapse the card.
         if conv {
             let collapse_bottom = if rd.recipients_open() { from_y + 18.0 * m.text_scale.max(1.0) } else { head_bottom };
@@ -2287,127 +2323,281 @@ fn sender_header_height(m: &Metrics, head: &Head) -> f32 {
     lines * 18.0 * m.text_scale.max(1.0)
 }
 
-fn expanded_recipients(head: &Head) -> impl Iterator<Item = String> + '_ {
-    [("To", &head.to), ("Cc", &head.cc), ("Bcc", &head.bcc)].into_iter().filter_map(|(label, compact)| {
-        let value = head.details.recipient(label).unwrap_or(compact);
-        (!value.is_empty()).then(|| format!("{label}: {value}"))
-    })
-}
-
 const HEADER_ACTION_H: f32 = 32.0;
-
-fn expanded_recipients_top(pitch: f32, date_below: bool) -> f32 {
-    if date_below { 2.0 * pitch } else { pitch.max(HEADER_ACTION_H) }
-}
-
-fn open_header_height(p: &mut Painter, m: &Metrics, head: &Head, to_w: f32, date_below: bool) -> f32 {
-    let pitch = 18.0 * m.text_scale.max(1.0);
-    let mut h = expanded_recipients_top(pitch, date_below) + pitch;
-    for line in expanded_recipients(head) {
-        h += p.paragraph_height_wrapped(Face::Ui, m.text_small, to_w, &line, Wrap::Anywhere);
-    }
-    h + layout_details(p, m, &head.details, to_w).1
-}
 
 fn ai_tone(category: &str) -> Severity {
     match category {
         "LEGITIMATE" | "TRANSACTIONAL" | "NEWSLETTER" => Severity::Success,
-        "SPAM" | "PHISHING" | "MALWARE" | "BULK SPAM" => Severity::Error,
+        "SPAM" | "PHISHING" | "MALWARE" | "BULK" | "BULK SPAM" => Severity::Error,
         _ => Severity::Warning,
     }
 }
 
-enum DetailItem<'a> {
-    Label { text: &'a str, section: bool, rect: Rect },
-    Value { key: (usize, usize), text: String, face: Face, rect: Rect, tone: Option<Severity> },
+#[derive(Clone, Copy)]
+struct DetailChip { severity: Option<Severity>, icon: Option<&'static str> }
+
+impl DetailChip {
+    fn auth(label: &str, status: &str, verdict: Option<&str>) -> Self {
+        let severity = if label == "Spam score" {
+            verdict.map(super::senders::score_severity)
+        } else {
+            match status {
+                "Pass" => Some(Severity::Success),
+                "Fail" | "Permanent error" => Some(Severity::Error),
+                "Mismatch" | "mismatch" | "Soft fail" | "Temporary error" => Some(Severity::Warning),
+                _ => None,
+            }
+        };
+        let icon = if label == "Spam score" { icons::SHIELD } else {
+            match severity {
+                Some(Severity::Success) => icons::CHECK,
+                Some(Severity::Error) => icons::CROSS,
+                Some(_) => icons::WARN,
+                None => "M4 8h8",
+            }
+        };
+        Self { severity, icon: Some(icon) }
+    }
 }
 
-/// Lay out the same rectangles for measurement, drawing and selection. Stack the columns when
-/// either would be too narrow for the section headings and check results.
-fn layout_details<'a>(p: &mut Painter, m: &Metrics, d: &'a Details, width: f32) -> (Vec<DetailItem<'a>>, f32) {
-    let mut items = Vec::new();
-    let mut heights = [6.0; 2];
+thread_local! {
+    static DETAIL_SHAPER: std::cell::RefCell<(FontContext, LayoutContext<mdshared_ui::gfx::Brush>)> =
+        std::cell::RefCell::new((FontContext::new(), LayoutContext::new()));
+}
+
+type DetailSpan = (Range<usize>, f32, FontWeight, Rgb);
+
+struct DetailText {
+    text: String,
+    mono: bool,
+    ink: Rgb,
+    spans: Vec<DetailSpan>,
+}
+
+impl DetailText {
+    fn shape(&self, size: f32, scale: f32, width: f32, selected: Option<Rgb>) -> Layout<mdshared_ui::gfx::Brush> {
+        let brush = |ink| { let [r, g, b] = selected.unwrap_or(ink); [r, g, b, 255] };
+        DETAIL_SHAPER.with_borrow_mut(|(fonts, cx)| {
+            let mut b = cx.ranged_builder(fonts, &self.text, scale, true);
+            let family = if self.mono { "Consolas, monospace" } else if cfg!(target_os = "windows") {
+                "Segoe UI Variable Text, Segoe UI, sans-serif"
+            } else { "system-ui, sans-serif" };
+            b.push_default(StyleProperty::FontFamily(FontFamily::from(family)));
+            b.push_default(StyleProperty::FontSize(size));
+            b.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(1.35)));
+            b.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+            b.push_default(StyleProperty::Brush(brush(self.ink)));
+            for (range, size, weight, ink) in &self.spans {
+                b.push(StyleProperty::FontSize(*size), range.clone());
+                b.push(StyleProperty::FontWeight(*weight), range.clone());
+                b.push(StyleProperty::Brush(brush(*ink)), range.clone());
+            }
+            let mut layout = b.build(&self.text);
+            layout.break_all_lines(Some(width * scale));
+            layout
+        })
+    }
+}
+
+enum DetailItem<'a> {
+    Rule(f32),
+    Label { text: &'a str, section: bool, rect: Rect },
+    Value {
+        key: (usize, usize), value: DetailText, rect: Rect, layout: Layout<mdshared_ui::gfx::Brush>,
+        chip: Option<(DetailChip, Rect)>,
+    },
+}
+
+/// Place the two pairs of sections on aligned rows and give Spam analysis its own full row.
+/// Below the width needed for two useful columns, keep the same reading order in one column.
+fn layout_details<'a>(p: &Painter, cols: &Colours, m: &Metrics, d: &'a Details, width: f32, hc: bool) -> (Vec<DetailItem<'a>>, f32) {
+    let pal = cols.pal;
     let scale = m.text_scale.max(1.0);
-    let gap = 24.0;
-    let two_columns = width >= 360.0 * scale;
+    let gap = 30.0;
+    let two_columns = width >= 440.0 * scale;
     let col_w = if two_columns { (width - gap) / 2.0 } else { width };
     let pitch = 18.0 * scale;
-    for (s, (name, rows)) in d.sections.iter().enumerate().filter(|(_, (_, r))| !r.is_empty()) {
-        let col = usize::from(two_columns && matches!(*name, AUTHENTICATION | PROPERTIES));
-        let x = col as f32 * (col_w + gap);
-        let y = &mut heights[col];
-        items.push(DetailItem::Label { text: name, section: true, rect: Rect::new(x, *y, col_w, pitch) });
-        *y += pitch + 3.0;
-        for (i, (label, value)) in rows.iter().enumerate() {
-            let auth_pass = *name == AUTHENTICATION && (value == "Pass" || value.starts_with("Pass · "));
-            let score = *name == AUTHENTICATION && label == "Spam Score";
-            let text = if auth_pass { format!("{label} · {value}") }
-                else if score { format!("{label} {value}") }
-                else { value.clone() };
-            let tone = if auth_pass { Some(Severity::Success) }
-                else if score || (*name == SPAM_ANALYSIS && label == "Verdict") {
-                    d.verdict.map(super::senders::score_severity)
-                } else if *name == SPAM_ANALYSIS && label == "AI review" {
-                    d.ai_category.as_deref().map(ai_tone)
-                } else { None };
-            if !auth_pass && !score {
-                items.push(DetailItem::Label { text: label, section: false, rect: Rect::new(x, *y, col_w, pitch) });
-                *y += pitch;
-            }
-            let face = if *name == IDENTIFIERS { Face::Mono } else { Face::Ui };
-            let chip = tone.is_some() && col_w >= 46.0;
-            let text_w = if chip { p.measure(face, m.text_small, &text).ceil().min(col_w - 32.0).max(1.0) } else { col_w };
-            let h = p.paragraph_height_wrapped(face, m.text_small, text_w, &text, Wrap::Anywhere);
-            let inset = if chip { (24.0, 3.0) } else { (0.0, 0.0) };
-            items.push(DetailItem::Value { key: (s, i), text, face, rect: Rect::new(x + inset.0, *y + inset.1, text_w, h), tone: if chip { tone } else { None } });
-            *y += h + 2.0 * inset.1 + 5.0;
+    let small = m.text_small - scale;
+    let mut items = vec![DetailItem::Rule(0.0)];
+    let mut y = 10.0;
+    let mut bottom = y;
+    for (s, (name, rows)) in d.sections.iter().enumerate() {
+        let right = two_columns && matches!(*name, AUTHENTICATION | PROPERTIES);
+        if !right { y = bottom; }
+        if rows.is_empty() { continue; }
+        let x = if right { col_w + gap } else { 0.0 };
+        let w = if *name == SPAM_ANALYSIS { width } else { col_w };
+        let mut yy = y;
+        if *name == SPAM_ANALYSIS {
+            items.push(DetailItem::Rule(yy));
+            yy += 10.0;
         }
-        *y += 8.0;
+        items.push(DetailItem::Label { text: name, section: true, rect: Rect::new(x, yy, w, pitch) });
+        yy += pitch + 3.0;
+        let label_w = (110.0 * scale).min(w * 0.44);
+        let row_inset = (label_w + 8.0).min(w * 0.55);
+        let mut chip_x = x;
+        let mut chip_row_h: f32 = 0.0;
+        for (i, (label, text)) in rows.iter().enumerate() {
+            let auth_check = *name == AUTHENTICATION && label != "Results";
+            if !auth_check && chip_row_h > 0.0 {
+                yy += chip_row_h + 6.0;
+                chip_x = x;
+                chip_row_h = 0.0;
+            }
+            let status = text.split(" · ").next().unwrap_or(text);
+            let chip = match (*name, label.as_str()) {
+                (AUTHENTICATION, _) if auth_check => Some(DetailChip::auth(label, status, d.verdict)),
+                (SPAM_ANALYSIS, "Verdict") => Some(DetailChip {
+                    severity: d.verdict.map(super::senders::score_severity),
+                    icon: d.verdict.map(|v| match v { "spam" => icons::SPAM, "suspicious" => icons::WARN, _ => icons::CHECK }),
+                }),
+                (SPAM_ANALYSIS, "AI verdict") => d.ai_category.as_deref().map(|c| DetailChip {
+                    severity: Some(ai_tone(c)), icon: Some(icons::SPARKLE),
+                }),
+                _ => None,
+            };
+            let muted = *name == AUTHENTICATION && label == "Results"
+                || *name == SPAM_ANALYSIS && label == "AI verdict" && chip.is_none();
+            let chip_ink = chip.and_then(|c| c.severity)
+                .map_or(pal.muted, |s| infobar::severity_colors_in(s, &pal, hc).ink);
+            let ink = if auth_check { pal.text } else if chip.is_some() { chip_ink }
+                else if muted { pal.muted } else { pal.text };
+            let mut value = DetailText {
+                text: text.clone(), mono: *name == IDENTIFIERS || label == "Server header", ink, spans: vec![],
+            };
+            let mut secondary = Vec::new();
+            if auth_check {
+                value.text = format!("{label} {text}");
+                let start = label.len() + 1;
+                let end = start + status.len();
+                value.spans.push((0..label.len(), m.text_small, FontWeight::BOLD, pal.text));
+                value.spans.push((start..end, small, FontWeight::SEMI_BOLD, chip_ink));
+                secondary.push(end..value.text.len());
+            } else if *name == ROUTING {
+                if let Some(ranges) = d.address_ranges.get(label.as_str()) { secondary.extend(ranges.iter().cloned()); }
+                if label == "Received" {
+                    if let Some(i) = text.find('\n') { secondary.push(i + 1..text.len()); }
+                }
+            } else if matches!(label.as_str(), "Size" | "Score") {
+                if let Some(i) = text.find(if label == "Size" { " · " } else { " (spam at " }) {
+                    secondary.push(i..text.len());
+                }
+            }
+            for range in secondary.into_iter().filter(|r| !r.is_empty()) {
+                value.spans.push((range, small, FontWeight::NORMAL, pal.muted));
+            }
+
+            let (inset, end_pad, pad_y): (f32, f32, f32) = match chip {
+                Some(DetailChip { icon: Some(_), .. }) => (24.0, 9.0, 4.0),
+                Some(_) => (9.0, 9.0, 4.0),
+                None => (0.0, 0.0, 0.0),
+            };
+            let available = if auth_check { w } else { w - row_inset };
+            let inset = inset.min(available * 0.5);
+            let end_pad = end_pad.min(available * 0.25);
+            let max_text = (available - inset - end_pad).max(1.0);
+            let layout = value.shape(m.text_small, p.scale, max_text, None);
+            let height = layout.height() / p.scale;
+            let text_w = if chip.is_some() { (layout.width() / p.scale).ceil().clamp(1.0, max_text) } else { max_text };
+            let box_w = text_w + inset + end_pad;
+            let box_h = height + 2.0 * pad_y;
+            let xx = if auth_check {
+                if chip_x > x && chip_x + box_w > x + w {
+                    yy += chip_row_h + 6.0;
+                    chip_x = x;
+                    chip_row_h = 0.0;
+                }
+                let xx = chip_x;
+                chip_x += box_w + 6.0;
+                chip_row_h = chip_row_h.max(box_h);
+                xx
+            } else {
+                items.push(DetailItem::Label { text: label, section: false,
+                    rect: Rect::new(x, yy + pad_y, label_w, pitch) });
+                x + row_inset
+            };
+            let rect = Rect::new(xx + inset, yy + pad_y, text_w, height);
+            items.push(DetailItem::Value { key: (s, i), value, rect, layout,
+                chip: chip.map(|c| (c, Rect::new(xx, yy, box_w, box_h))) });
+            if !auth_check { yy += box_h.max(pitch) + 3.0; }
+        }
+        bottom = bottom.max(yy + chip_row_h + 12.0);
     }
-    (items, heights[0].max(heights[1]))
+    (items, bottom)
 }
 
-fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, d: &Details,
+fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, items: Vec<DetailItem<'_>>,
     area: Rect, g: &CardGeo<'_>, to_screen: impl Fn(Rect) -> Rect) {
     let pal = cols.pal;
-    for item in layout_details(p, m, d, area.w).0 {
-        let at = |r: Rect| Rect::new(r.x + area.x, r.y + area.y, r.w, r.h);
+    let hc = g.senders.high_contrast;
+    let small = m.text_small - m.text_scale.max(1.0);
+    let at = |r: Rect| Rect::new(r.x + area.x, r.y + area.y, r.w, r.h);
+    for item in items {
         match item {
+            DetailItem::Rule(y) => p.fill(at(Rect::new(0.0, y, area.w, 1.0)), pal.line),
             DetailItem::Label { text, section, rect } => {
                 let r = at(rect);
-                let (face, ink) = if section { (Face::Semibold, pal.text) } else { (Face::Ui, pal.muted) };
-                p.text(face, m.text_small, r.x, r.cy(), text, ink, r.w);
+                if section {
+                    p.text(Face::Semibold, small, r.x, r.cy(), &text.to_ascii_uppercase(), pal.muted, r.w);
+                } else {
+                    p.text(Face::Ui, m.text_small, r.x, r.cy(), text, pal.muted, r.w);
+                }
             }
-            DetailItem::Value { key, text, face, rect, tone } => {
+            DetailItem::Value { key, value, rect, layout, chip } => {
                 let r = at(rect);
                 let screen = to_screen(r);
                 let visible = on_screen(screen, g.view);
-                let active = rd.detail_selected == Some(key) && rd.detail_text.text() == text;
+                let active = rd.detail_selected == Some(key) && rd.detail_text.text() == value.text;
                 if !visible && !active { continue; }
-                let mut model = SelectableText::new();
-                model.set_text(&text);
-                model.set_wrap(Wrap::Anywhere);
-                let lines = seltext::lines(p, &pal, r.w, face, m.text_small, &model);
+                let lines = richtext::lines(&layout, &value.text, p.scale);
                 if active { rd.detail_text.set_lines(&lines); }
                 if !visible { continue; }
-                let mut text_pal = pal;
-                if let Some(severity) = tone {
-                    let colors = infobar::severity_colors_in(severity, &pal, g.senders.high_contrast);
-                    let chip = Rect::new(r.x - 24.0, r.y - 3.0, r.w + 32.0, r.h + 6.0);
-                    p.frame(chip, tk::RADIUS_SM, colors.fill, colors.line);
-                    let icon = if matches!(severity, Severity::Success) { icons::CHECK } else { icons::INFO };
-                    p.icon(icon, 12.0, chip.x + 12.0, r.y + m.text_small / 2.0 + 1.0, colors.ink);
-                    text_pal.text = colors.ink;
+                if let Some((chip, bounds)) = chip {
+                    let bounds = at(bounds);
+                    let (fill, line, ink) = chip.severity.map_or((pal.field, pal.line, pal.muted), |s| {
+                        let colors = infobar::severity_colors_in(s, &pal, hc);
+                        (colors.fill, colors.line, colors.ink)
+                    });
+                    p.frame(bounds, tk::RADIUS_PILL, fill, line);
+                    if let Some(icon) = chip.icon.filter(|_| bounds.w >= 24.0) {
+                        p.icon(icon, 12.0, bounds.x + 12.0, r.y + m.text_small * 0.675, ink);
+                    }
                 }
-                if active {
-                    super::selection::draw_reader_text(p, &text_pal, r, face, m.text_small, &rd.detail_text, g.focused, g.senders.high_contrast);
-                } else {
-                    p.paragraph_wrapped(face, m.text_small, r.x, r.y, r.w, &text, text_pal.text, Wrap::Anywhere);
+                let clip = p.clip(r);
+                p.rich_text(&layout, r.x, r.y);
+                if active && g.focused && rd.detail_text.has_selection() {
+                    draw_detail_selection(p, m, &pal, r, &value, &layout, rd.detail_text.selection(), hc);
                 }
-                rd.geo.detail_values.push(DetailValue { key, rect: screen, text, lines });
+                p.restore(clip);
+                rd.geo.detail_values.push(DetailValue { key, rect: screen, text: value.text, lines });
             }
         }
     }
+}
+
+fn draw_detail_selection(p: &mut Painter, m: &Metrics, pal: &mdshared_ui::theme::Palette, r: Rect,
+    value: &DetailText, layout: &Layout<mdshared_ui::gfx::Brush>, range: Range<usize>, hc: bool) {
+    use richtext::parley::{Affinity, Cursor, Selection};
+    let selection = Selection::new(Cursor::from_byte_index(layout, range.start, Affinity::Downstream),
+        Cursor::from_byte_index(layout, range.end, Affinity::Upstream));
+    let scale = p.scale;
+    let (x, y) = ((r.x * scale).round() / scale, (r.y * scale).round() / scale);
+    let pair = super::selection::highlight(pal, hc);
+    let selected = pair.map(|pair| value.shape(m.text_small, scale, r.w, Some(pair.text)));
+    selection.geometry_with(layout, |b, _| {
+        let rect = Rect::new(x + b.x0 as f32 / scale, y + b.y0 as f32 / scale,
+            (b.x1 - b.x0) as f32 / scale, (b.y1 - b.y0) as f32 / scale);
+        let clip = p.clip(rect);
+        if let (Some(pair), Some(selected)) = (pair, selected.as_ref()) {
+            p.fill(rect, pair.fill);
+            p.rich_text(selected, r.x, r.y);
+        } else {
+            p.fill_a(rect, pal.selection, 0.35);
+            p.rich_text(layout, r.x, r.y);
+        }
+        p.restore(clip);
+    });
 }
 
 /// The date's width and whether it drops to a line of its own under the sender (a narrow room),
@@ -2415,6 +2605,44 @@ fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, d
 fn date_w_below(p: &mut Painter, m: &Metrics, head: &Head, room: f32) -> (f32, bool) {
     let date_w = p.measure(Face::Ui, m.text_small, &head.date).min(room * 0.65);
     (date_w, room - date_w - 12.0 < 55.0 * m.text_scale.max(1.0))
+}
+
+struct HeaderMeta {
+    height: f32,
+    width: f32,
+    label: String,
+    cc: bool,
+    badge: Option<(&'static str, f32)>,
+    link: Option<(&'static str, f32, bool)>,
+}
+
+fn header_meta(p: &mut Painter, m: &Metrics, head: &Head, room: f32, full_w: f32, open: bool, show_link: bool) -> HeaderMeta {
+    let pitch = 18.0 * m.text_scale.max(1.0);
+    let (date_w, date_below) = date_w_below(p, m, head, room);
+    let width = if date_below { (room - date_w - 8.0).clamp(1.0, full_w) }
+        else if pitch < HEADER_ACTION_H { room.clamp(1.0, full_w) }
+        else { full_w };
+    let label = if !head.to.is_empty() { format!("to {}", head.to) }
+        else if !head.cc.is_empty() { format!("cc {}", head.cc) }
+        else if !head.bcc.is_empty() { format!("bcc {}", head.bcc) }
+        else { String::new() };
+    let cc = !open && !head.to.is_empty() && !head.cc.is_empty();
+    let badge = (!open).then(|| spam_chip(head)).flatten().and_then(|label| {
+        let w = super::senders::clean_width(p, label);
+        (width >= w + 8.0).then_some((label, w))
+    });
+    let link = show_link.then(|| {
+        let label_text = if open { "Hide details" } else { "Show details" };
+        // Reserve the wider state so a toggle keeps the link on the same line when possible.
+        let w = (p.measure(Face::Ui, m.text_small, "Show details")
+            .max(p.measure(Face::Ui, m.text_small, "Hide details"))).ceil() + 16.0;
+        let needed = w + badge.map_or(0.0, |(_, w)| w + 8.0)
+            + if label.is_empty() { 0.0 } else { 45.0 * m.text_scale.max(1.0) };
+        (label_text, w.min(full_w), needed > width)
+    });
+    let extra_line = link.is_some_and(|(_, _, below)| below);
+    let height = (2 + u8::from(cc) + u8::from(extra_line)) as f32 * pitch;
+    HeaderMeta { height: height + if open { 5.0 } else { 0.0 }, width, label, cc, badge, link }
 }
 
 /// Draw the same sender identity in the main message and in expanded conversation cards.
@@ -2475,45 +2703,33 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     p.text(Face::Ui, m.text_small, date_right - date_w, if date_below { meta_y } else { y }, &head.date, pal.muted, date_w);
     let inner_pad = if rd.conv.is_some() || card.is_some() { 15.0 } else { 0.0 };
     let full_w = (g.w - tx - g.pad - inner_pad).max(1.0);
-    if open {
-        let to_w = full_w;
-        let mut yy = top + expanded_recipients_top(pitch, date_below);
-        for line in expanded_recipients(head) {
-            let h = p.paragraph_wrapped(Face::Ui, m.text_small, tx, yy, to_w, &line, pal.muted, Wrap::Anywhere);
-            yy += h;
-        }
-        let label = "Hide details";
-        let lw = (p.measure(Face::Ui, m.text_small, label) + 20.0).min(to_w);
-        let ink = if rd.hover_part == Some(Part::Details) { pal.accent } else { pal.muted };
-        p.icon("M3.5 10.25L8 5.75l4.5 4.5", 12.0, tx + 6.0, yy + pitch / 2.0, ink);
-        p.text(Face::Ui, m.text_small, tx + 16.0, yy + pitch / 2.0, label, ink, (lw - 16.0).max(1.0));
-        rd.geo.parts.push((Part::Details, to_screen(Rect::new(tx, yy, lw, pitch))));
-        draw_details(p, cols, m, rd, &head.details, Rect::new(tx, yy + pitch, to_w, 0.0), g, &to_screen);
-    } else {
-        let to_w = if date_below { (date_right - date_w - 8.0 - tx).clamp(1.0, full_w) }
-            else if pitch < HEADER_ACTION_H { (date_right - tx).clamp(1.0, full_w) }
-            else { full_w };
-        let chip = spam_chip(head).and_then(|label| {
-            let width = super::senders::clean_width(p, label);
-            (to_w >= width + 8.0).then_some((label, width))
-        });
-        let text_w = chip.map_or(to_w, |(_, width)| (to_w - width - 8.0).max(1.0));
-        let label = if !head.to.is_empty() { format!("to {}", head.to) }
-            else if !head.cc.is_empty() { format!("cc {}", head.cc) }
-            else if !head.bcc.is_empty() { format!("bcc {}", head.bcc) }
-            else if card.is_none() && rd.is_ready() { "Show details".to_string() }
-            else { String::new() };
-        let drawn = p.text(Face::Ui, m.text_small, tx, meta_y, &label, pal.muted, text_w).min(text_w);
-        if let Some((label, width)) = chip {
-            super::senders::score_badge(p, cols, tx + drawn + 8.0, meta_y, width, label, Severity::Error, hc);
-        }
-        if card.is_none() && !label.is_empty() {
-            rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, meta_y - 9.0, drawn.max(2.0), 18.0))));
-        }
-        if !head.to.is_empty() && !head.cc.is_empty() {
-            let cw = p.text(Face::Ui, m.text_small, tx, meta_y + pitch, &format!("cc {}", head.cc), pal.muted, full_w).min(full_w);
-            if card.is_none() { rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, meta_y + pitch - 9.0, cw.max(2.0), 18.0)))); }
-        }
+    let meta = header_meta(p, m, head, room, full_w, open, card.is_none() && (rd.is_ready() || open));
+    let link_reserve = meta.link.filter(|(_, _, below)| !below)
+        .map_or(0.0, |(_, w, _)| w + if meta.label.is_empty() { 0.0 } else { 10.0 });
+    let badge_reserve = meta.badge.map_or(0.0, |(_, w)| w + 8.0);
+    let text_w = (meta.width - link_reserve - badge_reserve).max(1.0);
+    let drawn = p.text(Face::Ui, m.text_small, tx, meta_y, &meta.label, pal.muted, text_w).min(text_w);
+    if card.is_none() && !meta.label.is_empty() {
+        rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, meta_y - pitch / 2.0, drawn.max(1.0), pitch))));
+    }
+    let mut next_x = tx + drawn;
+    if meta.cc {
+        let yy = meta_y + pitch;
+        let cw = p.text(Face::Ui, m.text_small, tx, yy, &format!("cc {}", head.cc), pal.muted, full_w).min(full_w);
+        if card.is_none() { rd.geo.parts.push((Part::ToMe, to_screen(Rect::new(tx, yy - pitch / 2.0, cw.max(1.0), pitch)))); }
+    }
+    if let Some((label, width, below)) = meta.link {
+        let (x, yy) = if below { (tx, meta_y + if meta.cc { 2.0 * pitch } else { pitch }) }
+            else { (next_x + if next_x > tx { 10.0 } else { 0.0 }, meta_y) };
+        let r = Rect::new(x, yy - pitch / 2.0, width, pitch);
+        let ink = if rd.hover_part == Some(Part::Details) { pal.text } else { pal.accent };
+        let drawn = p.text(Face::Ui, m.text_small, x, yy, label, ink, (width - 16.0).max(1.0));
+        if width >= 16.0 { p.icon(if open { icons::UP } else { icons::DOWN }, 12.0, x + drawn + 9.0, yy, ink); }
+        rd.geo.parts.push((Part::Details, to_screen(r)));
+        if !below { next_x = r.right(); }
+    }
+    if let Some((label, width)) = meta.badge {
+        super::senders::score_badge(p, cols, next_x + 8.0, meta_y, width, label, Severity::Error, hc);
     }
 }
 
@@ -2967,7 +3183,9 @@ mod tests {
         let date_right = 505.0;
         let parts = header_geometry(&head, None, false, date_right, true);
         let line = parts.iter().find(|(part, _)| *part == Part::ToMe).unwrap().1;
-        assert!(line.right() <= date_right + 12.0, "the To line overlaps the first action at x={}", date_right + 12.0);
+        let link = parts.iter().find(|(part, _)| *part == Part::Details).unwrap().1;
+        assert_eq!(link.y, line.y);
+        assert!(line.right() <= link.x && link.right() <= date_right);
     }
 
     fn head_with(email: &str) -> Head {
@@ -2981,10 +3199,10 @@ mod tests {
     fn the_header_hits_belong_to_the_open_message_with_a_valid_address() {
         let ok = head_with("ann@example.test");
         let parts = header_parts(&ok, None, false, 560.0, true);
-        assert!(parts.contains(&Part::Sender) && parts.contains(&Part::ToMe));
+        assert!(parts.contains(&Part::Sender) && parts.contains(&Part::ToMe) && parts.contains(&Part::Details));
         assert!(!header_parts(&ok, None, false, 560.0, false).contains(&Part::Sender));
         let parts = header_parts(&ok, Some(1), false, 560.0, true);
-        assert!(!parts.contains(&Part::Sender) && !parts.contains(&Part::ToMe), "{parts:?}");
+        assert!(!parts.contains(&Part::Sender) && !parts.contains(&Part::ToMe) && !parts.contains(&Part::Details), "{parts:?}");
         let parts = header_parts(&head_with("not an address"), None, false, 560.0, true);
         assert!(!parts.contains(&Part::Sender));
         assert!(parts.contains(&Part::ToMe));
@@ -2992,24 +3210,16 @@ mod tests {
         assert!(header_parts(&hidden, None, false, 560.0, true).contains(&Part::ToMe));
     }
 
-    /// With the date dropped below the sender in a narrow pane, the expanded list sits under it at
-    /// the full width, and its height is the header's.
+    /// When the date takes most of the recipient line, the link uses the next available line.
     #[test]
-    fn the_expanded_list_goes_under_a_dropped_date() {
-        use super::*;
-        let mut bmp = mdshared_text::Bitmap::new(300, 300);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        let m = Metrics::default();
+    fn the_details_link_stays_visible_with_a_dropped_date() {
         let head = head_with("ann@example.test");
-        let beside = open_header_height(&mut p, &m, &head, 400.0, false);
-        let below = open_header_height(&mut p, &m, &head, 400.0, true);
-        let pitch = 18.0 * m.text_scale.max(1.0);
-        assert!((below - beside - (2.0 * pitch - pitch.max(HEADER_ACTION_H))).abs() < 0.01);
-        let long = Head { to: "a".repeat(200), ..head };
-        assert!(open_header_height(&mut p, &m, &long, 120.0, false) > beside, "an unspaced address wraps");
-        let parts = header_parts(&long, None, true, 120.0 + 70.0, true);
-        assert!(parts.contains(&Part::Details));
+        for open in [false, true] {
+            let parts = header_geometry(&head, None, open, 160.0, true);
+            let link = parts.iter().find(|(p, _)| *p == Part::Details).unwrap().1;
+            assert!(parts.iter().filter(|(p, _)| *p == Part::ToMe).all(|(_, r)| r.bottom() <= link.y));
+            assert_eq!(link.x, 70.0);
+        }
     }
 
     /// The recipients' folded state is per message: an open starts folded, one that was expanded
@@ -3055,11 +3265,11 @@ mod tests {
         let want = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>();
         let section = |name: &str| head.details.sections.iter().find(|(n, _)| *n == name).map(|(_, r)| r.clone()).unwrap_or_default();
         assert_eq!(head.details.sections.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
-            [ROUTING, IDENTIFIERS, SPAM_ANALYSIS, AUTHENTICATION, PROPERTIES]);
+            [ROUTING, AUTHENTICATION, IDENTIFIERS, PROPERTIES, SPAM_ANALYSIS]);
         let routing = section(ROUTING);
         assert_eq!(routing[0], ("From".into(), "Ann\nann@x.test".into()));
         assert_eq!(routing[1], ("To".into(), "bob@y.test, Me <me@x.test>".into()));
-        assert_eq!(routing[2], ("Cc".into(), "Cy <cy@y.test>".into()));
+        assert_eq!(routing[2], ("Cc".into(), "Cy\ncy@y.test".into()));
         assert_eq!(routing[3].0, "Sent");
         assert!(!routing[3].1.is_empty(), "the Date header's time is in the local form");
         assert_eq!(routing[4].0, "Received");
@@ -3069,16 +3279,60 @@ mod tests {
         assert!(section(SPAM_ANALYSIS).is_empty());
         let mut d = head.details.clone();
         let spam = crate::spam::analyze(m["headers"].as_array().unwrap()).unwrap();
-        d.set_security(want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test")]), Some(&spam), None, false);
+        d.set_security(want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test")]), Some(&spam), None, false, false);
         assert_eq!(d.sections.iter().find(|(n, _)| *n == AUTHENTICATION).unwrap().1,
-            want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test"), ("Spam Score", "1.3 · ham")]));
+            want(&[("SPF", "Pass · x.test"), ("DMARC", "Pass · x.test"), ("Spam score", "1.3 · ham")]));
         assert_eq!(d.sections.iter().find(|(n, _)| *n == SPAM_ANALYSIS).unwrap().1, want(&[
             ("Verdict", "Clean"),
-            ("Score", "1.30 / 5.00 threshold"),
-            ("Level", "★"),
-            ("Reported by", "X-Spam-Status"),
-            ("AI review", "not reported"),
+            ("Score", "1.30 (spam at 5.00)"),
+            ("AI verdict", "Not run on this message"),
+            ("Server header", "X-Spam-Status: No"),
         ]));
+    }
+
+    #[test]
+    fn the_details_align_sections_and_wrap_checks_as_chips() {
+        let mut bmp = mdshared_text::Bitmap::new(800, 500);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let m = Metrics::default();
+        let trust = crate::auth::Trust { present: true, trusted: true, results: crate::auth::parse(
+            "mx; spf=pass; spf=none smtp.helo=mx.test; dkim=fail; dmarc=softfail; iprev=mismatch policy.iprev=192.0.2.2",
+        ) };
+        let spam = crate::spam::analyze(&[json!({"name": "X-Spam-Status", "value": "No, score=-4.30 required=5.00"})]).unwrap();
+        let mut d = details_of(&json!({"from": [{"email": "sender@example.test"}], "threadId": "thread"}));
+        d.set_security(crate::auth::detail_rows(&trust), Some(&spam), None, false, false);
+        let (items, _) = layout_details(&p, &Colours::new(false), &m, &d, 760.0, false);
+        let label = |name| items.iter().find_map(|item| match item {
+            DetailItem::Label { text, rect, .. } if *text == name => Some(*rect),
+            _ => None,
+        }).unwrap();
+        assert_eq!(label(ROUTING).y, label(AUTHENTICATION).y);
+        assert_eq!(label(IDENTIFIERS).y, label(PROPERTIES).y);
+        assert!(label(SPAM_ANALYSIS).y > label(PROPERTIES).y);
+        let value_item = |text| items.iter().find_map(|item| match item {
+            DetailItem::Value { value, rect, chip, .. } if value.text == text => Some((*rect, *chip)),
+            _ => None,
+        }).unwrap();
+        let from = value_item("sender@example.test").0;
+        assert_eq!(from.y, label("From").y);
+        assert!(from.x >= label("From").right());
+        let check = |text| value_item(text).1.unwrap();
+        let (spf, spf_rect) = check("SPF Pass");
+        let (helo, helo_rect) = check("SPF (HELO) None · mx.test");
+        let (dkim, _) = check("DKIM Fail");
+        let (dmarc, _) = check("DMARC Soft fail");
+        let (dns, dns_rect) = check("Reverse DNS Mismatch · 192.0.2.2");
+        let (score, _) = check("Spam score −4.3 · ham");
+        assert!(matches!(spf.severity, Some(Severity::Success)));
+        assert!(helo.severity.is_none());
+        assert!(matches!(dkim.severity, Some(Severity::Error)));
+        assert!(matches!(dmarc.severity, Some(Severity::Warning)));
+        assert!(matches!(dns.severity, Some(Severity::Warning)));
+        assert_eq!(score.icon, Some(icons::SHIELD));
+        assert_eq!(spf_rect.y, helo_rect.y);
+        assert!(dns_rect.y > spf_rect.y);
+        assert!(value_item("−4.30 (spam at 5.00)").0.right() > 400.0);
     }
 
     #[test]
@@ -3092,12 +3346,12 @@ mod tests {
         assert!(rd.landed(seq, "main", Ok(&msg), &[], false));
         rd.conv = Some(Conv::new(vec![tv::Card { id: "older".into(), ..Default::default() },
             tv::Card { id: "main".into(), ..Default::default() }], "main"));
-        rd.head.as_mut().unwrap().details.set_security(vec![("SPF".into(), "Pass · x.test".into())], None, None, false);
+        rd.head.as_mut().unwrap().details.set_security(vec![("SPF".into(), "Pass · x.test".into())], None, None, false, false);
         rd.toggle_recipients();
         let area = Rect::new(0.0, 0.0, 650.0, 800.0);
         draw_detail_test_pane(&mut rd, area);
         let id = rd.geo.detail_values.iter().find(|v| v.text == "abc@x.test").unwrap().rect;
-        let spf = rd.geo.detail_values.iter().find(|v| v.text == "SPF · Pass · x.test").unwrap().rect;
+        let spf = rd.geo.detail_values.iter().find(|v| v.text == "SPF Pass · x.test").unwrap().rect;
         assert!(spf.x >= id.right(), "the authentication chips occupy the right column");
         assert!(rd.geo.detail_values.iter().all(|v| v.rect.right() <= area.right() - 20.0 - 15.0));
         assert_eq!(rd.part_at(id.cx(), id.cy()), None);
@@ -3132,15 +3386,13 @@ mod tests {
         let mut rd = Reader::new();
         let seq = rd.opening("mail", Some(&msg), &[]);
         assert!(rd.landed(seq, "mail", Ok(&msg), &[], false));
-        let recipients: Vec<_> = expanded_recipients(rd.head.as_ref().unwrap()).collect();
-        assert!(recipients[0].ends_with("Last  Name <last@example.test>"));
-        assert!(recipients[1].ends_with("Last  Name <last-cc@example.test>"));
         rd.toggle_recipients();
         draw_detail_test_pane(&mut rd, Rect::new(0.0, 0.0, 650.0, 850.0));
         for email in ["last@example.test", "last-cc@example.test"] {
             let value = rd.geo.detail_values.iter().find(|v| v.text.ends_with(&format!("<{email}>"))).unwrap();
             let rect = value.rect;
             let expected = value.text.clone();
+            assert!(expected.ends_with(&format!("Last  Name <{email}>")));
             assert!(!expected.contains(['\n', '\u{202e}']));
             assert!(rd.press(rect.x + 3.0, rect.y + 3.0, Mods::default(), 1));
             rd.release();
@@ -3198,8 +3450,8 @@ mod tests {
         let mut d = details_of(&json!({}));
         let header = json!({"name": "X-Spam-AI", "value": "bulk_spam; tier=1; reason=\"repeated pitch\""});
         let ai = crate::spam::ai_review(&[header], None);
-        d.set_security(vec![], None, ai, false);
-        assert_eq!(d.sections[2].1, vec![("AI review".into(), "BULK SPAM · repeated pitch".into())]);
+        d.set_security(vec![], None, ai, true, false);
+        assert_eq!(d.sections.last().unwrap().1, vec![("AI verdict".into(), "BULK SPAM · repeated pitch".into())]);
         assert_eq!(d.ai_category.as_deref(), Some("BULK SPAM"));
         assert!(matches!(ai_tone("BULK SPAM"), Severity::Error));
         assert!(matches!(ai_tone("TRANSACTIONAL"), Severity::Success));
@@ -3216,7 +3468,7 @@ mod tests {
         assert!(long.ends_with('\u{2026}'));
         let mut d = details_of(&json!({}));
         d.fill(SPAM_ANALYSIS, vec![("Verdict".into(), "Spam\nX-Injected: 1".into())]);
-        assert_eq!(d.sections[2].1, vec![("Verdict".to_string(), "Spam X-Injected: 1".to_string())]);
+        assert_eq!(d.sections.last().unwrap().1, vec![("Verdict".to_string(), "Spam X-Injected: 1".to_string())]);
     }
 
     #[test]
