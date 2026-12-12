@@ -28,6 +28,23 @@ partial, 55 deferred and 59 wont-do.
    gives the fake CLI 10 seconds to start its child. A busy GitHub Windows runner missed that once
    (PR #44, 2026-12-12) on a change that does not touch the assistant. Lengthen the wait, or wait
    on the process instead of polling for `child.pid`.
+6. **Settings fixes leftovers (S).** Rare cases left after the Fable reviews of #47–#52:
+   - Trusted senders: under the Block policy, "Always from this sender" can be blocked again if the
+     address book read lands first. A failed book read of the previous account can show its warning
+     in the new session. Nothing re-reads the book when contacts change on the server [#47].
+   - "Tell accounts apart": a Bulwark `true` shows as "Coloured dot" in the select, while the list
+     draws a tint. A selection still under a legacy alias key isn't seen by Inbox sync until
+     `migrate_all_folders` runs [#48].
+   - "Use defaults" for All mail folders doesn't travel through Inbox sync; another device's next push
+     brings the old selection back, as with the other per-account lists. It needs an explicit reset
+     marker on the wire. Pinned in a test [#48].
+   - No test that every key whose "This device only" switch changed is covered by the one-time
+     upgrade (`deviceSync.switchesByPage`) [#49].
+   - After a refused forwarding change, typing the stored address back hides an unsent Keep in inbox
+     change from the unsaved-changes warning. Re-reading Out of office replaces a typed, unsaved
+     forwarding address with the stored one, by design
+     (`a_typed_forward_address_gives_way_to_the_stored_one`) [#51].
+   - Page aliases such as "admin" and "retention" still open their whole page, not a row [#52].
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].
