@@ -7,6 +7,20 @@ example "## 0.1.0 — 2026-12-01", and start a new "Unreleased" above it.
 
 ## Unreleased
 
+## 0.14.0 — 2026-12-13
+
+Sign in with your password and authenticator code, a redesigned Filters page with drag to reorder, a tidier Show details, and fixes for trusted senders, settings sync and settings search.
+
+- Sign-in: sign in to Stalwart with your password and authenticator code, alongside browser sign-in and app passwords. You can also use your own Stalwart sign-in client for full account permissions, so app passwords and API keys can include the AI and archive permissions.
+- Filters: reorder filters by dragging, with the arrows or with Alt+Up/Down. A filter that an earlier one stops from ever running is marked, with Move above it. New filters get a suggested place in the list, and a new filter that would stop others says which.
+- Show details, beside the recipients, opens a tidier view of message routing, authentication and spam analysis.
+- Privacy: senders in your Trusted Senders address book are trusted again, and turning Sync with address book on or off moves your trusted senders as it says.
+- Settings sync: Tell accounts apart, reply-only addresses and All mail now sync as the settings page shows, and a leftover hidden switch no longer turns the account dot off.
+- Device sync: each "This device only" switch now covers every setting on the pages it names, and Do not disturb, the calendar view and the Desktop app settings stay on each device. If Preferences was kept on this device before, Mail and Calendar are now kept on it too. The unused MCP server list is gone.
+- Password & sign-in: the two-step setup's secret key and link open as read-only text you can copy, and encryption at rest no longer offers algorithm choices the server refuses.
+- Leaving Settings now asks about a half-typed email template or forwarding address instead of losing it.
+- Settings search finds Email templates and Server rules, and no longer leads to settings mdmail doesn't have.
+
 ## 0.13.0 — 2026-12-12
 
 Calendar event previews and a side-panel editor, task ticks with Undo and no flicker, completion that learns your own phrases, clearer spam details, and a fix for Hub updates getting stuck.
