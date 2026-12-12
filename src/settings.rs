@@ -428,7 +428,7 @@ fn path() -> std::path::PathBuf {
 /// Keep the preferences shared by the whole app when its account storage is replaced.
 pub(crate) fn device_preference(key: &str) -> bool {
     if crate::folders::APPEARANCE_KEYS.contains(&key)
-        || matches!(key, "preferredIdentityIds" | "sharedCalendarColors" | "pinnedFolders" | "emailKeywords"
+        || matches!(key, "preferredIdentityIds" | crate::identities::KEY_REPLY_ONLY | crate::shared_mail::ALL_FOLDERS | "sharedCalendarColors" | "pinnedFolders" | "emailKeywords"
             | "birthdayCalendarColor" | "emailTemplates" | "signatures" | "forwardTo" | "forwardEnabled"
             | "retentionConsent" | "calendarSubscriptions" | "calendarReminderHistory" | "phishingReportAddress"
             | "notificationMutes" | "trustedSenders" | "trustedSendersFrom" | "trustedSendersAddressBook"
