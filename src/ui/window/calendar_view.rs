@@ -11,8 +11,10 @@ use crate::ui::calendar_page::{self as cp, Act, CalInfo, Details, Group, Page, S
 use crate::ui::demo_cal;
 use crate::ui::textin::Fields as _;
 use crate::{cal_editor, cal_extra, calendar, recurrence, writeq};
+use crate::cal_extra::TaskTickTarget;
 use mdshared_ui::textarea::{Area, Outcome as AreaOutcome};
 use chrono::{Local, NaiveDate, NaiveDateTime};
+use std::time::Instant;
 
 /// The Calendar screen's state: the page, and the data it was built from.
 #[derive(Default)]
@@ -21,8 +23,16 @@ pub(super) struct CalUi {
     /// Calendars and events as `calendar::fetch_all` (or the demo) hold them.
     pub(super) cals: Vec<Value>,
     events: Arc<Vec<Value>>,
-    expansion: Option<Arc<()>>,
-    next_expansion: Option<CalExpansion>,
+    expansion: Option<Arc<CalExpansion>>,
+    next_expansion: Option<Arc<CalExpansion>>,
+    displayed_expansion: Option<Arc<CalExpansion>>,
+    task_ticks_waiting: HashMap<String, TaskTickTarget>,
+    task_ticks_committed: HashSet<String>,
+    task_batch_writes: usize,
+    #[cfg(test)]
+    task_results: Option<std::sync::mpsc::Sender<TaskBatchCompletion>>,
+    task_batch_events: Option<Arc<Vec<Value>>>,
+    task_write_revision: u64,
     /// The subscription calendars' ids.
     subs: Vec<String>,
     /// Calendars outside `cals` (the birthday calendar) the user hid.
@@ -51,6 +61,7 @@ pub(super) struct CalUi {
     feeds_busy: bool,
 }
 
+#[derive(PartialEq)]
 struct CalExpansion {
     events: Arc<Vec<Value>>,
     people: Arc<Vec<Value>>,
@@ -65,6 +76,7 @@ struct CalExpansion {
     cals: Vec<Value>,
     subs: Vec<String>,
     tasks_enabled: bool,
+    task_list: Option<String>,
 }
 
 struct TaskRows {
@@ -131,6 +143,127 @@ impl CalUi {
     pub fn modal(&self) -> bool { self.page.as_ref().is_some_and(|p| p.modal()) }
 
     fn has_events(&self) -> bool { self.loaded }
+    pub(super) fn task_revision(&self) -> u64 { self.task_write_revision }
+
+    pub(super) fn delta_outcome(&self, revision: u64, outcome: crate::livesync::Outcome) -> crate::livesync::Outcome {
+        use crate::livesync::Outcome;
+        // A delta started before a write acknowledgement can carry the old values. Have the
+        // ledger request a full snapshot without advancing to the discarded delta's states.
+        if revision != self.task_write_revision && matches!(outcome, Outcome::Apply(_)) { Outcome::Full }
+        else { outcome }
+    }
+}
+
+type TaskPatch = serde_json::Map<String, Value>;
+static NEXT_TASK_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(super) const TASK_BATCH_WAIT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Default)]
+pub(super) struct TaskBatchReceipt {
+    outcome: Arc<(std::sync::Mutex<Option<writeq::Res>>, std::sync::Condvar)>,
+}
+
+impl TaskBatchReceipt {
+    fn complete(&self, result: writeq::Res) {
+        let (outcome, ready) = &*self.outcome;
+        *outcome.lock().unwrap() = Some(result);
+        ready.notify_all();
+    }
+
+    fn wait_until(&self, deadline: Instant) -> writeq::Res {
+        let (outcome, ready) = &*self.outcome;
+        let (result, _) = ready.wait_timeout_while(outcome.lock().unwrap(),
+            deadline.saturating_duration_since(Instant::now()), |result| result.is_none()).unwrap();
+        result.clone().unwrap_or_else(|| Err("The pending task changes are still saving. Try again once they finish.".into()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TaskRestore {
+    id: String,
+    previous: TaskTickTarget,
+    had_override: bool,
+    closed_series: bool,
+}
+
+enum TaskChange {
+    Complete { id: String, expected: TaskTickTarget, edits: TaskPatch },
+    Restore(TaskRestore),
+}
+
+impl TaskChange {
+    fn complete(id: String, expected: TaskTickTarget) -> Self {
+        Self::Complete { id, expected, edits: TaskPatch::new() }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Complete { id, .. } | Self::Restore(TaskRestore { id, .. }) => id,
+        }
+    }
+
+    fn occurrence_id(&self) -> String {
+        let target = match self {
+            Self::Complete { expected, .. } => expected,
+            Self::Restore(restore) => &restore.previous,
+        };
+        target.occurrence_id(self.id())
+    }
+
+    fn patch(self, task: &Value) -> Option<(TaskPatch, Option<TaskRestore>)> {
+        match self {
+            Self::Complete { id, mut expected, mut edits } => {
+                if task["progress"] == "completed" || expected != TaskTickTarget::of(task) { return None; }
+                if edits.get("recurrenceRules").is_some_and(Value::is_null) { expected.rid = None; }
+                let patch = match expected.rid.as_deref() {
+                    Some(rid) => cal_extra::occurrence_progress_patch(task, rid, true),
+                    None => TaskPatch::from_iter([("progress".into(), json!("completed"))]),
+                };
+                let had_override = expected.rid.as_ref().is_some_and(|rid|
+                    task["recurrenceOverrides"].get(rid).is_some());
+                let closed_series = expected.rid.is_some() && patch.contains_key("progress");
+                edits.extend(patch);
+                Some((edits, Some(TaskRestore { id, previous: expected, had_override, closed_series })))
+            }
+            Self::Restore(restore) => {
+                let previous = restore.previous;
+                if task["progress"] == "cancelled" ||
+                    (previous.rid.is_some() && !restore.closed_series && task["progress"] == "completed") {
+                    return None;
+                }
+                let progress = json!(previous.progress);
+                let patch = match previous.rid.as_deref() {
+                    Some(rid) if task["recurrenceOverrides"][rid]["progress"] == "completed" => {
+                        let mut patch = cal_extra::restore_occurrence_progress(task, rid,
+                            previous.override_progress.as_deref(), restore.had_override);
+                        if restore.closed_series && task["progress"] == "completed" {
+                            patch.insert("progress".into(), progress);
+                        }
+                        patch
+                    }
+                    None if task["progress"] == "completed" =>
+                        TaskPatch::from_iter([("progress".into(), progress)]),
+                    _ => return None,
+                };
+                Some((patch, None))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct TaskBatchResult {
+    written: Vec<String>,
+    snapshots: HashMap<String, (Value, Value)>,
+    restore: Vec<TaskRestore>,
+    error: Option<String>,
+}
+
+struct TaskBatchCompletion {
+    client: Arc<jmap::Client>,
+    batch: u64,
+    result: TaskBatchResult,
+    completing: Vec<String>,
 }
 
 enum SplitDecision { Keep, Finish(cal_editor::FinishSplit), DemoFinish }
@@ -262,8 +395,10 @@ impl Shell {
 
     /// Reset the calendar snapshot and keep each login's unacknowledged Notes writes.
     pub(super) fn cal_reset(&mut self) {
+        self.cal_flush_task_ticks_now();
         let view = self.cal.page.is_some();
-        self.cal = CalUi { notes_by_login: std::mem::take(&mut self.cal.notes_by_login), ..CalUi::default() };
+        self.cal = CalUi { notes_by_login: std::mem::take(&mut self.cal.notes_by_login),
+            task_write_revision: self.cal.task_write_revision + 1, ..CalUi::default() };
         if view { self.cal.page = Some(self.cal_new_page()); }
     }
 
@@ -458,6 +593,7 @@ impl Shell {
                     let c = client.clone();
                     let view = crate::livesync::View::Calendar;
                     let gen = crate::livesync::begin_load(view);
+                    let task_revision = self.cal.task_write_revision;
                     std::thread::spawn(move || {
                         let split_recovery = cal_editor::pending_splits(&c);
                         let res = calendar::fetch_all(&c);
@@ -466,6 +602,12 @@ impl Shell {
                         post::hop(move |sh, cx| {
                             if !sh.is_live(&c) { return; }
                             sh.cal.loading = false;
+                            if task_revision != sh.cal.task_write_revision {
+                                crate::livesync::load_failed(view, &c.state_key(), gen);
+                                sh.cal.again = false;
+                                sh.cal_load(true);
+                                return;
+                            }
                             match res {
                                 Ok(mut l) => {
                                     if crate::livesync::loaded(view, &c.state_key(), &l.states, l.complete, gen) {
@@ -502,7 +644,7 @@ impl Shell {
             }
             _ => {}
         }
-        self.cal_sync();
+        if !self.cal.loaded { self.cal_sync(); }
     }
 
     pub(super) fn apply_calendar_push(&mut self, cx: &mut Cx<'_, Msg>, c: &jmap::Client, ds: &[crate::livesync::Applied]) {
@@ -539,7 +681,9 @@ impl Shell {
         let note = if self.cal.no_calendar { Some("This server has no calendar. Calendar needs a server with JMAP calendars, such as Stalwart.".to_string()) }
             else if let Some(e) = self.cal.error.clone().filter(|_| !self.cal.loaded) { Some(format!("Could not load the calendar: {e}")) }
             else { None };
-        let retry = !self.cal.no_calendar && note.is_some();
+        let refresh_error = self.cal.error.as_ref().filter(|_| self.cal.loaded && !self.cal.no_calendar)
+            .map(|error| format!("Could not refresh the calendar: {error}"));
+        let retry = !self.cal.no_calendar && self.cal.error.is_some();
         let loading = !self.cal.no_calendar && !self.cal.has_events() && self.cal.error.is_none();
         let prefs = calendar::cal_prefs();
         self.cal.prefs = Some(prefs.clone());
@@ -547,9 +691,10 @@ impl Shell {
         let mock = demo::mockups();
         let Some(page) = self.cal.page.as_mut() else { return };
         page.note = note;
+        page.refresh_error = refresh_error;
         page.note_retry = retry;
         page.split_review.clone_from(&self.cal.split_review);
-        page.loading = loading;
+        if !self.cal.loaded { page.loading = loading; }
         let pending = page.apply_prefs(&prefs, mock);
         page.fmt = crate::cal_fmt::DateFmt::new(crate::cal_fmt::Region::of(&crate::settings::date_locale()), prefs.h12);
         if page.frozen { page.today = today; page.now = now; }
@@ -589,6 +734,7 @@ impl Shell {
         if !has_events {
             self.cal.expansion = None;
             self.cal.next_expansion = None;
+            self.cal.displayed_expansion = None;
             page.agenda_extending = false;
             page.recurrence_limited = false;
             page.occs.clear();
@@ -597,42 +743,65 @@ impl Shell {
             page.tasks.clear();
             return;
         }
-        if !extend_agenda { page.begin_expansion(); }
         let (from, to) = page.range();
         let people = if cpf.birthdays { cal_extra::people() } else { Default::default() };
-        let job = CalExpansion { events: self.cal.events.clone(), prefs: cpf, from, to, people,
+        let events = self.cal.task_batch_events.as_ref().unwrap_or(&self.cal.events).clone();
+        let job = Arc::new(CalExpansion { events, prefs: cpf, from, to, people,
             hidden: page.cals.iter().filter(|c| !c.shown).map(|c| c.id.clone()).collect(),
-            query: page.query.trim().to_lowercase(), view: page.view, fmt: page.fmt.clone(), today: page.today,
-            cals: self.cal.cals.clone(), subs: self.cal.subs.clone(), tasks_enabled: page.tasks_enabled };
+            query: page.query.trim().to_lowercase(), view: page.view, fmt: page.fmt, today: page.today,
+            cals: self.cal.cals.clone(), subs: self.cal.subs.clone(), tasks_enabled: page.tasks_enabled,
+            task_list: page.task_list.clone() });
+        let latest = self.cal.next_expansion.as_ref().or(self.cal.expansion.as_ref()).or(self.cal.displayed_expansion.as_ref());
+        if latest.is_some_and(|previous| previous.as_ref() == job.as_ref()) {
+            if self.cal.expansion.is_none() && self.cal.task_batch_writes == 0 {
+                for id in self.cal.task_ticks_committed.drain() {
+                    page.task_ticks.remove(&id);
+                    page.task_ticks_saving.remove(&id);
+                }
+            }
+            return;
+        }
+        // Keep the old rows usable while an update for the displayed range is built.
+        if !extend_agenda && self.cal.displayed_expansion.as_ref().is_none_or(|old|
+            (old.view, old.from, old.to) != (job.view, job.from, job.to)) {
+            page.begin_expansion();
+        }
         if self.demo {
-            self.cal_expanded(job.build());
+            let result = job.build();
+            self.cal_expanded(job, result);
             return;
         }
         if self.cal.expansion.is_some() { self.cal.next_expansion = Some(job); }
         else { self.run_cal_expansion(job); }
     }
 
-    fn run_cal_expansion(&mut self, job: CalExpansion) {
-        let expansion = Arc::new(());
-        self.cal.expansion = Some(expansion.clone());
+    fn run_cal_expansion(&mut self, job: Arc<CalExpansion>) {
+        self.cal.expansion = Some(job.clone());
         std::thread::spawn(move || {
             let result = job.build();
             post::hop(move |sh, cx| {
-                if !sh.cal.expansion.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &expansion)) { return; }
+                if !sh.cal.expansion.as_ref().is_some_and(|pending| Arc::ptr_eq(pending, &job)) { return; }
                 sh.cal.expansion = None;
                 if let Some(next) = sh.cal.next_expansion.take() { sh.run_cal_expansion(next); return; }
-                sh.cal_expanded(result);
+                sh.cal_expanded(job, result);
                 sh.select_global_event();
                 cx.request_redraw_all();
             });
         });
     }
 
-    fn cal_expanded(&mut self, result: CalRows) {
+    fn cal_expanded(&mut self, job: Arc<CalExpansion>, result: CalRows) {
+        self.cal.displayed_expansion = Some(job);
         let me = self.cal_me();
         let Some(page) = self.cal.page.as_mut() else { return };
         page.loading = false;
         page.agenda_extending = false;
+        if self.cal.task_batch_writes == 0 {
+            for id in self.cal.task_ticks_committed.drain() {
+                page.task_ticks.remove(&id);
+                page.task_ticks_saving.remove(&id);
+            }
+        }
         page.occs = result.occs;
         page.recurrence_limited = result.limited;
         page.month_days = result.month_days;
@@ -831,7 +1000,7 @@ impl Shell {
             Act::Refresh => {
                 self.status = REREAD.as_info();
                 // Bulwark refreshCalendar: the subscriptions too, every one of them
-                if !self.cal_feeds(Some(String::new())) { self.cal_load(true); }
+                if self.cal.error.is_some() || !self.cal_feeds(Some(String::new())) { self.cal_load(true); }
             }
             Act::ImportPick => self.cal_import_pick(),
             Act::ImportUrl(url) => self.cal_import_url(url),
@@ -917,10 +1086,10 @@ impl Shell {
                 let said = if self.cal_tells_guests(&id) { "Event changed. Guests are told." } else { "Event changed." };
                 self.cal_write(Op::Resize { id, start, end, scope }, said.into())
             }
-            Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..) | Act::NewTask(..) | Act::NewSubtask(..) | Act::NewTaskButton
+            Act::NewTask(..) | Act::NewSubtask(..) | Act::NewTaskButton
                 if !self.cal.page.as_ref().is_some_and(|p| p.tasks_enabled) => {}
-            Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),
-            Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(Op::TaskPatch(id, patch), String::new()),
+            act @ (Act::TickTask(..) | Act::UntickTask(..) | Act::CompleteTask { .. } | Act::TaskDone(..) | Act::TaskPatch(..) | Act::TaskPatchAndTab(..)) =>
+                self.cal_task_act(act, cx.now()),
             Act::Seq(acts) => { for a in acts { self.cal_act(cx, a); } }
             Act::CloseEditor => self.ask_close_editor(cx, super::folder_menu::EditorKind::Calendar),
             Act::NewTask(text) => {
@@ -1046,6 +1215,278 @@ impl Shell {
         if let Some(v) = self.cal.page.as_mut().and_then(|p| p.view_to_remember()) { settings::set_pref(calendar::VIEW_MODE_KEY, json!(v)); }
     }
 
+    fn cal_queue_task_tick(&mut self, id: String, target: TaskTickTarget, now: Instant) {
+        let Some(page) = self.cal.page.as_mut() else { return };
+        let occurrence = target.occurrence_id(&id);
+        if page.task_ticks.contains(&occurrence) || !page.task_writable(&id) { return; }
+        self.cal.task_ticks_waiting.insert(occurrence.clone(), target);
+        page.task_ticks.insert(occurrence);
+        self.timers.arm(Timer::TaskTicks, now);
+    }
+
+    fn cal_task_act(&mut self, act: Act, now: Instant) {
+        if !self.cal.page.as_ref().is_some_and(|page| page.tasks_enabled) { return; }
+        match act {
+            Act::TickTask(id, target) => self.cal_queue_task_tick(id, target, now),
+            Act::UntickTask(id) => self.cal_cancel_waiting_task_tick(&id),
+            Act::CompleteTask { id, target, mut patch, .. } => {
+                let occurrence = target.occurrence_id(&id);
+                let Some(page) = self.cal.page.as_ref().filter(|page| page.task_writable(&id)) else { return };
+                patch.remove("progress");
+                if page.task_ticks_saving.contains(&occurrence) {
+                    if !patch.is_empty() { self.cal_write(Op::TaskPatch(id, patch), String::new()); }
+                    return;
+                }
+                self.cal_cancel_waiting_task_tick(&occurrence);
+                let change = TaskChange::Complete { id, expected: target, edits: patch };
+                self.cal_submit_task_completions(vec![change]);
+            }
+            Act::TaskDone(id, done) => self.cal_write(Op::TaskDone(id, done), String::new()),
+            Act::TaskPatch(id, patch) | Act::TaskPatchAndTab(id, patch) => self.cal_write(Op::TaskPatch(id, patch), String::new()),
+            _ => {}
+        }
+    }
+
+    fn cal_cancel_waiting_task_tick(&mut self, id: &str) {
+        if self.cal.task_ticks_waiting.remove(id).is_none() { return; }
+        if let Some(page) = self.cal.page.as_mut() { page.task_ticks.remove(id); }
+        if self.cal.task_ticks_waiting.is_empty() { self.timers.cancel(Timer::TaskTicks); }
+    }
+
+    fn cal_cancel_task_ticks_for(&mut self, id: &str) {
+        let occurrences: Vec<_> = self.cal.task_ticks_waiting.keys()
+            .filter(|key| calendar::base_id(key) == id).cloned().collect();
+        for occurrence in occurrences { self.cal_cancel_waiting_task_tick(&occurrence); }
+    }
+
+    pub(super) fn cal_flush_task_ticks(&mut self) {
+        if self.cal.task_batch_writes == 0 { self.cal_flush_task_ticks_now(); }
+    }
+
+    /// Leaving the session bypasses the delay. The write queue orders the final batch behind
+    /// any writes already submitted for this login.
+    pub(super) fn cal_flush_task_ticks_now(&mut self) {
+        self.timers.cancel(Timer::TaskTicks);
+        if self.cal.task_ticks_waiting.is_empty() { return; }
+        let waiting = std::mem::take(&mut self.cal.task_ticks_waiting);
+        let changes = waiting.into_iter().map(|(id, expected)| TaskChange::complete(calendar::base_id(&id).into(), expected)).collect();
+        self.cal_submit_task_completions(changes);
+    }
+
+    fn cal_submit_task_completions(&mut self, changes: Vec<TaskChange>) {
+        let completing: Vec<_> = changes.iter().map(TaskChange::occurrence_id).collect();
+        if let Some(page) = self.cal.page.as_mut() {
+            page.task_ticks.extend(completing.iter().cloned());
+            page.task_ticks_saving.extend(completing.iter().cloned());
+        }
+        self.cal_write_task_batch(changes, completing);
+    }
+
+    pub(super) fn cal_before_sign_out(&mut self) -> Vec<TaskBatchReceipt> {
+        self.cal_flush_task_ticks_now();
+        let Some(client) = self.cal_live() else { return vec![] };
+        self.cal_task_receipts_for(client.login_key())
+    }
+
+    pub(super) fn cal_task_receipts_for(&self, login: &str) -> Vec<TaskBatchReceipt> {
+        self.cal_task_receipts.get(login).into_iter().flat_map(|batches| batches.values()).cloned().collect()
+    }
+
+    pub(super) fn wait_for_task_batches(receipts: Vec<TaskBatchReceipt>, timeout: Duration) -> writeq::Res {
+        let deadline = Instant::now() + timeout;
+        let mut result = Ok(());
+        for receipt in receipts {
+            let wrote = receipt.wait_until(deadline);
+            result = result.and(wrote);
+        }
+        result
+    }
+
+    pub(super) fn cal_has_task_undo(&self, login: &str) -> bool {
+        matches!(self.status.action(), Some(StatusAction::Undo { login: owner, op: UndoOp::TaskBatch(_) }) if owner == login)
+    }
+
+    pub(super) fn cal_account_task_failure(&mut self, login: &str, message: String) {
+        self.signing_out = false;
+        if self.cal_has_task_undo(login) {
+            self.status.append(" ");
+            self.status.append(&message);
+        } else {
+            self.status = message.as_error();
+        }
+    }
+
+    pub(super) fn cal_undo_task_batch(&mut self, tasks: Vec<TaskRestore>) {
+        self.cal_write_task_batch(tasks.into_iter().map(TaskChange::Restore).collect(), vec![]);
+    }
+
+    fn cal_write_task_batch(&mut self, changes: Vec<TaskChange>, completing: Vec<String>) {
+        self.cal.task_batch_writes += 1;
+        let batch = NEXT_TASK_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let events = self.cal.events.clone();
+        self.cal.task_batch_events.get_or_insert_with(|| events.clone());
+        let (cals, subs) = (self.cal.cals.clone(), self.cal.subs.clone());
+        if let Some(client) = self.cal_live() {
+            let receipt = TaskBatchReceipt::default();
+            self.cal_task_receipts.entry(client.login_key().into()).or_default().insert(batch, receipt.clone());
+            let key = writeq::key(&client);
+            let worker_client = client.clone();
+            let output = Arc::new(std::sync::Mutex::new(TaskBatchResult::default()));
+            #[cfg(test)]
+            let test_results = self.cal.task_results.clone();
+            let written = output.clone();
+            let run = move || {
+                let result = Self::cal_run_task_batch(Some(&worker_client), &events, &cals, &subs, changes);
+                let error = result.error.clone();
+                *written.lock().unwrap() = result;
+                error.map_or(Ok(()), Err)
+            };
+            let done = move |res: writeq::Res| {
+                let outcome = res.clone();
+                let mut result = std::mem::take(&mut *output.lock().unwrap());
+                result.error = result.error.or_else(|| res.err());
+                let completion = TaskBatchCompletion { client, batch, result, completing };
+                #[cfg(test)]
+                let completion = match test_results {
+                    Some(sink) => {
+                        let _ = sink.send(completion);
+                        receipt.complete(outcome);
+                        return;
+                    }
+                    None => completion,
+                };
+                post::hop(move |sh, cx| {
+                    if sh.cal_task_batch_landed(completion) { sh.fetch_reminders(cx, true); }
+                    cx.request_redraw_all();
+                });
+                receipt.complete(outcome);
+            };
+            writeq::global().push(&key, writeq::Write::new(run, done));
+        } else {
+            let result = Self::cal_run_task_batch(None, &events, &cals, &subs, changes);
+            self.cal_finish_task_batch(batch, result, &completing);
+        }
+    }
+
+    fn cal_task_batch_landed(&mut self, completion: TaskBatchCompletion) -> bool {
+        let TaskBatchCompletion { client, batch, result, completing } = completion;
+        let login = client.login_key();
+        let tracked = self.cal_task_receipts.get_mut(login).is_some_and(|batches| batches.remove(&batch).is_some());
+        if self.cal_task_receipts.get(login).is_some_and(HashMap::is_empty) { self.cal_task_receipts.remove(login); }
+        if !self.is_live(&client) || !tracked {
+            if let Some(error) = result.error {
+                self.status = format!("Could not save task changes for {}: {error}", client.username).as_warning();
+            }
+            return false;
+        }
+        self.cal_finish_task_batch(batch, result, &completing);
+        true
+    }
+
+    fn cal_run_task_batch(client: Option<&jmap::Client>, events: &[Value], cals: &[Value], subs: &[String],
+        changes: Vec<TaskChange>) -> TaskBatchResult {
+        let mut result = TaskBatchResult::default();
+        for change in changes {
+            let id = change.id().to_string();
+            let occurrence = change.occurrence_id();
+            let baseline = events.iter().find(|e| e["id"] == id);
+            let write = || {
+                let (task, state) = match client {
+                    Some(client) => {
+                        let (current, state) = cal_editor::read_event_with_state(client, &id)?;
+                        let mut task = current.ok_or("That task is gone.")?;
+                        let (account, _) = calendar::server_ref(client, &id);
+                        calendar::namespace_event(&mut task, &client.account_for(calendar::CAL), &account);
+                        (task, Some(state))
+                    }
+                    None => (result.snapshots.get(&id).map(|(_, current)| current).or(baseline).ok_or("That task is gone.")?.clone(), None),
+                };
+                if !calendar::is_task(&task) { return Err("That task is gone.".into()); }
+                let list = calendar::first_calendar(&task);
+                if !cals.iter().any(|cal| cal["id"] == list && cal_editor::writable(cal, subs.contains(&list))) {
+                    return Err("This calendar is read-only.".to_string());
+                }
+                let Some((patch, restore)) = change.patch(&task) else {
+                    if state.is_some() {
+                        if let Some(previous) = baseline {
+                            result.snapshots.insert(id.clone(), (previous.clone(), task));
+                        }
+                    }
+                    return Err("That task changed before the update could be saved.".into());
+                };
+                if let Some((client, state)) = client.zip(state.as_deref()) {
+                    cal_editor::update_task_progress(client, &id, patch.clone(), state)?;
+                }
+                let mut current = task;
+                apply_patch(&mut current, &patch);
+                Ok((current, restore))
+            };
+            match write() {
+                Ok((current, restore)) => {
+                    result.written.push(occurrence);
+                    if let Some(previous) = baseline { result.snapshots.insert(id, (previous.clone(), current)); }
+                    result.restore.extend(restore);
+                }
+                Err(error) => {
+                    let unreachable = writeq::unreachable(&error);
+                    if unreachable || result.error.is_none() { result.error = Some(error); }
+                    if unreachable { break; }
+                }
+            }
+        }
+        result
+    }
+
+    fn cal_finish_task_batch(&mut self, batch: u64, result: TaskBatchResult, completing: &[String]) {
+        self.cal.task_batch_writes = self.cal.task_batch_writes.saturating_sub(1);
+        let count = result.written.len();
+        if !completing.is_empty() {
+            self.cal.task_ticks_committed.extend(result.written.iter().cloned());
+            if let Some(page) = self.cal.page.as_mut() {
+                for id in completing {
+                    if !self.cal.task_ticks_committed.contains(id) {
+                        page.task_ticks.remove(id);
+                        page.task_ticks_saving.remove(id);
+                    }
+                }
+            }
+        }
+        let mut reload = false;
+        if count != 0 || !result.snapshots.is_empty() {
+            self.cal.task_write_revision += 1;
+            let events = Arc::make_mut(&mut self.cal.events);
+            // Use the full record we just read and changed. If a push has already replaced
+            // the worker's baseline, keep it and reconcile with a newer server snapshot.
+            for (id, (previous, current)) in result.snapshots {
+                if let Some(task) = events.iter_mut().find(|task| task["id"] == id && **task == previous) {
+                    *task = current;
+                } else { reload = true; }
+            }
+        }
+        let undo = (!result.restore.is_empty()).then(|| self.undo_action(UndoOp::TaskBatch(result.restore)));
+        let message = match (!completing.is_empty(), count) {
+            (true, 1) => "Task completed".to_string(),
+            (true, _) => format!("{count} tasks completed"),
+            (false, 1) => "Task reopened.".to_string(),
+            (false, _) => format!("{count} tasks reopened."),
+        };
+        if let Some(error) = result.error {
+            let status = if count == 0 { Status::error(format!("Could not save the task changes: {error}")) }
+                else { Status::warning(format!("Saved {count} task changes. Other task changes failed: {error}")) };
+            self.status = match undo { Some(action) => status.with_action(action).tied("task-batch", batch), None => status };
+            reload = true;
+        } else if count != 0 {
+            let status = Status::success(message);
+            self.status = match undo { Some(action) => status.with_action(action).tied("task-batch", batch), None => status };
+        }
+        if reload && matches!(self.session, Session::Live { .. }) { self.cal_load(true); }
+        if self.cal.task_batch_writes == 0 {
+            self.cal.task_batch_events = None;
+            self.cal_sync();
+        }
+        if !self.timers.is_armed(Timer::TaskTicks) { self.cal_flush_task_ticks(); }
+    }
+
     /// Runs a change: on the server through the write queue, or on the demo's events. The page
     /// shows "Saving..." until it is done; `ok` is the status line after it.
     fn task_tick_undo(&self, id: &str) -> Option<UndoOp> {
@@ -1092,6 +1533,17 @@ impl Shell {
 
     fn cal_write_with(&mut self, op: Op, ok: String, undo: Option<UndoOp>) {
         let undo = undo.map(|u| self.undo_action(u));
+        let deletion = match &op {
+            Op::Delete { id, scope } => self.cal.events.iter().find(|e| e["id"] == calendar::base_id(id))
+                .and_then(|master| cal_editor::plan_deletion(master, calendar::rid_of(id), *scope).ok()),
+            _ => None,
+        };
+        match &op {
+            Op::TaskDone(id, _) => self.cal_cancel_waiting_task_tick(id),
+            Op::TaskPatch(id, patch) if patch.contains_key("progress") => self.cal_cancel_task_ticks_for(id),
+            Op::Delete { id, .. } if calendar::rid_of(id).is_none() => self.cal_cancel_task_ticks_for(id),
+            _ => {}
+        }
         self.cal_bind_notes();
         let note = match (&op, self.cal.page.as_mut()) {
             (Op::TaskPatch(id, patch), Some(page)) => patch.get("description").and_then(Value::as_str).map(|text| {
@@ -1126,7 +1578,7 @@ impl Shell {
                         if sh.is_live(&c) {
                             let message = save_confirmation(ok, dropped.load(std::sync::atomic::Ordering::Relaxed));
                             let saved = res.is_ok();
-                            sh.cal_written(res, message, save, delete_id.as_deref(), undo);
+                            sh.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
                             if save { sh.editor_save_done(cx, super::folder_menu::EditorKind::Calendar, saved); }
                         }
                         cx.request_redraw_all();
@@ -1139,7 +1591,7 @@ impl Shell {
                 let message = save_confirmation(ok, res.as_ref().copied().unwrap_or_default());
                 let res = res.map(|_| ());
                 if let (Some(note), Some(login)) = (note, self.cal_notes_login()) { self.cal_note_finished(&login, note, &res); }
-                self.cal_written(res, message, save, delete_id.as_deref(), undo);
+                self.cal_written(res, message, save, undo, delete_id.as_deref(), deletion.as_ref());
             }
         }
     }
@@ -1166,8 +1618,9 @@ impl Shell {
         }
     }
 
-    /// Finish the editor's own write and refresh the calendar.
-    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool, delete_id: Option<&str>, undo: Option<StatusAction>) {
+    /// Notify the editor of its own save or delete, apply a confirmed deletion locally, and refresh.
+    fn cal_written(&mut self, res: Result<(), String>, ok: String, save: bool, undo: Option<StatusAction>,
+        delete_id: Option<&str>, deletion: Option<&cal_editor::Deletion>) {
         if let Some(p) = self.cal.page.as_mut() {
             p.busy = None;
             if save { p.editor_done(res.clone()); }
@@ -1177,12 +1630,20 @@ impl Shell {
             Ok(()) => { if !ok.is_empty() { self.status = match undo { Some(a) => Status::success(ok).with_action(a), None => Status::success(ok) }; } }
             Err(e) => self.status = format!("Could not save the change: {e}").as_error(),
         }
-        if matches!(self.session, Session::Live { .. }) {
-            if res.is_ok() {
-                self.cal.expansion = None;
-                self.cal.next_expansion = None;
-                if let Some(page) = self.cal.page.as_mut() { page.begin_expansion(); }
+        if let Some(deletion) = deletion.filter(|_| res.is_ok()) {
+            self.cal.task_write_revision += 1;
+            deletion.apply(Arc::make_mut(&mut self.cal.events));
+            if let Some(snapshot) = self.cal.task_batch_events.as_mut() { deletion.apply(Arc::make_mut(snapshot)); }
+            if let (cal_editor::Deletion::Remove(id), Some(page)) = (deletion, self.cal.page.as_mut()) {
+                page.tasks.retain(|task| task.id != id.as_str());
+                if page.task_sel.as_deref() == Some(id.as_str()) {
+                    page.task_sel = None;
+                    page.task_panel = None;
+                }
             }
+            self.cal_sync();
+        }
+        if matches!(self.session, Session::Live { .. }) {
             self.cal_load(true);
         } else { self.cal_sync(); }
     }
@@ -1197,10 +1658,7 @@ impl Shell {
             Op::Delete { id, scope } => {
                 let m = find(&id).ok_or("That event is gone.")?;
                 let send = cal_editor::delete_sends(&m, me);
-                match calendar::rid_of(&id) {
-                    Some(r) => cal_editor::delete_scoped(c, &m, r, send, scope),
-                    None => cal_editor::destroy(c, m["id"].as_str().unwrap_or(""), send),
-                }
+                cal_editor::plan_deletion(&m, calendar::rid_of(&id), scope)?.send(c, send)
             }
             Op::Move { id, to, all_day, scope } => {
                 let m = find(&id).ok_or("That event is gone.")?;
@@ -1619,18 +2077,8 @@ impl Shell {
             }
             Op::Delete { id, scope } => {
                 let at = find(&self.cal.events, &id).ok_or("That event is gone.")?;
-                let master = self.cal.events[at].clone();
-                match calendar::rid_of(&id) {
-                    Some(r) => match cal_editor::effective_scope(&master, r, scope) {
-                        0 => self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::override_patch(&master, r, json!({"excluded": true})))]),
-                        1 => {
-                            if let Some(reason) = cal_editor::split_date_refusal(&master, r) { return Err(reason.into()); }
-                            self.cal_steps(vec![Step::Update(master["id"].as_str().unwrap_or("").into(), cal_editor::truncate_patch(&master, r))])
-                        },
-                        _ => { Arc::make_mut(&mut self.cal.events).remove(at); }
-                    },
-                    None => { Arc::make_mut(&mut self.cal.events).remove(at); }
-                }
+                let deletion = cal_editor::plan_deletion(&self.cal.events[at], calendar::rid_of(&id), scope)?;
+                deletion.apply(Arc::make_mut(&mut self.cal.events));
                 Ok(0)
             }
             Op::Move { id, to, all_day, scope } => {
@@ -1856,7 +2304,7 @@ impl Shell {
         };
         self.cal_new_subtasks();
         if matches!(act, Act::Unused) { return self.cal.modal(); }
-        let continue_tab = matches!(act, Act::TaskPatchAndTab(..));
+        let continue_tab = matches!(act, Act::TaskPatchAndTab(..) | Act::CompleteTask { tab: true, .. });
         self.cal_act(cx, act);
         if closing_more {
             self.move_layout_focus(Fid::PageTools);
@@ -2310,10 +2758,11 @@ mod tests {
         page.set_view(View::Day);
         page.cals = vec![CalInfo { id:"c".into(), name:"Calendar".into(), color:[12,34,56], shown:true, writable:true, group:Group::Mine, tasks:false }];
         shell.cal.page = Some(page);
-        let rows = CalExpansion { events:shell.cal.events.clone(), people:Arc::new(vec![]), prefs:calendar::cal_prefs(),
+        let job = Arc::new(CalExpansion { events:shell.cal.events.clone(), people:Arc::new(vec![]), prefs:calendar::cal_prefs(),
             from:day, to:day.succ_opt().unwrap(), hidden:HashSet::new(), query:String::new(), view:View::Day, fmt:Default::default(),
-            today:day, cals:cals.clone(), subs:vec![], tasks_enabled:false }.build();
-        shell.cal_expanded(rows);
+            today:day, cals:cals.clone(), subs:vec![], tasks_enabled:false, task_list: None });
+        let rows = job.build();
+        shell.cal_expanded(job, rows);
         let page = shell.cal.page.as_mut().unwrap();
         let mut bmp = mdshared_text::Bitmap::new(1200, 800);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -2399,7 +2848,7 @@ mod tests {
         shell.cal.events = Arc::new(vec![task]);
         let result = CalExpansion { events: shell.cal.events, people: Arc::new(vec![]), prefs, from: day,
             to: day.succ_opt().unwrap(), hidden: HashSet::new(), query: String::new(), view: View::Day,
-            fmt: Default::default(), today: day, cals, subs: vec![], tasks_enabled: true }.build();
+            fmt: Default::default(), today: day, cals, subs: vec![], tasks_enabled: true, task_list: None }.build();
         assert_eq!(result.ev_colors.get("task:t"), Some(&[0x12, 0x34, 0x56]));
     }
 
@@ -2672,6 +3121,540 @@ mod tests {
         eprintln!("  removed {} update mail(s) of the test from bob's Inbox", ids.len());
         check(mine(&alice).is_empty() && mine(&bob).is_empty(), "clean: nothing of the test is left");
         assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    fn task_tick_shell() -> Shell {
+        let mut shell = Shell::new(true);
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 0 };
+        shell.cal.page = Some(shell.cal_new_page());
+        shell.cal.cals = vec![json!({"id": "tasks", "name": "Tasks", "_tasks": true,
+            "myRights": {"mayWriteAll": true, "mayWriteOwn": true, "mayAddItems": true}})];
+        shell.cal.events = Arc::new([("a", "in-process"), ("b", "needs-action"), ("c", "needs-action")]
+            .into_iter().map(|(id, progress)| json!({"id": id, "@type": "Task", "title": id,
+                "calendarIds": {"tasks": true}, "progress": progress})).collect());
+        shell.cal.loaded = true;
+        shell.cal_sync();
+        shell
+    }
+
+    fn review_series() -> Value {
+        json!({"id": "a", "@type": "Task", "title": "Series", "calendarIds": {"tasks": true},
+            "progress": "needs-action", "start": "2026-12-12T09:00:00", "due": "2026-12-12T09:00:00",
+            "recurrenceRules": [{"frequency": "daily", "count": 2}]})
+    }
+
+    const FIRST_RID: &str = "2026-12-12T09:00:00";
+    const NEXT_RID: &str = "2026-12-13T09:00:00";
+
+    struct TaskServer {
+        shell: Shell,
+        client: Arc<jmap::Client>,
+        remote: Arc<std::sync::Mutex<Vec<Value>>>,
+        calls: Arc<std::sync::Mutex<Vec<(String, String, Value)>>>,
+        results: std::sync::mpsc::Receiver<TaskBatchCompletion>,
+    }
+
+    impl TaskServer {
+        fn new(name: &str, refused: Option<&'static str>) -> Self {
+            let mut shell = task_tick_shell();
+            let mut fixture = shell.cal.events.as_ref().clone();
+            fixture[0] = review_series();
+            let remote = Arc::new(std::sync::Mutex::new(fixture));
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let client = Arc::new(jmap::Client::fake(&format!("https://{name}.example.test"), "account", &[calendar::CAL], {
+                let (remote, calls) = (remote.clone(), calls.clone());
+                move |calls_in| {
+                    let call = &calls_in[0];
+                    let mut records = remote.lock().unwrap();
+                    let body = match call[0].as_str().unwrap() {
+                        "CalendarEvent/get" if call[1]["ids"].is_array() => {
+                            let id = call[1]["ids"][0].as_str().unwrap();
+                            calls.lock().unwrap().push(("get".into(), id.into(), Value::Null));
+                            json!({"state":"fixture-state", "list":records.iter().filter(|e| e["id"] == id).collect::<Vec<_>>()})
+                        }
+                        "CalendarEvent/set" => {
+                            let (id, patch) = call[1]["update"].as_object().unwrap().iter().next().unwrap();
+                            calls.lock().unwrap().push(("set".into(), id.clone(), patch.clone()));
+                            if refused == Some(id) {
+                                json!({"notUpdated":{id: {"type":"forbidden"}}})
+                            } else {
+                                apply_patch(records.iter_mut().find(|e| e["id"] == *id).unwrap(), patch.as_object().unwrap());
+                                json!({"updated": {id: null}})
+                            }
+                        }
+                        _ => return Err("No full reload in this fixture.".into()),
+                    };
+                    Ok(vec![json!([call[0], body, call[2]])])
+                }
+            }));
+            shell.session = Session::Live { client: client.clone() };
+            let (sink, results) = std::sync::mpsc::channel();
+            shell.cal.task_results = Some(sink);
+            shell.cal.events = Arc::new(remote.lock().unwrap().clone());
+            shell.cal.page.as_mut().unwrap().goto(chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
+            shell.cal.page.as_mut().unwrap().set_view(View::Tasks);
+            shell.cal_sync();
+            Self { shell, client, remote, calls, results }
+        }
+
+        fn page(&mut self) -> &mut Page { self.shell.cal.page.as_mut().unwrap() }
+
+        fn press_release(&mut self, rect: Rect) -> Act {
+            let (x, y) = (rect.cx(), rect.cy());
+            let press = self.page().press(x, y, 1);
+            self.dispatch(press);
+            self.page().release(x, y)
+        }
+
+        fn dispatch(&mut self, act: Act) {
+            match act {
+                Act::Seq(actions) => { for a in actions { self.dispatch(a); } }
+                act => self.shell.cal_task_act(act, Instant::now()),
+            }
+        }
+
+        fn circle(&mut self, id: &str) {
+            self.page().draw_for_test();
+            let rect = self.page().task_rect_for_test(id, true);
+            let act = self.press_release(rect);
+            self.dispatch(act);
+        }
+
+        fn panel(&mut self) {
+            self.page().draw_for_test();
+            let row = self.page().task_rect_for_test("a", false);
+            let act = self.press_release(row);
+            self.dispatch(act);
+            self.page().draw_for_test();
+        }
+
+        fn editor_done(&mut self) -> Act {
+            let rect = self.page().task_panel.as_ref().unwrap().done_rect_for_test();
+            self.press_release(rect)
+        }
+
+        fn menu_done(&mut self) -> Act {
+            self.page().draw_for_test();
+            let row = self.page().task_rect_for_test("a", false);
+            self.page().context(row.cx(), row.cy());
+            self.page().draw_for_test();
+            let item = self.page().task_menu_done_rect_for_test();
+            self.press_release(item)
+        }
+
+        fn refresh(&mut self) {
+            let current = cal_editor::read_event(&self.client, "a").unwrap();
+            Arc::make_mut(&mut self.shell.cal.events)[0] = current;
+            self.shell.cal_sync();
+        }
+
+        fn remote_finishes_first(&self) {
+            self.remote.lock().unwrap()[0]["recurrenceOverrides"] = json!({FIRST_RID: {"progress": "completed"}});
+        }
+
+        fn fence(&self) {
+            let (done, received) = std::sync::mpsc::channel();
+            writeq::global().push(&writeq::key(&self.client), writeq::Write::new(|| Ok(()), move |r| { let _ = done.send(r); }));
+            received.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        }
+
+        fn block_lane(&self) -> std::sync::mpsc::Sender<()> {
+            let (release, gate) = std::sync::mpsc::channel();
+            let (entered, started) = std::sync::mpsc::channel();
+            writeq::global().push(&writeq::key(&self.client), writeq::Write::new(move || {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())
+            }, |_| {}));
+            started.recv_timeout(Duration::from_secs(2)).unwrap();
+            release
+        }
+
+        fn land(&mut self) {
+            let completion = self.results.recv_timeout(Duration::from_secs(5)).unwrap();
+            self.shell.cal_task_batch_landed(completion);
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            let calls = self.calls.lock().unwrap();
+            let gets = calls.iter().filter(|(method, _, _)| method == "get").count();
+            (gets, calls.len() - gets)
+        }
+    }
+
+    #[test]
+    fn rereview_1_a_grid_tick_preserves_the_other_waiting_occurrence() {
+        let mut t = TaskServer::new("grid-occurrence", None);
+        t.circle("a");
+        t.page().set_view(View::Month);
+        t.shell.cal_expand();
+        t.circle(&format!("task:a|{NEXT_RID}"));
+        t.fence();
+        t.shell.cal_flush_task_ticks_now();
+        t.fence();
+        assert_eq!(t.counts(), (2, 2));
+        let calls = t.calls.lock().unwrap();
+        assert!(calls[1].2.to_string().contains(NEXT_RID));
+        assert!(calls[3].2.to_string().contains(FIRST_RID));
+    }
+
+    #[test]
+    fn rereview_2_after_refresh_the_next_circle_can_queue_its_own_occurrence() {
+        let mut t = TaskServer::new("next-occurrence", None);
+        t.circle("a");
+        t.remote_finishes_first();
+        t.refresh();
+        t.circle("a");
+        t.shell.cal_flush_task_ticks_now();
+        t.fence();
+        assert_eq!(t.counts(), (3, 1));
+        assert_eq!(t.remote.lock().unwrap()[0]["recurrenceOverrides"][NEXT_RID]["progress"], "completed");
+    }
+
+    #[test]
+    fn rereview_3_pointer_completion_never_redirects_to_a_newer_occurrence() {
+        for editor in [false, true] {
+            let mut t = TaskServer::new(if editor { "editor-target" } else { "menu-target" }, None);
+            let act = if editor { t.panel(); t.editor_done() } else { t.menu_done() };
+            t.remote_finishes_first();
+            t.dispatch(act);
+            t.fence();
+            assert_eq!(t.counts(), (1, 0), "editor={editor}");
+        }
+    }
+
+    #[test]
+    fn rereview_3_editor_completion_does_not_enqueue_a_second_write_while_saving() {
+        let mut t = TaskServer::new("editor-in-flight", None);
+        t.panel();
+        let release = t.block_lane();
+        t.circle("a");
+        t.shell.cal_flush_task_ticks_now();
+        let act = t.editor_done();
+        t.dispatch(act);
+        release.send(()).unwrap();
+        t.fence();
+        assert_eq!(t.counts(), (1, 1));
+    }
+
+    #[test]
+    fn rereview_4_removing_a_previous_login_waits_for_its_real_lane() {
+        let mut t = TaskServer::new("remove-previous-login", None);
+        let release = t.block_lane();
+        t.circle("a");
+        t.shell.cal_reset();
+        t.shell.session = Session::Demo { account: 1 };
+        let receipts = t.shell.cal_task_receipts_for(t.client.login_key());
+        let key = writeq::key(&t.client);
+        let (removed, observed) = std::sync::mpsc::channel();
+        let removal = std::thread::spawn(move || {
+            let result = Shell::wait_for_task_batches(receipts, Duration::from_secs(2));
+            if result.is_ok() { writeq::global().forget(&key); }
+            removed.send(result).unwrap();
+        });
+        let early = observed.recv_timeout(Duration::from_millis(120)).ok();
+        release.send(()).unwrap();
+        removal.join().unwrap();
+        assert!(early.is_none(), "the old lane was removed before its task could run");
+        observed.recv().unwrap().unwrap();
+        assert_eq!(t.counts(), (1, 1));
+    }
+
+    #[test]
+    fn rereview_5_sign_out_deadline_does_not_lose_the_outstanding_receipt() {
+        let mut t = TaskServer::new("signout-timeout", None);
+        let release = t.block_lane();
+        t.circle("a");
+        let receipts = t.shell.cal_before_sign_out();
+        let (done, observed) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            done.send(Shell::wait_for_task_batches(receipts, Duration::from_millis(25))).unwrap();
+        });
+        let early = observed.recv_timeout(Duration::from_millis(300)).ok();
+        release.send(()).unwrap();
+        waiter.join().unwrap();
+        assert!(early.is_some_and(|result| result.is_err()));
+        let receipts = t.shell.cal_before_sign_out();
+        assert_eq!(receipts.len(), 1, "a later sign-out must still wait for this write");
+        Shell::wait_for_task_batches(receipts, Duration::from_secs(2)).unwrap();
+        assert_eq!(t.counts(), (1, 1));
+    }
+
+    #[test]
+    fn rereview_6_partial_sign_out_failure_keeps_the_successful_tasks_undo() {
+        let mut t = TaskServer::new("partial-signout", Some("b"));
+        t.circle("a");
+        t.circle("b");
+        let receipts = t.shell.cal_before_sign_out();
+        let error = Shell::wait_for_task_batches(receipts, Duration::from_secs(2)).unwrap_err();
+        t.land();
+        assert_eq!(t.counts(), (2, 2));
+        assert!(matches!(t.shell.status.action(), Some(StatusAction::Undo { op: UndoOp::TaskBatch(tasks), .. }) if tasks.len() == 1));
+        t.shell.cal_account_task_failure(t.client.login_key(), format!("Could not save the pending tasks before signing out: {error}"));
+        assert!(matches!(t.shell.status.action(), Some(StatusAction::Undo { op: UndoOp::TaskBatch(tasks), .. }) if tasks.len() == 1));
+        assert!(t.shell.status.contains("before signing out"));
+    }
+
+    #[test]
+    fn rereview_8_success_installs_the_fresh_record_alongside_the_tick() {
+        let mut t = TaskServer::new("fresh-after-write", None);
+        t.circle("a");
+        t.remote.lock().unwrap()[0]["title"] = json!("Renamed from another device");
+        t.remote.lock().unwrap()[0]["recurrenceOverrides"] = json!({NEXT_RID: {"title": "Second occurrence"}});
+        t.shell.cal_flush_task_ticks_now();
+        t.land();
+        assert_eq!(t.counts(), (1, 1));
+        assert_eq!(t.shell.cal.events[0]["title"], "Renamed from another device");
+        assert_eq!(t.shell.cal.events[0]["recurrenceOverrides"][NEXT_RID]["title"], "Second occurrence");
+        assert_eq!(t.shell.cal.events[0]["recurrenceOverrides"][FIRST_RID]["progress"], "completed");
+    }
+
+    #[test]
+    fn rereview_9_undo_cannot_reopen_an_occurrence_under_a_remotely_closed_series() {
+        let mut t = TaskServer::new("closed-series-undo", None);
+        t.circle("a");
+        t.shell.cal_flush_task_ticks_now();
+        t.land();
+        assert_eq!(t.counts(), (1, 1));
+        let Some(StatusAction::Undo { op: UndoOp::TaskBatch(restore), .. }) = t.shell.status.action().cloned() else { panic!("batch Undo") };
+        t.remote.lock().unwrap()[0]["progress"] = json!("completed");
+        t.shell.cal_undo_task_batch(restore);
+        t.land();
+        assert_eq!(t.counts(), (2, 1));
+        assert!(t.shell.status.is_problem());
+        assert_eq!(t.remote.lock().unwrap()[0]["progress"], "completed");
+    }
+
+    fn review_complete(task: &Value) -> TaskChange {
+        TaskChange::complete(task["id"].as_str().unwrap().into(), TaskTickTarget::of(task))
+    }
+
+    fn tick_row(shell: &mut Shell, id: &str, now: Instant) {
+        let target = shell.cal.page.as_ref().unwrap().tasks.iter().find(|task| task.id == id).unwrap().tick_target.clone();
+        shell.cal_queue_task_tick(id.into(), target, now);
+    }
+
+    #[test]
+    fn review_1_reset_submits_waiting_ticks_to_the_outgoing_account_even_with_an_active_batch() {
+        let mut shell = task_tick_shell();
+        let (sent, received) = std::sync::mpsc::channel();
+        let original = shell.cal.events[0].clone();
+        let client = jmap::Client::fake("https://calendar-review-1.example.test", "outgoing", &[calendar::CAL], move |calls| {
+            let call = &calls[0];
+            match call[0].as_str().unwrap() {
+                "CalendarEvent/get" => Ok(vec![json!([call[0], {"state": "old", "list": [original]}, call[2]])]),
+                "CalendarEvent/set" => {
+                    sent.send(call[1].clone()).unwrap();
+                    Ok(vec![json!([call[0], {"updated": {"a": null}}, call[2]])])
+                }
+                method => panic!("Unexpected request {method}"),
+            }
+        });
+        shell.session = Session::Live { client: Arc::new(client) };
+        shell.cal.task_batch_writes = 1;
+        tick_row(&mut shell, "a", Instant::now());
+        shell.cal_reset();
+        shell.session = Session::Demo { account: 1 };
+        let args = received.recv_timeout(Duration::from_secs(2)).expect("the outgoing client must submit the waiting tick");
+        assert_eq!(args["accountId"], "outgoing");
+        assert_eq!(args["update"]["a"]["progress"], "completed");
+    }
+
+    #[test]
+    fn review_2_a_new_task_status_edit_supersedes_a_waiting_tick() {
+        for progress in ["in-process", "cancelled"] {
+            let mut shell = task_tick_shell();
+            tick_row(&mut shell, "b", Instant::now());
+            shell.cal_write(Op::TaskPatch("b".into(), TaskPatch::from_iter([("progress".into(), json!(progress))])), String::new());
+            assert!(shell.cal.task_ticks_waiting.is_empty(), "a newer {progress} edit must drop the waiting tick");
+            shell.cal_flush_task_ticks();
+            assert_eq!(shell.cal.events[1]["progress"], progress);
+        }
+    }
+
+    #[test]
+    fn review_2_flush_checks_that_the_progress_seen_at_tick_time_still_matches() {
+        let mut shell = task_tick_shell();
+        tick_row(&mut shell, "b", Instant::now());
+        Arc::make_mut(&mut shell.cal.events)[1]["progress"] = json!("in-process");
+        shell.cal_flush_task_ticks();
+        assert_eq!(shell.cal.events[1]["progress"], "in-process");
+    }
+
+    #[test]
+    fn review_3_a_tick_cannot_complete_a_newer_occurrence_than_the_displayed_row() {
+        let mut shell = task_tick_shell();
+        Arc::make_mut(&mut shell.cal.events)[0] = review_series();
+        shell.cal_sync();
+        let original = "2026-12-12T09:00:00";
+        let next = "2026-12-13T09:00:00";
+        Arc::make_mut(&mut shell.cal.events)[0]["recurrenceOverrides"] = json!({original: {"progress": "completed"}});
+        tick_row(&mut shell, "a", Instant::now());
+        shell.cal_flush_task_ticks();
+        assert!(shell.cal.events[0]["recurrenceOverrides"].get(next).is_none(), "the next occurrence was never shown");
+    }
+
+    #[test]
+    fn review_4_a_failed_fresh_read_cannot_fall_back_to_a_cached_write() {
+        let shell = task_tick_shell();
+        let task = review_series();
+        let client = jmap::Client::fake("https://calendar-review-4a.example.test", "acc", &[calendar::CAL], |calls| {
+            if calls[0][0] == "CalendarEvent/get" { return Err("Cannot read the current task.".into()); }
+            Ok(vec![json!([calls[0][0], {"updated": {"a": null}}, calls[0][2]])])
+        });
+        let result = Shell::cal_run_task_batch(Some(&client), std::slice::from_ref(&task), &shell.cal.cals, &[], vec![review_complete(&task)]);
+        assert!(result.written.is_empty() && result.error.is_some());
+    }
+
+    #[test]
+    fn review_4_task_updates_are_conditional_on_the_state_of_the_fresh_read() {
+        let shell = task_tick_shell();
+        let task = review_series();
+        let remote = task.clone();
+        let client = jmap::Client::fake("https://calendar-review-4b.example.test", "acc", &[calendar::CAL], move |calls| {
+            let call = &calls[0];
+            let response = match call[0].as_str().unwrap() {
+                "CalendarEvent/get" => json!([call[0], {"state": "before-concurrent-edit", "list": [remote]}, call[2]]),
+                "CalendarEvent/set" if call[1]["ifInState"] == "before-concurrent-edit" =>
+                    json!(["error", {"type": "stateMismatch"}, call[2]]),
+                "CalendarEvent/set" => json!([call[0], {"updated": {"a": null}}, call[2]]),
+                method => panic!("Unexpected request {method}"),
+            };
+            Ok(vec![response])
+        });
+        let result = Shell::cal_run_task_batch(Some(&client), std::slice::from_ref(&task), &shell.cal.cals, &[], vec![review_complete(&task)]);
+        assert!(result.written.is_empty() && result.error.is_some(), "a newer server edit must be preserved");
+    }
+
+    #[test]
+    fn review_5_confirmed_task_deletion_stays_gone_if_refresh_fails() {
+        let mut shell = task_tick_shell();
+        let deletion = cal_editor::plan_deletion(&shell.cal.events[0], None, 2).unwrap();
+        shell.cal_written(Ok(()), String::new(), false, None, Some("a"), Some(&deletion));
+        shell.cal.error = Some("Offline".into());
+        shell.cal_sync();
+        let page = shell.cal.page.as_ref().unwrap();
+        assert!(!page.tasks.iter().any(|task| task.id == "a"), "a confirmed deletion must disappear locally");
+        assert!(page.tasks.iter().any(|task| task.id == "b"), "the view keeps the remaining tasks");
+    }
+
+    #[test]
+    fn review_5_refresh_failure_on_a_loaded_page_offers_retry_without_hiding_rows() {
+        let mut shell = task_tick_shell();
+        shell.cal.error = Some("Offline".into());
+        shell.cal_sync();
+        let page = shell.cal.page.as_ref().unwrap();
+        assert!(page.note_retry && page.note.is_none() && !page.loading && !page.tasks.is_empty());
+    }
+
+    #[test]
+    fn review_6_a_delta_started_before_a_confirmed_local_write_needs_a_fresh_load() {
+        let mut shell = task_tick_shell();
+        let revision = shell.cal.task_revision();
+        tick_row(&mut shell, "b", Instant::now());
+        shell.cal_flush_task_ticks();
+        let old = shell.cal.delta_outcome(revision, crate::livesync::Outcome::Apply(vec![]));
+        assert!(matches!(old, crate::livesync::Outcome::Full));
+        let current = shell.cal.delta_outcome(shell.cal.task_revision(), crate::livesync::Outcome::Apply(vec![]));
+        assert!(matches!(current, crate::livesync::Outcome::Apply(_)));
+    }
+
+    #[test]
+    fn review_8_undo_restores_the_master_and_occurrence_progress_of_the_last_tick() {
+        let mut task = review_series();
+        let first = "2026-12-12T09:00:00";
+        let second = "2026-12-13T09:00:00";
+        task["progress"] = json!("in-process");
+        task["recurrenceOverrides"] = json!({first: {"progress": "completed"}, second: {"progress": "in-process", "title": "Edited"}});
+        let (patch, restore) = review_complete(&task).patch(&task).unwrap();
+        apply_patch(&mut task, &patch);
+        assert_eq!(task["progress"], "completed");
+        let (undo, _) = TaskChange::Restore(restore.unwrap()).patch(&task).unwrap();
+        apply_patch(&mut task, &undo);
+        assert_eq!(task["progress"], "in-process");
+        assert_eq!(task["recurrenceOverrides"][second], json!({"progress": "in-process", "title": "Edited"}));
+    }
+
+    #[test]
+    fn review_9_a_disagreed_occurrence_surfaces_a_conflict_for_refresh() {
+        let mut shell = task_tick_shell();
+        let task = review_series();
+        Arc::make_mut(&mut shell.cal.events)[0] = task.clone();
+        shell.cal_sync();
+        let mut remote = task.clone();
+        remote["recurrenceOverrides"] = json!({"2026-12-12T09:00:00": {"progress": "completed"}});
+        let client = jmap::Client::fake("https://calendar-review-9.example.test", "acc", &[calendar::CAL], move |calls| {
+            assert_eq!(calls[0][0], "CalendarEvent/get");
+            Ok(vec![json!([calls[0][0], {"state": "new", "list": [remote]}, calls[0][2]])])
+        });
+        let result = Shell::cal_run_task_batch(Some(&client), &shell.cal.events, &shell.cal.cals, &[], vec![review_complete(&task)]);
+        assert!(result.written.is_empty() && result.error.is_some(), "a silent no-op leaves the displayed occurrence stale");
+        shell.cal_finish_task_batch(1, result, &["a".into()]);
+        let next = &shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().tick_target.rid;
+        assert_eq!(next.as_deref(), Some("2026-12-13T09:00:00"), "the fresh server row should be visible even before the full reload");
+    }
+
+    #[test]
+    fn task_ticks_keep_rows_in_place_then_complete_and_undo_together() {
+        let mut shell = task_tick_shell();
+        let now = Instant::now();
+        let row = |shell: &Shell, id: &str| shell.cal.page.as_ref().unwrap().tasks.iter()
+            .find(|t| t.id == id).unwrap().finished;
+        tick_row(&mut shell, "a", now);
+        tick_row(&mut shell, "b", now);
+        tick_row(&mut shell, "c", now + Duration::from_secs(1));
+        shell.cal_cancel_waiting_task_tick("c");
+        let pending = &shell.cal.page.as_ref().unwrap().task_ticks;
+        assert_eq!(pending, &HashSet::from(["a".into(), "b".into()]));
+        assert!(!row(&shell, "a") && !row(&shell, "b"));
+        let timer = Timer::TaskTicks;
+        assert_eq!(shell.timers.fired(timer.name(), now + Duration::from_secs(4)), None);
+        assert_eq!(shell.timers.fired(timer.name(), now + Duration::from_secs(5)), Some(timer));
+        shell.cal_flush_task_ticks();
+        assert!(row(&shell, "a") && row(&shell, "b") && !row(&shell, "c"));
+        assert!(shell.cal.page.as_ref().unwrap().task_ticks.is_empty());
+        let Some(StatusAction::Undo { op: UndoOp::TaskBatch(tasks), .. }) = shell.status.action().cloned()
+            else { panic!("a completed batch offers Undo") };
+        shell.cal_undo_task_batch(tasks);
+        assert!(!row(&shell, "a") && !row(&shell, "b"));
+        assert_eq!(shell.cal.events[0]["progress"], "in-process");
+    }
+
+    #[test]
+    fn a_same_range_refresh_keeps_rows_and_skips_duplicate_expansions() {
+        let mut shell = task_tick_shell();
+        shell.demo = false;
+        shell.cal.expansion = shell.cal.displayed_expansion.clone();
+        Arc::make_mut(&mut shell.cal.events)[0]["progress"] = json!("completed");
+        shell.cal_sync();
+        let page = shell.cal.page.as_ref().unwrap();
+        assert!(!page.loading);
+        assert!(page.tasks.iter().any(|t| t.id == "a" && !t.finished));
+        let waiting = shell.cal.next_expansion.clone().unwrap();
+        shell.cal_sync();
+        assert!(Arc::ptr_eq(shell.cal.next_expansion.as_ref().unwrap(), &waiting));
+        shell.cal.expansion = None;
+        shell.cal.next_expansion = None;
+        let rows = waiting.build();
+        shell.cal_expanded(waiting, rows);
+        assert!(shell.cal.page.as_ref().unwrap().tasks.iter().any(|t| t.id == "a" && t.finished));
+        shell.cal_sync();
+        assert!(shell.cal.expansion.is_none());
+    }
+
+    #[test]
+    fn undo_reopens_the_repeating_occurrence_that_was_completed() {
+        let rid = "2026-12-12T09:00:00";
+        let mut task = json!({"id": "series", "@type": "Task", "progress": "needs-action",
+            "start": rid, "due": rid, "recurrenceRules": [{"frequency": "daily", "count": 2}]});
+        let change = review_complete(&task);
+        let (complete, restore) = change.patch(&task).unwrap();
+        apply_patch(&mut task, &complete);
+        assert_eq!(task["recurrenceOverrides"][rid]["progress"], "completed");
+        assert_ne!(cal_extra::tick_target(&task).as_deref(), Some(rid));
+        let (undo, _) = TaskChange::Restore(restore.unwrap()).patch(&task).unwrap();
+        apply_patch(&mut task, &undo);
+        assert_eq!(cal_extra::tick_target(&task).as_deref(), Some(rid));
     }
 
     #[test]

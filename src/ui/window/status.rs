@@ -44,6 +44,8 @@ pub(super) enum UndoOp {
     CalendarMove { id: String, to: chrono::NaiveDateTime, all_day: bool, scope: i32 },
     /// An occurrence of a repeating task ticked off: open occurrence `rid` of task `id` again.
     TaskReopen { id: String, rid: String },
+    /// The tasks that were completed together from the Tasks list.
+    TaskBatch(Vec<super::calendar_view::TaskRestore>),
     /// Folders reordered or moved in the tree: each folder's old `parentId` and `sortOrder`.
     FolderOrder(Vec<(String, serde_json::Value)>),
     /// Files moved: the `FileNode/set` of each (account, arguments) that puts it back.

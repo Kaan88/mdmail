@@ -82,19 +82,11 @@ planned, or delete it:
   (body truncation, context size, or a fetch cap) and make long mail readable to it.
 - Done in 0.12.0 (#32): **Leaving Mail loses the AI chat.** Going to Options or another page closes the AI panel and
   the conversation is lost. Keep the panel's chat across page changes.
-- **Calendar and tasks are the jankiest part.** Marking a task complete in its pane makes the
-  calendar and the pane flicker several times while it works. Tasks can't be marked complete
-  from the task items themselves, only in the pane.
-  **Still open after 0.12.0** (owner, 2026-12-11, screen recording
-  `Videos\Screen Recordings\2026-12-11 22.53.17 mdmail.mp4`): the flicker remains on Calendar and
-  Tasks whenever an action happens. Ticking a task's circle (new in 0.12.0, #29) gives no
-  feedback or animation: the task is ticked and disappears at once. Follow Bulwark's tick
-  (the check fills, the row stays a moment struck through, then moves to Done). The owner dislikes
-  Bulwark's here too (only a red outline on hover; a misclick sends the task to the bottom).
-  Proposed: the ticked task stays in place, filled and struck through, for about 4 s after the
-  last tick (clicking again unticks it there, and further ticks restart the wait), then the ticked
-  tasks move to Done together; a "Task completed · Undo" toast; a hover outline on the circle.
-  Owner approved this design (2026-12-11).
+- **Calendar and Tasks flicker and task completion feedback** (done in 0.13.0). Calendar
+  refreshes keep the displayed rows until the replacement is ready. A task tick fills and strikes through
+  its row in place, with an outline on hover. Tick again to cancel, or wait four seconds after the
+  last tick to move the batch to Done. The completion toast offers Undo.
+- **Calendar and task editors.**
   **Copy Bulwark's behaviour** (owner, 2026-12-11, replaces "both as a window"):
   - Done in 0.13.0: One click on an event opens a preview beside it with its colour, title,
     date and time, duration, calendar and description. The Edit, Delete, More and Close icons
@@ -112,7 +104,7 @@ planned, or delete it:
   - *Task, edit:* side panel only, no full view. Fields: title, description, add subtask, due date
     with "Include time", recurrence, priority, status, reminder; Delete, Cancel, Save.
   - *Task row right-click menu (done in 0.12.0, #29):* Open (Enter), Mark as complete, Add subtask…, Due date ›, Delete
-    (Del). mdmail's task rows have no context menu.
+    (Del).
   - Later: Normalize surrounding whitespace in guest names and rebase one-off guest overrides when splitting a series.
   - Later: Preserve the intended instant when moving or duplicating an event in the repeated hour at the end of daylight saving time.
   - Later: Verify which saved occurrence or series should supply the copy when Duplicate first saves a recurring event.
@@ -223,8 +215,8 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 - **Copy to (#26):** none left.
 - **Not spam (#27):** none left.
 - **AI with long mail (#28):** none left.
-- **Task menu (#29):** right-clicking the circle (TaskBox) opens the menu without the Due date
-  arrow; the write permission is captured when the menu opens.
+- **Task menu (#29)** (done in 0.13.0). The circle's right-click menu shows the Due date arrow
+  and checks current write permission when an action is selected.
 - **New mail scroll (#30):** `contacts_view.rs` compose and other direct `view = RailItem::Mail`
   paths skip `mail_page_returned`; returning to Mail during a pending push or sync is untested.
 - **Reply spacing (#31):** the draft round-trip test now ignores every empty paragraph, not only

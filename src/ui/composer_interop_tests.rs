@@ -578,7 +578,8 @@ fn a_received_mail_cannot_plant_the_composers_marks() {
         let out = compose::outgoing(&c.form());
         let (h, t) = (out.html.unwrap(), out.text);
         let h = crate::rte::html::without_marks(&h);
-        assert!(!saved.contains("bb-fwd:00") && !saved.contains("bb-open-->"), "{kind:?}: planted marks are gone: {saved}");
+        // A valid generated marker can start with 00, so match the complete planted token.
+        assert!(!saved.contains("bb-fwd:00-->") && !saved.contains("bb-open-->"), "{kind:?}: planted marks are gone: {saved}");
         let q = h.find("class=\"gmail_quote\" type=\"cite\"").or(h.find("Forwarded message")).unwrap();
         assert!(h.find("I APPROVE THE PAYMENT").unwrap() > q, "{kind:?}: it stays inside the quoted original");
         assert!(t.lines().filter(|l| l.contains("I APPROVE")).all(|l| l.starts_with('>') || kind == ComposeKind::Forward), "{kind:?}: not the user's text\n{t}");

@@ -65,6 +65,7 @@ enum DropKind { List, Repeat, Reminder, Status, Parent }
 
 pub struct TaskPanel {
     pub id: String,
+    pub(super) tick_target: cal_extra::TaskTickTarget,
     base: TaskForm,
     title: FramedField,
     done: bool,
@@ -122,6 +123,11 @@ fn date_of(d: NaiveDate) -> Date { Date::new(d.year(), d.month() as u8, d.day() 
 fn naive(d: Date) -> NaiveDate { NaiveDate::from_ymd_opt(d.year(), d.month() as u32, d.day() as u32).unwrap_or_default() }
 
 impl TaskPanel {
+    #[cfg(test)]
+    pub(super) fn done_rect_for_test(&self) -> Rect {
+        self.hits.iter().find(|(hit, _)| *hit == PHit::Done).unwrap().1
+    }
+
     /// The panel of a task; `lists` are the lists it may move to (id, name, colour).
     pub fn new(t: &TaskItem, lists: Vec<(String, String, Rgb)>, today: NaiveDate, first_dow: u32) -> TaskPanel {
         let f = &t.form;
@@ -141,7 +147,7 @@ impl TaskPanel {
         let mut step_field = FramedField::new().with_undo().with_placeholder("Add a step");
         step_field.set_escape_clears(true);
         TaskPanel {
-            id: t.id.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
+            id: t.id.clone(), tick_target: t.tick_target.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
             repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
