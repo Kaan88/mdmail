@@ -77,6 +77,9 @@ fn form_style(pal: Option<&Palette>) -> Style {
 fn action_help(r: &SettingRow) -> String {
     match r.kind.as_str() {
         "textarea" => lines_preview(&r.text, &r.desc),
+        // the two-step setup's secret and link: the text itself, under the label
+        "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
+            lines_preview(&r.text, &r.desc),
         "button" | "meter" | "identity" => r.desc.clone(),
         _ => String::new(),
     }
@@ -321,6 +324,8 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         }
         // a multi-line box comes later: the row says what it holds and opens nothing
         "textarea" => Row::action(id, r.label.clone(), "Edit\u{2026}").help(lines_preview(&r.text, &r.desc)),
+        "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
+            Row::action(id, r.label.clone(), "Show").help(lines_preview(&r.text, &r.desc)),
         "details" => Row::action(id, r.label.clone(), if r.key == crate::security::QR_KEY { "Show" } else { "View details" }),
         // a filter rule: on or off (its other parts are edited in the rule editor)
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
@@ -1857,7 +1862,8 @@ impl Page {
             }
             return Act::Redraw;
         }
-        if !keep { return Act::Redraw; }
+        // read-only text has nothing to save
+        if !keep || !l.editable { return Act::Redraw; }
         let t = l.area.text().to_string();
         let Some(i) = self.row_by_key(&l.tab, &l.key) else {
             // the editor stays open with its text
@@ -2307,7 +2313,8 @@ impl Page {
             l.area.draw_bars(p, pal, area, false);
         }
         let by = frame.bottom() + 12.0;
-        if l.key == "deviceSync.status" || l.key == crate::security::QR_KEY {
+        // read-only text (the QR code, the sync status, the two-step setup's secret and link): Done only
+        if !l.editable && !l.key.starts_with("chat.view.") {
             let width = button::width(p, "Done", button::Kind::Secondary);
             l.save = Rect::default();
             l.cancel = Rect::new(x + w - width, by, width, button::HEIGHT);
@@ -3459,6 +3466,24 @@ mod tests {
         assert_eq!(page.outcome(Outcome::Action(index as u32)), Act::Redraw);
         assert_eq!(page.lines.as_ref().unwrap().area.text(), status);
         assert_eq!(page.close_lines(true), Act::Redraw);
+        assert!(page.lines.is_none());
+    }
+
+    #[test]
+    fn the_two_step_secret_opens_read_only_and_saves_nothing() {
+        let mut page = Page::new(false, settings::Account::default());
+        assert!(page.open_id(settings::page::SECURITY));
+        let index = page.rows.len();
+        page.rows.push(SettingRow { kind: "details".into(), key: crate::security::TOTP_SECRET_KEY.into(), label: "Secret key".into(),
+            desc: "Type this into your authenticator app.".into(), text: "MZXW 6YTB OI".into(), ..Default::default() });
+        assert!(matches!(form_row(0, &page.rows[index]), Some(Row::Action { .. })));
+        // the secret shows under its label (an action row's line comes from `action_help`)
+        assert_eq!(action_help(&page.rows[index]), "MZXW 6YTB OI");
+        assert_eq!(page.outcome(Outcome::Action(index as u32)), Act::Redraw);
+        let l = page.lines.as_ref().unwrap();
+        assert!(!l.editable && l.secret(), "read-only, and never kept as a draft");
+        assert_eq!(l.area.text(), "MZXW 6YTB OI", "the text is there to select");
+        assert_eq!(page.close_lines(true), Act::Redraw, "Ctrl+Enter only closes it");
         assert!(page.lines.is_none());
     }
 
