@@ -24,6 +24,10 @@ partial, 55 deferred and 59 wont-do.
 4. **Reset a sign-in client while signed out (S).** The repair screen has no control to clear a
    bad saved sign-in client. Leave the username blank and use browser single sign-on to get back
    into the account, then clear the client in Password & sign-in [#44, L1].
+5. **Flaky Windows CI test (S).** `assistant::claude_tests::stop_kills_the_fake_cli_and_its_child`
+   gives the fake CLI 10 seconds to start its child. A busy GitHub Windows runner missed that once
+   (PR #44, 2026-12-12) on a change that does not touch the assistant. Lengthen the wait, or wait
+   on the process instead of polling for `child.pid`.
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].
