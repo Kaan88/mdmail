@@ -111,6 +111,9 @@ fn pref_section(key: &str) -> &'static str {
         )
     {
         "calendar"
+    } else if key == crate::shared_mail::ALL_FOLDERS {
+        // All mail's folders go with its switch and the other Multiple accounts settings
+        "preferences"
     } else if SCOPED.contains(&key)
         || key.starts_with("files")
         || key.starts_with("trustedSenders")
@@ -919,20 +922,6 @@ impl Snapshot {
                 );
             }
         }
-        if !blocked(&prefs, "preferences") {
-            let desktop = config::sync_desktop()?;
-            for key in config::SYNC_DESKTOP {
-                add(
-                    &mut blocks,
-                    &prefs,
-                    "preferences",
-                    key,
-                    Source::Assistant((*key).into()),
-                    Shape::Value,
-                    desktop[*key].clone(),
-                );
-            }
-        }
         let mut seen = std::collections::BTreeSet::new();
         let memory_path = crate::account_data_dir().join("ai-memory.json");
         let memories = if blocked(&prefs, "history") {
@@ -1290,20 +1279,12 @@ impl Snapshot {
             applied.insert(name.clone(), hashes(&block.shape, &next));
         }
         for (field, value) in config::apply_sync_settings(&provider)? {
-            let desktop = config::SYNC_DESKTOP.contains(&field.as_str());
             if provider
                 .iter()
                 .any(|(key, before, _)| *key == field && *before != value)
             {
-                changed.push(
-                    match field.as_str() {
-                        "showCleanSpam" => "spam.showClean",
-                        _ => "deviceSync.assistant",
-                    }
-                    .into(),
-                );
+                changed.push("deviceSync.assistant".into());
             }
-            let section = if desktop { "preferences" } else { "assistant" };
             if field == "connections" {
                 // `value` is the list as applied, by id (see `config::connections_by_id`). The
                 // whole-list baseline is kept too, for an older build of this profile (and the
@@ -1319,7 +1300,7 @@ impl Snapshot {
                 applied.insert(CONNECTION_ITEMS.into(), hashes(&Shape::Set, &value));
                 continue;
             }
-            applied.insert(format!("{section}/{field}"), hashes(&Shape::Value, &value));
+            applied.insert(format!("assistant/{field}"), hashes(&Shape::Value, &value));
         }
         Ok((applied, changed))
     }
@@ -1333,7 +1314,7 @@ impl Snapshot {
         let mut imported = Blocks::new();
         for (key, mut value) in settings {
             if SCOPED.contains(&key.as_str()) {
-                if key == "preferredIdentityIds" {
+                if key == crate::identities::KEY_PREFERRED || key == crate::identities::KEY_REPLY_ONLY {
                     let legacy_key = crate::identities::account_key(&client.username, &client.base);
                     value = value
                         .get(legacy_key)
@@ -2286,5 +2267,50 @@ mod saved_search_tests {
         items.get_mut(&id_b).unwrap().value = None;
         let out = assemble(&Shape::Set, &items, &local);
         assert_eq!(out, json!([saved("a", "Renamed")]));
+    }
+}
+
+#[test]
+fn all_mail_travels_with_the_other_multiple_accounts_settings() {
+    for key in ["enableUnifiedMailbox", "unifiedCrossAccount", crate::shared_mail::ALL_VIEW, crate::shared_mail::ALL_FOLDERS] {
+        assert_eq!(preference_section(key), Some("preferences"), "{key}");
+    }
+    assert!(SCOPED.contains(&crate::shared_mail::ALL_FOLDERS), "its folders stay per login");
+}
+
+#[cfg(test)]
+mod legacy_identity_keys {
+    use super::*;
+    use crate::identities::{account_key, KEY_PREFERRED, KEY_REPLY_ONLY};
+
+    #[test]
+    fn the_inbox_copy_keeps_reply_only_addresses_as_it_keeps_the_default_sender() {
+        let base = "https://mail.example.test";
+        let mut client = crate::jmap::Client::fake(base, "b", &[], |_| Ok(Vec::new()));
+        client.bind_login(client.login_descriptor(base, "").new(), false);
+        let id = stream(client.sync_login().unwrap());
+        let block = |key: &str| {
+            assert_eq!(pref_section(key), "mail");
+            (
+                format!("mail/{key}/{id}"),
+                Block { source: Source::Pref(key.into()), shape: pref_shape(key), value: json!({}) },
+            )
+        };
+        let snapshot = Snapshot {
+            blocks: BTreeMap::from([block(KEY_PREFERRED), block(KEY_REPLY_ONLY)]),
+            values: Default::default(),
+        };
+        // Inbox sync keeps both maps under Bulwark's account id (`user@host`).
+        let legacy = account_key(&client.username, &client.base);
+        let settings = Map::from_iter([
+            (KEY_PREFERRED.to_string(), json!({ (legacy.clone()): "id1" })),
+            (KEY_REPLY_ONLY.to_string(), json!({ (legacy): ["team"] })),
+        ]);
+        let imported = snapshot.migration(&client, settings);
+        for (key, want) in [(KEY_PREFERRED, json!("id1")), (KEY_REPLY_ONLY, json!(["team"]))] {
+            let items = &imported[&format!("mail/{key}/{id}")];
+            assert_eq!(items.len(), 1, "{key}: {items:?}");
+            assert_eq!(items["b"].value.as_ref(), Some(&want), "{key} moves to this account");
+        }
     }
 }

@@ -342,13 +342,16 @@ impl<'a> Scopes<'a> {
             key if key.starts_with("other-address.") => ("myOtherAddresses", true),
             key if key.starts_with("folder.icon:") => ("folderIcons", true),
             key if key.starts_with("folder.counter:") => ("folderCountModes", true),
+            // the reply-only switch is a synced preference of this account, not a server setting
+            key if key.starts_with("server.ident.offer:") => (crate::identities::KEY_REPLY_ONLY, true),
             key if key.starts_with("server.") || key.starts_with("folder.") || row.kind == "rule" => return Some(Account),
             key if key.starts_with("files:") => ("filesSettings", false),
             key if key.starts_with("workday:") => ("calendarWorkingDays", false),
             key if key.starts_with("hoverAction:") => ("hoverActions", false),
             key if key.starts_with("memory.") || key.starts_with("chat.") =>
                 return Some(if self.files("history") { SyncedAccount } else { Account }),
-            "spam.showClean" => return Some(if self.files("preferences") { Synced } else { Device }),
+            // kept in this computer's assistant file and no longer synced
+            "spam.showClean" => return Some(Device),
             key if key.starts_with("ai.") => {
                 let section = match super::ai::conn_field(key) {
                     Some((_, "path")) => return Some(Device),
@@ -514,6 +517,12 @@ mod tests {
         assert_eq!(files.row(&row("showWeekNumbers")), Some(Scope::Synced));
         assert_eq!(files.row(&row("workday:1")), Some(Scope::Device));
         assert_eq!(files.row(&row("trustedSenders")), Some(Scope::Synced));
+        let offer = row("server.ident.offer:i1");
+        assert_eq!(inbox.row(&offer), Some(Scope::SyncedAccount), "reply-only addresses sync per account");
+        assert_eq!(files.row(&offer), Some(Scope::SyncedAccount));
+        assert_eq!(Scopes::new(&empty, false, false).row(&offer), Some(Scope::Account));
+        assert_eq!(files.row(&row("server.ident.name:i1")), Some(Scope::Account), "the identity itself lives on the server");
+        assert_eq!(files.row(&row("spam.showClean")), Some(Scope::Device));
         let rows = [row(crate::notify::DEVICE_KEY), row("emailNotificationsEnabled")];
         assert_eq!(inbox.page("notifications", &rows, ""), ("Mixed scope".into(), true));
         assert_eq!(inbox.page(settings::page::SECURITY, &[row("server.sec.app.create")], "ann@example.test"),

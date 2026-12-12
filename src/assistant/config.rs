@@ -1132,19 +1132,9 @@ pub(crate) fn sync_settings() -> Result<Value, String> {
     Ok(without_paths(local_object(&file)))
 }
 
-/// The reader settings kept in this file that sync. `renderMode` and `remoteImages` were two more;
-/// nothing reads them, so they stay in an old file untouched and a copy from another device
-/// that still carries them is ignored.
-pub(crate) const SYNC_DESKTOP: &[&str] = &["showCleanSpam"];
-
-fn sync_desktop_values(file: &Value) -> Value {
-    json!({"showCleanSpam": file["showCleanSpam"].as_bool().unwrap_or(false)})
-}
-
-pub(crate) fn sync_desktop() -> Result<Value, String> {
-    let _guard = SYNC_SETTINGS.lock().unwrap_or_else(|e| e.into_inner());
-    read_file().map(|file| sync_desktop_values(&file))
-}
+// The reader settings kept in this file (`showCleanSpam`, and the old `renderMode` and
+// `remoteImages`) no longer sync: nothing reads them, so they stay in an old file untouched and a
+// copy from another device that still carries them is ignored.
 
 pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<Vec<(String, Value)>, String> {
     if updates.is_empty() { return Ok(Vec::new()); }
@@ -1153,19 +1143,10 @@ pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<
     if !file.is_object() { return Err("Could not read the assistant settings object.".into()); }
     let local = local_object(&file);
     let before = without_paths(local.clone());
-    let desktop = sync_desktop_values(&file);
     let defaults = Settings::default().to_value();
-    let mut desktop_changed = false;
     let mut next = before.clone();
     let mut applied = Vec::new();
     for (name, expected, value) in updates {
-        if SYNC_DESKTOP.contains(&name.as_str()) {
-            if desktop[name] != *expected { continue; }
-            let val = json!(value.as_bool().unwrap_or(false));
-            if val != *expected { file[name] = val.clone(); desktop_changed = true; }
-            applied.push((name.clone(), val));
-            continue;
-        }
         if name == "connections" {
             let value = if value.is_array() { value.clone() } else { json!([]) };
             let (list, baseline) = connections_by_id(&before[name], expected, &value);
@@ -1193,7 +1174,7 @@ pub(crate) fn apply_sync_settings(updates: &[(String, Value, Value)]) -> Result<
         if let Value::Object(fields) = next { object.extend(fields); }
         file["assistant"] = Value::Object(object);
     }
-    if assistant_changed || desktop_changed { write_file(&file)?; }
+    if assistant_changed { write_file(&file)?; }
     Ok(applied)
 }
 

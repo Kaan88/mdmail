@@ -670,13 +670,19 @@ pub fn sender(v: &Value) -> String {
 /// How unified rows show their account: Bulwark's tintListRowsByAccount (a bool there;
 /// mdmail's select stores dot / tint / none). The dot needs two or more accounts.
 fn account_mark(p: &crate::settings::Settings) -> &'static str {
-    let mark = match p.prefs.get("tintListRowsByAccount") {
+    account_mark_of(p.prefs.get("tintListRowsByAccount"), crate::unified::several_accounts())
+}
+
+/// The mark for a stored tintListRowsByAccount value. An old `false`, or no value, is the dot.
+/// The retired `showAccountDot` no longer hides it: the select alone decides.
+fn account_mark_of(stored: Option<&Value>, several: bool) -> &'static str {
+    let mark = match stored {
         Some(Value::Bool(true)) => "tint",
         Some(Value::String(s)) if s == "tint" => "tint",
         Some(Value::String(s)) if s == "none" => "none",
         _ => "dot",
     };
-    if mark == "dot" && !(p.bool("showAccountDot", true) && crate::unified::several_accounts()) { "none" } else { mark }
+    if mark == "dot" && !several { "none" } else { mark }
 }
 
 /// Whether a list filter shows the Junk folder (no sender pictures there by default).
@@ -3290,6 +3296,19 @@ pub fn clean_preview(p: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tell_accounts_apart_follows_its_select_alone() {
+        use serde_json::json;
+        let mark = super::account_mark_of;
+        assert_eq!(mark(None, true), "dot");
+        assert_eq!(mark(Some(&json!(false)), true), "dot", "an old stored false still reads as the dot");
+        assert_eq!(mark(Some(&json!(true)), true), "tint");
+        assert_eq!(mark(Some(&json!("dot")), true), "dot");
+        assert_eq!(mark(Some(&json!("tint")), true), "tint");
+        assert_eq!(mark(Some(&json!("none")), true), "none");
+        assert_eq!(mark(Some(&json!("dot")), false), "none", "one account has nothing to tell apart");
+    }
+
     #[test]
     fn the_default_shape_follows_the_grouping_rule() {
         let s = super::default_shape(true, false);

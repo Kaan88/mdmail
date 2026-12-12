@@ -601,7 +601,7 @@
        "Nothing"
       ]
      ],
-     "default": false
+     "default": "dot"
     },
     {
      "kind": "section",

@@ -1748,6 +1748,17 @@ mod real_sync_tests {
         assert!(world.document().items.contains_key(local::CONNECTION_ITEMS));
     }
 
+    #[test]
+    fn the_retired_clean_spam_switch_no_longer_syncs() {
+        let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let mut a = Device::new(&[conn("ca", "A")]);
+        a.sync(&world);
+        let items = world.document().items;
+        assert!(items.contains_key(local::CONNECTION_ITEMS), "the sync ran");
+        assert!(!items.keys().any(|k| k.contains("showCleanSpam")), "{:?}", items.keys().collect::<Vec<_>>());
+    }
+
     /// Two installations that synced `ca` and `cb`, keys included.
     pub(super) fn pair(world: &World) -> (Device, Device) {
         let mut a = Device::new(&[conn("ca", "A"), conn("cb", "B")]);

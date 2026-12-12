@@ -95,7 +95,8 @@ fn denied(key: &str) -> bool {
 }
 
 /// Kept as this device has them once it holds several logins (Bulwark CROSS_ACCOUNT_VIEW_KEYS).
-const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "unifiedCrossAccount"];
+/// mdmail's All mail switch sits with them.
+const CROSS_ACCOUNT: &[&str] = &["enableUnifiedMailbox", "unifiedCrossAccount", crate::shared_mail::ALL_VIEW];
 
 fn retired_pending(key: &str) -> bool { !denied(key) && crate::settings::retired_key(key) }
 
@@ -113,7 +114,10 @@ enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static 
 const EXTRA: &[(&str, &str)] = &[
     ("theme", "oneof"), ("hoverActions", "hover"), ("hoverActionsMode", "oneof"), ("hoverActionsCorner", "oneof"),
     ("calendarWorkingDays", "days"), ("calendarDayStartHour", "oneof"),
+    // retired: nothing reads it, but older devices still send it
     ("showAccountDot", "bool"),
+    // the All mail switch, beside Unified mailbox (no schema row: the page builds it)
+    (crate::shared_mail::ALL_VIEW, "bool"),
     // no row; only its Mountain View value still means something (`settings::inbox_type`)
     (crate::settings::INTERFACE_LAYOUT, "text"),
     ("calendarNarrowWeekAllDays", "bool"), ("spellCheck", "bool"),
@@ -1528,6 +1532,25 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn obj(v: Value) -> Map<String, Value> { v.as_object().cloned().unwrap() }
+
+    #[test]
+    fn tell_accounts_apart_and_all_mail_sync_with_their_neighbours() {
+        // the select stores dot / tint / none, so those values pass and an old bool does not
+        for mark in ["dot", "tint", "none"] {
+            let v = obj(json!({"tintListRowsByAccount": mark}));
+            assert_eq!(validate(&v), v, "{mark}");
+        }
+        assert!(validate(&obj(json!({"tintListRowsByAccount": false}))).is_empty());
+        // the retired dot switch is still accepted from older devices
+        assert_eq!(validate(&obj(json!({"showAccountDot": false}))).len(), 1);
+        // All mail's switch syncs like Unified mailbox, and stays per device with several logins
+        let all = crate::shared_mail::ALL_VIEW;
+        assert_eq!(validate(&obj(json!({ (all): true }))).len(), 1);
+        for key in ["enableUnifiedMailbox", all] {
+            assert!(inbox_syncs(key, false), "{key}");
+            assert!(!inbox_syncs(key, true), "{key}");
+        }
+    }
     fn blob(settings: Value, updated: &str) -> Remote {
         Remote::Blob { manifest: Manifest { updated: updated.into(), updated_ms: ms_of(updated).unwrap(), gen: "ab".into() }, settings: validate(&obj(settings)), opaque: Map::new() }
     }
