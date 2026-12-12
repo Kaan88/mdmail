@@ -180,6 +180,7 @@ pub struct Form {
     pub end: NaiveDateTime,
     pub all_day: bool,
     pub tz: Option<String>,
+    pub copied_hidden_timing: Option<HiddenTiming>,
     pub calendar: String,
     pub repeat: i32,
     pub custom: Option<Rule>,
@@ -199,6 +200,27 @@ pub struct Form {
     /// Status: 0 confirmed, 1 tentative, 2 cancelled (Bulwark 1.22.1 #1909; the organizer's).
     pub status: i32,
     pub me: Vec<String>,
+}
+
+/// Timing that the date pickers cannot show for a `showWithoutTime` event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HiddenTiming {
+    start: NaiveDateTime,
+    last: NaiveDate,
+    duration: String,
+    zone: Option<String>,
+}
+
+impl HiddenTiming {
+    pub fn from_event(event: &Value, times: Option<(NaiveDateTime, NaiveDateTime)>) -> Option<Self> {
+        if event["showWithoutTime"] != true { return None; }
+        let (start, end) = times.unwrap_or_else(|| { let (s, e, _) = occurrence_of(event, None); (s, e) });
+        Some(Self {
+            start, last: all_day_last_date(start, end),
+            duration: event["duration"].as_str().unwrap_or("P1D").into(),
+            zone: event["timeZone"].as_str().map(String::from),
+        })
+    }
 }
 
 /// The statuses the editor offers, in its order (JSCalendar `status`).
@@ -274,6 +296,10 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     }
     let start = if f.all_day { f.start.date().and_hms_opt(0, 0, 0).unwrap() } else { f.start };
     let old_times = event.map(|e| occ.unwrap_or_else(|| { let (s, en, _) = occurrence_of(e, None); (s, en) }));
+    let loaded_hidden = event.and_then(|e| HiddenTiming::from_event(e, old_times));
+    let keep_hidden = loaded_hidden.as_ref().or(f.copied_hidden_timing.as_ref()).filter(|timing| {
+        f.all_day && timing.last - timing.start.date() == f.end.date() - f.start.date()
+    });
     let type_changed = event.is_none_or(|e| (e["showWithoutTime"] == true) != f.all_day);
     let same_picker_time = |opened: NaiveDateTime, edited: NaiveDateTime| {
         opened == edited || edited.second() == 0 && opened.with_second(0) == Some(edited)
@@ -284,11 +310,19 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     } else { !same_picker_time(en, f.end) });
     let old_zone = event.and_then(|e| e["timeZone"].as_str()).map(str::trim).filter(|zone| !zone.is_empty());
     let tz_changed = type_changed || !f.all_day && old_zone != f.tz.as_deref();
-    if start_changed { d.insert("start".into(), json!(fmt_local(start))); }
+    if start_changed {
+        let actual = keep_hidden.map_or(start, |timing| start.date().and_time(timing.start.time()));
+        d.insert("start".into(), json!(fmt_local(actual)));
+    }
     if type_changed { d.insert("showWithoutTime".into(), json!(f.all_day)); }
-    if tz_changed { d.insert("timeZone".into(), json!(f.tz.as_ref().filter(|_| !f.all_day))); }
+    if tz_changed {
+        let zone = if f.all_day { keep_hidden.and_then(|timing| timing.zone.as_ref()) } else { f.tz.as_ref() };
+        d.insert("timeZone".into(), json!(zone));
+    }
     if start_changed || end_changed || tz_changed {
-        let duration = if f.all_day {
+        let duration = if let Some(timing) = keep_hidden {
+            timing.duration.clone()
+        } else if f.all_day {
             let last = f.end.date().max(start.date());
             format!("P{}D", (last - start.date()).num_days() + 1)
         } else {
@@ -957,6 +991,17 @@ fn write_split(path: &std::path::Path, pending: &Value) -> Result<(), String> {
 pub fn read_event(c: &Client, id: &str) -> Option<Value> {
     let (acc, sid) = server_ref(c, id);
     read_split_original(c, &acc, &sid).ok()?.0
+}
+
+/// The write lane has finished earlier colour commands before this read runs.
+pub(crate) fn recolor(c: &Client, id: &str, color: &Value, scope: i32) -> Result<(), String> {
+    let base = calendar::base_id(id);
+    let (account, server_id) = server_ref(c, base);
+    let (event, _) = read_split_original(c, &account, &server_id)?;
+    let event = event.ok_or("That event is gone.")?;
+    let patch = color_patch(&event, calendar::rid_of(id), color, scope)?;
+    if patch.is_empty() { return Ok(()); }
+    update(c, base, patch, false)
 }
 
 fn read_split_original(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, String), String> {
@@ -2006,7 +2051,7 @@ mod tests {
 
     fn form() -> Form {
         Form { title: " Review ".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:30:00"),
-            all_day: false, tz: Some("Europe/Berlin".into()), calendar: "a".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
+            all_day: false, tz: Some("Europe/Berlin".into()), copied_hidden_timing: None, calendar: "a".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
             rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
             me: vec!["me@x.org".into()] }
     }
@@ -2391,7 +2436,7 @@ mod wave3_tests {
 
     fn form() -> Form {
         Form { title: "Review".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:00:00"),
-            all_day: false, tz: None, calendar: "c1".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
+            all_day: false, tz: None, copied_hidden_timing: None, calendar: "c1".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
             rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
             me: vec!["me@x.org".into()] }
     }

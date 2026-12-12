@@ -965,14 +965,7 @@ impl Shell {
                     }
                 }
             }
-            Act::SetColor(id, color, scope) => {
-                let target = self.cal.events.iter().find(|e| e["id"] == calendar::base_id(&id));
-                match target.ok_or("That event is gone.").and_then(|e| cal_editor::color_patch(e, calendar::rid_of(&id), &json!(color), scope)) {
-                    Ok(patch) if !patch.is_empty() => self.cal_write(Op::EventColor(id, color, scope), "Colour changed.".into()),
-                    Err(reason) => self.status = reason.as_warning(),
-                    _ => {}
-                }
-            }
+            Act::SetColor(id, color, scope) => self.cal_write(Op::EventColor(id, color, scope), "Colour saved.".into()),
         }
         self.cal_remember_view();
         cx.request_redraw_all();
@@ -1253,12 +1246,7 @@ impl Shell {
                 calendar::create_in(c, &list, t)
             }
             Op::Rsvp { id, pid, status, note } => calendar::rsvp(c, &id, &pid, &status, note.as_deref()),
-            Op::EventColor(id, color, scope) => {
-                let master = find(&id).ok_or("That event is gone.")?;
-                let patch = cal_editor::color_patch(&master, calendar::rid_of(&id), &json!(color), scope)?;
-                if patch.is_empty() { return Ok(0); }
-                cal_editor::update(c, calendar::base_id(&id), patch, false)
-            }
+            Op::EventColor(id, color, scope) => cal_editor::recolor(c, &id, &json!(color), scope),
             Op::EventPatch(id, patch) => cal_editor::update(c, &id, patch, false),
         }.map(|_| 0)
     }
@@ -2190,21 +2178,94 @@ mod tests {
     use super::super::status::StatusKind;
 
     #[test]
-    fn rereview_colour_write_skips_equal_values_and_never_splits_a_series() {
+    fn third_review_moving_hidden_time_preserves_start_clock_and_duration() {
         let calls = Arc::new(std::sync::Mutex::new(vec![]));
         let capture = calls.clone();
         let client = jmap::Client::fake("https://example.test", "primary", &[calendar::CAL], move |calls| {
-            capture.lock().unwrap().push(calls.clone());
-            if calls[0][0] != "CalendarEvent/set" { return Err("unexpected calendar read".into()); }
+            capture.lock().unwrap().push(calls[0][1]["update"]["e"].clone());
             Ok(vec![json!(["CalendarEvent/set", {"updated":{"e":null}}, "s"])])
         });
+        let start = recurrence::parse_local("2026-12-12T09:30:00").unwrap();
+        let to = start.date().succ_opt().unwrap().and_time(chrono::NaiveTime::MIN);
+        let cals = [json!({"id":"c", "name":"Calendar"})];
+        let event = json!({"id":"e", "title":"Imported", "start":"2026-12-12T09:30:00", "duration":"P1D",
+            "showWithoutTime":true, "timeZone":"Europe/Istanbul", "calendarIds":{"c":true}});
+        Shell::cal_run_live(&client, Op::Move { id:"e".into(), to, all_day:true, scope:2 }, &[event], &cals, &[], to.date(), &[]).unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![json!({"start":"2026-12-13T09:30:00"})]);
+    }
+
+    #[test]
+    fn third_review_duplicate_preserves_hidden_clock_zone_and_duration() {
+        let calls = Arc::new(std::sync::Mutex::new(vec![]));
+        let capture = calls.clone();
+        let client = jmap::Client::fake("https://example.test", "primary", &[calendar::CAL], move |calls| {
+            capture.lock().unwrap().push(calls[0][1]["create"]["e"].clone());
+            Ok(vec![json!(["CalendarEvent/set", {"created":{"e":{"id":"copy"}}}, "s"])])
+        });
+        let cals = [json!({"id":"c", "name":"Calendar"})];
+        for duration in ["P1D", "PT3H", "P1DT2H"] {
+            let event = json!({"id":"e", "title":"Imported", "start":"2026-12-12T09:30:00", "duration":duration,
+                "showWithoutTime":true, "timeZone":"Europe/Istanbul", "calendarIds":{"c":true}});
+            let mut copy = Editor::duplicate(event, None, &cals, vec![]);
+            run_save(&client, &copy.save_out().unwrap(), None, 2).unwrap();
+            let calls = calls.lock().unwrap();
+            let created = calls.last().unwrap();
+            assert_eq!(created["duration"], duration);
+            assert_eq!(created["start"], "2026-12-12T09:30:00");
+            assert_eq!(created["timeZone"], "Europe/Istanbul");
+            assert_eq!(created["showWithoutTime"], true);
+        }
+    }
+
+    #[test]
+    fn third_review_queued_recolour_can_revert_to_the_loaded_colour() {
+        let event = json!({"id":"e", "start":"2026-12-12T09:00:00", "duration":"PT1H", "color":"#123456"});
+        let server = std::sync::Mutex::new(event.clone());
+        let writes = Arc::new(std::sync::Mutex::new(vec![]));
+        let capture = writes.clone();
+        let client = jmap::Client::fake("https://example.test", "primary", &[calendar::CAL], move |calls| {
+            let mut server = server.lock().unwrap();
+            match calls[0][0].as_str() {
+                Some("CalendarEvent/get") => Ok(vec![json!(["CalendarEvent/get", {"list":[*server], "state":"state"}, "g"])]),
+                Some("CalendarEvent/set") => {
+                    server["color"] = calls[0][1]["update"]["e"]["color"].clone();
+                    capture.lock().unwrap().push(server["color"].clone());
+                    Ok(vec![json!(["CalendarEvent/set", {"updated":{"e":null}}, "s"])])
+                }
+                _ => Err("unexpected calendar request".into()),
+            }
+        });
+        let date = recurrence::parse_local("2026-12-12T09:00:00").unwrap().date();
+        // Both queued writes hold the same snapshot, before the first colour is acknowledged.
+        for color in ["#654321", "#123456"] {
+            let op = Op::EventColor("e".into(), Some(color.into()), 2);
+            Shell::cal_run_live(&client, op, std::slice::from_ref(&event), &[], &[], date, &[]).unwrap();
+        }
+        assert_eq!(*writes.lock().unwrap(), vec![json!("#654321"), json!("#123456")]);
+    }
+
+    #[test]
+    fn rereview_colour_write_skips_equal_values_and_never_splits_a_series() {
+        let calls = Arc::new(std::sync::Mutex::new(vec![]));
+        let capture = calls.clone();
         let event = json!({"id":"e", "uid":"series", "start":"2026-12-12T09:00:00", "duration":"PT1H", "color":"#123456",
             "recurrenceRules":[{"frequency":"weekly"}]});
+        let loaded = event.clone();
+        let client = jmap::Client::fake("https://example.test", "primary", &[calendar::CAL], move |calls| {
+            match calls[0][0].as_str() {
+                Some("CalendarEvent/get") => Ok(vec![json!(["CalendarEvent/get", {"list":[loaded], "state":"state"}, "g"])]),
+                Some("CalendarEvent/set") => {
+                    capture.lock().unwrap().push(calls.clone());
+                    Ok(vec![json!(["CalendarEvent/set", {"updated":{"e":null}}, "s"])])
+                }
+                _ => Err("unexpected calendar request".into()),
+            }
+        });
         let date = recurrence::parse_local("2026-12-19T09:00:00").unwrap().date();
         let id = "e|2026-12-19T09:00:00";
         let run = |op| Shell::cal_run_live(&client, op, std::slice::from_ref(&event), &[], &[], date, &[]);
         run(Op::EventColor(id.into(), Some("#123456".into()), 2)).unwrap();
-        assert!(calls.lock().unwrap().is_empty(), "equal colour should send no JMAP request");
+        assert!(calls.lock().unwrap().is_empty(), "equal colour should send no JMAP write");
         run(Op::EventColor(id.into(), Some("#123456".into()), 1)).unwrap();
         assert!(calls.lock().unwrap().is_empty(), "even a stale following action must skip a no-op");
         assert!(run(Op::EventColor(id.into(), Some("#654321".into()), 1)).is_err());

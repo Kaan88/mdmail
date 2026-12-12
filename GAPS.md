@@ -110,6 +110,7 @@ planned, or delete it:
   - Later: Bound the alarm expansion padding budget and handle active exceptions to cancelled master events.
   - Later: Add a keyboard shortcut for event previews and review when the editor labels its action Save or Save and send.
   - Later: Handle movement within the same agenda row.
+  - Later: Track preview and editor deletes separately when both target the same occurrence, so each completion reaches the originating action.
 - Done in 0.12.0 (#27): **Spam folder shows "Spam", not "Not spam".** In the Spam folder the reader toolbar still offers
   Spam; there it must be Not spam (`notspam`, which mail.rs already supports).
 - Done in 0.12.0 (#35): **Bulwark's "Show details" is missing.** Bulwark's sender header has Show/Hide details: recipients

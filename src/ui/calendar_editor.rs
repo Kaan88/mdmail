@@ -103,6 +103,7 @@ pub(super) fn event_dialog(content_h: f32, label: &str) -> super::dialog::Dialog
 pub struct Editor {
     initial: Option<Form>,
     event: Option<Value>,
+    copied_hidden_timing: Option<ce::HiddenTiming>,
     occ: Option<(String, NaiveDateTime, NaiveDateTime)>,
     occ_id: Option<String>,
     series: bool,
@@ -213,7 +214,7 @@ impl Editor {
             .map(|c| (c["id"].as_str().unwrap_or("").to_string(), ce::calendar_label(c), super::calendar_page::color_of(cals, c["id"].as_str().unwrap_or("")))).collect();
         Editor {
             initial: None,
-            event: None, occ: None, occ_id: None, series: false,
+            event: None, copied_hidden_timing: None, occ: None, occ_id: None, series: false,
             title: { let mut t = FramedField::new().with_undo().with_placeholder("Add a title").with_face(Face::Semibold); t.set_escape_clears(false); t },
             location: plain("Add a place", ""), link: plain("Meeting link: https://meet.example.com/\u{2026}", ""),
             zone: plain("Time zone (floating)", ""), attachment: plain("Add attachment link", ""),
@@ -313,8 +314,10 @@ impl Editor {
         let organizes = ce::user_organizes(&event, &me);
         let cal_id = crate::calendar::first_calendar(&event);
         let visibility = ce::privacy_choice(&event).or_else(|| event["privacy"].is_string().then_some(1));
+        let timing = ce::HiddenTiming::from_event(&event, occ.as_ref().map(|(_, start, end)| (*start, *end)));
         let mut e = Editor::edit(event, String::new(), occ, cals, me);
         e.privacy = visibility;
+        e.copied_hidden_timing = timing;
         // Editor::edit keeps the event's account only and names a read-only calendar; a new event
         // takes the writable ones of every account
         e.cals = Editor::base(cals, e.me.clone()).cals;
@@ -503,6 +506,7 @@ impl Editor {
         Form {
             title: self.title.text().to_string(), description, location: self.location.text().to_string(), link: self.link.text().to_string(),
             start: self.start_dt(), end: self.end_dt(), all_day: self.all_day.on(), tz: self.time_zone().map(String::from),
+            copied_hidden_timing: self.copied_hidden_timing.clone(),
             calendar: self.cals.get(self.cal).map(|c| c.0.clone()).unwrap_or_default(), repeat: self.repeat, custom: self.custom.clone(),
             use_default_alerts: self.use_default, default_alerts: self.default_alerts.clone(),
             rows: if self.use_default { vec![] } else { self.rows.clone() },
