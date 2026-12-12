@@ -742,12 +742,13 @@ impl Shell {
         self.ai.run.as_ref().is_some_and(|r| Arc::ptr_eq(&r.id, id))
     }
 
-    fn ai_drawer_action(&self) -> PanelAction {
-        if self.ai_open_intent() { PanelAction::Close } else { PanelAction::Open }
+    fn ai_drawer_action(&self, room: f32) -> PanelAction {
+        if self.ai_fits_layout(room) { PanelAction::Close } else { PanelAction::Open }
     }
 
     pub(super) fn ai_toggle_drawer(&mut self, cx: &mut Cx<'_, Msg>) {
-        self.ai_activate_panel(cx, self.ai_drawer_action());
+        let action = self.ai_drawer_action(self.assistant_room(cx));
+        self.ai_activate_panel(cx, action);
     }
 
     pub(super) fn ai_toggle(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -770,6 +771,8 @@ impl Shell {
     fn ai_request_close(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.ai.view.request_close(self.ai.log.pending) {
             self.ai_hide(cx);
+        } else if !self.ai_has_keyboard() {
+            self.ai_focus_pane(cx);
         }
         cx.request_redraw_all();
     }
@@ -945,7 +948,7 @@ impl Shell {
     /// The draft opens the composer and takes the keyboard: only from Mail, never from behind
     /// another page the panel is kept under.
     pub(super) fn ai_compose_refusal(&self) -> Option<&'static str> {
-        if self.signed_out() { Some(tools::LOGGED_OUT) }
+        if self.signed_out() { Some("Sign in to open the draft.") }
         else if self.view != RailItem::Mail { Some("Return to Mail to open the draft.") }
         else if self.composer.is_some() { Some("Close the current draft before opening another draft.") }
         else { None }

@@ -1863,7 +1863,7 @@ impl Shell {
                 if !used && self.ai.view.body.contains(pointer.0, pointer.1) { self.ai.log.feed.scroll_by(f64::from(-dy)); }
             }
             Event::Text(_) | Event::Preedit(_) if has_keyboard => {}
-            // The rail toggles on release and uses the panel's current keyboard focus.
+            // Keep focus through the press. The drawer buttons handle it on release.
             Event::Press { x, y, button: Button::Left, .. }
                 if matches!(self.target(cx, x, y), Some(Target::Rail(RailItem::Assistant) | Target::AssistantDrawer)) => return false,
             Event::Press { .. } | Event::ChildFocus(Some(_)) => {

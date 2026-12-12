@@ -3292,7 +3292,9 @@ impl Shell {
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name, k.mods),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
                 Some(Fid::Rail(it)) => match name {
-                    KeyName::Enter | KeyName::Space => self.activate(cx, Target::Rail(it)),
+                    KeyName::Enter | KeyName::Space if it != RailItem::Assistant || !k.repeat => {
+                        self.activate(cx, Target::Rail(it));
+                    }
                     KeyName::Down | KeyName::Up => {
                         let all = RailItem::all(self.admin_on(), self.assistant_rail_on());
                         let i = all.iter().position(|x| *x == it).unwrap_or(0);

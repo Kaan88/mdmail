@@ -1139,16 +1139,17 @@ fn a_page_change_keeps_the_panel_with_its_chat_run_and_draft() {
 fn the_first_drawer_click_closes_the_panel_after_returning_to_mail() {
     let mut shell = Shell::new(true);
     shell.session = Session::Demo { account: 0 };
-    assert_eq!(shell.ai_drawer_action(), PanelAction::Open);
+    let room = layout::ASSISTANT_MIN + 40.0;
+    assert_eq!(shell.ai_drawer_action(room), PanelAction::Open);
     shell.ai.open = true;
 
     shell.open_calendar();
-    assert_eq!(shell.ai_drawer_action(), PanelAction::Open);
+    assert_eq!(shell.ai_drawer_action(room), PanelAction::Open);
     shell.switch_view(RailItem::Mail);
 
     assert!(!shell.ai_has_keyboard());
     assert!(!shell.ai.view.is_presented());
-    assert_eq!(shell.ai_drawer_action(), PanelAction::Close);
+    assert_eq!(shell.ai_drawer_action(room), PanelAction::Close);
 }
 
 #[test]
@@ -1164,6 +1165,29 @@ fn the_draft_tool_is_refused_while_another_page_covers_the_panel() {
     assert_eq!(shell.ai_compose_refusal(), None);
     shell.composer = Some(crate::ui::composer::Composer::new("New message", "", &Default::default()));
     assert_eq!(shell.ai_compose_refusal(), Some("Close the current draft before opening another draft."));
+}
+
+#[test]
+fn a_signed_out_composer_refusal_is_reported_as_a_definite_failure() {
+    use tools::fake;
+    struct RefuseComposer(&'static str);
+    impl tools::Host for RefuseComposer {
+        fn approve(&self, _: &str, _: tools::Approve<'_>, _: &Cancel) -> bool { true }
+        fn compose(&self, _: &Value) -> Result<(), String> { Err(self.0.into()) }
+    }
+
+    let mut shell = Shell::new(true);
+    shell.ov.adding = true;
+    assert!(shell.signed_out());
+    let refusal = shell.ai_compose_refusal().unwrap();
+    let original = fake::email("source", "inbox", "a@example.test", "b@example.test", "Original",
+        "2026-11-30T09:05:00Z", "Original body", &[]);
+    let store = fake::store().email("a", original);
+    let ctx = tools::Ctx::new(&config::Settings { actions: config::Actions::Ask, ..Default::default() },
+        Arc::new(RefuseComposer(refusal)), Arc::new(fake::mail(&store, vec![])), Cancel::new());
+    let call = ai::ToolCall { id: "refused".into(), name: "open_compose".into(),
+        args: json!({"replyTo": fake::message("source"), "body": "Response"}), invalid: false };
+    assert_eq!(tools::run_tool(&call, &ctx), Err("Sign in to open the draft.".into()));
 }
 
 #[test]
