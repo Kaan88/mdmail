@@ -286,6 +286,7 @@ pub const NOTE_ID: u32 = 1 << 20;
 pub const VALUE_ID: u32 = 1 << 21;
 const AI_MODEL: u32 = 1 << 22;
 const CHILD_ID: u32 = 1 << 23;
+const EDITOR_ID: u32 = 1 << 24;
 /// Claude on this computer's model row (`ai.c.<id>.claudeModel`).
 fn is_ai_model(key: &str) -> bool { key.starts_with("ai.c.") && key.ends_with(ai::CLAUDE_MODEL) }
 
@@ -605,6 +606,7 @@ pub struct Page {
     ai_reveal_focus: Option<u32>,
     ai_save: Rect,
     filters: filters::FilterList,
+    editor_ids: std::collections::HashMap<String, u32>,
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
     sync_passphrase: zeroize::Zeroizing<String>,
@@ -623,7 +625,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, match_flash: None, scope: String::new(), store, account, managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -1031,6 +1033,7 @@ impl Page {
     pub fn reset_form(&mut self) {
         self.form = Form::new("", vec![]);
         self.form_tab = None;
+        self.editor_ids.clear();
         self.ai_reveal_focus = None;
         self.sync_passphrase = Default::default();
     }
@@ -1044,6 +1047,28 @@ impl Page {
 
     fn set_form_rows(&mut self, mut rows: Vec<SettingRow>) {
         let tab = self.tab_id().to_string();
+        let editor = tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
+        if editor {
+            // A preview can arrive while another field still has local typing. When the
+            // toolkit receives the same text under the same id it retains the field and caret.
+            if let Some(pending) = self.pending.as_ref().filter(|p| p.tab == tab) {
+                if let Some(row) = rows.iter_mut().find(|row| row.key == pending.key && row.kind == "text") {
+                    row.text.clone_from(&pending.text);
+                }
+            }
+            // Transient messages, previews and warnings may insert or remove rows above a
+            // focused field. Keep its id tied to its key for the life of the editor.
+            let mut next = self.editor_ids.values().max().map_or(EDITOR_ID, |id| id + 1);
+            for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section") {
+                self.editor_ids.entry(row.key.clone()).or_insert_with(|| {
+                    let id = next;
+                    next += 1;
+                    id
+                });
+            }
+        } else {
+            self.editor_ids.clear();
+        }
         for r in rows.iter_mut() {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
@@ -1061,7 +1086,7 @@ impl Page {
         if !same_page { self.filters.dismiss_delete(); }
         if !same_page || ids_changed || self.rows.len() != rows.len() { self.filters.invalidate(); }
         let controls = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
-            .filter_map(|(i, r)| form_row(i as u32, r)).collect();
+            .filter_map(|(i, r)| form_row(self.editor_ids.get(&r.key).copied().unwrap_or(i as u32), r)).collect();
         if !same_page || self.form.rows().is_empty() {
             let form = if self.ai_split.wide {
                 // Form::new preselects its first control. The split list owns focus until
@@ -1284,7 +1309,8 @@ impl Page {
     fn decorate(&mut self) {
         for r in 0..self.rows.len() {
             let row = &self.rows[r];
-            let control = form_row(r as u32, row);
+            let control_id = self.control_id(r);
+            let control = form_row(control_id, row);
             if let Some(id) = control.as_ref().and_then(Row::id) {
                 if catalog::dependency(&row.key).is_some() {
                     self.form.show_as_child(id);
@@ -1337,7 +1363,7 @@ impl Page {
             }
             // a read-only value and a note (toolkit Form row marks)
             if row.kind == "value" {
-                if row.text.is_empty() { self.form.show_as_note(NOTE_ID | r as u32); } else { self.form.show_as_value(VALUE_ID | r as u32); }
+                if row.text.is_empty() { self.form.show_as_note(NOTE_ID | control_id); } else { self.form.show_as_value(VALUE_ID | control_id); }
             }
             // every action row is told its line, an empty one too: the marks are kept by id
             // through `set_rows`, and the id may now be another row
@@ -1422,7 +1448,7 @@ impl Page {
     pub fn flush(&mut self) -> Act {
         let Some(t) = self.pending.take() else { return Act::None };
         match self.row_by_key(&t.tab, &t.key) {
-            Some(i) => self.apply(i as u32, FormValue::Text(t.text)),
+            Some(i) => self.apply(self.control_id(i), FormValue::Text(t.text)),
             None => Act::None,
         }
     }
@@ -1435,7 +1461,14 @@ impl Page {
 
     fn form_row_index(&self, id: u32) -> Option<usize> {
         if id == AI_MODEL { (self.tab_id() == settings::page::AI).then(|| self.rows.iter().position(|r| is_ai_model(&r.key))).flatten() }
+        else if id & EDITOR_ID != 0 {
+            self.rows.iter().position(|r| self.editor_ids.get(&r.key) == Some(&id))
+        }
         else { let index = (id & !CHILD_ID) as usize; self.rows.get(index).map(|_| index) }
+    }
+
+    pub(super) fn control_id(&self, i: usize) -> u32 {
+        self.rows.get(i).and_then(|r| self.editor_ids.get(&r.key)).copied().unwrap_or(i as u32)
     }
 
     /// [`flush`](Self::flush) where the window does not hear the answer at once: kept for it

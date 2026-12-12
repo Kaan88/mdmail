@@ -28,6 +28,7 @@ pub struct Editor {
     scan: Option<(fx::Steps, String)>,
     placement: fx::Placement,
     preview: Option<Result<Vec<Value>, String>>,
+    preview_token: Arc<()>,
     scan_after_save: bool,
     token: Arc<()>,
     /// What the form held when it opened ([`Editor::fingerprint`]): typing is unsaved when it differs.
@@ -53,7 +54,7 @@ impl Editor {
             extensions: k.sieve_ext.clone(),
             state: k.filter_state.clone(),
             pending: false, message: String::new(), scan: None, token: Arc::new(()),
-            placement, preview: None, scan_after_save: false,
+            placement, preview: None, preview_token: Arc::new(()), scan_after_save: false,
             start: String::new(), close_asked: false,
         };
         if k.demo {
@@ -151,6 +152,61 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_stopping_filter_lists_the_filters_blocked_by_its_selected_position() {
+        let mut k = Cache::default();
+        k.filters_loaded = true;
+        k.rules = vec![
+            json!({"id":"disk", "name":"Disk alerts", "conditions":[{"field":"subject","comparator":"is","value":"Disk space low"}], "actions":[{"type":"star"}]}),
+            json!({"id":"build", "name":"Build alerts", "conditions":[{"field":"subject","comparator":"is","value":"Build failed"}], "actions":[{"type":"keep"}]}),
+        ];
+        press(&mut k, "new", vec![]);
+        let draft = k.rule_editor.as_mut().unwrap();
+        edit(draft, "condition.field:0", &json!(3));
+        edit(draft, "condition.value:0", &json!("disk"));
+        edit(draft, "action.kind:0", &json!(3));
+        edit(draft, "stop", &json!(true));
+        let displayed = |k: &Cache| {
+            let mut shown = vec![];
+            rows(k, &mut shown);
+            shown
+        };
+        let shown = displayed(&k);
+        let at = shown.iter().position(|r| r.label == "Filters this will block").unwrap();
+        assert_eq!(shown[at + 1].label, "Disk alerts");
+        assert!(!shown.iter().any(|r| r.label == "Build alerts"));
+        assert!(shown.iter().position(|r| r.key == "server.rule.save").unwrap() > at);
+        edit(k.rule_editor.as_mut().unwrap(), "placement", &json!(2));
+        assert!(!displayed(&k).iter().any(|r| r.label == "Filters this will block"));
+    }
+
+    #[test]
+    fn save_and_scan_keeps_the_recent_mail_sample_and_accepts_an_in_flight_sample() {
+        for sample_arrives_before_save in [true, false] {
+            let mut k = Cache::default();
+            k.filters_loaded = true;
+            press(&mut k, "new", vec![]);
+            let draft = k.rule_editor.as_mut().unwrap();
+            edit(draft, "condition.field:0", &json!(3));
+            edit(draft, "condition.value:0", &json!("disk"));
+            edit(draft, "action.kind:0", &json!(3));
+            edit(draft, "scanAfterSave", &json!(true));
+            let rule = draft.build().unwrap();
+            let save_token = draft.token.clone();
+            let recent_token = preview_token(&k).unwrap();
+            let recent = vec![json!({"headers":{"subject":["Disk alert"]}})];
+            if sample_arrives_before_save { assert!(set_preview(&mut k, &recent_token, Ok(recent.clone()))); }
+            finish_save_with_scan(&mut k, &save_token, rule, "saved".into(), Ok((vec![], "mail".into())));
+            if !sample_arrives_before_save { assert!(set_preview(&mut k, &recent_token, Ok(recent))); }
+            let saved = k.rule_editor.as_ref().unwrap();
+            assert!(saved.id().is_some() && saved.scan.is_some());
+            assert!(!Arc::ptr_eq(&saved.token, &save_token), "picker and save callbacks from the old editor stay stale");
+            let mut shown = vec![];
+            rows(&k, &mut shown);
+            assert!(shown.iter().any(|r| r.key == "server.rule.preview" && r.label.starts_with("1 message matches")));
+        }
+    }
 
     #[test]
     fn the_editor_uses_the_advertised_actions_and_builds_every_entered_row() {
@@ -266,12 +322,28 @@ pub(crate) fn choose_folder(k: &mut Cache, key: &str, token: &Arc<()>, folder: &
     true
 }
 
-pub(crate) fn preview_token(k: &Cache) -> Option<Arc<()>> { Some(k.rule_editor.as_ref()?.token.clone()) }
+pub(crate) fn preview_token(k: &Cache) -> Option<Arc<()>> { Some(k.rule_editor.as_ref()?.preview_token.clone()) }
 
 pub(crate) fn set_preview(k: &mut Cache, token: &Arc<()>, mail: Result<Vec<Value>, String>) -> bool {
-    let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.token, token)) else { return false };
+    let Some(e) = k.rule_editor.as_mut().filter(|e| Arc::ptr_eq(&e.preview_token, token)) else { return false };
     e.preview = Some(mail);
     true
+}
+
+fn finish_save_with_scan(k: &mut Cache, token: &Arc<()>, rule: Value, saved_state: String, scan: Result<(fx::Steps, String), String>) {
+    let Some(old) = k.rule_editor.take_if(|e| Arc::ptr_eq(&e.token, token)) else { return };
+    let mut editor = Editor::new(rule, k, old.tags);
+    editor.state = saved_state;
+    editor.preview = old.preview;
+    editor.preview_token = old.preview_token;
+    match scan {
+        Ok((steps, state)) => {
+            editor.message = fx::scan_text(&steps);
+            editor.scan = Some((steps, state));
+        }
+        Err(error) => editor.message = format!("Filter saved. Could not check Inbox: {error}"),
+    }
+    k.rule_editor = Some(editor);
 }
 
 fn button(key: &str, label: &str, help: &str, text: &str) -> SettingRow {
@@ -437,7 +509,9 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         }
         out.push(button(&format!("delete:{id}"), "", "", "Delete filter…"));
     }
-    let proposed = e.build().ok().or_else(|| {
+    let saved_draft = e.build().ok();
+    let saveable = saved_draft.is_some();
+    let proposed = saved_draft.or_else(|| {
         let mut draft = e.draft_conditions()?;
         draft["id"] = e.base["id"].clone();
         draft["enabled"] = json!(e.enabled);
@@ -461,6 +535,16 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
     });
     position.desc = "At the bottom, an earlier filter can stop matching messages first.".into();
     out.push(position);
+    if let Some(rule) = proposed.as_ref().filter(|_| saveable && e.id().is_none()) {
+        let (at, _) = fx::placement(&k.rules, rule, e.placement);
+        let blocked = fx::blocked_by_insertion(&k.rules, rule, at);
+        if !blocked.is_empty() {
+            out.push(row("section", "", "Filters this will block", "This filter will match their messages first and stop processing.", "", false));
+            for filter in blocked {
+                out.push(row("value", "", fx::rule_name(filter), "", "", false));
+            }
+        }
+    }
     if proposed.as_ref().is_some_and(|rule| fx::retro_unsupported(rule).is_none()) || e.scan_after_save {
         out.push(toggle("scanAfterSave", "Also apply to existing messages", "Review matching Inbox messages after saving.", e.scan_after_save));
     }
@@ -605,18 +689,7 @@ pub fn press(k: &mut Cache, key: &str, tags: Vec<crate::tags::TagDef>) -> Option
                 if !scan { return finish(cache, Ok(Some(saved_state)), true); }
                 let preview = fx::scan_inbox(c, &rule);
                 let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(old) = k.rule_editor.as_ref().filter(|e| Arc::ptr_eq(&e.token, &token)) {
-                    let mut editor = Editor::new(rule, &k, old.tags.clone());
-                    editor.state = saved_state;
-                    match preview {
-                        Ok((steps, state)) => {
-                            editor.message = fx::scan_text(&steps);
-                            editor.scan = Some((steps, state));
-                        }
-                        Err(error) => editor.message = format!("Filter saved. Could not check Inbox: {error}"),
-                    }
-                    k.rule_editor = Some(editor);
-                }
+                finish_save_with_scan(&mut k, &token, rule, saved_state, preview);
                 Ok(())
             })
         }

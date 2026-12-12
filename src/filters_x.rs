@@ -324,6 +324,15 @@ pub fn placement(rules: &[Value], rule: &Value, choice: Placement) -> (usize, St
     }
 }
 
+/// Existing filters for which this addition would become the first proven blocker.
+pub fn blocked_by_insertion<'a>(rules: &'a [Value], rule: &Value, at: usize) -> Vec<&'a Value> {
+    if !stops(rule) || rule["enabled"] == false { return vec![]; }
+    let Some((before, after)) = rules.split_at_checked(at) else { return vec![] };
+    after.iter().filter(|existing| {
+        blocker(std::slice::from_ref(rule), existing).is_some() && blocker(before, existing).is_none()
+    }).collect()
+}
+
 pub fn save_at(rules: &[Value], rule: Value, choice: Placement) -> Vec<Value> {
     let gap = placement(rules, &rule, choice).0;
     if let Some(id) = rule["id"].as_str().filter(|id| rules.iter().any(|r| r["id"] == *id)) {
@@ -486,6 +495,15 @@ pub fn retro_properties(r: &Value) -> Vec<String> {
 
 fn unfold(v: &str) -> String { v.replace("\r\n", "").replace('\n', "").trim().to_string() }
 
+fn format_address(name: &str, address: &str) -> Option<String> {
+    match (name.is_empty(), address.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some(address.into()),
+        (false, true) => Some(name.into()),
+        (false, false) => Some(format!("{name} <{address}>")),
+    }
+}
+
 /// An Email/get record (with retro_properties) as a message the matcher reads.
 pub fn retro_message(rec: &Value) -> Value {
     let mut headers = Map::new();
@@ -495,8 +513,7 @@ pub fn retro_message(rec: &Value) -> Value {
             let Some(rest) = k.strip_prefix("header:") else { continue };
             if let Some(h) = rest.strip_suffix(":asAddresses:all") {
                 let occ: Vec<Value> = list(v).iter().map(|l| json!(list(l).iter().filter_map(|a| {
-                    let (n, e) = (a["name"].as_str().unwrap_or(""), a["email"].as_str().unwrap_or(""));
-                    if e.is_empty() { (!n.is_empty()).then(|| n.to_string()) } else if n.is_empty() { Some(e.to_string()) } else { Some(format!("{n} <{e}>")) }
+                    format_address(a["name"].as_str().unwrap_or(""), a["email"].as_str().unwrap_or(""))
                 }).collect::<Vec<_>>().join(", "))).collect();
                 headers.insert(h.to_lowercase(), json!(occ));
             } else if let Some(h) = rest.strip_suffix(":asText:all") {
@@ -655,17 +672,38 @@ pub fn recent_for_preview(c: &Client) -> Result<Vec<Value>, String> {
     let props = json!(["id", "from", "to", "cc", "subject", "headers"]);
     let messages = c.get_all("Email/get", &c.account, ids, Some(&props))?;
     if messages.len() != ids.len() { return Err("Could not read recent mail.".into()); }
-    Ok(messages.into_iter().map(|mut m| {
-        let mut headers = Map::new();
-        for h in m["headers"].as_array().into_iter().flatten() {
-            let (Some(name), Some(value)) = (h["name"].as_str(), h["value"].as_str()) else { continue };
-            headers.entry(name.to_ascii_lowercase()).or_insert_with(|| json!([]))
-                .as_array_mut().expect("header occurrences").push(json!(unfold(value)));
-        }
-        if let Some(subject) = m["subject"].as_str() { headers.insert("subject".into(), json!([subject])); }
-        m["headers"] = Value::Object(headers);
-        m
-    }).collect())
+    Ok(messages.into_iter().map(preview_message).collect())
+}
+
+/// Convert raw JMAP header occurrences to the same text/address forms requested by the
+/// retroactive scan. Header fields that use JMAP's raw form stay raw.
+fn preview_message(mut m: Value) -> Value {
+    use mail_parser::HeaderForm;
+    let mut headers = Map::new();
+    for h in m["headers"].as_array().into_iter().flatten() {
+        let (Some(name), Some(value)) = (h["name"].as_str(), h["value"].as_str()) else { continue };
+        let name = name.to_ascii_lowercase();
+        let text = if RAW_ONLY.contains(&name.as_str()) {
+            unfold(value)
+        } else if ADDRESS_HEADERS.contains(&name.as_str()) {
+            let parsed = HeaderForm::Addresses.parse(value.as_bytes());
+            parsed.value().as_address().map_or_else(|| unfold(value), |addresses| {
+                addresses.mailboxes().filter_map(|a| {
+                    format_address(a.name().unwrap_or(""), a.address().unwrap_or(""))
+                }).collect::<Vec<_>>().join(", ")
+            })
+        } else {
+            let parsed = HeaderForm::Text.parse(value.as_bytes());
+            parsed.value().as_text().map_or_else(|| unfold(value), str::to_owned)
+        };
+        headers.entry(name).or_insert_with(|| json!([]))
+            .as_array_mut().expect("header occurrences").push(json!(text));
+    }
+    if let Some(subject) = m["subject"].as_str() {
+        headers.entry("subject").or_insert_with(|| json!([subject]));
+    }
+    m["headers"] = Value::Object(headers);
+    m
 }
 
 pub fn preview_matches<'a>(rule: &Value, mail: &'a [Value]) -> Option<Vec<&'a Value>> {
@@ -793,6 +831,26 @@ mod tests {
         assert_eq!(order(&save_at(&added, draft, Placement::Suggested)), ["unrelated", "new", "first", "second"]);
         let unproven = subject("different", "matches", json!("*server*"), false);
         assert_eq!(placement(&rules, &unproven, Placement::Suggested).0, 0);
+    }
+
+    #[test]
+    fn preview_matches_decoded_address_and_custom_header_words_like_retroactive_scan() {
+        let message = preview_message(json!({"id":"m", "headers":[
+            {"name":"From", "value":"=?UTF-8?B?Sm9zw6k=?= <jose@example.test>"},
+            {"name":"X-Project", "value":"=?UTF-8?Q?caf=C3=A9?=\r\n =?UTF-8?Q?_noir?="}
+        ]}));
+        let retro = retro_message(&json!({
+            "header:From:asAddresses:all": [[{"name":"José","email":"jose@example.test"}]],
+            "header:X-Project:asText:all": ["café noir"]
+        }));
+        assert_eq!(message["headers"], retro["headers"]);
+        let mut rule = json!({"matchType":"all", "conditions":[
+            {"field":"from","comparator":"is","value":"José <jose@example.test>"},
+            {"field":"header","headerName":"X-Project","comparator":"is","value":"café noir"}
+        ]});
+        assert_eq!(preview_matches(&rule, std::slice::from_ref(&message)).unwrap().len(), 1);
+        rule["conditions"][1]["value"] = json!("=?UTF-8?Q?caf=C3=A9?=");
+        assert!(preview_matches(&rule, &[message]).unwrap().is_empty());
     }
 
     fn folders() -> Vec<(String, String)> { vec![("i".into(), "INBOX".into()), ("n".into(), "News/Letters".into())] }

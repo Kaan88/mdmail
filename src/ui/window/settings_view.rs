@@ -1771,7 +1771,7 @@ impl Shell {
                     ("text" | "password", t) => mdshared_ui::settings::Value::Text(t.to_string()),
                     _ => return "error not a settable row".into(),
                 };
-                let a = page.apply(idx.unwrap_or(0) as u32, value);
+                let a = page.apply(page.control_id(idx.unwrap_or(0)), value);
                 if let Some(error) = page.field_error(&r.key).map(str::to_string) {
                     self.settings_act(cx, a);
                     return format!("error {error}");

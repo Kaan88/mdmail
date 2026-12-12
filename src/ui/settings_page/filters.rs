@@ -17,7 +17,7 @@ const GRIP: &str = "M5 4h.1M5 8h.1M5 12h.1M10 4h.1M10 8h.1M10 12h.1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    New, Code, Close, Grip, Toggle, Up, Down, Edit, Delete, Above, ConfirmDelete, CancelDelete,
+    New, Code, Close, Grip, Toggle, Up, Down, Edit, Delete, Above, ConfirmDelete, CancelDelete, Card,
 }
 
 impl Action {
@@ -35,6 +35,7 @@ impl Action {
             Self::Above => "Move above it",
             Self::ConfirmDelete => "Delete",
             Self::CancelDelete => "Cancel",
+            Self::Card => "",
         }
     }
 }
@@ -49,6 +50,7 @@ struct Card {
     row: usize,
     number: usize,
     rect: Rect,
+    surface: Rect,
 }
 
 struct DeleteQuestion {
@@ -72,6 +74,12 @@ impl FilterList {
     fn at(&self, x: f32, y: f32) -> Option<Hit> {
         if !self.body.contains(x, y) { return None; }
         self.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
+    }
+
+    fn press_target(&self, x: f32, y: f32) -> Option<Hit> {
+        if !self.body.contains(x, y) { return None; }
+        self.at(x, y).or_else(|| self.cards.iter().find(|card| card.surface.contains(x, y))
+            .map(|card| Hit { action: Action::Card, row: card.row }))
     }
 
     fn gap(&self, x: f32, y: f32) -> Option<(usize, f32)> {
@@ -116,7 +124,7 @@ impl Page {
 
     pub(super) fn filter_press(&mut self, x: f32, y: f32) -> Option<Act> {
         if !self.filter_card_list() || self.dropdown_open() { return None; }
-        let hit = self.filters.at(x, y)?;
+        let hit = self.filters.press_target(x, y)?;
         self.kb = false;
         self.form.focus_row(hit.row as u32);
         self.filters.pointer = Some((x, y));
@@ -139,14 +147,14 @@ impl Page {
             return Some(action.unwrap_or(Act::Redraw));
         }
         self.filters.press.armed()?;
-        let hit = self.filters.at(x, y);
+        let hit = self.filters.press_target(x, y);
         Some(self.filters.press.release(hit).map_or(Act::Redraw, |hit| self.filter_activate(hit)))
     }
 
     fn filter_activate(&mut self, hit: Hit) -> Act {
         let Some(row) = self.rows.get(hit.row) else { return Act::None };
         match hit.action {
-            Action::Grip => Act::Redraw,
+            Action::Grip | Action::Card => Act::Redraw,
             Action::New => Act::Button(NEW.into()),
             Action::Code => self.open_lines(hit.row),
             Action::Close => { self.flush_deferred(); Act::Button("server.rule.close".into()) }
@@ -299,14 +307,15 @@ impl Page {
             let tail = self.row_rect_of(warning_row + usize::from(confirming)).unwrap_or(head);
             let rect = Rect::new(head.x + 1.0, head.y + 3.0, (head.w - 2.0).max(0.0), tail.bottom() - head.y - 6.0);
             let number = rule.index as usize;
-            self.filters.cards.push(Card { row: i, number, rect });
+            let surface = Rect::new(head.x, head.y, head.w, tail.bottom() - head.y);
+            self.filters.cards.push(Card { row: i, number, rect, surface });
             if rect.bottom() < body.y || rect.y > body.bottom() { continue; }
             let hovered = self.filters.pointer.is_some_and(|(x, y)| body.contains(x, y) && rect.contains(x, y));
             let focused = self.kb && !self.find_focus && self.form.focus_id() == Some(i as u32);
             let grabbed = self.filters.drag.is_some_and(|(row, _)| row == i);
             let line = if focused { pal.accent } else if hovered { pal.popup_line } else { pal.line };
             let ink = if rule.on && !grabbed { pal.text } else { pal.muted };
-            p.fill(Rect::new(head.x, head.y, head.w, tail.bottom() - head.y), pal.page);
+            p.fill(surface, pal.page);
             p.frame(rect, tokens::RADIUS_CARD, pal.page, line);
 
             let cy = head.cy();
@@ -413,6 +422,8 @@ mod tests {
     use super::*;
     use crate::server_settings::{self, Shared};
     use mdshared_ui::{anim::Animator, gfx::Gfx};
+    use mdshared_ui::settings::Value as FormValue;
+    use serde_json::json;
 
     fn draw(page: &mut Page) {
         let mut bitmap = mdshared_text::Bitmap::new(1000, 960);
@@ -425,6 +436,101 @@ mod tests {
         let Act::Button(key) = action else { panic!("expected a filter action, got {action:?}"); };
         assert!(server_settings::button(&key, shared).is_none(), "demo write is in memory");
         page.load();
+    }
+
+    fn page_with_cache(shared: &Shared) -> Page {
+        let mut page = Page::new(false, crate::settings::Account::default());
+        page.srv = Some(shared.clone());
+        page.server_ready = true;
+        assert!(page.open_id(crate::settings::page::FILTERS));
+        draw(&mut page);
+        page
+    }
+
+    fn new_editor() -> Shared {
+        let shared = Shared::default();
+        shared.lock().unwrap().filters_loaded = true;
+        server_settings::button(NEW, &shared);
+        shared
+    }
+
+    fn control(page: &Page, key: &str) -> u32 {
+        page.control_id(page.rows.iter().position(|r| r.key == key).unwrap())
+    }
+
+    #[test]
+    fn completed_preview_keeps_pending_name_text_and_caret() {
+        let shared = new_editor();
+        server_settings::edit("server.rule.condition.value:0", &json!("reports"), &shared);
+        let mut page = page_with_cache(&shared);
+        let name = control(&page, "server.rule.name");
+        assert!(page.form.focus_row(name));
+        for c in ['a', 'c'] {
+            page.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string()));
+        }
+        page.key(&KeyName::Left, Mods::default(), None);
+        assert_eq!(page.pending.as_ref().unwrap().text, "ac");
+        {
+            let mut cache = shared.lock().unwrap();
+            let token = crate::rule_settings::preview_token(&cache).unwrap();
+            assert!(crate::rule_settings::set_preview(&mut cache, &token, Ok(vec![json!({
+                "headers": {"from": ["reports@example.test"]}
+            })])));
+        }
+        // The worker has put the sample in the cache and reloads the page.
+        page.load();
+        draw(&mut page);
+        assert!(page.rows.iter().any(|r| r.key == "server.rule.preview" && r.label.starts_with("1 message matches")));
+        assert_eq!(page.form.focused_text_id(), Some(name));
+        page.key(&KeyName::Char('b'), Mods::default(), Some("b"));
+        assert_eq!(page.flush(), Act::Server("server.rule.name".into(), json!("abc")));
+    }
+
+    #[test]
+    fn correcting_a_failed_save_keeps_focus_through_successive_keystrokes() {
+        let shared = new_editor();
+        assert!(server_settings::button("server.rule.save", &shared).is_none());
+        let mut page = page_with_cache(&shared);
+        assert!(page.rows.iter().any(|r| r.key == "server.rule.message" && r.label.contains("Add a value")));
+        let key = "server.rule.condition.value:0";
+        let id = control(&page, key);
+        assert!(page.form.focus_row(id));
+        for (c, text) in [('m', "m"), ('a', "ma"), ('i', "mai"), ('l', "mail")] {
+            assert_eq!(page.key(&KeyName::Char(c), Mods::default(), Some(&c.to_string())), Act::Server(key.into(), json!(text)));
+            server_settings::edit(key, &json!(text), &shared);
+            page.load();
+            draw(&mut page);
+            assert!(!page.rows.iter().any(|r| r.key == "server.rule.message"));
+            assert_eq!(page.form.focused_text_id(), Some(id));
+        }
+    }
+
+    #[test]
+    fn click_between_card_actions_does_not_toggle_the_hidden_switch() {
+        let shared = Shared::default();
+        {
+            let mut cache = shared.lock().unwrap();
+            cache.demo = true;
+            cache.rules = crate::rule_settings::demo_rules();
+        }
+        let mut page = page_with_cache(&shared);
+        let (i, card) = {
+            let card = &page.filters.cards[0];
+            (card.row, card.rect)
+        };
+        page.pointer_move(card.cx(), card.y + 10.0);
+        draw(&mut page);
+        let old_switch = page.control_rect_of(i, None).unwrap();
+        let action_rect = |action| page.filters.hits.iter().find(|(h, _)| h.row == i && h.action == action).unwrap().1;
+        let gutter = (action_rect(Action::Edit).right() + action_rect(Action::Delete).x) / 2.0;
+        let y = old_switch.cy();
+        assert!(old_switch.contains(gutter, y), "the hidden switch occupies the gutter");
+        assert!(page.filters.at(gutter, y).is_none());
+        assert_eq!(page.press(gutter, y, Mods::default(), 1), Act::Redraw);
+        assert_eq!(page.release(gutter, y), Act::Redraw);
+        assert!(matches!(page.form.value(i as u32), Some(FormValue::Bool(true))));
+        assert_eq!(page.key(&KeyName::Space, Mods::default(), None),
+            Act::Server("server.rule.toggle:reviews".into(), json!(false)));
     }
 
     #[test]
