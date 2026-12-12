@@ -374,6 +374,12 @@ fn merge(prefs: &mut Map<String, Value>, incoming: &Map<String, Value>, dirty: &
             let mut m = prefs.get(k).cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
             let local = owner;
             let Some(e) = v.get(acct) else {
+                // a reset only undoes a shared choice: with none, this entry was never pushed
+                // (an empty map also comes from a device that never chose), so it stays and goes out
+                if previous.as_ref().is_none_or(Value::is_null) && m.get(local).is_some() {
+                    dirty.insert(k.clone(), json!(server_ms));
+                    continue;
+                }
                 if m.as_object_mut().and_then(|m| m.remove(local)).is_some() { prefs.insert(k.clone(), m); changed.push(k.clone()); }
                 continue;
             };
@@ -2392,6 +2398,70 @@ mod tests {
         let mut c = state(Some("OA"), None);
         c.settle(&mut kept, "OA", "a@x", Ok(blob(json!({"theme": "light"}), t1)), false);
         assert_eq!(kept[key], json!({"OA": ["inbox"]}));
+    }
+
+    #[test]
+    fn all_mail_folders_kept_when_the_other_device_never_chose() {
+        let key = crate::shared_mail::ALL_FOLDERS;
+        let t1 = "2026-11-25T00:00:00.000Z";
+        // A chose before the key synced and is clean; B never chose and pushes something else
+        let (mut a, mut b) = (state(Some("OA"), None), state(Some("OB"), None));
+        let mut prefs_a = obj(json!({ (key): {"OA": ["inbox", "work"]} }));
+        let mut prefs_b = obj(json!({"theme": "dark"}));
+        b.settle(&mut prefs_b, "OB", "a@x", Ok(Remote::Nothing), false);
+        let q = b.prepare(&mut prefs_b, "OB", "a@x", &Remote::Nothing, ms_of(t1).unwrap(), false).unwrap();
+        assert_eq!(q.blob[key], json!({}));
+        b.pushed("OB", "a@x", &q);
+        let server = blob(Value::Object(q.blob.clone()), &q.updated);
+        // A pulls: its choice stays, and A publishes it
+        assert!(a.settle(&mut prefs_a, "OA", "a@x", Ok(server.clone()), false).push);
+        assert_eq!(prefs_a[key], json!({"OA": ["inbox", "work"]}));
+        assert_eq!(prefs_a["theme"], "dark");
+        let p = a.prepare(&mut prefs_a, "OA", "a@x", &server, ms_of(t1).unwrap() + 1_000, false).unwrap();
+        assert_eq!(p.blob[key], json!({"a@x": ["inbox", "work"]}));
+        a.pushed("OA", "a@x", &p);
+        assert!(a.dirty.is_empty());
+        // B takes it
+        b.settle(&mut prefs_b, "OB", "a@x", Ok(blob(Value::Object(p.blob.clone()), &p.updated)), false);
+        assert_eq!(prefs_b[key], json!({"OB": ["inbox", "work"]}));
+    }
+
+    #[test]
+    fn all_mail_folders_edit_against_a_reset_follows_the_newer() {
+        let key = crate::shared_mail::ALL_FOLDERS;
+        let t1 = "2026-11-25T00:00:00.000Z";
+        let t1_ms = ms_of(t1).unwrap();
+        let start = blob(json!({ (key): {"a@x": ["inbox", "work"]} }), t1);
+        for b_edits_later in [true, false] {
+            let (mut a, mut b) = (state(Some("OA"), None), state(Some("OB"), None));
+            let mut prefs_a = obj(json!({ (key): {"OA": ["inbox", "work"]} }));
+            let mut prefs_b = obj(json!({ (key): {"OB": ["inbox", "work"]} }));
+            a.settle(&mut prefs_a, "OA", "a@x", Ok(start.clone()), false);
+            b.settle(&mut prefs_b, "OB", "a@x", Ok(start.clone()), false);
+            // B's edit, not yet pushed, before or after A's reset
+            prefs_b.insert(key.into(), json!({"OB": ["inbox"]}));
+            assert!(b.saved(&prefs_b, t1_ms + if b_edits_later { 5_000 } else { 500 }).dirty);
+            prefs_a.insert(key.into(), json!({}));
+            assert!(a.saved(&prefs_a, t1_ms + 1_000).dirty);
+            let p = a.prepare(&mut prefs_a, "OA", "a@x", &start, t1_ms + 1_000, false).unwrap();
+            a.pushed("OA", "a@x", &p);
+            let server = blob(Value::Object(p.blob.clone()), &p.updated);
+            let pushes = b.settle(&mut prefs_b, "OB", "a@x", Ok(server.clone()), false).push;
+            if !b_edits_later {
+                // the older edit gives way to the reset
+                assert_eq!(prefs_b.get(key).cloned().unwrap_or(json!({})), json!({}));
+                assert!(!pushes);
+                continue;
+            }
+            // the newer edit stays and goes out; A takes it
+            assert_eq!(prefs_b[key], json!({"OB": ["inbox"]}));
+            assert!(pushes);
+            let q = b.prepare(&mut prefs_b, "OB", "a@x", &server, t1_ms + 5_000, false).unwrap();
+            assert_eq!(q.blob[key], json!({"a@x": ["inbox"]}));
+            b.pushed("OB", "a@x", &q);
+            a.settle(&mut prefs_a, "OA", "a@x", Ok(blob(Value::Object(q.blob.clone()), &q.updated)), false);
+            assert_eq!(prefs_a[key], json!({"OA": ["inbox"]}));
+        }
     }
 
     #[test]
