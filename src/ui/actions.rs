@@ -131,8 +131,9 @@ pub fn run_resolved_rows_scoped(ids: &[String], action: &str, folder: &str, open
     // the folder counts on screen are the active account's: another account's message (a unified
     // row) is in folders of its own, whose ids may be the same short ids as folders here
     let move_scope = if let Some(original) = original_scope {
-        original.iter().filter(|(id, _)| ids.iter().any(|row| crate::unified::real_id(row) == id)).cloned().collect()
-    } else if expanded && (crate::undo::moves(&action) || action.starts_with("moveto:")) {
+        let ids: std::collections::HashSet<_> = ids.iter().map(|row| crate::unified::real_id(row)).collect();
+        original.iter().filter(|(id, _)| ids.contains(id.as_str())).cloned().collect()
+    } else if expanded && mail::uses_move_scope(&action) {
         mail::conversation_move_scope(ids)
     } else { vec![] };
     let target = mail::action_target(&action);
@@ -163,9 +164,8 @@ pub fn run_resolved_rows_scoped(ids: &[String], action: &str, folder: &str, open
     let revert = mail::revert_for(ids, &action);
     let mut plan = mail::apply_local(ids, &action, folder, open, selection);
     if plan.permanent && original_scope.is_some() {
-        plan.confirmed_delete.retain(|(id, confirmed)| move_scope.iter().any(|(original_id, mailbox)| {
-            id == original_id && confirmed.mailboxes().contains(mailbox)
-        }));
+        plan.confirmed_delete.retain(|(id, confirmed)|
+            sources.get(id.as_str()).is_some_and(|mailbox| confirmed.mailboxes().contains(mailbox)));
     }
     plan.expanded = expanded;
     plan.move_scope = move_scope;

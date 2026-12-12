@@ -383,9 +383,8 @@ impl Shell {
 
     pub(super) fn retry_mail_plan(&self, ids: Vec<String>, plan: &mail::ApplyPlan, folder: &str) -> super::status::MailRetry {
         let mut retry = self.mail_retry(ids, &plan.action, folder, plan.expanded, true);
-        if folder == mail::SEARCH && plan.expanded && (crate::undo::moves(&plan.action) || plan.action.starts_with("moveto:")) {
-            retry.move_scope = Some(plan.move_scope.iter().filter(|(id, _)|
-                retry.ids.iter().any(|row| crate::unified::real_id(row) == id)).cloned().collect());
+        if folder == mail::SEARCH && plan.expanded && mail::uses_move_scope(&plan.action) {
+            retry.move_scope = Some(select_retry_scope(&retry.ids, &plan.move_scope, crate::unified::real_id));
         }
         retry
     }
@@ -486,9 +485,24 @@ fn preview_has_latest_undo(stack: &crate::undo::Stack, now: Instant, send_live: 
     }
 }
 
+fn select_retry_scope<'a>(ids: &'a [String], scope: &[(String, String)], real_id: impl Fn(&'a str) -> &'a str) -> Vec<(String, String)> {
+    let ids: std::collections::HashSet<_> = ids.iter().map(|row| real_id(row)).collect();
+    scope.iter().filter(|(id, _)| ids.contains(id.as_str())).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rereview_retry_indexes_message_ids_once() {
+        let ids: Vec<_> = (0..32).map(|i| format!("m{i}")).collect();
+        let scope: Vec<_> = ids.iter().map(|id| (id.clone(), "inbox".to_string())).collect();
+        let count = std::cell::Cell::new(0);
+        let selected = select_retry_scope(&ids, &scope, |id| { count.set(count.get() + 1); id });
+        assert_eq!(selected, scope);
+        assert_eq!(count.get(), ids.len());
+    }
 
     #[test]
     fn the_zone_for_a_new_line_is_a_strip_at_the_foot_of_the_page() {

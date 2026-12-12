@@ -1336,6 +1336,22 @@ impl Shell {
         slot_action(action, &slot).to_string()
     }
 
+    fn completed_archive_question(&self, ids: &[String], folder: &str, completed: bool) -> Option<&'static str> {
+        if !completed || folder != mail::SEARCH { return None; }
+        self.archive_slot(ids, folder, true).map(|(_, label)| label)
+    }
+
+    fn preflight_retry_status(&self, why: String, ids: Vec<String>, action: &str, folder: &str,
+                              expanded: bool, move_scope: Option<Vec<(String, String)>>) -> Status {
+        let moving = mail::uses_move_scope(action) || action.starts_with("movein:");
+        if folder == mail::SEARCH && expanded && moving && move_scope.is_none() {
+            return Status::error(format!("{why} Select the messages again to retry."));
+        }
+        let mut retry = self.mail_retry(ids, action, folder, expanded, false);
+        retry.move_scope = move_scope;
+        says::mail_write_failed(why, retry)
+    }
+
     pub(super) fn shared_tool_error(&self, tool: Tool) -> Option<&'static str> {
         let id = self.command_reader_id()?;
         if !crate::shared_mail::is_shared(id) { return None; }
@@ -1366,29 +1382,39 @@ impl Shell {
         // "slot": the controls labelled by [`Self::archive_slot`] (reader toolbar, message menus,
         // selection bar): Move to Inbox in Archive, Restore in Trash, else Archive. Every other
         // control says Archive and sends "archive", which stays Archive.
-        let from_rows = matches!(targets, MailTargets::Rows);
+        let from_rows = matches!(targets, MailTargets::Rows | MailTargets::CompletedArchiveRows);
         let command = self.archive_slot_command(&ids, action, folder, from_rows);
         if from_rows {
             let (selection, command, view) = (ids.clone(), command.clone(), folder.to_string());
             if self.with_complete_rows(cx, &ids, move |sh, cx| {
-                sh.act_in(cx, selection, &command, &view, false, true);
+                let targets = if command == SLOT { MailTargets::CompletedArchiveRows } else { MailTargets::Rows };
+                sh.act_on_targets(cx, selection, &command, &view, false, targets);
             }) {
                 return false;
             }
         }
         let adaptive_move = folder == mail::SEARCH && action == SLOT && command.starts_with("move:");
+        let archive_label = self.completed_archive_question(&ids, folder, matches!(targets, MailTargets::CompletedArchiveRows));
         let action = command.as_str();
         let conversations = (from_rows && mail::all_conversation_rows(&ids)).then_some(ids.len());
         let expanded = adaptive_move || conversations.is_some() || matches!(targets, MailTargets::Members(_));
         let action = if from_rows { mail::resolve_row_toggle(&ids, action) }
             else if confirmed { action.to_string() } else { mail::resolve_toggle(&ids, action) };
-        let ids = if from_rows { mail::action_ids(&ids) } else { ids };
+        let mut ids = if from_rows { mail::action_ids(&ids) } else { ids };
+        if folder == mail::SEARCH && action == "archive" && !expanded {
+            ids.retain(|id| !mail::already_in_single_archive(id));
+            if ids.is_empty() {
+                self.status = "The selected messages are already in Archive.".into();
+                cx.request_redraw_all();
+                return false;
+            }
+        }
         let move_scope = match targets {
             MailTargets::Members(scope) => scope,
             _ if adaptive_move => Some(mail::archive_move_scope(&ids, &mail::acting_role(folder, &ids))),
             _ => None,
         };
-        if move_scope.as_ref().is_some_and(|scope| !any_original_source_present(&ids, scope)) {
+        if move_scope.as_ref().is_some_and(|scope| !all_original_sources_present(&ids, scope)) {
             self.status = "The messages have left their original folders. Check the selection and try again.".as_warning();
             cx.request_redraw_all();
             return false;
@@ -1407,9 +1433,8 @@ impl Shell {
             Ok(a) => a,
             Err(why) => {
                 self.status = if why == super::reader_actions::OTHER_ACCOUNT_FOLDER { Status::error(why) } else {
-                    let mut retry = self.mail_retry(ids, &asked, folder, expanded, false);
-                    retry.move_scope = move_scope;
-                    says::mail_write_failed(why, retry)
+                    let retry_scope = if archive_label.is_some() { None } else { move_scope };
+                    self.preflight_retry_status(why, ids, &asked, folder, expanded, retry_scope)
                 };
                 cx.request_redraw_all();
                 return false;
@@ -1425,10 +1450,10 @@ impl Shell {
             .flat_map(|(role, g)| super::reader_actions::by_source(&g).into_iter().map(move |(_, g)| (role.clone(), g)))
             .collect();
         let permanent = permanent_confirmations(&groups, action);
-        if !confirmed && (!permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
+        if !confirmed && (archive_label.is_some() || !permanent.is_empty() || mail::ordinary_action_asks(action, ids.len())) {
             // the action as asked: the answer comes back through here and is checked again
             let targets = if expanded { MailTargets::Members(move_scope) } else { MailTargets::Messages };
-            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), folder, permanent, conversations, targets });
+            self.ask_open(super::folder_menu::Ask::Mail { ids, action: asked, generation: mail::list_generation(), folder, permanent, conversations, targets, archive_label });
             cx.request_redraw_all();
             return false;
         }
@@ -1506,30 +1531,57 @@ impl Shell {
                 match res {
                     Ok(()) => {
                         if let Some(seq) = seq { sh.undo_stack.completed(seq, &group, &plan.restore_patches, &plan.restore_destinations); }
-                        if plan.failures.is_empty() {
+                        let failures: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
+                        let failed: Vec<_> = group.iter().filter(|id| failures.contains(crate::unified::real_id(id))).cloned().collect();
+                        let unchanged = plan.unchanged_archive_rows(&group);
+                        if !failed.is_empty() || !unchanged.is_empty() {
+                            let dropped: Vec<_> = failed.iter().chain(&unchanged).cloned().collect();
+                            let changes = deltas_for_rows(&count_changes, &dropped);
+                            if let Some(seq) = seq { sh.undo_failed_group(seq, &dropped, &changes); }
+                            actions::undo_counts(&changes);
+                            mail::settle_partial(&revert, &failed);
+                            mail::restore_move_rows(&revert, &unchanged);
+                            sh.rows_put_back();
+                        } else {
                             mail::settle(&revert, true);
+                        }
+                        if failed.is_empty() {
                             sh.writes_ok();
                             sh.reload_folders();
                             sh.sync_list();
                         } else {
-                            let failures: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
-                            let failed: Vec<_> = group.iter().filter(|id| failures.contains(crate::unified::real_id(id))).cloned().collect();
-                            let changes: Vec<_> = count_changes.iter().filter(|(id, _)| failures.contains(crate::unified::real_id(id))).flat_map(|(_, changes)| changes.iter().cloned()).collect();
-                            if let Some(seq) = seq { sh.undo_failed_group(seq, &failed, &changes); }
-                            actions::undo_counts(&changes);
-                            mail::settle_partial(&revert, &failed);
-                            sh.rows_put_back();
                             sh.reload_folders();
                             sh.reload_list();
                             let reasons = plan.failures.iter().take(3).map(|(id, why)| format!("{id}: {why}")).collect::<Vec<_>>().join("\n");
-                            sh.status = says::mail_rows_failed(plan.permanent, group.len(), &reasons, sh.retry_mail_plan(failed, &plan, &retry_folder));
+                            sh.status = says::mail_rows_failed(plan.permanent, group.len() - unchanged.len(), &reasons, sh.retry_mail_plan(failed, &plan, &retry_folder));
                         }
                     }
                     Err(e) => {
-                        if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
-                        sh.write_failed(cx, &deltas, &revert, &e);
-                        // a selection split by account: which account's part failed
-                        sh.status = says::mail_write_failed(format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group)), sh.retry_mail_plan(group.clone(), &plan, &retry_folder));
+                        let retry_ids = if let Some(not_sent) = &plan.not_sent {
+                            let not_sent: HashSet<_> = not_sent.iter().map(String::as_str).collect();
+                            let refused: HashSet<_> = plan.failures.iter().map(|(id, _)| id.as_str()).collect();
+                            let unsent: Vec<_> = group.iter().filter(|id| not_sent.contains(crate::unified::real_id(id))).cloned().collect();
+                            let rejected: Vec<_> = group.iter().filter(|id| refused.contains(crate::unified::real_id(id))).cloned().collect();
+                            let unconfirmed: Vec<_> = group.iter().filter(|id| !plan.restore_destinations.contains_key(crate::unified::real_id(id))).cloned().collect();
+                            if let Some(seq) = seq {
+                                sh.undo_stack.completed(seq, &group, &plan.restore_patches, &plan.restore_destinations);
+                                sh.undo_failed_group(seq, &unconfirmed, &deltas_for_rows(&count_changes, &unconfirmed));
+                            }
+                            actions::undo_counts(&deltas_for_rows(&count_changes, &rejected));
+                            actions::undo_counts(&deltas_for_rows(&count_changes, &unsent));
+                            if mail::restore_move_rows(&revert, &unsent) { sh.rows_put_back(); }
+                            sh.writes_stale.failed();
+                            sh.folders_changed(cx);
+                            if !crate::writeq::unreachable(&e) { sh.writes_ok(); }
+                            unsent
+                        } else {
+                            if let Some(seq) = seq { sh.undo_failed_group(seq, &group, &deltas); }
+                            sh.write_failed(cx, &deltas, &revert, &e);
+                            group.clone()
+                        };
+                        let message = format!("Could not {}{}: {e}", plan.action, super::reader_actions::account_note(&group));
+                        sh.status = if retry_ids.is_empty() { Status::error(message) }
+                            else { says::mail_write_failed(message, sh.retry_mail_plan(retry_ids, &plan, &retry_folder)) };
                         sh.rx.last = format!("{} failed: {e}", plan.action);
                     }
                 }
@@ -3008,14 +3060,22 @@ impl Shell {
 pub(super) enum MailTargets {
     Messages,
     Rows,
+    CompletedArchiveRows,
     Members(Option<Vec<(String, String)>>),
 }
 
-fn any_original_source_present(ids: &[String], scope: &[(String, String)]) -> bool {
-    ids.iter().any(|id| {
+pub(super) fn all_original_sources_present(ids: &[String], scope: &[(String, String)]) -> bool {
+    let scope: std::collections::HashMap<_, _> = scope.iter().map(|(id, folder)| (id.as_str(), folder.as_str())).collect();
+    ids.iter().all(|id| {
         let Some(message) = mail::email(id).or_else(|| mail::conv_message(id)) else { return false };
-        scope.iter().any(|(original_id, folder)| crate::unified::real_id(id) == original_id && message["mailboxIds"][folder] == true)
+        scope.get(crate::unified::real_id(id)).is_some_and(|folder| message["mailboxIds"][*folder] == true)
     })
+}
+
+fn deltas_for_rows(count_changes: &[(String, Vec<(String, i64, i64)>)], ids: &[String]) -> Vec<(String, i64, i64)> {
+    let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+    count_changes.iter().filter(|(id, _)| ids.contains(id.as_str()))
+        .flat_map(|(_, changes)| changes.iter().cloned()).collect()
 }
 
 pub(super) fn permanent_confirmations(groups: &[(String, Vec<String>)], action: &str)
@@ -3435,6 +3495,54 @@ mod search_action_tests {
     }
 
     #[test]
+    fn rereview_archive_asks_when_hydration_changes_the_label() {
+        let _prefs = settings::CacheScope::new();
+        settings::set_pref("confirmArchive", json!(true));
+        mailboxes();
+        let shell = search_from_trash();
+        for (folder, label) in [("tr", "Restore"), ("ar", "Move to Inbox")] {
+            let head = json!({"id": "head", "threadId": "thread", "mailboxIds": {folder: true}, "__threadPartial": true});
+            let sibling = json!({"id": "other", "threadId": "thread", "mailboxIds": {folder: true}});
+            mail::set_rows_for_test(true, vec![head]);
+            let ids = vec!["head".into()];
+            let deferred = shell.archive_slot_command(&ids, SLOT, mail::SEARCH, true);
+            assert!(shell.archive_slot(&ids, mail::SEARCH, true).is_none());
+            assert!(mail::complete_conversations(mail::list_generation(), vec![("head".into(), vec![sibling])]));
+            assert_eq!(shell.archive_slot_command(&ids, &deferred, mail::SEARCH, true), "move:in");
+            assert_eq!(shell.completed_archive_question(&ids, mail::SEARCH, true), Some(label));
+            assert_eq!(shell.completed_archive_question(&ids, mail::SEARCH, false), None);
+        }
+    }
+
+    #[test]
+    fn rereview_disconnected_search_move_requires_reselection_without_original_sources() {
+        let mut shell = search_from_trash();
+        let client = jmap::Client::fake("https://preflight.example.test", "own", &[], |_| panic!("preflight must stay local"));
+        shell.session = Session::Live { client: Arc::new(client) };
+        let row = crate::unified::row_id("other@example.test", None, "hit");
+        let ids = vec![row];
+        let move_in = super::super::reader_actions::move_in("other@example.test", "work");
+        for action in ["delete", "archive", move_in.as_str()] {
+            let error = shell.write_plan(&ids, action).unwrap_err();
+            let refusal = shell.preflight_retry_status(error, ids.clone(), action, mail::SEARCH, true, None);
+            assert!(refusal.action().is_none());
+            assert!(refusal.text().contains("Select the messages again"));
+        }
+    }
+
+    #[test]
+    fn rereview_retry_checks_all_original_sources_before_confirmation() {
+        mailboxes();
+        let ids = vec!["still".into(), "moved".into()];
+        mail::set_rows_for_test(false, vec![
+            json!({"id": "still", "mailboxIds": {"in": true}}),
+            json!({"id": "moved", "mailboxIds": {"tr": true}}),
+        ]);
+        let scope = vec![("still".to_string(), "in".to_string()), ("moved".to_string(), "in".to_string())];
+        assert!(!all_original_sources_present(&ids, &scope));
+    }
+
+    #[test]
     fn search_review_archive_keeps_the_membership_used_by_the_search_filter() {
         let _prefs = settings::CacheScope::new();
         mailboxes();
@@ -3477,7 +3585,7 @@ mod search_action_tests {
         assert_eq!(retry.move_scope, Some(vec![("hit".to_string(), "in".to_string())]));
         mail::set_rows_for_test(false, vec![json!({"id": "hit", "mailboxIds": {"later": true}, "__viewMailbox": "later"})]);
         let scope = retry.move_scope.as_deref().unwrap();
-        assert!(!any_original_source_present(&retry.ids, scope));
+        assert!(!all_original_sources_present(&retry.ids, scope));
         let mut plan = actions::run_resolved_rows_scoped(&retry.ids, "delete", mail::SEARCH, "", &retry.ids, true, Some(scope)).plan;
         let client = jmap::Client::fake("https://search-retry.example.test", "own", &[], |request| {
             let tag = &request[0][2];
@@ -3586,6 +3694,24 @@ mod search_action_tests {
         let blocked = shell.row_blocked_buttons(0);
         assert!(blocked.contains(&mlist::RowAction::Delete));
         assert!(blocked.contains(&mlist::RowAction::Archive));
+    }
+
+    #[test]
+    fn rereview_disabled_hover_buttons_do_not_activate() {
+        let _prefs = settings::CacheScope::new();
+        let (shell, _) = search_with_restricted_sibling();
+        assert!(!shell.row_action_enabled(0, mlist::RowAction::Delete));
+        assert!(shell.row_action_enabled(0, mlist::RowAction::More));
+    }
+
+    #[test]
+    fn rereview_hover_expands_the_row_once_for_all_permissions() {
+        let _prefs = settings::CacheScope::new();
+        let (shell, _) = search_with_restricted_sibling();
+        mail::take_action_id_expansions();
+        let blocked = shell.row_blocked_buttons(0);
+        assert!(blocked.contains(&mlist::RowAction::Archive));
+        assert_eq!(mail::take_action_id_expansions(), 1);
     }
 
     #[test]

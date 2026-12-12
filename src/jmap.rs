@@ -1709,24 +1709,34 @@ impl Client {
         let mut failure = Vec::new();
         let work: Vec<_> = updates.iter().map(|(id, value)| (id, Some(value))).chain(destroys.iter().map(|id| (id, None))).collect();
         for batch in work.chunks(self.max_set()) {
-            let update: Map<String, Value> = batch.iter().filter_map(|(id, patch)| Some(((*id).clone(), (*patch)?.clone()))).collect();
-            let destroy: Vec<_> = batch.iter().filter_map(|(id, patch)| patch.is_none().then_some(*id)).collect();
-            let reply = self.call(json!([["Email/set", {"accountId": self.account, "update": update, "destroy": destroy}, "set"]]));
-            match reply {
-                Ok(reply) => {
-                    let reply = &reply[0][1];
-                    for (id, patch) in batch {
-                        let bad = if patch.is_some() { "notUpdated" } else { "notDestroyed" };
-                        let ok = if patch.is_some() { reply["updated"].get(id.as_str()).is_some() }
-                            else { reply["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|value| value == id.as_str())) };
-                        if let Some(err) = reply[bad].get(id.as_str()) { failure.push(((*id).clone(), set_error(err))); }
-                        else if !ok { failure.push(((*id).clone(), "The server did not confirm the change.".into())); }
-                    }
-                }
+            match self.email_set_batch(batch) {
+                Ok(refused) => failure.extend(refused),
                 Err(error) => failure.extend(batch.iter().map(|(id, _)| ((*id).clone(), error.clone()))),
             }
         }
         failure
+    }
+
+    /// Send one bounded batch, keeping a request failure distinct from individual refusals.
+    pub(crate) fn email_update_batch(&self, updates: &[(String, Value)]) -> R<Vec<(String, String)>> {
+        let batch: Vec<_> = updates.iter().map(|(id, patch)| (id, Some(patch))).collect();
+        self.email_set_batch(&batch)
+    }
+
+    fn email_set_batch(&self, batch: &[(&String, Option<&Value>)]) -> R<Vec<(String, String)>> {
+        let update: Map<String, Value> = batch.iter().filter_map(|(id, patch)| Some(((*id).clone(), (*patch)?.clone()))).collect();
+        let destroy: Vec<_> = batch.iter().filter_map(|(id, patch)| patch.is_none().then_some(*id)).collect();
+        let response = self.call(json!([["Email/set", {"accountId": self.account, "update": update, "destroy": destroy}, "set"]]))?;
+        let reply = &response[0][1];
+        let mut failures = Vec::new();
+        for (id, patch) in batch {
+            let bad = if patch.is_some() { "notUpdated" } else { "notDestroyed" };
+            let ok = if patch.is_some() { reply["updated"].get(id.as_str()).is_some() }
+                else { reply["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|value| value == id.as_str())) };
+            if let Some(err) = reply[bad].get(id.as_str()) { failures.push(((*id).clone(), set_error(err))); }
+            else if !ok { failures.push(((*id).clone(), "The server did not confirm the change.".into())); }
+        }
+        Ok(failures)
     }
 
     /// Move: replace all mailboxes with `target`.

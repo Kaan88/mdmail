@@ -235,7 +235,7 @@ mod row_source_tests {
     }
 
     fn plan(action: &str, shared: Option<&str>) -> mail::ApplyPlan {
-        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, confirmed_delete: vec![], read_after: false, received: vec![],
+        mail::ApplyPlan { action: action.into(), expanded: false, move_scope: vec![], failures: vec![], not_sent: None, restore_patches: Default::default(), restore_destinations: Default::default(), ids: vec!["m1".into()], shared: shared.map(String::from), permanent: false, confirmed_delete: vec![], read_after: false, received: vec![],
             archive_mode: "single".into(), removed: false, close_reader: false, open_next: None }
     }
 
@@ -350,6 +350,43 @@ mod row_source_tests {
         let Some(crate::undo::Entry::Mail(undo)) = stack.get(seq) else { panic!("missing undo") };
         let groups = undo_groups(undo, &["in".into(), "trash".into()], None);
         assert_eq!(restore_conversation(&client, &groups[0].1, false).unwrap(), 1);
+    }
+
+    #[test]
+    fn rereview_archive_receipts_count_only_messages_that_moved() {
+        let _prefs = settings::CacheScope::new();
+        settings::set_pref("archiveMode", json!("single"));
+        mail::install_mailboxes("own", "archive-count", vec![json!({"id": "ar", "role": "archive"})]);
+        mail::set_rows_for_test(false, vec![
+            json!({"id": "already", "mailboxIds": {"ar": true}}),
+            json!({"id": "multi", "mailboxIds": {"ar": true, "work": true}}),
+        ]);
+        assert!(mail::already_in_single_archive("already"));
+        assert!(!mail::already_in_single_archive("multi"));
+        let client = jmap::Client::fake("https://archive-count.example.test", "own", &[], |req| {
+            let args = &req[0][1];
+            let tag = &req[0][2];
+            Ok(vec![match req[0][0].as_str() {
+                Some("Mailbox/get") => json!(["Mailbox/get", {"list": [{"id": "ar", "role": "archive"}]}, tag]),
+                Some("Email/get") => json!(["Email/get", {"list": [
+                    {"id": "already", "mailboxIds": {"ar": true}},
+                    {"id": "moving", "mailboxIds": {"in": true}}
+                ]}, tag]),
+                Some("Email/set") => {
+                    assert_eq!(args["update"], json!({"moving": {"mailboxIds/in": null, "mailboxIds/ar": true}}));
+                    json!(["Email/set", {"updated": {"moving": null}}, tag])
+                }
+                _ => panic!("unexpected Archive request: {req}"),
+            }])
+        });
+        let mut plan = plan("archive", None);
+        plan.expanded = true;
+        plan.ids = vec!["already".into(), "moving".into()];
+        plan.move_scope = vec![("already".into(), "ar".into()), ("moving".into(), "in".into())];
+        mail::apply_remote_record(&client, &mut plan).unwrap();
+        assert!(plan.failures.is_empty());
+        assert_eq!(plan.restore_destinations, [("moving".to_string(), json!("ar"))].into_iter().collect());
+        assert_eq!(plan.unchanged_archive_rows(&plan.ids), ["already"]);
     }
 
     #[test]
@@ -775,6 +812,7 @@ impl Shell {
     }
 
     pub(super) fn row_action(&mut self, cx: &mut Cx<'_, Msg>, index: usize, action: mlist::RowAction) {
+        if !self.row_action_enabled(index, action) { return; }
         use mlist::RowAction::*;
         let Some(row) = self.mlist.rows.get(index) else { return };
         let id = row.id.clone();
@@ -800,12 +838,19 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    pub(super) fn row_action_enabled(&self, index: usize, action: mlist::RowAction) -> bool {
+        let Some(row) = self.mlist.rows.get(index) else { return false; };
+        self.row_mail_action(index, action).is_none_or(|command|
+            self.list_action_error(std::slice::from_ref(&row.id), command).is_none())
+    }
+
     pub(super) fn row_blocked_buttons(&self, index: usize) -> Vec<mlist::RowAction> {
         use mlist::RowAction::*;
         let Some(row) = self.mlist.rows.get(index).filter(|row| crate::shared_mail::is_shared(&row.id)) else { return vec![] };
-        let ids = std::slice::from_ref(&row.id);
+        let ids = mail::action_ids(std::slice::from_ref(&row.id));
+        let folder = self.mail_action_folder();
         [Delete, Archive, Read, Star, Tag, Spam].into_iter().filter(|&action|
-            self.row_mail_action(index, action).is_some_and(|command| self.list_action_error(ids, command).is_some())
+            self.row_mail_action(index, action).is_some_and(|command| self.shared_action_error(&ids, command, folder).is_some())
         ).collect()
     }
 

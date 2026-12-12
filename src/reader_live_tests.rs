@@ -242,7 +242,7 @@ fn live_shared_mailbox() {
     let plan = crate::mail::ApplyPlan {
         action: "star".into(), ids: vec![id.into()], shared: Some(bob.account.clone()), permanent: false, confirmed_delete: vec![], read_after: false,
         removed: false, archive_mode: String::new(), received: vec![], close_reader: false, open_next: None,
-        expanded: false, move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(),
+        expanded: false, move_scope: vec![], failures: vec![], not_sent: None, restore_patches: Default::default(), restore_destinations: Default::default(),
     };
     crate::mail::apply_remote(&alice, &plan).expect("star using Alice's shared permissions");
     assert_eq!(bob.email_body(id).unwrap()["keywords"]["$flagged"], true);
@@ -817,7 +817,7 @@ fn live_mailsafe_confirmed_deletion_cancel_and_conversation_undo() {
             action: "delete".into(), permanent: true, ids: hard.clone(), expanded: false, shared: None,
             confirmed_delete: hard.iter().map(|id| (id.clone(), jmap::DeleteConfirmation::new(
                 &json!({"mailboxIds": {junk: true}}), jmap::DeleteReason::FolderRole("junk".into())).unwrap())).collect(),
-            move_scope: vec![], failures: vec![], restore_patches: Default::default(), restore_destinations: Default::default(),
+            move_scope: vec![], failures: vec![], not_sent: None, restore_patches: Default::default(), restore_destinations: Default::default(),
             read_after: false, received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None,
         };
         crate::mail::apply_remote_record(&bob, &mut plan).unwrap();
@@ -1054,7 +1054,7 @@ fn live_low_review_regressions() {
         let reset = ids.iter().map(|id| (id.clone(), json!({"mailboxIds": original}))).collect();
         assert_eq!(bob.update("Email/set", &bob.account, reset).unwrap().0, ids.len());
         let mut plan = crate::mail::ApplyPlan { action: action.into(), expanded: true, ids: ids.clone(),
-            move_scope: ids.iter().map(|id| (id.clone(), inbox.clone())).collect(), failures: vec![],
+            move_scope: ids.iter().map(|id| (id.clone(), inbox.clone())).collect(), failures: vec![], not_sent: None,
             restore_patches: Default::default(), restore_destinations: Default::default(), shared: None, permanent: false, confirmed_delete: vec![], read_after: false,
             received: vec![], archive_mode: String::new(), removed: true, close_reader: false, open_next: None };
         crate::mail::apply_remote_record(&bob, &mut plan).unwrap();
