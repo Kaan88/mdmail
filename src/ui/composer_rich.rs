@@ -89,6 +89,8 @@ pub(super) struct Frame {
     rows: Vec<Row>,
     pub(super) caret: Rect,
     pub(super) line: Rect,
+    pub(super) ghost_area: Rect,
+    pub(super) ghost_size: f32,
     pub(super) candidate: Option<Rect>,
     /// Where a reply's "•••" pill goes: under the text (folded quote) or under the open quote.
     pub(super) pill_y: f32,
@@ -710,7 +712,10 @@ impl RichBody {
             mdshared_ui::scroll::draw_scrollbar(p, palette, track, thumb, hot || self.drag.is_some());
         }
         p.restore(clip);
-        Frame { rows, caret: rect, line, candidate, pill_y }
+        let width = (view.w - 8.0 - self.row_gutter(style, index)).max(1.0);
+        let ghost_area = Rect::new(active_x, view.y, width, view.h);
+        let ghost_size = self.row_size(style, index);
+        Frame { rows, caret: rect, line, ghost_area, ghost_size, candidate, pill_y }
     }
 
     fn bars(&self, view: Rect) -> Option<(Rect, Rect)> {

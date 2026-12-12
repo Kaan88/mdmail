@@ -175,6 +175,8 @@ planned, or delete it:
   - *Owner (2026-12-11):* no AI for either. The learned data is backed up by device sync like
     other settings: extend `compose-style.json` (already synced, `device_sync/local.rs`) and keep
     learned names beside `spellingDictionary` (already synced), not in a new unsynced file.
+  - **Open after PR #42 review:** concurrent edits to the same learned count are last-writer-wins
+    in device sync. Two devices can undercount a phrase, reply, or name they both observed.
 - **Hub or the installer can't close mdmail (owner, 2026-12-11).** During an update the window
   goes away but the mdmail process stays until it is killed in Task Manager; then the install
   goes on. **Cause (reproduced 2026-12-11 on main):** winit's hidden helper window (class

@@ -138,7 +138,13 @@ enum Shape {
     Tree,
     Set,
     Search,
+    Completions,
 }
+
+const LEGACY_COMPOSE: &str = "compose-style.json";
+const COMPLETIONS: &str = "compose-completions-v1";
+const CONVENTIONS: &[&str] = &["greet", "close", "signFirst", "signFull"];
+const COMPLETION_TABLES: &[&str] = &["phrases", "replies"];
 
 fn item_id(shape: &Shape, value: &Value) -> String {
     match shape {
@@ -182,6 +188,11 @@ fn split(shape: &Shape, value: &Value) -> Values {
             .flatten()
             .map(|value| (item_id(shape, value), value.clone()))
             .collect(),
+        Shape::Completions => COMPLETION_TABLES.iter().flat_map(|&kind| {
+            value[kind].as_object().into_iter().flatten().map(move |(text, count)| {
+                (crate::smart_compose::completion_key(kind, text), json!([kind, text, count]))
+            })
+        }).collect(),
     }
 }
 
@@ -227,6 +238,18 @@ fn assemble(shape: &Shape, items: &Items, current: &Value) -> Value {
                 .filter_map(|id| value(id).cloned())
                 .collect(),
         ),
+        Shape::Completions => {
+            let mut raw = json!({"phrases": {}, "replies": {}});
+            for (key, record) in items {
+                let Some(entry) = record.value.as_ref().and_then(Value::as_array) else { continue; };
+                let [kind, text, count] = entry.as_slice() else { continue; };
+                let (Some(kind), Some(text)) = (kind.as_str(), text.as_str()) else { continue; };
+                if COMPLETION_TABLES.contains(&kind) && *key == crate::smart_compose::completion_key(kind, text) {
+                    raw[kind][text] = count.clone();
+                }
+            }
+            crate::smart_compose::promoted_completions(&raw)
+        }
         Shape::Set => {
             let current = current
                 .as_array()
@@ -298,6 +321,7 @@ enum Source {
     Scoped(String, Box<LoginId>),
     Assistant(String),
     File(PathBuf),
+    Compose(PathBuf),
     Memory(String),
     Mcp(PathBuf),
 }
@@ -680,6 +704,26 @@ fn add(
     }
 }
 
+fn compose_blocks(value: &Value) -> Vec<(&'static str, Shape, Value)> {
+    vec![(LEGACY_COMPOSE, Shape::Tree, compose_projection(&Shape::Tree, value)),
+        (COMPLETIONS, Shape::Completions, compose_projection(&Shape::Completions, value))]
+}
+
+fn compose_projection(shape: &Shape, value: &Value) -> Value {
+    if *shape == Shape::Completions { return crate::smart_compose::promoted_completions(value); }
+    Value::Object(CONVENTIONS.iter().filter_map(|&k| Some((k.into(), value.get(k)?.clone()))).collect())
+}
+
+fn compact_completions(records: &mut Items) {
+    let kept = split(&Shape::Completions, &assemble(&Shape::Completions, records, &Value::Null));
+    // Limit tombstones too. Their keys carry only the digest, even after a device removes a phrase.
+    let mut removed: Vec<_> = records.iter().filter(|(key, record)| record.value.is_none()
+        && key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())).map(|(key, record)| (&record.stamp, key)).collect();
+    removed.sort_unstable_by(|a, b| b.cmp(a));
+    let removed: std::collections::HashSet<_> = removed.into_iter().take(640).map(|(_, key)| key.clone()).collect();
+    records.retain(|key, _| kept.contains_key(key) || removed.contains(key));
+}
+
 impl Snapshot {
     pub(super) fn search_order(&self, block: &str) -> Option<Vec<String>> {
         self.blocks
@@ -691,6 +735,15 @@ impl Snapshot {
     pub(super) fn compact(&self, items: &mut Blocks<Record>) {
         // Remove geometry published by versions that allowed this preference to sync.
         items.remove("preferences/replyDockShare");
+        for (name, records) in items.iter_mut() {
+            if name.starts_with("compose/compose-completions-v1/") {
+                compact_completions(records);
+            } else if name.starts_with("compose/compose-style.json/") {
+                // Strip the literal keys previously published by the experimental format.
+                records.retain(|key, _| serde_json::from_str::<Vec<String>>(key).ok().is_some_and(|path|
+                    path.first().is_some_and(|field| CONVENTIONS.contains(&field.as_str()))));
+            }
+        }
         for (name, block) in &self.blocks {
             if block.shape == Shape::Search {
                 if let Some(records) = items.get_mut(name) {
@@ -880,9 +933,14 @@ impl Snapshot {
                 Shape::Set,
                 memories[&login.key].clone(),
             );
+            if !blocked(&prefs, "compose") {
+                let path = dir.join("compose-style.json");
+                for (name, shape, value) in compose_blocks(&read_file(&path)?) {
+                    add(&mut blocks, &prefs, "compose", &format!("{name}/{id}"), Source::Compose(path.clone()), shape, value);
+                }
+            }
             for (section, name, shape) in [
                 ("search", "search-history.json", Shape::Search),
-                ("compose", "compose-style.json", Shape::Tree),
                 ("mail", "files.json", Shape::Set),
                 ("mail", crate::saved_searches::FILE, Shape::Set),
                 ("history", "chat.json", Shape::Set),
@@ -1109,10 +1167,7 @@ impl Snapshot {
             if blocked(&prefs, name.split('/').next().unwrap_or("")) {
                 continue;
             }
-            let mut next = resolved(name, block, items);
-            if matches!(&block.source, Source::File(path) if path.ends_with("compose-style.json")) && next != block.value {
-                next = crate::smart_compose::Style::from_json(&next).to_json();
-            }
+            let next = resolved(name, block, items);
             match &block.source {
                 Source::Assistant(key) => {
                     provider.push((key.clone(), block.value.clone(), next.clone()));
@@ -1129,6 +1184,26 @@ impl Snapshot {
                         settings::write_file(&path, &all).map_err(|e| e.to_string())?;
                         changed.push("deviceSync.history".into());
                     }
+                }
+                Source::Compose(path) => {
+                    let current = read_file(path)?;
+                    if compose_projection(&block.shape, &current) != block.value { continue; }
+                    let next = compose_projection(&block.shape, &next);
+                    let completions = if block.shape == Shape::Completions { next.clone() }
+                        else { compose_projection(&Shape::Completions, &current) };
+                    let conventions = if block.shape == Shape::Tree { next.clone() }
+                        else { compose_projection(&Shape::Tree, &current) };
+                    let mut combined = current.as_object().cloned().unwrap_or_default();
+                    for key in CONVENTIONS.iter().chain(COMPLETION_TABLES) { combined.remove(*key); }
+                    combined.extend(conventions.as_object().into_iter().flatten().map(|(k,v)| (k.clone(), v.clone())));
+                    combined.extend(completions.as_object().into_iter().flatten().map(|(k,v)| (k.clone(), v.clone())));
+                    if Value::Object(combined.clone()) != current && !current.is_null() || next != block.value {
+                        settings::write_file(path, &combined).map_err(|err| err.to_string())?;
+                        crate::smart_compose::invalidate_saved_style();
+                        changed.push("deviceSync.compose".into());
+                    }
+                    applied.insert(name.clone(), hashes(&block.shape, &next));
+                    continue;
                 }
                 Source::File(path) => {
                     let mut file = read_file(path)?;
@@ -1152,9 +1227,6 @@ impl Snapshot {
                     }
                     if next != block.value {
                         settings::write_text(path, &file.to_string()).map_err(|e| e.to_string())?;
-                        if path.ends_with("compose-style.json") {
-                            crate::smart_compose::invalidate_saved_style();
-                        }
                         changed.push(format!(
                             "deviceSync.{}",
                             name.split('/').next().unwrap_or("")
@@ -1371,6 +1443,49 @@ pub(super) fn revived_connections(
 pub(super) fn key_connection(slot: &str) -> Option<String> {
     let id = slot.strip_prefix("ai-")?.strip_suffix("-key")?;
     config::is_key_slot(slot).then(|| digest(id.as_bytes()))
+}
+
+#[cfg(test)]
+#[test]
+fn review_42_06_completion_keys_are_opaque_and_tables_are_bounded_before_upload() {
+    fn source() -> Value {
+        json!({"phrases": {"The notes are ready.": 3}, "replies": {"The notes are ready.": 4}})
+    }
+    let blocks = compose_blocks(&source());
+    let records: Items = blocks.iter().flat_map(|(_, shape, value)| split(shape, value))
+        .map(|(key, value)| (key, Record { stamp: Stamp(1, "test".into()), value: Some(value) })).collect();
+    assert_eq!(records.len(), 2);
+    assert!(records.keys().all(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())));
+    let name = blocks.last().unwrap().0;
+    let key = format!("compose/{name}/test");
+    let mut block = BTreeMap::new();
+    let mut all = Items::new();
+    for index in 0..650 {
+        let word = format!("The {} notes are ready.", "x".repeat(1 + index / 26));
+        let phrase = format!("{} {word}", char::from(b'a' + (index % 26) as u8));
+        let value = json!({"phrases": {(phrase): 3}});
+        let entries = compose_blocks(&value);
+        let (_, shape, value) = entries.last().unwrap();
+        for (id, value) in split(shape, value) {
+            all.insert(id, Record { stamp: Stamp(1, "test".into()), value: Some(value) });
+        }
+        block.insert(key.clone(), Block { source: Source::File(PathBuf::from("compose-style.json")), shape: shape.clone(), value: value.clone() });
+    }
+    let mut items = Blocks::from([(key.clone(), all)]);
+    let snapshot = Snapshot { blocks: block, values: Default::default() };
+    snapshot.compact(&mut items);
+    assert_eq!(items[&key].len(), 512);
+}
+
+#[cfg(test)]
+#[test]
+fn review_42_07_legacy_compose_uploads_cannot_remove_completion_records() {
+    let style = json!({"greet": {"Hi": 4}, "phrases": {"The notes are ready.": 3}});
+    let blocks = compose_blocks(&style);
+    let legacy = blocks.iter().find(|(name, _, _)| *name == "compose-style.json").unwrap();
+    assert!(legacy.2.get("phrases").is_none());
+    let separate = blocks.iter().find(|(name, _, _)| *name != "compose-style.json").unwrap();
+    assert_eq!(separate.2["phrases"]["The notes are ready."], 3);
 }
 
 fn hashes(shape: &Shape, value: &Value) -> BTreeMap<String, String> {

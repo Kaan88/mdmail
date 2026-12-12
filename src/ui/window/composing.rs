@@ -142,9 +142,17 @@ pub struct Sent {
 /// the send succeeded and can no longer be undone, never for a failed or undone one. What is to
 /// happen to the answered message then (`AfterSend`) runs now too.
 pub(super) fn learn_style(s: &Sent) {
-    if let Some(o) = &s.style { crate::smart_compose::learn(&s.style_login, o); }
-    crate::rte::spell::learn_names(&s.names, &Default::default());
+    if s.style.is_some() || !s.names.is_empty() {
+        let (login, style, names) = (s.style_login.clone(), s.style.clone(), s.names.clone());
+        std::thread::spawn(move || crate::smart_compose::learn(&login, style.as_ref(), &names));
+    }
     if let Some(after) = &s.after { after.run(); }
+}
+
+fn learning_signatures(ids: &[(String, String)]) -> Vec<(String, (String, String))> {
+    ids.iter().enumerate().filter_map(|(index, (address, _))| {
+        Some((address.clone(), compose::identity_signature(index)?))
+    }).collect()
 }
 
 /// A folder a reply and its original may be filed in (Bulwark fileWithOriginalTargets): one that
@@ -863,7 +871,11 @@ impl Shell {
                     });
                 });
             }
-            Session::Demo { .. } => self.comp.rcpt = Some(Rc::new(demo::recipients())),
+            Session::Demo { .. } => {
+                let mut sources = demo::recipients();
+                sources.cache_contact_spellings();
+                self.comp.rcpt = Some(Rc::new(sources));
+            }
             _ => {}
         }
     }
@@ -1016,6 +1028,10 @@ impl Shell {
     pub(super) fn schedule_spelling(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.view != RailItem::Mail { return; }
         let Some(composer) = self.composer.as_mut() else { return };
+        if !settings::bool_pref("spellCheck", true) {
+            if composer.spelling.disable() { cx.request_redraw_all(); }
+            return;
+        }
         let context = composer.spelling_context(self.comp.rcpt.as_ref());
         if composer.spelling.want(context) {
             use crate::ui::composer_spell::{DEBOUNCE, TIMER};
@@ -1025,8 +1041,9 @@ impl Shell {
     }
 
     pub(super) fn check_spelling(&mut self) {
+        if !settings::bool_pref("spellCheck", true) { return; }
         let Some(c) = self.composer.as_mut() else { return };
-        let names = c.spelling_names(self.comp.rcpt.as_deref());
+        let names = c.spelling.cached_names().unwrap_or_else(|| Arc::new(c.spelling_names(self.comp.rcpt.as_deref())));
         let (gen, old, wanted) = (c.gen, c.spelling.checked.clone(), c.spelling.snapshot(c.body.text(), names));
         crate::ui::composer_spell::submit(move || {
             let checked = crate::ui::composer_spell::check(&old, wanted);
@@ -1294,7 +1311,7 @@ impl Shell {
             (Some(CPart::Body), name) if k.ghost.is_some() => {
                 use crate::smart_compose::{key_act, Key, KeyAct};
                 let key = match name { KeyName::Tab => Key::Tab, KeyName::Right => Key::Right, KeyName::Escape => Key::Escape, _ => Key::Other };
-                match key_act(k.ghost_shown().is_some(), key, kp.mods.shift) {
+                match key_act(k.visible_ghost(), key, kp.mods.shift) {
                     KeyAct::Take => k.ghost_take(),
                     KeyAct::Drop => { k.ghost = None; true }
                     KeyAct::Pass => false,
@@ -1352,7 +1369,7 @@ impl Shell {
         }
         let Some(c) = self.composer.as_ref().filter(|c| !c.body_composing() && c.busy.is_none()) else { return false; };
         let Some(editor) = c.format_editor() else { return false; };
-        let Some(command) = Format::enabled_shortcut(key, editor, c.ghost_shown().is_none()) else { return false; };
+        let Some(command) = Format::enabled_shortcut(key, editor, !c.visible_ghost()) else { return false; };
         if !key.repeat { self.composer_act(cx, CPart::Format(command)); }
         true
     }
@@ -2064,7 +2081,7 @@ impl Shell {
         if !smart && !spelling { return; }
         let ids: Vec<(String, String)> = compose::from_list().iter().map(|e| { let (n, a) = crate::recipients::split_mailbox(e); (a, n) }).collect();
         if ids.is_empty() { return; }
-        let signatures = ids.iter().enumerate().map(|(i, (_, name))| (name.clone(), compose::signature_text(i))).collect();
+        let signatures = learning_signatures(&ids);
         let scope = mail::folder_scope();
         let sent = mail::role_id("sent");
         crate::smart_compose::scan_caches(&self.rec_account(), ids, crate::own_addresses(), signatures,
@@ -2202,11 +2219,24 @@ impl Shell {
                 k.busy = Some("Sending\u{2026}");
                 k.note.clear();
                 k.ghost = None;
-                let smart = at.is_none() && settings::bool_pref(crate::smart_compose::PREF, true);
+                let smart = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref(crate::smart_compose::PREF, true);
                 let spelling = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref("spellCheck", true);
-                let written = (smart || spelling).then(|| crate::smart_compose::without_signature(&k.own_text(), &compose::signature_text(k.from_index))).unwrap_or_default();
+                let doc = crate::rte::doc();
+                let written = (smart || spelling).then(|| {
+                    let text = crate::smart_compose::written_doc(&doc);
+                    if doc.blocks.iter().any(|block| block.signature) { return text; }
+                    let (_, address) = crate::recipients::split_mailbox(&o.from);
+                    let ids: Vec<_> = compose::from_list().iter().map(|entry| {
+                        let (name, email) = crate::recipients::split_mailbox(entry);
+                        (email, name)
+                    }).collect();
+                    crate::smart_compose::without_identity_signature(&text, &address, &learning_signatures(&ids))
+                }).unwrap_or_default();
                 let style = smart.then(|| crate::smart_compose::observe(&written, &k.sender_name())).filter(|o| *o != Default::default());
-                let names = spelling.then(|| crate::rte::spell::observe_names(&written)).unwrap_or_default();
+                let names = spelling.then(|| {
+                    let known = k.recipient_spellings(self.comp.rcpt.as_deref());
+                    crate::rte::spell::observe_names_with_known(&written, &known)
+                }).unwrap_or_default();
                 let snap = Sent {
                     style_login: recovery_account.clone(),
                     submission: String::new(),
@@ -2216,7 +2246,7 @@ impl Shell {
                     of: k.of.clone(),
                     fields: Fld::ALL.map(|f| k.text(f)),
                     // the whole message: a folded quote is not in the text area
-                    doc: crate::rte::doc(),
+                    doc,
                     from_index: k.from_index,
                     priority: k.priority,
                     classification: k.classification,

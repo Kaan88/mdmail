@@ -231,6 +231,7 @@ pub fn fetch_sources(c: &Client) -> Sources {
     })().unwrap_or_default();
     let mut sources = sources_from_cards(&cards);
     sources.recent = recent_from_sent(&sent);
+    sources.cache_contact_spellings();
     sources
 }
 

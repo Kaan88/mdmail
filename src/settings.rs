@@ -1317,7 +1317,7 @@ impl Settings {
             // desktop: local spell checking (Windows spell checker) where Bulwark's proofreading add-on was
             if key == "proofreading" {
                 out.push(toggle("spellCheck", "Underline misspelled words",
-                    &format!("Checks spelling on this computer with {}, in your writing language. Right-click a word for suggestions. Nothing is sent anywhere.", crate::platform::spell_engine_name()),
+                    &format!("Checks spelling on this computer with {}, in your writing language. Right-click a word for suggestions. Your dictionary and learned names are backed up when device sync is enabled.", crate::platform::spell_engine_name()),
                     self.bool("spellCheck", true)));
                 continue;
             }
@@ -1896,6 +1896,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn review_42_05_spelling_setting_discloses_device_sync() {
+        let rows = Settings::load().schema_rows("composing");
+        let row = rows.iter().find(|row| row.key == "spellCheck").unwrap();
+        assert!(row.desc.contains("device sync"), "{}", row.desc);
+    }
 
     #[test]
     fn the_settings_sync_row_is_live() {

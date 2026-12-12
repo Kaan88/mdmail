@@ -371,10 +371,22 @@ pub struct Sources {
     pub contacts: Vec<(String, String)>,
     /// Address book names that can be spell checked even without an email address.
     pub contacts_without_email: Vec<String>,
+    /// Normalised once when the address book is loaded.
+    pub(crate) contact_spellings: std::sync::Arc<crate::rte::spell::Names>,
     /// (id, name, members) per contact group (members with an address).
     pub groups: Vec<(String, String, Vec<Recipient>)>,
     /// (name, email) people written to, most recent first.
     pub recent: Vec<(String, String)>,
+}
+
+impl Sources {
+    pub(crate) fn cache_contact_spellings(&mut self) {
+        let mut names = crate::rte::spell::Names::new();
+        for display in self.contacts.iter().map(|(name, _)| name).chain(&self.contacts_without_email) {
+            crate::rte::spell::add_display_name(&mut names, display);
+        }
+        self.contact_spellings = std::sync::Arc::new(names);
+    }
 }
 
 /// Bulwark getAutocomplete: groups and contacts, then recent recipients not already

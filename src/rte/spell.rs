@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Language tag for the `writingLanguage` setting ("auto" = the Windows user locale).
 pub fn language_tag(pref: &str, user_locale: &str) -> String {
@@ -176,11 +177,19 @@ fn name_key(word: &str) -> String {
     crate::smart_compose::fold(&normal).replace('’', "'")
 }
 
+fn valid_name(key: &str) -> bool {
+    key.len() <= NAME_BYTES && key.chars().filter(|c| c.is_alphabetic()).take(2).count() == 2
+        && key.split(['\'', '-']).all(|part| part.starts_with(char::is_alphabetic) && part.chars().all(name_char))
+        && name_key(key) == key
+}
+
 pub(crate) fn add_display_name(names: &mut Names, display: &str) {
     if display.contains('@') { return; }
     for word in name_words(display) {
-        names.insert(name_key(word));
-        names.extend(word.split(['\'', '’', '-']).filter(|part| part.chars().count() >= 2).map(name_key));
+        let key = name_key(word);
+        if !valid_name(&key) { continue; }
+        names.extend(key.split(['\'', '-']).filter(|part| valid_name(part)).map(str::to_string));
+        names.insert(key);
     }
 }
 
@@ -229,19 +238,32 @@ pub(crate) fn add_quoted_senders(names: &mut Names, text: &str) {
 
 /// Count a capitalised word at most once in a sent message, before its quote or signature.
 pub(crate) fn observe_names(text: &str) -> Names {
+    observe_names_with_known(text, &Names::new())
+}
+
+pub(crate) fn observe_names_with_known(text: &str, known: &Names) -> Names {
     let mut names = Names::new();
-    for word in crate::smart_compose::own_part(crate::smart_compose::learning_sample(text)).into_iter()
-        .flat_map(str::split_whitespace)
-        .filter(|word| !skip_word(word))
-        .flat_map(name_words)
-        .filter(|word| word.starts_with(char::is_uppercase)) {
-        add_display_name(&mut names, word);
+    for line in crate::smart_compose::own_part(crate::smart_compose::learning_sample(text)) {
+        for sentence in line.unicode_sentences() {
+            let mut has_word_before = false;
+            for token in sentence.split_whitespace() {
+                for word in name_words(token) {
+                    if !skip_word(token) && word.starts_with(char::is_uppercase)
+                        && (has_word_before || known.contains(&name_key(word))) {
+                        add_display_name(&mut names, word);
+                    }
+                    has_word_before = true;
+                }
+                // A one-letter pronoun such as "I" can still precede a name.
+                has_word_before |= token.chars().any(char::is_alphabetic);
+            }
+        }
     }
     names
 }
 
 pub(crate) fn count_names(counts: &mut NameCounts, words: &Names) {
-    for word in words {
+    for word in words.iter().filter(|word| valid_name(word)) {
         let count = counts.entry(word.clone()).or_default();
         *count = count.saturating_add(1);
     }
@@ -250,7 +272,7 @@ pub(crate) fn count_names(counts: &mut NameCounts, words: &Names) {
 
 fn name_count(key: &str, value: &serde_json::Value) -> Option<u32> {
     let count = u32::try_from(value.as_u64()?).ok()?;
-    (count > 0 && name_words(key).next() == Some(key) && name_key(key) == key).then_some(count)
+    (count > 0 && valid_name(key)).then_some(count)
 }
 
 pub(crate) fn bounded_names(value: &serde_json::Value) -> NameCounts {
@@ -269,7 +291,7 @@ pub(crate) fn learn_names(words: &Names, cached: &NameCounts) {
     if words.is_empty() && cached.is_empty() { return; }
     let changed = crate::settings::with_live(|prefs| {
         let mut counts = prefs.prefs.get(LEARNED_NAMES).map(bounded_names).unwrap_or_default();
-        for (key, count) in cached {
+        for (key, count) in cached.iter().filter(|(key, _)| valid_name(key)) {
             let saved = counts.entry(key.clone()).or_default();
             *saved = (*saved).max(*count);
         }
@@ -342,7 +364,11 @@ fn filter_hits(text: &str, hits: Vec<(usize, usize)>, names: &Names, learned: Op
         let name = name_key(word);
         let known = |name: &str| names.contains(name) || learned.and_then(|v| v.get(name))
             .and_then(serde_json::Value::as_u64).is_some_and(|count| count >= NAME_MIN_USES);
-        !known(&name) && !name.split_once('\'').is_some_and(|(base, _)| known(base))
+        !known(&name) && !name.rsplit_once('\'').is_some_and(|(base, suffix)| {
+            let recognized = matches!(suffix, "s" | "a" | "e" | "ya" | "ye" | "i" | "u" | "ü" | "yi" | "yu" | "yü"
+                | "da" | "de" | "ta" | "te" | "dan" | "den" | "tan" | "ten" | "in" | "un" | "ün" | "nin" | "nun" | "nün");
+            (recognized || (suffix.is_empty() && base.ends_with('s'))) && known(base)
+        })
             && !ignored.contains(&(lang.to_string(), lower.clone()))
             && added.and_then(|v| v.get(&lower)).is_none()
     }).collect()
@@ -370,6 +396,30 @@ pub fn ignore(word: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_42_10_sentence_initial_typos_are_not_name_evidence() {
+        let names = observe_names("Recieve the parcel. Recieve it again. Please ask İrem about the parcel.\nJöhn helped.");
+        assert!(names.contains("irem"));
+        assert!(!names.contains("recieve") && !names.contains("jöhn"));
+    }
+
+    #[test]
+    fn review_42_low_possessive_splits_only_a_known_suffix_from_the_right() {
+        let names = ["o'neill".into(), "neill".into()].into_iter().collect();
+        let kept = |text: &str| filter_hits(text, vec![(0, text.len())], &names, None, None, &HashSet::new(), "en-US");
+        assert!(kept("O’Neill’s").is_empty());
+        assert_eq!(kept("Neill'xyz"), [(0, "Neill'xyz".len())]);
+    }
+
+    #[test]
+    fn review_42_low_invalid_normalised_components_are_not_saved() {
+        let bad = "anna--maria".to_string();
+        let mut counts = NameCounts::new();
+        count_names(&mut counts, &[bad.clone()].into_iter().collect());
+        assert!(counts.is_empty());
+        assert!(!valid_learned_names(&serde_json::json!({bad: 3})));
+    }
 
     #[test]
     fn names_filter_checker_hits_alongside_the_dictionary_and_ignore_list() {
