@@ -587,7 +587,7 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
         assert_eq!(section_of(&rd, key), "Downloads", "{key}");
     }
     assert!(!rd.rows.iter().any(|row| row.key == "spam.showClean"));
-    assert_eq!(settings::page_def("spam").map(|p| p.id), Some(page::READING));
+    assert_eq!(settings::page_def("spam").map(|p| p.id), Some(page::MESSAGE_LIST));
     let mut files = crate::ui::settings_page::Page::new(false, acc());
     assert!(files.open_id(page::FILES));
     assert!(!files.rows.is_empty());
@@ -621,7 +621,7 @@ fn the_old_page_ids_open_their_new_page_and_search_finds_rows_there() {
     // lane 2 (settings-plan.md §6.2): `privacy` and `backup` changed meaning; the old `sync` and
     // `admin` still open their page, and a keyed `privacy/<key>` link routes by the key
     for (old, new) in [("message_list", "message_list"), ("vacation", "vacation"), ("filters", "filters"), ("rules", "filters"), ("organize", "folders"),
-        ("recover", "recovery"), ("recovery", "recovery"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "desktop"), ("spam", "reading"),
+        ("recover", "recovery"), ("recovery", "recovery"), ("calendars", "calendar"), ("addressbooks", "contacts"), ("desktop", "desktop"), ("spam", "message_list"),
         ("security", "security"), ("admin", "security"), ("privacy", "privacy"), ("sync", "backup"), ("backup", "backup"),
         ("about", "about"), ("troubleshooting", "troubleshooting")] {
         assert_eq!(settings::page_def(old).map(|d| d.id), Some(new), "{old}");
