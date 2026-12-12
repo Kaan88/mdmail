@@ -314,17 +314,22 @@ pub fn is_submission(received: &str) -> bool {
     })
 }
 
-/// Whether the first `by <host>` of a Received header is our server.
-fn received_by(received: &str, server_host: &str) -> bool {
+/// The first `by <host>` outside comments in a Received header.
+pub(crate) fn receiving_host(received: &str) -> Option<String> {
     // comments hold sender-chosen text (the "from" part's rDNS note); the by-clause is ours
     let mut text = String::new();
     let mut depth = 0usize;
     for c in received.chars().take(MAX_HEADER) {
         match c { '(' => depth += 1, ')' if depth > 0 => depth -= 1, _ if depth == 0 => text.push(c), _ => {} }
     }
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    toks.windows(2).find(|w| w[0].eq_ignore_ascii_case("by"))
-        .is_some_and(|w| same_server(w[1].trim_end_matches(';'), server_host))
+    let mut tokens = text.split_whitespace();
+    tokens.find(|word| word.eq_ignore_ascii_case("by"))?;
+    tokens.next().map(|host| host.trim_end_matches(';').to_string())
+}
+
+/// Whether the first `by <host>` of a Received header is our server.
+fn received_by(received: &str, server_host: &str) -> bool {
+    receiving_host(received).is_some_and(|host| same_server(&host, server_host))
 }
 
 /// Whether a host name (an authserv-id or a Received `by`) is the account's server: the JMAP
@@ -480,7 +485,7 @@ fn spoofed(res: &[AuthResult]) -> bool {
 /// Bulwark's result words (`email_viewer.authentication.result.*`).
 pub fn result_word(r: &str) -> String {
     match r.to_ascii_lowercase().as_str() {
-        "pass" => "Pass".into(), "fail" => "Fail".into(), "softfail" => "Soft fail".into(), "neutral" => "Neutral".into(),
+        "pass" => "Pass".into(), "fail" => "Fail".into(), "softfail" => "Soft fail".into(), "neutral" => "Neutral".into(), "mismatch" => "Mismatch".into(),
         "permerror" => "Permanent error".into(), "temperror" => "Temporary error".into(), "none" => "None".into(), _ => r.to_string(),
     }
 }
@@ -524,8 +529,6 @@ pub fn detail_rows(t: &Trust) -> Vec<(String, String)> {
             _ => continue,
         };
         let word = result_word(&r.result);
-        let domain = if r.method == "spf" { extra.and_then(domain_of) } else { None };
-        let extra = domain.as_deref().or(extra);
         let mut value = match extra { Some(e) => format!("{word} · {e}"), None => word };
         if r.method == "dmarc" {
             if let Some(policy) = r.prop("policy.dmarc").or_else(|| r.prop("policy.p")) {
@@ -584,7 +587,7 @@ mod check_tests {
         assert_eq!(rows, vec![
             ("Reverse DNS".into(), "Pass \u{00B7} 192.0.2.1".into()),
             ("SPF (HELO)".into(), "Pass \u{00B7} mx.x.net".into()),
-            ("SPF".into(), "Soft fail \u{00B7} x.net".into()),
+            ("SPF".into(), "Soft fail \u{00B7} a@x.net".into()),
             ("DKIM".into(), "Pass \u{00B7} x.net".into()),
             ("DMARC".into(), "Fail · bank.com · policy reject".into()),
         ]);

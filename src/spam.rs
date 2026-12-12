@@ -9,12 +9,15 @@ pub struct Spam {
     pub level: usize,
     /// The spam header the verdict came from ("X-Spam-Status", "X-Spamd-Result", …).
     pub header: &'static str,
+    report: String,
 }
 
 impl Spam {
     pub fn label(&self) -> &'static str {
         match self.verdict { "spam" => "Spam", "suspicious" => "Suspicious", _ => "Clean" }
     }
+
+    pub fn server_header(&self) -> String { format!("{}: {}", self.header, self.report) }
 }
 
 pub struct AiReview {
@@ -187,7 +190,15 @@ pub fn analyze(h: &[Value]) -> Option<Spam> {
     let level = get(h, "X-Spam-Level")
         .map(|l| l.matches('*').count().min(15))
         .or(score.map(|s| s.max(0.0).floor().min(15.0) as usize)).unwrap_or(0);
-    Some(Spam { verdict, score, threshold: required, level, header })
+    let raw = get(h, header).unwrap_or_default();
+    let report = if header == "X-Spam-Status" {
+        // Keep the server's stated verdict, even when the score puts it near the threshold.
+        let word = raw.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+        if word.eq_ignore_ascii_case("yes") { "Yes" }
+        else if word.eq_ignore_ascii_case("no") { "No" }
+        else { word }
+    } else { raw };
+    Some(Spam { verdict, score, threshold: required, level, header, report: report.into() })
 }
 
 #[cfg(test)]

@@ -336,7 +336,7 @@ fn undo_error(e: &str) -> String {
 /// Contacts search, the Settings search or the task box.
 pub(super) fn mail_undo_here(view: RailItem, focused: Option<Fid>, renaming: bool) -> bool {
     view == RailItem::Mail && !renaming
-        && matches!(focused, None | Some(Fid::List | Fid::ListHead(_) | Fid::Reader | Fid::Tree | Fid::GList | Fid::GReader | Fid::GSide))
+        && matches!(focused, None | Some(Fid::List | Fid::ListHead(_) | Fid::Reader | Fid::ReaderDetails | Fid::Tree | Fid::GList | Fid::GReader | Fid::GSide))
 }
 
 #[cfg(test)]

@@ -145,6 +145,7 @@ pub enum Fid {
     ListHead(HeadPart),
     RowActions,
     ReaderTool(Tool),
+    ReaderDetails,
     /// The icon-only buttons of the Calendar, Contacts or Files page: one stop, the arrows move
     /// between them (`window/tips.rs`, `page_tools_key`).
     PageTools,
@@ -3293,7 +3294,10 @@ impl Shell {
                 Some(Fid::ReaderTool(t)) if matches!(name, KeyName::Enter | KeyName::Space) => {
                     if !k.repeat { self.tool(cx, t); }
                 }
-                Some(Fid::Reader | Fid::ReaderTool(_) | Fid::AssistantDrawer) => self.reader_key(cx, &name, k.mods),
+                Some(Fid::ReaderDetails) if plain && matches!(name, KeyName::Enter | KeyName::Space) => {
+                    if !k.repeat && self.reader.part_rect(rp::Part::Details).is_some() { self.reader_part(cx, rp::Part::Details); }
+                }
+                Some(Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails | Fid::AssistantDrawer) => self.reader_key(cx, &name, k.mods),
                 Some(Fid::Sign(p)) => self.sign_key(cx, p, &name),
                 Some(Fid::Tree) if !self.folded() => self.tree_key(cx, &name, k.mods),
                 Some(Fid::Tree) => self.strip_key(cx, &name),
@@ -3486,6 +3490,9 @@ impl Shell {
     /// arrows and pages scroll, Backspace goes back when the message took the list's place.
     fn reader_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName, mods: Mods) {
         if !self.reader_shown() { return; }
+        // Enter and Space activate the details link in `key`. Reader shortcuts move off the
+        // link so a conversation's keyboard target survives the next draw.
+        if self.focus.is_focused(Fid::ReaderDetails) { self.move_layout_focus(Fid::Reader); }
         if mods.ctrl && matches!(name, KeyName::Char('c' | 'C' | 'a' | 'A')) {
             if let Some(mdshared_ui::seltext::Action::Copy(t)) = self.reader.selection_text().key(name, mods) { mail::copy_to_clipboard(&t); }
             if matches!(name, KeyName::Char('a' | 'A')) { cx.request_redraw_all(); }
@@ -4281,9 +4288,11 @@ impl Shell {
         let reader_tools: Vec<_> = [Tool::Back, Tool::More].into_iter().filter(|&t| reader
             && match t { Tool::Back => self.reading, _ => self.reader.is_ready() }
             && self.reader.tool_in_view(t, self.reader_tool_pane(frame)).is_some()).collect();
+        let reader_details = reader && self.reader.part_rect(rp::Part::Details).is_some();
         if let Some(Fid::ReaderTool(t)) = self.focus.focused() {
             if reader && !reader_tools.contains(&t) { self.move_layout_focus(Fid::Reader); }
         }
+        if reader && !reader_details && self.focus.is_focused(Fid::ReaderDetails) { self.move_layout_focus(Fid::Reader); }
         let f = &mut self.focus;
         f.begin_frame();
         if has_search { f.add_in_group(Fid::GTitle, Fid::Search); }
@@ -4311,6 +4320,7 @@ impl Shell {
         if reader {
             for t in reader_tools { f.add_in_group(Fid::GReader, Fid::ReaderTool(t)); }
             if assistant_drawer { f.add_in_group(Fid::GReader, Fid::AssistantDrawer); }
+            if reader_details { f.add_in_group(Fid::GReader, Fid::ReaderDetails); }
             f.add_in_group(Fid::GReader, Fid::Reader);
         }
         if assistant {
@@ -4367,6 +4377,7 @@ impl Shell {
             Fid::Reader => Some(f.reader.inset(4.0)),
             Fid::AssistantDrawer => self.reader_drawer_bar(&f).map(rp::assistant_drawer_rect),
             Fid::ReaderTool(t) => self.reader.tool_in_view(t, self.reader_tool_pane(&f)),
+            Fid::ReaderDetails => self.reader.part_rect(rp::Part::Details),
             Fid::ListHead(p) => self.head_rect(p),
             Fid::EmptyAction => self.empty_btn,
             Fid::PageTools => self.page_tool().map(|t| t.2),
@@ -4886,7 +4897,7 @@ fn full_reader_back(view: RailItem, reading: bool, composing: bool) -> bool {
 /// selection in the reader (`open`), the keyboard on the list or the reader, not a held key.
 /// Popups, check mode, the status line and the search take Escape before this.
 fn split_escape_deselects(focused: Option<Fid>, split: bool, open: bool, repeat: bool) -> bool {
-    split && open && !repeat && matches!(focused, Some(Fid::List | Fid::Reader | Fid::ReaderTool(_)))
+    split && open && !repeat && matches!(focused, Some(Fid::List | Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails))
 }
 
 /// Back to the list: Alt+Left, on a Mac Command+[ (Option+Left moves by word there), from the
@@ -4899,7 +4910,7 @@ fn reader_back_chord(key: &KeyPress) -> bool {
 
 fn responsive_focus(before: Option<Fid>, reader: bool, back: bool, folded: bool) -> Option<Fid> {
     match before {
-        Some(Fid::Reader | Fid::ReaderTool(_) | Fid::AssistantDrawer) if !reader => Some(Fid::List),
+        Some(Fid::Reader | Fid::ReaderTool(_) | Fid::ReaderDetails | Fid::AssistantDrawer) if !reader => Some(Fid::List),
         Some(Fid::ReaderTool(Tool::Back)) if !back => Some(Fid::Reader),
         Some(Fid::Head) if folded => Some(Fid::Tree),
         _ => before,
@@ -5545,7 +5556,9 @@ impl App for Shell {
                             if i != RailItem::Assistant { self.focus.focus(Fid::Rail(i)); }
                         }
                         // a card, a divider or another part of the reader: the keys (n / p, Enter) are the reader's next
-                        if let Target::Part(_) = t { self.focus.focus(Fid::Reader); }
+                        if let Target::Part(part) = t {
+                            self.focus.focus(if part == rp::Part::Details { Fid::ReaderDetails } else { Fid::Reader });
+                        }
                         // a pointer press takes the keyboard's ring away from the conversation's cards
                         self.reader.kb_focus = false;
                         self.pressed = Some(t);
