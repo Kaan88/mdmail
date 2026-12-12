@@ -258,7 +258,7 @@ fn details_of(m: &Value) -> Details {
     }).collect::<Vec<_>>().join("\n")).unwrap_or_default();
     if !from.is_empty() { routing.push(("From".into(), from)); }
     for (k, v) in [("To", addr_list(m, "to")), ("Cc", addr_list(m, "cc")), ("Bcc", addr_list(m, "bcc"))] {
-        if !v.is_empty() { routing.push(row(k, v)); }
+        if !v.is_empty() { routing.push((k.into(), detail_line(&v))); }
     }
     if let Some(v) = stamp(m, "sentAt") { routing.push(row("Sent", v)); }
     if let Some(v) = stamp(m, "receivedAt") { routing.push(row("Received", v)); }
@@ -922,6 +922,7 @@ impl Reader {
     /// The load for open `seq` of `id` landed. False: it is not the current open (dropped).
     pub fn landed(&mut self, seq: u64, id: &str, res: Result<&Value, String>, me: &[String], hide_inline: bool) -> bool {
         if !self.guard.accepts(seq, id) { return false; }
+        self.clear_detail_selection();
         match res {
             Ok(m) => {
                 self.head = Some(head_of(m, me));
@@ -1000,8 +1001,14 @@ impl Reader {
 
     pub fn toggle_recipients(&mut self) {
         let Some(id) = self.guard.current().map(str::to_string) else { return };
-        if self.recips_open.remove(&id) { self.detail_selected = None; }
+        if self.recips_open.remove(&id) { self.clear_detail_selection(); }
         else { self.recips_open.insert(id); }
+    }
+
+    fn clear_detail_selection(&mut self) {
+        if self.detail_selected.is_some() { self.release(); }
+        self.detail_selected = None;
+        self.geo.detail_values.clear();
     }
 
     /// The toolbar button at a point.
@@ -1105,6 +1112,7 @@ impl Reader {
                     self.detail_text.set_text(&value.text);
                     self.detail_text.set_wrap(Wrap::Anywhere);
                 }
+                self.detail_text.set_lines(&value.lines);
                 self.detail_text.press(&value.lines, x - value.rect.x, y - value.rect.y, mods, clicks.min(3) as u8);
                 self.detail_selected = Some(value.key);
                 self.sel_card = None;
@@ -2031,7 +2039,7 @@ fn draw_pane(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, rd: &mut 
     let main_card = Rect::new(pad, card_top, w - 2.0 * pad, card_h);
     // the open message's card, collapsed: a row like the others
     if conv && main_frac <= 0.0 {
-        rd.detail_selected = None;
+        rd.clear_detail_selection();
         draw_row(p, cols, m, rd, main_i, main_card, &geo_c, to_screen);
     } else {
         // part way open or closed: its content is cut at the card's edge
@@ -2285,10 +2293,15 @@ fn expanded_recipients(head: &Head) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+const HEADER_ACTION_H: f32 = 32.0;
+
+fn expanded_recipients_top(pitch: f32, date_below: bool) -> f32 {
+    if date_below { 2.0 * pitch } else { pitch.max(HEADER_ACTION_H) }
+}
+
 fn open_header_height(p: &mut Painter, m: &Metrics, head: &Head, to_w: f32, date_below: bool) -> f32 {
     let pitch = 18.0 * m.text_scale.max(1.0);
-    let mut h = 2.0 * pitch;
-    if date_below { h += pitch; }
+    let mut h = expanded_recipients_top(pitch, date_below) + pitch;
     for line in expanded_recipients(head) {
         h += p.paragraph_height_wrapped(Face::Ui, m.text_small, to_w, &line, Wrap::Anywhere);
     }
@@ -2367,7 +2380,15 @@ fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, d
             DetailItem::Value { key, text, face, rect, tone } => {
                 let r = at(rect);
                 let screen = to_screen(r);
-                if !on_screen(screen, g.view) { continue; }
+                let visible = on_screen(screen, g.view);
+                let active = rd.detail_selected == Some(key) && rd.detail_text.text() == text;
+                if !visible && !active { continue; }
+                let mut model = SelectableText::new();
+                model.set_text(&text);
+                model.set_wrap(Wrap::Anywhere);
+                let lines = seltext::lines(p, &pal, r.w, face, m.text_small, &model);
+                if active { rd.detail_text.set_lines(&lines); }
+                if !visible { continue; }
                 let mut text_pal = pal;
                 if let Some(severity) = tone {
                     let colors = infobar::severity_colors_in(severity, &pal, g.senders.high_contrast);
@@ -2377,16 +2398,11 @@ fn draw_details(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Reader, d
                     p.icon(icon, 12.0, chip.x + 12.0, r.y + m.text_small / 2.0 + 1.0, colors.ink);
                     text_pal.text = colors.ink;
                 }
-                let mut model = SelectableText::new();
-                let active = rd.detail_selected == Some(key) && rd.detail_text.text() == text;
                 if active {
                     super::selection::draw_reader_text(p, &text_pal, r, face, m.text_small, &rd.detail_text, g.focused, g.senders.high_contrast);
                 } else {
                     p.paragraph_wrapped(face, m.text_small, r.x, r.y, r.w, &text, text_pal.text, Wrap::Anywhere);
                 }
-                model.set_text(&text);
-                model.set_wrap(Wrap::Anywhere);
-                let lines = seltext::lines(p, &text_pal, r.w, face, m.text_small, &model);
                 rd.geo.detail_values.push(DetailValue { key, rect: screen, text, lines });
             }
         }
@@ -2458,9 +2474,9 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
     p.text(Face::Ui, m.text_small, date_right - date_w, if date_below { meta_y } else { y }, &head.date, pal.muted, date_w);
     let inner_pad = if rd.conv.is_some() || card.is_some() { 15.0 } else { 0.0 };
     let full_w = (g.w - tx - g.pad - inner_pad).max(1.0);
-    let to_w = if date_below && !open { (date_right - date_w - 8.0 - tx).max(1.0) } else { full_w };
     if open {
-        let mut yy = meta_y - pitch / 2.0 + if date_below { pitch } else { 0.0 };
+        let to_w = full_w;
+        let mut yy = top + expanded_recipients_top(pitch, date_below);
         for line in expanded_recipients(head) {
             let h = p.paragraph_wrapped(Face::Ui, m.text_small, tx, yy, to_w, &line, pal.muted, Wrap::Anywhere);
             yy += h;
@@ -2473,6 +2489,9 @@ fn draw_sender_header(p: &mut Painter, cols: &Colours, m: &Metrics, rd: &mut Rea
         rd.geo.parts.push((Part::Details, to_screen(Rect::new(tx, yy, lw, pitch))));
         draw_details(p, cols, m, rd, &head.details, Rect::new(tx, yy + pitch, to_w, 0.0), g, &to_screen);
     } else {
+        let to_w = if date_below { (date_right - date_w - 8.0 - tx).clamp(1.0, full_w) }
+            else if pitch < HEADER_ACTION_H { (date_right - tx).clamp(1.0, full_w) }
+            else { full_w };
         let chip = spam_chip(head).and_then(|label| {
             let width = super::senders::clean_width(p, label);
             (to_w >= width + 8.0).then_some((label, width))
@@ -2918,6 +2937,10 @@ mod tests {
 
     /// The parts the header pushes for a head, as the window's hit test sees them.
     fn header_parts(head: &Head, card: Option<u16>, open: bool, date_right: f32, ready: bool) -> Vec<Part> {
+        header_geometry(head, card, open, date_right, ready).into_iter().map(|(part, _)| part).collect()
+    }
+
+    fn header_geometry(head: &Head, card: Option<u16>, open: bool, date_right: f32, ready: bool) -> Vec<(Part, Rect)> {
         use super::*;
         let mut bmp = mdshared_text::Bitmap::new(600, 400);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
@@ -2934,7 +2957,16 @@ mod tests {
         if open { rd.toggle_recipients(); }
         let line = FromLine { av: Rect::new(20.0, 20.0, 32.0, 32.0), tx: 70.0, date_right, card, visible: true };
         draw_sender_header(&mut p, &cols, &m, &mut rd, head, &g, line, |r| r);
-        rd.geo.parts.iter().map(|(p, _)| *p).collect()
+        rd.geo.parts
+    }
+
+    #[test]
+    fn a_long_second_header_line_stops_before_the_action_buttons() {
+        let head = Head { to: "recipient@example.test, ".repeat(15), ..head_with("ann@example.test") };
+        let date_right = 505.0;
+        let parts = header_geometry(&head, None, false, date_right, true);
+        let line = parts.iter().find(|(part, _)| *part == Part::ToMe).unwrap().1;
+        assert!(line.right() <= date_right + 12.0, "the To line overlaps the first action at x={}", date_right + 12.0);
     }
 
     fn head_with(email: &str) -> Head {
@@ -2971,7 +3003,8 @@ mod tests {
         let head = head_with("ann@example.test");
         let beside = open_header_height(&mut p, &m, &head, 400.0, false);
         let below = open_header_height(&mut p, &m, &head, 400.0, true);
-        assert!((below - beside - 18.0 * m.text_scale.max(1.0)).abs() < 0.01);
+        let pitch = 18.0 * m.text_scale.max(1.0);
+        assert!((below - beside - (2.0 * pitch - pitch.max(HEADER_ACTION_H))).abs() < 0.01);
         let long = Head { to: "a".repeat(200), ..head };
         assert!(open_header_height(&mut p, &m, &long, 120.0, false) > beside, "an unspaced address wraps");
         let parts = header_parts(&long, None, true, 120.0 + 70.0, true);
@@ -3060,16 +3093,8 @@ mod tests {
             tv::Card { id: "main".into(), ..Default::default() }], "main"));
         rd.head.as_mut().unwrap().details.set_security(vec![("SPF".into(), "Pass · x.test".into())], None, None);
         rd.toggle_recipients();
-        let mut bmp = mdshared_text::Bitmap::new(650, 800);
-        let mut gfx = mdshared_ui::gfx::Gfx::new();
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
         let area = Rect::new(0.0, 0.0, 650.0, 800.0);
-        let look = Look { toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
-            pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
-            blocked_tools: vec![], not_spam: false, idle: Idle::Choose };
-        let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
-            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
-        draw_pane(&mut p, &Colours::new(false), &Metrics::default(), area, &mut rd, &look, &senders);
+        draw_detail_test_pane(&mut rd, area);
         let id = rd.geo.detail_values.iter().find(|v| v.text == "abc@x.test").unwrap().rect;
         let spf = rd.geo.detail_values.iter().find(|v| v.text == "SPF · Pass · x.test").unwrap().rect;
         assert!(spf.x >= id.right(), "the authentication chips occupy the right column");
@@ -3081,6 +3106,90 @@ mod tests {
         rd.selection_text().key(&KeyName::Char('a'), mods);
         assert!(matches!(rd.selection_text().key(&KeyName::Char('c'), mods), Some(seltext::Action::Copy(text)) if text == "abc@x.test"));
         assert!(rd.conv.as_ref().unwrap().is_open(1));
+    }
+
+    fn draw_detail_test_pane(rd: &mut Reader, area: Rect) {
+        let mut bmp = mdshared_text::Bitmap::new(area.w as u32, area.h as u32);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let look = Look { toolbar: ToolbarAt::Top, assistant_bar: None, back: false, focused: true,
+            pointer_in: false, high_contrast: false, labels: false, quick_reply: false,
+            blocked_tools: vec![], not_spam: false, idle: Idle::Choose };
+        let senders = super::super::senders::Look { access: crate::avatars::Access::read(), client: None, scope: String::new(),
+            pictures: false, junk_folder: false, contacts_loading: false, high_contrast: false };
+        draw_pane(&mut p, &Colours::new(false), &Metrics::default(), area, rd, &look, &senders);
+    }
+
+    #[test]
+    fn expanded_recipient_lists_preserve_later_recipients_for_display_and_copy() {
+        use mdshared_ui::keys::{KeyName, Mods};
+        let mut to: Vec<_> = (0..12).map(|i| json!({"email": format!("person-{i}@example.test")})).collect();
+        to.push(json!({"name": "Last\u{202e}\n Name", "email": "last@example.test"}));
+        let mut cc = to.clone();
+        cc.last_mut().unwrap()["email"] = json!("last-cc@example.test");
+        let msg = json!({"id": "mail", "to": to, "cc": cc});
+        let mut rd = Reader::new();
+        let seq = rd.opening("mail", Some(&msg), &[]);
+        assert!(rd.landed(seq, "mail", Ok(&msg), &[], false));
+        let recipients: Vec<_> = expanded_recipients(rd.head.as_ref().unwrap()).collect();
+        assert!(recipients[0].ends_with("Last  Name <last@example.test>"));
+        assert!(recipients[1].ends_with("Last  Name <last-cc@example.test>"));
+        rd.toggle_recipients();
+        draw_detail_test_pane(&mut rd, Rect::new(0.0, 0.0, 650.0, 850.0));
+        for email in ["last@example.test", "last-cc@example.test"] {
+            let value = rd.geo.detail_values.iter().find(|v| v.text.ends_with(&format!("<{email}>"))).unwrap();
+            let rect = value.rect;
+            let expected = value.text.clone();
+            assert!(!expected.contains(['\n', '\u{202e}']));
+            assert!(rd.press(rect.x + 3.0, rect.y + 3.0, Mods::default(), 1));
+            rd.release();
+            rd.selection_text().select_all();
+            assert!(matches!(rd.selection_text().key(&KeyName::Char('c'), Mods { ctrl: true, ..Default::default() }), Some(seltext::Action::Copy(text)) if text == expected));
+        }
+    }
+
+    #[test]
+    fn resizing_selected_details_updates_the_keyboard_line_geometry() {
+        use mdshared_ui::keys::Mods;
+        let message_id = format!("{}@example.test", "abcdefghij".repeat(10));
+        let msg = json!({"id": "mail", "messageId": [message_id]});
+        let mut rd = Reader::new();
+        let seq = rd.opening("mail", Some(&msg), &[]);
+        assert!(rd.landed(seq, "mail", Ok(&msg), &[], false));
+        rd.toggle_recipients();
+        draw_detail_test_pane(&mut rd, Rect::new(0.0, 0.0, 850.0, 700.0));
+        let value = rd.geo.detail_values.iter().find(|v| v.text == message_id).unwrap();
+        let rect = value.rect;
+        let wide_lines = value.lines.len();
+        assert!(rd.press(rect.x + 2.0, rect.y + 2.0, Mods::default(), 1));
+        rd.release();
+        rd.selection_text().select_all();
+        draw_detail_test_pane(&mut rd, Rect::new(0.0, 0.0, 290.0, 90.0));
+        assert!(rd.geo.detail_values.iter().all(|v| v.text != message_id));
+        let offscreen_caret = rd.detail_text.caret_line();
+        draw_detail_test_pane(&mut rd, Rect::new(0.0, 0.0, 290.0, 700.0));
+        let narrow_lines = rd.geo.detail_values.iter().find(|v| v.text == message_id).unwrap().lines.len();
+        assert!(narrow_lines > wide_lines);
+        assert_eq!(offscreen_caret, Some(narrow_lines - 1));
+        assert_eq!(rd.detail_text.selected_text(), message_id);
+    }
+
+    #[test]
+    fn landing_the_full_header_clears_the_listed_header_selection() {
+        use mdshared_ui::keys::Mods;
+        let mut rd = Reader::new();
+        let listed = json!({"id": "mail", "subject": "Listed subject"});
+        let seq = rd.opening("mail", Some(&listed), &[]);
+        rd.toggle_recipients();
+        draw_detail_test_pane(&mut rd, Rect::new(0.0, 0.0, 650.0, 650.0));
+        let rect = rd.geo.detail_values.iter().find(|v| v.text == "Listed subject").unwrap().rect;
+        assert!(rd.press(rect.x + 2.0, rect.y + 2.0, Mods::default(), 1));
+        rd.selection_text().select_all();
+        assert_eq!(rd.selection_text().selected_text(), "Listed subject");
+        let full = json!({"id": "mail", "subject": "Full subject"});
+        assert!(rd.landed(seq, "mail", Ok(&full), &[], false));
+        assert!(!rd.selecting);
+        assert!(rd.selection_text().selected_text().is_empty());
     }
 
     #[test]

@@ -241,35 +241,23 @@ pub fn assess_list(headers: &[(String, String)], origin: &Origin) -> Trust {
     Trust { present, trusted: true, results }
 }
 
-/// The delivery and SMTP checks at the top of a message, stopping at the original message
-/// headers. Imported files and the user's sent copies and drafts have no trusted checks.
-///
-/// Mail between the user's own accounts on this server has no such `Received` (a JMAP submission
-/// has none at all, an SMTP one is a submission on top); Stalwart's ingest still writes
-/// `Delivered-To` and `X-Spam-Status` above everything. Use only the leading run of those headers
-/// and the two recognized AI review names. A topmost foreign `Received` gives nothing.
+/// Spam checks before our receiving hop have a boundary. Below that hop, optional check fields
+/// can run straight into sender fields of the same names, so proximity does not establish trust.
+/// A local delivery without a receiving hop, an import, and a sent copy or draft have no
+/// independently bounded spam headers.
 pub fn server_block<'a>(headers: &'a [Value], origin: &Origin) -> &'a [Value] {
     if origin.imported || origin.own_mail || origin.server_host.trim().is_empty() { return &[]; }
-    let is_received = |h: &Value| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("received"));
-    let top_run = || {
-        let n = headers.iter().take_while(|h| h["name"].as_str().is_some_and(|n| {
-            ["Delivered-To", "X-Spam-Status", "X-Spam-AI", "X-Spam-LLM"]
-                .iter().any(|name| n.eq_ignore_ascii_case(name))
-        })).count();
-        &headers[..n]
-    };
-    let Some(r) = headers.iter().position(is_received) else { return top_run() };
-    let value = crate::reader::unfold(headers[r]["value"].as_str().unwrap_or(""));
-    if is_submission(&value) { return top_run(); }
-    if !received_by(&value, origin.server_host) || top_run().len() != r { return &[]; }
-    // Stalwart puts the SMTP checks below Received, before the message's own fields.
-    let checks = headers[r + 1..].iter().take_while(|h| {
+    let Some(r) = headers.iter().position(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("Received"))) else { return &[] };
+    let received = crate::reader::unfold(headers[r]["value"].as_str().unwrap_or(""));
+    if is_submission(&received) || !received_by(&received, origin.server_host) { return &[]; }
+    let trace_prefix = headers[..r].iter().all(|h| {
         matches!(h["name"].as_str().unwrap_or("").to_ascii_lowercase().as_str(),
-            "authentication-results" | "received-spf" | "return-path" | "x-spam-status"
-            | "x-spam-score" | "x-spam-level" | "x-spam-flag" | "x-spam-result" | "x-spamd-result"
-            | "x-rspamd-score" | "x-rspamd-action" | "x-spam-action" | "x-spam-ai" | "x-spam-llm")
-    }).count();
-    &headers[..r + 1 + checks]
+            "delivered-to" | "return-path" | "received-spf" | "authentication-results"
+            | "x-spam-status" | "x-spam-score" | "x-spam-level" | "x-spam-flag"
+            | "x-spam-result" | "x-spamd-result" | "x-rspamd-score" | "x-rspamd-action"
+            | "x-spam-action" | "x-spam-ai" | "x-spam-llm")
+    });
+    if trace_prefix { &headers[..=r] } else { &[] }
 }
 
 /// `with` protocols (RFC 3848) that record an authenticated submission or local hand-over.
@@ -709,7 +697,7 @@ mod tests {
         let h = |v: &[(&str, &str)]| v.iter().map(|(n, x)| json!({"name": n, "value": x})).collect::<Vec<_>>();
         let list = h(&[("X-Spam-Status", "No, score=-1 required=5"), ("Received", IN), ("X-Spam-Flag", "NO"), ("Received", "from a by b"), ("X-Spam-Status", "Yes, score=9 required=5")]);
         let names = |b: &[Value]| b.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!(names(server_block(&list, &org(HOST))), ["X-Spam-Status", "Received", "X-Spam-Flag"]);
+        assert_eq!(names(server_block(&list, &org(HOST))), ["X-Spam-Status", "Received"]);
         // not for an imported file, the user's own mail, an unknown server, a submission or no Received
         assert!(server_block(&list, &Origin { imported: true, ..org(HOST) }).is_empty());
         assert!(server_block(&list, &Origin { own_mail: true, ..org(HOST) }).is_empty());
@@ -722,31 +710,28 @@ mod tests {
     }
 
     #[test]
-    fn mail_between_own_accounts_hands_on_the_top_run() {
+    fn spam_headers_need_an_inbound_hop_from_the_account_server() {
         let h = |v: &[(&str, &str)]| v.iter().map(|(n, x)| json!({"name": n, "value": x})).collect::<Vec<_>>();
         let names = |b: &[Value]| b.iter().map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         // real inbound: ingest headers above the topmost Received, which is ours
         let inbound = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("Received", IN), ("Authentication-Results", AR), ("X-Spam-Score", "ham, score=9"), ("Received", "from a by b")]);
-        assert_eq!(names(server_block(&inbound, &org(HOST))), ["Delivered-To", "X-Spam-Status", "Received", "Authentication-Results", "X-Spam-Score"]);
-        let inbound = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "Yes"), ("Received", IN), ("Authentication-Results", AR), ("X-Spam-Score", "1.3")]);
+        assert_eq!(names(server_block(&inbound, &org(HOST))), ["Delivered-To", "X-Spam-Status", "Received"]);
+        let inbound = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "Yes"), ("X-Spam-Score", "1.3"), ("Received", IN), ("Authentication-Results", AR)]);
         let spam = crate::spam::analyze(server_block(&inbound, &org(HOST))).unwrap();
         assert_eq!((spam.verdict, spam.score, spam.header), ("spam", Some(1.3), "X-Spam-Status"));
         // JMAP submission to another local account: an honest one has no Received at all
         let jmap = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("DKIM-Signature", "v=1"), ("From", "a@mine.test"), ("X-Spam-Score", "ham, score=-9")]);
-        assert_eq!(names(server_block(&jmap, &org(HOST))), ["Delivered-To", "X-Spam-Status"]);
+        assert!(server_block(&jmap, &org(HOST)).is_empty());
         // a sender-forged foreign Received there is a topmost foreign Received: nothing
         let forged = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("Received", "from evil by elsewhere"), ("X-Spam-Score", "ham, score=-9")]);
         assert!(server_block(&forged, &org(HOST)).is_empty());
         let none = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No, reason=x"), ("From", "a@mine.test"), ("X-Spam-Score", "spam, score=9")]);
-        assert_eq!(names(server_block(&none, &org(HOST))), ["Delivered-To", "X-Spam-Status"]);
+        assert!(server_block(&none, &org(HOST)).is_empty());
         let mixed = h(&[("Delivered-To", "me@mine.test"), ("x-spam-status", "No"), ("X-sPam-Ai", "newsletter"), ("X-Spam-LLM", "LEGITIMATE"), ("X-Spam-Score", "spam, score=9"), ("X-Spam-Status", "Yes")]);
-        let trusted = server_block(&mixed, &org(HOST));
-        assert_eq!(trusted, &mixed[..4]);
-        let spam = crate::spam::analyze(trusted).unwrap();
-        assert_eq!((spam.verdict, spam.score), ("clean", None));
+        assert!(server_block(&mixed, &org(HOST)).is_empty());
         // SMTP submission (ESMTPSA) on top of the run
         let smtp = h(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "No"), ("Received", "from [10.0.0.9] by mx.mine.test with ESMTPSA id 2"), ("X-Spam-Score", "spam, score=9")]);
-        assert_eq!(names(server_block(&smtp, &org(HOST))), ["Delivered-To", "X-Spam-Status"]);
+        assert!(server_block(&smtp, &org(HOST)).is_empty());
         // a foreign topmost Received: nothing, whatever sits above or below it
         let foreign = h(&[("X-Spam-Score", "ham, score=-9"), ("Received", "from a by other.example with ESMTP"), ("X-Spam-Score", "ham, score=-9")]);
         assert!(server_block(&foreign, &org(HOST)).is_empty());
@@ -766,6 +751,42 @@ mod tests {
         let block = server_block(headers.as_array().unwrap(), &org(HOST));
         assert!(crate::spam::analyze(block).is_none());
         assert!(crate::spam::ai_review(block, Some("spam; tier=1")).is_none());
+    }
+
+    #[test]
+    fn adjacent_supplements_cannot_invent_scores_reviews_or_warnings() {
+        let headers = |fields: &[(&str, &str)]| fields.iter().map(|(name, value)| json!({"name": name, "value": value})).collect::<Vec<_>>();
+        for status in [Some("No"), None] {
+            let mut fields = vec![("Delivered-To", "me@mine.test")];
+            if let Some(status) = status { fields.push(("X-Spam-Status", status)); }
+            let mut smtp = fields.clone();
+            smtp.extend([("Received", IN), ("Authentication-Results", AR)]);
+            smtp.extend([("X-Spam-Score", "spam, score=99"), ("X-Spam-AI", "spam; tier=1"), ("From", "sender@else.test")]);
+            fields.extend([("X-Spam-AI", "spam; tier=1"), ("X-Spam-LLM", "SPAM (0.99)"), ("From", "sender@else.test")]);
+            for (label, headers, verdict) in [("SMTP", headers(&smtp), status.map(|_| ("clean", None))), ("JMAP", headers(&fields), None)] {
+                let block = server_block(&headers, &org(HOST));
+                assert_eq!(crate::spam::analyze(block).map(|s| (s.verdict, s.score)), verdict, "{label}");
+                assert!(crate::spam::ai_review(block, None).is_none(), "{label}");
+            }
+        }
+        let fields = headers(&[("Delivered-To", "me@mine.test"), ("X-Spam-Status", "Yes"), ("From", "sender@else.test")]);
+        assert!(crate::spam::analyze(server_block(&fields, &org(HOST))).is_none());
+    }
+
+    #[test]
+    fn return_path_and_prepended_score_can_precede_the_receiving_hop() {
+        let headers = json!([
+            {"name": "Return-Path", "value": "<sender@else.test>"},
+            {"name": "Received-SPF", "value": "pass"},
+            {"name": "X-Spam-Score", "value": "1.3"},
+            {"name": "X-Spam-Status", "value": "Yes"},
+            {"name": "Received", "value": IN},
+            {"name": "Authentication-Results", "value": AR},
+            {"name": "Subject", "value": "Hi"}
+        ]);
+        let headers = headers.as_array().unwrap();
+        let spam = crate::spam::analyze(server_block(headers, &org(HOST))).expect("the receiving hop still verifies the prepended score");
+        assert_eq!((spam.verdict, spam.score, spam.header), ("spam", Some(1.3), "X-Spam-Status"));
     }
 
     #[test]

@@ -51,10 +51,11 @@ planned, or delete it:
 - **Reader details and spam analysis (0.13.0, #33 and #35).** Show details has two columns with
   selectable values, authentication chips, spam scores and the Stalwart AI review. The collapsed
   header shows a verdict-only chip for spam. It shares the trusted spam verdict with the banner.
-  The same-server top run is limited to `Delivered-To`, `X-Spam-Status`, `X-Spam-AI` and
-  `X-Spam-LLM`, with the `X-Spam-Status` verdict taking precedence over legacy score headers.
-  Bcc-only mail can open details, and clicking a detail value keeps the conversation card open.
-  Expanded recipients respect the card inset, and the sender menu becomes active after loading.
+  Spam headers come from the trace before the account's receiving hop, and `X-Spam-Status`
+  takes precedence over legacy score headers. Reader security and banner actions use the message's
+  account. Complete recipient lists are selectable, and clicking a detail value keeps the
+  conversation card open. Expanded recipients respect the card inset and clear the action buttons.
+  The sender menu becomes active after loading.
 
 - **Filterable folder destinations [T-003].** Message Move and Copy to account use the toolkit
   folder picker, including the list and reader cascades. Folder reparenting, Files Move and mail
@@ -211,9 +212,10 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
   disk; the page is parsed and first laid out on the UI thread (one very large block can stall
   briefly); the scroll position jumps when the width changes; syntect grows the binary.
 - **Spam header provenance (#35):** an SMTP hostname under a different registered domain from the
-  JMAP URL needs a way to identify it as the account's server. Same-server delivery may supply a
-  verdict without a score. The allowed AI headers are informational and their position alone
-  cannot distinguish a check from a header supplied by an unsigned same-server sender.
+  JMAP URL needs a way to identify it as the account's server. Local delivery without an incoming
+  `Received` hop and optional score and AI fields below the hop need independent server provenance.
+  The reader omits those fields while the server's additions and the original message are
+  indistinguishable there.
 
 ## Archived and deferred
 

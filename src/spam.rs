@@ -70,18 +70,53 @@ fn llm_symbol(result: &str) -> Option<&str> {
         })
 }
 
+fn ai_display(category: String, reason: &str) -> AiReview {
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = if reason.is_empty() { category.clone() } else { format!("{category} · {reason}") };
+    AiReview { category, text }
+}
+
+fn ai_fields(value: &str) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped) = (false, false);
+    value.split(move |c| {
+        if escaped { escaped = false; }
+        else if quoted && c == '\\' { escaped = true; }
+        else if c == '"' { quoted = !quoted; }
+        c == ';' && !quoted
+    }).map(str::trim)
+}
+
+fn quoted_ai_reason(value: &str) -> String {
+    let Some(quoted) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return value.to_string() };
+    let mut chars = quoted.chars().peekable();
+    let mut reason = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|next| matches!(*next, '\\' | '"')) {
+            reason.push(chars.next().unwrap());
+        } else {
+            reason.push(c);
+        }
+    }
+    reason
+}
+
 /// The AI review is informational. The typed JMAP value is used only for a header present in
 /// the trusted ordered block; older cached messages can use the raw value from that block.
 pub fn ai_review(h: &[Value], ai_text: Option<&str>) -> Option<AiReview> {
     if let Some(value) = get(h, "X-Spam-LLM") {
-        let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
-        let category = text.split(|c: char| !c.is_ascii_alphabetic()).next()?.to_uppercase();
-        return matches!(category.as_str(), "LEGITIMATE" | "SPAM" | "SUSPICIOUS")
-            .then_some(AiReview { category, text });
+        let end = value.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(value.len());
+        let category = value[..end].to_uppercase();
+        if !matches!(category.as_str(), "LEGITIMATE" | "SPAM" | "SUSPICIOUS") { return None; }
+        let mut reason = value[end..].trim();
+        if let Some((confidence, rest)) = reason.strip_prefix('(').and_then(|s| s.split_once(')')) {
+            if number(confidence).is_some() { reason = rest.trim(); }
+        }
+        let reason = reason.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(reason);
+        return Some(ai_display(category, reason));
     }
     if let Some(raw) = get(h, "X-Spam-AI") {
         let value = ai_text.unwrap_or(raw).replace(['\r', '\n'], "");
-        let mut parts = value.split(';').map(str::trim);
+        let mut parts = ai_fields(&value);
         let category = parts.next()?;
         static CATEGORY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"^[\w.:/@+-]+$").unwrap()
@@ -89,10 +124,8 @@ pub fn ai_review(h: &[Value], ai_text: Option<&str>) -> Option<AiReview> {
         if category.eq_ignore_ascii_case("error") || !CATEGORY.is_match(category) { return None; }
         let category = category.to_uppercase().replace('_', " ");
         let reason = parts.find_map(|p| p.strip_prefix("reason="))
-            .map(|s| s.trim().trim_matches('"').split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|s| !s.is_empty());
-        let text = reason.map_or_else(|| category.clone(), |reason| format!("{category} · {reason}"));
-        return Some(AiReview { category, text });
+            .map(|s| quoted_ai_reason(s.trim())).unwrap_or_default();
+        return Some(ai_display(category, &reason));
     }
     let symbol = get(h, "X-Spamd-Result").and_then(llm_symbol)
         .or_else(|| get(h, "X-Spam-Result").and_then(llm_symbol))?;
@@ -188,6 +221,21 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_review_shows_just_its_verdict_and_human_reason() {
+        let review = |value| ai_review(&[json!({"name": "X-Spam-LLM", "value": value})], None).unwrap().text;
+        assert_eq!(review("LEGITIMATE (0.92)"), "LEGITIMATE");
+        assert_eq!(review("SUSPICIOUS (lookalike sender domain)"), "SUSPICIOUS · lookalike sender domain");
+        assert_eq!(review("SPAM (0.92) (bulk promotion)"), "SPAM · bulk promotion");
+    }
+
+    #[test]
+    fn a_quoted_ai_reason_can_contain_semicolons_and_escaped_quotes() {
+        let value = r#"unsolicited_sales; reason="he wrote \"hi; hello\"; no prior contact"; tier=2"#;
+        let headers = [json!({"name": "X-Spam-AI", "value": value})];
+        assert_eq!(ai_review(&headers, None).unwrap().text, "UNSOLICITED SALES · he wrote \"hi; hello\"; no prior contact");
+    }
+
+    #[test]
     fn the_details_say_which_header_spoke_and_whether_the_ai_did() {
         let s = analyze(&status("No, score=-0.3 required=5.0")).unwrap();
         assert_eq!(s.header, "X-Spam-Status");
@@ -224,7 +272,7 @@ mod tests {
         let ai = json!({"name": "X-Spam-AI", "value": "spam; tier=1"});
         let legacy = json!({"name": "X-Spam-LLM", "value": "SUSPICIOUS (lookalike sender domain)"});
         assert_eq!(ai_review(&[ai.clone(), legacy.clone()], Some("spam; tier=1")).unwrap().text,
-            "SUSPICIOUS (lookalike sender domain)");
+            "SUSPICIOUS · lookalike sender domain");
         assert!(analyze(&[ai.clone(), legacy.clone()]).is_none());
         let [status] = status("No, score=1.3 required=5.0");
         let baseline = analyze(&[status.clone()]);

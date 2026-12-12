@@ -385,7 +385,10 @@ fn special(v: &mut Value, k: usize, me: (&str, &str)) {
             v["subject"] = json!("Action required: confirm your account today");
             v["preview"] = json!("We noticed unusual sign-in activity. Confirm your details within 24 hours or your account will be suspended.");
             v["keywords"]["$phishing"] = json!(true);
-            v["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.4 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"}]);
+            v["headers"] = json!([
+                {"name": "X-Spam-Status", "value": "Yes, score=8.4 required=5.0"},
+                {"name": "Received", "value": "from examp1e-bank.example.net by mail.example.com with ESMTP"}
+            ]);
             // a name that runs a program behind a harmless-looking one (the "Open anyway?" check)
             v["hasAttachment"] = json!(true);
             v["attachments"] = json!([{"name": "invoice.pdf.hta", "type": "application/octet-stream", "size": 4_100, "disposition": "attachment", "blobId": "demo-hta-1"}]);

@@ -939,7 +939,7 @@ impl Shell {
                 if let Some(b) = self.reader.cards.get_mut(id) {
                     b.landed(m.clone(), &me, hide_inline);
                     b.head.avatar_sender.id = id.into();
-                    super::reading::fill_security(&mut b.head, &m, client, self.demo);
+                    super::reading::fill_security(&mut b.head, id, &m, client, self.demo);
                 }
                 self.rx.cards.prepared.insert(id.to_string(), prep);
                 self.update_card_page_intents(cx.child_window_capabilities().embedding);
