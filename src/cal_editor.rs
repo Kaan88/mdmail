@@ -735,7 +735,8 @@ pub fn destroy(c: &Client, id: &str, send: bool) -> Result<(), String> {
     let (acc, sid) = server_ref(c, id);
     let r = c.call(json!([["CalendarEvent/set", {"accountId": acc, "sendSchedulingMessages": send, "destroy": [sid.clone()]}, "s"]]))?;
     if r[0][1]["notDestroyed"][&sid].is_object() { return Err(crate::jmap::set_error(&r[0][1]["notDestroyed"][&sid])); }
-    Ok(())
+    if r[0][1]["destroyed"].as_array().is_some_and(|ids| ids.iter().any(|id| id == &sid)) { Ok(()) }
+    else { Err("The server did not confirm the deletion.".into()) }
 }
 
 
@@ -790,8 +791,18 @@ fn write_split(path: &std::path::Path, pending: &Value) -> Result<(), String> {
 
 /// An event or task as the server holds it now (`id` as the app holds it).
 pub fn read_event(c: &Client, id: &str) -> Option<Value> {
+    read_event_with_state(c, id).ok()?.0
+}
+
+pub fn read_event_with_state(c: &Client, id: &str) -> Result<(Option<Value>, String), String> {
     let (acc, sid) = server_ref(c, id);
-    read_split_original(c, &acc, &sid).ok()?.0
+    read_split_original(c, &acc, &sid)
+}
+
+/// A task progress patch made from the event snapshot at `state`.
+pub fn update_task_progress(c: &Client, id: &str, patch: Map<String, Value>, state: &str) -> Result<(), String> {
+    let (acc, sid) = server_ref(c, id);
+    update_in_state(c, &acc, &sid, patch, false, Some(state))
 }
 
 fn read_split_original(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, String), String> {
@@ -1240,17 +1251,43 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
     }
 }
 
-/// Delete occurrence `rid` of series `master` in `choice`'s scope (blocking).
-pub fn delete_scoped(c: &Client, master: &Value, rid: &str, send: bool, choice: i32) -> Result<(), String> {
+/// The same deletion is sent to the server and applied to the displayed snapshot on success.
+pub enum Deletion {
+    Remove(String),
+    Patch(String, Map<String, Value>),
+}
+
+impl Deletion {
+    pub fn send(self, c: &Client, guests: bool) -> Result<(), String> {
+        match self {
+            Self::Remove(id) => destroy(c, &id, guests),
+            Self::Patch(id, patch) => update(c, &id, patch, guests),
+        }
+    }
+
+    pub fn apply(&self, events: &mut Vec<Value>) {
+        match self {
+            Self::Remove(id) => events.retain(|event| event["id"] != *id),
+            Self::Patch(id, patch) => {
+                if let Some(event) = events.iter_mut().find(|event| event["id"] == *id) {
+                    calendar::apply_event_patch(event, patch);
+                }
+            }
+        }
+    }
+}
+
+pub fn plan_deletion(master: &Value, rid: Option<&str>, choice: i32) -> Result<Deletion, String> {
     let mid = master["id"].as_str().unwrap_or("").to_string();
+    let Some(rid) = rid else { return Ok(Deletion::Remove(mid)) };
     if choice == 1 {
         if let Some(reason) = split_date_refusal(master, rid) { return Err(reason.into()); }
     }
-    match effective_scope(master, rid, choice) {
-        0 => update(c, &mid, override_patch(master, rid, json!({"excluded": true})), send),
-        1 => update(c, &mid, truncate_patch(master, rid), send),
-        _ => destroy(c, &mid, send),
-    }
+    Ok(match effective_scope(master, rid, choice) {
+        0 => Deletion::Patch(mid, override_patch(master, rid, json!({"excluded": true}))),
+        1 => Deletion::Patch(mid, truncate_patch(master, rid)),
+        _ => Deletion::Remove(mid),
+    })
 }
 
 /// Whether deleting an event tells its guests: the user organizes it and it has guests.

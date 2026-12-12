@@ -306,15 +306,38 @@ pub fn next_open_occurrence(t: &Value) -> Option<TaskOcc> {
 
 /// A task as the list shows it (Bulwark asListedTask): a series as its first open occurrence
 /// (that due date, its override's changes), under the series' id. Other tasks as they are.
-pub fn listed_task(t: &Value) -> Value {
-    let Some(o) = next_open_occurrence(t) else { return t.clone() };
+fn listed_task(t: &Value) -> (Value, TaskTickTarget) {
+    let occurrence = next_open_occurrence(t);
+    let target = TaskTickTarget::new(t, occurrence.as_ref());
+    let Some(o) = occurrence else { return (t.clone(), target) };
     let mut l = t.clone();
     if let Some(p) = o.patch.as_ref().and_then(Value::as_object) {
         for (k, v) in p { if !OVERRIDE_DROP.contains(&k.as_str()) { l[k] = v.clone(); } }
     }
     if t["due"].is_string() { l["due"] = json!(recurrence::fmt_local(o.due)); }
     if t["start"].is_string() { l["start"] = json!(recurrence::fmt_local(o.start)); }
-    l
+    (l, target)
+}
+
+/// The occurrence and progress the Tasks list showed when the user ticked its circle.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TaskTickTarget {
+    pub rid: Option<String>,
+    pub progress: Option<String>,
+    pub override_progress: Option<String>,
+}
+
+impl TaskTickTarget {
+    fn new(task: &Value, occurrence: Option<&TaskOcc>) -> Self {
+        Self {
+            rid: occurrence.map(|o| o.rid.clone()),
+            progress: task["progress"].as_str().map(String::from),
+            override_progress: occurrence.and_then(|o| o.patch.as_ref())
+                .and_then(|patch| patch["progress"].as_str()).map(String::from),
+        }
+    }
+
+    pub fn of(task: &Value) -> Self { Self::new(task, next_open_occurrence(task).as_ref()) }
 }
 
 const OVERRIDE_DROP: [&str; 6] = ["id", "uid", "@type", "calendarIds", "recurrenceRules", "recurrenceOverrides"];
@@ -350,6 +373,20 @@ pub fn task_reopen_patch(master: &Value, rid: Option<&str>) -> Option<Map<String
     override_patch(master, &rid, override_entry(master, &rid, "needs-action"), &mut patch);
     if master["progress"] == "completed" { patch.insert("progress".into(), json!("needs-action")); }
     Some(patch)
+}
+
+/// Restore just the progress changed by a tick, keeping changes to other override fields.
+pub fn restore_occurrence_progress(master: &Value, rid: &str, progress: Option<&str>, had_override: bool) -> Map<String, Value> {
+    let mut entry = master["recurrenceOverrides"][rid].as_object().cloned().unwrap_or_default();
+    if let Some(progress) = progress { entry.insert("progress".into(), json!(progress)); }
+    else { entry.remove("progress"); }
+    let mut patch = Map::new();
+    if entry.is_empty() && !had_override {
+        patch.insert(format!("recurrenceOverrides/{rid}"), Value::Null);
+    } else {
+        override_patch(master, rid, entry, &mut patch);
+    }
+    patch
 }
 
 /// A write of `patch` to task `master`: ticking off a series completes its first open
@@ -416,6 +453,7 @@ pub fn agenda_task_title(title: &str) -> &str {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskItem {
     pub id: String,
+    pub tick_target: TaskTickTarget,
     pub title: String,
     pub notes: String,
     pub due: String,
@@ -443,16 +481,18 @@ pub struct TaskItem {
 #[allow(clippy::too_many_arguments)]
 pub fn tasks_view(events: &[Value], cals: &[Value], hidden: &std::collections::HashSet<String>, filter: i32, day: Option<NaiveDate>, today: NaiveDate, f: &crate::cal_fmt::DateFmt) -> (Vec<TaskItem>, Vec<i32>) {
     // a series lists as its first open occurrence; the panel edits the series itself
-    let tasks: Vec<(&Value, Value)> = events.iter().filter(|e| calendar::is_task(e) && !hidden.contains(&calendar::first_calendar(e))).map(|e| (e, listed_task(e))).collect();
-    let counts: Vec<i32> = (0..4).map(|f| tasks.iter().filter(|(_, t)| task_matches(t, f, today)).count() as i32).collect();
-    let mut list: Vec<(&Value, Value)> = tasks.into_iter().filter(|(_, t)| task_matches(t, filter, today) && day.is_none_or(|d| task_due_on(t, d))).collect();
-    list.sort_by_key(|(_, t)| (t["progress"] == "completed" || t["progress"] == "cancelled", t["due"].as_str().unwrap_or("9999").to_string(),
+    let tasks: Vec<_> = events.iter().filter(|e| calendar::is_task(e) && !hidden.contains(&calendar::first_calendar(e)))
+        .map(|e| { let (listed, target) = listed_task(e); (e, listed, target) }).collect();
+    let counts: Vec<i32> = (0..4).map(|f| tasks.iter().filter(|(_, t, _)| task_matches(t, f, today)).count() as i32).collect();
+    let mut list: Vec<_> = tasks.into_iter().filter(|(_, t, _)| task_matches(t, filter, today) && day.is_none_or(|d| task_due_on(t, d))).collect();
+    list.sort_by_key(|(_, t, _)| (t["progress"] == "completed" || t["progress"] == "cancelled", t["due"].as_str().unwrap_or("9999").to_string(),
         match t["priority"].as_i64().unwrap_or(0) { 0 => 10, p => p }, t["title"].as_str().unwrap_or("").to_lowercase()));
-    let rows = list.iter().map(|(master, t)| {
-        let (due, tone) = due_label(t, today, f);
-        let cal = calendar::first_calendar(t);
+    let rows = list.into_iter().map(|(master, t, tick_target)| {
+        let (due, tone) = due_label(&t, today, f);
+        let cal = calendar::first_calendar(&t);
         TaskItem {
             id: t["id"].as_str().unwrap_or("").into(),
+            tick_target,
             title: t["title"].as_str().filter(|x| !x.is_empty()).unwrap_or("(untitled task)").into(),
             notes: t["description"].as_str().unwrap_or("").lines().next().unwrap_or("").into(),
             due, due_tone: tone,
@@ -2069,14 +2109,14 @@ mod tests {
         // with overrides already there: a path into the map; the last one open finishes the series
         let mut t2 = t.clone();
         t2["recurrenceOverrides"] = json!({"2026-12-01T09:00:00": {"progress": "completed"}, "2026-12-08T09:00:00": {"progress": "completed", "title": "Water ferns"}});
-        assert_eq!(listed_task(&t2)["due"], "2026-12-15T09:00:00");
+        assert_eq!(listed_task(&t2).0["due"], "2026-12-15T09:00:00");
         let p = series_progress_patch(&t2, done.clone());
         assert_eq!(p["recurrenceOverrides/2026-12-15T09:00:00"], json!({"progress": "completed"}));
         assert_eq!(p["progress"], "completed");
         // the list shows the open occurrence with its override
         let mut t3 = t.clone();
         t3["recurrenceOverrides"] = json!({"2026-12-01T09:00:00": {"progress": "completed"}, "2026-12-08T09:00:00": {"title": "Water ferns"}});
-        let l = listed_task(&t3);
+        let (l, _) = listed_task(&t3);
         assert_eq!((l["due"].as_str(), l["title"].as_str()), (Some("2026-12-08T09:00:00"), Some("Water ferns")));
         // a single task and other progress go as they are
         let single = json!({"id": "x", "@type": "Task", "due": "2026-12-01T09:00:00", "progress": "needs-action"});
@@ -2101,7 +2141,7 @@ mod tests {
         let o = next_open_occurrence(&t).unwrap();
         assert_eq!(o.rid, "2026-12-08T09:00:00", "the start-keyed override marks the first done");
         assert_eq!(recurrence::fmt_local(o.due), "2026-12-09T17:00:00", "due as long after the start as the series");
-        let l = listed_task(&t);
+        let (l, _) = listed_task(&t);
         assert_eq!((l["start"].as_str(), l["due"].as_str()), (Some("2026-12-08T09:00:00"), Some("2026-12-09T17:00:00")));
         let mut done = Map::new();
         done.insert("progress".into(), json!("completed"));
@@ -2121,7 +2161,7 @@ mod tests {
         let rid = tick_target(&t).unwrap();
         let mut after = t.clone();
         crate::calendar::apply_event_patch(&mut after, &series_progress_patch(&t, done));
-        assert_eq!(listed_task(&after)["due"], "2026-12-08T09:00:00");
+        assert_eq!(listed_task(&after).0["due"], "2026-12-08T09:00:00");
         // the Undo opens that one again
         let p = task_reopen_patch(&after, Some(&rid)).unwrap();
         assert_eq!(p[&format!("recurrenceOverrides/{rid}")]["progress"], "needs-action");

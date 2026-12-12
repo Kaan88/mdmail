@@ -184,7 +184,7 @@ enum Target {
     /// The Undo link of a mail action's toast (its entry on the undo stack).
     UndoMail(u64),
     /// The action link of the status line's toast (Retry).
-    StatusAction,
+    StatusAction(u64),
     /// The close button of a toast (its key).
     ToastClose(u64),
     /// A part of the list's head or selection bar.
@@ -917,6 +917,7 @@ impl Shell {
     fn begin_account_transition_keeping(&mut self, cx: &mut Cx<'_, Msg>, status: String, keep_settings: bool) -> Option<u64> {
         if !self.prepare_account_change(cx) { return None; }
         if !keep_settings {
+            self.cal_flush_task_ticks_now();
             // what was typed in Settings belongs to the account being left
             self.drop_settings_drafts();
             self.leave_settings();
@@ -1402,10 +1403,19 @@ impl Shell {
                 let Some(login) = client.login.clone() else { return; };
                 // the wipe and the keychain take a while: a worker does them, the UI thread hears
                 if self.signing_out { return; }
+                let task_writes = self.cal_before_sign_out();
                 self.signing_out = true;
                 self.status = "Signing out\u{2026}".as_info();
                 let (st, srv) = (self.shared.clone(), self.srv.clone());
                 std::thread::spawn(move || {
+                    if let Err(error) = Self::wait_for_task_batches(task_writes) {
+                        post::hop(move |sh, cx| {
+                            sh.signing_out = false;
+                            sh.status = format!("Could not save the pending tasks before signing out: {error}").as_error();
+                            cx.request_redraw_all();
+                        });
+                        return;
+                    }
                     let out = app::sign_out(&st, &srv, Some(&login));
                     post::hop(move |sh, cx| {
                         sh.signing_out = false;
@@ -2317,10 +2327,12 @@ impl Shell {
             return;
         }
         let contacts_refresh = (view == Contacts).then(crate::contacts::begin_refresh);
+        let calendar_revision = self.cal.task_revision();
         std::thread::spawn(move || {
             let Some(result) = sync::run_deltas(view, &client) else { return };
             post::hop(move |sh, cx| {
                 if !sh.is_live(&client) { return; }
+                let result = if view == Calendar { sh.cal.delta_outcome(calendar_revision, result) } else { result };
                 let next = sync::settle(view, &owner, &result);
                 if let Some(deadline) = next.wake { sh.arm_pim_wake(cx.now(), deadline); }
                 if next.full { sh.full_pim_catch_up(cx, view); }
@@ -2640,7 +2652,7 @@ impl Shell {
             // the name's tooltip reaches outside the head
             // their tooltips reach outside the head
             Target::ListHead(_) => return None,
-            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::StatusAction | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
+            Target::Head | Target::Strip(_) | Target::SideGrip | Target::ListGrip | Target::Undo | Target::RetryUndoSend(_) | Target::UndoMail(_) | Target::StatusAction(_) | Target::ToastClose(_) | Target::EmptyAction | Target::RetryNow => return None,
         })
     }
 
@@ -3027,7 +3039,7 @@ impl Shell {
             Target::Undo => { self.undo_send(cx); }
             Target::RetryUndoSend(key) => self.retry_undo_send(cx, key),
             Target::UndoMail(seq) => { self.undo_entry(cx, seq); }
-            Target::StatusAction => self.run_status_action(cx),
+            Target::StatusAction(key) => self.run_toast_action(cx, key),
             Target::ToastClose(k) => self.close_toast(k),
             Target::RetryNow => self.retry_now(cx),
             Target::EmptyAction => {

@@ -53,8 +53,8 @@ pub(super) fn toast_zone(page: Rect) -> Rect {
 /// The toasts on screen and what is needed to place and hit them.
 pub(super) struct Toasts {
     stack: mdshared_ui::anim::Stack<Toast>,
-    /// The status text the stack has been told of.
-    seen: String,
+    /// The status and action represented by the current toast.
+    seen: Status,
     /// The toast for the current status, while it is up.
     key: Option<u64>,
     /// Each drawn toast's key and place, from the last draw.
@@ -75,7 +75,7 @@ pub(super) struct Toasts {
 
 impl Toasts {
     pub(super) fn new() -> Toasts {
-        Toasts { stack: toast_stack_new(), seen: String::new(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None, update_announced: String::new() }
+        Toasts { stack: toast_stack_new(), seen: Status::empty(), key: None, hits: Vec::new(), endless: false, actioned: false, undo_next: None, undo_keys: Vec::new(), send_restore: Vec::new(), send_restore_toast: None, update_announced: String::new() }
     }
 
     /// The status line changed to `next` (None: cleared). The old line's toast goes when the line
@@ -112,6 +112,12 @@ impl Toasts {
 
     /// The toast key of undo entry `seq`, while its toast is up.
     fn undo_key(&self, seq: u64) -> Option<u64> { self.undo_keys.iter().find(|x| x.1 == seq).map(|x| x.0) }
+
+    fn see_status(&mut self, status: &Status) -> bool {
+        if status == &self.seen { return false; }
+        self.seen = status.clone();
+        true
+    }
 }
 
 /// The warning triangle (the mockups' ic-warn).
@@ -142,8 +148,7 @@ impl Shell {
         let stack = &self.toasts.stack;
         self.toasts.undo_keys.retain(|(k, _)| stack.current().any(|(c, _)| c == *k));
         // the same words again ("Message archived" twice) are a new action: a new toast
-        if self.status != self.toasts.seen || mail_undo.is_some() {
-            self.toasts.seen = self.status.text().to_string();
+        if self.toasts.see_status(&self.status) || mail_undo.is_some() {
             // an Undo toast does not stay when something else is said
             if !undo { self.hide_undo_toast(); }
             if let (Some((seq, glyph)), false) = (mail_undo, self.status.is_empty()) {
@@ -191,7 +196,7 @@ impl Shell {
         self.toasts.send_restore.retain(|(id, _)| *id != submission);
         if !self.undo_offered() {
             self.toasts.status_changed(None, false);
-            self.toasts.seen = error.to_string();
+            self.toasts.seen = Status::error(error);
         }
         self.toasts.send_restore.push((submission, error.to_string()));
         self.toasts.sync_send_restore();
@@ -242,7 +247,7 @@ impl Shell {
             Some(Target::RetryUndoSend(submission)) => self.toasts.send_restore_toast
                 .filter(|(id, _)| *id == submission).map(|(_, key)| (key, ToastHit::Action)),
             Some(Target::UndoMail(seq)) => self.toasts.undo_key(seq).map(|k| (k, ToastHit::Action)),
-            Some(Target::StatusAction) => self.toasts.key.map(|k| (k, ToastHit::Action)),
+            Some(Target::StatusAction(key)) => Some((key, ToastHit::Action)),
             Some(Target::ToastClose(k)) => Some((k, ToastHit::Close)),
             _ => None,
         };
@@ -294,7 +299,9 @@ impl Shell {
                     if let Some((id, _)) = self.toasts.send_restore_toast.filter(|(_, toast)| toast == key) {
                         return Some(Target::RetryUndoSend(id));
                     }
-                    if Some(*key) == self.toasts.key && self.status.action().is_some() { return Some(Target::StatusAction); }
+                    if Some(*key) == self.toasts.key && self.status == self.toasts.seen && self.status.action().is_some() {
+                        return Some(Target::StatusAction(*key));
+                    }
                     if let Some((_, seq)) = self.toasts.undo_keys.iter().find(|(toast, _)| toast == key) {
                         return Some(Target::UndoMail(*seq));
                     }
@@ -308,6 +315,10 @@ impl Shell {
 
     /// The status toast's action link was pressed: its line goes and the action runs again (the
     /// run says its own line).
+    pub(super) fn run_toast_action(&mut self, cx: &mut Cx<'_, Msg>, key: u64) {
+        if self.toasts.key == Some(key) && self.status == self.toasts.seen { self.run_status_action(cx); }
+    }
+
     pub(super) fn run_status_action(&mut self, cx: &mut Cx<'_, Msg>) {
         let Some(action) = self.status.action().cloned() else { return };
         // its toast goes with its line: a new try says its own
@@ -404,7 +415,7 @@ impl Shell {
     }
 
     pub(super) fn toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::StatusAction | Target::ToastClose(_));
+        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::StatusAction(_) | Target::ToastClose(_));
         let pressed = self.pressed.filter(|&t| toast_target(t));
         match *event {
             Event::Press { x, y, button: Button::Left, .. } => {
@@ -615,5 +626,15 @@ fn mail_retry(ids: Vec<String>, action: &str, expanded: bool) -> super::super::s
         assert_ne!(toast(Status::info("x")), toast(Status::success("x")));
         let retry = StatusAction::RetryMail(mail_retry(vec!["a".into()], "archive", false));
         assert_ne!(toast(Status::error("x").with_action(retry)), toast(Status::error("x")), "Retry is on the toast");
+    }
+    #[test]
+    fn review_10_identical_task_batch_messages_refresh_the_undo_toast() {
+        let mut toasts = Toasts::new();
+        let batch = |id| Status::success("Task completed")
+            .with_action(StatusAction::Undo { login: "account".into(), op: UndoOp::TaskBatch(vec![]) })
+            .tied("task-batch", id);
+        assert!(toasts.see_status(&batch(1)));
+        assert!(!toasts.see_status(&batch(1)));
+        assert!(toasts.see_status(&batch(2)));
     }
 }
