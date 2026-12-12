@@ -9,12 +9,51 @@ use sha2::Digest;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 const DATA_SCOPE_PREFIX: &str = "urn:ietf:params:oauth:scope:";
 const WANTED: [&str; 4] = ["openid", "email", "profile", "offline_access"];
 /// Stalwart scopes (v1.0.2+) that gate app passwords, API keys, passkeys, password change (`security`)
-/// and account settings and encryption keys (`settings`). `...:full` is never requested.
+/// and account settings and encryption keys (`settings`).
 const STALWART_SCOPES: [&str; 2] = ["urn:stalwart:oauth:scope:security", "urn:stalwart:oauth:scope:settings"];
+pub const FULL_SCOPE: &str = "urn:stalwart:oauth:scope:full";
+pub const REDIRECT: &str = "http://127.0.0.1:8791/callback";
+
+pub struct OwnClient {
+    pub id: String,
+    pub secret: Option<Zeroizing<String>>,
+}
+
+impl OwnClient {
+    fn from_value(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: v["id"].as_str().filter(|s| !s.is_empty())?.into(),
+            secret: saved_client_secret(v, "secret"),
+        })
+    }
+}
+
+pub fn saved_client_secret(v: &Value, key: &str) -> Option<Zeroizing<String>> {
+    v[key].as_str().filter(|s| !s.is_empty()).map(|s| Zeroizing::new(s.to_owned()))
+}
+
+pub fn own_client(server: &str, account: &str) -> Result<Option<OwnClient>, String> {
+    if account.is_empty() { return Ok(None); }
+    login_store().own_client(server, account).map(|v| v.as_ref().and_then(OwnClient::from_value))
+        .map_err(|_| "Couldn't read Your own sign-in client from this device's credential store.".into())
+}
+
+pub fn save_own_client(login: &LoginId, id: &str, secret: &str, remove_secret: bool) -> Result<bool, String> {
+    let fail = || "Couldn't save Your own sign-in client in this device's credential store.".to_owned();
+    let _lock = RefreshLock::acquire().ok_or_else(fail)?;
+    let store = login_store();
+    let previous = own_client(&login.server, &login.user)?;
+    let secret = if id.is_empty() || remove_secret { None }
+        else if !secret.is_empty() { Some(Zeroizing::new(secret.to_owned())) }
+        else { previous.filter(|c| c.id == id).and_then(|c| c.secret) };
+    store.save_own_client(login, &json!({"id": id, "secret": secret.as_deref()})).map_err(|_| fail())?;
+    Ok(secret.is_some())
+}
 
 #[derive(Clone, Debug)]
 pub struct Meta {
@@ -27,13 +66,16 @@ pub struct Meta {
     pub external: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Tokens {
     pub access: String,
     pub refresh: Option<String>,
     pub expires: Option<Instant>,
     pub token_endpoint: String,
     pub client_id: String,
+    /// Bound to this grant so edits to the client setting do not change refresh or revocation.
+    pub client_secret: Option<Zeroizing<String>>,
+    pub password_code: bool,
     /// The scope the server granted (what was asked for when its answer names none); empty for a session saved before this was kept.
     pub scope: String,
     /// The sign-in asked for the Stalwart security and settings scopes because the server's `scopes_supported` offered them.
@@ -43,6 +85,12 @@ pub struct Tokens {
     pub scopes_requested: Option<String>,
     /// Remembered account this session belongs to (empty before it is stored).
     pub user: String,
+}
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens").field("expires", &self.expires).finish_non_exhaustive()
+    }
 }
 
 fn http() -> reqwest::blocking::Client {
@@ -96,9 +144,18 @@ fn meta_from(doc: &Value, base: &str, own: bool) -> Option<Meta> {
 
 /// Find where this account signs in.
 pub fn discover(base: &str, account: &str) -> Result<Meta, String> {
+    discover_for(base, account, false)
+}
+
+fn discover_for(base: &str, account: &str, local: bool) -> Result<Meta, String> {
+    discover_checked(base, account, local, &|| Ok(()))
+}
+
+fn discover_checked(base: &str, account: &str, local: bool, check: &dyn Fn() -> Result<(), String>) -> Result<Meta, String> {
     let c = http();
     let mut own_doc: Option<Value> = None;
     for wk in ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"] {
+        check()?;
         if let Ok(r) = c.get(format!("{base}{wk}")).send() {
             if r.status().is_success() {
                 if let Ok(v) = r.json::<Value>() { own_doc = Some(v); break; }
@@ -106,6 +163,7 @@ pub fn discover(base: &str, account: &str) -> Result<Meta, String> {
         }
     }
     if !account.trim().is_empty() {
+        check()?;
         if let Ok(r) = c.get(format!("{base}/api/discover/{}", urlencode(account.trim()))).send() {
             if r.status().is_success() {
                 if let Ok(doc) = r.json::<Value>() {
@@ -113,7 +171,9 @@ pub fn discover(base: &str, account: &str) -> Result<Meta, String> {
                         let own = a.starts_with('/')
                             || Url::parse(a).ok().map(|u| u.origin().ascii_serialization()) == Some(origin(base))
                             || own_doc.as_ref().and_then(|d| d["authorization_endpoint"].as_str()) == Some(a);
-                        if let Some(m) = meta_from(&doc, base, own) { return Ok(m); }
+                        if own || !local {
+                            if let Some(m) = meta_from(&doc, base, own) { return Ok(m); }
+                        }
                     }
                 }
             }
@@ -135,11 +195,20 @@ fn random(n: usize) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
 }
 
+fn requested_scope(scope: &str, own: bool) -> String {
+    scope.split_whitespace().filter(|s| *s != FULL_SCOPE)
+        .chain(own.then_some(FULL_SCOPE)).collect::<Vec<_>>().join(" ")
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()))
+}
+
 fn has_stalwart_scope(scope: &str) -> bool { scope.split_whitespace().any(|w| STALWART_SCOPES.contains(&w)) }
 
 /// The Stalwart scopes in `scope`, space-separated.
 fn stalwart_scopes(scope: &str) -> String {
-    scope.split_whitespace().filter(|w| STALWART_SCOPES.contains(w)).collect::<Vec<_>>().join(" ")
+    scope.split_whitespace().filter(|w| STALWART_SCOPES.contains(w) || *w == FULL_SCOPE).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether a browser sign-in asked for a Stalwart scope the server did not grant (signing in again
@@ -147,8 +216,9 @@ fn stalwart_scopes(scope: &str) -> String {
 /// lacks one, or no scope was recorded at all.
 pub fn lacks_requested_scope(t: &Tokens) -> bool {
     let granted = |n: &str| t.scope.split_whitespace().any(|g| g == n);
+    if granted(FULL_SCOPE) { return false; }
     match &t.scopes_requested {
-        Some(requested) => requested.split_whitespace().any(|n| STALWART_SCOPES.contains(&n) && !granted(n)),
+        Some(requested) => requested.split_whitespace().any(|n| (STALWART_SCOPES.contains(&n) || n == FULL_SCOPE) && !granted(n)),
         None => STALWART_SCOPES.iter().any(|n| !granted(n)) && (t.scope.is_empty() || t.scopes_offered),
     }
 }
@@ -157,15 +227,16 @@ fn without_stalwart_scopes(scope: &str) -> String {
     scope.split_whitespace().filter(|w| !STALWART_SCOPES.contains(w)).collect::<Vec<_>>().join(" ")
 }
 
-/// A client id for this authorization server: a new one registered on every sign-in, else the
-/// configured one. Stalwart signs a self-registered id with its OAuth key, so an id kept from an
+/// Use the account's configured client, or register a public client for this sign-in.
+/// Stalwart signs a self-registered id with its OAuth key, so an id kept from an
 /// earlier sign-in stops decoding after a reinstall or key change, and the browser then stops at
 /// `invalid_client` without coming back. Nothing is kept; `oauth-clients.json` is no longer used.
-fn client_id(m: &Meta, redirect: &str, fallback: &str, scope: &str) -> String {
+fn client_id(m: &Meta, redirect: &str, fallback: &str, scope: &str, own: Option<&OwnClient>) -> String {
+    if let Some(client) = own { return client.id.clone(); }
     let Some(reg) = &m.registration else { return fallback.to_string() };
     let body = json!({
         "client_name": "mdmail",
-        "redirect_uris": [redirect, "http://127.0.0.1:8791/callback", "http://127.0.0.1/callback"],
+        "redirect_uris": [redirect, REDIRECT, "http://127.0.0.1/callback"],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
@@ -184,35 +255,42 @@ pub fn open_browser(url: &str) {
     crate::platform::open_url(url);
 }
 
+pub enum BrowserUpdate<'a> { Opened(&'a str), Note(&'a str) }
+
 /// Run the interactive browser sign-in. Blocks until the browser comes back (5 minutes max).
 /// `gen`: the session generation the sign-in belongs to (`app::session_gen`); a Cancel or a
 /// sign-out bumps it, and the sign-in then stops before the browser opens or while it waits.
-pub fn sign_in(base: &str, account: &str, fallback_client: &str, gen: u64, note: &dyn Fn(&str)) -> Result<Tokens, String> {
+pub fn sign_in(base: &str, account: &str, fallback_client: &str, own: Option<&OwnClient>, gen: u64, update: &dyn Fn(BrowserUpdate<'_>)) -> Result<Tokens, String> {
     let cancelled = || !crate::app::is_attempt(gen);
     if cancelled() { return Err("Sign-in cancelled.".into()); }
-    let meta = discover(base, account)?;
+    let meta = discover_for(base, account, own.is_some())?;
     // fixed port so a pre-registered client can list an exact redirect URI
-    let listener = TcpListener::bind("127.0.0.1:8791").or_else(|_| TcpListener::bind("127.0.0.1:0")).map_err(|e| e.to_string())?;
+    let listener = TcpListener::bind("127.0.0.1:8791").or_else(|e| {
+        if own.is_some() { Err(e) } else { TcpListener::bind("127.0.0.1:0") }
+    }).map_err(|_| "Could not open the browser sign-in callback. Close any other sign-in and try again.".to_owned())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
-    let mut scope = meta.scope.clone();
+    let mut scope = requested_scope(&meta.scope, own.is_some());
     loop {
-        let client = client_id(&meta, &redirect, fallback_client, &scope);
-        match authorize(&meta, &listener, &redirect, &client, &scope, account, gen) {
+        let client = client_id(&meta, &redirect, fallback_client, &scope, own);
+        let secret = own.and_then(|c| c.secret.as_ref());
+        match authorize(&meta, &listener, &redirect, &client, secret, &scope, account, gen, update) {
             // this server (or this configured client) refuses the Stalwart scopes: ask without them
-            Err(e) if e.contains("invalid_scope") && has_stalwart_scope(&scope) => {
+            Err(e) if own.is_none() && e.contains("invalid_scope") && has_stalwart_scope(&scope) => {
                 scope = without_stalwart_scopes(&scope);
-                note(REDUCED_NOTE);
+                update(BrowserUpdate::Note(REDUCED_NOTE));
             }
+            Err(e) if own.is_some() && e.contains("invalid_scope") => return Err(login_refusal("invalid_scope", true)),
+            Err(e) if own.is_some() && e.contains("invalid_request") => return Err(login_refusal("invalid_request", true)),
             r => return r,
         }
     }
 }
 
-fn authorize(meta: &Meta, listener: &TcpListener, redirect: &str, client: &str, scope: &str, account: &str, gen: u64) -> Result<Tokens, String> {
+fn authorize(meta: &Meta, listener: &TcpListener, redirect: &str, client: &str, secret: Option<&Zeroizing<String>>, scope: &str, account: &str, gen: u64, update: &dyn Fn(BrowserUpdate<'_>)) -> Result<Tokens, String> {
     let cancelled = || !crate::app::is_attempt(gen);
     let verifier = random(48);
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+    let challenge = pkce_challenge(&verifier);
     let state = random(16);
     let mut params = vec![
         ("response_type", "code".to_string()),
@@ -227,6 +305,7 @@ fn authorize(meta: &Meta, listener: &TcpListener, redirect: &str, client: &str, 
     let url = Url::parse_with_params(&meta.authorization, &params).map_err(|e| e.to_string())?;
     if cancelled() { return Err("Sign-in cancelled.".into()); }
     open_browser(url.as_str());
+    update(BrowserUpdate::Opened(url.as_str()));
 
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(300);
@@ -267,14 +346,245 @@ fn authorize(meta: &Meta, listener: &TcpListener, redirect: &str, client: &str, 
         }
     };
     if got_state != state { return Err("Sign-in state mismatch; try again.".into()); }
-    let r = http().post(&meta.token).form(&[
+    if cancelled() { return Err("Sign-in cancelled.".into()); }
+    exchange_code(&meta.token, client, secret, &code, redirect, &verifier, scope)
+}
+
+fn token_post(endpoint: &str, secret: Option<&Zeroizing<String>>, params: &[(&str, &str)]) -> Result<reqwest::blocking::Response, String> {
+    let mut form = params.to_vec();
+    if let Some(secret) = secret { form.push(("client_secret", secret)); }
+    http().post(endpoint).form(&form).send().map_err(|e| e.to_string())
+}
+
+fn exchange_code(endpoint: &str, client: &str, secret: Option<&Zeroizing<String>>, code: &str, redirect: &str, verifier: &str, scope: &str) -> Result<Tokens, String> {
+    let r = token_post(endpoint, secret, &[
         ("grant_type", "authorization_code"),
-        ("code", &code),
+        ("code", code),
         ("redirect_uri", redirect),
         ("client_id", client),
-        ("code_verifier", &verifier),
-    ]).send().map_err(|e| e.to_string())?;
-    parse_tokens(r, &meta.token, client, scope, None)
+        ("code_verifier", verifier),
+    ])?;
+    let mut tokens = parse_tokens(r, endpoint, client, scope)?;
+    tokens.client_secret = secret.cloned();
+    Ok(tokens)
+}
+
+pub const WRONG_CODE: &str = "That code didn't work. Codes change every 30 seconds. Use the one showing now.";
+pub const PASSWORD_OR_CODE: &str = "The server didn't accept the password or authenticator code. Check your password and use the current code.";
+const LOGIN_SCOPE: &str = "openid offline_access urn:ietf:params:oauth:scope:mail urn:ietf:params:oauth:scope:contacts urn:ietf:params:oauth:scope:calendars urn:ietf:params:oauth:scope:files";
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordLogin<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    account_name: &'a str,
+    account_secret: &'a str,
+    mfa_token: &'a str,
+    // Stalwart 0.16 reads the individual parameters.
+    client_id: &'a str,
+    redirect_uri: &'static str,
+    code_challenge: &'a str,
+    code_challenge_method: &'static str,
+    scope: &'a str,
+    // Stalwart 1.0 reads the authorization query. The sign-in form supplies consent.
+    query: String,
+    consent: bool,
+}
+
+impl<'a> PasswordLogin<'a> {
+    fn new(account: &'a str, password: &'a str, otp: &'a str, client: &'a str, challenge: &'a str, scope: &'a str, state: &str) -> Self {
+        let query = Url::parse_with_params(REDIRECT, &[
+            ("response_type", "code"), ("client_id", client), ("redirect_uri", REDIRECT),
+            ("state", state), ("scope", scope), ("code_challenge", challenge), ("code_challenge_method", "S256"),
+        ]).expect("valid loopback URL");
+        Self { kind: "authCode", account_name: account, account_secret: password, mfa_token: otp,
+            client_id: client, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: "S256", scope,
+            query: query.query().unwrap_or_default().into(), consent: true }
+    }
+}
+
+enum LoginAnswer { Code(Zeroizing<String>), Refused(String) }
+
+fn password_login_answer(v: &Value, state: &str) -> LoginAnswer {
+    let location = || v["location"].as_str().and_then(|s| Url::parse(s).ok())
+        .filter(|u| u.origin().ascii_serialization() == origin(REDIRECT) && u.path() == "/callback")
+        .map(|u| u.query_pairs().into_owned().collect::<std::collections::HashMap<_, _>>());
+    let error = match v["type"].as_str() {
+        Some("authenticated") => {
+            if let Some(code) = v["client_code"].as_str().or_else(|| v["clientCode"].as_str()).filter(|s| !s.is_empty()) {
+                return LoginAnswer::Code(Zeroizing::new(code.into()));
+            }
+            if let Some(mut params) = location() {
+                if params.get("state").map(String::as_str) != Some(state) {
+                    return LoginAnswer::Refused("state_mismatch".into());
+                }
+                if let Some(code) = params.remove("code").filter(|s| !s.is_empty()) {
+                    return LoginAnswer::Code(Zeroizing::new(code));
+                }
+            }
+            "missing_code"
+        }
+        Some("mfaRequired") => "mfa_required",
+        Some("failure" | "denied") => "invalid_credentials",
+        Some("expired") => "expired",
+        Some("invalid") => v["error"].as_str().unwrap_or("invalid_request"),
+        Some("redirect") => return LoginAnswer::Refused(location().and_then(|mut p| p.remove("error")).unwrap_or_default()),
+        _ => "invalid_request",
+    };
+    LoginAnswer::Refused(error.into())
+}
+
+fn login_refusal(error: &str, own: bool) -> String {
+    match error {
+        "mfa_required" => WRONG_CODE,
+        "invalid_credentials" => PASSWORD_OR_CODE,
+        "invalid_request" if own => return format!("Check that the redirect URI for Your own sign-in client in Stalwart is exactly {REDIRECT}."),
+        "invalid_client" | "invalid_scope" if own =>
+            "Stalwart refused your sign-in client. Check its client ID, redirect address and allowed scopes in Stalwart, then check Your own sign-in client in Password & sign-in.",
+        "invalid_client" => "Stalwart didn't accept mdmail's sign-in client. Check whether OAuth client registration is enabled, or use browser sign-in.",
+        "expired" => "Your password has expired. Open your server's sign-in page to change it.",
+        "state_mismatch" => "Sign-in state mismatch. Start sign-in again.",
+        "endpoint_missing" => "This server doesn't offer password and authenticator code sign-in here. Use your browser or an app password.",
+        "unreachable" => "Couldn't reach the server to check your password and code. Try again.",
+        "insecure_transport" => PASSWORD_CODE_HTTPS,
+        "rate_limited" => "Too many sign-in attempts. Wait a moment and try again.",
+        _ => "The server couldn't complete password and authenticator code sign-in. Try again or sign in with your browser.",
+    }.into()
+}
+
+pub const PASSWORD_CODE_HTTPS: &str = "Password and authenticator code sign-in requires HTTPS. HTTP is allowed only on this computer. Enter an HTTPS server address and try again.";
+
+pub fn check_password_code_transport(base: &str) -> Result<(), String> {
+    let url = Url::parse(base).map_err(|_| "Enter a valid mail server address.".to_owned())?;
+    if crate::jmap::secure_or_loopback(&url) { Ok(()) } else { Err(PASSWORD_CODE_HTTPS.into()) }
+}
+
+struct LoginBody(Zeroizing<Vec<u8>>);
+impl AsRef<[u8]> for LoginBody {
+    fn as_ref(&self) -> &[u8] { &self.0 }
+}
+
+fn request_password_code(base: &str, login: &PasswordLogin<'_>, state: &str) -> LoginAnswer {
+    if check_password_code_transport(base).is_err() {
+        return LoginAnswer::Refused("insecure_transport".into());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    if serde_json::to_writer(&mut *bytes, login).is_err() {
+        return LoginAnswer::Refused("invalid_request".into());
+    }
+    let len = bytes.len() as u64;
+    let response = http().post(format!("{base}/api/auth"))
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(reqwest::blocking::Body::sized(std::io::Cursor::new(LoginBody(bytes)), len))
+        .send();
+    let Ok(response) = response else { return LoginAnswer::Refused("unreachable".into()) };
+    match response.status().as_u16() {
+        200 => password_login_answer(&response.json().unwrap_or(Value::Null), state),
+        401 => LoginAnswer::Refused("invalid_credentials".into()),
+        402 => LoginAnswer::Refused("mfa_required".into()),
+        404 => LoginAnswer::Refused("endpoint_missing".into()),
+        429 => LoginAnswer::Refused("rate_limited".into()),
+        _ => LoginAnswer::Refused("invalid_request".into()),
+    }
+}
+
+struct PasswordCodeGrant {
+    client: String,
+    scope: String,
+}
+
+/// Server and client information resolved before showing the authenticator-code field.
+pub struct PreparedPasswordCode {
+    pub base: String,
+    account: String,
+    token: String,
+    own: Option<OwnClient>,
+    grant: PasswordCodeGrant,
+    reduced: Option<PasswordCodeGrant>,
+    use_reduced: std::sync::atomic::AtomicBool,
+}
+
+impl PreparedPasswordCode {
+    fn new(base: &str, account: &str, token: String, own: Option<OwnClient>, grant: PasswordCodeGrant, reduced: Option<PasswordCodeGrant>) -> Self {
+        Self { base: base.into(), account: account.into(), token, own, grant, reduced, use_reduced: false.into() }
+    }
+
+    pub fn demo() -> Self {
+        Self::new("https://example.test", "", String::new(), None,
+            PasswordCodeGrant { client: String::new(), scope: String::new() }, None)
+    }
+}
+
+pub fn prepare_password_code(base: &str, account: &str, own: Option<OwnClient>, check: &dyn Fn() -> Result<(), String>) -> Result<PreparedPasswordCode, String> {
+    check()?;
+    check_password_code_transport(base)?;
+    let discovered = discover_checked(base, account, true, check);
+    check()?;
+    let mut meta = discovered.unwrap_or_else(|_| Meta {
+        authorization: String::new(), token: format!("{base}/auth/token"),
+        registration: None, revocation: None, scope: LOGIN_SCOPE.into(), external: false,
+    });
+    meta.registration.get_or_insert_with(|| format!("{base}/auth/register"));
+    let scope = requested_scope(if meta.scope.is_empty() { LOGIN_SCOPE } else { &meta.scope }, own.is_some());
+    let client = client_id(&meta, REDIRECT, "mdmail", &scope, own.as_ref());
+    check()?;
+    // A registration with broader scopes also allows fewer. If registration failed, prepare
+    // a second registration without the optional Stalwart scopes while the user has no code yet.
+    let reduced = if own.is_none() && has_stalwart_scope(&scope) {
+        let scope = without_stalwart_scopes(&scope);
+        let alternate = if client == "mdmail" { client_id(&meta, REDIRECT, "mdmail", &scope, None) } else { client.clone() };
+        Some(PasswordCodeGrant { client: alternate, scope })
+    } else { None };
+    check()?;
+    Ok(PreparedPasswordCode::new(base, account, meta.token, own, PasswordCodeGrant { client, scope }, reduced))
+}
+
+/// The structured login uses the prepared grant. Only credentials and fresh PKCE material
+/// change on retry.
+pub fn sign_in_password_code(prepared: &PreparedPasswordCode, password: Zeroizing<String>, otp: Zeroizing<String>, check: &dyn Fn() -> Result<(), String>) -> Result<Tokens, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    check()?;
+    let own = prepared.own.as_ref();
+    let verifier = Zeroizing::new(random(48));
+    let challenge = pkce_challenge(&verifier);
+    let state = random(16);
+    let mut grant = &prepared.grant;
+    let mut reduced = prepared.reduced.as_ref();
+    if prepared.use_reduced.load(Relaxed) {
+        if let Some(known) = reduced.take() { grant = known; }
+    }
+    let code = loop {
+        check()?;
+        let login = PasswordLogin::new(&prepared.account, &password, &otp, &grant.client, &challenge, &grant.scope, &state);
+        match request_password_code(&prepared.base, &login, &state) {
+            LoginAnswer::Code(code) => break code,
+            // Stalwart 1.0 checks the client before it checks the credentials.
+            LoginAnswer::Refused(e) => {
+                let alternate = reduced.take().filter(|alternate| {
+                    e == "invalid_scope" || (e == "invalid_client" && grant.client == "mdmail" && alternate.client != grant.client)
+                });
+                let Some(alternate) = alternate else { return Err(login_refusal(&e, own.is_some())); };
+                grant = alternate;
+                prepared.use_reduced.store(true, Relaxed);
+            }
+        }
+    };
+    drop(password);
+    drop(otp);
+    check()?;
+    let secret = own.and_then(|c| c.secret.as_ref());
+    let mut tokens = exchange_code(&prepared.token, &grant.client, secret, &code, REDIRECT, &verifier, &grant.scope)
+        .map_err(|e| {
+            if e.contains("invalid_client") { login_refusal("invalid_client", own.is_some()) }
+            else if own.is_some() && e.contains("invalid_request") { login_refusal("invalid_request", true) }
+            else { "The server couldn't finish signing you in. Enter your password and a fresh code to try again.".into() }
+        })?;
+    if tokens.refresh.as_deref().is_none_or(str::is_empty) {
+        return Err("The server didn't issue a renewable sign-in. Check that your sign-in client allows refresh tokens, or use browser sign-in.".into());
+    }
+    tokens.password_code = true;
+    Ok(tokens)
 }
 
 /// The JSON of a token response, or the error text for a refused one.
@@ -287,14 +597,16 @@ fn token_json(r: reqwest::blocking::Response) -> Result<Value, String> {
     Ok(v)
 }
 
-fn parse_tokens(r: reqwest::blocking::Response, endpoint: &str, client: &str, requested: &str, old_refresh: Option<&str>) -> Result<Tokens, String> {
+fn parse_tokens(r: reqwest::blocking::Response, endpoint: &str, client: &str, requested: &str) -> Result<Tokens, String> {
     let v = token_json(r)?;
     Ok(Tokens {
         access: v["access_token"].as_str().unwrap().to_string(),
-        refresh: v["refresh_token"].as_str().map(String::from).or(old_refresh.map(String::from)),
+        refresh: v["refresh_token"].as_str().map(String::from),
         expires: v["expires_in"].as_u64().map(|s| Instant::now() + Duration::from_secs(s.saturating_sub(30))),
         token_endpoint: endpoint.to_string(),
         client_id: client.to_string(),
+        client_secret: None,
+        password_code: false,
         scope: v["scope"].as_str().map(String::from).unwrap_or_else(|| requested.to_string()),
         scopes_offered: has_stalwart_scope(requested),
         scopes_requested: Some(stalwart_scopes(requested)),
@@ -377,31 +689,33 @@ impl Drop for RefreshLock {
 trait TokenServer {
     /// Exchange a refresh token: (access token, the new refresh token when the server rotates
     /// it, seconds the access token lives, 0 when not said).
-    fn refresh(&self, endpoint: &str, client: &str, refresh_token: &str) -> Result<(String, Option<String>, u64), String>;
+    fn refresh(&self, tokens: &Tokens, refresh_token: &str) -> Result<(String, Option<String>, u64), String>;
 }
 
 /// The real token endpoint over HTTP.
 struct HttpServer;
 impl TokenServer for HttpServer {
-    fn refresh(&self, endpoint: &str, client: &str, rt: &str) -> Result<(String, Option<String>, u64), String> {
-        let r = http().post(endpoint).form(&[
+    fn refresh(&self, tokens: &Tokens, rt: &str) -> Result<(String, Option<String>, u64), String> {
+        let r = token_post(&tokens.token_endpoint, tokens.client_secret.as_ref(), &[
             ("grant_type", "refresh_token"),
             ("refresh_token", rt),
-            ("client_id", client),
-        ]).send().map_err(|e| e.to_string())?;
+            ("client_id", &tokens.client_id),
+        ])?;
         let v = token_json(r)?;
         Ok((v["access_token"].as_str().unwrap_or("").to_string(), v["refresh_token"].as_str().map(String::from), v["expires_in"].as_u64().unwrap_or(0)))
     }
 }
 
 fn refresh_with(srv: &dyn TokenServer, t: &Tokens, rt: &str) -> Result<Tokens, String> {
-    let (access, new, expires_in) = srv.refresh(&t.token_endpoint, &t.client_id, rt)?;
+    let (access, new, expires_in) = srv.refresh(t, rt)?;
     Ok(Tokens {
         access,
         refresh: new.or(Some(rt.to_string())),
         expires: (expires_in > 0).then(|| Instant::now() + Duration::from_secs(expires_in.saturating_sub(30))),
         token_endpoint: t.token_endpoint.clone(),
         client_id: t.client_id.clone(),
+        client_secret: t.client_secret.clone(),
+        password_code: t.password_code,
         scope: t.scope.clone(),
         scopes_offered: t.scopes_offered,
         scopes_requested: t.scopes_requested.clone(),
@@ -512,11 +826,12 @@ fn refresh_saved(store: &crate::login_store::Store<'_>, server: &dyn TokenServer
 
 /// Best-effort token revocation on sign-out (RFC 7009).
 pub fn revoke(base: &str, account: &str, t: &Tokens) {
-    let Ok(m) = discover(base, account) else { return };
-    let Some(ep) = revocation_endpoint(&m, t) else { return };
+    let local = t.password_code || t.scope.split_whitespace().any(|s| s == FULL_SCOPE) || t.client_secret.is_some();
+    let ep = discover_for(base, account, local).ok().and_then(|m| revocation_endpoint(&m, t));
+    let Some(ep) = ep else { return };
     for (tok, hint) in [(t.refresh.as_deref(), "refresh_token"), (Some(t.access.as_str()), "access_token")] {
         if let Some(tok) = tok.filter(|tok| !tok.is_empty()) {
-            let _ = http().post(ep.as_str()).form(&[("token", tok), ("token_type_hint", hint), ("client_id", &t.client_id)]).send();
+            let _ = token_post(ep.as_str(), t.client_secret.as_ref(), &[("token", tok), ("token_type_hint", hint), ("client_id", &t.client_id)]);
         }
     }
 }
@@ -696,7 +1011,9 @@ fn forget_with_tokens(store: &crate::login_store::Store<'_>, id: &LoginId) -> (L
             let refresh = entry["refresh"].as_str().filter(|value| !value.is_empty())?.to_owned();
             let rotation = ROTATIONS.lock().unwrap().get(&id.key).filter(|r| r.previous == refresh).map(|r| r.current.clone());
             Some(Tokens { access: String::new(), refresh: Some(rotation.unwrap_or(refresh)), expires: None,
-                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(), scope: entry["scope"].as_str().unwrap_or("").into(), scopes_offered: entry["scopesOffered"].as_bool().unwrap_or(false), scopes_requested: entry["scopesRequested"].as_str().map(String::from), user: id.key.clone() })
+                token_endpoint: entry["endpoint"].as_str()?.into(), client_id: entry["client"].as_str()?.into(),
+                client_secret: saved_client_secret(&entry, "clientSecret"), password_code: entry["passwordCode"] == true,
+                scope: entry["scope"].as_str().unwrap_or("").into(), scopes_offered: entry["scopesOffered"].as_bool().unwrap_or(false), scopes_requested: entry["scopesRequested"].as_str().map(String::from), user: id.key.clone() })
         })
     } else { None };
     let removal = forget_with(store, id);
@@ -743,6 +1060,8 @@ fn forget_with(store: &crate::login_store::Store<'_>, id: &LoginId) -> LoginRemo
 
 fn finish_removal(store: &crate::login_store::Store<'_>, id: &LoginId) -> Result<(), crate::login_store::Error> {
     store.finish_delete(&id.key, |removed, inventory| {
+        if !inventory.iter().any(|row| row.matches(&removed.user, &removed.server))
+            && store.erase_own_client(&removed.server, &removed.user).is_err() { return false; }
         let scoped = crate::signout::wipe_login(removed);
         scoped & (!inventory.is_empty() || crate::signout::wipe_last_locked())
     })?;
@@ -801,6 +1120,212 @@ pub fn remembered() -> Option<Value> {
 mod tests {
     use super::*;
 
+    fn read_fixture_request(sock: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        use std::io::{BufRead, BufReader};
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut request = BufReader::new(sock);
+        let mut header = String::new();
+        request.read_line(&mut header).unwrap();
+        let mut length = 0;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" { break; }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut bytes = vec![0; length];
+        request.read_exact(&mut bytes).unwrap();
+        (header, bytes)
+    }
+
+    fn fixture_reply(sock: &mut std::net::TcpStream, status: &str, body: &str) {
+        write!(sock, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    #[test]
+    fn password_code_retries_reuse_discovery_and_registration() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (i, (target, status, body)) in [
+                ("GET /.well-known/oauth-authorization-server", "200 OK",
+                 r#"{"authorization_endpoint":"/login","token_endpoint":"/auth/token","registration_endpoint":"/auth/register","scopes_supported":["openid","urn:stalwart:oauth:scope:security"]}"#),
+                ("GET /api/discover/fixture", "404 Not Found", "{}"),
+                ("POST /auth/register", "201 Created", r#"{"client_id":"registered"}"#),
+                ("POST /api/auth", "200 OK", r#"{"type":"invalid","error":"invalid_scope"}"#),
+                ("POST /api/auth", "200 OK", r#"{"type":"mfaRequired"}"#),
+                ("POST /api/auth", "200 OK", r#"{"type":"mfaRequired"}"#),
+            ].into_iter().enumerate() {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (request, data) = read_fixture_request(&mut sock);
+                assert_eq!(request, format!("{target} HTTP/1.1\r\n"));
+                if i >= 3 {
+                    let login: Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(login["clientId"], "registered");
+                    assert_eq!(login["scope"].as_str().unwrap().contains(STALWART_SCOPES[0]), i == 3);
+                    assert_eq!(login["mfaToken"], if i == 5 { "123457" } else { "123456" });
+                }
+                fixture_reply(&mut sock, status, body);
+            }
+        });
+        let cancelled = std::cell::Cell::new(false);
+        let check = || if cancelled.get() { Err("Sign-in cancelled.".to_owned()) } else { Ok(()) };
+        let prepared = prepare_password_code(&base, "fixture", None, &check).unwrap();
+        let submit = |otp: &str| sign_in_password_code(&prepared, Zeroizing::new("fixture".into()), Zeroizing::new(otp.into()), &check);
+        cancelled.set(true);
+        assert_eq!(submit("000000").unwrap_err(), "Sign-in cancelled.");
+        cancelled.set(false);
+        assert_eq!(submit("123456").unwrap_err(), WRONG_CODE);
+        assert_eq!(submit("123457").unwrap_err(), WRONG_CODE);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn password_code_transport_refuses_cleartext_except_on_loopback() {
+        for base in ["https://mail.example.test", "http://127.0.0.1", "http://127.77.6.5:8080", "http://[::1]", "http://localhost:9090"] {
+            assert!(check_password_code_transport(base).is_ok(), "{base}");
+        }
+        let login = PasswordLogin::new("fixture", "fixture", "012345", "mdmail", "challenge", "openid", "state");
+        for base in ["http://mail.example.test", "http://localhost.example.test", "http://192.168.1.2", "http://[::2]", "ftp://localhost"] {
+            assert_eq!(check_password_code_transport(base).unwrap_err(), PASSWORD_CODE_HTTPS);
+            assert!(matches!(request_password_code(base, &login, "state"), LoginAnswer::Refused(reason) if reason == "insecure_transport"));
+        }
+    }
+
+    #[test]
+    fn invalid_request_for_an_own_client_names_the_exact_redirect_uri() {
+        let body = json!({"type": "invalid", "error": "invalid_request", "description": "Redirect URI does not match the client registration."});
+        let LoginAnswer::Refused(error) = password_login_answer(&body, "fixture") else { panic!("expected a refusal") };
+        let advice = login_refusal(&error, true);
+        assert!(advice.contains("Your own sign-in client") && advice.contains(REDIRECT));
+        assert!(!login_refusal(&error, false).contains(REDIRECT));
+    }
+
+    #[test]
+    fn structured_login_request_serves_both_stalwart_versions() {
+        let request = PasswordLogin::new("a@example.test", "pass$word", "012345", "client & id", "challenge", LOGIN_SCOPE, "expected");
+        let body = serde_json::to_value(request).unwrap();
+        assert_eq!(body["type"], "authCode");
+        assert_eq!(body["accountName"], "a@example.test");
+        assert_eq!(body["accountSecret"], "pass$word");
+        assert_eq!(body["mfaToken"], "012345");
+        assert_eq!(body["clientId"], "client & id");
+        assert_eq!(body["redirectUri"], REDIRECT);
+        assert_eq!(body["codeChallenge"], "challenge");
+        assert_eq!(body["codeChallengeMethod"], "S256");
+        assert_eq!(body["scope"], LOGIN_SCOPE);
+        assert_eq!(body["consent"], true);
+        let params: std::collections::HashMap<_, _> = reqwest::Url::parse(
+            &format!("{REDIRECT}?{}", body["query"].as_str().unwrap())
+        ).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(params["response_type"], "code");
+        assert_eq!(params["client_id"], "client & id");
+        assert_eq!(params["redirect_uri"], REDIRECT);
+        assert_eq!(params["code_challenge"], "challenge");
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(params["scope"], LOGIN_SCOPE);
+        assert_eq!(params["state"], "expected");
+    }
+
+    #[test]
+    fn structured_login_reads_both_code_shapes_and_checks_the_callback() {
+        for body in [
+            json!({"type": "authenticated", "client_code": "auth+code"}),
+            json!({"type": "authenticated", "location": format!("{REDIRECT}?code=auth%2Bcode&state=expected")}),
+        ] {
+            assert!(matches!(password_login_answer(&body, "expected"), LoginAnswer::Code(code) if *code == "auth+code"));
+        }
+        for (body, expected) in [
+            (json!({"type": "authenticated", "location": format!("{REDIRECT}?code=x&state=other")}), "state_mismatch"),
+            (json!({"type": "authenticated", "location": "https://wrong.example.test/callback?code=x&state=expected"}), "missing_code"),
+            (json!({"type": "redirect", "location": format!("{REDIRECT}?error=invalid_scope")}), "invalid_scope"),
+            (json!({"type": "invalid", "error": "invalid_client"}), "invalid_client"),
+            (json!({"type": "mfaRequired"}), "mfa_required"),
+            (json!({"type": "failure"}), "invalid_credentials"),
+        ] {
+            assert!(matches!(password_login_answer(&body, "expected"), LoginAnswer::Refused(err) if err == expected));
+        }
+    }
+
+    #[test]
+    fn structured_login_refusals_are_readable_and_hide_server_details() {
+        assert_eq!(login_refusal("mfa_required", false), WRONG_CODE);
+        assert_eq!(login_refusal("invalid_credentials", false), PASSWORD_OR_CODE);
+        assert!(login_refusal("invalid_scope", true).contains("Your own sign-in client"));
+        assert!(login_refusal("endpoint_missing", false).contains("app password"));
+        assert!(!login_refusal("an echoed credential", true).contains("an echoed credential"));
+    }
+
+    #[test]
+    fn only_an_own_client_requests_full_alongside_existing_scopes() {
+        let supported = json!(["openid", "offline_access", "urn:ietf:params:oauth:scope:mail",
+            STALWART_SCOPES[0], STALWART_SCOPES[1], FULL_SCOPE]);
+        let scope = pick_scope(&supported);
+        assert_eq!(requested_scope(&scope, false), scope);
+        assert!(!scope.contains(FULL_SCOPE));
+        assert_eq!(requested_scope(&scope, true), format!("{scope} {FULL_SCOPE}"));
+        assert_eq!(requested_scope(FULL_SCOPE, false), "");
+        assert_eq!(requested_scope(FULL_SCOPE, true), FULL_SCOPE);
+        assert_eq!(requested_scope(&pick_scope(&Value::Null), true), format!("openid email profile offline_access {FULL_SCOPE}"));
+    }
+
+    #[test]
+    fn structured_login_exchanges_the_code_and_refreshes_with_the_same_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (path, grant, body) in [
+                ("/api/auth", "", r#"{"type":"authenticated","client_code":"auth+code"}"#),
+                ("/api/auth", "", r#"{"type":"authenticated","location":"http://127.0.0.1:8791/callback?code=auth%2Bcode&state=fixture"}"#),
+                ("/token", "authorization_code", r#"{"access_token":"access","refresh_token":"refresh","expires_in":1800}"#),
+                ("/token", "refresh_token", r#"{"access_token":"renewed","refresh_token":"rotated","expires_in":1800}"#),
+            ] {
+                let (mut sock, _) = listener.accept().unwrap();
+                let (request, bytes) = read_fixture_request(&mut sock);
+                assert_eq!(request, format!("POST {path} HTTP/1.1\r\n"));
+                if path == "/api/auth" {
+                    let login: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(login["accountSecret"], "fixture password");
+                    assert_eq!(login["mfaToken"], "012345");
+                    assert_eq!(login["clientId"], "owned");
+                    assert_eq!(login["scope"], FULL_SCOPE);
+                } else {
+                    let u = Url::parse(&format!("{REDIRECT}?{}", String::from_utf8(bytes).unwrap())).unwrap();
+                    let form: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
+                    assert_eq!(form["grant_type"], grant);
+                    assert_eq!(form["client_id"], "owned");
+                    assert_eq!(form["client_secret"], "fixture & secret");
+                    if grant == "authorization_code" {
+                        assert_eq!(form["redirect_uri"], REDIRECT);
+                        assert_eq!(form["code_verifier"], "verifier");
+                        assert_eq!(form["code"], "auth+code");
+                    } else {
+                        assert_eq!(form["refresh_token"], "refresh");
+                    }
+                }
+                fixture_reply(&mut sock, "200 OK", body);
+            }
+        });
+        let challenge = pkce_challenge("verifier");
+        let login = PasswordLogin::new("fixture", "fixture password", "012345", "owned", &challenge, FULL_SCOPE, "fixture");
+        let LoginAnswer::Code(legacy) = request_password_code(&base, &login, "fixture") else { panic!("0.16 login code missing") };
+        let LoginAnswer::Code(code) = request_password_code(&base, &login, "fixture") else { panic!("1.0 login code missing") };
+        assert_eq!(legacy.as_str(), code.as_str());
+        let secret = Zeroizing::new("fixture & secret".into());
+        let tokens = exchange_code(&format!("{base}/token"), "owned", Some(&secret), &code, REDIRECT, "verifier", FULL_SCOPE).unwrap();
+        assert_eq!(tokens.access, "access");
+        assert_eq!(tokens.refresh.as_deref(), Some("refresh"));
+        assert_eq!(tokens.client_id, "owned");
+        assert_eq!(tokens.scope, FULL_SCOPE);
+        let renewed = refresh_with(&HttpServer, &tokens, "refresh").unwrap();
+        assert_eq!(renewed.access, "renewed");
+        assert_eq!(renewed.refresh.as_deref(), Some("rotated"));
+        server.join().unwrap();
+    }
+
     /// A registration endpoint that hands out a new id per request and counts them.
     fn fake_registration() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -825,14 +1350,17 @@ mod tests {
     fn a_client_is_registered_on_every_sign_in_and_never_reused() {
         let (url, n) = fake_registration();
         let meta = Meta { authorization: String::new(), token: String::new(), registration: Some(url), revocation: None, scope: String::new(), external: false };
-        let a = client_id(&meta, "http://127.0.0.1:1/callback", "mdmail", "openid");
-        let b = client_id(&meta, "http://127.0.0.1:1/callback", "mdmail", "openid");
+        let own = OwnClient { id: "owned".into(), secret: None };
+        assert_eq!(client_id(&meta, REDIRECT, "mdmail", FULL_SCOPE, Some(&own)), "owned");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let a = client_id(&meta, "http://127.0.0.1:1/callback", "mdmail", "openid", None);
+        let b = client_id(&meta, "http://127.0.0.1:1/callback", "mdmail", "openid", None);
         assert_eq!((a.as_str(), b.as_str()), ("dyn-1", "dyn-2"));
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
         let none = Meta { registration: None, ..meta.clone() };
-        assert_eq!(client_id(&none, "http://127.0.0.1:1/callback", "mdmail", "openid"), "mdmail");
+        assert_eq!(client_id(&none, "http://127.0.0.1:1/callback", "mdmail", "openid", None), "mdmail");
         let dead = Meta { registration: Some("http://127.0.0.1:1/register".into()), ..meta };
-        assert_eq!(client_id(&dead, "http://127.0.0.1:1/callback", "mdmail", "openid"), "mdmail");
+        assert_eq!(client_id(&dead, "http://127.0.0.1:1/callback", "mdmail", "openid", None), "mdmail");
     }
 
     #[test]
@@ -960,7 +1488,7 @@ mod tests {
         }
     }
     impl TokenServer for FakeServer {
-        fn refresh(&self, _: &str, _: &str, rt: &str) -> Result<(String, Option<String>, u64), String> {
+        fn refresh(&self, _: &Tokens, rt: &str) -> Result<(String, Option<String>, u64), String> {
             if self.dead.borrow().contains(rt) { return Err("Token request failed (400 Bad Request): invalid_grant ".into()); }
             if !self.rotate { return Ok(("access".into(), None, 3600)); }
             self.issued.set(self.issued.get() + 1);
@@ -977,7 +1505,7 @@ mod tests {
         let saved = json!({"kind":"oauth","server":"https://mail.example.test","user":"fixture","accountIds":["one"],"refresh":"current","endpoint":EP,"client":"c"});
         let login = store.save(&LoginId::from_entry(&saved), &saved).unwrap();
         let t = Tokens { access: String::new(), refresh: Some("current".into()), expires: None,
-            token_endpoint: EP.into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, scopes_requested: None, user: login.key.clone() };
+            token_endpoint: EP.into(), client_id: "c".into(), client_secret: None, password_code: false, scope: String::new(), scopes_offered: false, scopes_requested: None, user: login.key.clone() };
         let server = FakeServer::new(true, &[]);
         // A failed save retains the newest refresh token in memory.
         b.fail_writes.set(true);
@@ -1023,7 +1551,7 @@ mod tests {
             let row = store.read().unwrap().unwrap().rows.remove(0);
             let entry = store.entry(&row).unwrap();
             let tokens = Tokens { access: String::new(), refresh: entry["refresh"].as_str().map(str::to_owned), expires: None,
-                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), scope: String::new(), scopes_offered: false, scopes_requested: None, user: row.key };
+                token_endpoint: entry["endpoint"].as_str().unwrap().into(), client_id: "c".into(), client_secret: None, password_code: false, scope: String::new(), scopes_offered: false, scopes_requested: None, user: row.key };
             let _ = crate::jmap::Client::connect_oauth_with(&row.server, tokens, |tokens| {
                 refresh_saved(&store, &HttpServer, tokens).map(|(tokens, _)| tokens)
             });

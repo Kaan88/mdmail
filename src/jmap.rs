@@ -69,6 +69,7 @@ pub struct Client {
     pub base: String,
     pub account: String,
     pub username: String,
+    pub app_password: bool,
     pub login: Option<crate::oauth::LoginId>,
     local_id: String,
     pub caps: Vec<String>,
@@ -347,12 +348,12 @@ pub fn cleared_password_rejection(v: &Value) -> Option<String> {
 /// both clear the saved password.
 /// What the server's 402 "MFA code required" says: the password was right, but it cannot sign in
 /// on its own (Stalwart does not take `password$code`). Final, like a rejection: nothing to retry.
-pub const MFA_REQUIRED: &str = "This account uses two-step sign-in (2FA): sign in with single sign-on in your browser, or with an app password.";
+pub const MFA_REQUIRED: &str = "This account uses two-step sign-in. Choose browser sign-in, password and authenticator code, or an app password.";
 
 /// What a rejected password sign-in says: also the way out for an account with 2FA.
-pub const PASSWORD_REJECTED: &str = "Wrong username or password. If this account uses two-step sign-in (2FA), a password alone cannot sign in here: use Sign in with single sign-on to sign in in your browser, or sign in with an app password.";
+pub const PASSWORD_REJECTED: &str = "Wrong username or password. If this account uses two-step sign-in, choose password and authenticator code, single sign-on in your browser, or an app password.";
 
-pub const CLEARED_PASSWORD: &str = "Wrong username or password: the saved password for this account was cleared because it can no longer sign in on its own, so it was not sent to the server. Sign in with your password, in your browser (single sign-on) or with an app password; an account with two-step sign-in (2FA) needs the browser or an app password.";
+pub const CLEARED_PASSWORD: &str = "Wrong username or password: the saved password was cleared because it can no longer sign in on its own. For two-step sign-in, use your browser, your password and authenticator code, or an app password.";
 
 /// A 401 for a request sent with `sent` is worth one more try when the session's header has changed
 /// since (a password change switched it while the request was in flight).
@@ -420,8 +421,8 @@ fn fake_login_id(base: &str, account: &str) -> String {
 pub(crate) const DEFAULT_MAX_UPLOAD: usize = 50_000_000;
 
 impl Client {
-    /// Password (or app password) sign-in. There is no code argument: Stalwart does not split
-    /// `password$code`, so an account with 2FA signs in through the browser or an app password.
+    /// Basic sign-in with a password or app password. Stalwart takes an authenticator code
+    /// through its structured login endpoint, which produces OAuth tokens.
     pub fn connect(server: &str, user: &str, pass: &str) -> R<Client> {
         let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")));
         Self::open(&normalize_base(server), auth, None, user)
@@ -463,7 +464,7 @@ impl Client {
         let gate = |k: &str, d: u64| Arc::new(Gate::new(core[k].as_u64().unwrap_or(d) as usize));
         Ok(Client {
             http, auth: Arc::new(std::sync::Mutex::new(auth)), oauth: oauth.map(|t| Arc::new(std::sync::Mutex::new(t))),
-            base: base.to_string(), account, username, caps, login: None, local_id: crate::login_store::new_id(),
+            base: base.to_string(), account, username, caps, login: None, local_id: crate::login_store::new_id(), app_password: false,
             requests: gate("maxConcurrentRequests", 4), uploads: gate("maxConcurrentUpload", 4),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: std::sync::RwLock::new(s.clone()), session: s,
@@ -484,7 +485,7 @@ impl Client {
         Client {
             http: self.http.clone(), auth: self.auth.clone(), oauth: self.oauth.clone(),
             base: self.base.clone(), account: account.to_string(), username: self.username.clone(), login: self.login.clone(), local_id: self.local_id.clone(),
-            caps: self.caps.clone(), session: self.session.clone(),
+            caps: self.caps.clone(), session: self.session.clone(), app_password: self.app_password,
             live: std::sync::RwLock::new(self.live.read().unwrap().clone()),
             requests: self.requests.clone(), uploads: self.uploads.clone(),
             rejected: self.rejected.clone(),
@@ -515,7 +516,7 @@ impl Client {
         Client {
             http: http_client(None).expect("http client"), auth: Arc::new(std::sync::Mutex::new(String::new())), oauth: None,
             base: base.to_string(), account: account.to_string(), username: "ann@example.test".into(), login: None, local_id: fake_login_id(base, account),
-            caps: caps.iter().map(|c| c.to_string()).collect(),
+            caps: caps.iter().map(|c| c.to_string()).collect(), app_password: false,
             requests: Arc::new(Gate::new(4)), uploads: Arc::new(Gate::new(4)),
             rejected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             live: std::sync::RwLock::new(s.clone()), session: s,
@@ -3347,7 +3348,7 @@ fn an_oauth_login_descriptor_uses_the_jmap_username_instead_of_the_hint() {
     bob.session["username"] = json!("bob");
     bob.oauth = Some(Arc::new(std::sync::Mutex::new(crate::oauth::Tokens {
         access: "fixture".into(), refresh: Some("fixture".into()), expires: None,
-        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), scope: String::new(), scopes_offered: false, scopes_requested: None, user: String::new(),
+        token_endpoint: "https://mx.example.test/token".into(), client_id: "fixture".into(), client_secret: None, password_code: false, scope: String::new(), scopes_offered: false, scopes_requested: None, user: String::new(),
     })));
     let id = bob.login_descriptor("https://mx.example.test/Case", "alice");
     assert_eq!((&*id.user, &*id.kind, &*id.server), ("bob", "oauth", "https://mx.example.test/Case"));
@@ -6587,7 +6588,7 @@ mod tests {
         });
         let tokens_in = crate::oauth::Tokens {
             access: "old-access".into(), refresh: Some("r1".into()), expires: None,
-            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "mdmail-test".into(), scope: String::new(), scopes_offered: false, scopes_requested: None, user: String::new(),
+            token_endpoint: format!("http://127.0.0.1:{port}/token"), client_id: "mdmail-test".into(), client_secret: None, password_code: false, scope: String::new(), scopes_offered: false, scopes_requested: None, user: String::new(),
         };
         let c = Client::connect_oauth(&format!("http://127.0.0.1:{port}"), tokens_in).unwrap();
         assert_eq!(tokens.load(Ordering::SeqCst), 0);

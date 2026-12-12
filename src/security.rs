@@ -241,14 +241,29 @@ pub fn check_singleton_set(responses: &[Value], method: &str, fallback: &str) ->
 
 /// A created app password or API key: its id and the secret, which the server shows once.
 pub fn parse_created_credential(responses: &[Value], kind: Kind) -> Result<(String, String), String> {
-    let r = result_of(responses, kind.set_method())?;
-    if let Some(e) = r["notCreated"].get("new") { return Err(set_failure(e, &format!("The {} was not created.", kind.noun()))); }
+    if let Some(description) = responses.iter().find(|r| r[0] == "error").and_then(|r| r[1]["description"].as_str()) {
+        if cannot_grant(description) { return Err(credential_creation_error(description.into())); }
+    }
+    let r = result_of(responses, kind.set_method()).map_err(credential_creation_error)?;
+    if let Some(e) = r["notCreated"].get("new") {
+        return Err(credential_creation_error(set_failure(e, &format!("The {} was not created.", kind.noun()))));
+    }
     let c = &r["created"]["new"];
     match (c["id"].as_str(), c["secret"].as_str()) {
         (Some(id), Some(s)) if !id.is_empty() && !s.is_empty() => Ok((id.to_string(), s.to_string())),
         _ => Err("The server did not return the new credential.".into()),
     }
 }
+
+fn credential_creation_error(error: String) -> String {
+    if cannot_grant(&error) {
+        "Your current sign-in cannot grant all the permissions for this credential. In Password & sign-in, set up Your own sign-in client with full access and sign in again.".into()
+    } else {
+        error
+    }
+}
+
+fn cannot_grant(error: &str) -> bool { error.to_ascii_lowercase().contains("not authorized to grant permissions") }
 
 pub fn check_created_public_key(responses: &[Value]) -> Result<String, String> {
     let r = result_of(responses, "x:PublicKey/set")?;
@@ -396,6 +411,16 @@ pub fn qr_modules(text: &str) -> Option<(usize, Vec<bool>)> {
 pub struct Shown { pub label: String, pub secret: String, pub kind: Kind }
 
 #[derive(Default)]
+enum OwnClientState {
+    #[default]
+    Unavailable,
+    Reading,
+    ReadFailed(String),
+    Ready,
+    Saving,
+}
+
+#[derive(Default)]
 pub struct State {
     /// The page has been loaded for this account at least once.
     pub checked: bool,
@@ -410,7 +435,15 @@ pub struct State {
     pub account: String,
     /// Password sessions only: a single-sign-on or token session has no password to change.
     pub password_session: bool,
+    sign_in_method: &'static str,
+    own_client: OwnClientState,
+    client_status: String,
+    client_id: String,
+    client_secret: zeroize::Zeroizing<String>,
+    client_has_secret: bool,
+    client_remove_secret: bool,
     pub otp_enabled: bool,
+    otp_checked: bool,
     pub app_passwords: Vec<Credential>,
     pub api_keys: Vec<Credential>,
     pub api_keys_available: bool,
@@ -434,6 +467,22 @@ pub struct State {
 }
 
 impl State {
+    pub fn own_client_ready(&self) -> bool { matches!(self.own_client, OwnClientState::Ready) }
+
+    fn attach(&mut self, c: &Client, key: &str) {
+        if !self.owner.is_empty() && self.owner != key { self.reset(); }
+        let tokens = c.tokens();
+        self.password_session = tokens.is_none();
+        self.sign_in_method = match tokens {
+            Some(t) if t.password_code => "Password and authenticator code",
+            Some(_) => "Single sign-on in your browser",
+            None if c.app_password => "App password",
+            None => "Password or app password",
+        };
+        self.account.clone_from(&c.username);
+        self.owner = key.into();
+    }
+
     /// Drop everything typed or shown: passwords, codes, the new secret, the TOTP secret.
     /// Everything of this page session goes: the account it was for, what was typed, the secrets and
     /// the lists. The epoch moves on, so a job or load still running for the old page cannot write
@@ -451,6 +500,8 @@ impl State {
         self.pk_key.clear();
         self.confirm.clear();
         self.enc_pick = None;
+        self.client_secret = Default::default();
+        self.client_remove_secret = false;
     }
 }
 
@@ -501,9 +552,31 @@ fn credential_rows(out: &mut Vec<SettingRow>, st: &State, kind: Kind) {
 /// The page's rows; `None` when the account has no management capability (the page keeps only what
 /// it had before: the section is hidden, as in Bulwark).
 pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
-    st.cap?;
+    let show_own_client = !matches!(st.own_client, OwnClientState::Unavailable);
+    if st.cap.is_none() && !show_own_client { return None; }
     let mut out = vec![];
     if !st.status.is_empty() { out.push(row("value", "", &st.status, "", "", false)); }
+    if show_own_client {
+        out.push(row("section", "", "Sign-in", &format!("How mdmail signs in to {}.", st.account), "", false));
+        out.push(row("value", "", "How you sign in", st.sign_in_method, "", false));
+        out.push(row("button", "server.sec.client.again", "", "", "Sign in again…", false));
+        if st.otp_checked && !st.password_session {
+            out.push(row("value", "", "Two-step sign-in", if st.otp_enabled { "On" } else { "Off" }, "", false));
+        }
+        out.push(row("section", "", "Your own sign-in client", "Advanced. Use a client registered in Stalwart with full access to grant AI and archive permissions to app passwords and API keys. Register the redirect address http://127.0.0.1:8791/callback.", "", false));
+        if !st.client_status.is_empty() { out.push(row("value", "", &st.client_status, "", "", false)); }
+        match &st.own_client {
+            OwnClientState::Reading => out.push(row("value", "", "Reading the sign-in client…", "", "", false)),
+            OwnClientState::ReadFailed(error) => {
+                out.push(row("value", "", error, "", "", false));
+                out.push(row("button", "server.sec.client.reload", "", "", "Retry reading sign-in client", false));
+            }
+            OwnClientState::Saving => out.push(row("value", "", "Saving the sign-in client…", "", "", false)),
+            OwnClientState::Ready => own_client_rows(st, &mut out),
+            OwnClientState::Unavailable => {}
+        }
+    }
+    if st.cap.is_none() { return Some(out); }
     if st.password_session {
         out.push(row("section", "", "Change password", "Your new password signs this app in at once. Other apps and devices need it too.", "", false));
         out.push(row("password", "server.sec.pw.cur", "Current password", "", &st.pw_cur, false));
@@ -539,6 +612,17 @@ pub fn rows(st: &State) -> Option<Vec<SettingRow>> {
     if st.api_keys_available { credential_rows(&mut out, st, Kind::ApiKey); }
     if st.crypto_available { crypto_rows(&mut out, st); }
     Some(out)
+}
+
+fn own_client_rows(st: &State, out: &mut Vec<SettingRow>) {
+    out.push(row("text", "server.sec.client.id", "Client ID", "Leave blank to use mdmail’s client.", &st.client_id, false));
+    let hint = if st.client_has_secret { "A secret is saved. Leave blank to keep it for this client ID." }
+        else { "Optional. Enter it if the Stalwart client requires one." };
+    out.push(row("password", "server.sec.client.secret", "Client secret", hint, &st.client_secret, false));
+    if st.client_has_secret {
+        out.push(row("toggle", "server.sec.client.remove-secret", "Clear the saved secret", "", "", st.client_remove_secret));
+    }
+    out.push(row("button", "server.sec.client.save", "", "", "Save sign-in client", false));
 }
 
 fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
@@ -588,9 +672,20 @@ fn crypto_rows(out: &mut Vec<SettingRow>, st: &State) {
 
 /// Typing in a field of the page. Nothing is sent.
 pub fn edit(st: &mut State, field: &str, value: &Value) {
+    let text = || value.as_str().unwrap_or("").to_string();
+    if field.starts_with("client.") {
+        if st.own_client_ready() {
+            match field {
+                "client.id" => st.client_id = text(),
+                "client.secret" => st.client_secret = zeroize::Zeroizing::new(text()),
+                "client.remove-secret" => st.client_remove_secret = value.as_bool().unwrap_or(false),
+                _ => {}
+            }
+        }
+        return;
+    }
     st.confirm.clear();
     st.confirm_at = None;
-    let text = || value.as_str().unwrap_or("").to_string();
     match field {
         "pw.cur" => st.pw_cur = text(),
         "pw.new" => st.pw_new = text(),
@@ -615,6 +710,75 @@ pub fn edit(st: &mut State, field: &str, value: &Value) {
 }
 
 pub type Job = Box<dyn FnOnce(&Client, &Shared) -> Result<(), String> + Send>;
+
+pub fn read_own_client(c: &Client, cache: &Shared) -> Option<Job> {
+    read_own_client_with(c, cache, |login| crate::oauth::own_client(&login.server, &login.user))
+}
+
+pub(crate) fn read_own_client_with(c: &Client, cache: &Shared, read: impl FnOnce(&crate::oauth::LoginId) -> Result<Option<crate::oauth::OwnClient>, String> + Send + 'static) -> Option<Job> {
+    let login = c.sync_login()?.clone();
+    let owner = c.state_key();
+    let epoch = {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        g.sec.attach(c, &owner);
+        if matches!(g.sec.own_client, OwnClientState::Reading | OwnClientState::Saving) { return None; }
+        g.sec.own_client = OwnClientState::Reading;
+        g.sec.client_status.clear();
+        g.sec.epoch
+    };
+    Some(Box::new(move |c, cache| {
+        let own = read(&login);
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !owns(&g.sec, epoch, &owner, &c.state_key()) { return Ok(()); }
+        g.sec.own_client = match own {
+            Ok(own) => {
+                g.sec.client_has_secret = own.as_ref().is_some_and(|c| c.secret.is_some());
+                g.sec.client_id = own.map_or_else(String::new, |c| c.id);
+                OwnClientState::Ready
+            }
+            Err(error) => OwnClientState::ReadFailed(error),
+        };
+        Ok(())
+    }))
+}
+
+pub fn save_own_client_job(st: &mut State) -> Option<Job> {
+    if !st.own_client_ready() { return None; }
+    let id = st.client_id.trim().to_owned();
+    let secret = std::mem::take(&mut st.client_secret);
+    let remove_secret = st.client_remove_secret;
+    if id.len() > 256 || id.chars().any(char::is_control) || secret.len() > 1024 {
+        st.client_status = "Check the length and characters of the client ID and secret.".into();
+        return None;
+    }
+    if id.is_empty() && !secret.is_empty() {
+        st.client_status = "Enter the client ID for this secret.".into();
+        return None;
+    }
+    st.own_client = OwnClientState::Saving;
+    st.client_status.clear();
+    let (epoch, owner) = (st.epoch, st.owner.clone());
+    Some(Box::new(move |c, cache| {
+        let key = c.state_key();
+        if !owns(&cache.lock().unwrap_or_else(|e| e.into_inner()).sec, epoch, &owner, &key) { return Ok(()); }
+        let saved = c.sync_login().ok_or_else(|| "Open Password & sign-in from a signed-in account.".to_owned())
+            .and_then(|login| crate::oauth::save_own_client(login, &id, &secret, remove_secret));
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !owns(&g.sec, epoch, &owner, &key) { return Ok(()); }
+        g.sec.own_client = OwnClientState::Ready;
+        match saved {
+            Ok(has_secret) => {
+                g.sec.client_id = id;
+                g.sec.client_has_secret = has_secret;
+                g.sec.client_remove_secret = false;
+                g.sec.client_status = "Sign-in client saved. Sign in again to use it.".into();
+            }
+            Err(error) => g.sec.client_status = error,
+        }
+        Ok(())
+    }))
+}
+
 /// What a finished job changes on the page; dropped when the page was reset while it ran.
 type Update = Box<dyn FnOnce(&mut State) + Send>;
 
@@ -815,7 +979,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
                 let forgot = clear_remembered_password(c, &pw);
                 Ok(Box::new(move |s: &mut State| {
                     s.totp = None; s.totp_pw.clear(); s.totp_code.clear(); s.otp_enabled = true;
-                    s.status = if forgot { "Two-step sign-in is on. Your remembered password was cleared: next time, sign in with single sign-on in your browser or with an app password.".into() }
+                    s.status = if forgot { "Two-step sign-in is on. Your remembered password was cleared. Next time, use your browser, your password and authenticator code, or an app password.".into() }
                         else { "Two-step sign-in is on.".into() };
                 }) as Update)
             })
@@ -842,7 +1006,7 @@ fn button_at(st: &mut State, what: &str, now: std::time::Instant) -> Option<Job>
             if kind == Kind::ApiKey && !st.api_keys_available { return None; }
             if !confirmed { arm(st); return noop(); }
             run(st, move |c| {
-                let r = send(c, create_credential_calls(&c.account, kind, &input))?;
+                let r = send(c, create_credential_calls(&c.account, kind, &input)).map_err(credential_creation_error)?;
                 let (_id, secret) = parse_created_credential(&r, kind)?;
                 Ok(Box::new(move |s: &mut State| {
                     if kind == Kind::AppPassword { s.app_desc.clear(); s.app_expires.clear(); s.app_ips.clear(); }
@@ -966,17 +1130,12 @@ fn store_mail_apps(cache: &Shared, epoch: u64, apps: Option<crate::mail_apps::Ma
 
 fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     let cap = management_capability(&c.session, &c.account);
-    let password_session = c.tokens().is_none();
     let key = c.state_key();
     let epoch = {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        // another account than the one this page state was made for: nothing of it stays
-        if !g.sec.owner.is_empty() && g.sec.owner != key { g.sec.reset(); }
+        g.sec.attach(c, &key);
         g.sec.checked = true;
         g.sec.cap = cap;
-        g.sec.password_session = password_session;
-        g.sec.account = c.username.clone();
-        g.sec.owner = key;
         g.sec.epoch
     };
     let Some(cap) = cap else {
@@ -1016,6 +1175,7 @@ fn load_page(c: &Client, cache: &Shared) -> Result<(), String> {
     let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
     if g.sec.epoch != epoch { return Ok(()); }
     g.sec.otp_enabled = info.otp_enabled;
+    g.sec.otp_checked = true;
     g.sec.app_passwords = apps;
     g.sec.api_keys = keys;
     g.sec.api_keys_available = info.api_keys_available;
@@ -1033,7 +1193,7 @@ mod tests {
     #[test]
     fn sign_in_again_is_said_only_for_a_forbidden_browser_sign_in_missing_an_offered_scope() {
         let plain = crate::jmap::method_error(&json!({"type": "forbidden"}));
-        let tok = |scope: &str, offered: bool| crate::oauth::Tokens { access: String::new(), refresh: None, expires: None, token_endpoint: String::new(), client_id: String::new(), scope: scope.into(), scopes_offered: offered, scopes_requested: None, user: String::new() };
+        let tok = |scope: &str, offered: bool| crate::oauth::Tokens { access: String::new(), refresh: None, expires: None, token_endpoint: String::new(), client_id: String::new(), client_secret: None, password_code: false, scope: scope.into(), scopes_offered: offered, scopes_requested: None, user: String::new() };
         let all = "openid urn:stalwart:oauth:scope:security urn:stalwart:oauth:scope:settings";
         assert!(explain(plain.clone(), Some(&tok("openid", true))).contains("sign in again"));
         assert!(explain(plain.clone(), Some(&tok("", false))).contains("sign in again"), "a session from before the scopes were recorded");
@@ -1433,6 +1593,22 @@ mod tests {
         st.api_keys_available = false; st.crypto_available = false;
         let r = rows(&st).unwrap();
         assert!(!r.iter().any(|x| x.key == "server.sec.key.create" || x.key == "server.sec.pk.add"));
+    }
+
+    #[test]
+    fn creation_permission_errors_point_to_the_own_client_setting() {
+        for kind in [Kind::AppPassword, Kind::ApiKey] {
+            let description = "You are not authorized to grant permissions: interactAi, sysArchivedItemQuery";
+            for responses in [
+                vec![json!([kind.set_method(), {"notCreated": {"new": {"type": "forbidden", "description": description}}}, "0"])],
+                vec![json!(["error", {"type": "forbidden", "description": description}, "0"])],
+            ] {
+                let error = parse_created_credential(&responses, kind).unwrap_err();
+                assert!(error.contains("Password & sign-in") && error.contains("Your own sign-in client"));
+                assert!(!error.contains("interactAi"));
+            }
+        }
+        assert_eq!(credential_creation_error("Other server refusal.".into()), "Other server refusal.");
     }
 
     #[test]

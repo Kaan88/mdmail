@@ -597,6 +597,7 @@ impl Shell {
         let parts = sp::server_parts(&tab);
         if parts.is_empty() { return; }
         let (c, srv) = (client.clone(), self.srv.clone());
+        if tab == crate::settings::page::SECURITY { self.settings_own_client(false); }
         if let Some(page) = self.settings_page.as_mut() {
             page.server_loading = true;
             page.load();
@@ -611,6 +612,30 @@ impl Shell {
                 cx.request_redraw_all();
             });
         }));
+    }
+
+    /// The sign-in client is stored on this device, so its read or save can finish while
+    /// JMAP account security is still loading.
+    fn settings_own_client(&mut self, save: bool) {
+        let Session::Live { client, .. } = &self.session else { return; };
+        let (c, srv) = (client.clone(), self.srv.clone());
+        let job = if save {
+            crate::security::save_own_client_job(&mut srv.lock().unwrap_or_else(|e| e.into_inner()).sec)
+        } else {
+            crate::security::read_own_client(&c, &srv)
+        };
+        if let Some(p) = self.settings_page.as_mut() { p.load(); }
+        let Some(job) = job else { return; };
+        std::thread::spawn(move || {
+            let _ = job(&c, &srv);
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&c) || sh.view != RailItem::Settings { return; }
+                if let Some(p) = sh.settings_page.as_mut().filter(|p| p.tab_id() == crate::settings::page::SECURITY) {
+                    p.load();
+                    cx.request_redraw_all();
+                }
+            });
+        });
     }
 
     /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
@@ -1046,6 +1071,23 @@ impl Shell {
             }
             k if k.starts_with(crate::shared_mail::ACTION) => self.all_mail_setting(cx, k),
             crate::security::SIGN_IN_AGAIN_KEY => self.sign_in_again(cx, "Sign in with your password or an app password to use that page."),
+            "server.sec.client.save" | "server.sec.client.reload" => {
+                self.settings_own_client(key == "server.sec.client.save");
+                cx.request_redraw_all();
+            }
+            "server.sec.client.again" => {
+                let Some(account) = self.accounts.get(self.active).cloned() else { return; };
+                let two_step = self.srv.lock().unwrap_or_else(|e| e.into_inner()).sec.otp_enabled;
+                self.repair_account_row(cx, &account);
+                if self.signin.repair_login.as_deref() == Some(account.login.key.as_str()) {
+                    self.signin.remember = !account.login.sign_again;
+                    if two_step {
+                        self.signin.landed(Err(crate::jmap::MFA_REQUIRED.into()));
+                        self.focus.focus(Fid::Sign(signin::Part::Sso));
+                    }
+                    self.switch_settings_tab = Some(crate::settings::page::SECURITY.into());
+                }
+            }
             "server.rule.reload" => {
                 self.settings_server_tab.clear();
                 self.settings_server_load();
@@ -1747,15 +1789,7 @@ impl Shell {
                 Err(_) => "usage: settings scroll DY".into(),
             },
             "tab" => if page.open_id(arg) { format!("tab {}", page.tab_id()) } else { format!("error no page {arg}") },
-            "rows" => page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
-                match r.kind.as_str() {
-                    "password" if r.key.starts_with("ai.") => String::new(),
-                    "toggle" | "model" => r.on.to_string(),
-                    "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
-                    // typed and refused, not the saved value
-                    _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
-                    _ => r.text.clone(),
-                }, r.label)).collect::<Vec<_>>().join(" | "),
+            "rows" => diagnostic_rows(page),
             "ai-key-shown" if page.tab_id() == crate::settings::page::AI => page.row_by_key(crate::settings::page::AI, arg).is_some_and(|i| page.form.is_secret_shown(i as u32)).to_string(),
             "popup" => if page.dropdown_open() { "open".into() } else { "closed".into() },
             // set N on|off|<choice index>|<text>: as the form would report it
@@ -1859,6 +1893,18 @@ impl Shell {
     }
 }
 
+fn diagnostic_rows(page: &sp::Page) -> String {
+    page.rows.iter().enumerate().map(|(i, r)| format!("{i} {} {} {} {}", r.kind, if r.key.is_empty() { "-" } else { &r.key },
+        match r.kind.as_str() {
+            "password" => String::new(),
+            "toggle" | "model" => r.on.to_string(),
+            "select" => r.options.get(r.index as usize).cloned().unwrap_or_default(),
+            // Typed and refused, not the saved value.
+            _ if page.refused_text(&r.key).is_some() => format!("refused:{}", r.text),
+            _ => r.text.clone(),
+        }, r.label)).collect::<Vec<_>>().join(" | ")
+}
+
 /// Reports a Settings write as done when it goes: with the job's own outcome once the job ran
 /// ([`answered`](Self::answered)), as failed when it never finished (a panicking job). The job's
 /// closure owns it, so the report comes after the job and never before.
@@ -1934,6 +1980,25 @@ pub(super) fn update_ready_notice(announced: &mut String, ready: bool, version: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_rows_diagnostic_masks_every_password_row() {
+        use super::*;
+        use crate::ui_types::SettingRow;
+        let mut page = sp::Page::new(false, settings::Account::default());
+        for (key, value, kind) in [
+            ("ai.key", "assistant-fixture", "password"),
+            ("server.sec.client.secret", "client-fixture", "password"),
+            ("server.sec.pw.cur", "account-fixture", "password"),
+            ("server.sec.client.id", "visible-client-id", "text"),
+        ] {
+            page.rows.push(SettingRow { kind: kind.into(), key: key.into(), text: value.into(), ..Default::default() });
+        }
+        let output = diagnostic_rows(&page);
+        assert!(!output.contains("fixture"), "{output}");
+        assert!(output.contains("password server.sec.client.secret"));
+        assert!(output.contains("visible-client-id"));
+    }
+
     #[test]
     fn a_refused_field_returns_a_notice_when_leaving_settings() {
         use super::*;

@@ -1638,7 +1638,8 @@ impl Page {
         let key = if r.kind == "rule" { format!("server.rule.toggle:{}", r.key) } else { r.key.clone() };
         if key.starts_with("server.") && self.waits_for_key(&key) {
             self.load();
-            return Act::Say(self.wait_text().into());
+            let message = if key.starts_with("server.sec.client.") { "The sign-in client settings are still loading or saving." } else { self.wait_text() };
+            return Act::Say(message.into());
         }
         if key.starts_with("server.") { return Act::Server(key, json_of(&v)); }
         if r.key == ai::TAB && self.tab_id() == crate::settings::page::AI {
@@ -1809,6 +1810,9 @@ impl Page {
     }
 
     pub fn waits_for_key(&self, key: &str) -> bool {
+        if matches!(key, "server.sec.client.id" | "server.sec.client.secret" | "server.sec.client.remove-secret" | "server.sec.client.save") {
+            return !self.srv.as_ref().is_some_and(|c| c.lock().unwrap_or_else(|e| e.into_inner()).sec.own_client_ready());
+        }
         if !self.waits_for_server() { return false; }
         if key.starts_with("server.rule.") || key == "server.sieve.text" {
             return !self.srv.as_ref().is_some_and(|c| {
@@ -3902,6 +3906,60 @@ mod tests {
         assert!(p.open_id("organize"));
         assert_eq!(p.tab_id(), "folders");
         assert!(p.waits_for_server());
+    }
+
+    #[test]
+    fn own_client_and_jmap_security_fail_independently() {
+        use crate::{jmap::Client, security, server_settings};
+        for local_ok in [false, true] {
+            let mut client = Client::fake("http://127.0.0.1:1", "a", &[], move |calls| {
+                if calls[0][0] == "x:AccountPassword/get" {
+                    if local_ok { return Err("JMAP security unavailable".into()); }
+                    return Ok(vec![
+                        json!(["x:AccountPassword/get", {"list": [{}]}, "0"]),
+                        json!(["x:AppPassword/query", {"ids": []}, "1"]),
+                        json!(["x:ApiKey/query", {"ids": []}, "2"]),
+                    ]);
+                }
+                Err("Fixture does not offer this method.".into())
+            });
+            client.session["accounts"]["a"]["accountCapabilities"][security::CAPABILITIES[0]] = json!({});
+            let login = client.login_descriptor(&client.base, &client.username).new();
+            client.bind_login(login, false);
+            let mut page = Page::new(false, settings::Account::default());
+            assert!(page.open_id(settings::page::SECURITY));
+            let cache = server_settings::Shared::default();
+            page.srv = Some(cache.clone());
+            server_settings::set_account(&cache, &client.state_key());
+            server_settings::claim_client(&cache, &client);
+
+            let read = security::read_own_client_with(&client, &cache, move |_| {
+                if local_ok { Ok(None) } else { Err("Credential store unavailable".into()) }
+            }).unwrap();
+            assert!(page.waits_for_key("server.sec.client.id"));
+            read(&client, &cache).unwrap();
+            server_settings::load("security", &client, &cache);
+            page.server_ready = cache.lock().unwrap().error.is_empty();
+            page.load();
+
+            if local_ok {
+                assert!(!page.server_ready);
+                assert!(page.waits_for_key("server.sec.app.create"));
+                assert!(!page.waits_for_key("server.sec.client.save"));
+                let row = page.rows.iter().position(|r| r.key == "server.sec.client.id").unwrap();
+                assert_eq!(page.apply(row as u32, FormValue::Text("my-client".into())),
+                    Act::Server("server.sec.client.id".into(), json!("my-client")));
+                server_settings::edit("server.sec.client.id", &json!("my-client"), &cache);
+                assert!(security::save_own_client_job(&mut cache.lock().unwrap().sec).is_some());
+            } else {
+                assert!(page.server_ready);
+                assert!(!page.waits_for_key("server.sec.app.create"));
+                assert!(page.rows.iter().any(|r| r.key == "server.sec.app.create"));
+                assert!(page.waits_for_key("server.sec.client.save"));
+                assert!(page.rows.iter().any(|r| r.key == "server.sec.client.reload"));
+                assert!(page.rows.iter().any(|r| r.label == "Credential store unavailable"));
+            }
+        }
     }
 
     #[test]

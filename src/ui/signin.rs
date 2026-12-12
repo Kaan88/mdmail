@@ -18,6 +18,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+use zeroize::{Zeroize, Zeroizing};
 
 /// The form's fields, in Tab order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -29,10 +30,13 @@ impl Field {
 
 /// The other things on the form that take a press or the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, Cancel, Retry, Manage }
+pub enum Part { Field(Field), ShowPassword, Remember, SignIn, Sso, Cancel, Retry, Manage, UseCode, UseAppPassword, Change, OtherWays, Code, ReopenBrowser }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Method { Password, Sso }
+pub enum Method { Password, Sso, PrepareCode, PasswordCode }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage { Form, Choose, Password, Code, AppPassword }
 
 #[derive(Default)]
 enum Discovery {
@@ -48,6 +52,8 @@ enum Discovery {
 pub enum Attempt {
     Form { server: String, user: String, pass: String, remember: bool },
     Sso { server: String, user: String, remember: bool },
+    PreparePasswordCode { server: String, user: String },
+    PasswordCode { server: String, user: String, pass: Zeroizing<String>, code: Zeroizing<String>, remember: bool },
 }
 
 // the password and the code are not printed
@@ -58,6 +64,8 @@ impl std::fmt::Debug for Attempt {
                 .field("server", server).field("user", user).field("pass", &"<hidden>")
                 .field("remember", remember).finish(),
             Attempt::Sso { server, user, remember } => f.debug_struct("Sso").field("server", server).field("user", user).field("remember", remember).finish(),
+            Attempt::PreparePasswordCode { .. } => f.debug_struct("PreparePasswordCode").finish_non_exhaustive(),
+            Attempt::PasswordCode { .. } => f.debug_struct("PasswordCode").finish_non_exhaustive(),
         }
     }
 }
@@ -68,11 +76,18 @@ pub struct SignIn {
     pub fields: [(FramedField, FieldInput); 3],
     pub show_password: bool,
     pub remember: bool,
+    stage: Stage,
+    two_step: bool,
+    pending_password: Option<Zeroizing<String>>,
+    prepared_code: Option<Arc<crate::oauth::PreparedPasswordCode>>,
+    code: Zeroizing<[u8; 6]>,
+    digit: usize,
     pub busy: bool,
     /// The number of the attempt that is running (or ran last): an answer lands only for it.
     pub attempt: u64,
     /// The busy attempt is single sign-on in the browser (Cancel is offered).
     pub sso_busy: bool,
+    pub browser_url: Option<String>,
     discovery: Discovery,
     waiting_for_server: Option<Method>,
     /// The saved sign-in could not be tried for lack of a network: "Try again" is offered.
@@ -127,7 +142,7 @@ impl SignIn {
         fields[0].0.field_mut().set_text(user);
         fields[1].0.field_mut().set_text(server);
         fields[2].0.field_mut().set_secret(true);
-        SignIn { fields, show_password: false, remember: true, busy: false, attempt: 0, sso_busy: false, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
+        SignIn { fields, stage: Stage::Form, two_step: false, pending_password: None, prepared_code: None, code: Zeroizing::new([0; 6]), digit: 0, show_password: false, remember: true, busy: false, attempt: 0, sso_busy: false, browser_url: None, discovery: Discovery::Idle, waiting_for_server: None, retry: false, manage_accounts: false, repair_login: None, status: String::new(), error: false, parts: Vec::new(), drawn: 0.0, scroll: 0.0, max_scroll: 0.0, view: Rect::default(), revealed: None, seen: (String::new(), false), anchor: None, placed_at: (0.0, 0.0), shape: (0.0, false, false, 1.0), moved: false, card: Rect::default() }
     }
 
     pub fn text(&self, f: Field) -> &str { self.fields[f as usize].0.text() }
@@ -135,7 +150,213 @@ impl SignIn {
     pub fn set_text(&mut self, f: Field, t: &str) { self.fields[f as usize].0.field_mut().set_text(t); }
 
     /// The fields shown.
-    pub fn shown(&self) -> Vec<Field> { Field::ALL.to_vec() }
+    pub fn shown(&self) -> Vec<Field> {
+        match self.stage {
+            Stage::Form => Field::ALL.to_vec(),
+            Stage::Password | Stage::AppPassword if !self.two_step => Field::ALL.to_vec(),
+            Stage::Choose => vec![],
+            Stage::Code if self.pending_password.is_some() || self.busy => vec![],
+            _ => vec![Field::Password],
+        }
+    }
+
+    fn can_show_password(&self) -> bool { matches!(self.stage, Stage::Form | Stage::AppPassword) }
+
+    pub fn app_password(&self) -> bool { self.stage == Stage::AppPassword }
+
+    pub fn primary_method(&self) -> Method {
+        match self.stage {
+            Stage::Password => Method::PrepareCode,
+            Stage::Code => Method::PasswordCode,
+            _ => Method::Password,
+        }
+    }
+
+    pub fn start_code(&mut self) -> Part {
+        self.stage = Stage::Password;
+        self.hide_password();
+        self.clear_note();
+        Part::Field(if self.text(Field::Email).is_empty() { Field::Email } else { Field::Password })
+    }
+
+    pub fn start_app_password(&mut self) -> Part {
+        self.stage = Stage::AppPassword;
+        self.clear_note();
+        Part::Field(if self.text(Field::Email).is_empty() { Field::Email } else { Field::Password })
+    }
+
+    pub fn change_method(&mut self, change_account: bool) -> Part {
+        self.clear_secrets();
+        if change_account { self.two_step = false; }
+        self.stage = if self.two_step { Stage::Choose } else { Stage::Form };
+        self.clear_note();
+        if self.two_step { Part::UseCode } else { Part::Field(Field::Email) }
+    }
+
+    fn clear_note(&mut self) {
+        self.error = false;
+        self.status.clear();
+        self.scroll = 0.0;
+        self.anchor = None;
+        self.revealed = None;
+    }
+
+    fn hide_password(&mut self) {
+        self.show_password = false;
+        self.fields[Field::Password as usize].0.field_mut().set_secret(true);
+    }
+
+    fn clear_secrets(&mut self) {
+        self.hide_password();
+        self.fields[Field::Password as usize].0.field_mut().clear();
+        self.pending_password = None;
+        self.prepared_code = None;
+        self.code.zeroize();
+        self.digit = 0;
+    }
+
+    fn take_password(&mut self) -> Zeroizing<String> {
+        let pass = Zeroizing::new(self.text(Field::Password).to_owned());
+        self.hide_password();
+        self.fields[Field::Password as usize].0.field_mut().clear();
+        pass
+    }
+
+    pub fn next_focus(&self) -> Option<Part> {
+        match self.stage {
+            Stage::Choose => Some(Part::Sso),
+            Stage::Code if self.pending_password.is_some() => Some(Part::Code),
+            Stage::Code => Some(Part::Field(Field::Password)),
+            _ => None,
+        }
+    }
+
+    pub fn code_layout(r: Rect, digit: usize) -> Rect {
+        let w = ((r.w - 30.0) / 6.0).min(42.0);
+        Rect::new(r.x + digit as f32 * (w + 6.0), r.y, w, r.h)
+    }
+
+    pub fn code_click(&mut self, x: f32, y: f32) {
+        if let Some(r) = self.rect(Part::Code) {
+            if let Some(i) = (0..6).find(|&i| Self::code_layout(r, i).contains(x, y)) { self.digit = i; }
+        }
+    }
+
+    pub fn code_input(&mut self, text: &str) {
+        if !text.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_whitespace() || b == b'-') { return; }
+        let mut digits = text.bytes().filter(u8::is_ascii_digit);
+        let count = digits.clone().count();
+        if count > self.code.len() { return; }
+        if count == 0 { return; }
+        if count >= self.code.len() { self.digit = 0; }
+        for slot in &mut self.code[self.digit..] {
+            let Some(digit) = digits.next() else { break; };
+            *slot = digit;
+            self.digit = (self.digit + 1).min(5);
+        }
+    }
+
+    pub fn code_key(&mut self, key: &mdshared_ui::keys::KeyName) -> bool {
+        use mdshared_ui::keys::KeyName::*;
+        match key {
+            Left => self.digit = self.digit.saturating_sub(1),
+            Right => self.digit = (self.digit + 1).min(5),
+            Home => self.digit = 0,
+            End => self.digit = 5,
+            Backspace => {
+                if self.code[self.digit] == 0 { self.digit = self.digit.saturating_sub(1); }
+                self.code[self.digit] = 0;
+            }
+            Delete => self.code[self.digit] = 0,
+            _ => return false,
+        }
+        true
+    }
+
+    fn code_complete(&self) -> bool { self.code.iter().all(u8::is_ascii_digit) }
+
+    pub fn is_preparing_code(&self) -> bool { self.busy && self.stage == Stage::Password && self.pending_password.is_some() }
+
+    pub fn can_cancel(&self) -> bool { self.sso_busy || self.busy && self.stage == Stage::Code || self.is_preparing_code() }
+
+    pub fn prepared_code(&self) -> Option<Arc<crate::oauth::PreparedPasswordCode>> { self.prepared_code.clone() }
+
+    pub fn prepared_for(&mut self, id: u64, result: Result<crate::oauth::PreparedPasswordCode, String>) -> bool {
+        if id != self.attempt || !self.is_preparing_code() { return false; }
+        match result {
+            Ok(prepared) => {
+                self.prepared_code = Some(Arc::new(prepared));
+                self.stage = Stage::Code;
+                self.busy = false;
+                self.clear_note();
+            }
+            Err(error) => self.landed(Err(error)),
+        }
+        true
+    }
+
+    fn actions(&self) -> Vec<(Part, &'static str)> {
+        if self.sso_busy && self.stage != Stage::Form {
+            let mut actions = vec![(Part::Cancel, "Cancel")];
+            if self.browser_url.is_some() { actions.push((Part::ReopenBrowser, "Open the page again")); }
+            return actions;
+        }
+        match self.stage {
+            Stage::Form => vec![(Part::SignIn, "Sign in"), (
+                if self.sso_busy { Part::Cancel } else { Part::Sso },
+                if self.sso_busy { "Cancel" } else { "Sign in with single sign-on" },
+            ), (Part::UseCode, "Password and authenticator code"), (Part::UseAppPassword, "App password")],
+            Stage::Choose => vec![(Part::Sso, "Sign in with your browser"),
+                (Part::UseCode, "Password and authenticator code"), (Part::UseAppPassword, "App password"), (Part::Change, "Change account")],
+            Stage::Password if self.is_preparing_code() => vec![(Part::Cancel, "Cancel")],
+            Stage::Password => vec![(Part::SignIn, "Continue"), (Part::OtherWays, "Other ways to sign in")],
+            Stage::Code if self.busy => vec![(Part::SignIn, "Signing in…"), (Part::Cancel, "Cancel")],
+            Stage::Code | Stage::AppPassword => vec![(Part::SignIn, "Sign in"), (Part::OtherWays, "Other ways to sign in")],
+        }
+    }
+
+    pub fn stops(&self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        if self.retry && !self.busy { parts.push(Part::Retry); }
+        for f in self.shown() {
+            parts.push(Part::Field(f));
+            if f == Field::Password && self.can_show_password() { parts.push(Part::ShowPassword); }
+        }
+        if self.stage == Stage::Code && !self.busy { parts.push(Part::Code); }
+        if self.show_remember() { parts.push(Part::Remember); }
+        parts.extend(self.actions().into_iter().map(|(p, _)| p));
+        if self.manage_accounts && !self.busy { parts.push(Part::Manage); }
+        parts
+    }
+
+    fn show_remember(&self) -> bool {
+        self.stage == Stage::Form || matches!(self.stage, Stage::Choose | Stage::AppPassword | Stage::Code) && !self.sso_busy
+    }
+
+    fn title(&self) -> &'static str {
+        if self.sso_busy && self.stage != Stage::Form { return "Finish in your browser"; }
+        match self.stage {
+            Stage::Password => "Password",
+            Stage::Code => "Authenticator code",
+            Stage::AppPassword => "App password",
+            _ => "Sign in",
+        }
+    }
+
+    fn instructions(&self) -> String {
+        let user = self.text(Field::Email);
+        let server = crate::restore::server_host(self.text(Field::Server));
+        match self.stage {
+            _ if self.sso_busy && self.stage != Stage::Form => format!("Continue in your browser. mdmail will open your account after you sign in at {server}."),
+            Stage::Form => INTRO.into(),
+            Stage::Choose => format!("{user}\n{server} · Two-step sign-in is on"),
+            Stage::Password => user.into(),
+            Stage::AppPassword => format!("{user}\nEnter an app password you created in Password & sign-in."),
+            Stage::Code if self.pending_password.is_none() && !self.busy =>
+                "Enter your password again and use the current 6-digit code from your authenticator app.".into(),
+            Stage::Code => format!("Enter the 6-digit code from your authenticator app for {user}."),
+        }
+    }
 
     pub fn toggle_password(&mut self) {
         self.show_password = !self.show_password;
@@ -152,7 +373,7 @@ impl SignIn {
     pub fn submit(&mut self, method: Method) -> Result<Option<Attempt>, String> {
         if self.busy { return Err("A sign-in is already running.".into()); }
         let user = self.text(Field::Email).trim().to_string();
-        if (method == Method::Password || !user.is_empty()) && !valid_username(&user) {
+        if (method != Method::Sso || !user.is_empty()) && !valid_username(&user) {
             return self.fail("Enter your email address or username.");
         }
         let server = self.text(Field::Server).trim().to_string();
@@ -161,9 +382,22 @@ impl SignIn {
                 return self.fail("Enter your mail server or use a full email address to find it.");
             };
             if matches!(self.discovery, Discovery::Missing) { return self.fail(&no_server(domain)); }
-        } else if let Err(e) = check_secure(&server) { return self.fail(&e); }
-        if method == Method::Password && self.text(Field::Password).is_empty() {
+        } else {
+            if matches!(method, Method::PrepareCode | Method::PasswordCode) {
+                if let Err(e) = crate::oauth::check_password_code_transport(&crate::jmap::normalize_base(&server)) {
+                    return self.fail(&e);
+                }
+            }
+            if let Err(e) = check_secure(&server) { return self.fail(&e); }
+        }
+        if method != Method::Sso && self.pending_password.is_none() && self.text(Field::Password).is_empty() {
             return self.fail("Enter your password.");
+        }
+        if method == Method::PasswordCode && !self.code_complete() {
+            return self.fail("Enter all six digits from your authenticator app.");
+        }
+        if method == Method::PasswordCode && self.prepared_code.is_none() {
+            return self.fail("Start password and authenticator code sign-in again.");
         }
         if let Discovery::Found { present_at, review: true, acknowledged } = &mut self.discovery {
             if present_at.is_some() || !*acknowledged {
@@ -181,11 +415,23 @@ impl SignIn {
             return Ok(None);
         }
         self.attempt += 1;
+        if method == Method::PrepareCode {
+            self.pending_password = Some(self.take_password());
+            self.status = "Preparing authenticator sign-in…".into();
+            return Ok(Some(Attempt::PreparePasswordCode { server, user }));
+        }
         self.sso_busy = method == Method::Sso;
         let remember = self.remember;
         let attempt = if self.sso_busy {
             self.status = "Continue in your browser…".into();
             Attempt::Sso { server, user, remember }
+        } else if method == Method::PasswordCode {
+            self.status = "Signing in…".into();
+            let pass = self.pending_password.take().unwrap_or_else(|| self.take_password());
+            let code = Zeroizing::new(std::str::from_utf8(&self.code[..]).expect("six ASCII digits").to_owned());
+            self.code.zeroize();
+            self.digit = 0;
+            Attempt::PasswordCode { server, user, pass, code, remember }
         } else {
             self.status = "Signing in…".into();
             let pass = self.text(Field::Password).to_string();
@@ -196,20 +442,34 @@ impl SignIn {
 
     /// The attempt's answer. A failure shows its message and keeps what was typed.
     pub fn landed(&mut self, res: Result<(), String>) {
+        if self.is_preparing_code() && res.is_err() { self.clear_secrets(); }
         self.busy = false;
         self.sso_busy = false;
+        self.browser_url = None;
         if res.is_ok() { self.retry = false; }
         match res {
-            Ok(()) => { self.status.clear(); self.error = false; self.set_text(Field::Password, ""); }
-            Err(e) => { self.status = e; self.error = true; }
+            Ok(()) => { self.status.clear(); self.error = false; self.clear_secrets(); }
+            Err(e) => {
+                if e == crate::jmap::MFA_REQUIRED {
+                    self.two_step = true;
+                    self.clear_secrets();
+                    self.stage = Stage::Choose;
+                }
+                self.status = e;
+                self.error = true;
+            }
         }
     }
 
     /// Cancel pressed while single sign-on waits in the browser.
     pub fn cancel(&mut self) {
-        if self.sso_busy {
+        if self.can_cancel() {
             // the cancelled attempt's answer, whenever it comes, is nobody's
             self.attempt += 1;
+            if !self.sso_busy {
+                self.clear_secrets();
+                self.stage = Stage::Password;
+            }
             self.landed(Err("Sign-in cancelled.".into()));
         }
     }
@@ -369,11 +629,11 @@ struct Plan {
     eye: Option<Rect>,
     /// The line under Server: its top.
     hint: f32,
-    remember: Rect,
-    signin: Rect,
-    or_y: f32,
-    sso: Rect,
-    sso_size: f32,
+    remember: Option<Rect>,
+    code: Option<Rect>,
+    actions: Vec<(Part, &'static str, Rect)>,
+    or_y: Option<f32>,
+    code_hint: Option<f32>,
     manage: Option<Rect>,
     /// The bottom of the last thing.
     end: f32,
@@ -382,14 +642,14 @@ struct Plan {
 impl Plan {
     /// The parts that take a press or a key, with the show button (which lies over the password
     /// field) first.
-    fn parts(&self, sso_busy: bool) -> Vec<(Part, Rect)> {
+    fn parts(&self) -> Vec<(Part, Rect)> {
         let mut v = Vec::new();
         if let Some(r) = self.eye { v.push((Part::ShowPassword, r)); }
         if let Some(r) = self.retry { v.push((Part::Retry, r)); }
         for (fld, _, _, r) in &self.fields { v.push((Part::Field(*fld), *r)); }
-        v.push((Part::Remember, self.remember));
-        v.push((Part::SignIn, self.signin));
-        v.push((if sso_busy { Part::Cancel } else { Part::Sso }, self.sso));
+        if let Some(r) = self.code { v.push((Part::Code, r)); }
+        if let Some(r) = self.remember { v.push((Part::Remember, r)); }
+        v.extend(self.actions.iter().map(|(p, _, r)| (*p, *r)));
         if let Some(r) = self.manage { v.push((Part::Manage, r)); }
         v
     }
@@ -410,11 +670,12 @@ fn within(r: Rect, view: Rect) -> Option<Rect> {
 /// Measures the card's content `w` wide. The heights follow the mockup (measured on shell-sign-in
 /// from the card's top); a larger text size makes the rows that carry text taller. `shed` leaves
 /// out the logo row and starts the title near the top, for a window too short for the whole.
-fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bool) -> Plan {
+fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, inst: &str, shed: bool) -> Plan {
     let s = m.text_scale.max(1.0);
     let (title, mut y, logo) = if shed { (34.0, 55.0, None) } else { (87.0, 108.0, Some(43.0)) };
     let status = y;
-    let used = p.paragraph_height(Face::Ui, m.text, w, line);
+    let used = p.paragraph_height(Face::Ui, m.text, w, line)
+        + if inst.is_empty() { 0.0 } else { 8.0 + p.paragraph_height(Face::Ui, m.text_small, w, inst) };
     y += used.max(18.0) - 18.0 + 32.0;
     let retry = (f.retry && !f.busy).then(|| {
         let lw = p.measure(Face::Ui, m.text_small, "Try again");
@@ -423,7 +684,8 @@ fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bo
         r
     });
     let fh = 28.0;
-    let labels = [(Field::Email, "Email or username"), (Field::Server, "Server"), (Field::Password, "Password")];
+    let pass_label = if f.app_password() { "App password" } else if f.stage == Stage::Form { "Password or app password" } else { "Password" };
+    let labels = [(Field::Email, "Email or username"), (Field::Server, "Server"), (Field::Password, pass_label)];
     let shown = f.shown();
     let mut fields = Vec::new();
     let (mut eye, mut hint) = (None, 0.0);
@@ -433,7 +695,7 @@ fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bo
         y += 20.0 * s;
         let r = Rect::new(0.0, y, w, fh);
         fields.push((fld, label, top, r));
-        if fld == Field::Password { eye = Some(Rect::new(r.right() - 30.0, r.y + 2.0, 24.0, r.h - 4.0)); }
+        if fld == Field::Password && f.can_show_password() { eye = Some(Rect::new(r.right() - 30.0, r.y + 2.0, 24.0, r.h - 4.0)); }
         y += fh;
         if fld == Field::Server {
             let (text, found) = f.server_hint();
@@ -444,16 +706,36 @@ fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bo
             y += 12.0;
         }
     }
-    y += 2.0;
-    let remember = checkbox::rect(p, Rect::new(-4.0, y, w + 4.0, 28.0), "Remember me");
-    y += 43.0;
-    let signin = Rect::new(0.0, y, w, 36.0);
-    y += 54.0;
-    let or_y = y + 6.0;
-    y += 27.0 * s;
-    let sso = Rect::new(0.0, y, w, 32.0 * s);
-    let sso_size = fit(p, Face::Ui, m.text, "Sign in with single sign-on", w - 16.0 - 24.0);
-    y += 32.0 * s + 14.0;
+    let code = (f.stage == Stage::Code && !f.busy).then(|| {
+        let r = Rect::new(0.0, y, w, 42.0 * s);
+        y = r.bottom() + 14.0;
+        r
+    });
+    let remember = f.show_remember().then(|| {
+        y += 2.0;
+        let r = checkbox::rect(p, Rect::new(-4.0, y, w + 4.0, 28.0), "Remember me");
+        y += 43.0;
+        r
+    });
+    let mut or_y = None;
+    let mut actions = Vec::new();
+    for (part, label) in f.actions() {
+        let h = if part == Part::SignIn { 36.0_f32.max(24.0 * s) } else { 32.0 * s };
+        actions.push((part, label, Rect::new(0.0, y, w, h)));
+        if f.stage == Stage::Form && part == Part::SignIn {
+            y += h + 18.0;
+            or_y = Some(y + 6.0);
+            y += 27.0 * s;
+        } else {
+            y += h + 8.0;
+        }
+    }
+    let code_hint = (f.stage == Stage::Code && !f.busy).then(|| {
+        let top = y + 5.0;
+        y = top + p.paragraph_height(Face::Ui, m.text_small, w, CODE_HINT);
+        top
+    });
+    y += 6.0;
     let mut end = y + 20.0 * s;
     let manage = f.manage_accounts.then(|| {
         let mw = p.measure(Face::Ui, m.text_small, "Manage accounts") + 8.0;
@@ -461,11 +743,12 @@ fn layout(p: &mut Painter, m: &Metrics, f: &SignIn, w: f32, line: &str, shed: bo
         end = r.bottom();
         r
     });
-    Plan { logo, title, status, retry, fields, eye, hint, remember, signin, or_y, sso, sso_size, manage, end }
+    Plan { logo, title, status, retry, fields, eye, hint, remember, code, actions, or_y, code_hint, manage, end }
 }
 
 /// The line under the title before anything has been tried: plain words, no protocol names.
 pub const INTRO: &str = "Sign in with your email address. Works with Stalwart mail servers.";
+const CODE_HINT: &str = "Your code is used once. mdmail keeps a sign-in that renews itself.";
 
 /// Draws the form in `area` (the window under the title row) and lays out its parts.
 ///
@@ -475,23 +758,26 @@ pub const INTRO: &str = "Sign in with your email address. Works with Stalwart ma
 pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut SignIn, look: &Look<'_>) {
     use mdshared_ui::controls::{button, field};
     p.fill(area, pal.title);
-    let (line, ink) = if f.status.is_empty() {
-        (INTRO.to_string(), pal.muted)
+    let instruction = f.instructions();
+    let (line, ink) = if f.status.is_empty() || f.sso_busy && f.stage != Stage::Form && f.status == "Continue in your browser…" {
+        (instruction.clone(), pal.muted)
     } else if f.error { (f.status.clone(), pal.danger) } else { (f.status.clone(), pal.muted) };
+    let subline = if f.stage != Stage::Form && f.error && !instruction.is_empty() && line != instruction { instruction.as_str() } else { "" };
     let s = m.text_scale.max(1.0);
     let cw = (400.0 * s).min(area.w - 32.0).max(260.0);
     let w = cw - 64.0;
     let cx = (area.cx() - cw / 2.0).round();
     // the mockup's card
-    let mut plan = layout(p, m, f, w, &line, false);
+    let mut plan = layout(p, m, f, w, &line, subline, false);
     let manage = if f.manage_accounts { 24.0 } else { 0.0 };
-    let full_h = base_height(f.manage_accounts).max(plan.end + 34.0);
+    let minimum = if f.stage == Stage::Form { base_height(f.manage_accounts) } else { 0.0 };
+    let full_h = minimum.max(plan.end + 34.0);
     let top = (area.y + (area.h - manage) / 2.0 - (full_h - manage) / 2.0).round().max(area.y + 12.0);
     let mut c = Rect::new(cx, top, cw, full_h);
     let (mut content_h, mut scrolls) = (full_h, false);
     if c.bottom() + 12.0 > area.bottom() {
         // too short: no logo row, a short top margin, and the card's own bottom padding
-        plan = layout(p, m, f, w, &line, true);
+        plan = layout(p, m, f, w, &line, subline, true);
         content_h = plan.end + 20.0;
         if content_h + 16.0 <= area.h {
             c = Rect::new(cx, (area.y + (area.h - content_h) / 2.0).round().max(area.y + 8.0), cw, content_h);
@@ -503,8 +789,8 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     // whole pixels, so the end can be reached exactly
     let max = if scrolls { (content_h - c.h).max(0.0).ceil() } else { 0.0 };
     f.max_scroll = max;
-    let local = |part: Option<Part>, plan: &Plan, busy: bool| part.and_then(|part| plan.parts(busy).into_iter().find(|(q, _)| *q == part)).map(|(_, r)| r);
-    if let (Some((part, was)), Some(r)) = (f.anchor, local(look.focus, &plan, f.sso_busy)) {
+    let local = |part: Option<Part>, plan: &Plan| part.and_then(|part| plan.parts().into_iter().find(|(q, _)| *q == part)).map(|(_, r)| r);
+    if let (Some((part, was)), Some(r)) = (f.anchor, local(look.focus, &plan)) {
         if look.focus == Some(part) { f.scroll += r.y - was; }
     }
     f.scroll = f.scroll.clamp(0.0, max);
@@ -522,7 +808,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     // the focused part is brought into view when the focus moved (or the text there changed)
     if look.focus != f.revealed {
         f.revealed = look.focus;
-        if let Some(r) = local(look.focus, &plan, f.sso_busy) {
+        if let Some(r) = local(look.focus, &plan) {
             // a field's label goes with it; the ring and the halo need a little room
             let up = if matches!(look.focus, Some(Part::Field(_))) { 24.0 } else { 6.0 };
             let (a, b) = (r.y - up, r.bottom() + 6.0);
@@ -530,7 +816,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
             f.scroll = f.scroll.clamp(0.0, max);
         }
     }
-    f.anchor = look.focus.zip(local(look.focus, &plan, f.sso_busy)).map(|(part, r)| (part, r.y));
+    f.anchor = look.focus.zip(local(look.focus, &plan)).map(|(part, r)| (part, r.y));
     f.view = if scrolls { c.inset(1.0) } else { area };
     f.card = c;
     crate::ui::elevation::mid(p, c, 8.0, pal.dark);
@@ -544,14 +830,18 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
     f.drawn = f.offset();
     let at = |r: Rect| Rect::new(r.x + x, r.y + oy, r.w, r.h);
     f.parts.clear();
-    for (part, r) in plan.parts(f.sso_busy) { f.parts.push((part, at(r))); }
+    for (part, r) in plan.parts() { f.parts.push((part, at(r))); }
     let focused = |part: Part| look.focus == Some(part);
     if let Some(y) = plan.logo {
         p.icon(icons::MAIL, 20.0, x + 10.0, oy + y, pal.accent);
         p.text(Face::Semibold, 15.0, x + 30.0, oy + y, "mdmail", pal.text, w - 30.0);
     }
-    p.text(Face::Semibold, 22.0, x, oy + plan.title, "Sign in", pal.text, w);
+    p.text(Face::Semibold, 22.0, x, oy + plan.title, f.title(), pal.text, w);
     p.paragraph(Face::Ui, m.text, x, oy + plan.status, w, &line, ink);
+    if !subline.is_empty() {
+        let h = p.paragraph_height(Face::Ui, m.text, w, &line);
+        p.paragraph(Face::Ui, m.text_small, x, oy + plan.status + h + 8.0, w, subline, pal.muted);
+    }
     if let Some(r) = plan.retry.map(at) {
         let lw = p.measure(Face::Ui, m.text_small, "Try again");
         p.text(Face::Ui, m.text_small, r.x + 4.0, r.cy(), "Try again", if look.hover == Some(Part::Retry) { pal.text } else { pal.accent }, lw + 4.0);
@@ -563,8 +853,7 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
         let lk = field::Look { focused: focused(Part::Field(fld)), high_contrast: look.high_contrast, disabled: f.busy, ..field::Look::default() };
         let caret = !super::fieldstyle::selection_shown(&f.fields[fld as usize].0) && super::caret::on(look.caret_on && lk.focused, r);
         super::fieldstyle::draw(p, pal, r, &mut f.fields[fld as usize].0, lk, look.ring, caret);
-        if fld == Field::Password {
-            let eye = Rect::new(r.right() - 30.0, r.y + 2.0, 24.0, r.h - 4.0);
+        if let Some(eye) = plan.eye.filter(|_| fld == Field::Password).map(at) {
             if look.hover == Some(Part::ShowPassword) { p.rbox(eye, 4.0, pal.hover); }
             p.icon(if f.show_password { icons::EYE_OFF } else { icons::EYE }, 14.0, eye.cx(), eye.cy(), pal.muted);
             if focused(Part::ShowPassword) && look.ring { mdshared_ui::focus::draw_ring(p, pal, eye, 4.0); }
@@ -577,34 +866,50 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
             p.paragraph(Face::Ui, m.text_small, x + inset, y, w - inset, &hint, pal.muted);
         }
     }
-    // remember me
-    let rr = at(plan.remember);
-    let cl = ChoiceLook { hovered: look.hover == Some(Part::Remember), pressed: look.pressed == Some(Part::Remember), focused: focused(Part::Remember) && look.ring, disabled: f.busy, high_contrast: look.high_contrast };
-    checkbox::draw(p, pal, rr, "Remember me", if f.remember { State::Checked } else { State::Unchecked }, cl);
-    // Sign in
-    let b = at(plan.signin);
-    let bl = |part: Part| button::Look {
-        hovered: look.hover == Some(part), pressed: look.pressed == Some(part), focused: focused(part) && look.ring,
-        disabled: f.busy, high_contrast: look.high_contrast, ..button::Look::default()
-    };
-    button::draw(p, pal, b, if f.busy && f.waiting_for_server.is_none() { "Signing in…" } else { "Sign in" }, button::Kind::Primary, button::Look { default: true, ..bl(Part::SignIn) });
-    // or
-    let mid = oy + plan.or_y;
-    p.fill(Rect::new(x, mid, w / 2.0 - 18.0, 1.0), pal.line);
-    p.fill(Rect::new(x + w / 2.0 + 18.0, mid, w / 2.0 - 18.0, 1.0), pal.line);
-    p.text_center(Face::Ui, m.text_small, Rect::new(x, mid - 9.0, w, 18.0), "or", pal.muted);
-    let sr = at(plan.sso);
-    if f.sso_busy {
-        // the browser has the sign-in: Cancel gives the form back
-        button::draw(p, pal, sr, "Cancel", button::Kind::Secondary, button::Look { disabled: false, ..bl(Part::Cancel) });
-    } else {
-        // the building icon before the label, the pair centred (the mockup's .btn with an icon)
-        let label = "Sign in with single sign-on";
-        button::draw(p, pal, sr, "", button::Kind::Secondary, bl(Part::Sso));
-        let tw = p.measure(Face::Ui, plan.sso_size, label);
-        let left = sr.cx() - (16.0 + 8.0 + tw) / 2.0;
-        p.icon(icons::BUILDING, 16.0, left + 8.0, sr.cy(), if f.busy { pal.faint } else { pal.muted });
-        p.text(Face::Ui, plan.sso_size, left + 24.0, sr.cy(), label, if f.busy { pal.faint } else { pal.text }, tw + 2.0);
+    if let Some(r) = plan.code.map(at) {
+        for i in 0..6 {
+            let box_rect = SignIn::code_layout(r, i);
+            let active = focused(Part::Code) && i == f.digit;
+            p.frame(box_rect, 5.0, pal.popup, if active { pal.accent } else { pal.popup_line });
+            if f.code[i] != 0 {
+                let digit = Zeroizing::new([f.code[i]]);
+                let text = std::str::from_utf8(&digit[..]).expect("ASCII digit");
+                p.text_center(Face::Semibold, m.text, box_rect, text, pal.text);
+            }
+            if active && look.ring { mdshared_ui::focus::draw_ring(p, pal, box_rect, 5.0); }
+        }
+    }
+    if let Some(rr) = plan.remember.map(at) {
+        let cl = ChoiceLook { hovered: look.hover == Some(Part::Remember), pressed: look.pressed == Some(Part::Remember), focused: focused(Part::Remember) && look.ring, disabled: f.busy, high_contrast: look.high_contrast };
+        checkbox::draw(p, pal, rr, "Remember me", if f.remember { State::Checked } else { State::Unchecked }, cl);
+    }
+    if let Some(mid) = plan.or_y.map(|y| oy + y) {
+        p.fill(Rect::new(x, mid, w / 2.0 - 18.0, 1.0), pal.line);
+        p.fill(Rect::new(x + w / 2.0 + 18.0, mid, w / 2.0 - 18.0, 1.0), pal.line);
+        p.text_center(Face::Ui, m.text_small, Rect::new(x, mid - 9.0, w, 18.0), "or", pal.muted);
+    }
+    for &(part, label, rect) in &plan.actions {
+        let r = at(rect);
+        let primary = part == Part::SignIn || part == Part::Sso && f.stage == Stage::Choose;
+        let disabled = (f.busy && !matches!(part, Part::Cancel | Part::ReopenBrowser))
+            || (part == Part::SignIn && f.stage == Stage::Code && !f.code_complete());
+        let bl = button::Look { hovered: look.hover == Some(part), pressed: look.pressed == Some(part),
+            focused: focused(part) && look.ring, disabled, high_contrast: look.high_contrast, default: part == Part::SignIn, ..button::Look::default() };
+        let kind = if primary { button::Kind::Primary } else { button::Kind::Secondary };
+        let label = if part == Part::SignIn && f.busy && f.waiting_for_server.is_none() { "Signing in…" } else { label };
+        if part == Part::Sso && f.stage == Stage::Form {
+            button::draw(p, pal, r, "", kind, bl);
+            let size = fit(p, Face::Ui, m.text, label, w - 40.0);
+            let tw = p.measure(Face::Ui, size, label);
+            let left = r.cx() - (24.0 + tw) / 2.0;
+            p.icon(icons::BUILDING, 16.0, left + 8.0, r.cy(), if disabled { pal.faint } else { pal.muted });
+            p.text(Face::Ui, size, left + 24.0, r.cy(), label, if disabled { pal.faint } else { pal.text }, tw + 2.0);
+        } else {
+            button::draw(p, pal, r, label, kind, bl);
+        }
+    }
+    if let Some(top) = plan.code_hint {
+        p.paragraph(Face::Ui, m.text_small, x, oy + top, w, CODE_HINT, pal.muted);
     }
     if let Some(r) = plan.manage.map(at) {
         let ink = if f.busy { pal.faint } else if look.hover == Some(Part::Manage) { pal.text } else { pal.accent };
@@ -625,6 +930,56 @@ pub fn draw(p: &mut Painter, pal: &Palette, m: &Metrics, area: Rect, f: &mut Sig
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelled_password_code_preparation_cannot_open_the_code_step() {
+        use super::*;
+        let mut form = SignIn::new("mail.example.test", "robin@example.test");
+        form.start_code();
+        form.set_text(Field::Password, "fixture password");
+        assert!(matches!(form.submit(Method::PrepareCode), Ok(Some(Attempt::PreparePasswordCode { .. }))));
+        let cancelled = form.attempt;
+        assert!(form.can_cancel());
+        form.cancel();
+        assert!(!form.prepared_for(cancelled, Ok(crate::oauth::PreparedPasswordCode::demo())));
+        assert!(form.pending_password.is_none());
+        assert!(form.prepared_code().is_none());
+        assert!(!form.stops().contains(&Part::Code));
+    }
+
+    #[test]
+    fn mfa_choice_code_paste_and_retry_release_both_credentials() {
+        use super::*;
+        let mut form = SignIn::new("mail.example.test", "robin@example.test");
+        form.set_text(Field::Password, "old input");
+        form.landed(Err(crate::jmap::MFA_REQUIRED.into()));
+        assert!(form.text(Field::Password).is_empty());
+        for part in [Part::Sso, Part::UseCode, Part::UseAppPassword] { assert!(form.stops().contains(&part)); }
+        form.start_app_password();
+        assert!(form.app_password());
+        form.change_method(false);
+        form.start_code();
+        form.set_text(Field::Password, "fixture password");
+        assert!(matches!(form.submit(Method::PrepareCode).unwrap(), Some(Attempt::PreparePasswordCode { .. })));
+        assert!(!form.stops().contains(&Part::Code));
+        assert!(form.prepared_for(form.attempt, Ok(crate::oauth::PreparedPasswordCode::demo())));
+        assert!(form.text(Field::Password).is_empty());
+        assert_eq!(form.next_focus(), Some(Part::Code));
+        form.code_input("012 345\n");
+        let attempt = form.submit(Method::PasswordCode).unwrap().unwrap();
+        assert!(matches!(&attempt, Attempt::PasswordCode { pass, code, remember: true, .. }
+            if pass.as_str() == "fixture password" && code.as_str() == "012345"));
+        assert!(!format!("{attempt:?}").contains("fixture password"));
+        assert!(form.pending_password.is_none());
+        assert_eq!(&form.code[..], &[0; 6]);
+        form.landed(Err(crate::oauth::WRONG_CODE.into()));
+        assert_eq!(form.status, crate::oauth::WRONG_CODE);
+        assert_eq!(form.next_focus(), Some(Part::Field(Field::Password)));
+        assert!(form.stops().contains(&Part::Code));
+        form.change_method(false);
+        assert!(form.stage == Stage::Choose);
+        assert!(form.text(Field::Password).is_empty());
+    }
+
     /// Every field has undo; the password's is inert while hidden (nothing recorded, Ctrl+Z goes
     /// on to the window), and a password shown, typed in and hidden again cannot be taken back to
     /// an older value after it is shown again: hiding forgets the history (toolkit #194).
@@ -665,6 +1020,8 @@ mod tests {
             Attempt::Form { .. } => Err(crate::jmap::PASSWORD_REJECTED.into()),
             Attempt::Sso { server, .. } if server.ends_with("example.com") => Ok(()),
             Attempt::Sso { .. } => Err("The server has no single sign-on.".into()),
+            Attempt::PreparePasswordCode { .. } => unreachable!("preparation does not check the credentials"),
+            Attempt::PasswordCode { .. } => Err(crate::oauth::WRONG_CODE.into()),
         }
     }
 
