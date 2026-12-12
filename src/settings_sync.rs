@@ -105,7 +105,7 @@ fn journal_key(key: &str) -> bool { is_synced(key) || retired_pending(key) }
 fn publishable(key: &str, keep_cross: bool) -> bool { !keep_cross || !CROSS_ACCOUNT.contains(&key) }
 /// Maps keyed by Bulwark's account id: a pull takes only the pulling account's entry, a push
 /// carries only it (Bulwark PER_ACCOUNT_MAP_KEYS).
-const PER_ACCOUNT: &[&str] = &["preferredIdentityIds", crate::identities::KEY_REPLY_ONLY];
+const PER_ACCOUNT: &[&str] = &["preferredIdentityIds", crate::identities::KEY_REPLY_ONLY, crate::shared_mail::ALL_FOLDERS];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind { Bool, Text, Num, Scalar, OneOf(Vec<Value>), List(&'static [&'static str]), Days, Retention, Delimiter, Obj, Arr }
@@ -116,8 +116,8 @@ const EXTRA: &[(&str, &str)] = &[
     ("calendarWorkingDays", "days"), ("calendarDayStartHour", "oneof"),
     // retired: nothing reads it, but older devices still send it
     ("showAccountDot", "bool"),
-    // the All mail switch, beside Unified mailbox (no schema row: the page builds it)
-    (crate::shared_mail::ALL_VIEW, "bool"),
+    // the All mail switch, beside Unified mailbox, and its folders (no schema rows: the page builds them)
+    (crate::shared_mail::ALL_VIEW, "bool"), (crate::shared_mail::ALL_FOLDERS, "obj"),
     // no row; only its Mountain View value still means something (`settings::inbox_type`)
     (crate::settings::INTERFACE_LAYOUT, "text"),
     ("calendarNarrowWeekAllDays", "bool"), ("spellCheck", "bool"),
@@ -155,7 +155,12 @@ fn kinds() -> &'static HashMap<String, Kind> {
                     "text" | "info" => Kind::Text,
                     _ => continue,
                 };
-                let k = if key == "subAddressDelimiter" { Kind::Delimiter } else { k };
+                let k = match key {
+                    "subAddressDelimiter" => Kind::Delimiter,
+                    // mdmail's select stores dot / tint / none; Bulwark keeps a boolean (`mail::account_mark`)
+                    "tintListRowsByAccount" => Kind::OneOf(vec![json!("dot"), json!("tint"), json!("none"), json!(true), json!(false)]),
+                    _ => k,
+                };
                 m.entry(key.to_string()).or_insert(k);
             }
         }
@@ -222,7 +227,9 @@ pub fn validate(raw: &Map<String, Value>) -> Map<String, Value> {
             if v.is_null() || fits(kind, v) {
                 if let Some(list) = crate::other_addresses::checked_synced(v) { out.insert(k.clone(), list); }
             }
-        } else if v.is_null() || fits(kind, v) { out.insert(k.clone(), v.clone()); }
+        } else if v.is_null() || fits(kind, v) && (k != crate::shared_mail::ALL_FOLDERS || crate::shared_mail::valid_pref(v)) {
+            out.insert(k.clone(), v.clone());
+        }
     }
     out
 }
@@ -1075,6 +1082,13 @@ pub(crate) struct LocalPending {
     edited_at: i64,
 }
 
+#[cfg(test)]
+impl LocalPending {
+    pub(crate) fn new(owner: &str, key: &str, common: Value, value: Option<Value>) -> Self {
+        LocalPending { owner: owner.into(), key: key.into(), common, value, edited_at: 0 }
+    }
+}
+
 pub(crate) fn log_handoff_error(message: &str) {
     let path = crate::config_dir().join("device-sync-migration.log");
     let line = format!("{} {message}\n", chrono::Utc::now().to_rfc3339());
@@ -1535,12 +1549,14 @@ mod tests {
 
     #[test]
     fn tell_accounts_apart_and_all_mail_sync_with_their_neighbours() {
-        // the select stores dot / tint / none, so those values pass and an old bool does not
-        for mark in ["dot", "tint", "none"] {
+        // the select stores dot / tint / none, Bulwark a boolean: those pass, nothing else does
+        for mark in [json!("dot"), json!("tint"), json!("none"), json!(true), json!(false)] {
             let v = obj(json!({"tintListRowsByAccount": mark}));
             assert_eq!(validate(&v), v, "{mark}");
         }
-        assert!(validate(&obj(json!({"tintListRowsByAccount": false}))).is_empty());
+        for bad in [json!("garbage"), json!(1)] {
+            assert!(validate(&obj(json!({"tintListRowsByAccount": bad}))).is_empty(), "{bad}");
+        }
         // the retired dot switch is still accepted from older devices
         assert_eq!(validate(&obj(json!({"showAccountDot": false}))).len(), 1);
         // All mail's switch syncs like Unified mailbox, and stays per device with several logins
@@ -2314,6 +2330,24 @@ mod tests {
         assert!(p.changed);
         assert_eq!((p.blob["theme"].as_str(), p.blob["density"].as_str()), (Some("dark"), Some("compact")));
         assert_eq!(p.updated, "2026-11-23T00:00:01.000Z");
+    }
+
+    #[test]
+    fn all_mail_folders_travel_for_this_account_only() {
+        let key = crate::shared_mail::ALL_FOLDERS;
+        // push: only this login's entry, under Bulwark's account id
+        let prefs = obj(json!({ (key): {"A": ["inbox", "work"], "B": ["other"]} }));
+        let b = blob_for(&prefs, "a@x", "A");
+        assert_eq!(b[key], json!({"a@x": ["inbox", "work"]}));
+        // pull: back under this login's own key, the other logins' entries kept
+        let mut st = state(Some("A"), None);
+        let mut pulled = obj(json!({ (key): {"A": ["old"], "B": ["other"]} }));
+        st.settle(&mut pulled, "A", "a@x", Ok(blob(json!({ (key): b[key].clone() }), "2026-11-25T00:00:00.000Z")), false);
+        assert_eq!(pulled[key], json!({"A": ["inbox", "work"], "B": ["other"]}));
+        // a list of folder ids per account, nothing else
+        assert!(validate(&obj(json!({ (key): {"a@x": "inbox"} }))).is_empty());
+        assert!(validate(&obj(json!({ (key): ["inbox"] }))).is_empty());
+        assert!(inbox_syncs(key, true), "its folders stay per login, so they sync with several logins too");
     }
 
     #[test]
