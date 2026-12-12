@@ -140,9 +140,10 @@ pub fn message(k: usize, mailbox: &str, now: i64) -> Value {
     });
     if k == 3 {
         m["headers"] = json!([
+            {"name": "X-Spam-Status", "value": "No, score=1.3 required=5.0"},
+            {"name": "X-Spam-AI", "value": "transactional; p=0.90; confidence=0.88; model=demo; tier=1"},
             {"name": "Received", "value": "from mx.brand.example.test by mail.example.com with ESMTPS"},
-            {"name": "Authentication-Results", "value": "mail.example.com; dmarc=pass header.from=brand.example.test"},
-            {"name": "X-Spam-Status", "value": "No, score=-0.3 required=5.0"},
+            {"name": "Authentication-Results", "value": "mail.example.com; spf=pass smtp.mailfrom=brand.example.test; dkim=pass header.d=brand.example.test; dmarc=pass header.from=brand.example.test policy.dmarc=reject; iprev=pass policy.iprev=192.0.2.1"},
         ]);
         crate::auth::prepare_sender_row(&mut m, super::demo_senders::SERVER, &[], true);
     }
@@ -275,7 +276,8 @@ pub fn thread_body(id: &str, now: i64) -> Option<Value> {
 /// discard port, so nothing leaves the machine), a read receipt asked for and an invitation.
 fn banners(m: &mut Value, text: &str) {
     m["keywords"]["$phishing"] = json!(true);
-    m["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.2 required=5.0"}, {"name": "X-Spam-Flag", "value": "YES"},
+    m["headers"] = json!([{"name": "X-Spam-Status", "value": "Yes, score=8.2 required=5.0"},
+        {"name": "Received", "value": "from relay.example.test by mail.example.com with ESMTP"},
         {"name": "Disposition-Notification-To", "value": "ada.fernwood@example.com"}]);
     let mut files = m["attachments"].as_array().cloned().unwrap_or_default();
     files.push(json!({"name": "invite.ics", "type": "text/calendar", "size": 1_200, "disposition": "attachment", "blobId": "demo-ics-1"}));

@@ -48,6 +48,16 @@ planned, or delete it:
 
 ## Completed
 
+- **Reader details and spam analysis (0.13.0, #33 and #35).** Show details has two columns with
+  selectable values, authentication chips, spam scores and the Stalwart AI review. The collapsed
+  header shows a verdict-only chip for spam. It shares the trusted spam verdict with the banner.
+  Stalwart's SMTP checks stay trusted through the ordered fields before `Return-Path` or the next
+  `Received` hop. `X-Spam-Status` takes precedence over legacy score headers. Local delivery with
+  a bare `No` is shown as clean and not scanned. Reader security and banner actions use the
+  message's account. Complete recipient lists are selectable, and clicking a detail value keeps the
+  conversation card open. Expanded recipients respect the card inset and clear the action buttons.
+  The sender menu becomes active after loading.
+
 - **Filterable folder destinations [T-003].** Message Move and Copy to account use the toolkit
   folder picker, including the list and reader cascades. Folder reparenting, Files Move and mail
   rule destinations use it too. Searches match accented names with or without diacritics.
@@ -143,20 +153,6 @@ planned, or delete it:
   (`procdump -ma <pid>`) to see the UI thread.
 - Done in 0.13.0: **AI panel toggle needs two clicks after another page.** The rail and reader
   drawer buttons use the panel's open state, so the first click closes it after returning to Mail.
-- **Spam score: copy Bulwark 1:1 (owner, 2026-12-11, after 0.12.0).** mdmail shows the chip
-  ("Clean · -3.40") in the header next to "to me" on every message; the owner doesn't want it
-  there all the time. Bulwark shows no chip in the collapsed header. Its Show details is a two-
-  column panel:
-  - left: *Recipients & routing* (From with name over address, To, Sent, Received),
-    *Identifiers & threading* (Message ID, Thread ID, monospace), *Spam analysis* (Verdict pill,
-    Score, Level stars, Header);
-  - right: *Authentication & security* as green pass chips with their domain (SPF, DKIM, DMARC
-    with its policy, Reverse DNS with the IP, and "Spam Score 1.3 · ham" as one of the chips),
-    *Message properties* (Subject, Size · type).
-  Header line: "To: <address>" and "^ Hide details". Move the chip into the details and match
-  this layout (the owner's screenshot of Bulwark, 2026-12-11).
-  **Owner's answer:** keep a header chip only when the verdict is spam; every score stays in the
-  details.
 - **Smarter completion and name-aware spell check (owner, 2026-12-11).**
   - *Completion:* Gmail-like ghost text for the owner's common replies and phrases ("I'm
     available …" and the like), learned from their own sent mail. Build on `src/smart_compose.rs`,
@@ -209,27 +205,13 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 - Done in 0.13.0: **AI chat across pages (#32).** A settings sync that closes the assistant
   releases its focus, the unconfigured reset test uses explicit settings, and the draft refusal
   explains what to do when a composer is already open in Mail.
-- **Reader header (#33):** the draw-side `to_w` in `draw_sender_header` lacks `.max(1.0)`; the
-  sender shows a hand cursor while the message loads but a click does nothing; in a conversation
-  the expanded To/Cc text runs to the card border (ignores the 15 px inner pad).
 - **Markdown in Files (#34):** dead `#anchor` and relative links still show a hand cursor; a link
   opens on release even if the press started elsewhere; absolute local image paths are read from
   disk; the page is parsed and first laid out on the UI thread (one very large block can stall
   briefly); the scroll position jumps when the width changes; syntect grows the binary.
-- **Show details (#35):** the spam banner still reads every spam header in the message, so a
-  planted header can raise it; conversation cards no longer show a spam chip; a server whose SMTP
-  hostname has a different registered domain from the JMAP URL gets no chip; demo mode loses its
-  chip (demo headers have no Received); in a conversation a click on the open card's details text
-  collapses the card, and detail values (Message-ID) can't be selected or copied; "Reported by"
-  can name the wrong header; a bare SPF result is labelled "SPF (HELO)"; Bcc-only mail has no way
-  to open the details.
-- **Spam reading, same-server limits (#35, Fable):** the trusted top run accepts any `X-Spam*`
-  name, while Stalwart's ingest writes only `Delivered-To` and `X-Spam-Status`; a user of the same
-  server sending over JMAP from an unsigned domain can put `X-Spam-Score`, `X-Spam-LLM` or
-  `X-Spam-Result` first and have it read (and `X-Spam-Score`'s word wins over the server's
-  `X-Spam-Status: Yes`). Narrow the run to the two names or prefer `X-Spam-Status`. The chip for
-  JMAP own-account mail still needs a score header in the top run (ingest writes none). No test for
-  current `X-Spam-Status: Yes` with an old numeric `X-Spam-Score`.
+- **Spam header provenance (#35):** an SMTP hostname under a different registered domain from the
+  JMAP URL needs a way to identify it as the account's server. Supplemental SMTP checks without
+  the expected trusted trace and end marker need independent server provenance.
 
 ## Archived and deferred
 

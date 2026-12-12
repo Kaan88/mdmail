@@ -580,13 +580,13 @@ fn page_ids_are_constants_and_labels_follow_bulwark() {
         assert_eq!(section_of(&ml, key), "Loading & search", "{key}");
     }
     assert_eq!(section_of(&ml, "disableThreading"), "Display");
-    // lane 8: Reading took in Downloads and the spam score; Files keeps its own rows
+    // Reading owns the download settings. Scores are available in message details.
     let mut rd = crate::ui::settings_page::Page::new(false, acc());
     assert!(rd.open_id(page::READING));
     for key in ["filenameSpaceReplacement", "filenameLowercase", "filenameStripDiacritics", "filenameCollapseSeparators", "postExportAction"] {
         assert_eq!(section_of(&rd, key), "Downloads", "{key}");
     }
-    assert_eq!(section_of(&rd, "spam.showClean"), "Message display");
+    assert!(!rd.rows.iter().any(|row| row.key == "spam.showClean"));
     assert_eq!(settings::page_def("spam").map(|p| p.id), Some(page::READING));
     let mut files = crate::ui::settings_page::Page::new(false, acc());
     assert!(files.open_id(page::FILES));

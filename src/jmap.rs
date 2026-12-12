@@ -4384,9 +4384,10 @@ fn list_only_requests_ordered_headers_with_web_logos_on() {
     }
 }
 
-pub const EMAIL_FULL_PROPERTIES: [&str; 25] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
+pub const SPAM_AI_TEXT: &str = "header:X-Spam-AI:asText";
+pub const EMAIL_FULL_PROPERTIES: [&str; 26] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
     "from", "to", "cc", "bcc", "replyTo", "sender", "subject", "messageId", "inReplyTo", "references",
-    "textBody", "htmlBody", "attachments", "bodyValues", "hasAttachment", "preview", "headers", "blobId"];
+    "textBody", "htmlBody", "attachments", "bodyValues", "hasAttachment", "preview", "headers", "blobId", SPAM_AI_TEXT];
 
 pub const BODY_PROPERTIES: [&str; 9] = ["partId", "blobId", "size", "name", "type", "charset", "cid", "disposition", "language"];
 
@@ -4436,6 +4437,19 @@ mod tests {
         let c = Client::fake("https://mx.test", "d", &caps, answer);
         *c.live.write().unwrap() = session;
         c
+    }
+
+    #[test]
+    fn the_full_message_get_requests_the_ai_header_with_the_ordered_headers() {
+        let client = client_with(stalwart_session(), |calls| {
+            assert_eq!(calls.as_array().unwrap().len(), 1);
+            assert_eq!(calls[0][0], "Email/get");
+            let props = calls[0][1]["properties"].as_array().unwrap();
+            assert!(props.contains(&json!("headers")) && props.contains(&json!("header:X-Spam-AI:asText")));
+            Ok(vec![json!(["Email/get", {"list": [{"id": "e", "header:X-Spam-AI:asText": "transactional; tier=1"}]}, "g"])])
+        });
+        let email = client.email_body("e").unwrap();
+        assert_eq!(email[SPAM_AI_TEXT], "transactional; tier=1");
     }
 
     #[test]

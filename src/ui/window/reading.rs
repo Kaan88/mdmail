@@ -19,6 +19,222 @@ use crate::ui::press::Pressed;
 use mdshared_ui::controls::button;
 use mdshared_ui::infobar::Severity;
 
+pub(super) fn fill_security(head: &mut rp::Head, id: &str, m: &Value, client: Option<&jmap::Client>, demo: bool) {
+    let (auth, headers) = if let Some(c) = client {
+        crate::reader::message_checks(id, m, c)
+    } else if demo {
+        let origin = crate::auth::Origin::of(m, crate::ui::demo_senders::SERVER, &[]);
+        let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        crate::auth::detail_checks(headers, &origin)
+    } else {
+        return;
+    };
+    head.spam = crate::spam::analyze(headers);
+    // The named JMAP property has no position. When a message has duplicates, read the
+    // trusted occurrence from the ordered list instead of using the server's unindexed value.
+    let ai_count = m["headers"].as_array().into_iter().flatten().filter(|h| {
+        h["name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case("X-Spam-AI"))
+    }).take(2).count();
+    let ai_text = if ai_count == 1 { m[jmap::SPAM_AI_TEXT].as_str() } else { None };
+    let local_delivery = head.spam.is_some() && crate::reader::header(headers, "Received").is_none();
+    let ai = head.spam.as_ref().filter(|s| !local_delivery && s.header == "X-Spam-Status")
+        .and_then(|_| crate::spam::ai_review(headers, ai_text));
+    head.details.set_security(crate::auth::detail_rows(&auth), head.spam.as_ref(), ai, local_delivery);
+}
+
+#[test]
+fn the_demo_banner_and_details_use_the_same_trusted_headers() {
+    let mut shell = Shell::new(true);
+    let mut msg = json!({"id": "sample", "header:X-Spam-AI:asText": "spam; tier=1", "headers": [
+        {"name": "X-Spam-Status", "value": "No"},
+        {"name": "X-Spam-AI", "value": "transactional; tier=1"},
+        {"name": "Received", "value": "from relay.example.test by mail.example.com with ESMTP"},
+        {"name": "From", "value": "from@example.test"},
+        {"name": "X-Spam-Status", "value": "Yes, score=9 required=5"},
+        {"name": "X-Spam-AI", "value": "spam; tier=1"}
+    ]});
+    for verdict in ["No", "Yes"] {
+        msg["headers"][0]["value"] = json!(verdict);
+        let mut head = rp::head_of(&msg, &[]);
+        fill_security(&mut head, "sample", &msg, None, true);
+        let analysis = &head.details.sections.iter().find(|(name, _)| *name == "Spam analysis").unwrap().1;
+        assert!(analysis.iter().any(|(key, value)| key == "AI review" && value == "TRANSACTIONAL"));
+        shell.reader.head = Some(head);
+        shell.rx.shown_row = Some("sample".into());
+        shell.rx.msg = Some(Arc::new(msg.clone()));
+        shell.refresh_banners();
+        assert_eq!(shell.reader.banners.iter().any(|b| b.key == "spam"), verdict == "Yes");
+    }
+}
+
+#[test]
+fn reader_security_uses_the_shared_account_folder_roles() {
+    let login = "security-test@example.test";
+    let account = "shared-security-test";
+    let row = crate::unified::row_id(login, Some(account), "email");
+    let key = crate::unified::source_key(login, Some(account));
+    mail::install_mailboxes("active", "test", vec![json!({"id": "collision", "role": "sent"})]);
+    crate::unified::remember_boxes(&key, vec![json!({"id": "collision", "role": "inbox"})]);
+    let msg = json!({"id": "email", "mailboxIds": {"collision": true}, "headers": [
+        {"name": "X-Spam-Status", "value": "Yes, score=8 required=5"},
+        {"name": "Received", "value": "from relay.example.test by mx.example.test with ESMTP"},
+        {"name": "Authentication-Results", "value": "mx.example.test; spf=pass smtp.mailfrom=example.test"}
+    ]});
+    let client = jmap::Client::fake("https://mx.example.test", account, &[], |_| panic!("reader uses the loaded mailbox roles"));
+    let mut head = rp::head_of(&msg, &[]);
+    fill_security(&mut head, &row, &msg, Some(&client), false);
+    let trusted_auth = head.details.sections.iter().flat_map(|(_, rows)| rows).any(|(name, value)| name == "SPF" && value == "Pass · example.test");
+    crate::unified::forget_boxes(&key);
+    mail::install_mailboxes("active", "test", vec![]);
+    assert_eq!(head.spam.map(|s| s.verdict), Some("spam"));
+    assert!(trusted_auth);
+}
+
+#[test]
+fn the_spam_banner_uses_the_qualified_row_for_its_junk_action() {
+    let login = "banner-test@example.test";
+    let account = "shared-banner-test";
+    let row = crate::unified::row_id(login, Some(account), "email");
+    let key = crate::unified::source_key(login, Some(account));
+    let mut shell = Shell::new(true);
+    shell.searching = Some("mail".into());
+    mail::install_mailboxes("active", "test", vec![json!({"id": "collision", "role": "inbox"})]);
+    crate::unified::remember_boxes(&key, vec![json!({"id": "collision", "role": "junk"})]);
+    let msg = json!({"id": "email", "mailboxIds": {"collision": true}});
+    mail::set_conv_messages(vec![msg.clone()]);
+    shell.rx.shown_row = Some(row);
+    shell.rx.msg = Some(Arc::new(msg));
+    shell.reader.head = Some(rp::Head { spam: crate::spam::analyze(&[json!({"name": "X-Spam-Status", "value": "Yes"})]), ..rp::Head::default() });
+    shell.refresh_banners();
+    crate::unified::forget_boxes(&key);
+    mail::set_conv_messages(vec![]);
+    mail::install_mailboxes("active", "test", vec![]);
+    let banner = shell.reader.banners.iter().find(|b| b.key == "spam").unwrap();
+    assert_eq!(banner.actions[0].0, "notspam");
+}
+
+#[test]
+fn smtp_ai_review_requires_a_verified_spam_status() {
+    let msg = json!({"id": "sample", "headers": [
+        {"name": "X-Spam-AI", "value": "transactional; tier=1"},
+        {"name": "Received", "value": "from relay.example.test by mail.example.com with ESMTP"},
+        {"name": "Authentication-Results", "value": "mail.example.com; spf=pass smtp.mailfrom=example.test"}
+    ]});
+    let mut head = rp::head_of(&msg, &[]);
+    fill_security(&mut head, "sample", &msg, None, true);
+    assert!(!head.details.sections.iter().flat_map(|(_, rows)| rows).any(|(name, _)| name == "AI review"));
+}
+
+#[cfg(test)]
+fn owner_stalwart_message(fields: &[(&str, &str)]) -> Value {
+    let headers: Vec<_> = fields.iter().map(|(name, value)| json!({"name": name, "value": value})).collect();
+    json!({"id": "stalwart-sample", "headers": headers})
+}
+
+#[cfg(test)]
+fn owner_stalwart_security(msg: &Value) -> rp::Head {
+    let client = jmap::Client::fake("https://mail.kweb.ovh", "owner", &[], |_| panic!("reader uses the fetched headers"));
+    let mut head = rp::head_of(msg, &[]);
+    fill_security(&mut head, "stalwart-sample", msg, Some(&client), false);
+    head
+}
+
+#[test]
+fn owner_stalwart_smtp_keeps_checks_between_received_and_return_path() {
+    let msg = owner_stalwart_message(&[
+        ("X-Original-To", "owner@example.test"),
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("Received", "from stripe.example.test by mail.kweb.ovh with ESMTPS"),
+        ("Authentication-Results", "mail.kweb.ovh; spf=pass smtp.mailfrom=stripe.example.test"),
+        ("Received-SPF", "pass"),
+        ("X-Spam-Result", "TRANSACTIONAL (0.1)"),
+        ("X-Spam-AI", "transactional; p=0.90; confidence=0.88; model=example; tier=1"),
+        ("X-Spam-Score", "1.3"),
+        ("Return-Path", "<bounce@stripe.example.test>"),
+        ("DKIM-Signature", "v=1; d=stripe.example.test"),
+        ("DKIM-Signature", "v=1; d=mailer.example.test"),
+        ("Date", "Mon, 30 Nov 2026 09:00:00 +0000"),
+        ("From", "billing@stripe.example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the receiving block reports a verdict");
+    assert_eq!((spam.verdict, spam.score, spam.header), ("clean", Some(1.3), "X-Spam-Status"));
+    let headers = msg["headers"].as_array().unwrap();
+    let origin = crate::auth::Origin::of(&msg, "mail.kweb.ovh", &[]);
+    let block = crate::auth::server_block(headers, &origin);
+    assert_eq!(block, &headers[..9]);
+    assert_eq!(crate::reader::header(block, "X-Spam-Result").as_deref(), Some("TRANSACTIONAL (0.1)"));
+    assert!(head.details.sections.iter().flat_map(|(_, rows)| rows)
+        .any(|(key, text)| key == "AI review" && text == "TRANSACTIONAL"));
+
+    // A claimed results header after Return-Path cannot stand in for the server's own.
+    let mut planted = msg.clone();
+    let headers = planted["headers"].as_array_mut().unwrap();
+    let results = headers.remove(4);
+    headers.insert(9, results);
+    let head = owner_stalwart_security(&planted);
+    assert_eq!(head.spam.unwrap().score, None);
+    assert!(head.details.sections.iter().flat_map(|(_, rows)| rows)
+        .all(|(key, text)| key != "SPF" && text != "TRANSACTIONAL"));
+}
+
+#[test]
+fn owner_stalwart_local_delivery_shows_clean_and_not_scanned() {
+    let msg = owner_stalwart_message(&[
+        ("Return-Path", "<local@example.test>"),
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("DKIM-Signature", "v=1; d=example.test"),
+        ("Message-Instance", "local-instance"),
+        ("DKIM2-Signature", "v=1; d=example.test"),
+        ("From", "local@example.test"),
+        ("To", "owner@example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the local delivery reports clean");
+    assert_eq!((spam.verdict, spam.score, spam.header), ("clean", None, "X-Spam-Status"));
+    let rows = &head.details.sections.iter().find(|(section, _)| *section == "Spam analysis").unwrap().1;
+    assert!(rows.iter().any(|(label, value)| label == "Scan" && value == "Not scanned"));
+    assert!(rows.iter().all(|(label, _)| label != "AI review" && label != "Score"));
+}
+
+#[test]
+fn owner_stalwart_forward_keeps_only_the_receiving_servers_results() {
+    let msg = owner_stalwart_message(&[
+        ("Delivered-To", "owner@example.test"),
+        ("X-Spam-Status", "No"),
+        ("Received", "from mail.google.com by mail.kweb.ovh with ESMTPS"),
+        ("Authentication-Results", "mail.kweb.ovh; dkim=pass header.d=stripe.example.test"),
+        ("Received-SPF", "pass"),
+        ("X-Spam-Result", "TRANSACTIONAL (0.1)"),
+        ("X-Spam-AI", "transactional; p=0.9; tier=1"),
+        ("X-Spam-Score", "1.3"),
+        ("Return-Path", "<forwarding@google.com>"),
+        ("Received", "from stripe.example.test by mail.google.com with ESMTPS"),
+        ("ARC-Seal", "i=1; d=google.com"),
+        ("ARC-Message-Signature", "i=1; d=google.com"),
+        ("X-Spam-Status", "Yes, score=99 required=5"),
+        ("X-Spam-Score", "99"),
+        ("X-Spam-LLM", "SPAM (planted review)"),
+        ("Received", "from previous.example.test by relay.google.com with ESMTPS"),
+        ("Authentication-Results", "mx.google.com; spf=softfail smtp.mailfrom=older.example.test"),
+    ]);
+    let head = owner_stalwart_security(&msg);
+    let spam = head.spam.expect("the receiving server reports a verdict");
+    assert_eq!((spam.verdict, spam.score), ("clean", Some(1.3)));
+    let headers = msg["headers"].as_array().unwrap();
+    let origin = crate::auth::Origin::of(&msg, "mail.kweb.ovh", &[]);
+    let block = crate::auth::server_block(headers, &origin);
+    assert_eq!(block, &headers[..8]);
+    let without_return_path: Vec<_> = headers.iter().enumerate().filter(|(i, _)| *i != 8).map(|(_, h)| h.clone()).collect();
+    assert_eq!(crate::auth::server_block(&without_return_path, &origin), &headers[..8]);
+    let rows = head.details.sections.iter().flat_map(|(_, rows)| rows);
+    assert!(rows.clone().any(|(label, value)| label == "AI review" && value == "TRANSACTIONAL"));
+    assert!(rows.clone().any(|(label, value)| label == "DKIM" && value == "Pass · stripe.example.test"));
+    assert!(rows.clone().all(|(_, value)| !value.contains("older.example.test")));
+}
+
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
@@ -873,19 +1089,21 @@ impl Shell {
             let junk = self.searching.is_none() && self.open.as_deref().is_some_and(|folder| mail::mailbox_role(folder) == "junk");
             head.avatar_sender = mail::avatar_sender(&m, junk);
             head.avatar_sender.id = id.to_owned();
-            // the details' Authentication rows need the server's verdict on its own results
-            if let Some(c) = client.as_deref() {
-                head.details.set_auth(crate::auth::detail_rows(&crate::reader::trust_of(&m, c)));
-                // the spam chip and analysis read only the headers the server itself wrote
-                let own = crate::reader::spam_headers_of(&m, c);
-                head.score_chip = crate::spam::chip(&own);
-                head.details.set_spam(crate::ui::reader_pane::spam_rows(&own));
-            }
+            fill_security(head, id, &m, client.as_deref(), self.demo);
         }
         let carried = self.rx.carry.take().is_some_and(|c| c == id);
         let links_off = actions::links_off_at_open(&m, carried);
         self.ai_note_link_policy(id, crate::assistant::tools::mail::message_links_off(&m));
         self.ai_note_thread_policy(id, &thread);
+        // The image policy reads the reader's client and qualified row. Install this message
+        // before deciding whether any remote content can load.
+        let followup = match &client {
+            Some(c) => Some(crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt)),
+            None => {
+                crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now));
+                None
+            }
+        };
         let prepared = prepared.unwrap_or_else(|| crate::prepare_message_body(&m));
         let allow = crate::allow_remote(&m);
         let atts = crate::tnef::shown_attachments(&m).as_array().cloned().unwrap_or_default();
@@ -898,13 +1116,7 @@ impl Shell {
         // a line about the message before (a refused link, an action) goes with it; the note that
         // the reply under it was kept as a draft (`window/dock.rs`) is about this very click: it stays
         if self.status != super::dock::PARKED_NOTE { self.status.clear(); }
-        match &client {
-            Some(c) => {
-                let f = crate::reader::loaded(c.clone(), &m, id, &settings::snapshot(), may_send_receipt);
-                self.followup(f);
-            }
-            None => crate::reader::loaded_offline(&m, id, demo::invite_event(id, self.demo_now)),
-        }
+        if let Some(f) = followup { self.followup(f); }
         // the conversation as cards in date order (`window/thread_web.rs`); first, so the page
         // takes the card's colour
         self.conv_open(cx, id, &thread, false);
@@ -963,21 +1175,19 @@ impl Shell {
     /// (phishing, long message, invitation, read receipt, mailing list).
     pub(crate) fn refresh_banners(&mut self) {
         let mut v: Vec<BannerView> = Vec::new();
-        self.reader.show_clean_spam = crate::ai::Config::load_local().show_clean_spam;
-        if let Some(m) = self.rx.msg.clone() {
-            let headers = m["headers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(sp) = crate::spam::visible(headers, false).filter(|_| !self.rx.closed.contains("spam")) {
-                let id = m["id"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
-                let junk = self.acting_role(&id) == "junk";
+        if let Some(id) = self.rx.shown_row.as_ref().filter(|_| self.rx.msg.is_some()) {
+            let verdict = self.reader.head.as_ref().and_then(|h| h.spam.as_ref()).map(|s| s.verdict);
+            if let Some(verdict) = verdict.filter(|v| *v != "clean" && !self.rx.closed.contains("spam")) {
+                let junk = self.acting_role(std::slice::from_ref(id)) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
-                let (severity, title) = if sp.verdict == "spam" {
+                let (severity, title) = if verdict == "spam" {
                     (Severity::Error, "Spam verdict: this message is likely spam")
                 } else { (Severity::Warning, "Spam verdict: this message looks suspicious") };
                 v.push(BannerView {
                     key: "spam".into(),
                     severity,
                     title: title.into(),
-                    message: sp.detail,
+                    message: String::new(),
                     actions: vec![(a.into(), l.into(), true)],
                     closable: true,
                 });
