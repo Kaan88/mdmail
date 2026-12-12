@@ -97,6 +97,11 @@ planned, or delete it:
 - **Windows IME hand check (S) [G-091].** Verify composition, candidate placement and caret
   geometry with a real Windows IME.
 - **Font pass (S) [G-092].** Compare font sizes and weights with Bulwark by view on the hidden desktop.
+- **Settings icon looks like a sun (S, owner 2026-12-13).** The Settings icon on the left bar reads
+  as a sun or brightness symbol, not a gear: a small circle with separate rays. It is the toolkit's
+  `mdshared_ui::glyph::GEAR` (re-exported in `src/ui/icons.rs:5`, also used for Manage accounts,
+  Edit addresses and the General settings tab). Redraw it as a recognisable cog with solid teeth,
+  in the toolkit so every app gets it, or as an mdmail-own glyph.
 
 ## Owner todos (2026-12-11)
 
