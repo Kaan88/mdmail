@@ -264,7 +264,7 @@ impl Shell {
         let unread = ids.iter().filter_map(|i| mail::email(i)).any(|m| m["keywords"]["$seen"] != true);
         let junk = self.acting_role(ids) == "junk";
         if a == SelAct::Archive {
-            if let Some((_, label)) = self.archive_slot(ids, self.open.as_deref().unwrap_or("")) { return label; }
+            if let Some((_, label)) = self.archive_slot(ids, self.mail_action_folder(), true) { return label; }
         }
         a.label_for(unread, junk)
     }
@@ -295,7 +295,7 @@ impl Shell {
             reading::Cmd::Tag => "tag",
             _ => return true,
         };
-        self.shared_action_error(ids, action, self.open.as_deref().unwrap_or(mail::CONV)).is_none()
+        self.list_action_error(ids, action).is_none()
     }
 
     /// The head's part under the pointer.

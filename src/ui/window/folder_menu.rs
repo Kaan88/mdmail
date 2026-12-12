@@ -95,7 +95,7 @@ pub enum Ask {
     OpenLink(String),
     FolderRole { role: String, target: Option<String>, assignments: Vec<(String, Value)>, label: String },
     AfterFolderExport { folder: String, ids: Vec<String>, action: &'static str, summary: String },
-    Mail { ids: Vec<String>, action: String, generation: u64, card: bool, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>, conversations: Option<usize> },
+    Mail { ids: Vec<String>, action: String, generation: u64, folder: String, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>, conversations: Option<usize> },
     CopyConversation { ids: Vec<String>, dest: crate::copymsg::Dest, generation: u64, conversations: usize },
     BlockSender { id: String, sender: String, rule: Value },
     ReplaceContact { name: String, address: String },
@@ -1187,17 +1187,17 @@ impl Shell {
             }
             Ask::BlockSender { id, rule, .. } => self.save_reader_rule(cx, &id, rule),
             Ask::ReplaceContact { name, address } => self.open_sender_contact(cx, &name, &address),
-            Ask::Mail { ids, action, generation, card, permanent, conversations } => {
+            Ask::Mail { ids, action, generation, folder, permanent, conversations } => {
+                let card = folder == mail::CONV;
                 let ids = (generation == mail::list_generation())
                     .then(|| reading::still_here(&ids, |id| if card { self.card_is_here(id) } else { mail::has_email(id) })).flatten();
-                let folder = if card { mail::CONV } else { self.open.as_deref().unwrap_or_default() };
                 let ids = ids.filter(|ids| {
-                    let now = reading::permanent_confirmations(&mail::role_groups(folder, ids), &action);
+                    let now = reading::permanent_confirmations(&mail::role_groups(&folder, ids), &action);
                     now.len() == permanent.len() && permanent.iter().all(|entry| now.contains(entry))
                 });
                 match ids {
                     Some(ids) if card => self.card_act_with_confirm(cx, ids, &action, true),
-                    Some(ids) => { self.act_with_confirm(cx, ids, &action, true, conversations.is_some()); }
+                    Some(ids) => { self.act_in(cx, ids, &action, &folder, true, conversations.is_some()); }
                     None => self.status = "The list changed. Check the selection and try again.".as_warning(),
                 }
             }
@@ -1779,7 +1779,7 @@ mod careful_tests {
         let sh = Shell::new(true);
         let login = || crate::login_store::LoginId::from_entry(&json!({"user": "ann@example.com", "loginId": "k"}));
         let dest = crate::copymsg::Dest { place: crate::copymsg::Place { login: "k".into(), account: "a".into() }, mailbox: "m".into() };
-        let mail = |action: &str, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>| Ask::Mail { ids: vec!["m1".into(), "m2".into()], action: action.into(), generation: 0, card: false, permanent, conversations: None };
+        let mail = |action: &str, permanent: Vec<(String, Option<jmap::DeleteConfirmation>)>| Ask::Mail { ids: vec!["m1".into(), "m2".into()], action: action.into(), generation: 0, folder: String::new(), permanent, conversations: None };
         // (question, tone, Enter at the default focus runs the action)
         let table: Vec<(Ask, Tone)> = vec![
             (Ask::Empty { folder: "t".into(), ids: Arc::from([]) }, Tone::Destructive),

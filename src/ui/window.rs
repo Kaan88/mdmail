@@ -4777,14 +4777,16 @@ impl Shell {
                 high_contrast: hc,
                 labels: settings::bool_pref("showToolbarLabels", true),
                 quick_reply: settings::bool_pref("quickReplyEnabled", true),
-                    blocked_tools: Vec::new(),
+                blocked_tools: if self.searching.is_some() {
+                    [Tool::Archive, Tool::Delete].into_iter().filter(|&tool| self.shared_tool_error(tool).is_some()).collect()
+                } else { Vec::new() },
                 // Not spam in Junk (`window/reading.rs` names the key and the menus the same way)
                 not_spam: self.acting_role(&open_ids) == "junk",
                 idle: self.reader_idle(),
             };
             self.reader.me_name = self.accounts.get(self.active).map(|a| a.name.clone()).unwrap_or_default();
             // the Archive button is Move to Inbox in Archive and Restore in Trash
-            rp::set_archive_as(self.archive_slot(&open_ids, self.open.as_deref().unwrap_or_default()).map(|(_, label)| label));
+            rp::set_archive_as(self.archive_slot(&open_ids, self.mail_action_folder(), false).map(|(_, label)| label));
             self.reader.hover = match self.hover { Some(Target::Tool(t)) => Some(t), _ => None };
             self.reader.hover_part = match self.hover { Some(Target::Part(p)) => Some(p), _ => None };
             if self.forced == states::Forced::Empty { self.reader.clear(0); }

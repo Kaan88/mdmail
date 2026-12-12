@@ -776,7 +776,9 @@ impl Shell {
         let row = self.mlist.rows.get(index)?;
         Some(match action {
             Delete => "delete", Star if row.flagged => "unstar", Star => "star",
-            Read if row.unread => "read!", Read => "unread!", Archive => "archive", Tag => "tag",
+            Read if row.unread => "read!", Read => "unread!",
+            Archive if self.searching.is_some() => super::reading::SLOT,
+            Archive => "archive", Tag => "tag",
             Spam if self.acting_role(std::slice::from_ref(&row.id)) == "junk" => "notspam",
             Spam => "spam", More | CopyCode => return None,
         })

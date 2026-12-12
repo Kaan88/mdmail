@@ -318,7 +318,16 @@ impl Shell {
                     self.status = Status::warning("Switch back to that account to try again.");
                     return cx.request_redraw_all();
                 }
-                self.act_in(cx, r.ids, &r.action, &r.folder, r.confirmed, r.expanded);
+                if r.folder == mail::SEARCH && r.action == "delete" {
+                    // Retry the exact hits, with a new confirmation if their current roles require one.
+                    if !r.ids.iter().all(|id| mail::has_email(id)) {
+                        self.status = Status::warning("The search results changed. Select the messages and try again.");
+                        return cx.request_redraw_all();
+                    }
+                    self.act_in(cx, r.ids, &r.action, &r.folder, false, false);
+                } else {
+                    self.act_in(cx, r.ids, &r.action, &r.folder, r.confirmed, r.expanded);
+                }
             }
             StatusAction::Undo { login, op } => {
                 if login != self.retry_login() {

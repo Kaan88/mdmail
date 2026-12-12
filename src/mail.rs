@@ -1320,6 +1320,13 @@ pub fn is_virtual_folder(id: &str) -> bool { id.starts_with("__") || id == crate
 /// Trash; it is not deleted for good).
 pub const CONV: &str = "__conv";
 
+/// The action source for search results, which can belong to any mailbox.
+pub const SEARCH: &str = "__search";
+
+pub fn action_folder(folder: &str, searching: bool) -> &str {
+    if searching { SEARCH } else { folder }
+}
+
 thread_local! {
     /// The open conversation's messages (the thread list: ids and mailboxes), for the roles of
     /// cards that are not rows of the list.
@@ -1337,12 +1344,8 @@ pub fn conv_message(id: &str) -> Option<Value> {
 
 /// The role an action on `ids` acts from: the open folder's, or in a view over several
 /// mailboxes the messages' own mailbox's (when they share one role; "" when they do not).
-pub fn acting_role(folder: &str, ids: &[String]) -> String { acting_role_in(folder, ids, false) }
-
-/// [`acting_role`], where `searching` says the list shows search results: from every folder,
-/// so the open folder is not where the messages are and each one's own mailbox decides.
-pub fn acting_role_in(folder: &str, ids: &[String], searching: bool) -> String {
-    if !is_virtual_folder(folder) && !searching { return mailbox_role(folder); }
+pub fn acting_role(folder: &str, ids: &[String]) -> String {
+    if !is_virtual_folder(folder) { return mailbox_role(folder); }
     let mut roles = ids.iter().map(|i| message_role(i));
     let Some(first) = roles.next() else { return String::new() };
     if roles.all(|r| r == first) { first } else { String::new() }
@@ -3835,7 +3838,7 @@ mod tests {
         let mut junk_msg = rich("m-jk", "Bob", "2026-12-03T10:01:00Z", true, false, None);
         junk_msg["mailboxIds"] = json!({"jk": true});
         LIST.with(|l| *l.borrow_mut() = list_state(vec![inbox_msg, junk_msg]));
-        let key = |folder: &str, id: &str, searching: bool| spam_action("spam", &acting_role_in(folder, &[id.to_string()], searching)).to_string();
+        let key = |folder: &str, id: &str, searching: bool| spam_action("spam", &acting_role(action_folder(folder, searching), &[id.to_string()])).to_string();
         assert_eq!(key("jk", "m-jk", false), "notspam", "in Junk");
         assert_eq!(key("in", "m-in", false), "spam", "in the Inbox");
         assert_eq!(key("jk", "m-in", true), "spam", "a search from Junk, an Inbox result");
