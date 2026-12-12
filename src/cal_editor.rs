@@ -180,6 +180,7 @@ pub struct Form {
     pub end: NaiveDateTime,
     pub all_day: bool,
     pub tz: Option<String>,
+    pub copied_hidden_timing: Option<HiddenTiming>,
     pub calendar: String,
     pub repeat: i32,
     pub custom: Option<Rule>,
@@ -193,9 +194,33 @@ pub struct Form {
     pub organizer: bool,
     pub freebusy: i32,
     pub privacy: Option<i32>,
+    pub color: Option<String>,
+    /// The whole JSCalendar link map, including links with roles other than attachments.
+    pub links: Map<String, Value>,
     /// Status: 0 confirmed, 1 tentative, 2 cancelled (Bulwark 1.22.1 #1909; the organizer's).
     pub status: i32,
     pub me: Vec<String>,
+}
+
+/// Timing that the date pickers cannot show for a `showWithoutTime` event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HiddenTiming {
+    start: NaiveDateTime,
+    last: NaiveDate,
+    duration: String,
+    zone: Option<String>,
+}
+
+impl HiddenTiming {
+    pub fn from_event(event: &Value, times: Option<(NaiveDateTime, NaiveDateTime)>) -> Option<Self> {
+        if event["showWithoutTime"] != true { return None; }
+        let (start, end) = times.unwrap_or_else(|| { let (s, e, _) = occurrence_of(event, None); (s, e) });
+        Some(Self {
+            start, last: all_day_last_date(start, end),
+            duration: event["duration"].as_str().unwrap_or("P1D").into(),
+            zone: event["timeZone"].as_str().map(String::from),
+        })
+    }
 }
 
 /// The statuses the editor offers, in its order (JSCalendar `status`).
@@ -208,7 +233,28 @@ pub fn status_choice(e: &Value) -> i32 {
     STATUSES.iter().position(|s| e["status"].as_str() == Some(*s)).unwrap_or(0) as i32
 }
 
-const PRIVACY: [&str; 3] = ["public", "private", "secret"];
+pub const PRIVACY: [&str; 3] = ["public", "private", "secret"];
+pub const PRIVACY_LABELS: [&str; 3] = ["Public", "Private", "Secret"];
+pub const PRIVACY_HINTS: [&str; 3] = ["People with calendar access can see event details.",
+    "People with calendar access can see when the event occurs.", "The event is hidden from people with shared calendar access."];
+
+pub fn privacy_choice(e: &Value) -> Option<i32> {
+    PRIVACY.iter().position(|p| e["privacy"].as_str() == Some(*p)).map(|i| i as i32)
+}
+
+pub fn attachment_url(text: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(text.trim()).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()
+        && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
+pub fn add_link_attachment(links: &mut Map<String, Value>, text: &str) -> Result<(), &'static str> {
+    let url = attachment_url(text).ok_or("Enter an http:// or https:// attachment link.")?;
+    if links.values().any(|v| v["rel"] == "enclosure" && v["href"] == url.as_str()) { return Ok(()); }
+    let id = (1..).map(|n| format!("attachment{n}")).find(|id| !links.contains_key(id)).unwrap();
+    links.insert(id, json!({"@type": "Link", "rel": "enclosure", "href": url.as_str()}));
+    Ok(())
+}
 
 /// The repeat rules the form gives.
 pub fn form_rules(f: &Form) -> Value {
@@ -242,27 +288,58 @@ fn rule_edit<'a>(data: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     data.get(key).or_else(|| RULE_KEYS.iter().find_map(|other| data.get(*other)))
 }
 
-/// The event data a save writes (Bulwark EventModal handleSave): every field the editor shows,
-/// and only the status fields the user changed on an existing event. Returns the data and
-/// whether scheduling messages go out.
+/// Create data for a new event, or a patch against the occurrence as opened.
 pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, NaiveDateTime)>) -> (Map<String, Value>, bool) {
     let mut d = Map::new();
-    d.insert("title".into(), json!(f.title.trim()));
+    if event.is_none_or(|e| e["title"].as_str().unwrap_or("").trim() != f.title.trim()) {
+        d.insert("title".into(), json!(f.title.trim()));
+    }
     let start = if f.all_day { f.start.date().and_hms_opt(0, 0, 0).unwrap() } else { f.start };
-    d.insert("start".into(), json!(fmt_local(start)));
-    let duration = if f.all_day {
-        let last = if f.end.date() < f.start.date() { f.start.date() } else { f.end.date() };
-        format!("P{}D", (last - f.start.date()).num_days() + 1)
-    } else {
-        let lasted_no_time = event.is_some_and(|e| e["showWithoutTime"] != true && duration_secs(e["duration"].as_str().unwrap_or("PT1H")) == Some(0));
-        let mut end = f.end;
-        if end < start || (end == start && !lasted_no_time) { end = start + Duration::hours(1); }
-        let ms = recurrence::zone_to_utc_ms(end, f.tz.as_deref()) - recurrence::zone_to_utc_ms(start, f.tz.as_deref());
-        duration_string(ms.max(0) / 1000)
+    let old_times = event.map(|e| occ.unwrap_or_else(|| { let (s, en, _) = occurrence_of(e, None); (s, en) }));
+    let loaded_hidden = event.and_then(|e| HiddenTiming::from_event(e, old_times));
+    let keep_hidden = loaded_hidden.as_ref().or(f.copied_hidden_timing.as_ref()).filter(|timing| {
+        f.all_day && timing.last - timing.start.date() == f.end.date() - f.start.date()
+    });
+    let type_changed = event.is_none_or(|e| (e["showWithoutTime"] == true) != f.all_day);
+    let same_picker_time = |opened: NaiveDateTime, edited: NaiveDateTime| {
+        opened == edited || edited.second() == 0 && opened.with_second(0) == Some(edited)
     };
-    d.insert("duration".into(), json!(duration));
-    d.insert("timeZone".into(), if f.all_day { Value::Null } else { f.tz.as_ref().map(|t| json!(t)).unwrap_or(Value::Null) });
-    d.insert("showWithoutTime".into(), json!(f.all_day));
+    let start_changed = type_changed || old_times.is_none_or(|(s, _)| if f.all_day { s.date() != start.date() } else { !same_picker_time(s, start) });
+    let end_changed = type_changed || old_times.is_none_or(|(s, en)| if f.all_day {
+        all_day_last_date(s, en) != f.end.date()
+    } else { !same_picker_time(en, f.end) });
+    let old_zone = event.and_then(|e| e["timeZone"].as_str()).map(str::trim).filter(|zone| !zone.is_empty());
+    let tz_changed = type_changed || !f.all_day && old_zone != f.tz.as_deref();
+    if start_changed {
+        let actual = keep_hidden.map_or(start, |timing| start.date().and_time(timing.start.time()));
+        d.insert("start".into(), json!(fmt_local(actual)));
+    }
+    if type_changed { d.insert("showWithoutTime".into(), json!(f.all_day)); }
+    if tz_changed {
+        let zone = if f.all_day { keep_hidden.and_then(|timing| timing.zone.as_ref()) } else { f.tz.as_ref() };
+        d.insert("timeZone".into(), json!(zone));
+    }
+    if start_changed || end_changed || tz_changed {
+        let duration = if let Some(timing) = keep_hidden {
+            timing.duration.clone()
+        } else if f.all_day {
+            let last = f.end.date().max(start.date());
+            format!("P{}D", (last - start.date()).num_days() + 1)
+        } else {
+            let lasted_no_time = event.is_some_and(|e| e["showWithoutTime"] != true && duration_secs(e["duration"].as_str().unwrap_or("PT1H")) == Some(0));
+            let actual_start = if start_changed { start } else { old_times.unwrap().0 };
+            let mut end = if end_changed { f.end } else { old_times.unwrap().1 };
+            if end < actual_start || (end == actual_start && !lasted_no_time) { end = actual_start + Duration::hours(1); }
+            let zone = f.tz.as_deref();
+            let seconds = if zone.and_then(recurrence::tz_of).is_some() {
+                (recurrence::zone_to_utc_ms(end, zone) - recurrence::zone_to_utc_ms(actual_start, zone)) / 1000
+            } else { (end - actual_start).num_seconds() };
+            recurrence::elapsed_duration_string(seconds)
+        };
+        if event.and_then(|e| e["duration"].as_str()) != Some(duration.as_str()) {
+            d.insert("duration".into(), json!(duration));
+        }
+    }
     if let Some(e) = event {
         d.extend(calendar_move_patch(&calendar::first_calendar(e), &f.calendar));
     } else {
@@ -279,13 +356,17 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
         }
         Some(e) => {
             let st = STATUSES[f.status.clamp(0, 2) as usize];
-            if f.organizer && st != e["status"].as_str().unwrap_or("confirmed") { d.insert("status".into(), json!(st)); }
-            if fb != e["freeBusyStatus"].as_str().unwrap_or("busy") { d.insert("freeBusyStatus".into(), json!(fb)); }
+            if f.organizer && f.status != status_choice(e) { d.insert("status".into(), json!(st)); }
+            if (fb == "free") != (e["freeBusyStatus"] == "free") { d.insert("freeBusyStatus".into(), json!(fb)); }
             if let Some(p) = f.privacy.map(|p| PRIVACY[p.clamp(0, 2) as usize]) {
                 if p != e["privacy"].as_str().unwrap_or("public") { d.insert("privacy".into(), json!(p)); }
             }
         }
     }
+    if event.and_then(|e| e["color"].as_str()) != f.color.as_deref() {
+        d.insert("color".into(), json!(f.color));
+    }
+    d.extend(link_patch(event.and_then(|e| e["links"].as_object()), &f.links));
     let desc = f.description.trim();
     match event {
         None if !desc.is_empty() => { d.insert("description".into(), json!(desc)); }
@@ -300,7 +381,7 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     let link = f.link.trim();
     let had_loc = event.is_some_and(|e| e["locations"].as_object().is_some_and(|o| !o.is_empty()));
     let had_virtual = event.is_some_and(|e| e["virtualLocations"].as_object().is_some_and(|o| !o.is_empty()));
-    if event.is_none_or(|e| place_of(e) != loc) {
+    if event.is_none_or(|e| place_of(e).trim() != loc) {
         if !loc.is_empty() {
             // the place keeps its id (and any coordinates) when it had one
             let (lid, mut l) = event.and_then(|e| e["locations"].as_object()).and_then(|o| o.iter().next().map(|(k, v)| (k.clone(), v.clone())))
@@ -311,7 +392,7 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
             d.insert("locations".into(), Value::Null);
         }
     }
-    if event.is_none_or(|e| meeting_link_of(e) != link) {
+    if event.is_none_or(|e| meeting_link_of(e).trim() != link) {
         if !link.is_empty() {
             d.insert("virtualLocations".into(), json!({"vl1": {"@type": "VirtualLocation", "uri": link}}));
         } else if had_virtual {
@@ -321,37 +402,49 @@ pub fn build_data(f: &Form, event: Option<&Value>, occ: Option<(NaiveDateTime, N
     // repeat
     let rules = form_rules(f);
     let key = event.map_or(RULE_KEYS[0], rule_key);
-    if !rules.is_null() {
+    let rule_changed = event.is_none_or(|e| repeat_choice(e) != (f.repeat, f.custom.clone()) && !recurrence::same_rules(&e[key], &rules));
+    if rule_changed && !rules.is_null() {
         d.insert(key.into(), rule_value(key, rules.clone()));
-    } else if let Some(e) = event.filter(|e| !recurrence::rules(e).is_empty()) {
+    } else if let Some(e) = event.filter(|e| rule_changed && !recurrence::rules(e).is_empty()) {
         d.insert(key.into(), Value::Null);
         if e["recurrenceOverrides"].is_object() { d.insert("recurrenceOverrides".into(), Value::Null); }
         if e["excludedRecurrenceRules"].is_array() { d.insert("excludedRecurrenceRules".into(), Value::Null); }
     }
     // reminders
     if f.use_default_alerts {
-        d.insert("useDefaultAlerts".into(), json!(true));
-        if event.is_some() { d.insert("alerts".into(), f.default_alerts.clone().unwrap_or(Value::Null)); }
+        if event.is_none_or(|e| e["useDefaultAlerts"] != true) { d.insert("useDefaultAlerts".into(), json!(true)); }
+        if let Some(e) = event.filter(|e| e["useDefaultAlerts"] != true || type_changed || calendar::first_calendar(e) != f.calendar) {
+            let alerts = f.default_alerts.clone().unwrap_or(Value::Null);
+            if alerts != e["alerts"] { d.insert("alerts".into(), alerts); }
+        }
     } else {
         d.extend(reminders::build_alerts_patch(event, &f.rows, &f.kept, &f.reserved_alert_ids));
     }
     // guests: only the organizer invites
-    let rule_changed = event.is_some_and(|e| !recurrence::same_rules(&e[key], &rules));
-    let moved = match (event, occ) {
-        (Some(e), Some((os, oe))) => {
-            let new_dur = duration_secs(&duration).unwrap_or(0);
-            os != start || (oe - os).num_seconds() != new_dur || (e["showWithoutTime"] == true) != f.all_day
+    let reschedule = start_changed || d.contains_key("duration") || tz_changed || rule_changed;
+    if f.organizer && (reschedule && !f.attendees.is_empty() || event.is_none_or(|e| attendees_of(e) != f.attendees)) {
+        for (key, value) in participant_fields(event, &f.attendees, &f.me, event.is_some() && reschedule) {
+            if event.is_none_or(|e| e[&key] != value) { d.insert(key, value); }
         }
-        (Some(e), None) => e["start"].as_str().and_then(parse_local) != Some(start) || e["duration"].as_str() != Some(duration.as_str()) || (e["showWithoutTime"] == true) != f.all_day,
-        _ => false,
-    };
-    let tz_changed = event.is_some_and(|e| !f.all_day && e["timeZone"].as_str() != f.tz.as_deref());
-    if f.organizer {
-        d.extend(participant_fields(event, &f.attendees, &f.me, moved || tz_changed || rule_changed));
     }
     let send = f.organizer && !f.attendees.is_empty() && f.send;
     (d, send)
 }
+
+fn link_patch(old: Option<&Map<String, Value>>, new: &Map<String, Value>) -> Map<String, Value> {
+    let mut patch = Map::new();
+    let Some(old) = old else {
+        if !new.is_empty() { patch.insert("links".into(), Value::Object(new.clone())); }
+        return patch;
+    };
+    for (id, value) in new {
+        if old.get(id) != Some(value) { patch.insert(link_path(id), value.clone()); }
+    }
+    for id in old.keys().filter(|id| !new.contains_key(*id)) { patch.insert(link_path(id), Value::Null); }
+    patch
+}
+
+fn link_path(id: &str) -> String { format!("links/{}", id.replace('~', "~0").replace('/', "~1")) }
 
 const CALENDAR_PATH: &str = "calendarIds/";
 
@@ -394,27 +487,119 @@ pub fn description_text(e: &Value) -> String {
 
 // ---------------- series edits (Bulwark lib/recurrence-scope-edit.ts) ----------------
 
-const OVERRIDE_KEYS: [&str; 7] = ["title", "description", "locations", "virtualLocations", "freeBusyStatus", "participants", "alerts"];
+const OVERRIDE_KEYS: [&str; 13] = ["title", "description", "descriptionContentType", "locations", "virtualLocations",
+    "freeBusyStatus", "participants", "alerts", "useDefaultAlerts", "color", "status", "showWithoutTime", "timeZone"];
+
+pub(crate) const COLOR_SCOPE_REFUSAL: &str = "Choose this event or all events to change the colour.";
+
+pub(crate) fn color_only(data: &Map<String, Value>) -> Option<&Value> {
+    data.get("color").filter(|_| data.len() == 1)
+}
+
+/// Recolouring never creates a successor series or writes an unchanged colour.
+pub(crate) fn color_patch(master: &Value, rid: Option<&str>, color: &Value, scope: i32) -> Result<Map<String, Value>, &'static str> {
+    let original = if let Some(rid) = rid.filter(|_| scope != 2) {
+        recurrence::override_entry(master, rid).and_then(|(_, p)| p.get("color")).unwrap_or(&master["color"])
+    } else { &master["color"] };
+    let same_color = original == color || original.as_str().zip(color.as_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    if same_color { return Ok(Map::new()); }
+    let data = Map::from_iter([("color".into(), color.clone())]);
+    match (rid, scope) {
+        (Some(rid), 0) => Ok(override_patch(master, rid, occurrence_override(master, rid, &data))),
+        (Some(_), 1) => Err(COLOR_SCOPE_REFUSAL),
+        _ => Ok(data),
+    }
+}
+
+pub fn single_edit_refusal(event: &Value, data: &Map<String, Value>) -> Option<&'static str> {
+    if data.contains_key("privacy") { return Some("Visibility applies to a series. Choose this and following events or all events."); }
+    if data.keys().any(|k| k.starts_with(CALENDAR_PATH) || k == "calendarIds" || RULE_KEYS.contains(&k.as_str())) {
+        return Some("Choose this and following events or all events to change the calendar or repeat rule.");
+    }
+    if event["showWithoutTime"] != true && data.get("showWithoutTime") != Some(&json!(true))
+        && data.get("timeZone").is_some_and(|z| z != &event["timeZone"]) {
+        return Some("Choose this and following events or all events to change the time zone.");
+    }
+    if data.keys().any(|key| !OVERRIDE_KEYS.contains(&key.as_str())
+        && !matches!(key.as_str(), "start" | "duration" | "links") && !key.starts_with("links/")) {
+        return Some("Choose this and following events or all events to save changes that apply to the series.");
+    }
+    None
+}
 
 /// The override one occurrence gets: what the editor changed against the series, its new start
 /// and length on the series' clock, merged into an override it already had.
-pub fn occurrence_override(master: &Value, rid: &str, data: &Map<String, Value>, new_start: NaiveDateTime) -> Value {
-    let mut o = master["recurrenceOverrides"][rid].as_object().cloned().unwrap_or_default();
+pub fn occurrence_override(master: &Value, rid: &str, data: &Map<String, Value>) -> Value {
+    let mut o = recurrence::override_entry(master, rid).and_then(|(_, value)| value.as_object()).cloned().unwrap_or_default();
     for k in OVERRIDE_KEYS {
         if let Some(v) = data.get(k) {
-            if master.get(k) != Some(v) && !(v.is_null() && master.get(k).is_none_or(|x| x.is_null())) { o.insert(k.into(), v.clone()); }
+            o.retain(|key, _| key != k && key.split_once('/').is_none_or(|(parent, _)| parent != k));
+            if &master[k] != v { o.insert(k.into(), v.clone()); }
         }
     }
-    let rid_t = parse_local(rid);
-    if Some(new_start) != rid_t { o.insert("start".into(), json!(fmt_local(new_start))); } else { o.remove("start"); }
+    if data.keys().any(|k| k == "links" || k.starts_with("links/")) {
+        let mut occurrence = occurrence_event(master, rid);
+        let links: Map<_, _> = data.iter().filter(|(k, _)| *k == "links" || k.starts_with("links/"))
+            .map(|(k, v)| (k.clone(), v.clone())).collect();
+        calendar::apply_event_patch(&mut occurrence, &links);
+        o.retain(|k, _| k != "links" && !k.starts_with("links/"));
+        o.extend(link_patch(master["links"].as_object(), &occurrence["links"].as_object().cloned().unwrap_or_default()));
+    }
+    if let Some(new_start) = data.get("start").and_then(Value::as_str).and_then(parse_local) {
+        if Some(new_start) != parse_local(rid) { o.insert("start".into(), json!(fmt_local(new_start))); } else { o.remove("start"); }
+    }
     if let Some(dur) = data.get("duration") {
         if master.get("duration") != Some(dur) { o.insert("duration".into(), dur.clone()); } else { o.remove("duration"); }
     }
-    if let Some(sw) = data.get("showWithoutTime") {
-        if (master["showWithoutTime"] == true) != (*sw == true) { o.insert("showWithoutTime".into(), sw.clone()); }
-    }
     o.remove("excluded");
     Value::Object(o)
+}
+
+/// An occurrence's effective editable data. Its original recurrence id is still the key in the series.
+pub fn occurrence_event(master: &Value, rid: &str) -> Value {
+    let mut event = master.clone();
+    if let (_, _, Some(Value::Object(mut patch))) = occurrence_of(master, Some(rid)) {
+        patch.remove("recurrenceId");
+        calendar::apply_event_patch(&mut event, &patch);
+    }
+    event
+}
+
+fn series_changes(master: &Value, rid: &str, data: &Map<String, Value>, me: &[String], splitting: bool) -> Map<String, Value> {
+    let mut writes = data.clone();
+    let changed = |root: &str| data.keys().any(|k| k == root || k.split_once('/').is_some_and(|(parent, _)| parent == root));
+    let rescheduled = ["start", "duration", "timeZone", "showWithoutTime"].iter().any(|key| data.contains_key(*key))
+        || RULE_KEYS.iter().any(|key| data.contains_key(*key));
+    if changed("links") || changed("participants") || rescheduled {
+        let opened = occurrence_event(master, rid);
+        let mut edited = opened.clone();
+        calendar::apply_event_patch(&mut edited, data);
+        if changed("links") {
+            let before = opened["links"].as_object().cloned().unwrap_or_default();
+            let after = edited["links"].as_object().cloned().unwrap_or_default();
+            let mut target = master["links"].as_object().cloned().unwrap_or_default();
+            for id in before.keys().filter(|id| !after.contains_key(*id)) { target.remove(id); }
+            for (id, link) in after { if before.get(&id) != Some(&link) { target.insert(id, link); } }
+            writes.retain(|k, _| k != "links" && !k.starts_with("links/"));
+            writes.extend(link_patch(master["links"].as_object(), &target));
+        }
+        let before = attendees_of(&opened);
+        let after = attendees_of(&edited);
+        writes.retain(|k, _| !matches!(k.as_str(), "participants" | "organizerCalendarAddress" | "replyTo"));
+        if user_organizes(master, me) && (before != after || rescheduled && !splitting) {
+            let mut target = attendees_of(master);
+            let same_email = |a: &Person, b: &Person| a.email.eq_ignore_ascii_case(&b.email);
+            target.retain(|p| !before.iter().any(|b| same_email(p, b)) || after.iter().any(|a| same_email(p, a)));
+            for person in after.into_iter().filter(|p| !before.contains(p)) {
+                if let Some(existing) = target.iter_mut().find(|p| same_email(p, &person)) { *existing = person; }
+                else { target.push(person); }
+            }
+            if !target.is_empty() || !attendees_of(master).is_empty() {
+                writes.extend(participant_fields(Some(master), &target, me, rescheduled && !splitting));
+            }
+        }
+    }
+    writes
 }
 
 /// The update that writes one override (a pointer into the map, or the whole map when the
@@ -422,6 +607,7 @@ pub fn occurrence_override(master: &Value, rid: &str, data: &Map<String, Value>,
 pub fn override_patch(master: &Value, rid: &str, value: Value) -> Map<String, Value> {
     let mut p = Map::new();
     if master["recurrenceOverrides"].as_object().is_some_and(|m| !m.is_empty()) {
+        let rid = recurrence::override_entry(master, rid).map_or(rid, |(key, _)| key);
         p.insert(format!("recurrenceOverrides/{rid}"), value);
     } else {
         p.insert("recurrenceOverrides".into(), json!({ rid: value }));
@@ -470,6 +656,9 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
     if master["organizerCalendarAddress"].is_string() { n.insert("organizerCalendarAddress".into(), master["organizerCalendarAddress"].clone()); }
     let key = rule_key(master);
     let changed_rule = rule_edit(data, key).filter(|r| !recurrence::same_rules(r, &master[key]));
+    let rebased = series_changes(master, rid, data, me, true);
+    let data = &rebased;
+    let mut link_changes = Map::new();
     for (k, v) in data {
         if let Some(id) = k.strip_prefix(CALENDAR_PATH) {
             let calendars = n.entry("calendarIds").or_insert_with(|| json!({})).as_object_mut().expect("calendar IDs map");
@@ -477,8 +666,18 @@ pub fn following_series(master: &Value, rid: &str, data: &Map<String, Value>, me
             if v.is_null() { calendars.remove(&id); } else { calendars.insert(id, v.clone()); }
             continue;
         }
+        if k.starts_with("links/") {
+            link_changes.insert(k.clone(), v.clone());
+            continue;
+        }
         if RULE_KEYS.contains(&k.as_str()) || k == "recurrenceOverrides" || k == "excludedRecurrenceRules" { continue; }
         if v.is_null() { n.remove(k); } else { n.insert(k.clone(), v.clone()); }
+    }
+    if !link_changes.is_empty() {
+        let mut event = Value::Object(n);
+        calendar::apply_event_patch(&mut event, &link_changes);
+        let Value::Object(updated) = event else { unreachable!("a link patch keeps the event an object") };
+        n = updated;
     }
     let split = parse_local(rid).unwrap_or_default();
     let next_start = n.get("start").and_then(Value::as_str).and_then(parse_local).unwrap_or(split);
@@ -563,6 +762,10 @@ pub fn series_update(master: &Value, occ_start: NaiveDateTime, data: &Map<String
     d
 }
 
+pub(crate) fn scoped_series_update(master: &Value, rid: &str, occ_start: NaiveDateTime, data: &Map<String, Value>, me: &[String]) -> Map<String, Value> {
+    series_update(master, occ_start, &series_changes(master, rid, data, me, false))
+}
+
 // ---------------- opening ----------------
 
 /// Whether the user can write events into a calendar (`subscription`: it is a webcal
@@ -589,18 +792,14 @@ pub fn new_event_times(date: NaiveDate, hour: i32, minute: i32) -> (NaiveDateTim
 /// The occurrence an id ("id|recurrenceId", or the event's own id) opens: its start and end on the
 /// event's own clock, and the override patch it carries.
 pub fn occurrence_of(e: &Value, rid: Option<&str>) -> (NaiveDateTime, NaiveDateTime, Option<Value>) {
-    let dur = recurrence::event_duration(e);
-    let s = e["start"].as_str().and_then(parse_local).unwrap_or_else(|| Local::now().naive_local());
-    let (mut start, mut end) = (s, s + dur);
-    let mut patch = None;
-    if let Some(r) = rid.and_then(parse_local) {
-        if let Some(o) = recurrence::occurrences(e, r - Duration::days(1), r + Duration::days(2)).into_iter().find(|o| o.rid.as_deref() == rid) {
-            start = o.start;
-            end = o.end;
-            patch = o.patch;
-        } else { start = r; end = r + dur; }
-    }
-    (start, end, patch)
+    if let Some(o) = recurrence::occurrence_at(e, rid) { return (o.start, o.end, o.patch); }
+    let start = e["start"].as_str().and_then(parse_local).unwrap_or_else(|| Local::now().naive_local());
+    (start, start.checked_add_signed(recurrence::event_duration(e)).unwrap_or(start), None)
+}
+
+/// The editor shows an inclusive end date for an event with an exclusive end time.
+pub fn all_day_last_date(start: NaiveDateTime, end: NaiveDateTime) -> NaiveDate {
+    if end > start { (end - Duration::nanoseconds(1)).date() } else { start.date() }
 }
 
 /// The editor's repeat choice for an event's first rule: 0 none, 1 daily, 2 weekly, 3 monthly,
@@ -652,15 +851,15 @@ pub fn parse_person(t: &str) -> Option<Person> {
 
 // ---------------- reminders ----------------
 
-/// The calendar's default reminders for the editor's calendar (`cal_id`, `cal`) and all-day
-/// state. Stalwart copies the defaults into an event when it is created: an event that stays in
-/// its calendar and keeps its all-day state shows that copy (Bulwark defaultAlerts).
+/// Show the selected calendar's current defaults. Its stored event copy is a fallback if the
+/// calendar record is unavailable and the event still uses the same calendar and display mode.
 pub fn editor_defaults(event: Option<&Value>, cal: Option<&Value>, cal_id: &str, all_day: bool) -> Option<Value> {
+    if cal.is_some() { return reminders::calendar_defaults(cal, all_day); }
     if let Some(e) = event.filter(|e| e["useDefaultAlerts"] == true && e["alerts"].as_object().is_some_and(|m| !m.is_empty())
         && calendar::first_calendar(e) == cal_id && (e["showWithoutTime"] == true) == all_day) {
         return Some(e["alerts"].clone());
     }
-    reminders::calendar_defaults(cal, all_day)
+    None
 }
 
 /// Alert ids a save must not reuse: the default alert ids of the target calendar and of the
@@ -792,6 +991,17 @@ fn write_split(path: &std::path::Path, pending: &Value) -> Result<(), String> {
 pub fn read_event(c: &Client, id: &str) -> Option<Value> {
     let (acc, sid) = server_ref(c, id);
     read_split_original(c, &acc, &sid).ok()?.0
+}
+
+/// The write lane has finished earlier colour commands before this read runs.
+pub(crate) fn recolor(c: &Client, id: &str, color: &Value, scope: i32) -> Result<(), String> {
+    let base = calendar::base_id(id);
+    let (account, server_id) = server_ref(c, base);
+    let (event, _) = read_split_original(c, &account, &server_id)?;
+    let event = event.ok_or("That event is gone.")?;
+    let patch = color_patch(&event, calendar::rid_of(id), color, scope)?;
+    if patch.is_empty() { return Ok(()); }
+    update(c, base, patch, false)
 }
 
 fn read_split_original(c: &Client, account: &str, id: &str) -> Result<(Option<Value>, String), String> {
@@ -1143,6 +1353,7 @@ pub(crate) fn has_exclusion_rules(master: &Value) -> bool {
 }
 
 pub(crate) fn split_edit_refusal(master: &Value, rid: &str, data: &Map<String, Value>) -> Option<&'static str> {
+    if color_only(data).is_some() { return Some(COLOR_SCOPE_REFUSAL); }
     if let Some(reason) = split_date_refusal(master, rid) { return Some(reason); }
     let key = rule_key(master);
     let desired = rule_edit(data, key);
@@ -1206,14 +1417,14 @@ pub fn effective_scope(master: &Value, rid: &str, choice: i32) -> i32 {
 /// what the editor built, `occ_start` the occurrence's start as opened.
 #[allow(clippy::too_many_arguments)]
 pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Value>, send: bool, choice: i32, occ_start: Option<NaiveDateTime>, me: &[String]) -> Result<usize, String> {
+    if data.is_empty() { return Ok(0); }
     let mid = master["id"].as_str().unwrap_or("").to_string();
-    // the occurrence's new start on the series' own clock
-    let series_zone = master["timeZone"].as_str().map(String::from);
-    let form_start = data.get("start").and_then(|v| v.as_str()).and_then(parse_local).unwrap_or_default();
-    let form_zone = data.get("timeZone").and_then(|v| v.as_str()).map(String::from);
-    let new_start = if form_zone != series_zone && master["showWithoutTime"] != true && data.get("showWithoutTime") != Some(&json!(true)) {
-        recurrence::local_to_zone(recurrence::zone_to_local(form_start, form_zone.as_deref()), series_zone.as_deref())
-    } else { form_start };
+    if let Some(color) = color_only(data) {
+        let patch = color_patch(master, Some(rid), color, choice)?;
+        if !patch.is_empty() { update(c, &mid, patch, false)?; }
+        return Ok(0);
+    }
+    let old_start = occ_start.unwrap_or_else(|| occurrence_of(master, Some(rid)).0);
     let split_source = if choice == 1 {
         if let Some(reason) = split_edit_refusal(master, rid, data) { return Err(reason.into()); }
         let (original, state) = fresh_split_source(c, master)?;
@@ -1225,18 +1436,15 @@ pub fn save_scoped(c: &Client, master: &Value, rid: &str, data: &Map<String, Val
     } else { None };
     match effective_scope(master, rid, choice) {
         0 => {
-            let ov = occurrence_override(master, rid, data, new_start);
+            if let Some(reason) = single_edit_refusal(&occurrence_event(master, rid), data) { return Err(reason.into()); }
+            let ov = occurrence_override(master, rid, data);
             update(c, &mid, override_patch(master, rid, ov), send).map(|_| 0)
         }
         1 => {
             let (original, state) = split_source.ok_or("The split has no current series.")?;
-            save_split(c, &split_journal(c, &mid), split_plan(c, &original, rid, data, send, me), &state)
+            save_split(c, &split_journal(c, &mid), split_plan(c, &original, rid, data, send && user_organizes(&original, me), me), &state)
         }
-        _ => {
-            let mut d = data.clone();
-            d.insert("start".into(), json!(fmt_local(new_start)));
-            update(c, &mid, series_update(master, occ_start.unwrap_or(new_start), &d), send).map(|_| 0)
-        }
+        _ => update(c, &mid, scoped_series_update(master, rid, old_start, data, me), send && user_organizes(master, me)).map(|_| 0),
     }
 }
 
@@ -1843,8 +2051,8 @@ mod tests {
 
     fn form() -> Form {
         Form { title: " Review ".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:30:00"),
-            all_day: false, tz: Some("Europe/Berlin".into()), calendar: "a".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
-            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), status: 0,
+            all_day: false, tz: Some("Europe/Berlin".into()), copied_hidden_timing: None, calendar: "a".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
+            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
             me: vec!["me@x.org".into()] }
     }
 
@@ -1884,6 +2092,83 @@ mod tests {
     }
 
     #[test]
+    fn pr41_reopening_an_event_across_a_dst_fold_displays_the_actual_end() {
+        let event = json!({"id":"e", "start":"2026-10-25T01:00:00", "duration":"PT4H", "timeZone":"Europe/Berlin"});
+        let (start, end, _) = occurrence_of(&event, None);
+        assert_eq!(end, dt("2026-10-25T04:00:00"));
+        let (occ, _) = recurrence::occurrences_for_reminders(&event, start, end + Duration::hours(1));
+        assert_eq!(occ[0].end, end);
+        let mut f = form();
+        f.start = start;
+        f.end = end;
+        assert_eq!(build_data(&f, None, None).0["duration"], "PT4H");
+
+        let ambiguous = json!({"id":"e", "start":"2026-10-25T01:45:00", "duration":"PT1H30M", "timeZone":"Europe/Berlin"});
+        let occurrence = recurrence::occurrence_at(&ambiguous, None).unwrap();
+        assert_eq!(occurrence.end, dt("2026-10-25T02:15:00"));
+        let (first, last) = occurrence.utc_span.unwrap();
+        assert_eq!(last - first, 90 * 60_000);
+        let mut ed = crate::ui::calendar_editor::Editor::edit(ambiguous.clone(), "e".into(), None, &[], vec![]);
+        ed.set_title("New title");
+        assert_eq!(Value::Object(build_data(&ed.form(), Some(&ambiguous), None).0), json!({"title":"New title"}));
+    }
+
+    #[test]
+    fn pr41_an_exception_moved_by_months_keeps_its_effective_fields() {
+        let rid = "2026-10-25T09:00:00";
+        let event = json!({"start":rid, "duration":"PT1H", "timeZone":"UTC", "recurrenceRules":[{"frequency":"weekly"}],
+            "recurrenceOverrides":{(rid):{"start":"2027-03-01T11:00:00", "duration":"PT3H", "title":"Moved"}}});
+        let (start, end, patch) = occurrence_of(&event, Some(rid));
+        assert_eq!((start, end), (dt("2027-03-01T11:00:00"), dt("2027-03-01T14:00:00")));
+        assert_eq!(patch.unwrap()["title"], "Moved");
+    }
+
+    #[test]
+    fn pr41_on_an_unrelated_edit_no_baseline_fields_are_rewritten() {
+        let e = json!({"id":"e", "title":"Review", "description":"Before", "calendarIds":{"a":true},
+            "start":"2026-11-20T10:00:17", "duration":"PT1H30M", "timeZone":"Europe/Berlin",
+            "recurrenceRules":[{"frequency":"weekly"},{"frequency":"monthly"}],"useDefaultAlerts":true,
+            "organizerCalendarAddress":"mailto:me@example.test", "participants":{"o":{"email":"me@example.test","roles":{"owner":true}},"a":{"email":"a@example.test","roles":{"attendee":true}}}});
+        let mut ed = crate::ui::calendar_editor::Editor::edit(e.clone(), "e".into(), None, &[], vec!["me@example.test".into()]);
+        ed.set_notes("After");
+        let (data, _) = build_data(&ed.form(), Some(&e), None);
+        assert_eq!(Value::Object(data), json!({"description":"After"}));
+    }
+
+    #[test]
+    fn pr41_occurrence_scope_refuses_series_only_calendar_and_repeat_changes() {
+        let e = json!({"calendarIds":{"a":true}});
+        for patch in [calendar_move_patch("a", "b"), json!({"recurrenceRules":null}).as_object().unwrap().clone(),
+            json!({"organizerCalendarAddress":"mailto:me@example.test"}).as_object().unwrap().clone()] {
+            assert!(single_edit_refusal(&e, &patch).is_some());
+        }
+    }
+
+    #[test]
+    fn pr41_links_patch_changes_only_edited_ids() {
+        let e = json!({"title":"Review", "start":"2026-11-20T10:00:00", "duration":"PT1H30M", "timeZone":"Europe/Berlin",
+            "links":{"a/~":{"href":"https://example.test/old","rel":"enclosure"},"icon":{"href":"https://example.test/icon","rel":"icon"}}});
+        let mut f = form();
+        f.links = e["links"].as_object().unwrap().clone();
+        f.links.remove("a/~");
+        add_link_attachment(&mut f.links, "https://example.test/new").unwrap();
+        let (data, _) = build_data(&f, Some(&e), None);
+        assert_eq!(data.get("links/a~1~0"), Some(&Value::Null));
+        assert!(data.contains_key("links/attachment1") && !data.contains_key("links"));
+        let mut live = e;
+        live["links"]["added-elsewhere"] = json!({"href":"https://example.test/other"});
+        calendar::apply_event_patch(&mut live, &data);
+        assert!(live["links"]["added-elsewhere"].is_object() && live["links"]["icon"].is_object());
+    }
+
+    #[test]
+    fn pr41_editor_shows_the_current_default_reminders() {
+        let e = json!({"calendarIds":{"a":true},"useDefaultAlerts":true,"alerts":{"old":{"x":1}}});
+        let c = json!({"id":"a","defaultAlertsWithTime":{"current":{"x":2}}});
+        assert_eq!(editor_defaults(Some(&e), Some(&c), "a", false), Some(c["defaultAlertsWithTime"].clone()));
+    }
+
+    #[test]
     fn guests_rules_alerts_location() {
         let mut f = form();
         f.attendees = vec![p("Ann", "ann@x.org"), p("", "ANN@x.org"), p("", "bob@y.org")];
@@ -1920,9 +2205,8 @@ mod tests {
         f.attendees = vec![p("", "ann@x.org")];
         f.location = "Room 2".into();
         let (d, _) = build_data(&f, Some(&ev), None);
-        // not moved: Ann keeps her id and answer, the place its id and coordinates
-        assert_eq!(d["participants"]["p1"]["participationStatus"], "accepted");
-        assert!(d["participants"].get("o").is_some());
+        // An unrelated edit leaves the server's participants, ids and replies untouched.
+        assert!(!d.contains_key("participants"));
         assert_eq!(d["locations"]["loc"]["name"], "Room 2");
         assert_eq!(d["locations"]["loc"]["coordinates"], "geo:1,2");
         assert!(d.get("freeBusyStatus").is_none() && d.get("status").is_none() && d.get("uid").is_none());
@@ -1973,7 +2257,9 @@ mod tests {
         data.insert("title".into(), json!("Stand-up (moved)"));
         data.insert("duration".into(), json!("PT15M"));
         // this occurrence: an override under its recurrence id, the whole map when there is none
-        let ov = occurrence_override(&master, "2026-11-04T09:00:00", &data, dt("2026-11-04T10:00:00"));
+        let mut moved = data.clone();
+        moved.insert("start".into(), json!("2026-11-04T10:00:00"));
+        let ov = occurrence_override(&master, "2026-11-04T09:00:00", &moved);
         assert_eq!(ov["title"], "Stand-up (moved)");
         assert_eq!(ov["start"], "2026-11-04T10:00:00");
         assert!(ov.get("duration").is_none());
@@ -2021,8 +2307,7 @@ mod tests {
         edit.repeat = repeat;
         edit.custom = rule;
         let (data, _) = build_data(&edit, Some(&master), None);
-        assert_eq!(data["recurrenceRule"]["frequency"], "weekly");
-        assert!(data.get("recurrenceRules").is_none());
+        assert!(data.get("recurrenceRule").is_none() && data.get("recurrenceRules").is_none());
         let (following, _) = following_series(&master, split, &data, &[]);
         assert_eq!(following["recurrenceRule"]["count"], 3);
         assert!(following.get("recurrenceRules").is_none());
@@ -2151,8 +2436,8 @@ mod wave3_tests {
 
     fn form() -> Form {
         Form { title: "Review".into(), description: "".into(), location: "".into(), link: "".into(), start: dt("2026-11-20T10:00:00"), end: dt("2026-11-20T11:00:00"),
-            all_day: false, tz: None, calendar: "c1".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
-            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), status: 0,
+            all_day: false, tz: None, copied_hidden_timing: None, calendar: "c1".into(), repeat: 0, custom: None, use_default_alerts: true, default_alerts: None,
+            rows: vec![], kept: Map::new(), reserved_alert_ids: vec![], attendees: vec![], send: true, organizer: true, freebusy: 0, privacy: Some(0), color: None, links: Map::new(), status: 0,
             me: vec!["me@x.org".into()] }
     }
 

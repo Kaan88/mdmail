@@ -30,6 +30,20 @@ impl Region {
 /// The en dash a range is written with, spaced.
 pub const DASH: &str = " \u{2013} ";
 
+/// Compact elapsed time for an event preview. All-day events count calendar days.
+pub fn event_duration(span: Duration, all_day: bool) -> String {
+    if all_day {
+        let days = span.num_days().max(1);
+        return format!("{days} {}", if days == 1 { "day" } else { "days" });
+    }
+    let minutes = span.num_minutes().max(0);
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} hr"),
+        (h, m) => format!("{h} hr {m} min"),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DateFmt { pub region: Region, pub h12: bool }
 
@@ -137,6 +151,16 @@ impl DateFmt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_duration_is_compact_and_counts_all_day_dates() {
+        assert_eq!(event_duration(Duration::hours(3), false), "3 hr");
+        assert_eq!(event_duration(Duration::minutes(95), false), "1 hr 35 min");
+        assert_eq!(event_duration(Duration::minutes(15), false), "15 min");
+        assert_eq!(event_duration(Duration::zero(), false), "0 min");
+        assert_eq!(event_duration(Duration::zero(), true), "1 day");
+        assert_eq!(event_duration(Duration::days(2), true), "2 days");
+    }
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate { NaiveDate::from_ymd_opt(y, m, day).unwrap() }
 

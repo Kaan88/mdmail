@@ -62,13 +62,17 @@ pub fn far_filter_bounded(now_ms: i64, ahead_ms: i64, years: i64) -> Value {
 /// Events with only short alerts (and the copies of calendar default alerts, which
 /// `fetch_ahead` covers) are found by the normal window when their time comes.
 pub fn needs_far(e: &Value, ahead_ms: i64) -> bool {
-    let Some(alerts) = e["alerts"].as_object() else { return false };
-    alerts.values().any(|a| {
+    let far = |a: &Value| {
         if a["action"].as_str().unwrap_or("display") != "display" || a["acknowledged"].is_string() { return false; }
         let t = &a["trigger"];
         if t["@type"] == "AbsoluteTrigger" { return t["when"].is_string(); }
         t["offset"].as_str().and_then(offset_ms).is_some_and(|off| -off >= ahead_ms - 86_400_000)
-    })
+    };
+    e["alerts"].as_object().is_some_and(|alerts| alerts.values().any(far))
+        || (!calendar::is_task(e) && e["recurrenceOverrides"].as_object().into_iter().flatten().any(|(_, override_)| {
+            override_["excluded"] != true && override_alerts(e, override_, None)
+                .and_then(|alerts| alerts.as_object().map(|alerts| alerts.values().any(far))).unwrap_or(false)
+        }))
 }
 
 /// The window's events with the far ones that are not among them (an event in both is the
@@ -214,6 +218,25 @@ pub fn effective_alerts(e: &Value, cal: Option<&Value>) -> Option<Value> {
     let own = e["alerts"].as_object().filter(|m| !m.is_empty()).map(|_| e["alerts"].clone());
     if e["useDefaultAlerts"] != true { return own; }
     own.or_else(|| calendar_defaults(cal, e["showWithoutTime"] == true))
+}
+
+/// The alert map after applying only the reminder-related fields from a recurrence override.
+fn override_alerts(event: &Value, override_: &Value, cal: Option<&Value>) -> Option<Value> {
+    let mut effective = json!({"alerts": event["alerts"], "useDefaultAlerts": event["useDefaultAlerts"], "showWithoutTime": event["showWithoutTime"]});
+    let mut copy = Map::new();
+    if let Some(fields) = override_.as_object() {
+        for (key, value) in fields {
+            if matches!(key.as_str(), "alerts" | "useDefaultAlerts" | "showWithoutTime") || key.starts_with("alerts/") {
+                copy.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if (copy.contains_key("showWithoutTime") || copy.get("useDefaultAlerts") == Some(&Value::Bool(true)))
+        && !copy.keys().any(|k| k == "alerts" || k.starts_with("alerts/")) {
+        if event["useDefaultAlerts"] == true || copy.get("useDefaultAlerts") == Some(&Value::Bool(true)) { effective["alerts"] = Value::Null; }
+    }
+    calendar::apply_event_patch(&mut effective, &copy);
+    effective_alerts(&effective, cal)
 }
 
 /// The rows of an alert map, and the alerts the rows can't show (kept as they are on save).
@@ -370,7 +393,6 @@ fn is_series(e: &Value) -> bool {
 /// Every display alert of `events` (and tasks) that fires in [from_ms, to_ms).
 pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, tasks: bool) -> Vec<Due> {
     let mut out = vec![];
-    let utc = |ms: i64| chrono::Utc.timestamp_millis_opt(ms).single().map(|t| t.naive_utc()).unwrap_or_default();
     for e in events {
         if e["status"] == "cancelled" { continue; }
         let cal_id = calendar::first_calendar(e);
@@ -398,20 +420,21 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
             }
             continue;
         }
-        let Some(alerts) = effective_alerts(e, cal) else { continue };
-        let Some(alerts) = alerts.as_object().cloned() else { continue };
-        if !alerts.values().any(|a| a["action"].as_str().unwrap_or("display") == "display") { continue; }
+        let stored = effective_alerts(e, cal);
+        let empty = Map::new();
+        let alerts = stored.as_ref().and_then(Value::as_object).unwrap_or(&empty);
         let zone = if e["showWithoutTime"] == true { None } else { e["timeZone"].as_str().filter(|z| !z.is_empty()) };
-        let wall = |ms: i64| recurrence::local_to_zone(Local.from_utc_datetime(&utc(ms)).naive_local(), zone);
+        let wall = |ms: i64| recurrence::utc_ms_to_wall(ms, zone).unwrap_or_default();
         let series = is_series(e);
         let shown = |a: &Value| a["action"].as_str().unwrap_or("display") == "display" && !a["acknowledged"].is_string();
         let cancelled = |occurrence: &recurrence::Occurrence| occurrence.patch.as_ref()
             .is_some_and(|patch| patch["excluded"] == true || patch["status"] == "cancelled");
+        let times = |o: &recurrence::Occurrence| o.utc_span.unwrap_or_else(|| (recurrence::zone_to_utc_ms(o.start, None), recurrence::zone_to_utc_ms(o.end, None)));
         // `o` None: an absolute alert whose event has no occurrence left to name
         let mut push = |o: Option<&recurrence::Occurrence>, aid: &str, fire: i64| {
             let occ_title = o.and_then(|o| o.patch.as_ref()).and_then(|p| p["title"].as_str()).map(String::from).unwrap_or_else(|| title.clone());
             let eid = match o.and_then(|o| o.rid.as_ref()) { Some(r) => format!("{id}|{r}"), None => id.clone() };
-            out.push(Due { key: alert_key(&eid, aid, fire), event: eid, alert: aid.to_string(), fire_ms: fire, start_ms: o.map(|o| instant(e, o.start)), title: occ_title, calendar: cal_name.clone(), task: false });
+            out.push(Due { key: alert_key(&eid, aid, fire), event: eid, alert: aid.to_string(), fire_ms: fire, start_ms: o.map(|o| times(o).0), title: occ_title, calendar: cal_name.clone(), task: false });
         };
         // Relative alerts: the occurrences whose start lies within a margin of the window (an
         // alert can fire weeks before its start). A single event is not limited to the margin, so
@@ -423,27 +446,43 @@ pub fn due_between(events: &[Value], cals: &[Value], from_ms: i64, to_ms: i64, t
                 (wall(from_ms - margin), wall(to_ms + margin))
             } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
             let (occurrences, _) = recurrence::occurrences_for_reminders(e, zf, zt);
-            for o in occurrences {
-                if cancelled(&o) { continue; }
-                let (s, en) = (instant(e, o.start), instant(e, o.end));
-                for (aid, a) in &alerts {
+            for o in occurrences.into_iter().filter(|o| o.patch.is_none()) {
+                let (s, en) = times(&o);
+                for (aid, a) in alerts {
                     if !shown(a) || a["trigger"]["@type"] == "AbsoluteTrigger" { continue; }
                     let Some(fire) = trigger_time(&a["trigger"], Some(s), Some(en)) else { continue };
                     if fire >= from_ms && fire < to_ms { push(Some(&o), aid, fire); }
                 }
             }
         }
+        // Overrides can move events far from the rule or carry longer offsets than the master.
+        // Resolve them directly so neither the relative margin nor an expansion cap hides them.
+        if let Some(overrides) = e["recurrenceOverrides"].as_object() {
+            for (rid, patch) in overrides {
+                let Some(o) = recurrence::occurrence_at(e, Some(rid)).filter(|o| !cancelled(o)) else { continue };
+                let Some(effective) = override_alerts(e, patch, cal) else { continue };
+                let (s, en) = times(&o);
+                for (aid, alert) in effective.as_object().into_iter().flatten() {
+                    if !shown(alert) || alert["trigger"]["@type"] == "AbsoluteTrigger" && alerts.get(aid) == Some(alert) { continue; }
+                    let Some(fire) = trigger_time(&alert["trigger"], Some(s), Some(en)) else { continue };
+                    if fire >= from_ms && fire < to_ms { push(Some(&o), aid, fire); }
+                }
+            }
+        }
         // Absolute alerts fire once, at their instant: for the first occurrence that has not ended
         // by then (the event itself when it does not repeat), however far its start is.
-        for (aid, a) in &alerts {
+        for (aid, a) in alerts {
             if !shown(a) || a["trigger"]["@type"] != "AbsoluteTrigger" { continue; }
             let Some(fire) = trigger_time(&a["trigger"], None, None) else { continue };
             if fire < from_ms || fire >= to_ms { continue; }
             let (zf, zt) = if series { (wall(fire - 2 * 86_400_000), wall(fire + 400 * 86_400_000)) } else { (NaiveDateTime::MIN, NaiveDateTime::MAX) };
             let (occ, limited) = recurrence::occurrences_for_reminders(e, zf, zt);
-            let next = occ.iter().find(|o| instant(e, o.end) > fire);
+            let next = occ.iter().find(|o| times(o).1 > fire);
             if limited && next.is_none() { continue; }
             if next.is_some_and(cancelled) { continue; }
+            if let Some(patch) = next.and_then(|o| o.patch.as_ref()) {
+                if override_alerts(e, patch, cal).as_ref().and_then(|v| v.get(aid)) != Some(a) { continue; }
+            }
             push(next, aid, fire);
         }
     }
@@ -1101,6 +1140,21 @@ mod tests {
         assert_eq!(d[0].fire_ms, ms("2026-11-20T11:00:00"));
         assert!(d[0].task);
         assert!(due_between(&[task], &cals, ms("2026-11-20T00:00:00"), ms("2026-11-21T00:00:00"), false).is_empty());
+    }
+
+    #[test]
+    fn pr41_occurrence_alerts_replace_remove_and_add_individual_alerts() {
+        let alert = |offset: &str| json!({"action":"display", "trigger":{"@type":"OffsetTrigger", "offset":offset}});
+        let e = json!({"id":"e", "start":"2026-12-12T09:00:00", "timeZone":"UTC", "duration":"PT1H",
+            "recurrenceRules":[{"frequency":"daily", "count":3}],"alerts":{"base":alert("-PT10M")},
+            "recurrenceOverrides":{"2026-12-12T09:00:00":{"alerts":null},
+                "2026-12-13T09:00:00":{"alerts/base":null,"alerts/only":alert("-PT30M")},
+                "2026-12-14T09:00:00":{"alerts":{"far":alert("-P10D"),
+                    "once":{"action":"display","trigger":{"@type":"AbsoluteTrigger","when":"2026-12-14T05:00:00Z"}}}}}});
+        let ms = |s| recurrence::zone_to_utc_ms(parse_local(s).unwrap(), Some("UTC"));
+        let due = due_between(&[e.clone()], &[], ms("2026-12-01T00:00:00"), ms("2026-12-15T00:00:00"), false);
+        assert_eq!(due.iter().map(|d| d.alert.as_str()).collect::<Vec<_>>(), ["far", "only", "once"]);
+        assert!(needs_far(&e, FETCH_AHEAD_MS));
     }
 
     #[test]
