@@ -99,7 +99,11 @@ impl Operation {
             let recovered = crate::recovery::Entry::from_outgoing("", "", "", "", 0, o).to_outgoing();
             digest(draft_fields(&recovered).to_string())
         } else { exact_draft.clone() };
-        let content = digest(json!([draft, o.hold_seconds, o.send_at]).to_string());
+        let mut send = json!([draft, o.hold_seconds, o.send_at]);
+        if let Some(filing) = &o.scheduled_filing {
+            if let Some(parts) = send.as_array_mut() { parts.push(json!(filing)); }
+        }
+        let content = digest(send.to_string());
         let scope = o.operation_scope.as_deref().or(replace).unwrap_or(&content);
         let path = journal_path(c, kind, scope);
         let unknown = if kind == "send" { SEND_UNKNOWN } else { DRAFT_UNKNOWN };

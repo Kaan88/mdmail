@@ -75,6 +75,8 @@ pub enum Ask {
     RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
     Files(Vec<(String, bool)>),
     Draft(u64),
+    EditableDraftCopy(Box<Value>),
+    RetryForward { row: String, error: String },
     MaskedAddress(u64),
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
     RepeatUnconfirmedSend,
@@ -137,8 +139,8 @@ impl Ask {
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, archive_label, .. } => if permanent.is_empty() && (action == "archive" || archive_label.is_some()) { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
-            Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
-            Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
+            Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } | Ask::RetryForward { .. } => Plain,
+            Ask::MergeContacts { .. } | Ask::EditableDraftCopy(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
             | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } => Careful,
         }
@@ -1001,6 +1003,9 @@ impl Shell {
                 "Mail sent to the new address will be delivered to your account.".into(), "Create address"),
             Ask::CancelSend { .. } => ("Cancel this scheduled send?".into(), "The message will not be sent. It goes back to Drafts.".into(), "Cancel send"),
             Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::EditableDraftCopy(_) => ("This draft has unsupported formatting".into(),
+                "An editable copy keeps the recipients and attachments. The original draft stays in Drafts.".into(), "Create editable copy"),
+            Ask::RetryForward { error, .. } => ("Could not load the original message".into(), error.clone(), "Retry"),
             Ask::QuitWithoutSaving => (
                 "Quit without saving?".into(),
                 "Unsaved draft changes may be lost.".into(),
@@ -1184,6 +1189,8 @@ impl Shell {
             Ask::MergeContacts { sets } => self.contacts_merge(cx, sets),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::EditableDraftCopy(message) => self.compose_as_new(cx, &message, true),
+            Ask::RetryForward { row, .. } => self.card_answer_id(cx, super::super::actions::Kind::Forward, &row),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
             Ask::SendWithoutRecovery { gen, key, at } => self.send_without_recovery(cx, gen, key, at),
             Ask::QuitWithoutSaving => self.quit_without_saving(cx),

@@ -59,6 +59,8 @@ pub enum Timer {
     Undo,
     /// A send that has had no answer for a minute gives the composer back.
     SendWait,
+    /// Check persisted filing choices for scheduled submissions that are due for release.
+    ScheduledFiling,
     /// Quitting waits this long for the draft save (old desktop.rs: 15 s).
     QuitWait,
     /// The pointer rests on a control: its tooltip shows (`ui::tips::DELAY`, `window/tips.rs`).
@@ -103,7 +105,7 @@ fn task_ticks_wait_four_seconds_after_the_latest_tick() {
 }
 
 impl Timer {
-    pub const ALL: [Timer; 28] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
+    pub const ALL: [Timer; 29] = [Timer::PageHold, Timer::Updates, Timer::PimWake, Timer::CalImportResult, Timer::CalPeek, Timer::TaskTicks, Timer::Tip, Timer::Prefetch, Timer::Toast, Timer::FilesUndo, Timer::FilesThumb, Timer::SendWait, Timer::ScheduledFiling, Timer::QuitWait, Timer::Undo, Timer::Push, Timer::SaveLayout, Timer::DpiLayout, Timer::Search, Timer::SigninDiscovery, Timer::ServerWrite, Timer::Autosave, Timer::Reminders, Timer::MarkRead, Timer::ConvMark, Timer::Open, Timer::Shot, Timer::Risky, Timer::Badge];
 
     /// The host's name for it (the toolkit's own timers have other names, the search field's
     /// edit menu among them).
@@ -130,6 +132,7 @@ impl Timer {
             Timer::FilesUndo => "mdmail.files-undo",
             Timer::FilesThumb => "mdmail.files-thumb",
             Timer::SendWait => "mdmail.send-wait",
+            Timer::ScheduledFiling => "mdmail.scheduled-filing",
             Timer::QuitWait => "mdmail.quit-wait",
             Timer::Prefetch => "mdmail.prefetch",
             Timer::Tip => "mdmail.tip",
@@ -168,6 +171,7 @@ impl Timer {
             Timer::FilesUndo => Duration::from_secs(15),
             Timer::FilesThumb => Duration::from_secs(30),
             Timer::SendWait => Duration::from_secs(60),
+            Timer::ScheduledFiling => Duration::from_secs(30),
             Timer::QuitWait => Duration::from_secs(15),
             Timer::Prefetch => Duration::from_millis(250),
             // the caller names the moment (the tip's deadline)
@@ -187,7 +191,7 @@ impl Timer {
             Timer::SaveLayout | Timer::DpiLayout | Timer::Search | Timer::SigninDiscovery | Timer::ServerWrite | Timer::Open | Timer::Prefetch => Policy::Debounce,
             Timer::Autosave | Timer::Updates => Policy::Repeat,
             Timer::TaskTicks => Policy::Debounce,
-            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold => Policy::Once,
+            Timer::PimWake | Timer::Reminders | Timer::MarkRead | Timer::ConvMark | Timer::Shot | Timer::Risky | Timer::Badge | Timer::Undo | Timer::SendWait | Timer::ScheduledFiling | Timer::QuitWait | Timer::Toast | Timer::FilesUndo | Timer::FilesThumb | Timer::Tip | Timer::CalPeek | Timer::CalImportResult | Timer::PageHold => Policy::Once,
         }
     }
 }

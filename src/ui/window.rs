@@ -1653,6 +1653,7 @@ impl Shell {
         });
         self.accounts[self.active].needs_attention = false;
         self.session = Session::Live { client: client.clone() };
+        self.scheduled_filing_tick(cx);
         app::install_session(&self.shared, &s);
         // the Trusted Senders address book of this account (read in the background; files the
         // device's list into it while Privacy > Sync with address book is on). Forced: a load of
@@ -5979,6 +5980,7 @@ impl App for Shell {
             Some(Timer::Updates) => crate::updater::check(false),
             Some(Timer::Undo) => self.undo_tick(cx),
             Some(Timer::SendWait) => self.send_wait_tick(cx),
+            Some(Timer::ScheduledFiling) => self.scheduled_filing_tick(cx),
             Some(Timer::QuitWait) => self.quit_wait_tick(cx),
             // U6+ the others
             Some(_) | None => {}

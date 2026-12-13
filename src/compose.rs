@@ -32,7 +32,7 @@ struct State {
     /// (text, html) signature per identity.
     signatures: Vec<(String, String)>,
     kind_new: bool,
-    sig_done: bool,
+    signature: AutomaticSignature,
     /// Inline (cid) parts of the quoted original of a reply/forward, sent again when the quote keeps them.
     quoted_inline: Vec<(String, Attachment)>,
     linked_parts: Vec<String>,
@@ -44,6 +44,14 @@ struct State {
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
     recovered_sub_address: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) enum AutomaticSignature {
+    #[default]
+    None,
+    Inserted { identity: String, blocks: Vec<Block>, above: bool },
+    Preserve,
 }
 
 impl State {
@@ -659,39 +667,94 @@ pub fn restore_sub_address(address: Option<String>) {
 /// The sub-address tag of the message being written.
 pub fn sub_tag() -> String { ST.with(|s| s.borrow().sub_tag.clone()) }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TemplateSenderState {
+    sub_tag: String,
+    recovered_sub_address: Option<String>,
+    template_identity: Option<String>,
+    signature: AutomaticSignature,
+}
+
+pub(crate) fn template_sender_state() -> TemplateSenderState {
+    ST.with(|s| {
+        let s = s.borrow();
+        TemplateSenderState {
+            sub_tag: s.sub_tag.clone(),
+            recovered_sub_address: s.recovered_sub_address.clone(),
+            template_identity: s.template_identity.clone(),
+            signature: s.signature.clone(),
+        }
+    })
+}
+
+pub(crate) fn restore_template_sender(state: TemplateSenderState) {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.sub_tag = state.sub_tag;
+        s.recovered_sub_address = state.recovered_sub_address;
+        s.template_identity = state.template_identity;
+        s.signature = state.signature;
+    });
+}
+
 /// Insert the signature of identity `from_index` once (as rich blocks), following Bulwark's
 /// signature settings. True when it was inserted (the signature a message starts with is no
 /// edit: the caller rebases autosave).
 pub fn apply_signature(from_index: i32) -> bool {
     let prefs = crate::settings::Settings::load();
-    let ((text, html), new, done) = ST.with(|s| {
+    let (identity, signature, new, previous) = ST.with(|s| {
         let s = s.borrow();
-        // a typed sender (index -1) has no identity, so no signature
-        (usize::try_from(from_index).ok().and_then(|i| s.signatures.get(i)).cloned().unwrap_or_default(), s.kind_new, s.sig_done)
+        let index = usize::try_from(from_index).ok();
+        let identity = index.and_then(|i| s.identity_ids.get(i).filter(|id| !id.is_empty()).or_else(|| s.identities.get(i))).cloned();
+        let signature = index.and_then(|i| s.signatures.get(i)).cloned().unwrap_or_default();
+        (identity, signature, s.kind_new, s.signature.clone())
     });
-    if done || (text.trim().is_empty() && rte::html::html_text(&html).trim().is_empty()) { return false; }
+    let mut doc = rte::doc();
+    let old = match previous {
+        AutomaticSignature::Preserve => return false,
+        AutomaticSignature::Inserted { identity: old_id, blocks, above } => {
+            if identity.as_ref() == Some(&old_id) { return false; }
+            let Some(start) = doc.blocks.windows(blocks.len()).position(|part| part == blocks) else {
+                ST.with(|s| s.borrow_mut().signature = AutomaticSignature::Preserve);
+                return false;
+            };
+            let end = start + blocks.len();
+            let range = if above && doc.blocks.get(end).is_some_and(|b| b == &Block::para("")) { start..end + 1 }
+                else if !above && start > 0 && doc.blocks[start - 1] == Block::para("") { start - 1..end }
+                else { start..end };
+            doc.blocks.drain(range);
+            true
+        }
+        AutomaticSignature::None => false,
+    };
+    let (text, html) = signature;
+    let html_has_text = !rte::html::html_text(&html).trim().is_empty();
     let enabled = if new { prefs.bool("signatureNewMailEnabled", true) } else { prefs.bool("signatureReplyForwardEnabled", true) };
-    if !enabled { return false; }
-    let mut sig: Vec<Block> = vec![];
-    if prefs.bool("signatureSeparatorEnabled", true) { sig.push(Block::para("-- ")); }
-    if !rte::html::html_text(&html).trim().is_empty() { sig.extend(rte::html::import(&html)); }
-    else { sig.extend(rte::html::import_text(text.trim_end())); }
-    for block in &mut sig { block.signature = true; }
-    let above = prefs.str("signaturePosition", "below_quote") == "above_quote";
-    rte::with(|e| {
-        let blocks = &mut e.doc.blocks;
-        // the reply header line before the quoted block, if any
-        let q = blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }));
-        let at = match q {
-            Some(qi) if above => { let h = if qi > 0 && !blocks[qi - 1].is_empty() { qi - 1 } else { qi }; sig.push(Block::para("")); h }
-            _ => { sig.insert(0, Block::para("")); blocks.len() }
-        };
-        let at = at.min(blocks.len());
-        for (k, b) in sig.into_iter().enumerate() { blocks.insert(at + k, b); }
-        e.doc.fix();
-    });
+    let next = match identity {
+        Some(identity) if enabled && (html_has_text || !text.trim().is_empty()) => {
+            let mut sig = Vec::new();
+            if prefs.bool("signatureSeparatorEnabled", true) { sig.push(Block::para("-- ")); }
+            sig.extend(if html_has_text { rte::html::import(&html) } else { rte::html::import_text(text.trim_end()) });
+            for block in &mut sig { block.signature = true; }
+            let saved = sig.clone();
+            let quote = doc.blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }));
+            let above = quote.filter(|_| prefs.str("signaturePosition", "below_quote") == "above_quote");
+            let at = if let Some(quote) = above {
+                sig.push(Block::para(""));
+                if quote > 0 && !doc.blocks[quote - 1].is_empty() { quote - 1 } else { quote }
+            } else {
+                sig.insert(0, Block::para(""));
+                doc.blocks.len()
+            };
+            doc.blocks.splice(at..at, sig);
+            AutomaticSignature::Inserted { identity, blocks: saved, above: above.is_some() }
+        }
+        _ if old => AutomaticSignature::None,
+        _ => return false,
+    };
+    rte::set_doc(doc);
     for b in rte::doc().blocks { if let Kind::Image(img) = &b.kind { rte::register_image(img); } }
-    ST.with(|s| s.borrow_mut().sig_done = true);
+    ST.with(|s| s.borrow_mut().signature = next);
     true
 }
 
@@ -1101,7 +1164,7 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     let rich_attachments = crate::jmap::rich_draft_attachments(m);
     pin_editor_mode(rich_attachments.is_some() || configured_editor_mode());
     let _mode = rich_attachments.as_ref().map(|_| RichEditorScope::for_mode(true));
-    ST.with(|s| s.borrow_mut().sig_done = true);
+    ST.with(|s| s.borrow_mut().signature = AutomaticSignature::Preserve);
     let from = &m["from"][0];
     let draft_from = from["email"].as_str().map(|e| (from["name"].as_str().unwrap_or("").to_string(), e.to_string()));
     let join = |k: &str| m[k].as_array().map(|a| a.iter().map(|x| {
@@ -1159,10 +1222,31 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
 /// the sent message, which must stay as it is (no draft id), nor a reply to it (no In-Reply-To or
 /// References). Its attachments are still the sent message's parts (same account: no copy).
 pub fn start_as_new(m: &Value) -> Opening {
+    let plain_copy = !composer_draft(m);
     let (o, _) = start_draft(m);
+    if plain_copy {
+        let plan = draft_body(m);
+        let plain = m["textBody"].as_array().into_iter().flatten()
+            .filter(|part| part["type"].as_str().is_some_and(|ty| ty.eq_ignore_ascii_case("text/plain")))
+            .filter_map(|part| m["bodyValues"][part["partId"].as_str()?]["value"].as_str())
+            .collect::<Vec<_>>().join("\n");
+        let text = if !plain.trim().is_empty() { plain } else {
+            let (_, text) = quoted_of(m);
+            if text.trim().is_empty() { crate::html_to_text(&crate::body_text(m).0) } else { text }
+        };
+        commit_rich_document(Doc { blocks: rte::html::import_text(&text) });
+        ST.with(|s| {
+            let mut s = s.borrow_mut();
+            s.attachments = plan.attachments;
+            s.attachments.extend(plan.inline.into_iter().map(|(_, part)| part));
+            s.quoted_inline.clear();
+            s.forward_cid_attachments.clear();
+        });
+    }
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.draft_id = None;
+        s.draft_account = None;
         s.reopened = false;
         s.saved_attachment_count = 0;
         s.in_reply_to.clear();
@@ -1290,6 +1374,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             draft_signature: rte::html::signature_lines(&rte::doc()),
             hold_seconds: 0,
             send_at: None,
+            scheduled_filing: None,
             read_receipt: f.read_receipt,
             request_dsn: f.request_dsn,
             priority: f.priority.clamp(-1, 1),
@@ -1635,31 +1720,40 @@ fn retry_advice(intent: Intent) -> &'static str {
 
 /// Composer checks Bulwark runs before sending (attachment reminder, empty subject, placeholders).
 fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Intent) -> Option<String> {
-    if prefs.bool("emptySubjectWarningEnabled", true) && o.subject.trim().is_empty() {
-        return Some(format!("The subject is empty. {}", retry_advice(intent)));
+    let mut warnings = Vec::new();
+    if let Some(why) = &o.missing_attachments {
+        warnings.push(format!("The original's attachments are not attached. {}", why.replace(['\r', '\n'], " ")));
     }
+    if prefs.bool("emptySubjectWarningEnabled", true) && o.subject.trim().is_empty() {
+        warnings.push("The subject is empty.".into());
+    }
+    // Only what the user wrote, excluding the quoted original.
+    let body = o.text.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join("\n");
     if prefs.bool("placeholderWarningEnabled", true) {
-        // only what the user wrote: not the quoted original
-        let body: String = o.text.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join("\n");
         let found = find_placeholders(&o.subject, &body);
         if !found.is_empty() {
-            return Some(format!("Still to fill in: {}. {}", found.join(", "), retry_advice(intent)));
+            warnings.push(format!("Still to fill in: {}.", found.join(", ").replace(['\r', '\n'], " ")));
         }
     }
     if prefs.bool("attachmentReminderEnabled", true) && o.attachments.is_empty() {
-        let body: String = o.text.lines().filter(|l| !l.starts_with('>')).collect::<Vec<_>>().join(" ").to_lowercase();
+        let body = body.to_lowercase();
         if ["attached", "attachment", "enclosed", "anbei", "ekte", "ek'te", "pièce jointe", "adjunto"].iter().any(|k| body.contains(k)) {
-            return Some(format!("You mention an attachment but none is attached. {}", retry_advice(intent)));
+            warnings.push("You mention an attachment but none is attached.".into());
         }
     }
-    None
+    (!warnings.is_empty()).then(|| format!("{} {}", warnings.join("\n"), retry_advice(intent)))
+}
+
+#[derive(PartialEq, Eq)]
+struct WarningApproval {
+    fingerprint: u64,
+    action: Intent,
+    shown: String,
 }
 
 thread_local! {
-    /// The last pre-send warning, the draft (fingerprint) and the action it was raised for. Pressing Send
-    /// again for the same draft AND the same action acknowledges the warning; any change to either makes the
-    /// check run again, so a hold from a scheduling attempt never authorises a plain Send (or another time).
-    static HELD: std::cell::Cell<Option<(u64, Intent)>> = const { std::cell::Cell::new(None) };
+    static HELD: RefCell<Option<WarningApproval>> = const { RefCell::new(None) };
+    static APPROVED: RefCell<Option<WarningApproval>> = const { RefCell::new(None) };
     /// The draft (fingerprint) "Send this message now?" was asked for: the next Send of it goes on,
     /// whatever the status line says by then (an autosave rewrites it).
     static CONFIRM_ASKED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -1668,21 +1762,33 @@ thread_local! {
 /// Forget every confirmed send warning (a new or reset composer, and "Back to editing" in the
 /// send warnings dialog: the next Send asks again).
 pub fn clear_acks() {
-    HELD.with(|h| h.set(None));
+    HELD.with(|h| h.borrow_mut().take());
+    APPROVED.with(|a| a.borrow_mut().take());
     CONFIRM_ASKED.with(|c| c.set(None));
+}
+
+pub fn approve_send_warnings() {
+    APPROVED.with(|a| *a.borrow_mut() = HELD.with(|h| h.borrow_mut().take()));
 }
 
 fn draft_fingerprint(o: &Outgoing) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (&o.to, &o.cc, &o.bcc, &o.subject, &o.text).hash(&mut h);
-    for a in &o.attachments { a.name.hash(&mut h); }
+    (&o.from, &o.from_override, &o.identity_id, &o.sub_address, &o.to, &o.cc, &o.bcc, &o.subject, &o.text, &o.html).hash(&mut h);
+    (o.read_receipt, o.request_dsn, o.priority, o.classification, &o.keywords, &o.missing_attachments, &o.missing_files).hash(&mut h);
+    for a in &o.attachments { (&a.name, &a.blob_id, &a.mime, a.size).hash(&mut h); }
+    for (cid, a) in &o.inline { (cid, &a.name, &a.blob_id, &a.mime, a.size).hash(&mut h); }
     h.finish()
 }
 
 /// The user has seen a warning for exactly this draft and this action.
-fn acknowledged(fp: u64, intent: Intent) -> bool {
-    HELD.with(|h| h.get()) == Some((fp, intent))
+fn acknowledged(approval: &WarningApproval) -> bool {
+    let advice = retry_advice(approval.action);
+    let lines = |warning: &str| warning.trim_end_matches(advice).trim_end().lines().map(String::from).collect::<Vec<_>>();
+    APPROVED.with(|a| a.borrow().as_ref().is_some_and(|seen| {
+        seen.fingerprint == approval.fingerprint && seen.action == approval.action
+            && lines(&approval.shown).iter().all(|line| lines(&seen.shown).contains(line))
+    }))
 }
 
 /// What a press of Send (or a scheduled time) leads to.
@@ -1695,6 +1801,8 @@ pub enum SendCheck {
     /// Send this message now (`send_at` set for a scheduled one), held for `delay` seconds of undo.
     Go(Outgoing, u64),
 }
+
+pub const RECIPIENT_REQUIRED: &str = "Add at least one recipient.";
 
 /// Bulwark's checks before a message goes out, staged: recipients, sendConfirmation, the
 /// composer's warnings. `at`: the scheduled time (Unix ms) or None to
@@ -1720,20 +1828,20 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
     }
     let mut o = outgoing(f);
     if crate::jmap::parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).is_empty() {
-        return SendCheck::Stop("Add at least one recipient.".into());
+        return SendCheck::Stop(RECIPIENT_REQUIRED.into());
     }
     let fp = draft_fingerprint(&o);
-    let warned = acknowledged(fp, intent);
     // picking a time is the confirmation for a scheduled send
-    if at.is_none() && prefs.bool("sendConfirmation", false) && !warned && CONFIRM_ASKED.with(|c| c.get()) != Some(fp) {
+    if at.is_none() && prefs.bool("sendConfirmation", false) && CONFIRM_ASKED.with(|c| c.get()) != Some(fp) {
         CONFIRM_ASKED.with(|c| c.set(Some(fp)));
         return SendCheck::Stop("Press Send again to send.".into());
     }
     // the composer starts with the "by default" settings ticked (`Composer::new`), so a message unticked stays unticked
     if let Some(h) = o.html.as_mut() { *h = rte::html::without_marks(h); }
-    if !warned {
-        if let Some(warning) = pre_send_warning(&o, prefs, intent) {
-            HELD.with(|h| h.set(Some((fp, intent))));
+    if let Some(warning) = pre_send_warning(&o, prefs, intent) {
+        let approval = WarningApproval { fingerprint: fp, action: intent, shown: warning.clone() };
+        if !acknowledged(&approval) {
+            HELD.with(|h| *h.borrow_mut() = Some(approval));
             return SendCheck::Stop(warning);
         }
     }
@@ -2480,6 +2588,71 @@ mod gate_tests {
     use super::*;
 
     #[test]
+    fn one_confirmation_lists_every_send_warning() {
+        let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
+        let outgoing = Outgoing { text: "Hi {{name}}, please see the attached agenda.".into(), ..Default::default() };
+        let warning = pre_send_warning(&outgoing, &prefs, Intent::Send).unwrap();
+        assert!(warning.contains("subject is empty"));
+        assert!(warning.contains("{{name}}"));
+        assert!(warning.contains("mention an attachment"));
+    }
+
+    #[test]
+    fn sender_formatting_and_attachment_bytes_change_the_confirmation_version() {
+        let mut out = Outgoing::default();
+        let before = draft_fingerprint(&out);
+        out.from = "different@example.org".into();
+        assert_ne!(draft_fingerprint(&out), before);
+        let before = draft_fingerprint(&out);
+        out.html = Some("<p><b>Hi</b></p>".into());
+        assert_ne!(draft_fingerprint(&out), before);
+    }
+
+    #[test]
+    fn edit_as_new_uses_the_text_alternative_and_keeps_every_file() {
+        let message = serde_json::json!({
+            "id": "sent",
+            "to": [{"name": "Ada", "email": "ada@example.org"}],
+            "htmlBody": [{"partId": "h", "type": "text/html"}],
+            "textBody": [{"partId": "t", "type": "text/plain"}],
+            "bodyValues": {"h": {"value": "<form><input></form><p>HTML edition</p>"}, "t": {"value": "Text edition"}},
+            "attachments": [
+                {"blobId": "file", "name": "agenda.txt", "type": "text/plain", "size": 42},
+                {"blobId": "image", "name": "chart.png", "type": "image/png", "size": 60, "cid": "chart"}
+            ]
+        });
+        let opening = start_as_new(&message);
+        assert_eq!(opening.to, "Ada <ada@example.org>");
+        let out = outgoing(&Fields::default());
+        assert_eq!(out.text.trim(), "Text edition");
+        assert_eq!(out.attachments.len(), 2);
+        assert!(out.replaces_draft.is_none());
+    }
+
+    #[test]
+    fn automatic_signature_follows_identity_until_user_edits_it() {
+        let opening = start(ComposeKind::New, None, "", &[]);
+        assert!(opening.to.is_empty());
+        rte::set_doc(Doc { blocks: vec![Block::para("Written before identities load")] });
+        let identities = [
+            serde_json::json!({"id":"personal","email":"me@example.org","textSignature":"Personal"}),
+            serde_json::json!({"id":"work","email":"me@work.example","textSignature":"Work"}),
+        ];
+        set_identities("me@example.org", "", &identities, &ReplyFrom::default());
+        assert!(apply_signature(0));
+        assert!(apply_signature(1));
+        let mut doc = rte::doc();
+        assert!(doc.blocks.iter().any(|b| b.text() == "Work"));
+        assert!(!doc.blocks.iter().any(|b| b.text() == "Personal"));
+        let signature = doc.blocks.iter_mut().find(|b| b.text() == "Work").unwrap();
+        *signature = Block::para("My edited sign-off");
+        signature.signature = true;
+        rte::set_doc(doc);
+        assert!(!apply_signature(0));
+        assert!(rte::doc().blocks.iter().any(|b| b.text() == "My edited sign-off"));
+    }
+
+    #[test]
     fn send_commits_typed_recipients_and_holds_for_undo() {
         let mut f = Fields { subject: "Hi".into(), plain: true, from_index: -1, typed: ["bob@example.org".into(), String::new(), String::new()], ..Default::default() };
         let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
@@ -2518,19 +2691,28 @@ mod gate_tests {
     }
     #[test]
     fn editing_the_draft_after_a_hold_runs_every_check_again() {
-        HELD.with(|h| h.set(Some((1, Intent::Send))));
-        assert!(acknowledged(1, Intent::Send));
-        assert!(!acknowledged(2, Intent::Send));
+        let mut approval = WarningApproval { fingerprint: 1, action: Intent::Send, shown: "Empty subject.".into() };
+        HELD.with(|h| *h.borrow_mut() = Some(WarningApproval { shown: approval.shown.clone(), ..approval }));
+        assert!(!acknowledged(&approval));
+        approve_send_warnings();
+        assert!(acknowledged(&approval));
+        approval.fingerprint = 2;
+        assert!(!acknowledged(&approval));
+        approval.fingerprint = 1;
+        approval.shown.push_str("\nMissing attachment.");
+        assert!(!acknowledged(&approval));
         clear_acks();
     }
 
     #[test]
     fn changing_the_action_after_a_hold_runs_every_check_again() {
         let scheduled = Intent::Schedule(1_000);
-        HELD.with(|h| h.set(Some((1, scheduled))));
-        assert!(!acknowledged(1, Intent::Send));
-        assert!(!acknowledged(1, Intent::Schedule(2_000)));
-        assert!(acknowledged(1, scheduled));
+        let approval = |action| WarningApproval { fingerprint: 1, action, shown: "Empty subject.".into() };
+        HELD.with(|h| *h.borrow_mut() = Some(approval(scheduled)));
+        approve_send_warnings();
+        assert!(!acknowledged(&approval(Intent::Send)));
+        assert!(!acknowledged(&approval(Intent::Schedule(2_000))));
+        assert!(acknowledged(&approval(scheduled)));
         clear_acks();
     }
 
@@ -2641,7 +2823,7 @@ pub fn set_recovered(r: Recovered) {
         s.quoted_inline = r.quoted_inline;
         s.reopened = true;
         // the text already holds its signature
-        s.sig_done = true;
+        s.signature = AutomaticSignature::Preserve;
     });
 }
 

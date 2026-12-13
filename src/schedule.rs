@@ -8,6 +8,171 @@
 //! HOLDFOR (Bulwark client.ts rescheduleEmailSubmission).
 use crate::jmap::Client;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// What to file after a reply or forward is released.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct Filing {
+    pub original: String,
+    pub file_in: Option<String>,
+    pub archive: bool,
+}
+
+impl Filing {
+    pub fn plan(original: Option<String>, file_in: Option<String>, archive_setting: bool) -> Option<Self> {
+        let original = original?;
+        let archive = file_in.is_none() && archive_setting;
+        (file_in.is_some() || archive).then_some(Self { original, file_in, archive })
+    }
+
+    pub fn patches(&self, sent: Option<&str>, inbox: Option<&str>, archive: Option<&str>, in_inbox: bool) -> Vec<(String, Value)> {
+        let mut patches = Vec::new();
+        if let Some(folder) = &self.file_in {
+            if let Some(sent) = sent { patches.push((sent.into(), json!({ crate::jmap::mailbox_path(folder): true }))); }
+            patches.push((self.original.clone(), json!({"mailboxIds": { folder: true }})));
+        } else if let (true, Some(inbox), Some(archive)) = (self.archive && in_inbox, inbox, archive) {
+            patches.push((self.original.clone(), json!({crate::jmap::mailbox_path(inbox): null, crate::jmap::mailbox_path(archive): true})));
+        }
+        patches
+    }
+
+    pub fn apply(&self, client: &Client, sent: Option<&str>) -> Result<(), String> {
+        let roles = if self.archive { client.role_ids()? } else { Default::default() };
+        let inbox = roles.get("inbox").map(String::as_str);
+        let in_inbox = match inbox.filter(|_| self.archive) {
+            Some(inbox) => client.email_mailboxes(&self.original)?.is_some_and(|ids| ids.iter().any(|id| id == inbox)),
+            None => false,
+        };
+        let archive = if in_inbox { Some(client.move_destination("archive")?) } else { None };
+        let patches = self.patches(sent, inbox, archive.as_deref(), in_inbox);
+        if patches.is_empty() { return Ok(()); }
+        let expected = patches.len();
+        let (updated, failed) = client.update("Email/set", &client.account, patches)?;
+        if !failed.is_empty() { return Err(failed.join("; ")); }
+        if updated != expected { return Err("The server did not confirm all filing updates.".into()); }
+        Ok(())
+    }
+}
+
+const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PendingFiling {
+    submission_account: String,
+    mail_account: String,
+    submission: String,
+    email: String,
+    at: i64,
+    filing: Filing,
+    #[serde(default)]
+    replacing: bool,
+}
+
+fn filing_dir(c: &Client) -> PathBuf {
+    crate::account_data_dir().join("scheduled-filing").join(c.login_key())
+}
+
+fn filing_path(c: &Client, account: &str, email: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let key = crate::hex_lower(Sha256::digest(json!([account, email]).to_string()));
+    filing_dir(c).join(format!("{key}.json"))
+}
+
+fn save_filing(path: &std::path::Path, record: &PendingFiling) -> Result<(), String> {
+    crate::settings::write_text(path, &serde_json::to_string(record).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn read_filing(path: &std::path::Path) -> Option<PendingFiling> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub(crate) fn remember_filing(c: &Client, submission: &str, email: &str, at: i64, filing: Filing) -> Result<(), String> {
+    let submission_account = c.account_for(SUBMISSION);
+    let path = filing_path(c, &submission_account, email);
+    save_filing(&path, &PendingFiling {
+        submission_account, mail_account: c.account.clone(), submission: submission.into(), email: email.into(), at, filing, replacing: false,
+    })
+}
+
+/// A successfully canceled submission may still need its draft restored.
+pub(crate) fn clear_filing(c: &Client, account: &str, email: &str, submission: &str) {
+    let path = filing_path(c, account, email);
+    if read_filing(&path).is_some_and(|record| record.submission == submission || record.submission.is_empty()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub(crate) fn reschedule_filing(c: &Client, account: &str, email: &str, old: &str, replacement: Option<(&str, i64)>) {
+    let path = filing_path(c, account, email);
+    let Some(mut record) = read_filing(&path).filter(|record| record.submission == old) else { return };
+    record.replacing = replacement.is_none();
+    if let Some((id, at)) = replacement {
+        record.submission = id.into();
+        record.at = at;
+    }
+    let _ = save_filing(&path, &record);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release { Waiting, Canceled, Final }
+
+fn confirmed_release(record: &PendingFiling, submission: &Value) -> Release {
+    if submission["id"] != record.submission || submission["emailId"] != record.email {
+        return Release::Waiting;
+    }
+    match submission["undoStatus"].as_str() {
+        Some("final") if submission["deliveryStatus"].as_object().is_some_and(|values| {
+            !values.is_empty() && values.values().all(|receipt| receipt["delivered"] == "no")
+        }) => Release::Canceled,
+        Some("final") => Release::Final,
+        Some("canceled") => Release::Canceled,
+        _ => Release::Waiting,
+    }
+}
+
+/// Check the persisted submissions when due. Advancing the clock alone never files a message.
+pub(crate) fn reconcile_filing(client: &Client, now: i64) -> (bool, Option<String>) {
+    let mut changed = false;
+    let mut error = None;
+    for file in std::fs::read_dir(filing_dir(client)).into_iter().flatten().flatten() {
+        let path = file.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") { continue; }
+        let Some(mut record) = read_filing(&path).filter(|record| record.at <= now) else { continue };
+        let account = &record.submission_account;
+        if record.submission.is_empty() {
+            if let Ok(Some((id, at))) = client.live_submission_of(account, &record.email, "") {
+                reschedule_filing(client, account, &record.email, "", Some((&id, at.unwrap_or(now))));
+            }
+            continue;
+        }
+        let read = client.call(json!([["EmailSubmission/get", {
+            "accountId": account, "ids": [record.submission], "properties": ["id", "emailId", "undoStatus", "deliveryStatus"]
+        }, "g"]]));
+        let Ok(read) = read else { continue };
+        match confirmed_release(&record, &read[0][1]["list"][0]) {
+            Release::Final => {
+                let owner = client.scoped(&record.mail_account);
+                match record.filing.apply(&owner, Some(&record.email)) {
+                    Ok(()) => { changed = true; let _ = std::fs::remove_file(path); }
+                    Err(e) => error = Some(e),
+                }
+            }
+            Release::Waiting | Release::Canceled if record.replacing => {
+                if let Ok(Some((id, at))) = client.live_submission_of(account, &record.email, &record.submission) {
+                    record.submission = id;
+                    record.at = at.unwrap_or(now);
+                    record.replacing = false;
+                    let _ = save_filing(&path, &record);
+                }
+            }
+            Release::Canceled => { let _ = std::fs::remove_file(path); }
+            Release::Waiting => {}
+        }
+    }
+    (changed, error)
+}
 
 /// How far ahead a time for today must be to be offered.
 const TODAY_LEAD: i64 = 5 * 60;
@@ -172,6 +337,55 @@ pub fn reschedule(c: &Client, submission: &str, when: DateTime<Local>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_filing_waits_for_release_and_is_cleared_on_cancel() {
+        use std::sync::{Arc, Mutex};
+        let state = Arc::new(Mutex::new(("pending", 0)));
+        let server = state.clone();
+        let c = Client::fake(&format!("https://scheduled-filing-{}.test", crate::recovery::new_id()), "mail", &[], move |calls| {
+            let mut state = server.lock().unwrap();
+            let arg = &calls[0][1];
+            Ok(vec![match calls[0][0].as_str().unwrap() {
+                "EmailSubmission/query" => json!(["EmailSubmission/query", {"ids": ["recovered"], "position":0,"total":1}, "q"]),
+                "EmailSubmission/get" => json!(["EmailSubmission/get", {"list": [{"id": arg["ids"][0], "emailId": "reply", "undoStatus": state.0}]}, calls[0][2]]),
+                "Mailbox/get" => json!(["Mailbox/get", {"list": []}, "b"]),
+                "Email/set" => {
+                    state.1 += 1;
+                    assert_eq!(arg["update"], json!({"reply": {"mailboxIds/project": true}, "original": {"mailboxIds": {"project": true}}}));
+                    json!(["Email/set", {"updated":{"reply":null,"original":null}}, "u"])
+                }
+                other => panic!("unexpected request {other}"),
+            }])
+        });
+        let plan = Filing::plan(Some("original".into()), Some("project".into()), true).unwrap();
+        let account = c.account_for(SUBMISSION);
+        remember_filing(&c, "first", "reply", 1000, plan.clone()).unwrap();
+        assert_eq!(reconcile_filing(&c, 999), (false, None));
+        assert_eq!(reconcile_filing(&c, 1000), (false, None));
+        assert_eq!(state.lock().unwrap().1, 0);
+        reschedule_filing(&c, &account, "reply", "first", Some(("rescheduled", 2000)));
+        state.lock().unwrap().0 = "final";
+        assert_eq!(reconcile_filing(&c, 1999), (false, None));
+        assert_eq!(reconcile_filing(&c, 2000), (true, None));
+        assert_eq!(reconcile_filing(&c, 3000), (false, None));
+        assert_eq!(state.lock().unwrap().1, 1);
+
+        remember_filing(&c, "second", "reply", 4000, plan.clone()).unwrap();
+        state.lock().unwrap().0 = "canceled";
+        assert_eq!(reconcile_filing(&c, 4000), (false, None));
+        assert!(read_filing(&filing_path(&c, &account, "reply")).is_none());
+        remember_filing(&c, "third", "reply", 5000, plan.clone()).unwrap();
+        clear_filing(&c, &account, "reply", "third");
+        assert!(read_filing(&filing_path(&c, &account, "reply")).is_none());
+        assert_eq!(state.lock().unwrap().1, 1);
+
+        remember_filing(&c, "", "reply", 6000, plan).unwrap();
+        state.lock().unwrap().0 = "final";
+        assert_eq!(reconcile_filing(&c, 6000), (false, None), "find a submission after losing its create response");
+        assert_eq!(reconcile_filing(&c, 6000), (true, None));
+        assert_eq!(state.lock().unwrap().1, 2);
+    }
 
     fn local(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> DateTime<Local> {
         Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap()
