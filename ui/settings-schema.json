@@ -1554,9 +1554,10 @@
      "key": ""
     },
     {
-     "kind": "section",
-     "label": "Preview",
-     "desc": ""
+     "kind": "button",
+     "label": "Reply preview",
+     "desc": "See how your reply will look to recipients.",
+     "key": "vacation.replyPreview"
     },
     {
      "kind": "section",

@@ -50,8 +50,8 @@ pub struct Cache {
     vac_reply_waits: bool,
     pub vac_forward_dirty: bool,
     pub vac_template: usize,
-    vac_message: Option<Value>,
-    vac_message_switch: Option<bool>,
+    pub(crate) vac_message: Option<Value>,
+    pub(crate) vac_message_switch: Option<bool>,
     pub vac_audience_dirty: Option<Option<Value>>,
     /// The filters script still has to follow the reply (its last write failed).
     pub vac_sync_dirty: bool,
@@ -1154,11 +1154,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
     if k.demo {
         match tab {
             "security" => return offline_rows(tab),
-            "vacation" => {
-                let mut out = vec![offline_note(tab)?];
-                vacation_template_rows(&k, &Value::Null, &mut out);
-                return Some(out);
-            }
+            "vacation" => return Some(crate::ui::settings_page::vacation::demo_rows(&k)),
             "recover" => return Some(vec![row("empty", "", "Nothing to recover", "Sign in to check for recoverable messages.", "archive", false)]),
             _ => {}
         }
@@ -1191,7 +1187,7 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
             out.extend(masked.unwrap_or_default());
             return Some(out);
         }
-        "vacation" => return Some(vacation_rows(&k, out)),
+        "vacation" => return Some(crate::ui::settings_page::vacation::rows(&k, out)),
         "filters" => {
             out.push(row("section", "", "Filters", "", "", false));
             let locked = k.rule_lock_reason();
@@ -1806,6 +1802,18 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         if vac_current(&k) { k.vac_sync_dirty = true; }
         return Some(Box::new(|c: &Client, k: &Shared| vacation_run(c, k)));
     }
+    if key == "server.vacation.forwardDiscard" {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if vac_current(&k) && k.fwd_typed && (!k.vac_forward_dirty || k.fwd_waits) {
+            // After a failed write, read the server's address without dropping the message draft.
+            if k.fwd_waits {
+                return Some(Box::new(discard_failed_forwarding));
+            }
+            k.fwd_to = k.vac_filters.as_ref().and_then(|f| f.forward.as_ref()).and_then(|f| f["to"].as_str()).unwrap_or("").into();
+            k.fwd_typed = false;
+        }
+        return None;
+    }
     if key == "server.vacation.forwardSave" {
         let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
         if vacation_draft_dirty(&k) { return Some(Box::new(|_, _| Err(VACATION_DRAFT_FIRST.into()))); }
@@ -1949,86 +1957,15 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
 
 type EditJob = Box<dyn FnOnce(&Client) -> Result<(), String> + Send>;
 
-fn vacation_rows(k: &Cache, mut out: Vec<SettingRow>) -> Vec<SettingRow> {
-    use crate::vacation as vac;
-    out.push(row("section", "", "Out of office", "Sends an automatic reply to people who write to you while you are away.", "", false));
-    // another account's reply is never shown (an edit would write it to this one)
-    // still being read; a failed read says so above and is never "Loading…" for good
-    let Some(v) = k.vacation.as_ref().filter(|_| vac_current(k)) else {
-        if k.error.is_empty() { out.push(row("value", "", "Loading…", "", "", false)); }
-        return out;
-    };
-    let f = k.vac_filters.clone().unwrap_or_default();
-    let tz = vac::user_tz();
-    out.push(row("toggle", "server.vacation.isEnabled", "Automatic reply", "On while the dates below apply (or always, without dates).", "", v["isEnabled"] == true));
-    if k.vac_off_failed && v["isEnabled"] != true && f.includes_vacation {
-        // switching off reached the server, but the filters script still includes its vacation
-        // script (an edit not written yet is not a failure: the script still has it until then)
-        out.push(row("button", "server.vacation.retry", "Still running", "The reply is off here, but the filters script still sends it: switching it off there did not go through. It is tried again with your next change.", "Try again", false));
-    }
-    if f.not_running {
-        out.push(row("value", "", "Not running yet", "Forwarding or reply recipients are stored, but the server's own vacation script took over. Switch the reply off and on to set it right.", "", false));
-    }
-    if f.audience_available && !k.vac_domains.is_empty() {
-        let opts = ["Everyone".to_string(), format!("Only people at {}", k.vac_domains.join(", ")), "Only people outside those domains".to_string()];
-        let opts: Vec<&str> = opts.iter().map(String::as_str).collect();
-        out.push(sel("server.vacation.audience", "Reply to", &opts, vac::audience_choice(f.audience.as_ref())));
-    }
-    let day = |key: &str, typed: &Option<String>| typed.clone().unwrap_or_else(|| v[key].as_str().map(|d| vac::show_moment(d, tz)).unwrap_or_default());
-    let note = |pending: bool, hint: &str| if pending { "Not saved yet: the end must be after the start, and both must be dates.".to_string() } else { hint.to_string() };
-    out.push(row("text", "server.vacation.fromDate", "From (optional)", &note(k.vac_from_pending, "YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no start. Your time zone."), &day("fromDate", &k.vac_from_txt), false));
-    out.push(row("text", "server.vacation.toDate", "Until (optional)", &note(k.vac_to_pending, "YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no end."), &day("toDate", &k.vac_to_txt), false));
-    out.push(row("section", "", "Message", "", "", false));
-    vacation_template_rows(k, v, &mut out);
-    let msg = k.vac_message.as_ref().unwrap_or(v);
-    out.push(row("text", "server.vacation.subject", "Subject", "Leave empty to reuse the original subject.", msg["subject"].as_str().unwrap_or(""), false));
-    out.push(row("textarea", "server.vacation.textBody", "Message", "Plain text. Editing it replaces the formatted version.", msg["textBody"].as_str().unwrap_or(""), false));
-    out.push(row("textarea", "server.vacation.htmlBody", "Message (HTML)", "The formatted version recipients see. Only basic formatting and http, https and mailto links are kept. The plain text is made from it.", msg["htmlBody"].as_str().unwrap_or(""), false));
-    if vacation_draft_dirty(k) {
-        out.push(row("button", "server.vacation.saveMessage", "Unsaved message", VACATION_DRAFT_FIRST, "Save message", false));
-        if let Some(on) = k.vac_message_switch.filter(|_| vac_switch_pending(k)) {
-            let label = if on { "Save message and turn on" } else { "Save message and turn off" };
-            out.push(row("button", "server.vacation.saveAndSwitch", "", "Confirms the message and automatic reply change together.", label, false));
-        }
-        out.push(row("button", "server.vacation.discardMessage", "", "", "Discard edits", false));
-    }
-    if f.forward_available {
-        out.push(row("section", "", "Forward while away", "Sends a copy of incoming mail to another address while the reply is on.", "", false));
-        out.push(row("toggle", "server.vacation.forwardEnabled", "Forward messages", "", "", k.fwd_enabled));
-        // the field differs from what the server has: say so
-        let stored = f.forward.as_ref();
-        let hint = if k.fwd_to == stored.and_then(|x| x["to"].as_str()).unwrap_or("") { "Type the address, then press Save forwarding." }
-            else if stored.is_none() && !k.fwd_enabled { "Not stored yet: it is saved when you switch forwarding on." }
-            else { "Not saved yet: press Save forwarding." };
-        out.push(row("text", "server.vacation.forwardTo", "Forward to", hint, &k.fwd_to, false));
-        out.push(row("button", "server.vacation.forwardSave", "", "", "Save forwarding", false));
-        out.push(row("toggle", "server.vacation.forwardKeep", "Keep in inbox", "Keep a copy here as well as forwarding it.", "", k.fwd_keep));
-    }
-    out
-}
-
-fn vacation_template_rows(k: &Cache, v: &Value, out: &mut Vec<SettingRow>) {
-    let index = k.vac_template.min(crate::vacation::MESSAGE_TEMPLATES.len() - 1);
-    out.push(sel("server.vacation.template", "Out-of-office template", &crate::vacation::MESSAGE_TEMPLATES, index as i32));
-    if let Some((subject, body)) = crate::vacation::message_template(index, v) {
-        let body = body.replace("\n\n", " ");
-        if k.demo {
-            out.push(row("section", "", "Template preview", &format!("{subject} · {body}"), "", false));
-        } else {
-            out.push(row("button", "server.vacation.useTemplate", "Fill the subject and message", &body, "Use template", false));
-        }
-    }
-}
-
-const VACATION_DRAFT_FIRST: &str = "Save or discard your message edits first.";
+pub(crate) const VACATION_DRAFT_FIRST: &str = "Save or discard your message edits first.";
 
 /// The reply was switched on or off while the message was typed, and waits for the message's
 /// Save ("Save message and turn on/off").
-fn vac_switch_pending(k: &Cache) -> bool {
+pub(crate) fn vac_switch_pending(k: &Cache) -> bool {
     k.vac_message_switch.zip(k.vacation.as_ref()).is_some_and(|(on, v)| on != (v["isEnabled"] == true))
 }
 
-fn vacation_draft_dirty(k: &Cache) -> bool {
+pub(crate) fn vacation_draft_dirty(k: &Cache) -> bool {
     k.vac_message.as_ref().zip(k.vacation.as_ref()).is_some_and(|(draft, saved)| {
         ["subject", "textBody", "htmlBody"].iter().any(|&field| draft[field].as_str().unwrap_or("") != saved[field].as_str().unwrap_or(""))
     })
@@ -2162,6 +2099,29 @@ fn body_parts(cur: &Value, src: u8) -> (String, Option<String>) {
         2 => match html { Some(h) => { let (t, h) = vac::parts_from_html(h); (t, h) } None => (text.to_string(), None) },
         _ => (text.to_string(), html.map(String::from)),
     }
+}
+
+/// Reconcile a failed forwarding write by rereading the server. If the read fails too,
+/// keep the address editable and continue to count it as unsaved.
+fn discard_failed_forwarding(c: &Client, cache: &Shared) -> Result<(), String> {
+    let key = c.state_key();
+    let (epoch, dirty, address, enabled, keep, filters) = {
+        let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !vac_current(&k) || k.vac_account != key { return Err(OTHER_ACCOUNT.into()); }
+        if !k.fwd_waits { return Ok(()); }
+        let state = (k.vac_epoch, k.vac_forward_dirty, k.fwd_to.clone(), k.fwd_enabled, k.fwd_keep, k.vac_filters.clone());
+        (k.vac_forward_dirty, k.fwd_waits, k.fwd_typed) = (false, false, false);
+        state
+    };
+    load("vacation", c, cache);
+    let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !same_vacation(&k, &key, epoch) { return Err(OTHER_ACCOUNT.into()); }
+    if k.error.is_empty() && k.vac_filters.is_some() { return Ok(()); }
+    k.vac_forward_dirty |= dirty;
+    k.fwd_waits = true;
+    if !k.fwd_typed { (k.fwd_to, k.fwd_typed) = (address, true); }
+    if k.vac_filters.is_none() { (k.vac_filters, k.fwd_enabled, k.fwd_keep) = (filters, enabled, keep); }
+    Err(if k.error.is_empty() { "Could not read forwarding from the server.".into() } else { k.error.clone() })
 }
 
 /// The result of an edit on the page.

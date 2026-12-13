@@ -50,8 +50,9 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
         settings::page::VACATION => &[
             ("Out of office", "vacation autoreply away holiday auto-reply automatic reply reply to from (optional) until (optional)"),
             // the template picker sits in Message (Template preview is left out: only the demo draws it)
-            ("Message", "subject message HTML unsaved message save message discard edits out-of-office template fill the subject and message use template"),
-            ("Forward while away", "forward messages forward to save forwarding keep in inbox"),
+            ("Message", "subject message HTML unsaved message save message discard edits out-of-office template fill the subject and message use template save message and turn on save message and turn off"),
+            ("Message", "reply preview show preview hide preview"),
+            ("Forward while away", "forward messages forward to save forwarding discard forwarding keep in inbox"),
         ],
         settings::page::FILTERS => &[
             ("Filters", "rules new filter add filter edit filter reload retry apply filter to matching messages cancel preview add condition remove condition add action remove action move up move down check inbox delete filter show each filter's conditions and actions drag reorder move above it"),
@@ -381,6 +382,7 @@ impl<'a> Scopes<'a> {
         let key = row.key.as_str();
         if key.is_empty() || matches!(row.kind.as_str(), "section" | "empty" | "meter" | "value" | "button" | "details" | "account-card")
             || key == super::account::SEARCH_FOLDERS
+            || matches!(row.kind.as_str(), "vacation-template" | "vacation-preview" | "vacation-forward-save")
             || matches!(key, "settings.account" | "folders.parent" | "folders.tag.hex" | super::ai::TAB)
             || key.starts_with(super::ai::SELECT) {
             return None;
