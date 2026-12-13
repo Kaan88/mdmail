@@ -69,7 +69,11 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
         settings::page::COMPOSING => &[("Email templates", "templates new template edit template delete template save template placeholders favourite Bulwark")],
         settings::page::RECOVERY => &[("Recover deleted items", "restore recoverable messages deleted mail load more sign in again")],
         settings::page::CALENDAR => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
-        settings::page::CONTACTS => &[("Address books", "new address book create address book name default address book set as default delete address book")],
+        settings::page::CONTACTS => &[
+            ("Address books", "new address book create address book name default address book set as default delete address book"),
+            ("Contact categories", "rename category remove category keywords categories"),
+            ("Import & export", "vcard vcf import export contacts"),
+        ],
         settings::page::AI => &[
             ("Connections", "show save API key test connection base URL endpoint local Claude connections menu"),
             ("Assistant memory", "memory & history saved note delete note"),
@@ -322,7 +326,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::FILTERS | settings::page::VACATION | settings::page::RECOVERY) }
+pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::FILTERS | settings::page::VACATION | settings::page::RECOVERY | settings::page::CONTACTS) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }

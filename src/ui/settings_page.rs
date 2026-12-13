@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 mod account;
 mod ai_split;
 mod catalog;
+pub(crate) mod contacts;
 mod filters;
 mod security;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
@@ -88,7 +89,7 @@ fn action_help(r: &SettingRow) -> String {
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             lines_preview(&r.text, &r.desc),
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
-        "button" | "meter" | "identity" | "account-card" | "memory-note" => r.desc.clone(),
+        "button" | "meter" | "identity" | "account-card" | "memory-note" | "contacts-item" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -344,7 +345,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         "rule" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
         // an address: an action row with a help line, drawn by the form with its Edit button, its
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
-        "identity" | "account-card" => Row::action(id, r.label.clone(), r.text.clone()),
+        "identity" | "account-card" | "contacts-item" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
         "button" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
@@ -403,7 +404,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
         settings::page::FOLDERS => "Organise mail with folders and tags.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
-        settings::page::CONTACTS => "The contact list, import and export, and your address books.",
+        settings::page::CONTACTS => "Address books, contact order, and vCard import and export.",
         settings::page::FILES => "How files show, sort and look.",
         settings::page::AI => "When you ask, the assistant sends your request and relevant mail data to the selected service.",
         settings::page::BACKUP => "Sync settings between devices and back them up.",
@@ -637,6 +638,7 @@ pub struct Page {
     ai_reveal_focus: Option<u32>,
     ai_save: Rect,
     filters: filters::FilterList,
+    contacts_view: contacts::View,
     editor_ids: std::collections::HashMap<String, u32>,
     /// The page list entry or button a press is on, until the release.
     press: crate::ui::press::Press<SetHit>,
@@ -656,7 +658,7 @@ impl Page {
         let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
-            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
+            ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
         p.find.set_escape_clears(true);
         p.shown = (0..p.tabs.len()).collect();
         p.load();
@@ -739,6 +741,7 @@ impl Page {
     pub fn search(&mut self, q: &str) {
         let q = q.trim().to_lowercase();
         if q == self.query { return; }
+        self.leave_contacts_editor();
         self.flush_deferred();
         // the editor's row may leave the page: a changed one is put aside and opens again
         // when its row is shown (`load`)
@@ -756,6 +759,7 @@ impl Page {
             (self.query.is_empty() && self.listed(i)) || (!self.query.is_empty() && catalog::page_hit(&t.id, &t.label, &self.query))
                 || (!self.accounts_only && catalog::page_has_rows(&t.id, &self.query, self.store))
                 || (t.id == settings::page::ACCOUNT && self.managed_accounts.iter().any(|r| catalog::row_hit(r, &self.query)))
+                || (t.id == settings::page::CONTACTS && self.contacts_rows(vec![], &Settings::load()).iter().any(|r| catalog::row_hit(r, &self.query)))
         }).collect();
         if !self.shown.contains(&self.tab) {
             if let Some(&i) = self.shown.first() { self.tab = i; }
@@ -848,6 +852,9 @@ impl Page {
             self.ai_saved = self.ai_form.clone();
         }
         let mut rows = self.rows_of(&s, &id, &self.config());
+        if id == settings::page::CONTACTS {
+            rows = self.contacts_rows(rows, &s);
+        }
         let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
             self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
         // Count the page's rows before narrowing the form to the search results.
@@ -921,6 +928,7 @@ impl Page {
             match id.as_str() {
                 settings::page::ACCOUNT => account::hide_advanced(&mut rows),
                 settings::page::SECURITY => security::hide_advanced(&mut rows),
+                settings::page::CONTACTS => contacts::hide_advanced(&mut rows),
                 _ => {}
             }
         }
@@ -1123,6 +1131,7 @@ impl Page {
         match self.tab_id() {
             settings::page::ACCOUNT => account::COLUMN,
             settings::page::SECURITY => security::COLUMN_W,
+            settings::page::CONTACTS => contacts::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -1230,6 +1239,7 @@ impl Page {
             // answer is read again each time it opens), so its server parts show nothing under the note
             let unread = id != settings::page::RECOVERY && self.hidden_reason(id).is_some();
             s.rows_with(id, cfg, &self.account, &mut |part, rows| match &srv {
+                _ if part == "addressbooks" && id == settings::page::CONTACTS => rows,
                 Some(_) if unread => rows,
                 Some(srv) => crate::app::with_server_rows(s, srv, part, rows),
                 None => crate::app::with_offline_rows(part, rows),
@@ -1512,6 +1522,10 @@ impl Page {
                         self.form.set_disabled(control.as_ref().and_then(Row::id).unwrap(), None);
                     }
                 }
+                if self.tab_id() == settings::page::CONTACTS {
+                    if let Some(controls) = self.contacts_controls(row) { c = controls; }
+                    contacts::decorate_action(&mut self.form, control_id, &row.key, self.contacts_view.saving());
+                }
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
             if is_ai_model(&row.key) && row.kind == "text" {
@@ -1564,7 +1578,7 @@ impl Page {
         self.flush_deferred();
         self.stash_lines();
         self.account_heading = AccountHeading::default();
-        if i != self.tab { self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
+        if i != self.tab { self.leave_contacts_editor(); self.server_ready = false; self.server_loading = false; self.sync_passphrase = Default::default(); self.drop_refused(); }
         self.tab = i;
         self.reshow();
         self.reveal_match = !self.query.is_empty();
@@ -1748,6 +1762,9 @@ impl Page {
     pub fn apply(&mut self, id: u32, v: FormValue) -> Act {
         let Some(r) = self.form_row_index(id).map(|i| self.rows[i].clone()) else { return Act::None };
         if r.key.is_empty() || self.disabled.contains(&r.key) { return Act::None; }
+        if let FormValue::Text(text) = &v {
+            if self.tab_id() == settings::page::CONTACTS && self.edit_contacts_text(&r, text) { return Act::Redraw; }
+        }
         if r.key == account::ALL_MAIL_VIEW || r.key.starts_with("all-mail:folder:") {
             return if matches!(v, FormValue::Bool(on) if on != r.on) { Act::Button(r.key) } else { Act::None };
         }
@@ -1925,6 +1942,7 @@ impl Page {
                     return Act::Redraw;
                 }
                 if key == account::SEARCH_FOLDERS { return self.apply(id, FormValue::Text(t)); }
+                if self.tab_id() == settings::page::CONTACTS { return self.apply(id, FormValue::Text(t)); }
                 self.pending = Some(Typed { id, key, tab: self.tab_id().to_string(), text: t });
                 self.update_security_create();
                 Act::Redraw
@@ -1944,6 +1962,9 @@ impl Page {
                 }
                 if let Some(id) = key.strip_prefix("tag.rename:") {
                     return Act::Button(format!("tag.menu:{id}"));
+                }
+                if self.tab_id() == settings::page::CONTACTS && contacts::custom_action(r) {
+                    return contacts::action(r, press.map(|p| (p.slot, p.item)));
                 }
                 match r.kind.as_str() {
                     "textarea" | "details" | "filter-code" => {
@@ -2238,6 +2259,12 @@ impl Page {
                 return Act::Redraw;
             }
         }
+        if !repeat && !self.dropdown_open() && self.tab_id() == settings::page::CONTACTS {
+            if *key == KeyName::Escape && self.close_contacts_editor() { return Act::Redraw; }
+            if *key == KeyName::Enter {
+                if let Some(act) = self.contact_editor_enter() { return act; }
+            }
+        }
         // Escape in a field showing refused text puts back the saved value
         if !repeat && *key == KeyName::Escape && !self.dropdown_open() && self.pending.is_none() {
             let tab = self.tab_id().to_string();
@@ -2483,6 +2510,7 @@ impl Page {
         match self.rows.get(i) {
             Some(r) if r.kind == "identity" && r.options.iter().any(|f| f == crate::server_settings::IDENT_MORE)
                 && self.form.open_more(i as u32) => Act::Redraw,
+            Some(r) if r.kind == "contacts-item" && self.form.open_more(self.control_id(i)) => Act::Redraw,
             _ => Act::None,
         }
     }
@@ -2775,9 +2803,10 @@ impl Page {
         let filters = self.tab_id() == settings::page::FILTERS;
         let security = self.tab_id() == settings::page::SECURITY;
         let account = self.tab_id() == settings::page::ACCOUNT;
+        let contacts = self.tab_id() == settings::page::CONTACTS;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
         let pad = if account { ((page.w - account::COLUMN) / 2.0).max(24.0_f32.min(page.w * 0.07)).round() }
-            else if security { ((page.w - security::COLUMN_W) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
+            else if security || contacts { ((page.w - self.column_limit()) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
             else if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else { PAGE_PAD.min(page.w * 0.06).round() };
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
@@ -2883,13 +2912,14 @@ impl Page {
             style.card_fill = Some(pal.page);
             style.row_pad_y = Some(8.0);
             style.row_pad_y_help = Some(8.0);
-        } else if account {
+        } else if account || contacts {
             style.card_fill = Some(pal.page);
             style.row_pad_y = Some(5.0);
             style.row_pad_y_help = Some(6.0);
         }
         if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
+        if contacts { self.reveal_contact_control(p, body); }
         if let Some(key) = self.security_focus.take().filter(|_| security) {
             if let Some(index) = self.row_by_key(settings::page::SECURITY, key) {
                 self.form.layout(p, body);
@@ -2937,6 +2967,7 @@ impl Page {
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, row);
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
+        if contacts && !self.dropdown_open() { self.draw_contacts_accents(p, pal, body); }
         if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small); }
@@ -4123,7 +4154,7 @@ mod tests {
         let mut anim = Animator::new();
         for (width, dark) in [(1200.0, false), (390.0, true)] {
             let pal = super::super::metrics::Colours::new(dark).pal;
-            for tab in [settings::page::NOTIFICATIONS, settings::page::FILTERS] {
+            for tab in [settings::page::NOTIFICATIONS, settings::page::FILTERS, settings::page::CONTACTS] {
                 assert!(page.open_id(tab));
                 // Exercise the same layout with a known last focusable row even without a server.
                 page.set_form_rows((0..20).map(|i| row_of("toggle", format!("test.{i}"), "Setting", "", "")).collect());
@@ -4235,6 +4266,18 @@ mod tests {
         page.managed_accounts.truncate(1);
         draw(&mut page);
         assert!(page.header_account_anchor().is_none());
+
+        page.managed_accounts.push(row_of("account-card", "accounts.remove.1".into(), "", "", ""));
+        page.search("");
+        assert!(page.open_id(settings::page::CONTACTS));
+        assert!(!page.rows.iter().any(|row| row.key == "settings.account"));
+        draw(&mut page);
+        let chooser = page.header_account_anchor().unwrap();
+        assert!(chooser.bottom() < page.form.body_rect().y);
+        page.search("import contacts");
+        assert_eq!(page.tab_id(), settings::page::CONTACTS);
+        draw(&mut page);
+        assert_eq!(page.header_account_anchor(), Some(chooser));
     }
 
     #[test]

@@ -746,6 +746,11 @@ pub(super) fn demo_contacts(account: usize) -> Option<(Vec<Value>, Vec<Value>)> 
             c["notes"] = json!({"n1": {"@type": "Note", "note": "Prefers mail to calls. Vegetarian (for the offsite)."}});
         }
         if *first || i == 4 { c["keywords"] = json!({"$favorite": true}); }
+        if demo::mockups() {
+            if *book == "b-work" { c["keywords"]["Clients"] = json!(true); }
+            if i % 4 == 1 { c["keywords"]["Family"] = json!(true); }
+            if i % 5 == 2 { c["keywords"]["Local"] = json!(true); }
+        }
         if *first { c["addressBookIds"] = json!({"b-work": true}); }
         if i == 2 {
             c["addressBookIds"]["b-personal"] = json!(true);

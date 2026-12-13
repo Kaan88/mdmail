@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) mod categories;
+
 pub const CAP: &str = "urn:ietf:params:jmap:contacts";
 
 /// The account and server id behind a Contacts view id.
@@ -189,7 +191,7 @@ fn full_name(c: &Value) -> String {
 
 /// Name the list is ordered and letter-grouped by (Bulwark getContactSortName): with
 /// sortContactsByLastName the surname leads ("Smith, Alice").
-fn sort_name(c: &Value, by_last: bool) -> String {
+pub(crate) fn sort_name(c: &Value, by_last: bool) -> String {
     let display = full_name(c);
     if !by_last { return display; }
     if let Some(comps) = c["name"]["components"].as_array().filter(|a| !a.is_empty()) {
@@ -207,6 +209,10 @@ fn sort_name(c: &Value, by_last: bool) -> String {
         if words.len() > 1 { return format!("{}, {}", words[words.len() - 1], words[..words.len() - 1].join(" ")); }
     }
     display
+}
+
+pub(crate) fn sort_letter(name: &str) -> String {
+    name.trim().chars().next().map(|ch| if ch.is_alphabetic() { ch.to_uppercase().to_string() } else { "#".into() }).unwrap_or_default()
 }
 
 pub(crate) fn first(c: &Value, map: &str, field: &str) -> Option<String> {
@@ -492,7 +498,7 @@ pub fn contact_rows() -> Vec<ContactRow> {
         shown.sort_by_key(|(k, _)| k.to_lowercase());
         shown.into_iter().map(|(key, c)| {
             let name = full_name(c);
-            let letter = key.trim().chars().next().map(|ch| if ch.is_alphabetic() { ch.to_uppercase().to_string() } else { "#".into() }).unwrap_or_default();
+            let letter = sort_letter(&key);
             let header = if by_letter && letter != last { last = letter.clone(); letter } else { String::new() };
             ContactRow {
                 id: c["id"].as_str().unwrap_or("").into(),
