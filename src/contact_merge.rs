@@ -3,6 +3,7 @@
 //! others have and it lacks; single fields only when it has none. The others are deleted
 //! and their group memberships move to the kept card.
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
 
 fn fold(t: &str) -> String {
     // strip accents for the common Latin letters (NFKD without a Unicode table)
@@ -199,19 +200,6 @@ const MULTI: [&str; 17] = ["emails", "phones", "addresses", "onlineServices", "n
     "personalInfo", "relatedTo", "cryptoKeys", "links", "directories", "preferredLanguages", "calendars", "schedulingAddresses"];
 const SINGLE: [&str; 3] = ["name", "language", "speakToAs"];
 
-/// JSON with sorted keys and without `pref`, to compare entries.
-fn stable(v: &Value) -> String {
-    match v {
-        Value::Array(a) => format!("[{}]", a.iter().map(stable).collect::<Vec<_>>().join(",")),
-        Value::Object(o) => {
-            let mut k: Vec<&String> = o.keys().filter(|k| *k != "pref" && !o[*k].is_null()).collect();
-            k.sort();
-            format!("{{{}}}", k.iter().map(|k| format!("{}:{}", json!(k), stable(&o[*k]))).collect::<Vec<_>>().join(","))
-        }
-        x => x.to_string(),
-    }
-}
-
 /// Compare complete dial strings. Without a region, a national trunk prefix or
 /// international access prefix cannot safely be translated to a country code.
 fn normalized_phone(number: &str) -> Option<String> {
@@ -227,18 +215,180 @@ fn normalized_phone(number: &str) -> Option<String> {
     Some(format!("{prefix}{digits};{extension}"))
 }
 
-fn signature(key: &str, e: &Value) -> String {
-    let (field, canonical) = match key {
-        "emails" => ("address", e["address"].as_str().map(|s| s.trim().to_lowercase())),
-        "phones" => ("number", e["number"].as_str().and_then(normalized_phone)),
-        _ => return stable(e),
+fn folded(value: &str) -> String {
+    icu_casemap::CaseMapper::new().fold_string(value.trim()).into_owned()
+}
+
+fn collapsed(value: &str) -> String { value.split_whitespace().collect::<Vec<_>>().join(" ") }
+
+fn text_at<'a>(entry: &'a Value, field: &str) -> Option<&'a str> {
+    entry[field].as_str().map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn postal_part(part: &Value) -> Option<(&str, String)> {
+    let kind = part["kind"].as_str()?;
+    let value = text_at(part, "value")?;
+    Some((if kind == "extension" { "apartment" } else { kind }, folded(&collapsed(value))))
+}
+
+fn postal_value(address: &Value) -> Value {
+    let mut values: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (kind, value) in address["components"].as_array().into_iter().flatten().filter_map(postal_part) {
+        values.entry(kind).or_default().push(value);
+    }
+    for (field, kind) in [("street", "name"), ("extendedAddress", "apartment"),
+        ("postOfficeBox", "postOfficeBox"), ("locality", "locality"), ("region", "region"),
+        ("postcode", "postcode"), ("country", "country")] {
+        if let Some(value) = text_at(address, field) {
+            let value = folded(&collapsed(value));
+            let parts = values.entry(kind).or_default();
+            if !parts.contains(&value) { parts.push(value); }
+        }
+    }
+    if values.is_empty() {
+        return crate::vcard::formatted_address(address).map_or(Value::Null, |text| json!(folded(&collapsed(text))));
+    }
+    json!(values)
+}
+
+/// Bucket entries by their visible value. Titles and organisations need one more
+/// comparison within the bucket because a reference or unit list may be absent.
+fn entry_value(field: &str, id: &str, entry: &Value) -> String {
+    let text = |property| text_at(entry, property).unwrap_or("");
+    let value = match field {
+        "emails" => json!(text("address").to_lowercase()),
+        "phones" => {
+            let number = text("number");
+            normalized_phone(number).map_or_else(|| json!(["raw", number]), |dial| json!(["dial", dial]))
+        }
+        "addresses" => postal_value(entry),
+        "notes" => json!(collapsed(text("note"))),
+        "nicknames" | "organizations" => json!(folded(text("name"))),
+        // The card draws runs of whitespace in a title as a single space.
+        "titles" => json!([folded(&collapsed(text("name"))), text_at(entry, "kind").unwrap_or("title")]),
+        "onlineServices" => json!(folded(text_at(entry, "uri").or_else(|| text_at(entry, "user")).unwrap_or(""))),
+        // A related person's identity is the map key itself.
+        "relatedTo" => json!(id),
+        _ => {
+            let mut exact = entry.clone();
+            if let Some(values) = exact.as_object_mut() {
+                values.retain(|key, value| !matches!(key.as_str(), "pref" | "contexts" | "label") && !value.is_null());
+            }
+            exact.sort_all_objects();
+            exact
+        }
     };
-    let Some(canonical) = canonical else { return stable(e) };
-    // Compare the rest of the entry too. The same number or email can carry
-    // distinct labels or other data worth retaining.
-    let mut normalized = e.clone();
-    normalized[field] = json!(canonical);
-    stable(&normalized)
+    value.to_string()
+}
+
+fn unit_name(unit: &Value) -> String { folded(text_at(unit, "name").unwrap_or("")) }
+
+fn unit_names(entry: &Value) -> Vec<String> {
+    let mut units: Vec<_> = entry["units"].as_array().into_iter().flatten().map(unit_name).collect();
+    units.sort();
+    units
+}
+
+fn is_subset(smaller: &[String], larger: &[String]) -> bool {
+    let mut remaining = larger.iter();
+    smaller.iter().all(|item| remaining.any(|candidate| candidate == item))
+}
+
+fn compatible_entries(field: &str, existing: &Value, incoming: &Value) -> bool {
+    let compatible_optional = |key| match (text_at(existing, key), text_at(incoming, key)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    match field {
+        "organizations" => {
+            let a = unit_names(existing);
+            let b = unit_names(incoming);
+            if a.len() <= b.len() { is_subset(&a, &b) } else { is_subset(&b, &a) }
+        }
+        // Two identical titles can be held at different organisations.
+        "titles" => compatible_optional("organizationId"),
+        "addresses" => match (text_at(existing, "countryCode"), text_at(incoming, "countryCode")) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+fn union_fields(kept: &mut Value, incoming: &Value, structured: Option<&str>) {
+    let (Some(kept), Some(incoming)) = (kept.as_object_mut(), incoming.as_object()) else { return; };
+    for (key, value) in incoming {
+        if value.is_null() || structured == Some(key) { continue; }
+        let current = kept.entry(key.clone()).or_insert(Value::Null);
+        if current.is_null() || current.as_str().is_some_and(|value| value.trim().is_empty()) {
+            *current = value.clone();
+        } else if key == "pref" {
+            if let Some(rank) = value.as_i64().filter(|rank| current.as_i64().is_none_or(|old| *rank < old)) {
+                *current = json!(rank);
+            }
+        } else if key == "label" {
+            if let (Some(old), Some(new)) = (current.as_str(), value.as_str()) {
+                // JSContact has a single label string. Display both labels in it.
+                let mut labels: Vec<_> = old.split(" / ").collect();
+                for label in new.split(" / ").map(str::trim).filter(|label| !label.is_empty()) {
+                    if !labels.contains(&label) { labels.push(label); }
+                }
+                *current = json!(labels.join(" / "));
+            }
+        } else if current.is_object() && value.is_object() {
+            union_fields(current, value, None);
+        } else if let (Some(current), Some(other)) = (current.as_array_mut(), value.as_array()) {
+            for item in other {
+                if !current.contains(item) { current.push(item.clone()); }
+            }
+        } else if current == &Value::Bool(false) && value == &Value::Bool(true) {
+            *current = Value::Bool(true);
+        }
+    }
+}
+
+fn enrich_parts<K: PartialEq>(kept: &mut Value, incoming: &Value, identity: impl Fn(&Value) -> K) {
+    let Some(incoming) = incoming.as_array() else { return; };
+    let Some(kept_parts) = kept.as_array_mut().filter(|parts| !parts.is_empty()) else {
+        *kept = json!(incoming);
+        return;
+    };
+    let mut remaining: Vec<_> = incoming.iter().map(|part| (identity(part), Some(part))).collect();
+    for part in kept_parts {
+        let key = identity(part);
+        if let Some((_, other)) = remaining.iter_mut().find(|(id, part)| *id == key && part.is_some()) {
+            // Each occurrence is paired once, even when the same unit name recurs.
+            union_fields(part, other.take().unwrap(), None);
+        }
+    }
+}
+
+fn merge_entry(field: &str, kept: &mut Value, incoming: &Value) {
+    let structured = match field {
+        "addresses" => {
+            if incoming["components"].is_array() {
+                enrich_parts(&mut kept["components"], &incoming["components"], |part| {
+                    postal_part(part).map(|(kind, value)| (kind.to_owned(), value))
+                });
+            }
+            Some("components")
+        }
+        "organizations" => {
+            if let Some(units) = incoming["units"].as_array() {
+                if kept["units"].as_array().is_none_or(|current| units.len() > current.len()) {
+                    let mut richer = incoming.clone();
+                    enrich_parts(&mut richer["units"], &kept["units"], unit_name);
+                    union_fields(&mut richer, kept, Some("units"));
+                    *kept = richer;
+                    return;
+                }
+                enrich_parts(&mut kept["units"], &incoming["units"], unit_name);
+            }
+            Some("units")
+        }
+        _ => None,
+    };
+    union_fields(kept, incoming, structured);
 }
 
 fn has_value(v: &Value) -> bool {
@@ -289,33 +439,35 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
     let keep = order.first()?.1.clone();
     let others: Vec<Value> = order[1..].iter().map(|x| x.1.clone()).collect();
     let mut result = keep.clone();
-    for other in &others {
-        let mut org_ids: std::collections::HashMap<String, String> = Default::default();
+    for field in MULTI {
+        if let Some(entries) = result.get_mut(field).and_then(Value::as_object_mut) {
+            entries.clear();
+        }
+    }
+    let mut by_value: HashMap<(&str, String), Vec<String>> = HashMap::new();
+    for other in std::iter::once(&keep).chain(&others) {
+        let mut org_ids: HashMap<String, String> = HashMap::new();
         for key in MULTI {
             let Some(from) = other[key].as_object().filter(|o| !o.is_empty()) else { continue };
-            let mut into: Map<String, Value> = result[key].as_object().cloned().unwrap_or_default();
-            let mut sigs: std::collections::HashMap<String, String> = into.iter().map(|(k, e)| (signature(key, e), k.clone())).collect();
-            let has_pref = into.values().any(|e| e.get("pref").is_some_and(|p| !p.is_null()));
-            let mut changed = false;
+            if !result[key].is_object() { result[key] = json!({}); }
+            let into = result[key].as_object_mut().unwrap();
             for (ek, e) in from {
                 if e.is_null() { continue; }
                 let mut copy = e.clone();
-                if has_pref { if let Some(o) = copy.as_object_mut() { o.remove("pref"); } }
                 if key == "titles" {
                     if let Some(m) = copy["organizationId"].as_str().and_then(|o| org_ids.get(o)).cloned() { copy["organizationId"] = json!(m); }
                 }
-                let sig = signature(key, &copy);
-                if let Some(ex) = sigs.get(&sig) {
-                    if key == "organizations" { org_ids.insert(ek.clone(), ex.clone()); }
+                let same_value = by_value.entry((key, entry_value(key, ek, &copy))).or_default();
+                if let Some(id) = same_value.iter().find(|id| compatible_entries(key, &into[*id], &copy)) {
+                    merge_entry(key, into.get_mut(id).unwrap(), &copy);
+                    if key == "organizations" { org_ids.insert(ek.clone(), id.clone()); }
                     continue;
                 }
-                let nk = free_key(&into, ek);
+                let nk = free_key(into, ek);
                 if key == "organizations" { org_ids.insert(ek.clone(), nk.clone()); }
                 into.insert(nk.clone(), copy);
-                sigs.insert(sig, nk);
-                changed = true;
+                same_value.push(nk);
             }
-            if changed { result[key] = Value::Object(into); }
         }
         if let Some(kw) = other["keywords"].as_object() {
             for (k, on) in kw {
@@ -342,8 +494,7 @@ pub fn plan_keeping(cards: &[Value], survivor: Option<&str>) -> Option<MergePlan
     }
     let mut patch = Map::new();
     for key in MULTI.iter().chain(SINGLE.iter()).chain(["keywords", "media"].iter()) {
-        let (a, b) = (result.get(*key).cloned().unwrap_or(Value::Null), keep.get(*key).cloned().unwrap_or(Value::Null));
-        if stable(&a) != stable(&b) { patch.insert(key.to_string(), a); }
+        if result.get(*key) != keep.get(*key) { patch.insert(key.to_string(), result[*key].clone()); }
     }
     Some(MergePlan { keep, others, patch, result })
 }
@@ -382,6 +533,97 @@ pub fn group_moves(groups: &[Value], keep: &Value, others: &[Value]) -> Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr68_r5_1_merge_writes_best_preference_and_keeps_other_ranks() {
+        let a = json!({"id":"a","emails":{
+            "daily":{"address":"daily@demo.example"},"archive":{"address":"archive@demo.example"}}});
+        let b = json!({"id":"b","emails":{"daily":{"address":"daily@demo.example","pref":1}}});
+        let c = json!({"id":"c","emails":{
+            "daily":{"address":"daily@demo.example","pref":3},"weekly":{"address":"weekly@demo.example","pref":5}}});
+        let copies = [a, b, c];
+        let only_pref = plan(&copies[..2]).unwrap();
+        assert_eq!(only_pref.patch["emails"]["daily"]["pref"], 1);
+        for survivor in ["a", "b", "c"] {
+            let merged = plan_keeping(&copies, Some(survivor)).unwrap();
+            assert_eq!(merged.result["emails"]["daily"]["pref"], 1);
+            assert_eq!(merged.result["emails"]["weekly"]["pref"], 5);
+            assert_eq!(merged.result["emails"].as_object().unwrap().len(), 3);
+            assert!(crate::vcard::generate(&[merged.result]).contains("EMAIL;PREF=1:daily@demo.example"));
+            if survivor != "b" { assert_eq!(merged.patch["emails"]["daily"]["pref"], 1); }
+        }
+    }
+
+    #[test]
+    fn pr68_r5_2_equal_addresses_and_dial_strings_union_contact_metadata() {
+        let a = json!({"id":"a","emails":{
+            "e":{"address":"River@demo.example","label":"Office desk","contexts":{"work":true},"pref":4}},
+            "phones":{"p":{"number":"+1 (415) 555-0119","contexts":{"work":true},"features":{"voice":true}}}});
+        let b = json!({"id":"b","emails":{
+            "e":{"address":" river@DEMO.example ","label":"Direct","contexts":{"work":false,"private":true},"pref":2}},
+            "phones":{"p":{"number":"tel:+1-415-555-0119","contexts":{},"features":{"text":true},"label":"Desk","pref":1}}});
+        let c = json!({"id":"c","emails":{
+            "e":{"address":"river@demo.example","label":"Direct","contexts":null,
+                 "extra":{"tag":"kept"}},"distinct":{"address":"other@demo.example"}},
+            "phones":{"distinct":{"number":"+1-415-555-0119 ext. 2"}}});
+        let merged = plan(&[a, b, c]).unwrap().result;
+        assert_eq!(merged["emails"].as_object().unwrap().len(), 2);
+        assert_eq!(merged["emails"]["e"]["contexts"], json!({"work":true,"private":true}));
+        assert_eq!(merged["emails"]["e"]["label"], "Office desk / Direct");
+        assert_eq!(merged["emails"]["e"]["extra"]["tag"], "kept");
+        assert_eq!(merged["emails"]["e"]["pref"], 2);
+        assert_eq!(merged["phones"].as_object().unwrap().len(), 2);
+        assert_eq!(merged["phones"]["p"]["contexts"], json!({"work":true}));
+        assert_eq!(merged["phones"]["p"]["features"], json!({"voice":true,"text":true}));
+        assert_eq!(merged["phones"]["p"]["label"], "Desk");
+        assert_eq!(merged["phones"]["p"]["pref"], 1);
+        let vcf = crate::vcard::generate(&[merged]);
+        assert!(vcf.contains("EMAIL;TYPE=WORK,HOME;PREF=2"));
+    }
+
+    #[test]
+    fn pr68_r5_3_merge_normalizes_each_value_preserving_distinct_entries() {
+        let a = json!({"id":"a",
+            "addresses":{"a":{"components":[{"kind":"name","value":"42 Maple Road"},
+                                            {"kind":"apartment","value":"5"}]}},
+            "notes":{"n":{"note":"Call after lunch"}},
+            "nicknames":{"n":{"name":"Rivi"},"i":{"name":"Straße"}},
+            "organizations":{"o":{"name":"Birch Design","units":[{"name":"Research","sortAs":"1"}],"label":"Client"}},
+            "titles":{"t":{"name":"Studio Lead","organizationId":"o"}},
+            "onlineServices":{"s":{"uri":"xmpp:rivi@chat.example"},"user":{"user":"River"}}});
+        let b = json!({"id":"b",
+            "addresses":{"a":{"components":[{"kind":"apartment","value":" 5 "},
+                {"kind":"name","value":"42  MAPLE ROAD","example":"retained"}],"timeZone":"America/New_York"}},
+            "notes":{"n":{"note":" Call\n after lunch ","author":"River"}},
+            "nicknames":{"n":{"name":"rivi ","pref":1},"i":{"name":"STRASSE"}},
+            "organizations":{"other":{"name":"birch design","units":[{"name":"North"},{"name":"Research"}]}},
+            "titles":{"t":{"name":"studio  Lead ","organizationId":"other"}},
+            "onlineServices":{"s":{"uri":"xmpp:rivi@CHAT.EXAMPLE","service":"XMPP"},"user":{"user":"river ","service":"Matrix"}}});
+        let c = json!({"id":"c",
+            "addresses":{"a":{"components":[{"kind":"name","value":"42 Maple Road"},
+                                            {"kind":"apartment","value":"6"}]}},
+            "notes":{"n":{"note":"Call after Lunch"}},
+            "nicknames":{"n":{"name":"Pines"}},
+            "organizations":{"o":{"name":"Birch Design","units":[{"name":"South"}]}},
+            "titles":{"t":{"name":"Studio Lead","organizationId":"o"}},
+            "onlineServices":{"s":{"uri":"xmpp:other@chat.example"}}});
+        let merged = plan(&[a, b, c]).unwrap().result;
+        for field in ["addresses","notes","organizations","titles"] {
+            assert_eq!(merged[field].as_object().unwrap().len(), 2, "{field}: {}", merged[field]);
+        }
+        assert_eq!(merged["addresses"]["a"]["timeZone"], "America/New_York");
+        assert_eq!(merged["addresses"]["a"]["components"][0]["example"], "retained");
+        assert_eq!(merged["notes"]["n"]["author"], "River");
+        assert_eq!(merged["nicknames"].as_object().unwrap().len(), 3);
+        assert_eq!(merged["nicknames"]["n"]["pref"], 1);
+        assert_eq!(merged["organizations"]["o"]["units"], json!([{"name":"North"},{"name":"Research","sortAs":"1"}]));
+        assert_eq!(merged["organizations"]["o"]["label"], "Client");
+        assert_eq!(merged["titles"]["t"]["organizationId"], "o");
+        assert_eq!(merged["titles"]["tm1"]["organizationId"], "om1");
+        assert_eq!(merged["onlineServices"].as_object().unwrap().len(), 3);
+        assert_eq!(merged["onlineServices"]["s"]["service"], "XMPP");
+        assert_eq!(merged["onlineServices"]["user"]["service"], "Matrix");
+    }
 
     #[test]
     fn pr68_r4_1_merge_preserves_distinct_full_numbers_and_extensions() {
@@ -444,8 +686,8 @@ mod tests {
         let p = plan(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(p.keep["id"], "b");
         assert_eq!(p.others[0]["id"], "a");
-        // email already there (case-insensitive): not added; keywords added
-        assert!(!p.patch.contains_key("emails"));
+        // Email is already there (case-insensitive). Its preference is inherited.
+        assert_eq!(p.patch["emails"], json!({"e1":{"address":"ANN@x.org","pref":1}}));
         assert_eq!(p.patch["keywords"]["VIP"], true);
         assert!(!p.patch.contains_key("name"));
         assert!(!p.patch.contains_key("phones"));

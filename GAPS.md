@@ -379,6 +379,9 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
   opens on release even if the press started elsewhere; absolute local image paths are read from
   disk; the page is parsed and first laid out on the UI thread (one very large block can stall
   briefly); the scroll position jumps when the width changes; syntect grows the binary.
+- **Image Details in Files (PR68-R5-5).** At 520 × 480, a very long wrapped filename can push
+  the end of the path below the visible pane. Details needs its own scroll area when its content
+  overflows, independent of image zoom and gallery navigation.
 - **Spam header provenance (#35):** an SMTP hostname under a different registered domain from the
   JMAP URL needs a way to identify it as the account's server. Supplemental SMTP checks without
   the expected trusted trace and end marker need independent server provenance.

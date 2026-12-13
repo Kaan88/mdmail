@@ -309,7 +309,12 @@ fn feature_types(f: &Value) -> Vec<String> {
 }
 
 fn context_type(c: &Value) -> &'static str {
-    if c["work"] == true { "WORK" } else if c["private"] == true { "HOME" } else { "" }
+    match (c["work"] == true, c["private"] == true) {
+        (true, true) => "WORK,HOME",
+        (true, false) => "WORK",
+        (false, true) => "HOME",
+        (false, false) => "",
+    }
 }
 
 /// A vCard DATE / DATE-AND-OR-TIME as a JSContact PartialDate (time dropped).
@@ -786,8 +791,14 @@ fn one(c: &Value) -> String {
         if let Some(sv) = s["service"].as_str() { p.push(format!("X-SERVICE-TYPE={sv}")); }
         let t = context_type(&s["contexts"]); if !t.is_empty() { p.push(format!("TYPE={t}")); }
         if let Some(n) = s["pref"].as_i64() { p.push(format!("PREF={n}")); }
+        if let Some(label) = s["label"].as_str().filter(|label| !label.is_empty()) {
+            p.push(format!("X-ABLABEL=\"{}\"", encode_param(label)));
+        }
+        if let Some(user) = s["user"].as_str().filter(|user| !user.is_empty()) {
+            p.push(format!("X-USER=\"{}\"", encode_param(user)));
+        }
         let uri = s["uri"].as_str().or(s["user"].as_str()).unwrap_or("");
-        if s["service"].is_string() || s["user"].is_string() { l.push(format!("IMPP{}:{uri}", params_str(&p))); } else { l.push(format!("URL{}:{uri}", params_str(&p))); }
+        l.push(format!("IMPP{}:{uri}", params_str(&p)));
     }
     for k in vals(c, "links") {
         let mut p = vec![];
@@ -875,6 +886,20 @@ pub fn detect_duplicates(existing: &[Value], incoming: &[Value]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pr68_r5_4_bare_impp_and_regular_url_round_trip_in_their_fields() {
+        let parsed = super::parse(concat!(
+            "BEGIN:VCARD\nVERSION:4.0\nFN:Mira Hazel\n",
+            "IMPP:xmpp:mira@chat.example\nURL:https://mira.example/\nEND:VCARD\n",
+        ));
+        let exported = super::generate(&parsed);
+        assert!(exported.contains("IMPP:xmpp:mira@chat.example"), "{exported}");
+        assert!(exported.contains("URL:https://mira.example/"));
+        let reimported = super::parse(&exported);
+        assert_eq!(reimported[0]["onlineServices"], parsed[0]["onlineServices"]);
+        assert_eq!(reimported[0]["links"], parsed[0]["links"]);
+    }
+
     #[test]
     fn export_related_keeps_every_enabled_type() {
         let out = super::generate(&[serde_json::json!({
