@@ -70,6 +70,13 @@ struct WrappedSetting {
     above_control: bool,
 }
 
+fn quantity_setting(key: &str) -> bool {
+    settings::is_retention_key(key) || key.starts_with("calendar.alert:") || matches!(key,
+        "timeFormat" | "fontSize" | "readingWidth" | "mailTextScale" | "mailMinFontSize" | "toastDuration"
+        | "mvUnreadSectionSize" | "emailsPerPage" | "markAsReadDelay" | "sendDelaySeconds"
+        | "defaultEventLength" | "calendarDayStartHour" | "calendarDayEndHour" | "calendarHoverPreview")
+}
+
 /// The inline form's style, as the settings mockups draw it (kit `.set-row`, `.seg.neutral`,
 /// `.dropdown`). The sizes are fixed; the colours follow the palette, so they are given when it
 /// is known (`draw_page`, every frame; a change of colour lays nothing out again).
@@ -1427,7 +1434,8 @@ impl Page {
             }
         }
         let stable_fields = matches!(tab.as_str(), settings::page::SECURITY | settings::page::FOLDERS | settings::page::CALENDAR
-            | settings::page::AI | settings::page::NOTIFICATIONS | settings::page::PRIVACY)
+            | settings::page::AI | settings::page::NOTIFICATIONS | settings::page::PRIVACY | settings::page::GENERAL
+            | settings::page::ACCESSIBILITY | settings::page::MESSAGE_LIST | settings::page::READING | settings::page::COMPOSING)
             || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
         if !same_page { self.editor_ids.clear(); }
         if stable_fields {
@@ -1442,8 +1450,7 @@ impl Page {
             // identity tied to its key for the life of the editor.
             let mut next = self.editor_ids.values().max().map_or(EDITOR_ID, |id| id + 1);
             for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section" &&
-                (tab != settings::page::SECURITY || r.key.starts_with("server.")) &&
-                (tab != settings::page::CALENDAR || calendar::stable_row(r))) {
+                (tab != settings::page::SECURITY || r.key.starts_with("server."))) {
                 self.editor_ids.entry(row.key.clone()).or_insert_with(|| {
                     let id = next;
                     next += 1;
@@ -1885,6 +1892,14 @@ impl Page {
         }
         for layout in self.wrapped.iter().filter(|layout| layout.above_control && layout.dropdown) {
             if let Some(i) = self.row_by_key(settings::page::AI, &layout.key) { self.form.show_as_dropdown(self.control_id(i)); }
+        }
+        for layout in self.wrapped.iter().filter(|layout| quantity_setting(&layout.key)) {
+            let id = self.row_by_key(self.tab_id(), &layout.key).filter(|&i| self.rows[i].kind == "select")
+                .and_then(|i| form_row(self.control_id(i), &self.rows[i])).and_then(|row| row.id());
+            if let Some(id) = id {
+                if layout.dropdown { self.form.show_as_dropdown(id); }
+                else { self.form.show_as_segments(id); }
+            }
         }
         // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
         if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && r.key == "density") { self.form.show_as_segments(id as u32); }
@@ -3416,11 +3431,12 @@ impl Page {
         // the content column gets narrower. Preserve Security's existing wider clearance.
         let lane = SCROLLBAR_LANE + if security { 6.0 } else { 0.0 };
         let form_width = (body.w - lane).clamp(1.0, self.column_limit());
-        self.wrap_form_help(p, form_width);
-        self.fit_ai_tabs(p, form_width);
         // The toolkit's fixed text control starts 230 px from the right inset. Use the
         // width-aware inline controls once that would put the text origin outside the column.
-        let fit_text_fields = form_width < 234.0;
+        let fit_text_fields = form_width < 234.0 || (form_width < 244.0 && self.tab_id() == settings::page::MESSAGE_LIST);
+        let quantity_dropdown = self.quantity_dropdown_width(p, form_width);
+        self.wrap_form_help(p, form_width, fit_text_fields, quantity_dropdown);
+        self.fit_ai_tabs(p, form_width);
         let field_width_changed = fit_text_fields != self.fit_text_fields;
         let restore = field_width_changed.then(|| (self.form.focus_id(), self.form.scroll()));
         if form_width != self.form_width || field_width_changed {
@@ -3466,6 +3482,7 @@ impl Page {
         if self.wrapped.iter().any(|layout| layout.dropdown) {
             style.dropdown_width = Some((form_width - 32.0).clamp(40.0, 200.0));
         }
+        if quantity_dropdown.is_some() { style.dropdown_width = quantity_dropdown; }
         if self.tab_id() == crate::settings::page::AI {
             style.card_fill = Some(pal.popup);
             if self.ai_tabs_dropdown { style.dropdown_width = Some((form_width - 70.0).clamp(40.0, 200.0)); }
@@ -3534,10 +3551,18 @@ impl Page {
             && !self.account_heading.focused && self.ai_form_has_focus() {
             if self.vacation_uses_inline_editor() {
                 self.vacation_reveal_caret(p, body, m.text);
-            } else if let Some(i) = self.form.focused_text_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.form_index(i)) {
+            } else if let Some(row) = self.form.focused_text_id().and_then(|id| self.form_row_index(id)) {
                 self.form.layout(p, body);
-                let dy = reveal_delta(self.form.control_rect(i), body);
-                if dy != 0.0 { self.form.wheel(body.cx(), body.cy(), dy); }
+                if let Some(i) = self.form_index(row) {
+                    let mut field = self.form.control_rect(i);
+                    if let Some(caption) = self.wrapped_for(&self.rows[row].key).filter(|layout| layout.label_rows > 0)
+                        .and_then(|layout| row.checked_sub(layout.label_rows)).and_then(|i| self.row_rect_of(i)) {
+                        let height = field.bottom() - caption.y;
+                        if height <= body.h { field = Rect::new(field.x, caption.y, field.w, height); }
+                    }
+                    let dy = reveal_delta(field, body);
+                    if dy != 0.0 { self.form.wheel(body.cx(), body.cy(), dy); }
+                }
             }
         }
         let want = lines_caret && self.focused_text_row().is_some();
@@ -3587,9 +3612,41 @@ impl Page {
         }
     }
 
-    fn wrap_form_help(&mut self, p: &mut Painter, width: f32) {
+    fn quantity_dropdown_width(&self, p: &mut Painter, width: f32) -> Option<f32> {
+        let widest = self.rows.iter().filter(|r| r.kind == "select" && quantity_setting(&r.key))
+            .flat_map(|r| &r.options).map(|s| p.measure(Face::Ui, 13.0, s) + 36.0).reduce(f32::max)?;
+        let standard = if self.tab_id() == settings::page::CALENDAR { (width - 85.0).clamp(40.0, 200.0) } else { 200.0 };
+        Some(standard.max(widest).min((width - 22.0).max(40.0)))
+    }
+
+    fn wrap_form_help(&mut self, p: &mut Painter, width: f32, fit_text_fields: bool, quantity_dropdown: Option<f32>) {
         let layout: Vec<_> = self.rows.iter().filter_map(|row| {
             let key = row.key.as_str();
+            let height = |p: &mut Painter, text: &str, size| {
+                p.paragraph_height_wrapped(Face::Ui, size, (width - 20.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
+            };
+            let filter_size = self.filter_size_input(key);
+            if quantity_setting(key) || filter_size {
+                let select = row.kind == "select";
+                let segments = row.options.iter().map(|option| (p.measure(Face::Ui, 13.0, option) + 26.0).ceil().max(54.0)).sum::<f32>();
+                let dropdown = select && (row.options.len() > 4 || segments > 330.0 || segments + 32.0 > width);
+                let control = if dropdown { quantity_dropdown.unwrap_or(200.0) } else if select { segments + 4.0 }
+                    else if fit_text_fields { (width * 0.46).clamp(64.0, 230.0) } else { 230.0 };
+                let side = (width - control - 40.0).max(0.0);
+                let label_fits = p.measure(Face::Ui, 13.5, &row.label) <= side;
+                if label_fits && (!filter_size || p.measure(Face::Ui, 11.5, &row.desc) <= side) {
+                    return select.then(|| WrappedSetting { key: row.key.clone(), label_rows: 0, help_rows: 0, dropdown, above_control: false });
+                }
+                let help = self.wrapped_help(row);
+                let headers = |h: f32| ((h + 4.0) / 38.0).ceil() as usize;
+                return Some(WrappedSetting {
+                    key: row.key.clone(),
+                    label_rows: headers(height(p, &row.label, 13.0)),
+                    help_rows: if help.is_empty() { 0 } else { headers(height(p, &help, 12.0)) },
+                    dropdown,
+                    above_control: false,
+                });
+            }
             let above_control = match self.tab_id() {
                 settings::page::PRIVACY if key == "readReceiptResponse" => false,
                 settings::page::NOTIFICATIONS if key == crate::notify::PREVIEW_KEY => false,
@@ -3628,9 +3685,6 @@ impl Page {
             let stack_label = p.measure(Face::Ui, 13.0, &row.label) > side;
             let help = self.wrapped_help(row);
             let wrap_help = stack_label || p.measure(Face::Ui, 12.0, &help) > side;
-            let height = |p: &mut Painter, text: &str, size| {
-                p.paragraph_height_wrapped(Face::Ui, size, (width - 20.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
-            };
             let blocks = |height: f32| ((height + 4.0) / 25.0).ceil() as usize;
             if above_control {
                 return wrap_help.then(|| WrappedSetting {
@@ -5004,7 +5058,7 @@ mod tests {
         let child = page.row_by_key("calendar", "calendarDayEndHour").unwrap();
         let parent = page.row_by_key("calendar", "calendarLimitHours").unwrap();
         assert!(parent < child);
-        let child_id = form_row(child as u32, &page.rows[child]).unwrap().id().unwrap();
+        let child_id = form_row(page.control_id(child), &page.rows[child]).unwrap().id().unwrap();
         assert!(page.form.disabled_reason(child_id).unwrap().contains("Limit visible hours"));
         assert!(!page.form.focus_row(child_id));
         for key in ["calendarDayStartHour", "workday:1"] {
@@ -5204,7 +5258,7 @@ mod tests {
         assert!(matches!(p.apply(i as u32, FormValue::Text("7".into())), Act::Applied(_)));
         p.apply(i as u32, FormValue::Text("5000".into()));
         assert_eq!(p.rows[i].text, "5000");
-        assert!(p.form.focus_row(i as u32));
+        assert!(p.form.focus_row(p.control_id(i)));
         p.key(&KeyName::Escape, Mods::default(), None);
         assert_eq!(p.field_error("retentionJunkDays"), None);
         assert_eq!(p.rows[i].text, "7");
@@ -5218,7 +5272,7 @@ mod tests {
         assert_eq!(p.apply(i as u32, FormValue::Text("ab".into())), Act::Redraw);
         assert_eq!(p.field_error("subAddressDelimiter"), Some("Enter one delimiter character, such as + or -."));
         assert_eq!(p.rows[i].text, "ab");
-        assert!(p.form.rows().iter().any(|r| r.id() == Some(i as u32)));
+        assert!(p.form.rows().iter().any(|r| r.id() == Some(p.control_id(i))));
         p.discard_unsaved();
         assert_eq!(p.field_error("subAddressDelimiter"), None);
         assert!(matches!(p.apply(i as u32, FormValue::Text("-".into())), Act::Applied(_)));
@@ -5555,6 +5609,100 @@ mod tests {
     }
 
     #[test]
+    fn r7_1_retention_fields_keep_the_folder_label_and_days_with_the_input() {
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        let tab = settings::page::MESSAGE_LIST;
+        assert!(page.open_id(tab));
+        let mut bmp = mdshared_text::Bitmap::new(1280, 800);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut failures = Vec::new();
+        for (w, h, size) in [(820., 620., "xx-large"), (520., 610., "xx-large"), (520., 610., "huge")] {
+            let mut metrics = Metrics::DEFAULT;
+            metrics.apply_readability(&Settings::with_prefs(json!({"fontSize":size}).as_object().unwrap().clone()));
+            page.single = w == 520.;
+            page.draw(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(104., 40., w - 104., h - 40.), &metrics, false, &mut Animator::new());
+            for (key, caption) in [("retentionTrashDays", "Trash retention (days)"), ("retentionJunkDays", "Spam retention (days)")] {
+                let row = page.row_by_key(tab, key).unwrap();
+                let form_row = page.form_index(row).unwrap();
+                let control = page.form.control_rect(form_row);
+                let column = page.form.column_rect();
+                let side = control.x - column.x - 26.0;
+                let Row::Text { label, .. } = &page.form.rows()[form_row] else { panic!("{key} is not editable") };
+                let fits_inline = label == caption && p.measure(Face::Ui, 13.5, caption) <= side;
+                let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == caption)
+                    .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
+                if !(fits_inline || stacked) || control.x < column.x || control.right() > column.right() {
+                    failures.push(format!("{key} at {w}×{h} / {size}: {side} logical pixels for {caption:?}, field={control:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn r7_1_number_and_unit_choices_fit_at_large_text_sizes() {
+        use settings::page::*;
+        let _scope = settings::CacheScope::new();
+        let mut bmp = mdshared_text::Bitmap::new(820, 620);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut failures = Vec::new();
+        for (tab, keys) in [
+            (GENERAL, &["timeFormat"][..]),
+            (ACCESSIBILITY, &["fontSize", "readingWidth", "mailTextScale", "mailMinFontSize", "toastDuration"][..]),
+            (MESSAGE_LIST, &["mvUnreadSectionSize", "emailsPerPage"][..]),
+            (READING, &["markAsReadDelay"][..]),
+            (COMPOSING, &["sendDelaySeconds"][..]),
+            (CALENDAR, &["defaultEventLength", "calendarDayStartHour", "calendarDayEndHour", "calendarHoverPreview",
+                "calendar.alert:0:timed", "calendar.alert:1:all-day"][..]),
+        ] {
+            let mut page = Page::new(false, settings::Account::default());
+            assert!(page.open_id(tab));
+            if tab == CALENDAR {
+                let mut rows = page.rows.clone();
+                for (group, key) in ["calendar.alert:0:timed", "calendar.alert:1:all-day"].into_iter().enumerate() {
+                    let mut row = row_of("select", key.into(), "Reminder", "", "");
+                    row.options = calendar::presets(group).iter().map(|(label, _)| (*label).into()).collect();
+                    row.options.push("Remove reminder".into());
+                    rows.push(row);
+                }
+                page.set_form_rows(rows);
+            }
+            for size in ["xx-large", "huge"] {
+                let mut metrics = Metrics::DEFAULT;
+                metrics.apply_readability(&Settings::with_prefs(json!({"fontSize":size}).as_object().unwrap().clone()));
+                for w in [520., 820.] {
+                    page.single = w == 520.;
+                    page.draw(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(104., 40., w - 104., 570.), &metrics, false, &mut Animator::new());
+                    for key in keys {
+                        let row = page.row_by_key(tab, key).unwrap_or_else(|| panic!("{tab}/{key}"));
+                        let i = page.form_index(row).unwrap();
+                        let control = page.form.control_rect(i);
+                        let column = page.form.column_rect();
+                        let label = &page.rows[row].label;
+                        let side = control.x - column.x - 26.0;
+                        let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == *label)
+                            .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
+                        if (!stacked && p.measure(Face::Ui, 13.5, label) > side) || control.x < column.x || control.right() > column.right() {
+                            failures.push(format!("{key} at {w}px / {size}: clipped label or control ({control:?})"));
+                        }
+                        if !page.form.is_segmented(i) {
+                            for option in page.rows[row].options.iter().filter(|s| s.bytes().any(|b| b.is_ascii_digit())) {
+                                if p.measure(Face::Ui, 13.0, option) > control.w - 36.0 {
+                                    failures.push(format!("{key} at {w}px / {size}: {option:?} clips at {} px", control.w));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn r6_1_settings_multiline_editors_keep_pointer_actions_at_minimum_height() {
         let _scope = settings::CacheScope::new();
         Settings::put(crate::trustbook::SETTING_KEY, Some(json!(false)));
@@ -5646,7 +5794,7 @@ mod tests {
             page.key(&KeyName::Left, shift, None);
             for (w, h, metrics) in [(520., 800., &Metrics::DEFAULT), (520., 610., &Metrics::DEFAULT), (520., 610., &larger), (520., 480., &largest)] {
                 draw(&mut page, w, h, metrics);
-                let r = page.form.control_rect(page.form_index(i).unwrap());
+                let r = page.form.control_rect(page.form_index(page.row_by_key(tab, key).unwrap()).unwrap());
                 let body = page.form.body_rect();
                 if r.y < body.y || r.bottom() > body.bottom() || !body.contains(r.x + 10.0, r.cy()) {
                     failures.push(format!("{key} at {w}×{h} / {}: field={r:?}, body={body:?}", metrics.text_scale));

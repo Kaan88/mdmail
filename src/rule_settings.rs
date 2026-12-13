@@ -481,14 +481,16 @@ pub fn rows(k: &Cache, out: &mut Vec<SettingRow>) {
         if c.field == "header" {
             out.push(text(&format!("condition.header:{i}"), "Header name", "For example, List-Id.", &c.header));
         }
-        let hint = match fx::value_kind(c) {
-            "size" => "For example, 500K or 10M.",
+        let kind = fx::value_kind(c);
+        let hint = match kind {
+            "size" => "Enter bytes, or use a suffix such as 500K or 10M.",
             "types" => "Enter one or more file types, separated by commas.",
             "text" if c.cmp == "regex" => "Enter one regular expression.",
             "text" => "Separate multiple values with commas.",
             _ => "",
         };
-        if !hint.is_empty() { out.push(text(&format!("condition.value:{i}"), "Value", hint, &c.value)); }
+        let label = if kind == "size" { "Size (bytes)" } else { "Value" };
+        if !hint.is_empty() { out.push(text(&format!("condition.value:{i}"), label, hint, &c.value)); }
         if e.conditions.len() > 1 { out.push(button(&format!("condition.remove:{i}"), "", "", "Remove condition")); }
     }
     out.push(button("condition.add", "", "", "Add condition"));

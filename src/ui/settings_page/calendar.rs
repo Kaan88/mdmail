@@ -29,12 +29,12 @@ const TIMED: [(&str, &str); 7] = [
 ];
 const ALL_DAY: [(&str, &str); 4] = [
     ("At 9:00 on the day", "PT9H"),
-    ("At 9:00 the day before", "-PT15H"),
+    ("9:00 previous day", "-PT15H"),
     ("2 days before", "-P2D"),
     ("1 week before", "-P1W"),
 ];
 
-fn presets(group: usize) -> &'static [(&'static str, &'static str)] {
+pub(super) fn presets(group: usize) -> &'static [(&'static str, &'static str)] {
     if group == 0 {
         &TIMED
     } else {
@@ -324,14 +324,6 @@ pub(super) fn advanced(row: &SettingRow) -> bool {
 
 pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
     rows.retain(|row| !advanced(row));
-}
-
-pub(super) fn stable_row(row: &SettingRow) -> bool {
-    matches!(row.kind.as_str(), "calendar-card" | "calendar-heading")
-        || matches!(row.key.as_str(), NAME | SAVE | COLOR | HEX | VISIBLE)
-        || row.key.starts_with("server.cal.rename:")
-        || row.key.starts_with("calendar.alert:")
-        || row.key.starts_with("calendar.add-alert:")
 }
 
 /// Build the searchable rows before disclosure or the Advanced switch removes anything.

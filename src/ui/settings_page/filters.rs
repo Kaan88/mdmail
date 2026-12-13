@@ -274,6 +274,13 @@ impl FilterList {
 }
 
 impl Page {
+    pub(super) fn filter_size_input(&self, key: &str) -> bool {
+        let Some(index) = key.strip_prefix("server.rule.condition.value:") else { return false };
+        let field = format!("server.rule.condition.field:{index}");
+        self.rows.iter().find(|row| row.key == field).and_then(|row| crate::filters_x::FIELDS.get(row.index as usize))
+            .is_some_and(|(field, _)| *field == "size")
+    }
+
     pub(super) fn filter_editor_open(&self) -> bool {
         self.rows.iter().any(|r| r.key == "server.rule.heading")
     }
@@ -792,6 +799,38 @@ mod tests {
             // The pinned painter starts text and the caret 10 px inside the text field.
             assert!(body.contains(field.x + 10.0, field.cy()), "{key}: {field:?} in {body:?}");
             assert!(field.x >= body.x && field.right() <= body.right() - super::super::SCROLLBAR_LANE);
+        }
+    }
+
+    #[test]
+    fn r7_1_filter_size_has_a_readable_unit_at_large_text_sizes() {
+        use crate::settings::{self, Settings};
+        use crate::ui::metrics::Metrics;
+
+        let shared = new_editor();
+        let size = crate::filters_x::FIELDS.iter().position(|(key, _)| *key == "size").unwrap();
+        server_settings::edit("server.rule.condition.field:0", &json!(size), &shared);
+        let mut page = page_with_cache(&shared);
+        let mut bitmap = mdshared_text::Bitmap::new(820, 620);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        for size in ["xx-large", "huge"] {
+            let mut metrics = Metrics::DEFAULT;
+            metrics.apply_readability(&Settings::with_prefs(json!({"fontSize":size}).as_object().unwrap().clone()));
+            for w in [520., 820.] {
+                page.single = w == 520.;
+                page.draw(&mut painter, &mdshared_ui::theme::LIGHT, Rect::new(104., 40., w - 104., 570.),
+                    &metrics, true, &mut Animator::new());
+                let row = page.row_by_key(settings::page::FILTERS, "server.rule.condition.value:0").unwrap();
+                let control = page.form.control_rect(page.form_index(row).unwrap());
+                let caption = "Size (bytes)";
+                assert_eq!(page.rows[row].label, caption);
+                let column = page.form.column_rect();
+                let label_fits = painter.measure(Face::Ui, 13.5, caption) <= control.x - column.x - 26.0;
+                let stacked = page.rows[..row].iter().rposition(|r| r.kind == "wrapped-label" && r.label == caption)
+                    .is_some_and(|i| i + page.rows[i].index as usize == row && page.row_rect_of(i).unwrap().bottom() <= control.y);
+                assert!(label_fits || stacked, "{w}px / {size}: the size label overlaps its input");
+            }
         }
     }
 
