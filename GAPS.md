@@ -252,6 +252,35 @@ planned, or delete it:
   permission checks use each result's own mailbox, including in mixed selections. Archive
   offers Restore or Move to Inbox when the selection shares the corresponding folder role.
 
+## Later (settings redesign round 2 reviews, 2026-12-13)
+
+Low and pre-existing findings from the ChatGPT Pro reviews of #58–#63, checked against the code.
+None blocked a merge.
+
+- **Settings polish (#58):**
+  - On the AI Assistant page, which storage place counts as the page's usual one, and so which rows
+    get a note, can change (review: "AI search changing the majority"; `Scopes::common`,
+    `src/ui/settings_page/catalog.rs:418-427`).
+  - No page-wide note says where a page's settings are stored; the owner chose notes only on rows
+    stored somewhere other than the rest of their page.
+  - The keyboard can't scroll past read-only rows at the end of a page.
+  - Readiness of AI connections when synced keys are locked on this device uses a fallback (review:
+    "locked-key readiness fallback"; `src/ui/settings_page.rs:1321-1325`).
+  - In a narrow window, the Filters editor's labels are squeezed behind the fixed-width toolkit
+    fields ("Fiel", "Con", "Acti").
+- **Filters drag (#59):**
+  - A drag can reorder against a rule list the cache refreshed during the drag.
+  - The first animated frame doesn't mark its whole damage area.
+  - An imported multi-value numeric Size condition loses its threshold in the If/Then summary
+    (`src/ui/settings_page/filters_x.rs:68-75, 267-279`).
+- **Folders & tags (#60):** no test for a folder role changing while its confirmation is open, and no
+  visual regression tests.
+- **Calendar (#63, pre-existing):** deleting a calendar another client has just made the default
+  uses the cached `delete_prompt` check (`src/server_settings.rs:1718-1737`), with no fresh read
+  before the destroy.
+- **Tests:** `avatars::tests::gravatar_on_asks_for_the_photo_once_and_falls_back_to_initials` fails
+  when the suite runs one test at a time and passes in a normal run; the cause isn't traced yet.
+
 ## Later (0.14.0 release review, 2026-12-13)
 
 Whole-release reviews by z.ai and GPT Sol of `v0.13.0...main`, checked against the code. The owner
