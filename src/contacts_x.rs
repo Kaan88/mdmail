@@ -1057,10 +1057,16 @@ pub fn merge_plan(cards: &[Value], groups: &[Value], name_from: Option<&str>) ->
     if cards.len() < 2 { return Ok(None); }
     let keep = merge_survivor(cards, groups)?;
     let Some(mut plan) = crate::contact_merge::plan_keeping(cards, cards[keep]["id"].as_str()) else { return Ok(None) };
+    if let Some(field) = plan.conflict {
+        return Err(format!("These contacts have conflicting {field} values that cannot share one card. The original cards were kept."));
+    }
     if let Some(id) = name_from {
         let card = cards.iter().find(|card| card["id"] == id && crate::contact_merge::has_name(card))
             .ok_or(CONTACT_CHANGED)?;
-        if card["name"] != plan.keep["name"] { plan.patch.insert("name".into(), card["name"].clone()); }
+        let selected = crate::contact_merge::selected_name(card, cards)
+            .ok_or("These contacts have conflicting name details. The original cards were kept.")?;
+        if selected == plan.keep["name"] { plan.patch.remove("name"); }
+        else { plan.patch.insert("name".into(), selected); }
     } else if crate::contact_merge::conflicting_names(cards) {
         return Err("Choose which name to keep before merging.".into());
     }

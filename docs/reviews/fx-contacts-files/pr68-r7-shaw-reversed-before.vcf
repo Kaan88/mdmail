@@ -1,0 +1,19 @@
+BEGIN:VCARD
+VERSION:4.0
+PRODID:-//mdmail//mdmail Mail//EN
+UID:urn:uuid:d7a12000-5100-4000-8000-000000000431
+N:Shaw;Robin;;;
+FN:Robin Shaw
+EMAIL:robin@example.org
+ORG:Juniper;Design
+ORG:Juniper\, Design
+ADR;TYPE=WORK,HOME:;;100 Main Street West;Vancouver;BC;;Canada
+ADR;X-ABLABEL="Reception / Loading dock":;;800 Industrial Road;Delta;BC;;Ca
+ nada
+BDAY:19880508
+IMPP;X-ABLABEL="XMPP":xmpp:ren@chat.example
+IMPP;X-SERVICE-TYPE=XMPP:xmpp:ren@chat.example
+RELATED;VALUE=text;TYPE=friend:Renée Forest
+RELATED;VALUE=text;TYPE=friend:Renée Forest
+GEO:geo:49.2860,-123.1100
+END:VCARD
