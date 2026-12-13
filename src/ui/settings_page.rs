@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 
 mod account;
 mod ai_split;
+pub(in crate::ui) mod calendar;
 mod catalog;
 pub(crate) mod contacts;
 mod filters;
@@ -93,7 +94,7 @@ fn action_help(r: &SettingRow) -> String {
             lines_preview(&r.text, &r.desc),
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
         "button" | "meter" | "identity" | "account-card" | "memory-note" | "contacts-item"
-        | "folder-card" | "tag-card" => r.desc.clone(),
+        | "folder-card" | "tag-card" | "calendar-days" | "calendar-heading" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -150,6 +151,8 @@ pub enum Act {
     IdentAction { key: String, asks: bool },
     /// A filter's inline delete question was accepted for this script state.
     FilterDelete { key: String, epoch: u64, state: String },
+    CalendarDelete { key: String, epoch: u64 },
+    CalendarSave(String, Value),
     /// A change on a server-backed page (`server_settings::edit`): the window writes it.
     Server(String, Value),
 }
@@ -354,7 +357,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
         "identity" | "account-card" | "contacts-item" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
-        "button" | "folder-card" | "tag-card" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
+        "button" | "folder-card" | "tag-card" | "calendar-heading" | "calendar-card" | "calendar-days" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
         // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
         // server", `Form::show_as_note`). Their ids are their own (`VALUE_ID`, `NOTE_ID`): the
@@ -558,6 +561,7 @@ pub struct Page {
     reveal_match: bool,
     security_focus: Option<&'static str>,
     show_advanced: bool,
+    calendar: calendar::View,
     advanced_rect: Rect,
     form_width: f32,
     account_heading: AccountHeading,
@@ -664,7 +668,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, calendar: Default::default(), advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), vacation_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -950,6 +954,7 @@ impl Page {
                 settings::page::CONTACTS => contacts::hide_advanced(&mut rows),
                 settings::page::FOLDERS => folders::hide_advanced(&mut rows),
                 settings::page::VACATION => vacation::hide_advanced(&mut rows),
+                settings::page::CALENDAR => calendar::hide_advanced(&mut rows),
                 _ => {}
             }
         }
@@ -959,6 +964,7 @@ impl Page {
             let scope = scopes.row(row)?;
             (Some(scope) != common).then(|| (row.key.clone(), scope))
         }).collect();
+        if id == settings::page::CALENDAR { self.calendar_rows(&mut rows); }
         self.title = if self.accounts_only { "Manage accounts".into() } else { s.title(&id) };
         self.set_form_rows(rows);
         if editor_changed {
@@ -1156,6 +1162,7 @@ impl Page {
             settings::page::CONTACTS => contacts::COLUMN,
             settings::page::FOLDERS => folders::COLUMN,
             settings::page::VACATION => vacation::COLUMN,
+            settings::page::CALENDAR => calendar::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -1169,7 +1176,7 @@ impl Page {
 
     fn set_form_rows(&mut self, mut rows: Vec<SettingRow>) {
         let tab = self.tab_id().to_string();
-        let stable_fields = matches!(tab.as_str(), settings::page::SECURITY | settings::page::FOLDERS)
+        let stable_fields = matches!(tab.as_str(), settings::page::SECURITY | settings::page::FOLDERS | settings::page::CALENDAR)
             || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
         if stable_fields {
             // A preview can arrive while another field still has local typing. When the
@@ -1183,7 +1190,8 @@ impl Page {
             // focused field. Keep its id tied to its key for the life of the editor.
             let mut next = self.editor_ids.values().max().map_or(EDITOR_ID, |id| id + 1);
             for row in rows.iter().filter(|r| !r.key.is_empty() && r.kind != "section" &&
-                (tab != settings::page::SECURITY || r.key.starts_with("server."))) {
+                (tab != settings::page::SECURITY || r.key.starts_with("server.")) &&
+                (tab != settings::page::CALENDAR || calendar::stable_row(r))) {
                 self.editor_ids.entry(row.key.clone()).or_insert_with(|| {
                     let id = next;
                     next += 1;
@@ -1197,9 +1205,9 @@ impl Page {
             if let Some(x) = self.refused.iter().find(|x| x.tab == tab && x.key == r.key) { r.text = x.text.clone(); }
         }
         let same_page = self.form_tab == Some(self.tab);
-        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::VACATION) {
+        let focused_key = if same_page && matches!(tab.as_str(), settings::page::FILTERS | settings::page::ACCOUNT | settings::page::CALENDAR | settings::page::VACATION) {
             self.form.focus_id().and_then(|id| self.form_row_index(id)).and_then(|i| self.rows.get(i))
-                .filter(|row| !row.key.is_empty() && (row.kind == "rule" || matches!(tab.as_str(), settings::page::ACCOUNT | settings::page::VACATION))).map(|row| row.key.clone())
+                .filter(|row| !row.key.is_empty() && (row.kind == "rule" || tab != settings::page::FILTERS)).map(|row| row.key.clone())
         } else { None };
         // The toolkit remembers text history by row id. Our ids are positions in this page,
         // so a server refresh can also move a different setting into an existing id.
@@ -1212,6 +1220,7 @@ impl Page {
             let keep_landing = same_page && tab == settings::page::FILTERS && self.query.is_empty()
                 && rows.iter().any(|r| r.kind == "rule");
             self.filters.invalidate(keep_landing);
+            self.calendar.invalidate();
         }
         let mut controls: Vec<_> = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
             .filter_map(|(i, r)| {
@@ -1371,6 +1380,7 @@ impl Page {
             });
         }
         if id == settings::page::FOLDERS { self.add_folder_search_rows(&mut rows); }
+        if id == settings::page::CALENDAR { calendar::catalog_rows(&mut rows, s); }
         without_store_rows(rows, self.store)
     }
 
@@ -1560,6 +1570,8 @@ impl Page {
                     contacts::decorate_action(&mut self.form, control_id, &row.key, self.contacts_view.saving());
                 } else if self.tab_id() == settings::page::FOLDERS {
                     if let Some(controls) = self.folder_controls(row) { c = controls; }
+                } else if self.tab_id() == settings::page::CALENDAR {
+                    if let Some(controls) = self.calendar_controls(row) { c = controls; }
                 }
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
@@ -1579,6 +1591,7 @@ impl Page {
                 self.form.describe_action(control.as_ref().and_then(Row::id).unwrap(), help);
             }
         }
+        if self.tab_id() == settings::page::CALENDAR { self.calendar_decorate(); }
         // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
         if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && (r.key == "density" || r.key == ai::TAB)) { self.form.show_as_segments(id as u32); }
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
@@ -1801,6 +1814,7 @@ impl Page {
             if self.tab_id() == settings::page::CONTACTS && self.edit_contacts_text(&r, text) { return Act::Redraw; }
         }
         if let Some(action) = self.folder_value(&r.key, &v) { return action; }
+        if let Some(action) = self.calendar_apply(&r.key, &v) { return action; }
         if r.key == account::ALL_MAIL_VIEW || r.key.starts_with("all-mail:folder:") {
             return if matches!(v, FormValue::Bool(on) if on != r.on) { Act::Button(r.key) } else { Act::None };
         }
@@ -1990,6 +2004,7 @@ impl Page {
                 let Some(key) = self.form_row_index(id).map(|i| self.rows[i].key.clone()) else { return Act::None };
                 let tab = self.tab_id().to_string();
                 self.flush_deferred();
+                if let Some(action) = self.calendar_action(&key, press.as_ref().map(|press| press.slot)) { return action; }
                 if tab == settings::page::VACATION && self.row_by_key(&tab, &key).is_some() {
                     if let Some(act) = self.vacation_action(&key, press) { return act; }
                 }
@@ -2244,6 +2259,7 @@ impl Page {
         if *key == KeyName::Escape && self.folder_cancel_pointer() { return Act::Redraw; }
         if !repeat && *key == KeyName::Escape && !self.dropdown_open()
             && self.tab_id() == settings::page::FOLDERS && self.close_folders_editor() { return Act::Redraw; }
+        if let Some(action) = self.calendar_key(key, mods, repeat) { return action; }
         // Escape while a button is held only lets go of it
         if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
         if self.lines.is_some() {
@@ -2396,6 +2412,7 @@ impl Page {
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if let Some(action) = self.filter_press(x, y) { return action; }
         if self.folder_press(x, y) { return Act::Redraw; }
+        if let Some(action) = self.calendar_press(x, y) { return action; }
         if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_))) { self.press.arm(hit); }
         else { self.press.cancel(); }
         // a press beside the card closes an open dropdown, never the view: the card is the page
@@ -2416,6 +2433,7 @@ impl Page {
     pub fn release_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> Act {
         if let Some(action) = self.filter_release(x, y) { return action; }
         if let Some(action) = self.folder_release(x, y) { return action; }
+        if let Some(action) = self.calendar_release(x, y) { return action; }
         if self.press.armed().is_some() {
             let at = self.button_at(x, y);
             return match self.press.release(at) { Some(h) => self.button_act(h), None => Act::Redraw };
@@ -2429,7 +2447,7 @@ impl Page {
     }
 
     pub(super) fn cancel_pointer(&mut self) -> Act {
-        let held = self.press.cancel() | self.filters.cancel() | self.folder_cancel_pointer();
+        let held = self.press.cancel() | self.filters.cancel() | self.folder_cancel_pointer() | self.calendar.cancel();
         let outcome = self.form.cancel();
         let a = self.finish_pointer(outcome);
         if held && a == Act::None { Act::Redraw } else { a }
@@ -2484,7 +2502,7 @@ impl Page {
         let h = self.nav_at(x, y);
         let changed = h != self.hover;
         self.hover = h;
-        let card = self.filter_pointer(x, y);
+        let card = self.filter_pointer(x, y) | self.calendar_pointer(x, y);
         let account = self.header_account_anchor().is_some_and(|r| r.contains(x, y));
         let account_changed = std::mem::replace(&mut self.account_heading.hovered, account) != account;
         let folder = self.folder_pointer(x, y);
@@ -2862,11 +2880,13 @@ impl Page {
         let contacts = self.tab_id() == settings::page::CONTACTS;
         let folders = self.tab_id() == settings::page::FOLDERS;
         let vacation = self.tab_id() == settings::page::VACATION;
+        let calendar = self.tab_id() == settings::page::CALENDAR;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
         let pad = if account { ((page.w - account::COLUMN) / 2.0).max(24.0_f32.min(page.w * 0.07)).round() }
             else if security || contacts || vacation { ((page.w - self.column_limit()) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
             else if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else if folders { ((page.w - folders::COLUMN) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
+            else if calendar { ((page.w - calendar::COLUMN) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else { PAGE_PAD.min(page.w * 0.06).round() };
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
@@ -2983,6 +3003,10 @@ impl Page {
         } else if folders {
             style.card_fill = Some(pal.page);
             style.row_pad_y_help = Some(8.0);
+        } else if calendar {
+            style.card_fill = Some(pal.page);
+            style.row_pad_y = Some(8.0);
+            style.row_pad_y_help = Some(8.0);
         }
         if vacation {
             style.card_fill = Some(pal.page);
@@ -3043,6 +3067,7 @@ impl Page {
         let want = lines_caret && self.focused_text_row().is_some();
         let row = self.focused_text_row().map_or(Rect::default(), |r| super::caret::clip(r, body));
         let caret_on = super::caret::on(want, row);
+        if calendar { self.calendar_focus(p, body); }
         self.form.draw_animated(p, pal, body, caret_on, anim, id);
         if contacts && !self.dropdown_open() { self.draw_contacts_accents(p, pal, body); }
         if vacation && !self.dropdown_open() { self.vacation_draw(p, pal, body, m, lines_caret); }
@@ -3050,6 +3075,7 @@ impl Page {
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
         if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
+        if calendar && !self.dropdown_open() { self.draw_calendar(p, pal, m, anim.animates()); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
             if let Some(r) = self.focused_text_row() { super::caret::on(true, super::caret::clip(r, body)); }

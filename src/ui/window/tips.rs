@@ -206,7 +206,7 @@ impl Shell {
         }
         if let Some(d) = self.dock_tip_at(x, y) { return Some(d); }
         if self.view == RailItem::Settings {
-            if let Some(tip) = self.settings_page.as_ref().and_then(|p| p.folder_tip(x, y).or_else(|| p.filter_tip(x, y))) { return Some(tip); }
+            if let Some(tip) = self.settings_page.as_ref().and_then(|p| p.folder_tip(x, y).or_else(|| p.calendar_tip(x, y)).or_else(|| p.filter_tip(x, y))) { return Some(tip); }
         }
         match self.view {
             RailItem::Calendar => {

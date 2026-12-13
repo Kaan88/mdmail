@@ -272,10 +272,11 @@ impl Shell {
                 k.script_text = crate::sieve::generate(&k.rules, "");
                 k.filters_loaded = true;
                 k.quota = demo::mail_quota_objects(*account);
-                k.calendars = crate::ui::demo_cal::data(*account, crate::ui::demo_cal::mock_today()).map(|d| d.cals.into_iter().map(|mut c| {
+                let calendars: Vec<_> = crate::ui::demo_cal::data(*account, crate::ui::demo_cal::mock_today()).map(|d| d.cals.into_iter().map(|mut c| {
                     if let Some(col) = c["_color"].as_str().map(String::from) { c["color"] = json!(col); }
                     c
                 }).collect()).unwrap_or_default();
+                k.calendars = crate::server_settings::sorted_calendars(&calendars);
                 if let Some((books, cards)) = super::contacts_view::demo_contacts(*account) {
                     k.books = books;
                     k.contact_categories = Some(Ok(crate::contacts::categories::Snapshot::from_cards(cards)));
@@ -692,18 +693,22 @@ impl Shell {
     /// Runs a server write (`server_settings::edit` or `button`) on a worker, then reads the page
     /// again. The demo has no server: it says so.
     fn settings_server_job(&mut self, job: Box<dyn FnOnce(&jmap::Client, &crate::server_settings::Shared) -> Result<(), String> + Send>, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>) {
-        self.settings_server_job_for(job, script, filter_drop, None);
+        self.settings_server_job_for(job, script, filter_drop, None, None);
     }
 
     pub(super) fn settings_folder_job(&mut self, job: crate::security::Job, folder: Arc<()>) {
-        self.settings_server_job_for(job, None, None, Some(folder));
+        self.settings_server_job_for(job, None, None, Some(folder), None);
     }
 
-    fn settings_server_job_for(&mut self, job: crate::security::Job, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>, folder: Option<Arc<()>>) {
+    fn settings_server_job_for(&mut self, job: crate::security::Job, script: Option<(String, Arc<()>)>, filter_drop: Option<Arc<()>>, folder: Option<Arc<()>>, calendar: Option<Arc<()>>) {
         let Session::Live { client, .. } = &self.session else {
             self.status = "Not in the demo: this is saved on the server.".as_warning();
             if let (Some(p), Some((_, save))) = (self.settings_page.as_mut(), script) { p.finish_script_save(&save, None); }
             if let (Some(p), Some(drop)) = (self.settings_page.as_mut(), filter_drop) { p.filter_drop_finished(&drop); }
+            if let (Some(p), Some(save)) = (self.settings_page.as_mut(), calendar) {
+                p.calendar_save_finished(&save, &Err("Sign in to save changes to your calendars.".into()));
+                p.load();
+            }
             return;
         };
         let (c, srv) = (client.clone(), self.srv.clone());
@@ -722,6 +727,9 @@ impl Shell {
                         p.filter_drop_finished(drop);
                         cx.request_redraw_all();
                     }
+                    if let (Some(p), Some(save)) = (sh.settings_page.as_mut(), calendar.as_ref()) {
+                        p.calendar_save_finished(save, &Err("The session changed before the save could be confirmed.".into()));
+                    }
                     if let (Some(p), Some((_, save))) = (sh.settings_page.as_mut(), script) {
                         if p.finish_script_save(&save, None) {
                             sh.status = "The session changed before the save could be confirmed.".as_warning();
@@ -732,6 +740,9 @@ impl Shell {
                 }
                 let ok = r.is_ok();
                 if matches!(tab.as_str(), crate::settings::page::ACCOUNT) && ok { sh.load_sender_identities(); }
+                if let (Some(p), Some(save)) = (sh.settings_page.as_mut(), calendar) {
+                    p.calendar_save_finished(&save, &r);
+                }
                 sh.status = match r {
                     Ok(()) if script.is_some() => Status::success("Script saved and active."),
                     // Restore and Load more are not saves
@@ -782,6 +793,13 @@ impl Shell {
                 if asks { self.status = "Open the menu and choose Delete again to delete this address.".as_info(); }
             }
             Act::FilterDelete { key, epoch, state } => self.settings_delete(cx, &key, epoch, Some(state)),
+            Act::CalendarDelete { key, epoch } => self.settings_delete(cx, &key, epoch, None),
+            Act::CalendarSave(key, data) => {
+                if let Some(token) = self.settings_page.as_ref().and_then(Page::calendar_save_token) {
+                    let job = sp::calendar::write(&key, data);
+                    self.settings_server_job_for(job, None, None, None, Some(token));
+                }
+            }
         }
         self.settings_server_load();
         if local && self.status.is_empty() && self.view == RailItem::Settings && self.settings_page.is_some() && !self.signed_out() {
@@ -1171,6 +1189,17 @@ impl Shell {
                 }
                 self.settings_server_load();
                 self.settings_run_deferred(cx);
+            }
+            "calendar.link.first" | "calendar.link.notifications" | "calendar.link.caldav" => {
+                let target = match key {
+                    "calendar.link.first" => "general/firstDayOfWeek",
+                    "calendar.link.notifications" => "notifications/calendar.link.notifications",
+                    _ => "security/calendar.link.caldav",
+                };
+                if let Some(page) = self.settings_page.as_mut() { page.open_id(target); }
+                self.settings_server_load();
+                self.settings_run_deferred(cx);
+                cx.request_redraw_all();
             }
             "account.sign-out" => {
                 if let Some(login) = self.accounts.get(self.active).map(|a| a.login.clone()) {
@@ -1828,7 +1857,7 @@ impl Shell {
                     let in_lines = page.lines_area(self.m.text, scale).is_some_and(|a| a.rect.contains(x, y));
                     let c = if page.find_rect.contains(x, y) || in_lines { Some(Cursor::Text) }
                         else if page.header_account_anchor().is_some_and(|r| r.contains(x, y)) || page.folder_hit(x, y).is_some() { Some(Cursor::Hand) }
-                        else { page.filter_cursor(x, y).or_else(|| page.form.pointer_cursor_at(x, y)) };
+                        else { page.calendar_cursor(x, y).or_else(|| page.filter_cursor(x, y)).or_else(|| page.form.pointer_cursor_at(x, y)) };
                     cx.set_cursor(c.unwrap_or(Cursor::Default));
                 }
                 if a == Act::None { return ours(x, y); }
