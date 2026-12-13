@@ -181,15 +181,6 @@ pub fn is_blank(fields: &[&str], body: &str, signatures: &[&str], attachments: u
     rest.chars().all(|c| c.is_whitespace() || c == '-')
 }
 
-/// Whether the composer holds anything worth saving as a draft on quit.
-pub fn composer_blank(f: &Fields) -> bool {
-    ST.with(|s| {
-        let s = s.borrow();
-        let sigs: Vec<&str> = s.signatures.iter().map(|(t, _)| t.as_str()).collect();
-        is_blank(&[&f.to, &f.cc, &f.bcc, &f.subject], &rte::to_text(), &sigs, s.attachments.len() + rte::inline_images().len())
-    })
-}
-
 // The next reply quotes only this text (the body menu's "Reply quoting selection").
 thread_local! {
     static QUOTE_NEXT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -1734,14 +1725,6 @@ pub fn save_step(close: bool, key: u64, untouched: bool) -> SaveStep {
     SaveStep::Save
 }
 
-/// Whether the debounced save may run now: no image is still uploading and the composer holds
-/// something (a recipient, a subject, text or an attachment).
-pub fn worth_autosaving(f: &Fields) -> bool {
-    if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) { return false; }
-    !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
-        && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
-}
-
 /// What settling the identity (the list just read) does to the autosave's view of a composer
 /// nothing was typed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1756,14 +1739,6 @@ pub enum Settle {
 
 pub fn settle_after_identities(saved_without_from: bool) -> Settle {
     if saved_without_from { Settle::SaveAgain } else { Settle::Rebase }
-}
-
-/// Whether the composer holds anything worth keeping on this machine (`recovery`): a recipient,
-/// a subject, text or an attachment. Unlike `worth_autosaving` it does not wait for inline images
-/// still uploading: the words are kept meanwhile.
-pub fn worth_keeping(f: &Fields) -> bool {
-    !(crate::recipients::parse_list(&format!("{},{},{}", f.to, f.cc, f.bcc)).is_empty()
-        && f.subject.trim().is_empty() && rte::to_text().trim().is_empty() && ST.with(|s| s.borrow().attachments.is_empty()))
 }
 
 /// A save of this composer stored draft `id` (the next save replaces it). `gen`: the autosave

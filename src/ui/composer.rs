@@ -579,7 +579,7 @@ impl Composer {
             find: None,
             sending: None,
             recovery: String::new(),
-            keep_draft: compose::reopened() || !of.is_empty(),
+            keep_draft: compose::reopened(),
             last_focus: None,
             own_domains: crate::trust::own_domains(&crate::identity_addresses()),
             discard_armed: None,
@@ -615,7 +615,6 @@ impl Composer {
             body_rect: Rect::default(),
         };
         composer.sync_rich_preview();
-        composer.remember_draft_content();
         composer
     }
 
@@ -632,7 +631,7 @@ impl Composer {
 
     /// Sets a field's whole content (recipients become chips).
     pub fn set_text(&mut self, f: Fld, t: &str) {
-        if !t.trim().is_empty() { self.keep_draft = true; }
+        if self.text(f) != t { self.retain_draft(); }
         if f == Fld::Subject { return self.fields[f as usize].0.field_mut().set_text(t); }
         self.recip[f as usize] = crate::chips::commit("", t);
         self.fields[f as usize].0.field_mut().set_text("");
@@ -659,7 +658,7 @@ impl Composer {
     /// What was typed in recipient field `f` changed: a separator or a pasted list makes chips,
     /// anything else asks for suggestions.
     pub fn recip_edited(&mut self, f: Fld, src: Option<&Sources>) {
-        if !self.input(f).trim().is_empty() { self.keep_draft = true; }
+        self.retain_draft();
         if f == Fld::Subject { return; }
         self.armed = None;
         self.chip_address = None;
@@ -747,6 +746,7 @@ impl Composer {
         let empty = Sources::default();
         let Some(list) = crate::chips::insert(&self.recip[s.fld as usize], x, src.unwrap_or(&empty)) else { return false };
         self.recip[s.fld as usize] = list;
+        self.retain_draft();
         self.fields[s.fld as usize].0.field_mut().set_text("");
         true
     }
@@ -765,7 +765,9 @@ impl Composer {
     }
 
     pub fn remove_chip(&mut self, f: Fld, i: usize) {
-        self.recip[f as usize] = crate::chips::remove(&self.recip[f as usize], i);
+        let list = crate::chips::remove(&self.recip[f as usize], i);
+        if list != self.recip[f as usize] { self.retain_draft(); }
+        self.recip[f as usize] = list;
         self.armed = None;
         self.chip_address = None;
     }
@@ -774,6 +776,7 @@ impl Composer {
     pub fn edit_chip(&mut self, f: Fld, i: usize) {
         let input = self.input(f).to_string();
         if let Some((list, typed)) = crate::chips::edit_chip(&self.recip[f as usize], &input, i) {
+            self.retain_draft();
             self.recip[f as usize] = list;
             if let Some(t) = typed { self.fields[f as usize].0.field_mut().set_text(&t); }
         }
@@ -913,6 +916,7 @@ impl Composer {
             self.body_dirty |= self.insert_body_text(&text);
             return;
         };
+        self.retain_draft();
         self.template_html = true;
         let simple = blocks.iter().all(|b| matches!(b.kind, Kind::Para | Kind::Heading(_) | Kind::Bullet | Kind::Ordered | Kind::Quote));
         if simple && self.commit_doc_edit(before, doc.clone(), &body, sel.clone()) { return; }
@@ -928,7 +932,11 @@ impl Composer {
     /// At an image boundary, printable input starts its own paragraph. The text area's
     /// grapheme navigation and undo handle the image token itself as one character.
     pub fn insert_body_text(&mut self, text: &str) -> bool {
-        if self.rich_body.is_some() { return self.replace_preview(self.body.selection(), text); }
+        if self.rich_body.is_some() {
+            let changed = self.replace_preview(self.body.selection(), text);
+            if changed { self.retain_draft(); }
+            return changed;
+        }
         if self.reject_partial_link_edit(self.body.selection()) { return false; }
         let edit = if self.body.has_selection() { None } else {
             let at = self.body.caret().0;
@@ -940,7 +948,9 @@ impl Composer {
                 } else { None }
             })
         };
-        self.edit_body(|body| body.insert(edit.as_deref().unwrap_or(text)))
+        let changed = self.edit_body(|body| body.insert(edit.as_deref().unwrap_or(text)));
+        if changed { self.retain_draft(); }
+        changed
     }
 
     fn edit_body(&mut self, edit: impl FnOnce(&mut TextArea) -> bool) -> bool {
@@ -1317,6 +1327,7 @@ impl Composer {
         if !rich.apply_format(edit) { return false; }
         self.sync_rich_preview();
         self.body_dirty = true;
+        self.retain_draft();
         self.discard_armed = None;
         self.note.clear();
         true
@@ -1433,7 +1444,7 @@ impl Composer {
     }
 
     pub(super) fn set_body_text(&mut self, text: &str) {
-        if !text.trim().is_empty() { self.keep_draft = true; }
+        if self.body.text() != text { self.retain_draft(); }
         if self.rich_body.is_some() {
             let doc = crate::rte::model::Doc::from_text(&crate::rte::quote::clean(text));
             self.install_rich_body(Some(Box::new(RichBody::new(doc))));
@@ -1546,7 +1557,6 @@ impl Composer {
 
     /// Copies the body into `compose`'s document, when it changed.
     pub fn sync_body(&mut self) {
-        if self.body_dirty { self.remember_draft_content(); }
         if !compose::rich_editor_enabled() { return self.sync_legacy_body(); }
         use crate::rte::quote::{self, QuoteView};
         if !self.body_dirty { return; }
@@ -1925,7 +1935,7 @@ impl Composer {
     pub(super) fn replace_body_range(&mut self, range: std::ops::Range<usize>, text: &str) -> bool {
         let edit = self.body_replacement(range.clone());
         if !self.replace_preview(range, text) { return false; }
-        self.remember_draft_content();
+        self.retain_draft();
         self.track_replacement(edit, text);
         self.body_dirty = true;
         true
@@ -2065,6 +2075,7 @@ impl Composer {
         let changed = self.body.replace_range(range, preview);
         let step = self.take_body_undo_events();
         if !changed { return false; }
+        self.retain_draft();
         if let Some(id) = step {
             if let Some(bytes) = old_bytes { self.writing_edits.push((old_id, before, self.quote.clone(), bytes)); }
             self.writing_edits.push((Some(id), doc.clone(), quote.clone(), new_bytes));
@@ -2214,6 +2225,7 @@ impl Composer {
             }
         }
         self.body_dirty = true;
+        self.retain_draft();
         self.note.clear();
         true
     }
@@ -2235,7 +2247,7 @@ impl Composer {
             // one undo step over the changed part: what the user typed before stays undoable
             let (p, oe, ne) = crate::rte::quote::edit_region(&text, &new);
             self.replace_preview(p..oe, &new[p..ne]);
-            if self.body.text() != new { self.set_body_text(&new); }
+            if self.body.text() != new { self.set_textarea_body(&new); }
         }
         self.body.set_caret(caret);
         self.track_quote();
@@ -2397,7 +2409,7 @@ impl Composer {
     /// The bin pressed: true when it should discard now (blank, or the second press in time);
     /// otherwise it waits for the second press and the note says so.
     pub fn arm_discard(&mut self, now: std::time::Instant) -> bool {
-        if self.is_blank() { self.disarm(); return true; }
+        if !self.should_keep_draft(compose::snapshot().draft_id().is_some(), false) { self.disarm(); return true; }
         let key = self.draft_hash();
         if let Some((t, k)) = self.discard_armed {
             let since = now.saturating_duration_since(t);
@@ -2463,12 +2475,14 @@ impl Composer {
     pub fn commit_override(&mut self) -> bool {
         let Some(ov) = &self.over else { return false };
         if self.sub_address_edit {
+            let previous = compose::sub_tag();
             let tag = ov[1].0.text().trim();
             if tag.is_empty() { crate::subaddr::clear_tag(); }
             else if let Err(err) = crate::subaddr::use_tag(tag, &self.text(Fld::To)) {
                 self.over_error = Some(err);
                 return false;
             }
+            if tag != previous { self.retain_draft(); }
             self.cancel_override();
             return true;
         }
@@ -2484,7 +2498,9 @@ impl Composer {
         // the address as parsed ("Robin <r@x>" gives r@x); its name when Name is empty
         let entry = &list[0];
         let name = if typed_name.is_empty() { entry.name.trim().to_string() } else { typed_name };
-        self.from_override = Some((name, entry.email.trim().to_string()));
+        let from = (name, entry.email.trim().to_string());
+        if self.from_override.as_ref() != Some(&from) { self.retain_draft(); }
+        self.from_override = Some(from);
         self.from_chosen = true;
         self.over = None;
         self.over_error = None;
@@ -2515,6 +2531,7 @@ impl Composer {
     }
 
     pub fn cycle_priority(&mut self) {
+        self.retain_draft();
         self.priority = match self.priority { 0 => 1, 1 => -1, _ => 0 };
         self.note.clear();
     }
@@ -2664,21 +2681,18 @@ impl Composer {
         true
     }
 
-    /// Whether anything is typed (closing an untouched composer keeps nothing).
+    #[cfg(test)]
     pub fn is_blank(&self) -> bool {
         Fld::ALL.iter().all(|f| self.text(*f).trim().is_empty()) && self.body.text().trim().is_empty()
             && compose::attachment_rows().is_empty()
     }
 
-    pub(super) fn remember_draft_content(&mut self) {
-        self.keep_draft = self.keep_draft || !self.is_blank() || self.unresolved_clipboard_images();
-    }
-
     pub(super) fn retain_draft(&mut self) { self.keep_draft = true; }
 
-    pub(super) fn discard_untouched(&self, fields: &Fields, has_draft: bool) -> bool {
-        !self.keep_draft && self.recovery.is_empty() && !has_draft && !self.unresolved_clipboard_images()
-            && (self.is_blank() || compose::composer_blank(fields))
+    /// User edits are latched, including edits that put a field back to its initial value.
+    /// System-populated recipients, signatures and quoted text never count as edits.
+    pub(super) fn should_keep_draft(&self, has_saved_draft: bool, uploading: bool) -> bool {
+        self.keep_draft || has_saved_draft || !self.recovery.is_empty() || uploading || self.unresolved_clipboard_images()
     }
 }
 
@@ -4166,6 +4180,43 @@ mod tests {
         c.clipboard_image_result(&cid, &result);
         c.body_dirty = true;
         cid
+    }
+
+    #[test]
+    fn pr69_r6_24_unedited_replies_and_forwards_are_never_kept() {
+        let message = serde_json::json!({
+            "subject": "Workshop papers",
+            "from": [{"email": "ada@example.com"}],
+            "textBody": [{"partId": "p", "type": "text/plain"}],
+            "bodyValues": {"p": {"value": "Original message"}}
+        });
+        for kind in [compose::ComposeKind::Reply, compose::ComposeKind::Reply, compose::ComposeKind::Forward] {
+            compose::reset();
+            let opening = compose::start(kind, Some(&message), "robin@example.com", &[]);
+            let mut c = Composer::new("Reply or forward", "original", &opening);
+            assert!(!c.text(Fld::Subject).is_empty());
+            assert!(!c.should_keep_draft(false, false));
+            assert!(c.should_keep_draft(true, false));
+            assert!(c.should_keep_draft(false, true));
+            c.set_text(Fld::Subject, "Updated subject");
+            assert!(c.should_keep_draft(false, false));
+            c.set_text(Fld::Subject, &opening.subject);
+            assert!(c.should_keep_draft(false, false));
+        }
+    }
+
+    #[test]
+    fn pr69_r6_27_image_only_draft_requires_discard_confirmation() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        assert!(!c.should_keep_draft(false, false));
+        review_inline_image(&mut c, "Floor plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        c.sync_body();
+        // A reopened image-only draft can have an empty plain-text projection.
+        c.body.set_text("");
+        assert!(c.should_keep_draft(false, false));
+        assert!(c.unresolved_clipboard_images());
+        assert_eq!(c.failed_clipboard_images(), 1);
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub enum Ask {
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
     RepeatUnconfirmedSend,
     QuitWithoutSaving,
+    QuitDraft(crate::parked::QuitDraft),
+    QuitDiscardDraft(crate::parked::QuitDraft),
     Recovered(Vec<String>),
     RemoveLogin { login: crate::oauth::LoginId, count: usize },
     RemoveOldSignIns,
@@ -133,7 +135,8 @@ impl Ask {
         match self {
             Ask::Empty { .. } | Ask::Delete(_) | Ask::TagDelete(_) | Ask::Contact(_) | Ask::Files(_) | Ask::Draft(_)
             | Ask::Recovered(_) | Ask::RemoveLogin { .. } | Ask::RemoveOldSignIns | Ask::SavedSearchDelete { .. } | Ask::SettingsDelete { .. }
-            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving => Destructive,
+            | Ask::ReplaceContact { .. } | Ask::DiscardCalendarScope | Ask::SaveEditor(_) | Ask::QuitWithoutSaving
+            | Ask::QuitDraft(_) | Ask::QuitDiscardDraft(_) => Destructive,
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, archive_label, .. } => if permanent.is_empty() && (action == "archive" || archive_label.is_some()) { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
@@ -1000,7 +1003,12 @@ impl Shell {
             Ask::MaskedAddress(_) => ("Create a masked address?".into(),
                 "Mail sent to the new address will be delivered to your account.".into(), "Create address"),
             Ask::CancelSend { .. } => ("Cancel this scheduled send?".into(), "The message will not be sent. It goes back to Drafts.".into(), "Cancel send"),
-            Ask::Draft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::Draft(_) | Ask::QuitDiscardDraft(_) => ("Discard this draft?".into(), "The message and its unsent changes will be discarded.".into(), "Discard"),
+            Ask::QuitDraft(_) => (
+                "A draft couldn’t be saved to Drafts".into(),
+                "Keep your draft on this device to recover it the next time you open mdmail.".into(),
+                "Keep on device and quit",
+            ),
             Ask::QuitWithoutSaving => (
                 "Quit without saving?".into(),
                 "Unsaved draft changes may be lost.".into(),
@@ -1106,6 +1114,10 @@ impl Shell {
             use crate::ui::confirm::SaveChoice;
             return self.answer_editor_change(cx, editor, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
         }
+        if let Ask::QuitDraft(draft) = a {
+            use crate::ui::confirm::SaveChoice;
+            return self.answer_quit_draft(cx, draft, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
+        }
         if matches!(a, Ask::DiscardCalendarScope) {
             use crate::ui::confirm::SaveChoice;
             return self.answer_editor_change(cx, EditorKind::Calendar, if yes { SaveChoice::Discard } else { SaveChoice::Cancel });
@@ -1187,6 +1199,7 @@ impl Shell {
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
             Ask::SendWithoutRecovery { gen, key, at } => self.send_without_recovery(cx, gen, key, at),
             Ask::QuitWithoutSaving => self.quit_without_saving(cx),
+            Ask::QuitDiscardDraft(draft) => self.discard_quit_draft(cx, draft),
             Ask::Recovered(ids) => self.recovery_discard(cx, &ids),
             Ask::RemoveLogin { login, .. } => self.remove_login_confirmed(cx, &login),
             Ask::RemoveOldSignIns => self.remove_old_signins(cx),
@@ -1224,7 +1237,7 @@ impl Shell {
                 }
             }
             Ask::CancelSend { row, submission } => self.cancel_send_confirmed(cx, row, submission),
-            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
+            Ask::Draft(_) | Ask::MaskedAddress(_) | Ask::SaveEditor(_) | Ask::QuitDraft(_) | Ask::DiscardCalendarScope | Ask::RepeatUnconfirmedSend => {}
         }
         cx.request_redraw_all();
     }
@@ -1242,10 +1255,14 @@ impl Shell {
         let (title, text, yes) = self.ask_words(&a);
         // pressed only while the pointer is still over it
         let press = self.fm.ask_press.armed().copied().filter(|h| self.fm.ask_hover == Some(*h));
-        if matches!(a, Ask::SaveEditor(_)) {
+        if matches!(a, Ask::SaveEditor(_) | Ask::QuitDraft(_)) {
             let hover = match self.fm.ask_hover { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
             let pressed = match press { Some(AskHit::SaveEditor(choice)) => Some(choice), _ => None };
-            let d = confirm::save_dialog(&title, &text);
+            let d = if matches!(a, Ask::QuitDraft(_)) {
+                use crate::ui::dialog::{Dialog, Role};
+                Dialog::new(&title, &text).width(480.0).button(Role::Cancel, "Back to draft")
+                    .button(Role::Destructive, "Discard…").button(Role::Primary, yes)
+            } else { confirm::save_dialog(&title, &text) };
             let rects = self.fm.ask_shown.draw(p, &self.col.pal, win, self.m.text, key, Some(&d), confirm::save_look(hover, pressed, self.fm.save_focus));
             self.fm.ask_hits.extend(confirm::save_hits(&rects).into_iter().map(|(choice, rect)| (AskHit::SaveEditor(choice), rect)));
             return;
@@ -1258,6 +1275,15 @@ impl Shell {
 
     /// A closed question is still fading out (the pages stay parked under it).
     pub(super) fn ask_leaving(&self) -> bool { self.fm.ask.is_none() && self.fm.ask_shown.leaving() }
+
+    fn answer_save_choice(&mut self, cx: &mut Cx<'_, Msg>, ask: Ask, choice: crate::ui::confirm::SaveChoice) {
+        self.fm.ask = None;
+        match ask {
+            Ask::SaveEditor(editor) => self.answer_editor_change(cx, editor, choice),
+            Ask::QuitDraft(draft) => self.answer_quit_draft(cx, draft, choice),
+            _ => {}
+        }
+    }
 
     // ---------------- events ----------------
 
@@ -1286,15 +1312,12 @@ impl Shell {
                     match pressed {
                         Some(Pressed::Fire(AskHit::Yes)) => self.ask_answer(cx, true),
                         Some(Pressed::Fire(AskHit::No)) => self.ask_answer(cx, false),
-                        Some(Pressed::Fire(AskHit::SaveEditor(choice))) => if let Ask::SaveEditor(editor) = a {
-                            self.fm.ask = None;
-                            self.answer_editor_change(cx, editor, choice);
-                        },
+                        Some(Pressed::Fire(AskHit::SaveEditor(choice))) => self.answer_save_choice(cx, a, choice),
                         _ => {}
                     }
                     if lost { return false; }
                 }
-                Event::Key(k) if matches!(a, Ask::SaveEditor(_)) => {
+                Event::Key(k) if matches!(a, Ask::SaveEditor(_) | Ask::QuitDraft(_)) => {
                     use crate::ui::confirm::SaveChoice;
                     use crate::ui::dialog::Key as DKey;
                     let order = [SaveChoice::Cancel, SaveChoice::Discard, SaveChoice::Save];
@@ -1305,10 +1328,7 @@ impl Shell {
                         Some(DKey::Answer(i)) => Some(order[i]),
                         None => None,
                     };
-                    if let (Some(choice), Ask::SaveEditor(editor)) = (choice, a) {
-                        self.fm.ask = None;
-                        self.answer_editor_change(cx, editor, choice);
-                    }
+                    if let Some(choice) = choice { self.answer_save_choice(cx, a, choice); }
                 }
                 Event::Key(k) => match k.name.as_ref().and_then(|name| self.fm.ask_focus.on_key(name, k.repeat)) {
                     Some(crate::ui::confirm::Key::Move(choice)) => self.fm.ask_focus = choice,

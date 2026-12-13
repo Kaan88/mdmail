@@ -26,6 +26,8 @@ pub enum Save {
     Waiting(u64),
     /// Not on the server yet (nothing ran).
     Unsaved,
+    /// The device has an inline image whose upload will start when the draft is opened.
+    NeedsOpening,
     /// The last save failed; the text is kept here and saved again on the next close or at quit.
     Failed(String),
 }
@@ -33,6 +35,34 @@ pub enum Save {
 impl Save {
     /// A save of the slot is on its way.
     pub fn busy(&self) -> bool { matches!(self, Save::Saving | Save::Waiting(_)) }
+}
+
+pub fn wait_for_inline_upload(pending: bool, uploading: bool, save: &mut Save) -> bool {
+    if pending && !uploading { *save = Save::NeedsOpening; }
+    pending
+}
+
+/// A synchronous parked save can refuse the quit. Its actionable status must survive.
+pub fn quit_after_park(quitting: bool, plan: Quit) -> Option<Quit> { quitting.then_some(plan) }
+
+#[cfg(test)]
+#[test]
+fn pr69_r6_25_parked_save_refusal_stops_quit_once() {
+    let plan = Quit::WaitParked { close_blank: false };
+    assert_eq!(quit_after_park(false, plan), None);
+    assert_eq!(quit_after_park(true, plan), Some(plan));
+}
+
+#[cfg(test)]
+#[test]
+fn pr69_r6_28_inactive_pending_image_is_labeled_and_can_be_reopened() {
+    let mut save = Save::Unsaved;
+    assert!(wait_for_inline_upload(true, false, &mut save));
+    assert_eq!(chip_note(&save), Some("Open to upload"));
+    assert_eq!(on_resume(&save, &mut Then::Stay), Step::Now);
+    let mut uploading = Save::Unsaved;
+    assert!(wait_for_inline_upload(true, true, &mut uploading));
+    assert_eq!(chip_note(&uploading), Some("Saving…"));
 }
 
 /// What the slot does once its save lands.
@@ -61,7 +91,7 @@ pub fn on_close(save: &Save, then: &mut Then) -> Step {
     match save {
         Save::Saved => Step::Now,
         Save::Saving | Save::Waiting(_) => { *then = Then::Close; Step::Later }
-        Save::Unsaved | Save::Failed(_) => { *then = Then::Close; Step::SaveFirst }
+        Save::Unsaved | Save::NeedsOpening | Save::Failed(_) => { *then = Then::Close; Step::SaveFirst }
     }
 }
 
@@ -91,6 +121,7 @@ pub fn chip_note(save: &Save) -> Option<&'static str> {
     match save {
         Save::Saved => None,
         Save::Saving | Save::Waiting(_) | Save::Unsaved => Some("Saving\u{2026}"),
+        Save::NeedsOpening => Some("Open to upload"),
         Save::Failed(_) => Some("Not saved"),
     }
 }
@@ -117,15 +148,14 @@ pub fn rekey(key: u64, blob_ids: &[String]) -> u64 {
     if k == key { k.wrapping_add(1) } else { k }
 }
 
-/// A blank composer would be closed by parking (nothing to keep): with a file still uploading
-/// into it, it stays and says so instead (that file is what it holds).
-pub fn uploads_block_park(blank: bool, uploading: usize) -> bool { blank && uploading > 0 }
-
 // ---------------- quitting ----------------
 
 /// The open composer as a quit sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Open { pub blank: bool, pub busy: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitDraft { Open(u64), Parked(u64) }
 
 /// What a quit does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,9 +283,6 @@ mod tests {
         assert_eq!(on_saved(Ok(41), k, Then::Stay), (Save::Unsaved, Then::Stay));
         assert_ne!(rekey(k, &["b2".into()]), k);
         // a blank composer with a file on its way is not parked (closing it would drop the file)
-        assert!(uploads_block_park(true, 1));
-        assert!(!uploads_block_park(false, 1));
-        assert!(!uploads_block_park(true, 0));
     }
 
     /// The review's scenario 1: a reply parked (its save running), Ctrl+N opened a blank

@@ -133,11 +133,12 @@ pub fn is_saved(key: u64) -> bool {
 
 /// One tick of the debounce with the current content `key`: whether the draft should be saved
 /// now. Nothing is saved while the message is being sent (`sending`: the send replaces the draft).
+/// The composer has already checked retention, including edits that returned to the opening key.
 pub fn tick_due(key: u64, sending: bool) -> bool {
     if sending { return false; }
     ST.with(|s| {
         let s = s.borrow();
-        due(key, s.baseline, s.saved, s.changed.map(|t| t.elapsed()).unwrap_or_default(), s.in_flight)
+        due(key, None, s.saved, s.changed.map(|t| t.elapsed()).unwrap_or_default(), s.in_flight)
     })
 }
 

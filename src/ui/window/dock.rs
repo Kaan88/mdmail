@@ -160,17 +160,12 @@ impl Shell {
         let key = compose::content_key(&f);
         let state = compose::snapshot();
         let has_draft = state.draft_id().is_some();
-        let blank = k.discard_untouched(&f, has_draft);
+        let uploading = self.dock.uploading(k.gen) > 0;
+        let blank = !k.should_keep_draft(has_draft, uploading);
         // an answered message's attachments on their way in from its own account (the quote's
         // pictures land only in the open composer)
         if self.comp.carrying == Some(k.gen) {
             self.status = super::composing::CARRYING.as_warning();
-            cx.request_redraw_all();
-            return false;
-        }
-        // a file on its way into a composer that holds nothing else: closing it would drop it
-        if parked::uploads_block_park(blank, self.dock.uploading(k.gen)) {
-            self.status = "Wait for the attachments to finish uploading.".as_info();
             cx.request_redraw_all();
             return false;
         }
@@ -181,7 +176,7 @@ impl Shell {
             return self.composer.is_none();
         }
         let save = if crate::autosave::in_flight() { Save::Waiting(crate::autosave::gen()) }
-            else if has_draft && crate::autosave::is_saved(key) && !k.unresolved_clipboard_images() { Save::Saved }
+            else if has_draft && crate::autosave::is_saved(key) && !uploading && !k.unresolved_clipboard_images() { Save::Saved }
             else { Save::Unsaved };
         let mut out = compose::outgoing(&f);
         if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
@@ -227,8 +222,13 @@ impl Shell {
     fn park_save(&mut self, cx: &mut Cx<'_, Msg>, id: u64) {
         let protected = self.dock.protected_drafts.clone();
         let offline = !matches!(self.session, Session::Live { .. } | Session::Demo { .. });
+        let uploading = self.dock.slots.iter().find(|s| s.id == id).is_some_and(|s| self.dock.uploading(s.comp.gen) > 0);
         let Some(s) = self.dock.slot(id) else { return };
-        if s.comp.pending_clipboard_image(None) { return; }
+        if parked::wait_for_inline_upload(s.comp.pending_clipboard_image(None), uploading, &mut s.save) {
+            s.then = Then::Stay;
+            return cx.request_redraw_all();
+        }
+        if uploading { return; }
         if s.comp.unresolved_clipboard_images() {
             return self.park_saved(cx, id, Err("Retry or remove the failed inline images before saving to the server.".into()), None);
         }
@@ -500,7 +500,12 @@ impl Shell {
             else { self.status = why.clone().as_error(); }
         }
         if atts.is_empty() {
-            if let Some(s) = self.dock.slot(id) { note(&mut s.comp); }
+            if let Some(s) = self.dock.slot(id) {
+                note(&mut s.comp);
+                if !uploading && error_note.is_some() && s.save == Save::Unsaved && !s.comp.unresolved_clipboard_images() {
+                    self.park_save(cx, id);
+                }
+            }
             self.quit_when_done(cx);
             return cx.request_redraw_all();
         }
@@ -728,7 +733,7 @@ impl Shell {
         let failed: Vec<u64> = self.dock.slots.iter().filter(|s| matches!(s.save, Save::Failed(_) | Save::Unsaved)).map(|s| s.id).collect();
         for id in &failed { self.park_save(cx, *id); }
         // offline, the retry fails at once: the user settles it from the chip
-        let again = self.dock.slots.iter().any(|s| matches!(s.save, Save::Failed(_)));
+        let again = self.dock.slots.iter().any(|s| matches!(s.save, Save::Failed(_) | Save::NeedsOpening));
         self.dock.switch_wait = !failed.is_empty() && !again;
         self.status = if again { parked::switch_note(true).as_warning() }
             else if failed.is_empty() { parked::switch_note(false).as_warning() }
@@ -785,14 +790,18 @@ impl Shell {
     /// recovery store holds it (written when it changed); once the server has it, it goes.
     pub(super) fn recovery_tick(&mut self, key: u64, f: &compose::Fields) {
         let Some(k) = self.composer.as_ref() else { return };
+        if !k.should_keep_draft(compose::snapshot().draft_id().is_some(), self.dock.uploading(k.gen) > 0) { return; }
         let retry = k.recovery_failed;
         let local_images = k.unresolved_clipboard_images();
         if crate::autosave::is_saved(key) && !retry && !local_images {
             if let Some(draft) = compose::snapshot().draft_id() { self.recovery_saved(key, draft); }
             return;
         }
-        if !retry && (key == self.dock.rec_key
-            || (!local_images && (crate::autosave::unedited(key) || !compose::worth_keeping(f)))) { return; }
+        if !retry && key == self.dock.rec_key && self.dock.rec_written.is_some() { return; }
+        self.rec_put_open(key, f);
+    }
+
+    fn rec_put_open(&mut self, key: u64, f: &compose::Fields) {
         let account = self.rec_account();
         let Some(k) = self.composer.as_mut() else { return };
         if k.busy == Some("Sending\u{2026}") { return; }
@@ -894,8 +903,12 @@ impl Shell {
     fn recovery_restore_verified(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.dock.recovered.is_empty() { return; }
         let (ids, kept_original) = self.recover_slots();
-        for id in ids { self.park_save(cx, id); }
-        self.status = if kept_original {
+        for &id in &ids { self.park_save(cx, id); }
+        self.status = if self.dock.slots.iter().any(|s| ids.contains(&s.id) && s.save == Save::NeedsOpening) {
+            "Open the recovered draft to finish uploading its images."
+        } else if self.dock.slots.iter().any(|s| ids.contains(&s.id) && s.comp.unresolved_clipboard_images()) {
+            "Open the recovered draft to retry its inline images."
+        } else if kept_original {
             "Recovered copies are being saved to Drafts. The original drafts were kept."
         } else {
             "Recovered drafts restored: they are being saved to Drafts."
@@ -1008,8 +1021,36 @@ impl Shell {
     /// Quitting: every parked draft the server lacks is saved (true when any must be waited for).
     pub(super) fn park_quit(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         let ids: Vec<u64> = self.dock.slots.iter().filter(|s| matches!(s.save, Save::Unsaved | Save::Failed(_))).map(|s| s.id).collect();
-        for id in ids { self.park_save(cx, id); }
+        for id in ids {
+            if !self.comp.quitting { break; }
+            self.park_save(cx, id);
+        }
         self.dock.unsaved() > 0
+    }
+
+    /// Confirm fresh recovery copies of content the server does not yet hold.
+    pub(super) fn persist_quit_drafts(&mut self) -> bool {
+        let open = self.composer.as_mut().and_then(|k| {
+            if !k.should_keep_draft(compose::snapshot().draft_id().is_some(), self.dock.uploading(k.gen) > 0) { return None; }
+            k.sync_body();
+            let fields = k.saved_form();
+            let key = compose::content_key(&fields);
+            (!crate::autosave::is_saved(key) || k.unresolved_clipboard_images()).then_some((key, fields))
+        });
+        if let Some((key, fields)) = open { self.rec_put_open(key, &fields); }
+        let ids: Vec<_> = self.dock.slots.iter().filter(|s| s.save != Save::Saved).map(|s| s.id).collect();
+        for id in ids { self.rec_put_slot(id); }
+        self.dock.rec_slots.is_empty() && self.composer.as_ref().is_none_or(|k| !k.recovery_failed)
+    }
+
+    pub(super) fn discard_parked_draft(&mut self, id: u64) -> bool {
+        let Some(i) = self.dock.slots.iter().position(|s| s.id == id && !s.save.busy()) else { return false };
+        let slot = self.dock.slots.remove(i);
+        self.dock.rec_slots.remove(&id);
+        self.recovery_done(&slot.comp.recovery, slot.state.draft_account());
+        if let Some(draft) = slot.state.draft_id() { self.destroy_draft(draft.to_owned(), slot.state.draft_account(), true); }
+        self.refresh_protected_drafts();
+        true
     }
 
     // ---------------- the dock on screen ----------------
@@ -1638,7 +1679,7 @@ mod tests {
                 let key = compose::content_key(&fields);
                 let saved = slot.state.draft_id().is_some();
                 crate::autosave::start(key, compose::cheap_key(&fields), saved);
-                assert!(!slot.comp.discard_untouched(&fields, saved), "switching away would discard {id}");
+                assert!(slot.comp.should_keep_draft(saved, false), "switching away would discard {id}");
                 if !saved {
                     slot.out = compose::outgoing(&fields);
                     crate::recovery::put_at(&path, slot.recovery_entry(account)).unwrap();
@@ -1664,10 +1705,10 @@ mod tests {
         }
         let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
         let mut fresh = Composer::new("New message", "", &opening);
-        assert!(fresh.discard_untouched(&fresh.saved_form(), false));
+        assert!(!fresh.should_keep_draft(false, false));
         fresh.set_text(composer::Fld::Subject, "Temporary subject");
         fresh.set_text(composer::Fld::Subject, "");
-        assert!(!fresh.discard_untouched(&fresh.saved_form(), false));
+        assert!(fresh.should_keep_draft(false, false));
     }
 
     #[test]

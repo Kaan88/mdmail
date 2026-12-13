@@ -285,6 +285,7 @@ pub struct CompState {
     ids_reply: Option<compose::ReplyFrom>,
     /// Quitting waits for the draft save.
     pub quitting: bool,
+    quit_discard_pending: bool,
     /// Where the status line's Undo link was drawn.
     pub undo_link: Option<Rect>,
     undo_retry: HashMap<u64, Sent>,
@@ -1199,7 +1200,7 @@ impl Shell {
             match body_edit {
                 AreaOutcome::Focus => { self.focus.focus(Fid::Comp(CPart::Body)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
                 AreaOutcome::Edited => {
-                    k.remember_draft_content();
+                    k.retain_draft();
                     k.body_dirty = true;
                     if let Some((edit, text)) = replacement { k.track_replacement(edit, text); } else { k.track_quote(); }
                     k.note.clear();
@@ -1418,7 +1419,7 @@ impl Shell {
             KeyName::Enter if k.mods.ctrl && k.mods.shift && !k.mods.alt => { if !k.repeat { self.composer_act(cx, CPart::Schedule); } true }
             KeyName::Char('s' | 'S') if k.mods.ctrl && !k.mods.shift && !k.mods.alt => {
                 // an untouched composer has nothing to save; the note says "Draft saved" once the server has it (`saved`)
-                if !k.repeat && self.composer.as_ref().is_some_and(|c| c.busy.is_none() && !composer::modal_open(c) && !c.is_blank()) {
+                if !k.repeat && self.composer.as_ref().is_some_and(|c| c.busy.is_none() && !composer::modal_open(c)) {
                     self.compose_save(cx, false);
                 }
                 true
@@ -1456,8 +1457,9 @@ impl Shell {
             CPart::Close => self.compose_close(cx),
             CPart::Discard => {
                 if let Some(k) = &self.composer {
-                    if k.is_blank() { self.compose_discard(cx); }
-                    else { self.ask_open(super::folder_menu::Ask::Draft(crate::autosave::gen())); }
+                    if k.should_keep_draft(compose::snapshot().draft_id().is_some(), self.dock.uploading(k.gen) > 0) {
+                        self.ask_open(super::folder_menu::Ask::Draft(crate::autosave::gen()));
+                    } else { self.compose_discard(cx); }
                 }
             }
             CPart::Attach => self.compose_attach(cx),
@@ -1568,7 +1570,7 @@ impl Shell {
             CPart::AttRemove(i) => {
                 if self.composer.as_ref().is_none_or(|k| k.rect(part).is_none()) { return; }
                 compose::remove_attachment(i as usize);
-                if let Some(k) = self.composer.as_mut() { k.note.clear(); }
+                if let Some(k) = self.composer.as_mut() { k.retain_draft(); k.note.clear(); }
             }
             CPart::Chip(f, i) => if let Some(k) = self.composer.as_mut() {
                 k.armed = Some((f, i as usize));
@@ -1634,6 +1636,7 @@ impl Shell {
     /// The Options menu's choice.
     pub(super) fn compose_option(&mut self, cx: &mut Cx<'_, Msg>, dsn: bool) {
         let Some(k) = self.composer.as_mut() else { return };
+        k.retain_draft();
         if dsn { k.request_dsn = !k.request_dsn; } else { k.read_receipt = !k.read_receipt; }
         k.note.clear();
         cx.request_redraw_all();
@@ -1852,6 +1855,7 @@ impl Shell {
                             _ => c.paste_as_plain_text(),
                         };
                         if edited {
+                            c.retain_draft();
                             c.body_dirty = true;
                             c.track_quote();
                             c.note.clear();
@@ -1879,6 +1883,7 @@ impl Shell {
                 cx.request_redraw_all();
             }
             AreaOutcome::Edited => {
+                c.retain_draft();
                 c.body_dirty = true;
                 c.track_quote();
                 c.note.clear();
@@ -2122,10 +2127,16 @@ impl Shell {
             }
             _ => if let Some(m) = composer::masked_of(i) {
                 if let (Some((_, e)), Some(k)) = (self.masked_addresses().get(m).cloned(), self.composer.as_mut()) {
-                    k.from_override = Some((String::new(), e));
+                    let from = (String::new(), e);
+                    if k.from_override.as_ref() != Some(&from) { k.retain_draft(); }
+                    k.from_override = Some(from);
                     k.from_chosen = true;
                 }
-            } else if let Some(k) = self.composer.as_mut() { compose::restore_sub_address(None); k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
+            } else if let Some(k) = self.composer.as_mut() {
+                if k.from_index != i || k.from_override.is_some() || !compose::sub_tag().is_empty() { k.retain_draft(); }
+                compose::restore_sub_address(None);
+                k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None;
+            },
         }
         // a sign-off suggested for the old sender is made again for the new one
         if self.composer.as_ref().is_some_and(|k| k.ghost.is_some()) { self.ghost_refresh(); }
@@ -2684,7 +2695,10 @@ impl Shell {
         let key = crate::autosave::current_key(compose::cheap_key(&f), || compose::content_key(&f));
         let sending = k.sending.is_some() || k.busy == Some("Sending\u{2026}")
             || matches!(self.fm.ask, Some(super::folder_menu::Ask::SendWithoutRecovery { .. }));
-        let due = !k.unresolved_clipboard_images() && crate::autosave::tick_due(key, sending) && compose::worth_autosaving(&f);
+        let due = k.should_keep_draft(compose::snapshot().draft_id().is_some(), self.dock.uploading(k.gen) > 0)
+            && !k.unresolved_clipboard_images() && self.dock.uploading(k.gen) == 0
+            && (f.plain || crate::rte::inline_images().iter().all(|image| image.1.is_some()))
+            && crate::autosave::tick_due(key, sending);
         // while the server lacks it, the text is kept on this machine too (`crate::recovery`)
         let was_failed = k.recovery_failed;
         self.recovery_tick(key, &f);
@@ -2701,7 +2715,8 @@ impl Shell {
         k.sync_body();
         let f = k.saved_form();
         let key = compose::content_key(&f);
-        let untouched = k.discard_untouched(&f, compose::snapshot().draft_id().is_some());
+        let untouched = !k.should_keep_draft(compose::snapshot().draft_id().is_some(), self.dock.uploading(k.gen) > 0);
+        if untouched && !close { return; }
         self.recovery_tick(key, &f);
         if unresolved {
             let why = "Retry or remove failed inline images before saving to the server.";
@@ -2802,7 +2817,7 @@ impl Shell {
         let has_draft = compose::snapshot().draft_id().is_some();
         let blank = self.composer.as_mut().is_none_or(|k| {
             k.sync_body();
-            k.discard_untouched(&k.saved_form(), has_draft)
+            !k.should_keep_draft(has_draft, false)
         });
         if blank && crate::autosave::in_flight() { crate::autosave::queue(crate::autosave::Queued::Discard); }
         if blank { return self.compose_discard(cx); }
@@ -2811,6 +2826,10 @@ impl Shell {
 
     /// Discard: the composer goes, and its saved draft with it.
     pub(super) fn compose_discard(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.discard_open_draft(cx, false);
+    }
+
+    fn discard_open_draft(&mut self, cx: &mut Cx<'_, Msg>, quit_after: bool) {
         self.suspend_writing(cx);
         if crate::autosave::in_flight() {
             crate::autosave::queue(crate::autosave::Queued::Discard);
@@ -2818,17 +2837,27 @@ impl Shell {
             return;
         }
         let mail_account = compose::draft_account();
-        if let Some(id) = compose::take_draft_id() {
-            if let Session::Live { client, .. } = &self.session {
-                let c = client.in_account(mail_account.as_deref());
-                std::thread::spawn(move || {
-                    let r = c.destroy(&[id]);
-                    if let Err(e) = r { post::hop(move |sh, cx| { sh.status = format!("Could not remove the draft: {e}").as_error(); cx.request_redraw_all(); }); }
-                });
-            }
-        }
+        if let Some(id) = compose::take_draft_id() { self.destroy_draft(id, mail_account.as_deref(), quit_after); }
         self.composer_gone(cx, true);
-        self.quit_when_done(cx);
+        if quit_after { self.quit(cx); } else { self.quit_when_done(cx); }
+    }
+
+    pub(super) fn destroy_draft(&mut self, id: String, account: Option<&str>, quit_after: bool) {
+        if let Session::Live { client, .. } = &self.session {
+            let c = client.in_account(account);
+            if quit_after { self.comp.quit_discard_pending = true; }
+            std::thread::spawn(move || {
+                let result = c.destroy(&[id]);
+                post::hop(move |sh, cx| {
+                    if quit_after { sh.comp.quit_discard_pending = false; }
+                    match result {
+                        Ok(_) if quit_after => sh.quit(cx),
+                        Err(e) => { sh.status = format!("Could not remove the draft: {e}").as_error(); cx.request_redraw_all(); }
+                        _ => {}
+                    }
+                });
+            });
+        }
     }
 
     fn compose_attach(&mut self, cx: &mut Cx<'_, Msg>) {
@@ -2857,6 +2886,7 @@ impl Shell {
             }
         };
         let gen = composer.gen;
+        composer.retain_draft();
         if let Session::Live { client } = &self.session {
             let c = client.clone();
             composer.note = "Uploading…".into();
@@ -2904,6 +2934,9 @@ impl Shell {
 
     /// A normal quit saves open and parked drafts before exiting.
     pub(super) fn quit(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.comp.quitting || self.comp.quit_discard_pending
+            || matches!(self.fm.ask, Some(super::folder_menu::Ask::QuitDraft(_) | super::folder_menu::Ask::QuitDiscardDraft(_))) { return; }
+        if let Some(draft) = self.quit_blocked_draft() { return self.quit_draft_refused(cx, draft); }
         self.prepare_to_quit(cx);
         let online = matches!(self.session, Session::Live { .. } | Session::Demo { .. });
         let busy = self.composer.as_ref().and_then(|k| k.busy);
@@ -2911,15 +2944,15 @@ impl Shell {
         let has_draft = compose::snapshot().draft_id().is_some();
         let open = self.composer.as_mut().map(|k| {
             k.sync_body();
-            crate::parked::Open { blank: k.discard_untouched(&k.saved_form(), has_draft), busy: k.busy.is_some() || uploading }
+            crate::parked::Open { blank: !k.should_keep_draft(has_draft, uploading), busy: k.busy.is_some() || uploading }
         });
         // parked drafts the server does not hold yet are saved and waited for as well
         let plan = crate::parked::quit_plan(online, open, self.dock.unsaved());
         if plan == crate::parked::Quit::Exit { return self.exit_counting(cx, true); }
-        if self.comp.quitting { return; }
         self.comp.quitting = true;
         self.timers.arm(Timer::QuitWait, cx.now());
         self.park_quit(cx);
+        let Some(plan) = crate::parked::quit_after_park(self.comp.quitting, plan) else { return };
         if let crate::parked::Quit::WaitParked { close_blank } = plan {
             // a blank composer would hold the quit until it times out: it goes now (as Close)
             if close_blank { self.compose_discard(cx); }
@@ -2943,6 +2976,57 @@ impl Shell {
         cx.request_redraw_all();
     }
 
+    fn quit_blocked_draft(&self) -> Option<crate::parked::QuitDraft> {
+        use crate::parked::QuitDraft;
+        if let Some(k) = self.composer.as_ref().filter(|k| k.unresolved_clipboard_images()) {
+            return Some(QuitDraft::Open(k.gen));
+        }
+        self.dock.slots.iter().find(|s| s.comp.unresolved_clipboard_images()).map(|s| QuitDraft::Parked(s.id))
+    }
+
+    fn quit_draft_refused(&mut self, cx: &mut Cx<'_, Msg>, draft: crate::parked::QuitDraft) {
+        self.stop_quit();
+        self.status = "A draft has inline images that need attention.".as_warning()
+            .with_action(super::status::StatusAction::ReviewQuitDraft(draft));
+        self.show_main(cx);
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn answer_quit_draft(&mut self, cx: &mut Cx<'_, Msg>, draft: crate::parked::QuitDraft, choice: crate::ui::confirm::SaveChoice) {
+        use crate::ui::confirm::SaveChoice;
+        match choice {
+            SaveChoice::Cancel => {
+                if let crate::parked::QuitDraft::Parked(id) = draft { self.resume(cx, id); }
+            }
+            SaveChoice::Discard => self.ask_open(super::folder_menu::Ask::QuitDiscardDraft(draft)),
+            SaveChoice::Save => {
+                let uploads_not_in_recovery = |k: &Composer| self.dock.uploading(k.gen) > self.comp.template_uploads.iter()
+                    .filter(|cid| k.pending_clipboard_image(Some(cid))).count();
+                if self.composer.as_ref().is_some_and(|k| k.busy == Some("Sending…") || uploads_not_in_recovery(k))
+                    || self.dock.slots.iter().any(|s| uploads_not_in_recovery(&s.comp)) {
+                    self.status = "Wait for the message or file uploads to finish before quitting.".as_warning()
+                        .with_action(super::status::StatusAction::ReviewQuitDraft(draft));
+                } else if self.persist_quit_drafts() {
+                    self.prepare_to_quit(cx);
+                    return self.exit_counting(cx, true);
+                } else {
+                    self.status = crate::recovery::WRITE_FAILED.as_error().with_action(super::status::StatusAction::ReviewQuitDraft(draft));
+                }
+            }
+        }
+        cx.request_redraw_all();
+    }
+
+    pub(super) fn discard_quit_draft(&mut self, cx: &mut Cx<'_, Msg>, draft: crate::parked::QuitDraft) {
+        match draft {
+            crate::parked::QuitDraft::Open(gen) if self.composer.as_ref().is_some_and(|k| k.gen == gen) => {
+                self.discard_open_draft(cx, true);
+            }
+            crate::parked::QuitDraft::Parked(id) => if self.discard_parked_draft(id) { self.quit(cx); },
+            _ => {}
+        }
+    }
+
     /// Used only by the affirmative answer to the quit-without-saving dialog.
     pub(super) fn quit_without_saving(&mut self, cx: &mut Cx<'_, Msg>) {
         self.prepare_to_quit(cx);
@@ -2962,13 +3046,18 @@ impl Shell {
 
     /// Stay after a failed or slow save and offer an explicit confirmation for discarding changes.
     pub(super) fn quit_refused(&mut self, cx: &mut Cx<'_, Msg>, why: &str) {
+        if let Some(draft) = self.quit_blocked_draft() { return self.quit_draft_refused(cx, draft); }
+        self.stop_quit();
+        self.status = format!("{why}.").as_warning().with_action(super::status::StatusAction::QuitWithoutSaving);
+        self.show_main(cx);
+        cx.request_redraw_all();
+    }
+
+    fn stop_quit(&mut self) {
         #[cfg(unix)]
         crate::updater::cancel_restart();
         self.comp.quitting = false;
         self.timers.cancel(Timer::QuitWait);
-        self.status = format!("{why}.").as_warning().with_action(super::status::StatusAction::QuitWithoutSaving);
-        self.show_main(cx);
-        cx.request_redraw_all();
     }
 
     pub(super) fn quit_wait_tick(&mut self, cx: &mut Cx<'_, Msg>) {

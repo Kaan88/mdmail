@@ -29,6 +29,7 @@ pub(super) enum StatusAction {
     Restart,
     /// Offer a confirmation after a draft could not be saved at quit.
     QuitWithoutSaving,
+    ReviewQuitDraft(crate::parked::QuitDraft),
     /// Move the message of canceled scheduled send `submission` back to Drafts again (the cancel
     /// went through, the move did not).
     RetryDraftRestore(String),
@@ -75,6 +76,7 @@ impl StatusAction {
             StatusAction::Undo { .. } => "Undo",
             StatusAction::Restart => "Restart to update",
             StatusAction::QuitWithoutSaving => "Quit without saving…",
+            StatusAction::ReviewQuitDraft(_) => "Review quit options…",
             StatusAction::MoveToDrafts(_) => "Move to Drafts",
         }
     }
