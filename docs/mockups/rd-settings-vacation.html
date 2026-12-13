@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: Out of office</title>
+<!-- mdmail redesign 2026-12: Out of office (page::VACATION, source tab "vacation").
+     All names and addresses are made up.
+
+     INVENTORY OF TODAY'S PAGE (src/settings.rs PAGES["vacation"], ui/settings-schema.json "vacation",
+     src/server_settings.rs vacation_rows / vacation_template_rows / edit_vacation / unsaved_forms,
+     src/vacation.rs, src/ui/settings_page.rs):
+       1. Multi-account switcher (settings.account, shown when >1 account)
+            -> Account dropdown on the right of the page header.
+       2. Out of office section (server_settings.rs:1934-1960):
+          - Automatic reply toggle (server.vacation.isEnabled)
+              -> First row under Out of office, with an Active/Off status chip next to the switch.
+                 Refuses to turn on if message is empty; queues "Save message and turn on/off" if message has unsaved edits.
+          - Still running warning + Try again button (server.vacation.retry, shown when off-sync failed)
+              -> Warning infobar at top of Out of office (preview via "Sync warnings" in the top bar).
+          - Not running yet warning (f.not_running, shown when server's vacation script took over)
+              -> Warning infobar at top of Out of office (preview via "Sync warnings" in the top bar).
+          - Reply to select (server.vacation.audience: Everyone, Only people at <domains>, Only people outside those domains)
+              -> Row under Automatic reply (when audience_available && domains non-empty).
+          - From (optional) text input (server.vacation.fromDate, YYYY-MM-DD or YYYY-MM-DD HH:MM, user TZ, pending/error note)
+              -> Row with inline validation when invalid or end <= start.
+          - Until (optional) text input (server.vacation.toDate, YYYY-MM-DD or YYYY-MM-DD HH:MM, pending/error note)
+              -> Row with inline validation; also updates "Returning on a date" template text.
+       3. Message section (server_settings.rs:1961-1974, vacation_template_rows:1990-2001):
+          - Out-of-office template select + Use template button (server.vacation.template, server.vacation.useTemplate;
+            3 built-in templates: Brief absence, Returning on a date, Limited email access; demo template preview)
+              -> "Use template…" button on the Message heading's right opens an inline panel with template chooser,
+                 live preview, and "Use template" / "Cancel".
+          - Subject text input (server.vacation.subject, max 511 bytes)
+              -> Row in Message section.
+          - Message plain-text textarea (server.vacation.textBody, max 2047 bytes; editing updates HTML)
+              -> Stacked full-width row in Message section.
+          - Message (HTML) textarea (server.vacation.htmlBody, max 2047 bytes; editing updates plain text)
+              -> Stacked full-width Advanced row (hides when "Show advanced settings" is off).
+          - Unsaved message controls (server.vacation.saveMessage, server.vacation.saveAndSwitch,
+            server.vacation.discardMessage)
+              -> Inline accent panel below Message whenever Subject, Message, or Message (HTML) has unsaved edits;
+                 adds "Save message and turn on/off" when Automatic reply was flipped while edits are unsaved.
+       4. Forward while away section (server_settings.rs:1975-1986, when forward_available):
+          - Forward messages toggle (server.vacation.forwardEnabled)
+              -> First row under Forward while away, with an Active/Off status chip next to the switch.
+          - Forward to text input + Save forwarding button + unsaved hint (server.vacation.forwardTo,
+            server.vacation.forwardSave; 3 hint states: stored / not stored while off / unsaved press Save forwarding)
+              -> Single row with live unsaved chip, dynamic hint, inline Save forwarding button, and Discard when dirty.
+          - Keep in inbox toggle (server.vacation.forwardKeep)
+              -> Row under Forward to.
+       5. Offline / Loading / Server error + Retry (server_settings.rs:1104, 1140-1144, 1157-1159, 1938):
+            -> Previewable via "Offline" state in top bar (keeps read-only template preview, as in demo mode).
+
+     NEW SUGGESTIONS MARKED "New (Bulwark has it)":
+       - Live rendered message Preview toggle ("Show preview" / "Hide preview") under Message
+         (present in Bulwark vacation-settings.tsx and stubbed in ui/settings-schema.json, not yet rendered in Rust).
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+</head>
+<body data-kind="settings" data-active="vacation" data-title="Out of office" data-states="Normal,Sync warnings,Offline"
+  data-note="Try: toggle Automatic reply; edit dates (try Until before From); Use template…; edit Subject or Message → Save/Discard (or toggle reply while unsaved); edit Forward to → Save forwarding.">
+<template id="page">
+<div class="rd-col">
+  <div class="rd-head split">
+    <div class="t">
+      <h1>Out of office</h1>
+      <p>Automatically reply to incoming mail and optionally forward messages while you are away.</p>
+    </div>
+    <div class="act">
+      <select class="dropdown" id="acctSel" aria-label="Account" style="min-width:200px">
+        <option value="personal">robin@example.com</option>
+        <option value="work">robin@work.example.org</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- Offline state (demo state switcher) -->
+  <div id="offlineBox" hidden style="display:flex;flex-direction:column;gap:14px">
+    <div class="infobar">
+      <i class="ic ic-info"></i>
+      <div class="ib-text">
+        <span class="ib-title">Sign in to set an automatic reply</span>
+        <span class="ib-msg">The automatic reply is kept on your mail server. Sign in to an account to turn it on or change it.</span>
+      </div>
+    </div>
+    <section class="rd-sec">
+      <header><div class="t"><h2>Template preview</h2><p>Built-in starting points available once signed in.</p></div></header>
+      <div class="rd-panel">
+        <b>Out of office</b>
+        <span class="small muted">Thank you for your message. I’m out of the office and will reply when I return.</span>
+      </div>
+    </section>
+  </div>
+
+  <div id="liveBody" style="display:flex;flex-direction:column;gap:30px">
+    <!-- Sync warnings (demo state switcher) -->
+    <div id="warnBox" hidden style="display:flex;flex-direction:column;gap:8px">
+      <div class="infobar warning" id="stillRunningBar">
+        <i class="ic ic-warn"></i>
+        <div class="ib-text">
+          <span class="ib-title">Still running</span>
+          <span class="ib-msg">The reply is off here, but the filters script still sends it: switching it off there did not go through. It is tried again with your next change.</span>
+        </div>
+        <div class="ib-actions"><button class="btn std xs" id="retrySyncBtn">Try again</button></div>
+      </div>
+      <div class="infobar warning">
+        <i class="ic ic-warn"></i>
+        <div class="ib-text">
+          <span class="ib-title">Not running yet</span>
+          <span class="ib-msg">Forwarding or reply recipients are stored, but the server’s own vacation script took over. Switch the reply off and on to set it right.</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- SECTION 1: OUT OF OFFICE -->
+    <section class="rd-sec">
+      <header>
+        <div class="t">
+          <h2>Out of office</h2>
+          <p>Sends an automatic reply to people who write to you while you are away.</p>
+        </div>
+        <div class="act" id="saveBadge" style="align-items:center"></div>
+      </header>
+
+      <div class="rd-rows">
+        <div class="rd-row">
+          <div class="l">
+            <b>Automatic reply</b>
+            <span id="replyHelp">On while the dates below apply (or always, without dates).</span>
+          </div>
+          <div class="c">
+            <span class="chip" id="replyChip">Off</span>
+            <span class="toggle" id="vacOn" role="switch" aria-checked="false" tabindex="0"></span>
+          </div>
+        </div>
+
+        <div class="rd-row">
+          <div class="l">
+            <b>Reply to</b>
+            <span>Limit who receives the automatic reply.</span>
+          </div>
+          <div class="c">
+            <select class="dropdown" id="audienceSel" style="min-width:240px"></select>
+          </div>
+        </div>
+
+        <div class="rd-row">
+          <div class="l">
+            <b>From (optional)</b>
+            <span id="fromHint">YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no start. Your time zone.</span>
+          </div>
+          <div class="c">
+            <input class="field mono" id="fromDate" style="width:190px" placeholder="Start immediately">
+          </div>
+        </div>
+
+        <div class="rd-row">
+          <div class="l">
+            <b>Until (optional)</b>
+            <span id="toHint">YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no end.</span>
+          </div>
+          <div class="c">
+            <input class="field mono" id="toDate" style="width:190px" placeholder="Until turned off">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: MESSAGE -->
+    <section class="rd-sec">
+      <header>
+        <div class="t">
+          <h2>Message</h2>
+          <p>The subject and text sent in your automatic reply.</p>
+        </div>
+        <div class="act">
+          <button class="btn std sm" id="tplBtn"><i class="ic ic-note"></i>Use template…</button>
+        </div>
+      </header>
+
+      <!-- Inline template chooser (appears only when asked for) -->
+      <div class="rd-panel accent" id="tplPanel" hidden>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <label class="small muted" for="tplSel">Out-of-office template</label>
+          <select class="dropdown" id="tplSel" style="min-width:210px">
+            <option value="0">Brief absence</option>
+            <option value="1">Returning on a date</option>
+            <option value="2">Limited email access</option>
+          </select>
+        </div>
+        <div style="background:var(--page);border:1px solid var(--line);border-radius:var(--radius-control);padding:8px 10px;display:flex;flex-direction:column;gap:4px">
+          <b class="small" id="tplPrevSubj">Out of office</b>
+          <span class="small muted" id="tplPrevBody" style="white-space:pre-line"></span>
+        </div>
+        <div class="foot">
+          <button class="btn accent sm" id="tplApply">Use template</button>
+          <button class="btn subtle sm" id="tplCancel">Cancel</button>
+        </div>
+      </div>
+
+      <div class="rd-rows">
+        <div class="rd-row">
+          <div class="l">
+            <b>Subject</b>
+            <span id="subjHint">Leave empty to reuse the original subject.</span>
+          </div>
+          <div class="c">
+            <input class="field" id="vacSubj" style="width:280px" placeholder="Out of office">
+          </div>
+        </div>
+
+        <div class="rd-row stack">
+          <div class="l">
+            <b>Message</b>
+            <span id="bodyHint">Plain text. Editing it replaces the formatted version.</span>
+          </div>
+          <div class="c">
+            <textarea class="field" id="vacText" rows="4" placeholder="Write your automatic reply…"></textarea>
+          </div>
+        </div>
+
+        <div class="rd-row stack" data-adv>
+          <div class="l">
+            <b>Message (HTML) <span class="tag-adv">Advanced</span></b>
+            <span>The formatted version recipients see. Only basic formatting and http, https and mailto links are kept. The plain text is made from it.</span>
+          </div>
+          <div class="c">
+            <textarea class="field mono" id="vacHtml" rows="3" placeholder="&lt;p&gt;Thank you for your message.&lt;/p&gt;"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <!-- Inline unsaved message bar (shown only when Subject / Message / HTML differs from saved) -->
+      <div class="rd-panel accent" id="msgUnsaved" hidden>
+        <div style="display:flex;align-items:center;gap:8px">
+          <i class="ic ic-edit" style="color:var(--accent)"></i>
+          <b>Unsaved message</b>
+          <span class="chip warning" style="height:18px">Not saved</span>
+        </div>
+        <span class="small muted" id="msgUnsavedHint">Save or discard your message edits first.</span>
+        <div class="foot">
+          <button class="btn accent sm" id="saveMsgBtn">Save message</button>
+          <button class="btn accent sm" id="saveSwitchBtn" hidden>Save message and turn on</button>
+          <button class="btn std sm" id="discardMsgBtn">Discard edits</button>
+        </div>
+      </div>
+
+      <!-- Bulwark suggestion: live rendered message preview -->
+      <div class="rd-rows">
+        <div class="rd-row">
+          <div class="l">
+            <b>Reply preview <span class="tag-new">New (Bulwark has it)</span></b>
+            <span>See how your reply will look to recipients.</span>
+          </div>
+          <div class="c">
+            <button class="btn ghost sm" id="prevToggle"><i class="ic ic-eye"></i>Show preview</button>
+          </div>
+        </div>
+      </div>
+      <div class="rd-panel" id="prevBox" hidden>
+        <div style="display:flex;align-items:baseline;gap:8px;border-bottom:1px solid var(--line);padding-bottom:6px">
+          <span class="cap muted">Subject</span>
+          <b id="prevSubj">Out of office</b>
+        </div>
+        <div class="small" id="prevBody" style="line-height:1.55"></div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: FORWARD WHILE AWAY -->
+    <section class="rd-sec">
+      <header>
+        <div class="t">
+          <h2>Forward while away</h2>
+          <p>Passes incoming messages on to another address within the period above, with or without the auto-reply. Spam is not forwarded.</p>
+        </div>
+      </header>
+
+      <div class="rd-rows">
+        <div class="rd-row">
+          <div class="l">
+            <b>Forward messages</b>
+            <span>Runs on the server while the dates above apply (without an end date, until switched off).</span>
+          </div>
+          <div class="c">
+            <span class="chip" id="fwdChip">Off</span>
+            <span class="toggle" id="fwdOn" role="switch" aria-checked="false" tabindex="0"></span>
+          </div>
+        </div>
+
+        <div class="rd-row">
+          <div class="l">
+            <b>Forward to <span class="chip warning" id="fwdUnsavedChip" style="height:18px" hidden>Unsaved</span></b>
+            <span id="fwdHint">Type the address, then press Save forwarding.</span>
+          </div>
+          <div class="c">
+            <input class="field" type="email" id="fwdTo" style="width:220px" placeholder="colleague@example.com">
+            <button class="btn std sm" id="fwdSaveBtn" disabled>Save forwarding</button>
+            <button class="btn subtle sm" id="fwdDiscardBtn" hidden>Discard</button>
+          </div>
+        </div>
+
+        <div class="rd-row">
+          <div class="l">
+            <b>Keep in inbox</b>
+            <span>Keep a copy here as well as forwarding it. Otherwise the message is only forwarded and no filter runs on it.</span>
+          </div>
+          <div class="c">
+            <span class="toggle on" id="fwdKeep" role="switch" aria-checked="true" tabindex="0"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- INVENTORY CHECKLIST -->
+  <div class="rd-check">
+    <details open>
+      <summary>Everything from today’s page — inventory &amp; where it lives</summary>
+      <ul>
+        <li><b>Switch account</b> (<code>settings.account</code>, when &gt;1 account) &rarr; Account dropdown on the right of the page header.</li>
+        <li><b>Automatic reply toggle</b> (<code>server.vacation.isEnabled</code>) &rarr; First row under <b>Out of office</b>, with an Active/Off chip; blocks turning on with an empty message and pairs with unsaved message edits.</li>
+        <li><b>Still running + Try again</b> (<code>server.vacation.retry</code>) &amp; <b>Not running yet</b> warning &rarr; Warning infobars at the top of <b>Out of office</b> (preview via <b>Sync warnings</b> in the top bar).</li>
+        <li><b>Reply to</b> (<code>server.vacation.audience</code>: Everyone, Only people at account domains, Only people outside those domains) &rarr; Second row under <b>Out of office</b>.</li>
+        <li><b>From (optional)</b> &amp; <b>Until (optional)</b> (<code>server.vacation.fromDate</code>, <code>server.vacation.toDate</code>) &rarr; Date rows under <b>Out of office</b> with live format &amp; order validation.</li>
+        <li><b>Out-of-office templates</b> (<code>server.vacation.template</code>, <code>server.vacation.useTemplate</code>: Brief absence, Returning on a date, Limited email access) &rarr; <b>Use template…</b> button on the <b>Message</b> heading’s right opens an inline chooser with preview.</li>
+        <li><b>Subject</b> (<code>server.vacation.subject</code>, 511-byte limit) &rarr; First row under <b>Message</b>.</li>
+        <li><b>Message</b> (<code>server.vacation.textBody</code>, 2047-byte limit, updates HTML) &rarr; Stacked full-width textarea under <b>Message</b>.</li>
+        <li><b>Message (HTML)</b> (<code>server.vacation.htmlBody</code>, 2047-byte limit, updates plain text) &rarr; Stacked full-width <b>Advanced</b> row (hides with “Show advanced settings”).</li>
+        <li><b>Unsaved message actions</b> (<code>server.vacation.saveMessage</code>, <code>server.vacation.saveAndSwitch</code>, <code>server.vacation.discardMessage</code>) &rarr; Inline accent panel below <b>Message</b> when edits are unsaved (offers “Save message and turn on/off” when the reply switch was clicked while dirty).</li>
+        <li><b>Forward messages</b> (<code>server.vacation.forwardEnabled</code>) &rarr; First row under <b>Forward while away</b>, with Active/Off chip.</li>
+        <li><b>Forward to + Save forwarding + unsaved state</b> (<code>server.vacation.forwardTo</code>, <code>server.vacation.forwardSave</code>) &rarr; Row with live unsaved chip, dynamic hint (stored / not stored while off / press Save forwarding), inline <b>Save forwarding</b> button, and <b>Discard</b>.</li>
+        <li><b>Keep in inbox</b> (<code>server.vacation.forwardKeep</code>) &rarr; Row under <b>Forward to</b>.</li>
+        <li><b>Offline / demo state</b> (with template preview) &rarr; Preview via <b>Offline</b> in the top bar.</li>
+        <li><b>Reply preview</b> (<span class="tag-new">New (Bulwark has it)</span>) &rarr; Optional <b>Show preview</b> row under <b>Message</b> rendering the subject and formatted reply.</li>
+      </ul>
+    </details>
+  </div>
+</div>
+</template>
+
+<script>
+var ACCOUNTS = {
+  personal: {
+    domains: ['example.com'],
+    saved: {
+      on: true,
+      audience: '0',
+      from: '2026-12-21',
+      to: '2026-12-28',
+      subject: 'Out of office',
+      text: 'Thank you for your message.\n\nI’m out of the office and will reply when I return on Monday, 28 December.',
+      html: '<p>Thank you for your message.</p><p>I’m out of the office and will reply when I return on Monday, 28 December.</p>',
+      fwdOn: false,
+      fwdTo: '',
+      fwdKeep: true
+    }
+  },
+  work: {
+    domains: ['work.example.org', 'studio.example.org'],
+    saved: {
+      on: false,
+      audience: '2',
+      from: '',
+      to: '',
+      subject: 'Away from desk',
+      text: 'Thank you for writing.\n\nI’m away with limited access to email. For urgent matters, please write to maya@work.example.org.',
+      html: '<p>Thank you for writing.</p><p>I’m away with limited access to email. For urgent matters, please write to <a href="mailto:maya@work.example.org">maya@work.example.org</a>.</p>',
+      fwdOn: true,
+      fwdTo: 'maya@work.example.org',
+      fwdKeep: true
+    }
+  }
+};
+
+var curAcct = 'personal', pendingSwitch = null, previewOpen = false, needMsg = false, fwdDirty = false, fwdDraftTo = '';
+var draft = { subject: '', text: '', html: '' };
+
+function acct() { return ACCOUNTS[curAcct]; }
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function byteLen(s) { try { return new TextEncoder().encode(s).length; } catch (e) { return s.length; } }
+function textToHtml(t) {
+  var clean = t.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+  if (!clean) return '';
+  return clean.split(/\n\s*\n/).map(function (b) { return '<p>' + esc(b).replace(/\n/g, '<br>') + '</p>'; }).join('');
+}
+function htmlToText(h) {
+  var tmp = document.createElement('div');
+  tmp.innerHTML = h.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|h[1-6])>/gi, '\n\n');
+  return (tmp.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+}
+function sanitizePreview(h) {
+  var tmp = document.createElement('div');
+  tmp.innerHTML = h.replace(/<(script|style|iframe|object|embed)[\s\S]*?<\/\1>/gi, '');
+  $$('*', tmp).forEach(function (el) {
+    var tag = el.tagName.toLowerCase();
+    if (['a','b','strong','i','em','u','s','p','br','div','span','ul','ol','li','blockquote','hr'].indexOf(tag) < 0) {
+      el.replaceWith(document.createTextNode(el.textContent)); return;
+    }
+    Array.prototype.slice.call(el.attributes).forEach(function (a) {
+      if (!(tag === 'a' && a.name === 'href' && /^(https?:|mailto:)/i.test(a.value))) el.removeAttribute(a.name);
+    });
+  });
+  return tmp.innerHTML;
+}
+function parseDate(s) {
+  s = s.trim();
+  if (!s) return { ok: true, empty: true, ms: null };
+  var m = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/.exec(s);
+  if (!m) return { ok: false };
+  var d = new Date(+m[1], +m[2] - 1, +m[3], m[4] ? +m[4] : 0, m[5] ? +m[5] : 0);
+  if (d.getFullYear() !== +m[1] || d.getMonth() !== +m[2] - 1 || d.getDate() !== +m[3]) return { ok: false };
+  return { ok: true, empty: false, ms: d.getTime(), date: d };
+}
+function validEmail(s) { return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(s.trim()); }
+function isMsgDirty() {
+  var sv = acct().saved;
+  return draft.subject !== sv.subject || draft.text !== sv.text || draft.html !== sv.html;
+}
+function isBodyEmpty() { return !draft.text.trim() && !htmlToText(draft.html).trim(); }
+function flashSaved(msg) {
+  var b = $('#saveBadge');
+  b.innerHTML = '<span class="chip success"><i class="ic ic-check"></i>' + esc(msg || 'Saved') + '</span>';
+  clearTimeout(flashSaved._t);
+  flashSaved._t = setTimeout(function () { b.innerHTML = ''; }, 2400);
+}
+
+function loadAccount() {
+  var a = acct(), sv = a.saved;
+  pendingSwitch = null; needMsg = false; fwdDirty = false; fwdDraftTo = sv.fwdTo;
+  draft = { subject: sv.subject, text: sv.text, html: sv.html };
+  $('#audienceSel').innerHTML =
+    '<option value="0">Everyone</option>' +
+    '<option value="1">Only people at ' + esc(a.domains.join(', ')) + '</option>' +
+    '<option value="2">Only people outside those domains</option>';
+  $('#audienceSel').value = sv.audience;
+  $('#fromDate').value = sv.from;
+  $('#toDate').value = sv.to;
+  $('#vacSubj').value = draft.subject;
+  $('#vacText').value = draft.text;
+  $('#vacHtml').value = draft.html;
+  $('#fwdTo').value = fwdDraftTo;
+  $('#tplPanel').hidden = true;
+  $('#tplBtn').disabled = false;
+  syncUI();
+}
+
+function templateText(idx) {
+  var to = parseDate($('#toDate').value);
+  var returning = to.ok && !to.empty
+    ? 'I’ll reply when I return on ' + to.date.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }) + '.'
+    : 'I don’t have a confirmed return date. I’ll get back to you once I’m available.';
+  var bodies = [
+    'I’m out of the office and will reply when I return.',
+    'I’m out of the office. ' + returning,
+    'I’m away with limited access to email. My reply may take longer than usual.'
+  ];
+  return { subject: 'Out of office', body: 'Thank you for your message.\n\n' + bodies[idx] };
+}
+function updateTplPreview() {
+  var t = templateText(+$('#tplSel').value);
+  $('#tplPrevSubj').textContent = t.subject;
+  $('#tplPrevBody').textContent = t.body;
+}
+
+function syncUI() {
+  var sv = acct().saved;
+  var on = sv.on;
+  $('#vacOn').classList.toggle('on', on);
+  $('#vacOn').setAttribute('aria-checked', on);
+  var rc = $('#replyChip');
+  rc.textContent = on ? 'Active' : 'Off';
+  rc.className = 'chip ' + (on ? 'success' : 'outline');
+
+  // Dates validation
+  var f = parseDate($('#fromDate').value), u = parseDate($('#toDate').value);
+  var orderBad = f.ok && u.ok && !f.empty && !u.empty && u.ms <= f.ms;
+  var fromBad = !f.ok || orderBad, toBad = !u.ok || orderBad;
+  $('#fromDate').classList.toggle('err', fromBad);
+  $('#toDate').classList.toggle('err', toBad);
+  $('#fromHint').textContent = fromBad
+    ? 'Not saved yet: the end must be after the start, and both must be dates.'
+    : 'YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no start. Your time zone.';
+  $('#fromHint').style.color = fromBad ? 'var(--error-ink)' : '';
+  $('#toHint').textContent = toBad
+    ? 'Not saved yet: the end must be after the start, and both must be dates.'
+    : 'YYYY-MM-DD, or YYYY-MM-DD HH:MM; empty for no end.';
+  $('#toHint').style.color = toBad ? 'var(--error-ink)' : '';
+  if (!fromBad && !toBad) { sv.from = $('#fromDate').value.trim(); sv.to = $('#toDate').value.trim(); }
+  updateTplPreview();
+
+  // Message validation & unsaved state
+  var subjOver = byteLen(draft.subject) > 511;
+  var bodyOver = byteLen(draft.text) > 2047 || byteLen(draft.html) > 2047;
+  var emptyErr = (on || needMsg || pendingSwitch === true) && isBodyEmpty();
+  $('#vacSubj').classList.toggle('err', subjOver);
+  $('#subjHint').textContent = subjOver ? 'The subject is too long (at most 511 bytes).' : 'Leave empty to reuse the original subject.';
+  $('#subjHint').style.color = subjOver ? 'var(--error-ink)' : '';
+  $('#vacText').classList.toggle('err', bodyOver || emptyErr);
+  $('#bodyHint').textContent = bodyOver
+    ? 'The message is too long (at most 2047 bytes).'
+    : emptyErr ? 'Write the message first.' : 'Plain text. Editing it replaces the formatted version.';
+  $('#bodyHint').style.color = (bodyOver || emptyErr) ? 'var(--error-ink)' : '';
+
+  var dirty = isMsgDirty();
+  $('#msgUnsaved').hidden = !dirty;
+  if (!dirty) pendingSwitch = null;
+  var swBtn = $('#saveSwitchBtn');
+  if (dirty && pendingSwitch !== null && pendingSwitch !== sv.on) {
+    swBtn.hidden = false;
+    swBtn.textContent = pendingSwitch ? 'Save message and turn on' : 'Save message and turn off';
+    $('#msgUnsavedHint').textContent = 'Save or discard your message edits first. Or save and ' + (pendingSwitch ? 'turn on' : 'turn off') + ' the automatic reply together.';
+  } else {
+    swBtn.hidden = true;
+    $('#msgUnsavedHint').textContent = 'Save or discard your message edits first.';
+  }
+  $('#saveMsgBtn').disabled = subjOver || bodyOver || (on && isBodyEmpty());
+  swBtn.disabled = subjOver || bodyOver || (pendingSwitch === true && isBodyEmpty());
+
+  // Preview
+  $('#prevBox').hidden = !previewOpen;
+  $('#prevToggle').innerHTML = previewOpen ? '<i class="ic ic-eye-off"></i>Hide preview' : '<i class="ic ic-eye"></i>Show preview';
+  $('#prevSubj').textContent = draft.subject.trim() || '(Reuses the sender’s subject)';
+  $('#prevBody').innerHTML = draft.html.trim()
+    ? sanitizePreview(draft.html)
+    : (draft.text.trim() ? '<p>' + esc(draft.text).replace(/\n/g, '<br>') + '</p>' : '<span class="muted">No message yet.</span>');
+
+  // Forwarding
+  $('#fwdOn').classList.toggle('on', sv.fwdOn);
+  $('#fwdOn').setAttribute('aria-checked', sv.fwdOn);
+  var fc = $('#fwdChip');
+  fc.textContent = sv.fwdOn ? 'Active' : 'Off';
+  fc.className = 'chip ' + (sv.fwdOn ? 'success' : 'outline');
+  $('#fwdKeep').classList.toggle('on', sv.fwdKeep);
+  $('#fwdKeep').setAttribute('aria-checked', sv.fwdKeep);
+
+  var toVal = fwdDraftTo.trim();
+  fwdDirty = toVal !== sv.fwdTo;
+  var fwdBad = (sv.fwdOn || (fwdDirty && toVal.length > 0)) && !validEmail(toVal) && (sv.fwdOn || toVal.length > 0);
+  var fwdEmptyWhenOn = sv.fwdOn && !toVal;
+  $('#fwdTo').classList.toggle('err', fwdEmptyWhenOn || (sv.fwdOn && !validEmail(toVal)));
+  $('#fwdUnsavedChip').hidden = !fwdDirty;
+  $('#fwdDiscardBtn').hidden = !fwdDirty;
+  var saveBtn = $('#fwdSaveBtn');
+  var canSaveFwd = fwdDirty && (toVal === '' ? !sv.fwdOn : validEmail(toVal));
+  saveBtn.disabled = !canSaveFwd;
+  saveBtn.className = 'btn ' + (canSaveFwd ? 'accent' : 'std') + ' sm';
+
+  var fh = $('#fwdHint');
+  if (sv.fwdOn && !validEmail(toVal)) {
+    fh.textContent = 'Enter a valid email address before saving forwarding.';
+    fh.style.color = 'var(--error-ink)';
+  } else if (!fwdDirty) {
+    fh.textContent = sv.fwdTo ? 'Saved on the server.' : 'Type the address, then press Save forwarding.';
+    fh.style.color = '';
+  } else if (!sv.fwdTo && !sv.fwdOn) {
+    fh.textContent = 'Not stored yet: it is saved when you switch forwarding on (or press Save forwarding).';
+    fh.style.color = 'var(--warning-ink)';
+  } else {
+    fh.textContent = 'Not saved yet: press Save forwarding.';
+    fh.style.color = 'var(--warning-ink)';
+  }
+}
+
+window.setState = function (st) {
+  $('#offlineBox').hidden = st !== 'Offline';
+  $('#liveBody').hidden = st === 'Offline';
+  $('#warnBox').hidden = st !== 'Sync warnings';
+  if (st === 'Sync warnings') $('#stillRunningBar').hidden = false;
+};
+
+window.onShell = function () {
+  $('#acctSel').onchange = function () { curAcct = this.value; loadAccount(); };
+  $('#retrySyncBtn').onclick = function () { $('#stillRunningBar').hidden = true; flashSaved('Filters script synced'); };
+
+  $('#vacOn').onclick = function () {
+    var sv = acct().saved, want = !sv.on;
+    if (isMsgDirty()) {
+      pendingSwitch = want;
+      syncUI();
+      $('#msgUnsaved').scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (want && isBodyEmpty()) { needMsg = true; syncUI(); $('#vacText').focus(); return; }
+    needMsg = false; sv.on = want; syncUI(); flashSaved(want ? 'Automatic reply on' : 'Automatic reply off');
+  };
+  $('#audienceSel').onchange = function () { acct().saved.audience = this.value; flashSaved('Saved'); };
+  $('#fromDate').oninput = $('#toDate').oninput = function () { syncUI(); };
+
+  $('#tplBtn').onclick = function () { $('#tplPanel').hidden = false; this.disabled = true; updateTplPreview(); };
+  $('#tplSel').onchange = updateTplPreview;
+  $('#tplCancel').onclick = function () { $('#tplPanel').hidden = true; $('#tplBtn').disabled = false; };
+  $('#tplApply').onclick = function () {
+    var t = templateText(+$('#tplSel').value);
+    draft.subject = t.subject;
+    draft.text = t.body;
+    draft.html = textToHtml(t.body);
+    $('#vacSubj').value = draft.subject;
+    $('#vacText').value = draft.text;
+    $('#vacHtml').value = draft.html;
+    $('#tplPanel').hidden = true; $('#tplBtn').disabled = false;
+    needMsg = false; syncUI();
+  };
+
+  $('#vacSubj').oninput = function () { draft.subject = this.value; syncUI(); };
+  $('#vacText').oninput = function () {
+    draft.text = this.value;
+    draft.html = textToHtml(this.value);
+    $('#vacHtml').value = draft.html;
+    needMsg = false; syncUI();
+  };
+  $('#vacHtml').oninput = function () {
+    draft.html = this.value;
+    draft.text = this.value.trim() ? htmlToText(this.value) : draft.text;
+    $('#vacText').value = draft.text;
+    needMsg = false; syncUI();
+  };
+
+  function commitMessage(nextOn) {
+    var sv = acct().saved;
+    sv.subject = draft.subject; sv.text = draft.text; sv.html = draft.html;
+    if (typeof nextOn === 'boolean') sv.on = nextOn;
+    pendingSwitch = null; needMsg = false;
+    syncUI();
+    flashSaved(typeof nextOn === 'boolean' ? ('Message saved · reply ' + (nextOn ? 'on' : 'off')) : 'Message saved');
+  }
+  $('#saveMsgBtn').onclick = function () { commitMessage(); };
+  $('#saveSwitchBtn').onclick = function () { commitMessage(pendingSwitch); };
+  $('#discardMsgBtn').onclick = function () {
+    var sv = acct().saved;
+    draft = { subject: sv.subject, text: sv.text, html: sv.html };
+    $('#vacSubj').value = draft.subject; $('#vacText').value = draft.text; $('#vacHtml').value = draft.html;
+    pendingSwitch = null; needMsg = false; syncUI();
+  };
+
+  $('#prevToggle').onclick = function () { previewOpen = !previewOpen; syncUI(); };
+
+  $('#fwdOn').onclick = function () {
+    var sv = acct().saved, want = !sv.fwdOn;
+    if (want && !validEmail(fwdDraftTo)) {
+      sv.fwdOn = true; syncUI(); $('#fwdTo').focus(); return;
+    }
+    sv.fwdOn = want;
+    if (want && validEmail(fwdDraftTo)) sv.fwdTo = fwdDraftTo.trim();
+    syncUI(); flashSaved(want ? 'Forwarding on' : 'Forwarding off');
+  };
+  $('#fwdTo').oninput = function () { fwdDraftTo = this.value; syncUI(); };
+  $('#fwdSaveBtn').onclick = function () {
+    var sv = acct().saved, val = fwdDraftTo.trim();
+    if (sv.fwdOn && !validEmail(val)) return;
+    sv.fwdTo = val; fwdDraftTo = val; $('#fwdTo').value = val;
+    syncUI(); flashSaved('Forwarding saved');
+  };
+  $('#fwdDiscardBtn').onclick = function () {
+    fwdDraftTo = acct().saved.fwdTo; $('#fwdTo').value = fwdDraftTo; syncUI();
+  };
+  $('#fwdKeep').onclick = function () {
+    acct().saved.fwdKeep = !acct().saved.fwdKeep; syncUI(); flashSaved('Saved');
+  };
+
+  loadAccount();
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>

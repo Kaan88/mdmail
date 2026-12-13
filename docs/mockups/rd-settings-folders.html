@@ -1,0 +1,735 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: Folders &amp; tags</title>
+<!-- mdmail redesign 2026-12: Folders & tags (page::FOLDERS, source tab "organize").
+     All names and addresses are made up.
+
+     INVENTORY OF TODAY'S PAGE (src/settings.rs PAGES["folders"], ui/settings-schema.json "organize",
+     src/app.rs with_server_rows/own_rows, src/server_settings.rs rows("organize"),
+     src/ui/settings_page.rs tag insertion & account switcher, src/ui/window/folder_settings.rs):
+       1. Multi-account switcher (settings.account, shown when >1 account)
+            -> Account dropdown on the right of the page header.
+       2. Your folders section (server_settings.rs):
+          - Hide unsubscribed folders toggle (hideUnsubscribedFolders, schema + app.rs)
+              -> First row under Your folders.
+          - New folder text + Create button (server.folder.newname, server.folder.create)
+              -> "New folder" button on the heading's right opens an inline form (with optional parent);
+                 hovering a folder also offers inline "New subfolder" (already in sidebar menu; Bulwark has it here).
+          - Per-folder Rename (server.folder.rename:<id>)
+              -> Quiet hover Edit icon turns the row into an inline rename field.
+          - Per-folder Delete (server.folder.delete:<id>, custom folders without system roles)
+              -> Quiet hover Delete icon asks inline on the row itself, naming what moves to Trash.
+          - Per-folder Subscription (folder.subscribe:<id>, Subscribe / Unsubscribe)
+              -> Quiet hover Subscribe/Unsubscribe icon on the row + visible "Unsubscribed" chip when off.
+          - Per-folder Icon (folder.icon:<id>, Default + 18 ICON_CHOICES in src/folders.rs)
+              -> Click the folder's icon directly on the row for an inline icon picker popover.
+          - Per-folder Message count (folder.counter:<id>: Default, Unread only, Unread and total, No counter)
+              -> Compact dropdown on the right of each folder row.
+          - Per-folder message total & role label ("System folder (role), N messages")
+              -> Shown on the row's subtitle and role chip (plus unread badge).
+          - Offline note & server load error + Retry (server.rule.reload)
+              -> Shown in place of the list when signed out or unreachable (demo state toggle in top bar).
+       3. Email tags section (schema + src/settings.rs tag_rows + src/ui/settings_page.rs):
+          - Show tags as a tree toggle (nestedTags, override copy in src/settings.rs:613)
+              -> First row under Email tags.
+          - Tag list (tag.rename:<id>, tag.colour:<id> via tag.menu:<id>, tag.delete:<id>, empty state "No tags yet.")
+              -> Compact list with colour dot, name/path, quiet hover Edit (inline rename + 13-colour palette & custom hex)
+                 and Delete asking inline on the row (refusing when child tags exist, per src/tags.rs:282).
+          - New tag (tag.new.name with "/" nesting, tag.new.colour, tag.new.create)
+              -> "New tag" button on the heading's right opens an inline form and closes after Create.
+       4. Standard folder roles section (server_settings.rs, folders::STANDARD_ROLES):
+          - Inbox, Drafts, Sent, Trash, Spam, Archive (folder.role:<role>, full folder paths + None,
+            confirmation when changing guarded roles per folders::role_needs_confirm)
+              -> Advanced section (hidden when "Show advanced settings" is off, matching Bulwark),
+                 with inline row confirmation for guarded role changes.
+
+     NEW SUGGESTIONS MARKED "New (Bulwark has it)":
+       - Move folder to another parent directly inside Settings (mdmail already has Move in the sidebar menu).
+       - Find unrecognised tags (Advanced row under Email tags: scan server messages for unlisted $label: keywords).
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+</head>
+<body data-kind="settings" data-active="folders" data-title="Folders &amp; tags" data-states="Signed in,Offline / error"
+  data-note="Try: New folder; click a folder icon; hover a folder → subfolder, rename, move, subscribe, delete; New tag or edit/delete a tag; toggle Show advanced settings.">
+<template id="page">
+<div class="rd-col">
+  <div class="rd-head split">
+    <div class="t">
+      <h1>Folders &amp; tags</h1>
+      <p>Manage your folders, how they appear in the sidebar, and the tags saved with your messages.</p>
+    </div>
+    <div class="act">
+      <select class="dropdown" id="acctSel" aria-label="Account" style="min-width:200px">
+        <option value="personal">robin@example.com</option>
+        <option value="work">robin@work.example.org</option>
+      </select>
+    </div>
+  </div>
+
+  <!-- Server load error / offline banner (demo state) -->
+  <div id="errBox" hidden>
+    <div class="infobar error">
+      <i class="ic ic-error"></i>
+      <div class="ib-text">
+        <span class="ib-title">Could not load folders from the server</span>
+        <span class="ib-msg">Your folders are kept on mail.example.com. Tags below still work on this computer.</span>
+      </div>
+      <div class="ib-actions"><button class="btn std xs" id="retryBtn"><i class="ic ic-reload"></i>Retry</button></div>
+    </div>
+  </div>
+
+  <!-- SECTION 1: YOUR FOLDERS -->
+  <section class="rd-sec" id="foldersSec">
+    <header>
+      <div class="t">
+        <h2>Your folders <span class="badge quiet" id="folderCount">10</span></h2>
+        <p>Create, rename, move, and delete folders. Click any folder icon to change it.</p>
+      </div>
+      <div class="act">
+        <button class="btn std sm" id="newFolderBtn"><i class="ic ic-plus"></i>New folder</button>
+      </div>
+    </header>
+
+    <div class="rd-rows">
+      <div class="rd-row">
+        <div class="l">
+          <b>Hide unsubscribed folders</b>
+          <span>Folders you unsubscribe from here or in another app, such as Thunderbird, leave the sidebar. Their mail stays on the server.</span>
+        </div>
+        <div class="c"><span class="toggle on" id="hideUnsub" role="switch" aria-checked="true" tabindex="0"></span></div>
+      </div>
+    </div>
+
+    <div class="rd-panel accent" id="newFolderForm" hidden>
+      <div style="display:grid;grid-template-columns:1fr 220px;gap:10px">
+        <div class="rd-fl">
+          <label for="nfName">Folder name</label>
+          <input class="field" id="nfName" placeholder="e.g. Travel, Invoices">
+        </div>
+        <div class="rd-fl">
+          <label for="nfParent">Place inside</label>
+          <select class="dropdown" id="nfParent" style="width:100%"></select>
+        </div>
+      </div>
+      <div class="foot">
+        <button class="btn accent sm" id="nfCreate" disabled>Create</button>
+        <button class="btn subtle sm" id="nfCancel">Cancel</button>
+        <span class="grow"></span>
+        <span class="cap muted">Hover any folder row to add a subfolder directly beneath it.</span>
+      </div>
+    </div>
+
+    <div class="rd-list pop-ok" id="folderList"></div>
+    <div class="cap muted" id="unsubNote"></div>
+  </section>
+
+  <!-- SECTION 2: EMAIL TAGS -->
+  <section class="rd-sec" id="tagsSec">
+    <header>
+      <div class="t">
+        <h2>Email tags <span class="badge quiet" id="tagCount">6</span></h2>
+        <p>Make tags to sort your messages. Tags are saved with your messages on the server.</p>
+      </div>
+      <div class="act">
+        <button class="btn std sm" id="newTagBtn"><i class="ic ic-plus"></i>New tag</button>
+      </div>
+    </header>
+
+    <div class="rd-rows">
+      <div class="rd-row">
+        <div class="l">
+          <b>Show tags as a tree</b>
+          <span>Nest tags underneath other tags, as Work/Clients under Work. Parents open and close like folders; one that is not a tag itself is a heading.</span>
+        </div>
+        <div class="c"><span class="toggle on" id="nestedTags" role="switch" aria-checked="true" tabindex="0"></span></div>
+      </div>
+    </div>
+
+    <div class="rd-panel accent" id="newTagForm" hidden>
+      <div class="rd-fl">
+        <label for="ntName">Tag name</label>
+        <input class="field" id="ntName" placeholder="e.g. Follow up or Work/Clients">
+        <span class="note">A slash nests it: <span class="mono">Work/Clients</span> sits under <span class="mono">Work</span>.</span>
+        <span class="fhelp err" id="ntErr" hidden></span>
+      </div>
+      <div class="rd-fl">
+        <label>Colour</label>
+        <div class="rd-swatches" id="ntSwatches"></div>
+      </div>
+      <div class="foot">
+        <button class="btn accent sm" id="ntCreate" disabled>Create</button>
+        <button class="btn subtle sm" id="ntCancel">Cancel</button>
+      </div>
+    </div>
+
+    <div class="rd-list" id="tagList"></div>
+
+    <!-- Advanced Bulwark suggestion: scan server messages for unlisted $label: keywords -->
+    <div class="rd-rows" data-adv>
+      <div class="rd-row">
+        <div class="l">
+          <b>Find unrecognised tags <span class="tag-adv">Advanced</span> <span class="tag-new">New (Bulwark has it)</span></b>
+          <span>Scan messages on the server for tags applied in another app that aren’t listed here yet.</span>
+        </div>
+        <div class="c"><button class="btn std sm" id="scanTagsBtn"><i class="ic ic-search"></i>Scan messages</button></div>
+      </div>
+    </div>
+    <div class="rd-panel" id="scanResult" hidden data-adv>
+      <div style="display:flex;align-items:center;gap:8px">
+        <i class="ic ic-tag" style="color:var(--accent)"></i>
+        <b>1 unrecognised tag found</b>
+        <span class="cap muted" style="margin-left:auto">Scanned 1,820 messages</span>
+      </div>
+      <div class="rd-item" style="border:1px solid var(--line);border-radius:var(--radius-control);padding-left:12px">
+        <span class="tagdot" style="background:#06b6d4"></span>
+        <div class="l"><b>Q3 audit</b><span class="mono">$label:q3-audit · 14 messages</span></div>
+        <button class="btn accent xs" id="adoptTagBtn"><i class="ic ic-plus"></i>Add tag</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: STANDARD FOLDER ROLES (ADVANCED) -->
+  <section class="rd-sec" id="rolesSec" data-adv>
+    <header>
+      <div class="t">
+        <h2>Standard folder roles <span class="tag-adv">Advanced</span></h2>
+        <p>Choose which folder serves each standard mailbox role. Changing Trash, Spam, or Archive asks first.</p>
+      </div>
+    </header>
+    <div class="rd-rows" id="roleRows"></div>
+  </section>
+
+  <!-- INVENTORY CHECKLIST -->
+  <div class="rd-check">
+    <details open>
+      <summary>Everything from today’s page — inventory &amp; where it lives</summary>
+      <ul>
+        <li><b>Switch account</b> (<code>settings.account</code>, when &gt;1 account) &rarr; Account dropdown on the right of the page header.</li>
+        <li><b>Hide unsubscribed folders</b> (<code>hideUnsubscribedFolders</code>) &rarr; First row under <b>Your folders</b>.</li>
+        <li><b>New folder</b> (<code>server.folder.newname</code>, <code>server.folder.create</code>) &rarr; <b>New folder</b> button on the heading’s right opens an inline form (with optional parent); hover any folder &rarr; <b>New subfolder</b> (already in sidebar menu; Bulwark puts it here too).</li>
+        <li><b>Rename folder</b> (<code>server.folder.rename:&lt;id&gt;</code>) &rarr; Quiet hover edit icon turns the folder row into an inline rename field.</li>
+        <li><b>Move folder</b> (already in sidebar menu <code>FCmd::Move</code>; <span class="tag-new">New (Bulwark has it)</span> in Settings) &rarr; Quiet hover move icon opens an inline parent-folder picker under the row.</li>
+        <li><b>Delete folder</b> (<code>server.folder.delete:&lt;id&gt;</code>, custom folders only) &rarr; Quiet hover delete icon asks inline on the row itself, naming what moves to Trash (refuses if a subfolder has a system role).</li>
+        <li><b>Folder subscription</b> (<code>folder.subscribe:&lt;id&gt;</code>) &rarr; Quiet hover Subscribe / Unsubscribe button on each folder row, plus an <b>Unsubscribed</b> chip when off.</li>
+        <li><b>Folder icon</b> (<code>folder.icon:&lt;id&gt;</code>, Default + 18 choices) &rarr; Click any folder’s icon directly on its row to open the icon picker popover.</li>
+        <li><b>Folder message count</b> (<code>folder.counter:&lt;id&gt;</code>: Default, Unread only, Unread and total, No counter) &rarr; Compact dropdown on the right of each folder row.</li>
+        <li><b>Folder counts &amp; system role info</b> &rarr; Subtitle and role chip on each folder row, plus unread count pill.</li>
+        <li><b>Show tags as a tree</b> (<code>nestedTags</code>) &rarr; First row under <b>Email tags</b>.</li>
+        <li><b>Create tag</b> (<code>tag.new.name</code> with <code>/</code> nesting, <code>tag.new.colour</code>, <code>tag.new.create</code>) &rarr; <b>New tag</b> button on the heading’s right opens an inline form with colour swatches and custom hex.</li>
+        <li><b>Rename, recolour, and delete tags</b> (<code>tag.rename:&lt;id&gt;</code>, <code>tag.colour:&lt;id&gt;</code>, <code>tag.delete:&lt;id&gt;</code>, empty state) &rarr; Tag list rows with quiet hover Edit (inline rename + palette/hex) and Delete asking on the row (blocked while child tags exist).</li>
+        <li><b>Standard folder roles</b> (<code>folder.role:inbox|drafts|sent|trash|junk|archive</code>) &rarr; <b>Standard folder roles</b> section (marked <b>Advanced</b>, matching Bulwark), with inline confirmation when changing guarded roles.</li>
+        <li><b>Offline / server load error &amp; Retry</b> (<code>server.rule.reload</code>) &rarr; Info bar above <b>Your folders</b> (preview via <b>Offline / error</b> in the top bar); tags remain editable locally.</li>
+        <li><b>Find unrecognised tags</b> (<span class="tag-new">New (Bulwark has it)</span>, <b>Advanced</b>) &rarr; Optional scan row under <b>Email tags</b> to adopt unlisted server keywords.</li>
+      </ul>
+    </details>
+  </div>
+</div>
+</template>
+
+<script>
+var ICONS = [
+  ['Folder', 'ic-folder'], ['Star', 'ic-star'], ['Heart', 'ic-sparkle'], ['Bookmark', 'ic-bookmark'],
+  ['Tag', 'ic-tag'], ['Flag', 'ic-flag'], ['Briefcase', 'ic-building'], ['Users', 'ic-people'],
+  ['Bell', 'ic-bell'], ['Zap', 'ic-lightning'], ['Globe', 'ic-globe'], ['Lock', 'ic-lock'],
+  ['Eye', 'ic-eye'], ['MessageSquare', 'ic-note'], ['Mail', 'ic-mail'], ['Inbox', 'ic-inbox'],
+  ['Archive', 'ic-archive'], ['FileText', 'ic-doc']
+];
+var ROLE_ICON = { inbox: 'ic-inbox', drafts: 'ic-draft', sent: 'ic-sent', archive: 'ic-archive', junk: 'ic-spam', trash: 'ic-delete' };
+var ROLES = [['inbox', 'Inbox'], ['drafts', 'Drafts'], ['sent', 'Sent'], ['trash', 'Trash'], ['junk', 'Spam'], ['archive', 'Archive']];
+var COUNTS = [['', 'Default'], ['unread', 'Unread only'], ['all', 'Unread and total'], ['none', 'No counter']];
+var PALETTE = [
+  ['red', 'Red', '#ef4444'], ['orange', 'Orange', '#f97316'], ['amber', 'Amber', '#f59e0b'], ['yellow', 'Yellow', '#eab308'],
+  ['lime', 'Lime', '#84cc16'], ['green', 'Green', '#22c55e'], ['teal', 'Teal', '#14b8a6'], ['cyan', 'Cyan', '#06b6d4'],
+  ['blue', 'Blue', '#3b82f6'], ['indigo', 'Indigo', '#6366f1'], ['purple', 'Purple', '#a855f7'], ['pink', 'Pink', '#ec4899'],
+  ['gray', 'Gray', '#6b7280']
+];
+
+var ACCOUNTS = {
+  personal: {
+    folders: [
+      { id: 'in', name: 'Inbox', role: 'inbox', parentId: '', total: 142, unread: 4, sub: true, icon: '', count: '' },
+      { id: 'dr', name: 'Drafts', role: 'drafts', parentId: '', total: 2, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'sn', name: 'Sent', role: 'sent', parentId: '', total: 318, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'ar', name: 'Archive', role: 'archive', parentId: '', total: 1240, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'sp', name: 'Spam', role: 'junk', parentId: '', total: 7, unread: 7, sub: true, icon: '', count: '' },
+      { id: 'tr', name: 'Trash', role: 'trash', parentId: '', total: 19, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'pr', name: 'Projects', role: '', parentId: '', total: 64, unread: 2, sub: true, icon: 'Briefcase', count: 'all' },
+      { id: 'pr1', name: 'Launch plan', role: '', parentId: 'pr', total: 28, unread: 2, sub: true, icon: 'Flag', count: '' },
+      { id: 'pr2', name: 'Old drafts', role: '', parentId: 'pr', total: 36, unread: 0, sub: false, icon: '', count: 'none' },
+      { id: 'cl', name: 'Clients', role: '', parentId: '', total: 95, unread: 1, sub: true, icon: 'Users', count: '' },
+      { id: 'rc', name: 'Receipts', role: '', parentId: '', total: 53, unread: 0, sub: true, icon: 'Bookmark', count: 'unread' }
+    ],
+    tags: [
+      { id: 'urgent', label: 'Urgent', color: 'red' },
+      { id: 'work', label: 'Work', color: 'blue' },
+      { id: 'work/clients', label: 'Clients', color: 'teal' },
+      { id: 'work/invoices', label: 'Invoices', color: 'amber' },
+      { id: 'personal', label: 'Personal', color: 'green' },
+      { id: 'travel', label: 'Travel', color: 'purple' }
+    ]
+  },
+  work: {
+    folders: [
+      { id: 'win', name: 'Inbox', role: 'inbox', parentId: '', total: 58, unread: 3, sub: true, icon: '', count: '' },
+      { id: 'wdr', name: 'Drafts', role: 'drafts', parentId: '', total: 1, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'wsn', name: 'Sent', role: 'sent', parentId: '', total: 204, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'war', name: 'Archive', role: 'archive', parentId: '', total: 610, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'wsp', name: 'Spam', role: 'junk', parentId: '', total: 2, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'wtr', name: 'Trash', role: 'trash', parentId: '', total: 6, unread: 0, sub: true, icon: '', count: '' },
+      { id: 'wcr', name: 'Code reviews', role: '', parentId: '', total: 41, unread: 5, sub: true, icon: 'Zap', count: 'unread' },
+      { id: 'whr', name: 'HR & admin', role: '', parentId: '', total: 17, unread: 0, sub: false, icon: 'Lock', count: '' }
+    ],
+    tags: [
+      { id: 'review', label: 'Needs review', color: 'orange' },
+      { id: 'ops', label: 'Operations', color: 'indigo' },
+      { id: 'ops/incidents', label: 'Incidents', color: 'red' }
+    ]
+  }
+};
+
+var curAcct = 'personal', expanded = { pr: true }, iconPopId = null, editFolderId = null, moveFolderId = null, subFolderParent = null, confirmFolderId = null;
+var editTagId = null, confirmTagId = null, ntColor = 'blue', roleConfirm = null, nextSeq = 100, freshId = null;
+
+function state() { return ACCOUNTS[curAcct]; }
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
+function iconClass(f) {
+  if (f.icon) { var m = ICONS.find(function (x) { return x[0] === f.icon; }); if (m) return m[1]; }
+  return ROLE_ICON[f.role] || 'ic-folder';
+}
+function tagHex(c) {
+  if (/^#[0-9a-f]{6}$/i.test(c)) return c;
+  var p = PALETTE.find(function (x) { return x[0] === c; });
+  return p ? p[2] : '#6b7280';
+}
+function subtree(id) {
+  var fs = state().folders, out = [id];
+  for (var i = 0; i < out.length; i++) {
+    fs.forEach(function (f) { if (f.parentId === out[i] && out.indexOf(f.id) < 0) out.push(f.id); });
+  }
+  return out;
+}
+function folderPath(id) {
+  var fs = state().folders, parts = [], cur = fs.find(function (f) { return f.id === id; }), guard = 0;
+  while (cur && guard++ < 12) { parts.unshift(cur.name); cur = cur.parentId ? fs.find(function (f) { return f.id === cur.parentId; }) : null; }
+  return parts.join(' / ');
+}
+function flatFolders() {
+  var fs = state().folders, out = [];
+  function rank(f) { var r = ROLES.findIndex(function (x) { return x[0] === f.role; }); return r >= 0 ? r : 99; }
+  function visit(pid, depth) {
+    var kids = fs.filter(function (f) { return (f.parentId || '') === pid; })
+      .sort(function (a, b) { return rank(a) - rank(b) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()); });
+    kids.forEach(function (f) {
+      var hasKids = fs.some(function (c) { return c.parentId === f.id; });
+      out.push({ f: f, depth: depth, hasKids: hasKids });
+      if (hasKids && expanded[f.id]) visit(f.id, depth + 1);
+    });
+  }
+  visit('', 0);
+  return out;
+}
+function parentSelectOptions(excludeIds) {
+  var fs = state().folders, ex = excludeIds || [];
+  var opts = '<option value="">Top level</option>';
+  fs.forEach(function (f) {
+    if (ex.indexOf(f.id) < 0) opts += '<option value="' + esc(f.id) + '">' + esc(folderPath(f.id)) + '</option>';
+  });
+  return opts;
+}
+
+function renderFolders() {
+  var list = $('#folderList'), fs = state().folders, hideOn = $('#hideUnsub').classList.contains('on');
+  $('#folderCount').textContent = fs.length;
+  $('#nfParent').innerHTML = parentSelectOptions([]);
+  var rows = flatFolders(), html = '';
+  rows.forEach(function (item) {
+    var f = item.f, d = item.depth, isFresh = freshId === f.id;
+    if (confirmFolderId === f.id) {
+      var sub = subtree(f.id), subHasRole = sub.some(function (id) { var x = fs.find(function (m) { return m.id === id; }); return x && x.role; });
+      if (subHasRole) {
+        html += '<div class="rd-item confirm focus" style="--depth:' + d + '">' +
+          '<i class="ic ic-warn" style="color:var(--error-ink)"></i>' +
+          '<div class="l"><b>Cannot delete “' + esc(f.name) + '”</b><span>It contains a system folder and cannot be deleted.</span></div>' +
+          '<div style="display:flex;gap:6px"><button class="btn std sm" data-cancel-del>Close</button></div></div>';
+      } else {
+        var extra = sub.length > 1 ? ' and its ' + (sub.length - 1) + ' subfolder' + (sub.length > 2 ? 's' : '') : '';
+        html += '<div class="rd-item confirm focus" style="--depth:' + d + '">' +
+          '<i class="ic ic-warn" style="color:var(--error-ink)"></i>' +
+          '<div class="l"><b>Delete “' + esc(f.name) + '”' + extra + '?</b><span>Messages only in ' + (sub.length > 1 ? 'these folders' : 'this folder') + ' move to Trash.</span></div>' +
+          '<div style="display:flex;gap:6px"><button class="btn danger sm" data-yes-del="' + esc(f.id) + '">Delete</button><button class="btn std sm" data-cancel-del>Keep</button></div></div>';
+      }
+      return;
+    }
+    if (editFolderId === f.id) {
+      html += '<div class="rd-item sub-form focus" style="--depth:' + d + '">' +
+        '<i class="ic ' + iconClass(f) + '" style="color:var(--muted)"></i>' +
+        '<input class="field" style="flex:1" data-ren-in value="' + esc(f.name) + '">' +
+        '<button class="btn accent sm" data-ren-save="' + esc(f.id) + '">Save</button>' +
+        '<button class="btn subtle sm" data-ren-cancel>Cancel</button></div>';
+      return;
+    }
+    var chev = item.hasKids
+      ? '<button class="btn icon xs subtle" data-exp="' + esc(f.id) + '" title="' + (expanded[f.id] ? 'Collapse' : 'Expand') + '"><i class="ic ' + (expanded[f.id] ? 'ic-down' : 'ic-right') + ' s12"></i></button>'
+      : '<span style="width:24px;flex:none"></span>';
+    var roleChip = f.role ? '<span class="chip outline" style="height:18px">' + esc(ROLES.find(function (x) { return x[0] === f.role; })[1]) + '</span>' : '';
+    var unreadChip = f.unread > 0 ? '<span class="badge quiet">' + f.unread + '</span>' : '';
+    var unsubChip = !f.sub ? '<span class="chip warning" style="height:18px">Unsubscribed</span>' : '';
+    var meta = (f.role ? 'System folder (' + f.role + ') · ' : '') + f.total + ' message' + (f.total === 1 ? '' : 's') +
+      (item.hasKids ? ' · ' + (subtree(f.id).length - 1) + ' subfolder' + (subtree(f.id).length > 2 ? 's' : '') : '') +
+      (!f.sub && hideOn && !f.role ? ' · hidden from sidebar' : '');
+    var pop = '';
+    if (iconPopId === f.id) {
+      pop = '<div class="rd-pop-card"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">' +
+        '<span class="cap muted">Folder icon</span><button class="btn subtle xs" data-pick-ic="" data-fid="' + esc(f.id) + '">Default</button></div>' +
+        '<div class="rd-icon-grid">' + ICONS.map(function (ic) {
+          return '<button class="' + (f.icon === ic[0] ? 'on' : '') + '" title="' + ic[0] + '" data-pick-ic="' + ic[0] + '" data-fid="' + esc(f.id) + '"><i class="ic ' + ic[1] + '"></i></button>';
+        }).join('') + '</div></div>';
+    }
+    var countOpts = COUNTS.map(function (c) { return '<option value="' + c[0] + '"' + (f.count === c[0] ? ' selected' : '') + '>' + c[1] + '</option>'; }).join('');
+    html += '<div class="rd-item' + (isFresh ? ' fresh' : '') + (iconPopId === f.id ? ' focus' : '') + '" style="--depth:' + d + (!f.sub && hideOn && !f.role ? ';opacity:.68' : '') + '">' +
+      chev +
+      '<div class="rd-pop"><button class="rd-icon-btn' + (f.role ? ' role' : '') + (iconPopId === f.id ? ' open' : '') + '" data-ic-btn="' + esc(f.id) + '" title="Change folder icon"><i class="ic ' + iconClass(f) + '"></i></button>' + pop + '</div>' +
+      '<div class="l"><b>' + esc(f.name) + ' ' + roleChip + unreadChip + unsubChip + '</b><span>' + esc(meta) + '</span></div>' +
+      '<div class="acts">' +
+        '<button class="btn icon xs subtle" data-sub-add="' + esc(f.id) + '" title="New subfolder"><i class="ic ic-plus"></i></button>' +
+        '<button class="btn icon xs subtle" data-ren="' + esc(f.id) + '" title="Rename"><i class="ic ic-edit"></i></button>' +
+        (!f.role ? '<button class="btn icon xs subtle" data-mov="' + esc(f.id) + '" title="Move folder (New: Bulwark has it)"><i class="ic ic-move-to"></i></button>' : '') +
+        '<button class="btn icon xs subtle" data-sub-tog="' + esc(f.id) + '" title="' + (f.sub ? 'Unsubscribe' : 'Subscribe') + '"><i class="ic ' + (f.sub ? 'ic-eye-off' : 'ic-eye') + '"></i></button>' +
+        (!f.role ? '<button class="btn icon xs subtle danger-hover" data-del="' + esc(f.id) + '" title="Delete folder"><i class="ic ic-delete"></i></button>' : '') +
+      '</div>' +
+      '<div class="ctl"><select class="dropdown" style="min-width:132px;height:26px;font-size:12px" aria-label="Message count for ' + esc(f.name) + '" data-cnt="' + esc(f.id) + '">' + countOpts + '</select></div>' +
+    '</div>';
+
+    if (subFolderParent === f.id) {
+      html += '<div class="rd-item sub-form focus" style="--depth:' + (d + 1) + '">' +
+        '<i class="ic ic-folder" style="color:var(--accent)"></i>' +
+        '<input class="field" style="flex:1" data-sf-in placeholder="Subfolder of ' + esc(f.name) + '">' +
+        '<button class="btn accent sm" data-sf-save="' + esc(f.id) + '">Create</button>' +
+        '<button class="btn subtle sm" data-sf-cancel>Cancel</button></div>';
+    }
+    if (moveFolderId === f.id) {
+      var blocked = subtree(f.id);
+      html += '<div class="rd-item sub-form focus" style="--depth:' + d + '">' +
+        '<i class="ic ic-move-to" style="color:var(--accent)"></i>' +
+        '<span class="small">Move <b>' + esc(f.name) + '</b> into</span>' +
+        '<span class="tag-new">New (Bulwark has it)</span>' +
+        '<select class="dropdown" style="flex:1;min-width:160px" data-mov-sel>' + parentSelectOptions(blocked) + '</select>' +
+        '<button class="btn accent sm" data-mov-save="' + esc(f.id) + '">Move</button>' +
+        '<button class="btn subtle sm" data-mov-cancel>Cancel</button></div>';
+    }
+  });
+  list.innerHTML = html || '<div class="rd-item"><span class="rd-empty">No folders yet.</span></div>';
+
+  var hiddenCount = fs.filter(function (f) { return !f.sub && !f.role; }).length;
+  $('#unsubNote').textContent = hiddenCount
+    ? (hideOn ? hiddenCount + ' unsubscribed folder' + (hiddenCount > 1 ? 's are' : ' is') + ' hidden from the sidebar.'
+              : hiddenCount + ' unsubscribed folder' + (hiddenCount > 1 ? 's still show' : ' still shows') + ' in the sidebar while “Hide unsubscribed folders” is off.')
+    : '';
+
+  wireFolders();
+  renderRoles();
+}
+
+function wireFolders() {
+  var list = $('#folderList'), fs = state().folders;
+  $$('[data-exp]', list).forEach(function (b) { b.onclick = function () { expanded[b.dataset.exp] = !expanded[b.dataset.exp]; renderFolders(); }; });
+  $$('[data-ic-btn]', list).forEach(function (b) { b.onclick = function (e) { e.stopPropagation(); iconPopId = iconPopId === b.dataset.icBtn ? null : b.dataset.icBtn; renderFolders(); }; });
+  $$('[data-pick-ic]', list).forEach(function (b) {
+    b.onclick = function (e) {
+      e.stopPropagation();
+      var f = fs.find(function (x) { return x.id === b.dataset.fid; });
+      if (f) f.icon = b.dataset.pickIc;
+      iconPopId = null; renderFolders();
+    };
+  });
+  $$('[data-cnt]', list).forEach(function (s) { s.onchange = function () { var f = fs.find(function (x) { return x.id === s.dataset.cnt; }); if (f) f.count = s.value; }; });
+  $$('[data-sub-tog]', list).forEach(function (b) { b.onclick = function () { var f = fs.find(function (x) { return x.id === b.dataset.subTog; }); if (f) { f.sub = !f.sub; renderFolders(); } }; });
+  $$('[data-sub-add]', list).forEach(function (b) {
+    b.onclick = function () {
+      subFolderParent = b.dataset.subAdd; expanded[subFolderParent] = true;
+      editFolderId = moveFolderId = confirmFolderId = iconPopId = null;
+      renderFolders(); var inp = $('[data-sf-in]', list); if (inp) inp.focus();
+    };
+  });
+  var sfCancel = $('[data-sf-cancel]', list), sfSave = $('[data-sf-save]', list), sfIn = $('[data-sf-in]', list);
+  if (sfCancel) sfCancel.onclick = function () { subFolderParent = null; renderFolders(); };
+  if (sfSave && sfIn) {
+    var addSub = function () {
+      var nm = sfIn.value.trim(); if (!nm) return;
+      var id = 'f' + (++nextSeq);
+      fs.push({ id: id, name: nm, role: '', parentId: sfSave.dataset.sfSave, total: 0, unread: 0, sub: true, icon: '', count: '' });
+      expanded[sfSave.dataset.sfSave] = true; subFolderParent = null; freshId = id; renderFolders(); freshId = null;
+    };
+    sfSave.onclick = addSub;
+    sfIn.onkeydown = function (e) { if (e.key === 'Enter') addSub(); if (e.key === 'Escape') { subFolderParent = null; renderFolders(); } };
+  }
+  $$('[data-ren]', list).forEach(function (b) {
+    b.onclick = function () {
+      editFolderId = b.dataset.ren; subFolderParent = moveFolderId = confirmFolderId = iconPopId = null;
+      renderFolders(); var inp = $('[data-ren-in]', list); if (inp) { inp.focus(); inp.select(); }
+    };
+  });
+  var rSave = $('[data-ren-save]', list), rCancel = $('[data-ren-cancel]', list), rIn = $('[data-ren-in]', list);
+  if (rCancel) rCancel.onclick = function () { editFolderId = null; renderFolders(); };
+  if (rSave && rIn) {
+    var doRen = function () {
+      var nm = rIn.value.trim(); if (!nm) return;
+      var f = fs.find(function (x) { return x.id === rSave.dataset.renSave; });
+      if (f) { f.name = nm; freshId = f.id; }
+      editFolderId = null; renderFolders(); freshId = null;
+    };
+    rSave.onclick = doRen;
+    rIn.onkeydown = function (e) { if (e.key === 'Enter') doRen(); if (e.key === 'Escape') { editFolderId = null; renderFolders(); } };
+  }
+  $$('[data-mov]', list).forEach(function (b) {
+    b.onclick = function () {
+      moveFolderId = b.dataset.mov; editFolderId = subFolderParent = confirmFolderId = iconPopId = null;
+      renderFolders();
+      var f = fs.find(function (x) { return x.id === moveFolderId; });
+      var sel = $('[data-mov-sel]', list);
+      if (sel && f) sel.value = f.parentId || '';
+    };
+  });
+  var mSave = $('[data-mov-save]', list), mCancel = $('[data-mov-cancel]', list), mSel = $('[data-mov-sel]', list);
+  if (mCancel) mCancel.onclick = function () { moveFolderId = null; renderFolders(); };
+  if (mSave && mSel) {
+    mSave.onclick = function () {
+      var f = fs.find(function (x) { return x.id === mSave.dataset.movSave; });
+      if (f) { f.parentId = mSel.value; if (f.parentId) expanded[f.parentId] = true; freshId = f.id; }
+      moveFolderId = null; renderFolders(); freshId = null;
+    };
+  }
+  $$('[data-del]', list).forEach(function (b) { b.onclick = function () { confirmFolderId = b.dataset.del; editFolderId = moveFolderId = subFolderParent = iconPopId = null; renderFolders(); }; });
+  $$('[data-cancel-del]', list).forEach(function (b) { b.onclick = function () { confirmFolderId = null; renderFolders(); }; });
+  $$('[data-yes-del]', list).forEach(function (b) {
+    b.onclick = function () {
+      var gone = subtree(b.dataset.yesDel);
+      state().folders = state().folders.filter(function (f) { return gone.indexOf(f.id) < 0; });
+      confirmFolderId = null; renderFolders();
+    };
+  });
+}
+
+function renderRoles() {
+  var box = $('#roleRows'), fs = state().folders, html = '';
+  ROLES.forEach(function (r) {
+    var role = r[0], label = r[1], holder = fs.find(function (f) { return f.role === role; });
+    if (roleConfirm && roleConfirm.role === role) {
+      var target = fs.find(function (f) { return f.id === roleConfirm.targetId; });
+      var msg = target
+        ? 'Assign ' + label + ' to “' + folderPath(target.id) + '”?' + (holder ? ' “' + holder.name + '” will lose the ' + label + ' role.' : '')
+        : 'Remove the ' + label + ' role from “' + (holder ? holder.name : '') + '”?';
+      html += '<div class="rd-row confirm"><div class="l"><b>' + label + '</b><span>' + esc(msg) + '</span></div>' +
+        '<div class="c"><button class="btn danger sm" data-rc-yes>Confirm</button><button class="btn std sm" data-rc-no>Cancel</button></div></div>';
+      return;
+    }
+    var opts = '<option value="">None</option>' + fs.map(function (f) {
+      return '<option value="' + esc(f.id) + '"' + (holder && holder.id === f.id ? ' selected' : '') + '>' + esc(folderPath(f.id)) + '</option>';
+    }).join('');
+    html += '<div class="rd-row"><div class="l"><b>' + label + '</b></div>' +
+      '<div class="c"><select class="dropdown" style="min-width:210px" data-role="' + role + '">' + opts + '</select></div></div>';
+  });
+  box.innerHTML = html;
+  $$('[data-role]', box).forEach(function (sel) {
+    sel.onchange = function () {
+      var role = sel.dataset.role, targetId = sel.value, holder = fs.find(function (f) { return f.role === role; });
+      var guarded = (role === 'trash' || role === 'junk' || role === 'archive') || !!holder || !targetId;
+      if (guarded) { roleConfirm = { role: role, targetId: targetId }; renderRoles(); return; }
+      applyRole(role, targetId);
+    };
+  });
+  var yes = $('[data-rc-yes]', box), no = $('[data-rc-no]', box);
+  if (yes) yes.onclick = function () { var rc = roleConfirm; roleConfirm = null; applyRole(rc.role, rc.targetId); };
+  if (no) no.onclick = function () { roleConfirm = null; renderRoles(); };
+}
+function applyRole(role, targetId) {
+  state().folders.forEach(function (f) { if (f.role === role) f.role = ''; });
+  if (targetId) { var t = state().folders.find(function (f) { return f.id === targetId; }); if (t) t.role = role; }
+  renderFolders();
+}
+
+function tagFullPath(tags, t) {
+  var parts = t.id.split('/'), pre = '';
+  return parts.map(function (p) {
+    pre = pre ? pre + '/' + p : p;
+    var hit = tags.find(function (x) { return x.id === pre; });
+    return hit ? hit.label : p;
+  }).join(' / ');
+}
+function swatchHtml(current, attr) {
+  var custom = /^#[0-9a-f]{6}$/i.test(current) ? current : '';
+  return PALETTE.map(function (c) {
+    return '<button type="button" class="rd-swatch' + (current === c[0] ? ' on' : '') + '" style="background:' + c[2] + '" title="' + c[1] + '" ' + attr + '="' + c[0] + '"></button>';
+  }).join('') + '<input class="field mono" style="width:86px;height:24px;font-size:12px" placeholder="#rrggbb" maxlength="7" data-hex="' + attr + '" value="' + esc(custom) + '">';
+}
+function renderTags() {
+  var list = $('#tagList'), tags = state().tags, tree = $('#nestedTags').classList.contains('on');
+  $('#tagCount').textContent = tags.length;
+  var advOn = $('#adv') && $('#adv').classList.contains('on');
+  if (!tags.length) {
+    list.innerHTML = '<div class="rd-item"><span class="rd-empty">No tags yet.</span></div>';
+    return;
+  }
+  var html = '';
+  tags.forEach(function (t) {
+    var depth = tree ? t.id.split('/').length - 1 : 0;
+    var display = tree ? t.label : tagFullPath(tags, t);
+    var hasKids = tags.some(function (x) { return x.id.indexOf(t.id + '/') === 0; });
+    if (confirmTagId === t.id) {
+      if (hasKids) {
+        html += '<div class="rd-item confirm focus" style="--depth:' + depth + '">' +
+          '<i class="ic ic-warn" style="color:var(--error-ink)"></i>' +
+          '<div class="l"><b>Cannot delete “' + esc(t.label) + '”</b><span>Delete the tags inside it first.</span></div>' +
+          '<button class="btn std sm" data-tc-no>Close</button></div>';
+      } else {
+        html += '<div class="rd-item confirm focus" style="--depth:' + depth + '">' +
+          '<i class="ic ic-warn" style="color:var(--error-ink)"></i>' +
+          '<div class="l"><b>Delete tag “' + esc(t.label) + '”?</b><span>It is removed from this list. Messages keep their server keyword.</span></div>' +
+          '<div style="display:flex;gap:6px"><button class="btn danger sm" data-tc-yes="' + esc(t.id) + '">Delete</button><button class="btn std sm" data-tc-no>Keep</button></div></div>';
+      }
+      return;
+    }
+    if (editTagId === t.id) {
+      html += '<div class="rd-item sub-form focus" style="--depth:' + depth + ';flex-direction:column;align-items:stretch">' +
+        '<div style="display:flex;gap:8px;align-items:center">' +
+          '<span class="tagdot" id="etDot" style="background:' + tagHex(t.color) + '"></span>' +
+          '<input class="field" style="flex:1" id="etName" value="' + esc(t.label) + '">' +
+          '<button class="btn accent sm" id="etSave" data-tid="' + esc(t.id) + '">Save</button>' +
+          '<button class="btn subtle sm" id="etCancel">Cancel</button>' +
+        '</div>' +
+        '<div class="rd-swatches" id="etSwatches">' + swatchHtml(t.color, 'data-ec') + '</div>' +
+      '</div>';
+      return;
+    }
+    html += '<div class="rd-item' + (freshId === 'tag:' + t.id ? ' fresh' : '') + '" style="--depth:' + depth + '">' +
+      '<span class="tagdot" style="background:' + tagHex(t.color) + '"></span>' +
+      '<div class="l"><b>' + esc(display) + '</b>' +
+        (advOn ? '<span class="mono" data-adv>$label:' + esc(t.id) + '</span>' : '<span class="mono" data-adv style="display:none">$label:' + esc(t.id) + '</span>') +
+      '</div>' +
+      '<div class="acts">' +
+        '<button class="btn icon xs subtle" data-tedit="' + esc(t.id) + '" title="Rename or change colour"><i class="ic ic-edit"></i></button>' +
+        '<button class="btn icon xs subtle danger-hover" data-tdel="' + esc(t.id) + '" title="Delete tag"><i class="ic ic-delete"></i></button>' +
+      '</div></div>';
+  });
+  list.innerHTML = html;
+  wireTags();
+}
+function wireTags() {
+  var list = $('#tagList'), tags = state().tags;
+  $$('[data-tedit]', list).forEach(function (b) {
+    b.onclick = function () { editTagId = b.dataset.tedit; confirmTagId = null; renderTags(); var inp = $('#etName'); if (inp) { inp.focus(); inp.select(); } };
+  });
+  $$('[data-tdel]', list).forEach(function (b) { b.onclick = function () { confirmTagId = b.dataset.tdel; editTagId = null; renderTags(); }; });
+  $$('[data-tc-no]', list).forEach(function (b) { b.onclick = function () { confirmTagId = null; renderTags(); }; });
+  $$('[data-tc-yes]', list).forEach(function (b) {
+    b.onclick = function () { state().tags = state().tags.filter(function (x) { return x.id !== b.dataset.tcYes; }); confirmTagId = null; renderTags(); };
+  });
+  var etSave = $('#etSave'), etCancel = $('#etCancel'), etName = $('#etName');
+  if (etCancel) etCancel.onclick = function () { editTagId = null; renderTags(); };
+  if (etSave && etName) {
+    var cur = tags.find(function (x) { return x.id === etSave.dataset.tid; }), picked = cur ? cur.color : 'blue';
+    $$('[data-ec]', list).forEach(function (sw) {
+      sw.onclick = function () {
+        picked = sw.dataset.ec;
+        $$('[data-ec]', list).forEach(function (x) { x.classList.toggle('on', x === sw); });
+        $('#etDot').style.background = tagHex(picked);
+        var hx = $('[data-hex="data-ec"]', list); if (hx) hx.value = '';
+      };
+    });
+    var ehx = $('[data-hex="data-ec"]', list);
+    if (ehx) ehx.oninput = function () {
+      if (/^#[0-9a-f]{6}$/i.test(ehx.value.trim())) {
+        picked = ehx.value.trim(); $$('[data-ec]', list).forEach(function (x) { x.classList.remove('on'); });
+        $('#etDot').style.background = picked;
+      }
+    };
+    var commit = function () {
+      var nm = etName.value.trim(); if (!nm || !cur) return;
+      cur.label = nm; cur.color = picked; freshId = 'tag:' + cur.id; editTagId = null; renderTags(); freshId = null;
+    };
+    etSave.onclick = commit;
+    etName.onkeydown = function (e) { if (e.key === 'Enter') commit(); if (e.key === 'Escape') { editTagId = null; renderTags(); } };
+  }
+}
+
+function drawNewTagSwatches() {
+  var box = $('#ntSwatches');
+  box.innerHTML = swatchHtml(ntColor, 'data-nc');
+  $$('[data-nc]', box).forEach(function (sw) {
+    sw.onclick = function () { ntColor = sw.dataset.nc; drawNewTagSwatches(); };
+  });
+  var hx = $('[data-hex="data-nc"]', box);
+  if (hx) hx.oninput = function () {
+    if (/^#[0-9a-f]{6}$/i.test(hx.value.trim())) { ntColor = hx.value.trim(); $$('[data-nc]', box).forEach(function (x) { x.classList.remove('on'); }); }
+  };
+}
+
+window.setState = function (st) {
+  var err = st !== 'Signed in';
+  $('#errBox').hidden = !err;
+  $('#foldersSec').hidden = err;
+  $('#rolesSec').hidden = err;
+};
+
+window.onShell = function () {
+  $('#acctSel').onchange = function () {
+    curAcct = this.value; iconPopId = editFolderId = moveFolderId = subFolderParent = confirmFolderId = editTagId = confirmTagId = roleConfirm = null;
+    renderFolders(); renderTags();
+  };
+  $('#retryBtn').onclick = function () {
+    $$('.mk .states button').forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.state === 'Signed in'); });
+    window.setState('Signed in');
+  };
+  $('#hideUnsub').onclick = function () { this.classList.toggle('on'); this.setAttribute('aria-checked', this.classList.contains('on')); renderFolders(); };
+  $('#nestedTags').onclick = function () { this.classList.toggle('on'); this.setAttribute('aria-checked', this.classList.contains('on')); renderTags(); };
+
+  $('#newFolderBtn').onclick = function () {
+    $('#newFolderForm').hidden = false; this.disabled = true; $('#nfName').value = ''; $('#nfCreate').disabled = true; $('#nfParent').value = ''; $('#nfName').focus();
+  };
+  $('#nfName').oninput = function () { $('#nfCreate').disabled = !this.value.trim(); };
+  $('#nfCancel').onclick = function () { $('#newFolderForm').hidden = true; $('#newFolderBtn').disabled = false; };
+  $('#nfCreate').onclick = function () {
+    var nm = $('#nfName').value.trim(), pid = $('#nfParent').value; if (!nm) return;
+    var id = 'f' + (++nextSeq);
+    state().folders.push({ id: id, name: nm, role: '', parentId: pid, total: 0, unread: 0, sub: true, icon: '', count: '' });
+    if (pid) expanded[pid] = true;
+    $('#newFolderForm').hidden = true; $('#newFolderBtn').disabled = false; freshId = id; renderFolders(); freshId = null;
+  };
+  $('#nfName').onkeydown = function (e) { if (e.key === 'Enter' && !$('#nfCreate').disabled) $('#nfCreate').click(); if (e.key === 'Escape') $('#nfCancel').click(); };
+
+  $('#newTagBtn').onclick = function () {
+    ntColor = PALETTE[state().tags.length % PALETTE.length][0]; drawNewTagSwatches();
+    $('#newTagForm').hidden = false; this.disabled = true; $('#ntName').value = ''; $('#ntCreate').disabled = true; $('#ntErr').hidden = true; $('#ntName').focus();
+  };
+  $('#ntName').oninput = function () { $('#ntCreate').disabled = !this.value.trim(); $('#ntErr').hidden = true; };
+  $('#ntCancel').onclick = function () { $('#newTagForm').hidden = true; $('#newTagBtn').disabled = false; };
+  $('#ntCreate').onclick = function () {
+    var raw = $('#ntName').value.trim(); if (!raw) return;
+    var parts = raw.split('/').map(function (p) { return p.trim(); });
+    if (parts.some(function (p) { return !p; })) { $('#ntErr').textContent = 'Give each level a name.'; $('#ntErr').hidden = false; return; }
+    var slug = parts.map(function (p) { return p.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'tag'; }).join('/');
+    if (state().tags.some(function (t) { return t.id === slug; })) { $('#ntErr').textContent = 'A tag with that name already exists.'; $('#ntErr').hidden = false; return; }
+    state().tags.push({ id: slug, label: parts[parts.length - 1], color: ntColor });
+    $('#newTagForm').hidden = true; $('#newTagBtn').disabled = false; freshId = 'tag:' + slug; renderTags(); freshId = null;
+  };
+  $('#ntName').onkeydown = function (e) { if (e.key === 'Enter' && !$('#ntCreate').disabled) $('#ntCreate').click(); if (e.key === 'Escape') $('#ntCancel').click(); };
+
+  $('#scanTagsBtn').onclick = function () { $('#scanResult').hidden = false; };
+  $('#adoptTagBtn').onclick = function () {
+    if (!state().tags.some(function (t) { return t.id === 'q3-audit'; })) {
+      state().tags.push({ id: 'q3-audit', label: 'Q3 audit', color: 'cyan' });
+      freshId = 'tag:q3-audit'; renderTags(); freshId = null;
+    }
+    $('#scanResult').hidden = true;
+  };
+
+  document.addEventListener('click', function () { if (iconPopId) { iconPopId = null; renderFolders(); } });
+  renderFolders();
+  renderTags();
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>
