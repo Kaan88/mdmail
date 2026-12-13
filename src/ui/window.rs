@@ -6838,7 +6838,8 @@ mod tests {
 
     #[test]
     fn pr66_9_narrow_tasks_keep_the_search_query_and_clear_control() {
-        use super::{chrome, layout, Metrics, RailItem, Shell};
+        use super::{layout, Metrics, RailItem, Shell};
+        use mdshared_ui::chrome;
 
         let mut shell = Shell::new(true);
         shell.view = RailItem::Calendar;
@@ -6957,7 +6958,8 @@ mod tests {
 
     #[test]
     fn pr66_16_calendar_search_width_grows_through_the_compact_transition() {
-        use super::{chrome, layout, Metrics, RailItem, Shell};
+        use super::{layout, Metrics, RailItem, Shell};
+        use mdshared_ui::chrome;
 
         let mut shell = Shell::new(true);
         shell.view = RailItem::Calendar;
