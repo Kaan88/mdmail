@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: Contacts</title>
+<!-- mdmail redesign 2026-12: Contacts settings.
+     Inventory of today's Settings > Contacts page (src/settings.rs PAGES[CONTACTS], parts: "contacts" + "addressbooks";
+     ui/settings-schema.json; src/server_settings.rs; src/ui/window/settings_view.rs):
+     Part "contacts" (ui/settings-schema.json + src/settings.rs):
+       Contact list:
+         1. groupContactsByLetter ("Group by first letter": toggle; default on)
+         2. sortContactsByLastName ("Sort by last name": toggle; default off; orders as "Surname, Given")
+         3. contacts.import ("Import contacts": Import... button; vCard .vcf with duplicate-email skip option)
+         4. contacts.export ("Export contacts": Export... button; vCard 4.0 .vcf, photos included)
+     Part "addressbooks" (src/server_settings.rs, personal account only):
+       Address books:
+         5. server.book.newname + server.book.create (Create a new address book)
+         6. Per address book (bookset:{id}, sorted default first then name):
+            - server.book.rename:{id} (Name)
+            - server.book.default:{id} (Default address book badge / Set as default button)
+            - server.book.delete:{id} (Delete address book with confirmation; non-default only)
+         7. Offline note when signed out (server_settings::offline_note("addressbooks"))
+     Related settings that live on other pages today (cross-linked, not duplicated):
+       - CardDAV address ("Use your mail in other apps") -> Settings > Password & sign-in
+       - Trusted Senders address book sync ("Sync with address book") -> Settings > Privacy & security
+     Archived (docs/ARCHIVE.md, NOT brought back):
+       - Group B: Shared address books and address book sharing (shareWith) — personal address books only.
+       - Group F: Contact groups and mailing lists.
+       - Group R: Contacts directory (showContactsDirectory).
+     Bulwark 1.22.2 (commit 933bc18f) visual addition marked "New (Bulwark has it)":
+       - Contact categories list (rename or remove a category across contacts; Bulwark address-book-management-settings.tsx).
+     All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+<style>
+/* Page-only styles for rd-settings-contacts.html (ct-* prefixed) */
+.ct-new { font-size: 10px; font-weight: var(--weight-semibold); color: var(--warning-ink); background: var(--warning-fill);
+  border: 1px solid var(--warning-line); border-radius: 4px; padding: 0 5px; line-height: 16px; white-space: nowrap; }
+.ct-inline { margin: 0; border-radius: 0; border-left: 0; border-right: 0; border-bottom: 0; }
+.ct-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 8px 12px;
+  background: var(--card-fill); border: 1px solid var(--line); border-radius: var(--radius-card); font-size: var(--sizes-text-small); }
+.ct-preview .ct-lbl { color: var(--muted); font-size: var(--text-caption); margin-right: 2px; }
+.ct-preview .ct-grp { display: inline-flex; align-items: center; gap: 6px; }
+.ct-preview .ct-ltr { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 4px;
+  background: var(--hover); color: var(--muted); font-size: 11px; font-weight: var(--weight-semibold); }
+.ct-preview .ct-nm { color: var(--text); }
+.ct-check { margin-top: 8px; padding-top: 20px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 8px; }
+.ct-check h3 { margin: 0; font-size: var(--sizes-text); font-weight: var(--weight-semibold); color: var(--muted); }
+.ct-check p { margin: 0; font-size: var(--text-caption); color: var(--muted); }
+.ct-check table { width: 100%; border-collapse: collapse; font-size: var(--text-caption); }
+.ct-check th, .ct-check td { text-align: left; padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+.ct-check th { color: var(--muted); font-weight: var(--weight-semibold); border-top: 0; }
+.ct-check td:first-child { font-weight: var(--weight-semibold); white-space: nowrap; }
+.ct-check .ct-where { color: var(--muted); }
+</style>
+</head>
+<body data-kind="settings" data-active="contacts" data-title="Contacts" data-note="Try: New address book; hover a book to Rename, Set as default or Delete on the row; toggle Group by first letter &amp; Sort by last name; click Import… or Export…; toggle Show advanced settings.">
+<template id="page">
+<div class="rd-col">
+  <div class="rd-head">
+    <h1>Contacts</h1>
+    <p>Your address books, how contacts are ordered, and vCard import and export.</p>
+  </div>
+
+  <!-- Section 1: Address books (part "addressbooks") -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Address books <span class="badge quiet" id="bookCount">3</span></h2>
+        <p>Create, rename and delete your personal address books on robin@example.com. New contacts go into the default book.</p>
+      </div>
+      <div class="act"><button class="btn std sm" id="newBookBtn"><i class="ic ic-plus"></i>New address book</button></div>
+    </header>
+
+    <div class="rd-panel accent" id="newBookForm" hidden>
+      <div class="rd-fl">
+        <label for="newBookName">Address book name</label>
+        <input class="field" id="newBookName" placeholder="e.g. Friends, Clients">
+      </div>
+      <div class="foot">
+        <button class="btn accent sm" id="createBookBtn" disabled>Create</button>
+        <button class="btn subtle sm" id="cancelNewBookBtn">Cancel</button>
+      </div>
+    </div>
+
+    <div class="rd-list" id="bookList"></div>
+
+    <div class="rd-rows" style="margin-top:2px">
+      <div class="rd-row" data-adv>
+        <div class="l">
+          <b>Use contacts in other apps (CardDAV) <span class="tag-adv">Advanced</span></b>
+          <span>Server address and app passwords for phone or desktop contacts apps.</span>
+        </div>
+        <div class="c"><a class="link" href="rd-settings-security.html">Server settings <i class="ic ic-right" style="width:12px;height:12px"></i></a></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Contact list (part "contacts") -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Contact list</h2>
+        <p>How contacts are sorted and grouped in the list.</p>
+      </div>
+    </header>
+    <div class="rd-rows">
+      <div class="rd-row">
+        <div class="l">
+          <b>Group by first letter</b>
+          <span>Show alphabetical section headers in the contact list.</span>
+        </div>
+        <div class="c"><span class="toggle on" id="groupLetter" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Sort by last name</b>
+          <span>Order the contact list by surname so family members appear together.</span>
+        </div>
+        <div class="c"><span class="toggle" id="sortLast" style="cursor:pointer"></span></div>
+      </div>
+    </div>
+    <div class="ct-preview" id="sortPreview" aria-live="polite"></div>
+  </section>
+
+  <!-- Section 3: Import & export (part "contacts") -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Import &amp; export</h2>
+        <p>Move contacts in or out as standard vCard (.vcf) files.</p>
+      </div>
+    </header>
+    <div class="rd-rows">
+      <div class="rd-row">
+        <div class="l">
+          <b>Import contacts</b>
+          <span>Adds the contacts in a vCard (.vcf) file. Contacts whose email address you already have can be skipped.</span>
+        </div>
+        <div class="c"><button class="btn std sm" id="importBtn"><i class="ic ic-upload"></i>Import…</button></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Export contacts</b>
+          <span>Saves every contact as a vCard 4.0 file, photos included.</span>
+        </div>
+        <div class="c"><button class="btn std sm" id="exportBtn"><i class="ic ic-download"></i>Export…</button></div>
+      </div>
+    </div>
+
+    <div class="rd-panel accent" id="importPanel" hidden>
+      <div style="display:flex;align-items:center;gap:8px"><i class="ic ic-upload" style="color:var(--accent)"></i><b>Import vCard file</b></div>
+      <span class="small muted">Selected file (demo): <span class="mono">contacts-backup.vcf</span> · 14 contacts (2 match existing email addresses)</span>
+      <div class="rd-fl">
+        <label for="importBook">Add to address book</label>
+        <select class="dropdown" id="importBook" style="width:220px"></select>
+      </div>
+      <label class="small" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="skipDup" checked>Skip contacts whose email address you already have</label>
+      <div class="foot">
+        <button class="btn accent sm" id="runImportBtn">Import 12 contacts</button>
+        <button class="btn subtle sm" id="cancelImportBtn">Cancel</button>
+      </div>
+    </div>
+
+    <div class="rd-panel ok" id="xferDone" hidden>
+      <div style="display:flex;gap:8px;align-items:center">
+        <i class="ic ic-check-circle" style="color:var(--success-ink)"></i>
+        <b id="xferTitle">Done</b>
+        <span class="grow"></span>
+        <button class="btn subtle xs" id="xferClose">Dismiss</button>
+      </div>
+      <span class="small" id="xferMsg"></span>
+    </div>
+  </section>
+
+  <!-- Section 4: Contact categories (New — Bulwark has it) -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Contact categories <span class="ct-new">New (Bulwark has it)</span></h2>
+        <p>Rename or remove categories used on your contacts. Removing a category keeps the contacts themselves.</p>
+      </div>
+    </header>
+    <div class="rd-list" id="catList"></div>
+  </section>
+
+  <!-- Visible audit checklist -->
+  <section class="ct-check" aria-label="Inventory checklist">
+    <h3>Everything from today's page</h3>
+    <p>Every control built today by <code>src/settings.rs</code> (<code>contacts</code>) and <code>src/server_settings.rs</code> (<code>addressbooks</code>), and where it lives here. Shared address books (Group B), contact groups (Group F) and Contacts directory (Group R) stay archived per <code>ARCHIVE.md</code>.</p>
+    <table>
+      <thead><tr><th>Today's item</th><th>Key</th><th>Where it lives now</th></tr></thead>
+      <tbody>
+        <tr><td>New address book + Create</td><td class="mono">server.book.newname / create</td><td class="ct-where">Address books &rsaquo; New address book button (inline form)</td></tr>
+        <tr><td>Rename address book</td><td class="mono">server.book.rename:{id}</td><td class="ct-where">Address books &rsaquo; hover Edit icon (inline form)</td></tr>
+        <tr><td>Default address book / Set as default</td><td class="mono">server.book.default:{id}</td><td class="ct-where">Address books &rsaquo; Default chip &amp; hover Star icon</td></tr>
+        <tr><td>Delete address book (non-default)</td><td class="mono">server.book.delete:{id}</td><td class="ct-where">Address books &rsaquo; hover Delete icon (asks on the row)</td></tr>
+        <tr><td>Group by first letter</td><td class="mono">groupContactsByLetter</td><td class="ct-where">Contact list &rsaquo; Group by first letter (with live order preview)</td></tr>
+        <tr><td>Sort by last name</td><td class="mono">sortContactsByLastName</td><td class="ct-where">Contact list &rsaquo; Sort by last name (with live order preview)</td></tr>
+        <tr><td>Import contacts (.vcf)</td><td class="mono">contacts.import</td><td class="ct-where">Import &amp; export &rsaquo; Import contacts</td></tr>
+        <tr><td>Export contacts (.vcf 4.0)</td><td class="mono">contacts.export</td><td class="ct-where">Import &amp; export &rsaquo; Export contacts</td></tr>
+        <tr><td>CardDAV server address</td><td class="mono">mail_apps.carddav</td><td class="ct-where">Still on Password &amp; sign-in; cross-linked under Address books (Advanced)</td></tr>
+        <tr><td>Contact categories <span class="ct-new">New (Bulwark has it)</span></td><td class="mono">keywords (contact cards)</td><td class="ct-where">Contact categories section (rename / remove across contacts)</td></tr>
+      </tbody>
+    </table>
+  </section>
+</div>
+</template>
+<script>
+var BOOKS = [
+  { id: 'b1', name: 'Personal', count: 42, def: true },
+  { id: 'b2', name: 'Work', count: 18, def: false },
+  { id: 'b3', name: 'Suppliers', count: 6, def: false }
+];
+var CATS = [
+  { id: 'k1', name: 'Clients', count: 14 },
+  { id: 'k2', name: 'Family', count: 9 },
+  { id: 'k3', name: 'Local', count: 5 }
+];
+var SAMPLE = [
+  { first: 'Alice', last: 'Alder' },
+  { first: 'Nora', last: 'Birch' },
+  { first: 'Devon', last: 'Brook' },
+  { first: 'Samira', last: 'Patel' }
+];
+var editBookId = null, confirmBookId = null, nextBookId = 4;
+var editCatId = null, confirmCatId = null;
+
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
+function sortBooks() {
+  BOOKS.sort(function (a, b) {
+    if (a.def !== b.def) return a.def ? -1 : 1;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+}
+
+function renderBooks(freshId) {
+  sortBooks();
+  var list = $('#bookList');
+  list.innerHTML = '';
+  BOOKS.forEach(function (b) {
+    if (editBookId === b.id) {
+      var ed = document.createElement('div');
+      ed.className = 'rd-panel accent ct-inline';
+      ed.innerHTML =
+        '<div class="rd-fl"><label>Address book name</label><input class="field" id="edBookName" value="' + esc(b.name) + '"></div>' +
+        '<div class="foot"><button class="btn accent sm" id="edBookSave">Save</button><button class="btn subtle sm" id="edBookCancel">Cancel</button></div>';
+      list.appendChild(ed);
+      var inp = $('#edBookName', ed);
+      inp.focus(); inp.select();
+      $('#edBookSave', ed).onclick = function () {
+        var v = inp.value.trim(); if (!v) return;
+        b.name = v; editBookId = null; renderBooks(b.id); syncImportBooks();
+      };
+      inp.onkeydown = function (e) { if (e.key === 'Enter') $('#edBookSave', ed).click(); if (e.key === 'Escape') { editBookId = null; renderBooks(); } };
+      $('#edBookCancel', ed).onclick = function () { editBookId = null; renderBooks(); };
+      return;
+    }
+
+    if (confirmBookId === b.id) {
+      var cf = document.createElement('div');
+      cf.className = 'rd-item confirm focus';
+      cf.innerHTML =
+        '<i class="ic ic-warn" style="color:var(--error-ink)"></i>' +
+        '<div class="l"><b>Delete “' + esc(b.name) + '”?</b><span>Deletes this address book and all ' + b.count + ' of its contacts.</span></div>' +
+        '<div style="display:flex;gap:6px"><button class="btn danger sm yes">Delete</button><button class="btn std sm no">Keep</button></div>';
+      cf.querySelector('.yes').onclick = function () { BOOKS = BOOKS.filter(function (x) { return x.id !== b.id; }); confirmBookId = null; renderBooks(); syncImportBooks(); };
+      cf.querySelector('.no').onclick = function () { confirmBookId = null; renderBooks(); };
+      list.appendChild(cf);
+      return;
+    }
+
+    var row = document.createElement('div');
+    row.className = 'rd-item' + (freshId === b.id ? ' fresh' : '');
+    var sub = b.count + (b.count === 1 ? ' contact' : ' contacts') + (b.def ? ' · new contacts go here' : '');
+    row.innerHTML =
+      '<i class="ic ic-contacts"></i>' +
+      '<div class="l"><b>' + esc(b.name) +
+        (b.def ? ' <span class="chip outline" style="height:18px"><i class="ic ic-star"></i>Default</span>' : '') +
+      '</b><span>' + esc(sub) + '</span></div>' +
+      '<div class="acts">' +
+        '<button type="button" class="btn icon xs subtle ed" title="Rename"><i class="ic ic-edit"></i></button>' +
+        (b.def ? '' : '<button type="button" class="btn icon xs subtle mkdef" title="Set as default address book"><i class="ic ic-star"></i></button>') +
+        (b.def ? '' : '<button type="button" class="btn icon xs subtle danger-hover del" title="Delete address book"><i class="ic ic-delete"></i></button>') +
+      '</div>';
+    row.querySelector('.ed').onclick = function () { confirmBookId = null; editBookId = b.id; renderBooks(); };
+    var mk = row.querySelector('.mkdef');
+    if (mk) mk.onclick = function () { BOOKS.forEach(function (x) { x.def = x.id === b.id; }); renderBooks(b.id); syncImportBooks(); };
+    var dl = row.querySelector('.del');
+    if (dl) dl.onclick = function () { editBookId = null; confirmBookId = b.id; renderBooks(); };
+    list.appendChild(row);
+  });
+  $('#bookCount').textContent = BOOKS.length;
+}
+
+function renderCats(freshId) {
+  var list = $('#catList');
+  list.innerHTML = '';
+  if (!CATS.length) {
+    list.innerHTML = '<div class="rd-item"><span class="rd-empty">No contact categories yet.</span></div>';
+    return;
+  }
+  CATS.forEach(function (k) {
+    if (editCatId === k.id) {
+      var ed = document.createElement('div');
+      ed.className = 'rd-panel accent ct-inline';
+      ed.innerHTML =
+        '<div class="rd-fl"><label>Category name</label><input class="field" id="edCatName" value="' + esc(k.name) + '"></div>' +
+        '<div class="foot"><button class="btn accent sm" id="edCatSave">Save</button><button class="btn subtle sm" id="edCatCancel">Cancel</button></div>';
+      list.appendChild(ed);
+      var inp = $('#edCatName', ed);
+      inp.focus(); inp.select();
+      $('#edCatSave', ed).onclick = function () { var v = inp.value.trim(); if (!v) return; k.name = v; editCatId = null; renderCats(k.id); };
+      inp.onkeydown = function (e) { if (e.key === 'Enter') $('#edCatSave', ed).click(); if (e.key === 'Escape') { editCatId = null; renderCats(); } };
+      $('#edCatCancel', ed).onclick = function () { editCatId = null; renderCats(); };
+      return;
+    }
+    if (confirmCatId === k.id) {
+      var cf = document.createElement('div');
+      cf.className = 'rd-item confirm focus';
+      cf.innerHTML =
+        '<i class="ic ic-warn" style="color:var(--error-ink)"></i>' +
+        '<div class="l"><b>Remove category “' + esc(k.name) + '”?</b><span>Removes this category from ' + k.count + ' contacts. The contacts themselves are kept.</span></div>' +
+        '<div style="display:flex;gap:6px"><button class="btn danger sm yes">Remove</button><button class="btn std sm no">Keep</button></div>';
+      cf.querySelector('.yes').onclick = function () { CATS = CATS.filter(function (x) { return x.id !== k.id; }); confirmCatId = null; renderCats(); };
+      cf.querySelector('.no').onclick = function () { confirmCatId = null; renderCats(); };
+      list.appendChild(cf);
+      return;
+    }
+    var row = document.createElement('div');
+    row.className = 'rd-item' + (freshId === k.id ? ' fresh' : '');
+    row.innerHTML =
+      '<i class="ic ic-tag"></i>' +
+      '<div class="l"><b>' + esc(k.name) + '</b><span>' + k.count + (k.count === 1 ? ' contact' : ' contacts') + '</span></div>' +
+      '<div class="acts">' +
+        '<button type="button" class="btn icon xs subtle ed" title="Rename category"><i class="ic ic-edit"></i></button>' +
+        '<button type="button" class="btn icon xs subtle danger-hover del" title="Remove category"><i class="ic ic-delete"></i></button>' +
+      '</div>';
+    row.querySelector('.ed').onclick = function () { confirmCatId = null; editCatId = k.id; renderCats(); };
+    row.querySelector('.del').onclick = function () { editCatId = null; confirmCatId = k.id; renderCats(); };
+    list.appendChild(row);
+  });
+}
+
+function renderPreview() {
+  var grouped = $('#groupLetter').classList.contains('on');
+  var byLast = $('#sortLast').classList.contains('on');
+  var rows = SAMPLE.map(function (p) {
+    return { text: byLast ? (p.last + ', ' + p.first) : (p.first + ' ' + p.last), key: (byLast ? p.last : p.first).toUpperCase() };
+  }).sort(function (a, b) { return a.key.localeCompare(b.key); });
+  var html = '<span class="ct-lbl">Preview:</span>';
+  var lastL = '';
+  rows.forEach(function (r) {
+    var l = r.key[0];
+    html += '<span class="ct-grp">' + (grouped && l !== lastL ? '<span class="ct-ltr">' + l + '</span>' : '') + '<span class="ct-nm">' + esc(r.text) + '</span></span>';
+    lastL = l;
+  });
+  $('#sortPreview').innerHTML = html;
+}
+
+function syncImportBooks() {
+  var sel = $('#importBook');
+  if (!sel) return;
+  sel.innerHTML = BOOKS.map(function (b) { return '<option value="' + b.id + '">' + esc(b.name) + (b.def ? ' (default)' : '') + '</option>'; }).join('');
+}
+
+window.onShell = function () {
+  renderBooks();
+  renderCats();
+  renderPreview();
+  syncImportBooks();
+
+  var form = $('#newBookForm'), nameIn = $('#newBookName'), createBtn = $('#createBookBtn'), newBtn = $('#newBookBtn');
+  newBtn.onclick = function () {
+    editBookId = null; confirmBookId = null; renderBooks();
+    form.hidden = false; newBtn.disabled = true; nameIn.value = ''; createBtn.disabled = true; nameIn.focus();
+  };
+  nameIn.oninput = function () { createBtn.disabled = !nameIn.value.trim(); };
+  nameIn.onkeydown = function (e) { if (e.key === 'Enter' && !createBtn.disabled) createBtn.click(); if (e.key === 'Escape') $('#cancelNewBookBtn').click(); };
+  $('#cancelNewBookBtn').onclick = function () { form.hidden = true; newBtn.disabled = false; };
+  createBtn.onclick = function () {
+    var nm = nameIn.value.trim(); if (!nm) return;
+    var id = 'b' + (nextBookId++);
+    BOOKS.push({ id: id, name: nm, count: 0, def: false });
+    form.hidden = true; newBtn.disabled = false;
+    renderBooks(id); syncImportBooks();
+  };
+
+  $$('.toggle').forEach(function (t) {
+    if (t.id === 'adv') return;
+    t.onclick = function () { t.classList.toggle('on'); renderPreview(); };
+  });
+
+  var impPanel = $('#importPanel'), donePanel = $('#xferDone');
+  $('#importBtn').onclick = function () { donePanel.hidden = true; impPanel.hidden = !impPanel.hidden; syncImportBooks(); };
+  $('#cancelImportBtn').onclick = function () { impPanel.hidden = true; };
+  $('#skipDup').onchange = function () { $('#runImportBtn').textContent = this.checked ? 'Import 12 contacts' : 'Import 14 contacts'; };
+  $('#runImportBtn').onclick = function () {
+    var added = $('#skipDup').checked ? 12 : 14;
+    var targetId = $('#importBook').value;
+    var book = BOOKS.find(function (b) { return b.id === targetId; }) || BOOKS[0];
+    if (book) book.count += added;
+    impPanel.hidden = true;
+    $('#xferTitle').textContent = 'Imported ' + added + ' contacts';
+    $('#xferMsg').textContent = 'Added to “' + (book ? book.name : 'Personal') + '”' + ($('#skipDup').checked ? ' (2 existing addresses skipped).' : '.');
+    donePanel.hidden = false;
+    renderBooks(book ? book.id : null);
+  };
+  $('#exportBtn').onclick = function () {
+    impPanel.hidden = true;
+    var total = BOOKS.reduce(function (n, b) { return n + b.count; }, 0);
+    $('#xferTitle').textContent = 'Exported ' + total + ' contacts';
+    $('#xferMsg').textContent = 'Saved as vCard 4.0 (contacts.vcf), photos included.';
+    donePanel.hidden = false;
+  };
+  $('#xferClose').onclick = function () { donePanel.hidden = true; };
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>
