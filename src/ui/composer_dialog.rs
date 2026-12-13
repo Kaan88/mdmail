@@ -215,6 +215,14 @@ impl Dialog {
         self.error.clear();
     }
 
+    fn confirm_schedule(&mut self, now: DateTime<Local>) -> Action {
+        let time = self.custom_time().unwrap_or_default();
+        match crate::schedule::chosen(None, self.fields[0].field.text(), &time, self.schedule.max, now) {
+            Ok(when) => Action::SendAt(when.timestamp_millis()),
+            Err(error) => { self.error = error.into(); Action::Stay }
+        }
+    }
+
     fn act(&mut self, control: Control) -> Action {
         match control {
             Control::Cancel => Action::Cancel,
@@ -266,13 +274,7 @@ impl Dialog {
                 }
                 _ => Action::Stay,
             },
-            Control::Confirm => {
-                let time = self.custom_time().unwrap_or_default();
-                match crate::schedule::chosen(None, self.fields[0].field.text(), &time, self.schedule.max, Local::now()) {
-                    Ok(when) => Action::SendAt(when.timestamp_millis()),
-                    Err(error) => { self.error = error.into(); Action::Stay }
-                }
-            }
+            Control::Confirm => self.confirm_schedule(Local::now()),
             Control::Field(_) | Control::Calendar | Control::Time => Action::Stay,
         }
     }
@@ -497,7 +499,8 @@ impl Dialog {
         let (calendar, today, presets, selected) = (*calendar, *today, presets.clone(), *selected);
         let narrow = self.window.w < SCHEDULE_W;
         if !self.error.is_empty() { view.h = (view.h - 20.0).max(0.0); }
-        let row_h = if narrow { 36.0 } else { 42.0 };
+        // Leave room for Date and Time at minimum height with five presets and a validation message.
+        let row_h = if narrow { 32.0 } else { 42.0 };
         let custom_y = 27.0 + presets.len() as f32 * row_h;
         let field_y = if narrow { custom_y + row_h + 18.0 } else { 284.0 };
         let calendar_y = if narrow { field_y + 64.0 } else { 29.0 };
@@ -637,7 +640,12 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use mdshared_ui::{host::KeyPress, keys::Mods};
+
+    fn local(month: u32, day: u32, hour: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, month, day, hour, 0, 0).unwrap()
+    }
 
     fn key(dialog: &mut Dialog, name: KeyName, repeat: bool) -> bool {
         dialog.time_event(&Event::Key(KeyPress { name: Some(name), mods: Mods::default(), text: None, repeat }))
@@ -645,14 +653,16 @@ mod tests {
 
     #[test]
     fn comp13_preset_syncs_both_fields_and_editing_selects_custom() {
-        let now = Local::now();
+        let now = local(12, 14, 7);
         let mut dialog = Dialog::schedule(now, 7 * 86400);
         let i = dialog.schedule.presets.iter().position(|p| p.0 == "Tomorrow afternoon").unwrap();
         let expected = dialog.schedule.presets[i].2;
         dialog.act(Control::Preset(i));
         assert_eq!(dialog.fields[0].field.text(), expected.format("%Y-%m-%d").to_string());
         assert_eq!(dialog.custom_time().as_deref(), Some("13:00"));
-        assert!(matches!(dialog.act(Control::Confirm), Action::SendAt(ms) if ms == expected.timestamp_millis()));
+        assert!(matches!(dialog.confirm_schedule(now), Action::SendAt(ms) if ms == expected.timestamp_millis()));
+        assert!(matches!(dialog.confirm_schedule(expected), Action::Stay));
+        assert_eq!(dialog.error, "Choose a future date and time.");
         dialog.select_date(toolkit_date(expected.date_naive()));
         assert!(dialog.schedule.selected.is_none());
         assert_eq!(dialog.custom_time().as_deref(), Some("13:00"));
@@ -660,23 +670,56 @@ mod tests {
 
     #[test]
     fn comp13_minimum_dialog_stacks_the_fields_and_scrolls_above_its_footer() {
-        let mut dialog = Dialog::schedule(Local::now(), 7 * 86400);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut bitmap = mdshared_text::Bitmap::new(520, 480);
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let pal = &crate::ui::metrics::Colours::new(false).pal;
         let window = Rect::new(0.0, 0.0, 520.0, 480.0);
-        dialog.draw(&mut p, pal, window, false);
-        let viewport = dialog.schedule.viewport;
-        let date = dialog.fields[0].rect;
-        let confirm = dialog.parts.iter().find(|(c, _)| *c == Control::Confirm).unwrap().1;
-        assert_eq!(date.x, viewport.x);
-        assert!(date.bottom() <= viewport.bottom() && viewport.bottom() < confirm.y);
-        assert!(dialog.schedule.scroll_max > 0.0);
-        dialog.schedule.scroll = dialog.schedule.scroll_max;
-        dialog.draw(&mut p, pal, window, false);
-        assert_eq!(dialog.parts.iter().find(|(c, _)| *c == Control::Confirm).unwrap().1, confirm);
-        assert!(dialog.parts.iter().filter(|(c, _)| matches!(c, Control::CalendarHit(_))).all(|(_, r)| r.bottom() <= viewport.bottom()));
+        // Sunday and Monday cover all preset counts. July ends in a six-week August grid,
+        // and New Year's Eve opens the next year's calendar.
+        let cases = [
+            (local(12, 14, 7), 5),
+            (local(12, 14, 14), 3),
+            (local(12, 13, 7), 4),
+            (local(12, 13, 19), 2),
+            (local(7, 31, 7), 5),
+            (local(12, 31, 10), 4),
+        ];
+        let part = |dialog: &Dialog, control| dialog.parts.iter().find(|(c, _)| *c == control).unwrap().1;
+        let visible = |r: Rect, view: Rect| r.x >= view.x && r.right() <= view.right()
+            && r.y >= view.y && r.bottom() <= view.bottom();
+        for (now, presets) in cases {
+            let mut dialog = Dialog::schedule(now, 7 * 86400);
+            assert_eq!(dialog.schedule.presets.len(), presets, "{now}");
+            for error in ["", "Choose a future date and time."] {
+                dialog.failed(error.into());
+                dialog.schedule.scroll = 0.0;
+                dialog.draw(&mut p, pal, window, false);
+                let viewport = dialog.schedule.viewport;
+                let date = part(&dialog, Control::Field(0));
+                let time = part(&dialog, Control::Time);
+                let footer = [part(&dialog, Control::Cancel), part(&dialog, Control::Confirm)];
+                assert_eq!(date.x, viewport.x);
+                assert_eq!(date.y, time.y);
+                assert!(date.right() < time.x);
+                assert!(visible(date, viewport) && visible(time, viewport), "{now} {error}: Date {date:?}, Time {time:?}, viewport {viewport:?}");
+                assert!(viewport.bottom() < footer[0].y && viewport.bottom() < footer[1].y);
+                for i in 0..presets { assert!(visible(part(&dialog, Control::Preset(i)), viewport), "{now} preset {i}"); }
+                assert!(visible(part(&dialog, Control::Custom), viewport), "{now} Custom");
+                assert!(dialog.schedule.scroll_max > 0.0);
+                dialog.focus = Control::Calendar;
+                dialog.reveal_schedule_focus();
+                dialog.draw(&mut p, pal, window, false);
+                let cursor = Control::CalendarHit(CalendarHit::Day(dialog.schedule.calendar.cursor()));
+                assert!(visible(part(&dialog, cursor), viewport), "{now} keyboard calendar focus");
+                dialog.schedule.scroll = dialog.schedule.scroll_max;
+                dialog.draw(&mut p, pal, window, false);
+                assert_eq!([part(&dialog, Control::Cancel), part(&dialog, Control::Confirm)], footer);
+                let calendar = dialog.parts.iter().filter(|(c, _)| matches!(c, Control::CalendarHit(_)));
+                assert_eq!(calendar.clone().count(), 44, "{now} all six weeks and month arrows");
+                assert!(calendar.clone().all(|(_, r)| visible(*r, viewport)), "{now} {error}: calendar must fit after scrolling");
+            }
+        }
     }
 
     #[test]
@@ -699,7 +742,7 @@ mod tests {
 
     #[test]
     fn schedule_time_list_picks_a_quarter_or_accepts_an_arbitrary_minute() {
-        let mut dialog = Dialog::schedule(Local::now(), 7 * 86400);
+        let mut dialog = Dialog::schedule(local(12, 14, 7), 7 * 86400);
         dialog.focus = Control::Time;
         dialog.picker_rect = Rect::new(620.0, 490.0, 225.0, 32.0);
         dialog.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
