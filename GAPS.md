@@ -43,6 +43,10 @@ partial, 55 deferred and 59 wont-do.
      forwarding address with the stored one, by design
      (`a_typed_forward_address_gives_way_to_the_stored_one`) [#51].
    - Page aliases such as "admin" and "retention" still open their whole page, not a row [#52].
+7. **Same-folder mail drag caption (S).** From a combined view, dragging mail onto the folder it
+   already occupies can show “Move to Inbox.” Releasing reports “Already in Inbox” and moves
+   nothing. The drag caption and highlight should use the same move eligibility as release
+   [PR65-12].
 
 The configured TextArea popup still needs a high-contrast highlight setting. Its stock-menu
 accessor does not expose the configured popup [T-007].

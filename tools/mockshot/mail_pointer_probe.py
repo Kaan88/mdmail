@@ -7,9 +7,9 @@ import time
 from mockshot import App, free_port
 
 
-def run(exe, out, theme, phase, follow_up=False):
+def run(exe, out, theme, phase, follow_up=False, round_three=False):
     out.mkdir(parents=True, exist_ok=True)
-    port = (9120 if follow_up else 9100) + (10 if phase == "after" else 0)
+    port = (9140 if round_three else 9120 if follow_up else 9100) + (10 if phase == "after" else 0)
     app = App(exe, out, free_port(port), "mail-pointer", private_desktop=True)
     failures = []
 
@@ -59,16 +59,16 @@ def run(exe, out, theme, phase, follow_up=False):
         send(f"theme {theme}")
         time.sleep(0.25)
 
+    def avatar(message):
+        send(f"click {message['x'] + 36} {message['y'] + 27}")
+        time.sleep(0.15)
+
     def pr65():
         from PIL import Image, ImageChops
 
         def differences(first, second):
             diff = ImageChops.difference(first.convert("RGB"), second.convert("RGB")).convert("L")
             return sum(diff.histogram()[13:])
-
-        def avatar(message):
-            send(f"click {message['x'] + 36} {message['y'] + 27}")
-            time.sleep(0.15)
 
         def tip_at(message, x):
             point(message, "hover", x=x)
@@ -176,9 +176,127 @@ def run(exe, out, theme, phase, follow_up=False):
                    differences(glyph(184), glyph(298)) >= 8 and differences(glyph(108), glyph(260)) >= 8)
         return failures
 
+    def pr65_round_three():
+        from PIL import Image, ImageChops
+
+        digest, bank, delia = (mail(f"-m{i}") for i in range(3))
+        open_mail("-m2")
+        send("tool unread")
+        time.sleep(0.25)
+        marked = state("shell")
+        assert marked["unread_selected"] and marked["reader_id"] == delia["id"]
+        unread = state("reader")["inbox_unread"]
+        avatar(digest)
+        avatar(bank)
+        avatar(bank)
+        retained = state("shell")
+        shot("PR65-10")
+        expect("one_check_restores_reader_without_changing_bulk_target",
+               retained["selected"] == [digest["id"]] and retained["reader_id"] == delia["id"])
+        avatar(digest)
+        restored = state("shell")
+        expect("last_uncheck_keeps_explicitly_unread_message_unread",
+               restored["reader_id"] == delia["id"] and restored["unread_selected"]
+               and restored["mark_pending"] is None and state("reader")["inbox_unread"] == unread)
+
+        open_mail("-m6")
+        avatar(digest)
+        avatar(delia)
+        avatar(delia)
+        send("folder a0-archive")
+        send("folder a0-inbox")
+        assert state("shell")["reader_id"] is None
+        bank = mail("-m1")
+        avatar(bank)
+        avatar(bank)
+        fresh = state("shell")
+        expect("clearing_checks_after_folder_round_trip_keeps_reader_empty",
+               fresh["selected"] == [] and fresh["reader_id"] is None)
+
+        send("folder a0-inbox")
+        prefs("appearance", density=0)
+        prefs("message_list", hoverActionsMode=1, hoverActionsCorner=1)
+        delia = mail("-m2")
+        send("hover 680 100")
+        idle = shot("PR65-8", "-idle")
+        # Find the actual sender ink at rest. On the reviewed build it sits over Delete.
+        x0 = round(delia["x"] + 20)
+        y = round(delia["y"] + delia["h"] / 2)
+        with Image.open(idle) as screen:
+            rgb = screen.convert("RGB")
+            bg = rgb.getpixel((x0, y - 9))
+            ink = [x for x in range(x0, x0 + 128) if any(
+                max(abs(a - b) for a, b in zip(rgb.getpixel((x, yy)), bg)) > 72
+                for yy in range(y - 4, y + 5))]
+        assert len(ink) > 12, ink
+        point(delia, "click", x=ink[12])
+        time.sleep(0.4)
+        shot("PR65-8")
+        present = any(item["id"] == delia["id"] for item in state("list-rows"))
+        expect("direct_click_on_idle_sender_opens_message", present and state("shell")["reader_id"] == delia["id"])
+        if not present:
+            send("undo")
+            time.sleep(0.4)
+        send("folder a0-inbox")
+        delia = mail("-m2")
+        send("hover 680 100")
+        time.sleep(0.15)
+        point(delia, "click", x=delia["x"] + 33)
+        time.sleep(0.4)
+        present = any(item["id"] == delia["id"] for item in state("list-rows"))
+        expect("newly_revealed_delete_cannot_take_the_entry_click", present)
+        if not present:
+            send("undo")
+            time.sleep(0.4)
+
+        send("folder a0-inbox")
+        send("reader-pref showRowActionButton on")
+        send("pane off")
+        hana = mail("-m3")
+        assert hana["w"] > 900, hana
+        send("hover 1275 64")
+        point(hana, "click", x=hana["x"] + hana["w"] - 31)
+        time.sleep(0.25)
+        shot("PR65-11", "-persistent")
+        menu_open = state("shell")["menu"]
+        expect("persistent_more_opens_from_its_idle_position", menu_open)
+        if menu_open:
+            send("key Escape")
+
+        send("pane right")
+        send("reader-pref showRowActionButton off")
+        hana = mail("-m3")
+        point(hana, "hover")
+        point(hana, "hover", x=hana["x"] + 89)
+        control = out / f"menu-control-{theme}.png"
+        send(f"screenshot {control}")
+        point(hana, "click", x=hana["x"] + 89)
+        time.sleep(0.25)
+        menu = shot("PR65-11", "-overflow")
+        # The left-side popup should cover the rows directly beneath its button.
+        left = int(hana["x"])
+        top = int(hana["y"] + hana["h"])
+        region = (left + 10, top + 40, left + 155, top + 110)
+        with Image.open(control) as first, Image.open(menu) as second:
+            diff = ImageChops.difference(first.crop(region).convert("RGB"), second.crop(region).convert("RGB")).convert("L")
+            expect("overflow_menu_anchors_beside_left_more",
+                   state("shell")["menu"] and sum(diff.histogram()[16:]) > 500)
+        if state("shell")["menu"]:
+            send("key Escape")
+        delia = mail("-m2")
+        point(delia, "hover", x=delia["x"] + 33)
+        time.sleep(0.35)
+        point(delia, "click", x=delia["x"] + 33)
+        time.sleep(0.35)
+        expect("painted_left_delete_still_works",
+               all(item["id"] != delia["id"] for item in state("list-rows")))
+        return failures
+
     try:
         resize(1280, 800)
         send(f"theme {theme}")
+        if round_three:
+            return pr65_round_three()
         if follow_up:
             return pr65()
         unread = state("reader")["inbox_unread"]
@@ -323,7 +441,8 @@ if __name__ == "__main__":
     parser.add_argument("out", type=Path)
     parser.add_argument("phase", choices=["before", "after"])
     parser.add_argument("--follow-up", action="store_true", help="Run the PR #65 re-review checks.")
+    parser.add_argument("--round-three", action="store_true", help="Run the PR #65 third-review checks.")
     args = parser.parse_args()
     failures = [name for theme in ("light", "dark")
-                for name in run(args.exe.resolve(), args.out.resolve(), theme, args.phase, args.follow_up)]
+                for name in run(args.exe.resolve(), args.out.resolve(), theme, args.phase, args.follow_up, args.round_three)]
     raise SystemExit(bool(failures))

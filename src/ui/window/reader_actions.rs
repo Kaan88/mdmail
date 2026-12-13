@@ -819,7 +819,9 @@ impl Shell {
         let row = row.clone();
         let f = self.frame(cx);
         let rect = self.mlist.row_rect(self.list_body(&f), index).unwrap_or_default();
-        let anchor = mlist::RowControls::load().more_rect(rect, &self.m).unwrap_or(rect);
+        let controls = mlist::RowControls::load();
+        let anchor = if action == More { controls.rect_of(rect, &self.m, &row, More) }
+            else { controls.more_rect(rect, &self.m) }.unwrap_or(rect);
         let at = ((anchor.right() - 240.0).max(rect.x), anchor.bottom());
         if action == More {
             // The button is specific to its row even if that row is part of a check selection.

@@ -29,3 +29,15 @@ These captures use the Windows demo with the same disposable profiles and privat
 | PR65-4 | Stacked glyphs for the folded combined views | [Before](PR65-4-before-light.png) · [After](PR65-4-after-light.png) | [Before](PR65-4-before-dark.png) · [After](PR65-4-after-dark.png) |
 | PR65-5 | Top-left floating controls in a compact row | [Before](PR65-5-before-light.png) · [After](PR65-5-after-light.png) | [Before](PR65-5-before-dark.png) · [After](PR65-5-after-dark.png) |
 | PR65-6 | The drag card leaves Q3 report visible after Projects opens | [Before](PR65-6-before-light.png) · [After](PR65-6-after-light.png) | [Before](PR65-6-before-dark.png) · [After](PR65-6-after-dark.png) |
+
+## PR #65 third review
+
+These captures use the Windows demo at scale 1 on a private desktop. The baseline is `d0dadf53`. Run the probe with `--round-three` to exercise the third-review cases.
+
+| Finding | Screen | Light | Dark |
+| --- | --- | --- | --- |
+| PR65-8 | The sender at rest | [Before](PR65-8-before-light-idle.png) · [After](PR65-8-after-light-idle.png) | [Before](PR65-8-before-dark-idle.png) · [After](PR65-8-after-dark-idle.png) |
+| PR65-8 | Direct click on the sender | [Before](PR65-8-before-light.png) · [After](PR65-8-after-light.png) | [Before](PR65-8-before-dark.png) · [After](PR65-8-after-dark.png) |
+| PR65-10 | One checked row after removing the second check | [Before](PR65-10-before-light.png) · [After](PR65-10-after-light.png) | [Before](PR65-10-before-dark.png) · [After](PR65-10-after-dark.png) |
+| PR65-11 | Clicking persistent More in its resting position | [Before](PR65-11-before-light-persistent.png) · [After](PR65-11-after-light-persistent.png) | [Before](PR65-11-before-dark-persistent.png) · [After](PR65-11-after-dark-persistent.png) |
+| PR65-11 | Opening the compact left-side overflow menu | [Before](PR65-11-before-light-overflow.png) · [After](PR65-11-after-light-overflow.png) | [Before](PR65-11-before-dark-overflow.png) · [After](PR65-11-after-dark-overflow.png) |

@@ -56,6 +56,8 @@ pub struct MessageList {
     tick_at: std::cell::Cell<Option<usize>>,
     /// A ticked row pressed on its tick: it leaves the selection on release (`release_tick`).
     untick: Option<usize>,
+    /// The left-floating compact controls painted for the hovered row.
+    painted_left_actions: Option<(String, Vec<(RowAction, Rect)>)>,
     row_h: f32,
     row_scale: f32,
     head_h: f32,
@@ -108,6 +110,7 @@ impl MessageList {
             sel: Selection::new(),
             tick_at: std::cell::Cell::new(None),
             untick: None,
+            painted_left_actions: None,
             row_h,
             row_scale: 1.0,
             head_h,
@@ -264,6 +267,7 @@ impl MessageList {
     /// The list's rows are another list's now (a folder, a search): at the top, nothing
     /// selected.
     pub fn replace(&mut self, rows: Vec<Mail>) {
+        self.clear_painted_left_actions();
         self.replaced = true;
         self.sel.reset();
         self.checking = false;
@@ -518,6 +522,14 @@ impl MessageList {
         self.untick = None;
     }
 
+    pub fn clear_painted_left_actions(&mut self) { self.painted_left_actions = None; }
+
+    pub fn left_action_was_painted(&self, index: usize, action: RowAction, x: f32, y: f32) -> bool {
+        self.painted_left_actions.as_ref().is_some_and(|(id, parts)|
+            self.rows.get(index).is_some_and(|row| row.id == *id)
+                && parts.iter().any(|(a, rect)| *a == action && rect.contains(x, y)))
+    }
+
     pub fn select_all(&mut self) { self.sel.select_all(self.rows.len()); }
 
     /// The one selected row's message (what the reader opens).
@@ -635,6 +647,10 @@ pub struct RowControls {
     actions: Vec<RowAction>,
 }
 
+const ACTION_W: f32 = 26.0;
+const ACTION_PITCH: f32 = ACTION_W + 2.0;
+const LEFT_ACTION_GAP: f32 = 8.0;
+
 #[test]
 fn compact_hover_leaves_room_for_the_subject_and_offers_more() {
     let controls = RowControls { more: false, floating: false, corner: "top-right".into(),
@@ -662,29 +678,50 @@ impl RowControls {
 
     pub fn shows_more(&self) -> bool { self.more }
 
+    fn floats_left(&self) -> bool { self.floating && self.corner.ends_with("left") }
+
+    pub fn compact_left(&self, r: Rect, m: &Metrics) -> bool {
+        self.floats_left() && super::skeleton::row_geo(r, m).dense
+    }
+
+    fn compact_action_counts(&self, geo: &super::skeleton::RowGeo, m: &Metrics) -> (usize, bool) {
+        let left_gap = if self.floats_left() { LEFT_ACTION_GAP } else { 4.0 };
+        let persistent_gap = if self.more { if self.floats_left() { 6.0 } else { 2.0 } } else { 0.0 };
+        let text_w = compact_sender_width(geo.b.w) + 12.0 + 120.0 * m.text_scale.max(1.0);
+        let slots = (((geo.right - geo.text_x - text_w - left_gap - persistent_gap + 2.0) / ACTION_PITCH).floor() as usize).max(1);
+        let available = slots - usize::from(self.more);
+        let overflow = !self.more && self.actions.len() > available;
+        (self.actions.len().min(available - usize::from(overflow)), overflow)
+    }
+
+    fn compact_text_left(&self, geo: &super::skeleton::RowGeo, m: &Metrics) -> f32 {
+        if !geo.dense || !self.floats_left() { return geo.text_x; }
+        let (actions, overflow) = self.compact_action_counts(geo, m);
+        let slots = actions + usize::from(overflow);
+        let lane = if slots == 0 { 0.0 } else { slots as f32 * ACTION_PITCH - 2.0 + LEFT_ACTION_GAP };
+        geo.text_x + lane
+    }
+
     fn parts(&self, r: Rect, m: &Metrics, hot: bool) -> Vec<(RowAction, Rect)> {
         let geo = super::skeleton::row_geo(r, m);
         let b = geo.b;
         let h = (b.h - 4.0).clamp(14.0, 26.0);
-        let w = 26.0;
+        let w = ACTION_W;
         let top = if geo.dense { b.cy() } else { geo.lines[0] };
         if geo.dense && hot {
-            let left = self.floating && self.corner.ends_with("left");
-            let gap = if left { 8.0 } else { 4.0 };
-            // Leave space for both text columns before assigning the remaining space to buttons.
-            let text_w = compact_sender_width(b.w) + 12.0 + 120.0 * m.text_scale.max(1.0);
-            let pitch = w + 2.0;
-            let slots = (((geo.right - geo.text_x - text_w - gap + 2.0) / pitch).floor() as usize).max(1);
-            let more = self.more || self.actions.len() > slots;
-            let actions = self.actions.iter().copied().take(slots - usize::from(more)).chain(more.then_some(RowAction::More));
+            let (count, overflow) = self.compact_action_counts(&geo, m);
+            let actions = self.actions.iter().copied().take(count).chain(overflow.then_some(RowAction::More));
             let y = if !self.floating { top - h / 2.0 }
                 else if self.corner.starts_with("bottom") { b.bottom() - h - 2.0 }
                 else { b.y + 2.0 };
-            return if left {
-                actions.enumerate().map(|(i, action)| (action, Rect::new(geo.text_x + i as f32 * pitch, y, w, h))).collect()
+            let mut parts: Vec<_> = if self.floats_left() {
+                actions.enumerate().map(|(i, action)| (action, Rect::new(geo.text_x + i as f32 * ACTION_PITCH, y, w, h))).collect()
             } else {
-                actions.rev().enumerate().map(|(i, action)| (action, Rect::new(geo.right - w - i as f32 * pitch, y, w, h))).collect()
+                let right = geo.right - if self.more { w + 4.0 } else { 0.0 };
+                actions.rev().enumerate().map(|(i, action)| (action, Rect::new(right - w - i as f32 * ACTION_PITCH, y, w, h))).collect()
             };
+            if self.more { parts.push((RowAction::More, Rect::new(geo.right - w, top - h / 2.0, w, h))); }
+            return parts;
         }
         let mut right = geo.right;
         let mut parts = Vec::new();
@@ -754,6 +791,7 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
     let checks = list.checks();
     let ctx = list.ctx_row();
     let controls = RowControls::load();
+    list.clear_painted_left_actions();
     for e in list.sections.visible() {
         let r = list.row_box(area, e);
         match list.sections.entry(e) {
@@ -770,16 +808,22 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let parts = controls.parts(r, m, show_actions);
                 let geo = super::skeleton::row_geo(r, m);
                 let replace_status = geo.dense && !parts.is_empty() && show_actions;
-                let left_actions = replace_status && controls.floating && controls.corner.ends_with("left");
-                let left = if left_actions {
-                    parts.iter().map(|(_, rect)| rect.right() + 8.0).fold(geo.text_x, f32::max)
-                } else { geo.text_x };
-                let right = parts.iter().filter(|(action, _)| !left_actions && (geo.dense || *action == RowAction::More || !controls.floating))
+                let left_actions = geo.dense && controls.floats_left();
+                let left = controls.compact_text_left(&geo, m);
+                let right = parts.iter().filter(|(action, _)| {
+                    if left_actions { controls.more && *action == RowAction::More }
+                    else { geo.dense || *action == RowAction::More || !controls.floating }
+                })
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
                 let code = controls.code_rect(r, m, row);
                 super::kit::animate(p, super::kit::key(("list-row", row.list_key())), r, super::kit::Ix::of(hot, look.pressed), |p, h, pr| {
                     draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, (left, right), code, controls.more, replace_status);
                 });
+                if hot && left_actions {
+                    let visible = parts.iter().copied().filter(|(action, rect)|
+                        !look.blocked_buttons.contains(action) && area.contains(rect.cx(), rect.cy())).collect();
+                    list.painted_left_actions = Some((row.id.clone(), visible));
+                }
                 for (action, rect) in parts {
                     let blocked = hot && look.blocked_buttons.contains(&action);
                     if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
@@ -909,7 +953,8 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
             let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
             marks(p, &pal, row, right - tw - 12.0, y, 25.0)
         };
-        let col_w = compact_sender_width(b.w).min((mx - x - 12.0).max(0.0));
+        let subject_reserve = if x > geo.text_x { 72.0 * m.text_scale.max(1.0) } else { 0.0 };
+        let col_w = compact_sender_width(b.w).min((mx - x - 12.0 - subject_reserve).max(0.0));
         p.text(strong, size, x, y, &sender, sender_c, col_w);
         let sx = x + col_w + 12.0;
         let room = (mx - sx).max(0.0);
