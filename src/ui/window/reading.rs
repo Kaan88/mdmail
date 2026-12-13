@@ -445,6 +445,8 @@ pub struct Rx {
     pub page_asked: Option<[u8; 3]>,
     pub shell_ready: bool,
     pub web_error: Option<String>,
+    #[cfg(windows)]
+    pub(super) web_start: Option<(u32, webview::win_layer::LayerStartup)>,
     /// The next show of this message keeps its links off (a reload, an attached .eml).
     pub carry: Option<String>,
     /// Banners closed for the open message.
@@ -597,6 +599,8 @@ impl Shell {
     /// The view, made on first use. False: there is none here (the text shows).
     pub(super) fn web_ok(&mut self, cx: &mut Cx<'_, Msg>) -> bool {
         if self.web.is_none() && self.rx.web_error.is_none() {
+            #[cfg(windows)]
+            if self.start_reader_layer(cx, 0) { return false; }
             match MailWeb::create(cx) {
                 // a new page knows nothing of the conversation or its scroll: told again (M3)
                 Ok(w) => { self.web = Some(w); self.rx.shell_ready = false; self.rx.cards.main_page_replaced(); }
@@ -609,6 +613,81 @@ impl Shell {
             }
         }
         self.web.is_some()
+    }
+
+    /// Main reader and card pages share one in-flight startup. The text stays
+    /// usable until the page is ready. Files and the windowed accessibility path
+    /// still use their own builders.
+    #[cfg(windows)]
+    pub(super) fn start_reader_layer(&mut self, cx: &mut Cx<'_, Msg>, tag: u32) -> bool {
+        use webview::win_layer;
+        if !win_layer::wanted() { return false; }
+        let can = cx.layer_capabilities();
+        if !can.embedding || !can.system { return false; }
+        if self.rx.web_start.is_some() { return true; }
+        let bg = webview::rgb_of(&crate::mailview::reader_bg());
+        match win_layer::LayerStartup::start(cx, bg) {
+            Ok(startup) => {
+                self.rx.web_start = Some((tag, startup));
+                self.timers.arm(Timer::WebStart, cx.now());
+            }
+            Err(error) => self.reader_web_start_failed(tag, error),
+        }
+        true
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reader_web_start_wake(&mut self, cx: &mut Cx<'_, Msg>) {
+        let Some((tag, startup)) = self.rx.web_start.as_mut() else { return };
+        let tag = *tag;
+        let result = match startup.poll() {
+            Ok(None) => return,
+            Ok(Some(ready)) if webview::win_layer::wanted() => MailWeb::from_ready(cx, tag, ready),
+            Ok(Some(_)) => Err("The window changed its HTML view while the page was starting.".into()),
+            Err(error) => Err(error),
+        };
+        self.rx.web_start = None;
+        self.timers.cancel(Timer::WebStart);
+        match result {
+            Ok(web) if tag == 0 => {
+                self.web = Some(web);
+                self.rx.shell_ready = false;
+                self.rx.cards.main_page_replaced();
+            }
+            Ok(web) if self.reader.conv.is_some() => { self.install_card_web(tag, web); }
+            Ok(web) => web.forget(cx),
+            Err(error) => self.reader_web_start_failed(tag, error),
+        }
+        self.reader_resume_html(cx);
+    }
+
+    #[cfg(windows)]
+    pub(super) fn reader_web_start_timeout(&mut self, cx: &mut Cx<'_, Msg>) {
+        if let Some((tag, _)) = self.rx.web_start.take() {
+            self.reader_web_start_failed(tag, "WebView2 did not finish starting.".into());
+            self.reader_resume_html(cx);
+        }
+    }
+
+    #[cfg(windows)]
+    fn reader_resume_html(&mut self, cx: &mut Cx<'_, Msg>) {
+        // Make the page for the message currently open, even if selection changed during startup.
+        if self.reader.is_ready() && crate::current_state().is_some_and(|(html, ..)| html) && !self.reader.html {
+            self.reader.html = self.web_ok(cx);
+            if self.reader.html { self.show_page(); }
+        }
+        cx.request_redraw_all();
+    }
+
+    #[cfg(windows)]
+    fn reader_web_start_failed(&mut self, tag: u32, error: String) {
+        webview::win_layer::trace_start("failed", &error);
+        if tag == 0 {
+            self.status = web_start_failed(&error);
+            self.rx.web_error = Some(error);
+        } else {
+            self.card_web_start_failed(error);
+        }
     }
 
     /// A page's event while an account change runs: what a page may do then is nothing, except
@@ -3092,6 +3171,10 @@ impl Shell {
         let st = crate::current_state();
         let folder = self.open.clone().unwrap_or_default();
         let counts = mail::folder_rows().into_iter().find(|f| f.id == folder).map(|f| json!({"total": f.total, "unread": f.unread}));
+        #[cfg(windows)]
+        let web_starting = self.rx.web_start.as_ref().map(|(tag, _)| *tag);
+        #[cfg(not(windows))]
+        let web_starting = Option::<u32>::None;
         let state = json!({
             "id": self.reader.guard.current(),
             "shown": match &self.reader.shown { rp::Shown::Ready => "ready".to_string(), rp::Shown::Loading => "loading".into(), rp::Shown::Failed(e) => format!("failed: {e}"), rp::Shown::Empty => "empty".into(), rp::Shown::Many(n) => format!("{n} selected") },
@@ -3104,6 +3187,7 @@ impl Shell {
                 "covered": self.rx.covered, "still": self.reader.still.as_ref().map(|s| [s.0, s.1]), "still_shown": self.reader.show_still, "capture": self.rx.capture, "cover_captures": self.rx.cover_captures, "focus": self.rx.web_focus,
                 "cover": { "scrim": self.rx.web_cover.scrim, "rects": self.rx.web_cover.rects.iter().map(|r| [r.x, r.y, r.w, r.h]).collect::<Vec<_>>(), "cards": self.reader.covered_cards },
                 "layers": self.layers_probe(),
+                "starting": web_starting,
             },
             "remote": st.map(|s| s.1), "images": st.map(|s| s.2), "links_off": st.map(|s| s.3),
             "banners": self.reader.banners.iter().map(|b| json!({"key": b.key, "severity": format!("{:?}", b.severity), "title": b.title, "message": b.message,

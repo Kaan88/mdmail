@@ -6581,6 +6581,8 @@ impl App for Shell {
             Some(Timer::FilesThumb) => cx.request_redraw_all(),
             // a held page's limit: the frame drawn now shows it (`page_hold_now`)
             Some(Timer::PageHold) => { self.page_hold_wake(); cx.request_redraw_all(); }
+            #[cfg(windows)]
+            Some(Timer::WebStart) => self.reader_web_start_timeout(cx),
             Some(Timer::Risky) => { self.risky_close(); cx.request_redraw_all(); }
             Some(Timer::Badge) => self.badge_timer(cx),
             Some(Timer::Reminders) => self.reminder_tick(cx),
