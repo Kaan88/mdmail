@@ -1350,6 +1350,7 @@ impl Client {
                 email_state: states[0][1]["state"].as_str().map(String::from),
                 thread_state: states[1][1]["state"].as_str().map(String::from),
                 can_calculate_changes: r[0][1]["canCalculateChanges"].as_bool().unwrap_or(false),
+                mail_scope: None,
             });
         }
         let r = self.request(json!([
@@ -1386,6 +1387,7 @@ impl Client {
             email_state: r[1][1]["state"].as_str().map(String::from),
             thread_state: r[2][1]["state"].as_str().map(String::from),
             can_calculate_changes: r[0][1]["canCalculateChanges"].as_bool().unwrap_or(false),
+            mail_scope: None,
         })
     }
 
@@ -4187,6 +4189,7 @@ pub struct ListPage {
     pub thread_state: Option<String>,
     /// Email/query `canCalculateChanges` (RFC 8620 §5.5).
     pub can_calculate_changes: bool,
+    pub mail_scope: Option<std::sync::Arc<crate::mail_scope::ResolvedScope>>,
 }
 
 /// What changed in a list (see [`Client::list_delta`]).

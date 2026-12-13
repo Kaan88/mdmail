@@ -124,6 +124,10 @@ def filtered_empty_tab(review):
     blue(review)
     review.click(643, 61)
     review.send("menu-pick Mark all as read")
+    ask = json.loads(review.send("drag-state"))["ask_title"]
+    if ask is not None:
+        assert "in Blue as read?" in ask, ask
+        review.send("fask yes")
     review.click(400, 61)
     review.shot("PR64-9")
     assert review.shell()["list_total"] == 0

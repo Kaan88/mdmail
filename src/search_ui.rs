@@ -83,7 +83,11 @@ pub struct SearchChip {
 }
 
 pub fn chips(search: &str) -> Vec<SearchChip> {
-    gsearch::chips(&gsearch::parse(search)).into_iter()
+    chips_for(&gsearch::parse(search))
+}
+
+pub(crate) fn chips_for(query: &gsearch::Parsed) -> Vec<SearchChip> {
+    gsearch::chips(query).into_iter()
         .map(|(term, label, value)| SearchChip { term, label, value }).collect()
 }
 

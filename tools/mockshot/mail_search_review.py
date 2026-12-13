@@ -65,6 +65,10 @@ class Review:
         self.click(643, 61)
         self.send("sleep 0.25")
         self.click(515, 135)
+        ask = json.loads(self.send("drag-state"))["ask_title"]
+        if ask is not None:
+            assert "in All inboxes as read?" in ask, ask
+            self.send("fask yes")
         self.shot("MAIL-3")
         state = self.shell()
         assert re.search(r"Marked [0-9]+ as read", state["status"]), state

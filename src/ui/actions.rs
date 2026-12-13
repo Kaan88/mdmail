@@ -479,7 +479,7 @@ mod tests {
         ]);
         let load = mail::start_list(json!({"inMailbox": "inbox"}));
         let page = crate::jmap::ListPage { emails: vec![msg("1", &["inbox"], false), msg("2", &["inbox"], false), msg("3", &["inbox"], true)], total: 3,
-            threads: Default::default(), query_state: None, email_state: None, thread_state: None, can_calculate_changes: false };
+            threads: Default::default(), query_state: None, email_state: None, thread_state: None, can_calculate_changes: false, mail_scope: None };
         mail::list_landed_local(load.generation, page);
         let count = |id: &str| mail::folder_rows().into_iter().find(|f| f.id == id).map(|f| (f.total, f.unread));
         // mark read: the inbox's unread count goes down at once

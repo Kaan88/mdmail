@@ -296,6 +296,8 @@ fn owner_stalwart_forward_keeps_only_the_receiving_servers_results() {
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
+    SearchChip(usize),
+    ClearSearchFilters,
     Acct(Acct),
     Do(Cmd),
     From(usize),
@@ -1874,10 +1876,10 @@ impl Shell {
         if self.demo {
             if matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
             let tag = mail::action_keyword(&plan.action).filter(|(key, _)| key.starts_with("$label:"));
-            let tag_move = self.open_tag.as_ref().and_then(|_| plan.action.strip_prefix("move:"));
+            let tag_move = self.open_tag.is_some() && !plan.permanent && mail::uses_move_scope(&plan.action);
             if let Some((keyword, on)) = &tag { demo::edit_tags(&plan.ids, keyword, *on); }
-            if let Some(target) = tag_move { demo::move_tagged(&plan.ids, target, &plan.move_scope, self.demo_now); }
-            if tag.is_some() || tag_move.is_some() {
+            if tag_move { demo::move_tagged(&plan.ids, &plan.action, &plan.move_scope, &plan.archive_mode, self.demo_now); }
+            if tag.is_some() || tag_move {
                 if let Some(id) = self.open_tag.as_deref() {
                     self.demo_list = match &self.searching {
                         Some(search) => self.demo_search(search),

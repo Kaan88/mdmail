@@ -51,6 +51,10 @@ pub struct Parsed {
     pub terms: Vec<String>,
     pub scope: Scope,
     pub account: Option<String>,
+    pub accounts: Vec<String>,
+    pub content_scopes: Vec<Scope>,
+    pub tag_terms: Vec<String>,
+    pub restricted_term_error: Option<String>,
     pub mail: MailFilters,
     /// `in:trash` / `in:junk`.
     pub mailbox_role: Option<&'static str>,
@@ -73,7 +77,7 @@ fn scope_alias(s: &str) -> Option<Scope> {
     })
 }
 
-pub const OPERATORS: [&str; 12] = ["in", "account", "from", "to", "subject", "has", "is", "after", "before", "body", "larger", "smaller"];
+pub const OPERATORS: [&str; 13] = ["in", "account", "tag", "from", "to", "subject", "has", "is", "after", "before", "body", "larger", "smaller"];
 
 /// A size term in KB as bytes (sizeFilterBytes): `500`, `500k`, `500kb`, `2m`, `2mb`; None when
 /// it is not a positive number.
@@ -168,12 +172,19 @@ pub fn parse(raw: &str) -> Parsed {
         let mut used = true;
         match key {
             "in" => match lower.as_str() {
-                l if scope_alias(l).is_some() => p.scope = scope_alias(l).unwrap(),
-                "trash" | "bin" => { p.scope = Scope::Mail; p.mailbox_role = Some("trash"); }
-                "junk" | "spam" => { p.scope = Scope::Mail; p.mailbox_role = Some("junk"); }
-                _ => used = false,
+                l if scope_alias(l).is_some() => { p.scope = scope_alias(l).unwrap(); p.content_scopes.push(p.scope); }
+                "trash" | "bin" | "junk" | "spam" => {
+                    let role = if matches!(lower.as_str(), "trash" | "bin") { "trash" } else { "junk" };
+                    if p.mailbox_role.is_some_and(|old| old != role) {
+                        p.restricted_term_error = Some("Choose one mailbox role for this search.".into());
+                    }
+                    p.scope = Scope::Mail;
+                    p.mailbox_role = Some(role);
+                }
+                _ => { p.restricted_term_error = Some(format!("Unknown search scope “{value}”.")); used = false; }
             },
-            "account" => if lower.is_empty() { used = false } else { p.account = Some(lower) },
+            "account" => { p.accounts.push(lower.clone()); p.account = Some(lower); }
+            "tag" => p.tag_terms.push(value),
             "from" => if value.is_empty() { used = false } else { p.mail.from = Some(value) },
             "to" => if value.is_empty() { used = false } else { p.mail.to = Some(value) },
             "subject" => if value.is_empty() { used = false } else { p.mail.subject = Some(value) },
@@ -341,10 +352,13 @@ pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
 /// current folder, or allows them in an unscoped search. `role_id` resolves their ids.
 pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     let p = parse(text);
-    let mut c = mail_conditions(&p);
+    mailbox_filter(&p, mail_conditions(&p), folder, role_id)
+}
+
+pub(crate) fn mailbox_filter(p: &Parsed, mut c: Vec<Value>, folder: Option<&str>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     // `is:untagged` with no tags defined leaves nothing out: every message matches.
-    if c.is_empty() && p.mailbox_role.is_none() && p.account.is_none() && !p.include_trash_and_junk && !p.mail.untagged {
-        c.push(json!({"text": text.trim()}));
+    if c.is_empty() && !p.has_operators && p.mailbox_role.is_none() && !p.include_trash_and_junk && !p.mail.untagged {
+        c.push(json!({"text": p.raw.trim()}));
     }
     if let Some(role) = p.mailbox_role {
         let Some(id) = role_id(role) else { return no_mail_filter(); };
@@ -365,7 +379,10 @@ pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(
 /// The filter for "Search everything": everything but Trash and Spam (Bulwark's default
 /// scope), `in:trash` / `in:junk` that folder alone, `is:anything` every folder.
 pub fn global_mail_filter(p: &Parsed, role_id: impl Fn(&str) -> Option<String>) -> Value {
-    let mut c = mail_conditions(p);
+    global_filter(p, mail_conditions(p), role_id)
+}
+
+pub(crate) fn global_filter(p: &Parsed, mut c: Vec<Value>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     if let Some(role) = p.mailbox_role {
         let Some(id) = role_id(role) else { return no_mail_filter(); };
         c.push(json!({"inMailbox": id}));
@@ -421,6 +438,8 @@ pub fn chips(p: &Parsed) -> Vec<(ChipTerm, String, String)> {
     use ChipTerm::*;
     let m = &p.mail;
     let mut v = vec![];
+    if !p.accounts.is_empty() { v.push((Operator("account"), "Account".into(), p.accounts.join(", "))); }
+    if !p.tag_terms.is_empty() { v.push((Operator("tag"), "Tag".into(), p.tag_terms.join(", "))); }
     if let Some(x) = &m.from { v.push((Operator("from"), "From".into(), x.clone())); }
     if let Some(x) = &m.to { v.push((Operator("to"), "To".into(), x.clone())); }
     if let Some(x) = &m.subject { v.push((Operator("subject"), "Subject".into(), x.clone())); }
@@ -435,6 +454,13 @@ pub fn chips(p: &Parsed) -> Vec<(ChipTerm, String, String)> {
     if m.untagged { v.push((Untagged, "No tags".into(), String::new())); }
     if let Some(r) = p.mailbox_role { v.push((Mailbox, "In".into(), if r == "trash" { "Trash".into() } else { "Spam".into() })); }
     v
+}
+
+#[test]
+fn narrow_filter_chips_pin_account_and_count_every_hidden_restriction() {
+    let chips = chips(&parse("account:work in:spam is:unread has:attachment is:untagged invoice"));
+    assert_eq!(chips.len(), 5);
+    assert_eq!(chips[0], (ChipTerm::Operator("account"), "Account".into(), "work".into()));
 }
 
 /// Bytes as the KB a chip shows (`512 KB`).

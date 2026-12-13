@@ -1130,7 +1130,8 @@ impl Shell {
 
     /// The chips of the running search (operators typed or set in the panel).
     pub(super) fn result_chips(&self) -> Vec<search_ui::SearchChip> {
-        self.search_text().map_or_else(Vec::new, search_ui::chips)
+        if self.searching.is_none() { return Vec::new(); }
+        search_ui::chips_for(&mail::list_request().query)
     }
 
     /// The height the chip row takes under the results' head (0 without chips).
@@ -1180,13 +1181,24 @@ impl Shell {
             list_head::HeadPart::ClearAll => search_ui::without_all_operators(text),
             list_head::HeadPart::Chip(i) => {
                 let chips = self.result_chips();
-                let Some(chip) = chips.get(i as usize) else { return };
+                let Some(chip) = chips.get(i) else { return };
                 chip.term.remove(text)
             }
             _ => return,
         };
         self.search.field_mut().set_text(&new);
         self.run_search(cx, false);
+    }
+
+    pub(super) fn chip_overflow_menu(&mut self, cx: &mut Cx<'_, Msg>, rect: Rect) {
+        let mut items: Vec<_> = self.result_chips().iter().enumerate()
+            .filter(|(i, _)| self.head_rect(list_head::HeadPart::Chip(*i)).is_none())
+            .map(|(i, chip)| Item::new(Pick::SearchChip(i), menu::escape_access(&chip_text(chip))).icon(icons::CROSS))
+            .collect();
+        if self.head_rect(list_head::HeadPart::ClearAll).is_none() {
+            items.push(Item::new(Pick::ClearSearchFilters, "Clear filters").sep());
+        }
+        self.mail_menu(cx, (rect.x, rect.bottom()), Vec::new(), items, true);
     }
 
     /// The chip row, under the head: removable chips and a clear action.
@@ -1199,30 +1211,70 @@ impl Shell {
         let clip = p.clip(row);
         let clear = "Clear filters";
         let tw = p.measure(Face::Ui, m.text_small, clear);
-        let clear_x = row.right() - tw - 14.0;
+        let more_width = p.measure(Face::Ui, m.text_small, &format!("+{} filters", chips.len())).ceil() + 18.0;
+        let right = row.right() - 14.0;
         let mut x = row.x + 14.0;
-        for (i, c) in chips.iter().enumerate() {
-            let text = match (c.value.as_str(), c.label.as_str()) {
-                ("", l) | ("Yes", l) => l.to_string(),
-                (v, l) => format!("{l}: {v}"),
-            };
-            let tw = p.measure(Face::Ui, tk::TEXT_CAPTION, &text);
-            let w = (tw + 8.0 + 4.0 + 10.0 + 8.0 + 2.0).round();
-            if x + w + 4.0 > clear_x { break; }
+        let texts: Vec<_> = chips.iter().map(chip_text).collect();
+        let widths: Vec<_> = texts.iter().map(|text| (p.measure(Face::Ui, tk::TEXT_CAPTION, text) + 32.0).round()).collect();
+        let pin_account = chips[0].term == crate::gsearch::ChipTerm::Operator("account");
+        let room = (right - tw - x).max(0.0);
+        let show_clear = !pin_account || widths.iter().map(|w| w + 4.0).sum::<f32>() <= room
+            || widths[0] + 4.0 + more_width <= room;
+        let clear_x = if show_clear { right - tw } else { right };
+        let (shown, hidden) = fit_filter_chips(&widths, (clear_x - x).max(0.0), more_width, pin_account);
+        for (i, w) in shown.into_iter().enumerate() {
             let r = Rect::new(x, row.y, w, 20.0);
-            let part = list_head::HeadPart::Chip(i as u8);
+            let part = list_head::HeadPart::Chip(i);
             p.frame(r, tk::RADIUS_CHIP, fill, line);
-            p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 9.0, r.cy(), &text, ink, tw + 1.0);
+            p.text(Face::Ui, tk::TEXT_CAPTION, r.x + 9.0, r.cy(), &texts[i], ink, (w - 30.0).max(0.0));
             let lit = self.hover == Some(Target::ListHead(part));
             p.icon(icons::CROSS, 10.0, r.right() - 13.0, r.cy(), if lit { pal.text } else { ink });
             self.head_geo.push((part, r));
             x += w + 4.0;
         }
-        let r = Rect::new(clear_x.min(x + 2.0), row.y, tw, 20.0);
-        let part = list_head::HeadPart::ClearAll;
-        p.text(Face::Ui, m.text_small, r.x, r.cy(), clear, pal.accent, tw + 1.0);
-        if self.hover == Some(Target::ListHead(part)) { p.fill(Rect::new(r.x, r.cy() + 7.0, tw, 1.0), pal.accent); }
-        self.head_geo.push((part, r.inset(-3.0)));
+        if hidden > 0 {
+            let r = Rect::new(x, row.y, more_width - 4.0, 20.0);
+            let label = format!("+{hidden} filters");
+            p.frame(r, tk::RADIUS_CHIP, fill, line);
+            p.text(Face::Ui, m.text_small, r.x + 4.0, r.cy(), &label, ink, r.w - 7.0);
+            self.head_geo.push((list_head::HeadPart::FilterOverflow, r));
+            x += more_width;
+        }
+        if show_clear || hidden == 0 {
+            let r = Rect::new((right - tw).min(x + 2.0), row.y, tw, 20.0);
+            let part = list_head::HeadPart::ClearAll;
+            p.text(Face::Ui, m.text_small, r.x, r.cy(), clear, pal.accent, tw + 1.0);
+            if self.hover == Some(Target::ListHead(part)) { p.fill(Rect::new(r.x, r.cy() + 7.0, tw, 1.0), pal.accent); }
+            self.head_geo.push((part, r.inset(-3.0)));
+        }
         p.restore(clip);
     }
+}
+
+fn chip_text(chip: &search_ui::SearchChip) -> String {
+    match (chip.value.as_str(), chip.label.as_str()) {
+        ("" | "Yes", label) => label.to_owned(),
+        (value, label) => format!("{label}: {value}"),
+    }
+}
+
+fn fit_filter_chips(widths: &[f32], available: f32, overflow: f32, pin_account: bool) -> (Vec<f32>, usize) {
+    if widths.iter().map(|w| w + 4.0).sum::<f32>() <= available { return (widths.to_vec(), 0); }
+    let mut room = (available - overflow).max(0.0);
+    let mut shown = Vec::new();
+    for (i, &width) in widths.iter().enumerate() {
+        let width = if i == 0 && pin_account { width.min((room - 4.0).max(0.0)) } else { width };
+        if width <= 0.0 || width + 4.0 > room { break; }
+        shown.push(width);
+        room -= width + 4.0;
+    }
+    let hidden = widths.len() - shown.len();
+    (shown, hidden)
+}
+
+#[test]
+fn filter_overflow_keeps_account_visible_and_reveals_every_hidden_chip() {
+    let widths = [190.0, 100.0, 70.0, 75.0, 60.0];
+    assert_eq!(fit_filter_chips(&widths, 215.0, 65.0, true), (vec![146.0], 4));
+    assert_eq!(fit_filter_chips(&widths, 540.0, 65.0, true), (widths.to_vec(), 0));
 }

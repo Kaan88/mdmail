@@ -509,13 +509,33 @@ enum SearchScope {
 }
 
 impl SearchScope {
+    #[cfg(test)]
     fn filter(&self, text: &str) -> Value {
+        self.resolved_filter(&crate::gsearch::parse(text), Vec::new())
+    }
+
+    fn resolved_filter(&self, parsed: &crate::gsearch::Parsed, mut tag_terms: Vec<Value>) -> Value {
+        use crate::gsearch::{global_filter, mailbox_filter};
+        let mut conditions = crate::gsearch::mail_conditions_with(parsed, &[]);
+        conditions.append(&mut tag_terms);
         match self {
-            Self::Account => crate::search_filter(None, text, "all"),
-            Self::Folder(id) => crate::folder_search_filter(Some(id.clone()), Some(text.to_string())),
-            Self::Tag(id) => json!({"operator": "AND", "conditions": [
-                mail::tag_filter(id), crate::search_filter(None, text, "all"),
-            ]}),
+            Self::Account => global_filter(parsed, conditions, mail::role_id),
+            Self::Tag(id) => json!({"operator": "AND", "conditions": [mail::tag_filter(id), global_filter(parsed, conditions, mail::role_id)]}),
+            Self::Folder(id) if crate::unified::is_folder(id) => mail::folder_filter(id, Some(&parsed.raw)),
+            Self::Folder(id) if id == mail::STARRED => {
+                let starred = if parsed.mailbox_role.is_some() { json!({"hasKeyword": "$flagged"}) } else { mail::starred_filter() };
+                crate::gsearch::and_all(vec![starred, mailbox_filter(parsed, conditions, None, mail::role_id)])
+            }
+            Self::Folder(id) if id == "__scheduled" => mailbox_filter(parsed, conditions, None, mail::role_id),
+            Self::Folder(id) => {
+                if let Some((login, account, folder)) = crate::shared_mail::folder_ref(id) {
+                    let filter = mailbox_filter(parsed, conditions, Some(folder), |role| {
+                        crate::shared_mail::destinations(account).into_iter().find(|f| mail::mailbox_role(&f.id) == role)
+                            .map(|f| crate::unified::real_id(&f.id).to_string())
+                    });
+                    json!({"__sharedAccount": account, "__sharedLogin": login, "filter": filter})
+                } else { mailbox_filter(parsed, conditions, Some(id), mail::role_id) }
+            }
         }
     }
 }
@@ -528,7 +548,12 @@ fn missing_mailbox_role_produces_zero_account_and_tag_writes() {
             json!({"id": "unread-inbox", "mailboxIds": {"inbox": true}, "keywords": {"$label:blue": true}}),
         ]);
         let filter = scope.filter("in:spam is:unread");
-        assert_eq!(crate::ctxmenu::mark_read_by_query(&source.client, filter).unwrap(), 0, "{scope:?}");
+        let request = crate::mail_scope::Request::search(crate::gsearch::parse("in:spam is:unread"), "Spam".into(), &[]);
+        let (page, _) = mail::fetch_view(&source.client, filter, 50, &[], None, false, request, None).unwrap();
+        assert_eq!(page.total, 0, "{scope:?}");
+        let resolved = page.mail_scope.unwrap();
+        assert!(resolved.request.reason.is_some());
+        assert!(resolved.prepare(&HashSet::new()).is_err());
         assert_eq!(*written.lock().unwrap(), [], "{scope:?}");
         assert_eq!(crate::ctxmenu::mark_read_by_query(&source.client, scope.filter("is:unread")).unwrap(), 1);
         assert_eq!(*written.lock().unwrap(), [("own-jmap".into(), "unread-inbox".into())]);
@@ -1893,9 +1918,26 @@ impl Shell {
     /// Starts a new list (a folder's, a search's): the list empties, nothing is open, and the
     /// first page comes from the demo at once or from the server on a worker.
     fn load_list(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>) {
+        let mut request = crate::mail_scope::Request { title: self.list_title(), ..Default::default() };
+        if let Some(id) = self.open_tag.as_ref() {
+            if !crate::tags::defs_for(&self.rec_account()).iter().any(|tag| &tag.id == id) {
+                request.reason = Some(format!("Can't resolve tag “{id}”."));
+            }
+        }
+        if filter["unified"] == true && self.tab != list_head::Tab::All {
+            request.query = crate::gsearch::parse(filter["text"].as_str().unwrap_or_default());
+        }
+        self.load_view(cx, filter, demo_list, request);
+    }
+
+    fn load_view(&mut self, cx: &mut Cx<'_, Msg>, filter: Value, demo_list: Option<DemoList>, request: crate::mail_scope::Request) {
         self.ai_note_list_policy();
         self.store_left_list();
-        let load = mail::start_list(filter);
+        if matches!(self.fm.ask, Some(folder_menu::Ask::MarkRead { .. })) {
+            self.fm.ask = None;
+            self.fm.pending_read = None;
+        }
+        let load = mail::start_view(filter, request);
         crate::search_ui::highlight_query(self.search_text().unwrap_or_default());
         if self.searching.is_some() { mail::mark_uncacheable(load.generation); }
         self.desk.open_when_listed = None;
@@ -1903,6 +1945,7 @@ impl Shell {
         if self.reader.guard.current().is_none() { self.ai_context_changed(cx); }
         self.close_reader(cx);
         self.reading = false;
+        let demo_list = if mail::list_scope_reason().is_some() { None } else { demo_list };
         self.land_first_page(cx, load, demo_list);
         cx.request_redraw_all();
     }
@@ -1910,6 +1953,9 @@ impl Shell {
     /// A new list's first page is in the list state: the rows from the top.
     fn list_landed(&mut self, cx: &mut Cx<'_, Msg>) {
         self.ai_note_list_policy();
+        if let Some(scope) = mail::list_scope().filter(|scope| !scope.failures.is_empty()) {
+            self.status = format!("Partial results. Refresh before marking all as read. {}", crate::unified::source_errors(&scope.failures)).as_warning();
+        }
         self.mlist.replace(mail::list_rows());
         self.want_search_snippets();
         self.sched_list_read();
@@ -2009,7 +2055,7 @@ impl Shell {
         let c = client.clone();
         let Some(job) = mail::start_reload() else { return false };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
+            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone(), job.scope.as_deref());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 if mail::list_generation() == job.generation() { match &res { Ok(_) => sh.conn_answered(cx, true), Err(e) => sh.conn_lost(cx, e, true) } }
@@ -2030,7 +2076,7 @@ impl Shell {
         self.reload_folders_from(true);
         let Some(job) = mail::start_reload() else { return self.writes_stale.landed(true) };
         std::thread::spawn(move || {
-            let res = mail::fetch_list(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse);
+            let res = mail::fetch_view(&c, job.filter.clone(), job.n, &job.loaded, job.unread_first, job.collapse, job.request.clone(), job.scope.as_deref());
             post::hop(move |sh, cx| {
                 if !sh.is_live(&c) { return; }
                 sh.writes_stale.landed(res.is_ok());
@@ -2156,30 +2202,45 @@ impl Shell {
     }
 
     fn load_search(&mut self, cx: &mut Cx<'_, Msg>, search: ActiveSearch) {
-        let mut filter = search.scope.filter(&search.text);
-        if filter["unified"] != true {
-            if let Some(account) = crate::gsearch::parse(&search.text).account {
-                let login = filter["__sharedLogin"].as_str().map(str::to_owned).unwrap_or_else(|| self.rec_account());
-                if self.qualified_account(&account).is_none_or(|row| row.login.key != login) {
-                    filter = crate::gsearch::no_mail_filter();
+        let parsed = crate::gsearch::parse(&search.text);
+        let title = self.describe_search_scope(&search.scope, &parsed);
+        let profiles: Vec<_> = self.accounts.iter().map(|row| row.login.clone()).collect();
+        let mut request = crate::mail_scope::Request::search(parsed, title, &profiles);
+        let unified = matches!(&search.scope, SearchScope::Folder(id) if crate::unified::is_folder(id));
+        let login = self.rec_account();
+        let tag_conditions = if unified { Vec::new() } else {
+            if !request.includes(&login) { request.reason.get_or_insert_with(|| "The requested account is outside this view.".into()); }
+            if let SearchScope::Tag(id) = &search.scope {
+                if !crate::tags::defs_for(&login).iter().any(|tag| &tag.id == id) {
+                    request.reason.get_or_insert_with(|| format!("Can't resolve tag “{id}”."));
                 }
             }
+            match request.tag_conditions(&login) {
+                Ok(conditions) => conditions,
+                Err(reason) => { request.reason.get_or_insert(reason); Vec::new() }
+            }
+        };
+        let filter = search.scope.resolved_filter(&request.query, tag_conditions);
+        if crate::gsearch::empty_mail_scope(filter.get("filter").unwrap_or(&filter)) {
+            request.reason.get_or_insert_with(|| format!("The requested mailbox is unavailable in this account."));
+        }
+        if self.demo && request.account.is_some() && !request.includes(&login) && !(unified && crate::unified::cross_account()) {
+            request.reason.get_or_insert_with(|| "The requested account is outside this view.".into());
         }
         self.searching = Some(search);
-        let hits = self.searching.as_ref().and_then(|search| self.demo_search(search));
-        self.load_list(cx, filter, hits);
-    }
-
-    fn qualified_account(&self, qualifier: &str) -> Option<&Account> {
-        let mut matched = self.accounts.iter().filter(|row| row.login.matches_qualifier(qualifier));
-        matched.next().filter(|_| matched.next().is_none())
+        let hits = if request.reason.is_none() { self.searching.as_ref().and_then(|search| self.demo_search_request(search, &request)) } else { None };
+        self.load_view(cx, filter, hits, request);
     }
 
     fn demo_search(&self, search: &ActiveSearch) -> Option<DemoList> {
+        self.demo_search_request(search, &mail::list_request())
+    }
+
+    fn demo_search_request(&self, search: &ActiveSearch, request: &crate::mail_scope::Request) -> Option<DemoList> {
         let Session::Demo { mut account } = self.session else { return None };
         let text = &search.text;
-        if let Some(qualifier) = crate::gsearch::parse(text).account {
-            let target = self.qualified_account(&qualifier).and_then(|row| row.demo_index);
+        if let Some(login) = &request.account {
+            let target = self.accounts.iter().find(|row| &row.login.key == login).and_then(|row| row.demo_index);
             let combined = matches!(&search.scope, SearchScope::Folder(id) if crate::unified::is_folder(id))
                 && crate::unified::cross_account();
             let Some(target) = target.filter(|target| *target == account || combined) else {
@@ -3357,6 +3418,8 @@ impl Shell {
         let a = match a {
             Pick::Acct(a) => a,
             Pick::Do(c) => return self.mail_cmd(cx, c),
+            Pick::SearchChip(index) => return self.chip_removed(cx, list_head::HeadPart::Chip(index)),
+            Pick::ClearSearchFilters => return self.chip_removed(cx, list_head::HeadPart::ClearAll),
             Pick::From(i) => return self.compose_from(cx, i),
             Pick::ComposeFormat(command) => return self.composer_act(cx, super::composer::Part::Format(command)),
             Pick::WritingChoice(choice, i) => return self.composer_writing_choice(cx, choice, i),
@@ -5132,7 +5195,9 @@ impl Shell {
             }
         } else if empty {
             let folder = self.list_title();
-            let (glyph, heading, text, extra) = if self.searching.is_some() && mail::showing_unified() {
+            let (glyph, heading, text, extra) = if let Some(reason) = mail::list_scope_reason() {
+                (icons::SEARCH, "No results", reason, states::Extra::None)
+            } else if self.searching.is_some() && mail::showing_unified() {
                 (icons::SEARCH, "No results", "Try different words.".into(), states::Extra::None)
             } else if let Some(query) = self.search_text() {
                 let parsed = crate::gsearch::parse(query);

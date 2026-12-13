@@ -236,10 +236,10 @@ pub fn edit_tags(ids: &[String], keyword: &str, on: bool) {
     }
 }
 
-pub fn move_tagged(ids: &[String], target: &str, scope: &[(String, String)], now: i64) {
+pub fn move_tagged(ids: &[String], action: &str, scope: &[(String, String)], archive_mode: &str, now: i64) {
     for id in ids {
         let Some(mut message) = body(id, now) else { continue; };
-        crate::mail::apply_named_move(&mut message, id, target, scope);
+        crate::mail::project_move(&mut message, id, action, scope, archive_mode);
         MAILBOX_EDITS.lock().unwrap().insert(id.clone(), message["mailboxIds"].clone());
     }
 }
@@ -621,10 +621,8 @@ pub fn unified_hits(account: usize, login: &str, folder: &str, now: i64, text: O
 /// the sender), newest first: the server's filter, for the demo.
 fn search_terms(account: usize, login: &str, p: &crate::gsearch::Parsed, now: i64, folder: Option<&str>) -> Vec<(String, usize)> {
     let mut hits: Vec<(i64, String, usize)> = Vec::new();
-    let tag_conditions = if p.mail.untagged {
-        let ids: Vec<_> = crate::tags::defs_for(login).into_iter().map(|tag| tag.id).collect();
-        crate::gsearch::untagged_conditions(&ids)
-    } else { Vec::new() };
+    let request = crate::mail_scope::Request { query: p.clone(), ..Default::default() };
+    let Ok(tag_conditions) = request.tag_conditions(login) else { return Vec::new(); };
     let has = |v: &Value, s: &str| v.as_str().is_some_and(|x| x.to_lowercase().contains(&s.to_lowercase()));
     let allows = |id: &str, role: &str| {
         let spam_or_trash = matches!(role, "junk" | "trash");
@@ -643,6 +641,7 @@ fn search_terms(account: usize, login: &str, p: &crate::gsearch::Parsed, now: i6
             && p.mail.has_attachment.is_none_or(|a| (m["hasAttachment"] == true) == a)
             && p.mail.unread.is_none_or(|u| (m["keywords"]["$seen"] != true) == u)
             && p.mail.starred.is_none_or(|s| (m["keywords"]["$flagged"] == true) == s)
+            && (!p.mail.untagged || !crate::mail_scope::has_tag(&m))
             && tag_conditions.iter().all(|f| crate::thread_rows::matches(f, &m) == Some(true))
             && p.mail.after.as_ref().is_none_or(|a| day.as_str() >= a.as_str())
             && p.mail.before.as_ref().is_none_or(|b| day.as_str() <= b.as_str());
@@ -679,7 +678,7 @@ pub fn search_page(account: usize, hits: &[(String, usize)], pos: usize, n: usiz
     for m in &emails {
         *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
     }
-    ListPage { emails, total: hits.len(), threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
+    ListPage { emails, total: hits.len(), threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false, mail_scope: None }
 }
 
 /// A page of a folder's list, newest first, as the server path's first page arrives
@@ -698,7 +697,7 @@ pub fn page(account: usize, mailbox: &str, pos: usize, n: usize, now: i64, colla
     for m in &emails {
         *threads.entry(m["threadId"].as_str().unwrap_or("").to_string()).or_default() += 1;
     }
-    ListPage { emails, total, threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false }
+    ListPage { emails, total, threads, query_state: None, email_state: None, thread_state: None, can_calculate_changes: false, mail_scope: None }
 }
 
 fn conversation_page(account: usize, emails: impl Iterator<Item = Value>, pos: usize, n: usize) -> ListPage {

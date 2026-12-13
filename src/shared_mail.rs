@@ -184,15 +184,20 @@ pub fn mark_read_by_query(c: &Client, filter: Value) -> Result<usize, String> {
     let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
     let ids = c.query_all("Email/query", &c.account, json!({"filter": filter}))?;
     if ids.is_empty() { return Ok(0); }
+    let ids = validate_read_ids(c, &ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect::<Vec<_>>())?;
+    let (n, errors) = c.set_keyword(&ids, "$seen", true)?;
+    if errors.is_empty() { Ok(n) } else { Err(errors.join("; ")) }
+}
+
+pub fn validate_read_ids(c: &Client, ids: &[String]) -> Result<Vec<String>, String> {
+    account_writable(c, &c.account)?;
     let boxes = c.mailboxes()?;
+    let ids: Vec<_> = ids.iter().map(|id| json!(id)).collect();
     let messages = c.get_all("Email/get", &c.account, &ids, Some(&json!(["id", "mailboxIds"])))?;
     for m in &messages {
         message_rights(m, &["maySetSeen"], |id| boxes.iter().find(|b| b["id"] == id).cloned())?;
     }
-    // A message destroyed before Email/get needs no change.
-    let ids: Vec<_> = messages.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
-    let (n, errors) = c.set_keyword(&ids, "$seen", true)?;
-    if errors.is_empty() { Ok(n) } else { Err(errors.join("; ")) }
+    Ok(messages.iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect())
 }
 
 /// A move can be undone only with the rights that apply to the message's current

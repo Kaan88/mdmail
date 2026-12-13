@@ -66,6 +66,7 @@ pub enum FCmd {
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
+    MarkRead { scope: String, count: usize },
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
@@ -140,7 +141,7 @@ impl Ask {
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
-            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } => Careful,
+            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } | Ask::MarkRead { .. } => Careful,
         }
     }
 }
@@ -156,6 +157,7 @@ pub enum Naming { Folder(String), NewFolder, Tag(String) }
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    pub(super) pending_read: Option<(u64, super::list_head::PendingRead)>,
     pub(super) claude_reply: Option<std::sync::mpsc::Sender<bool>>,
     ask_login: String,
     empty_request: u64,
@@ -945,6 +947,9 @@ impl Shell {
     pub(super) fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
         let folder = |id: &str| self.tree.label(&Key::Folder(id.to_string()));
         match a {
+            Ask::MarkRead { scope, count } => (format!("Mark {} {noun} in {scope} as read?", count,
+                noun = if *count == 1 { "message" } else { "messages" }),
+                "This includes messages beyond the loaded rows.".into(), "Mark as read"),
             Ask::Empty { folder: id, ids } => {
                 let n = ids.len();
                 let noun = if n == 1 { "message" } else { "messages" };
@@ -1102,6 +1107,7 @@ impl Shell {
     /// The dialog's answer.
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
+        if matches!(&a, Ask::MarkRead { .. }) { return self.answer_mark_read(cx, yes); }
         if let Ask::SaveEditor(editor) = a {
             use crate::ui::confirm::SaveChoice;
             return self.answer_editor_change(cx, editor, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
@@ -1168,7 +1174,7 @@ impl Shell {
                 self.folders_changed(cx);
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
-            Ask::Retention { .. } => {}
+            Ask::Retention { .. } | Ask::MarkRead { .. } => {}
             Ask::RuleTrash { folder, name, steps, state, .. } => self.apply_rule_on_folder(cx, folder, name, steps, state),
             Ask::TagDelete(id) => { self.delete_tag_definition(cx, &id); }
             Ask::SavedSearchDelete { login, id, .. } => {

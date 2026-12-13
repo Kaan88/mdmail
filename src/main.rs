@@ -71,6 +71,7 @@ mod code_preview;
 mod msgload;
 mod rte;
 mod mail;
+mod mail_scope;
 mod undo;
 mod trash_origin;
 mod unified;

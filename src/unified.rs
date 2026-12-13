@@ -8,6 +8,7 @@
 //! (Bulwark's positionsByAccount), and the merged list is ordered by parsed timestamps.
 use crate::jmap::Client;
 use serde_json::{json, Value};
+use crate::mail_scope::{Request, ResolvedScope};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -396,10 +397,6 @@ pub struct Source {
 impl Source {
     pub fn key(&self) -> String { source_key(&self.user, if self.shared { Some(&self.account) } else { None }) }
 
-    fn matches_account(&self, account: &str) -> bool {
-        self.user.eq_ignore_ascii_case(account) || self.client.username.eq_ignore_ascii_case(account)
-            || self.client.login.as_ref().is_some_and(|login| login.matches_qualifier(account))
-    }
 }
 
 /// Key used for paging and counts: the user, plus the JMAP id for a shared account.
@@ -432,12 +429,7 @@ pub(crate) fn users() -> Vec<String> {
 
 /// Resolve an explicit account against the complete profile before intersecting it with
 /// the participating logins. An unknown or ambiguous name cannot grant write access.
-fn search_users(users: Vec<String>, text: Option<&str>) -> Vec<String> {
-    let Some(account) = text.and_then(|s| crate::gsearch::parse(s).account) else { return users; };
-    let profiles = crate::oauth::descriptors().unwrap_or_default();
-    qualified_users(users, &account, &profiles)
-}
-
+#[cfg(test)]
 fn qualified_users(mut users: Vec<String>, account: &str, profiles: &[crate::oauth::LoginId]) -> Vec<String> {
     let mut matching = profiles.iter().filter(|login| login.matches_qualifier(account));
     let unique = matching.next().filter(|_| matching.next().is_none());
@@ -496,6 +488,7 @@ fn inbox_of(list: &[Value]) -> Option<&Value> {
         .or_else(|| list.iter().find(|m| m["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("inbox"))))
 }
 
+#[cfg(test)]
 type SourcePage = (Vec<Value>, usize, HashMap<String, usize>, i64);
 
 fn all_mail_scope(boxes: &[Value], configured: Option<Vec<String>>) -> Option<Value> {
@@ -511,28 +504,16 @@ fn configured_all_folders(prefs: &crate::settings::Settings, src: &Source) -> Op
 }
 
 /// A source's exact view filter, reused for paging and whole-view writes.
-fn source_filter(src: &Source, boxes: &[Value], text: Option<&str>, view: View) -> Result<Option<Value>, String> {
-    let parsed = text.map(crate::gsearch::parse);
-    if parsed.as_ref().and_then(|p| p.account.as_deref()).is_some_and(|account| !src.matches_account(account)) {
-        return Ok(None);
-    }
+fn source_filter(src: &Source, boxes: &[Value], request: &Request, view: View) -> Result<Option<Value>, String> {
+    let query = &request.query;
     let mut conditions: Vec<_> = view.keyword().into_iter().collect();
-    if let Some(query) = &parsed {
-        let tag_ids = if query.mail.untagged {
-            crate::tags::defs_for(&src.user).into_iter().map(|tag| tag.id).collect()
-        } else { Vec::new() };
-        let query_conditions = crate::gsearch::mail_conditions_with(query, &tag_ids);
-        if !matches!(view, View::Inboxes) && query_conditions.is_empty()
-            && query.mailbox_role.is_none() && query.account.is_none() && !query.include_trash_and_junk && !query.mail.untagged {
-            conditions.push(json!({"text": query.raw.trim()}));
-        }
-        conditions.extend(query_conditions);
-    }
-    let scope = if let Some(role) = parsed.as_ref().and_then(|query| query.mailbox_role) {
+    conditions.extend(crate::gsearch::mail_conditions_with(query, &[]));
+    conditions.extend(request.tag_conditions(&src.user)?);
+    let scope = if let Some(role) = query.mailbox_role {
         // An explicit folder replaces the view's usual mailbox scope. A source without
         // that role contributes no results and must receive no write.
         let Some(id) = boxes.iter().find(|b| b["role"] == role).and_then(|b| b["id"].as_str()) else {
-            return Ok(None);
+            return Err(format!("{} has no {} mailbox.", src.client.username, if role == "trash" { "Trash" } else { "Spam" }));
         };
         json!({"inMailbox": id})
     } else if !matches!(view, View::Inboxes) {
@@ -553,12 +534,81 @@ fn source_filter(src: &Source, boxes: &[Value], text: Option<&str>, view: View) 
     Ok(Some(crate::gsearch::and_all(conditions)))
 }
 
+pub fn resolved_sources(mut scope: ResolvedScope, sources: Vec<Source>, view: View) -> ResolvedScope {
+    if scope.request.reason.is_some() { return scope; }
+    if scope.request.account.is_some() && sources.is_empty() && scope.failures.is_empty() {
+        scope.request.reason = Some("The requested account is outside this view.".into());
+        return scope;
+    }
+    for src in dedupe(sources.into_iter().filter(|s| scope.request.includes(&s.user)).collect()) {
+        let boxes = match mailboxes_of(&src.client, &src.account) {
+            Ok(boxes) => boxes,
+            Err(error) => { scope.failures.insert(src.key(), error); continue; }
+        };
+        if let Some(unread) = inbox_of(&boxes).and_then(|m| m["unreadEmails"].as_i64()) {
+            UNREAD.lock().unwrap().get_or_insert_with(HashMap::new).insert(src.key(), unread);
+        }
+        match source_filter(&src, &boxes, &scope.request, view) {
+            Ok(Some(filter)) => scope.sources.push(crate::mail_scope::Source {
+                route: src, boxes, filter, no_tags: scope.request.query.mail.untagged, routed_ids: true,
+            }),
+            Ok(None) => {}
+            Err(reason) => {
+                scope.request.reason = Some(reason);
+                scope.sources.clear();
+                break;
+            }
+        }
+    }
+    scope
+}
+
+pub fn resolve_view(request: Request, view: View) -> ResolvedScope {
+    if request.reason.is_some() { return ResolvedScope { request, ..Default::default() }; }
+    let eligible = users().into_iter().filter(|user| request.includes(user)).collect();
+    let (sources, failures) = discover_sources(eligible, client, crate::oauth::login_label);
+    resolved_sources(ResolvedScope { request, failures, ..Default::default() }, sources, view)
+}
+
+pub fn page_resolved(mut scope: ResolvedScope, pos: &HashMap<String, usize>, limits: &HashMap<String, usize>, limit: usize, collapse: bool)
+    -> (Page, ResolvedScope)
+{
+    let handles: Vec<_> = std::mem::take(&mut scope.sources).into_iter().map(|src| {
+        let key = src.route.key();
+        let p = pos.get(&key).copied().unwrap_or(0);
+        let l = limits.get(&key).copied().unwrap_or(limit).max(1);
+        let job = std::thread::spawn(move || {
+            let route = &src.route;
+            let page = if src.no_tags {
+                let (mut emails, total, threads) = src.filtered_page(if collapse { 0 } else { p }, if collapse { p + l } else { l }, collapse)?;
+                decorate_source_rows(&mut emails, &route.client, &route.user, None, &src.boxes, &src.filter, collapse);
+                remember_boxes(&route.key(), src.boxes.clone());
+                let threads = threads.into_iter().map(|(id, n)| (row_id(&route.user, None, &id), n)).collect();
+                Ok((emails, total, threads))
+            } else { source_list(&route.client, &route.user, None, src.boxes.clone(), &src.filter, p, l, collapse) };
+            page.map(|page| (src, page))
+        });
+        (key, job)
+    }).collect();
+    let (mut emails, mut total, mut threads) = (Vec::new(), 0, HashMap::new());
+    for (key, job) in handles {
+        match job.join().unwrap_or_else(|_| Err("Could not read mail.".into())) {
+            Ok((src, (rows, count, sizes))) => { scope.sources.push(src); emails.extend(rows); total += count; threads.extend(sizes); }
+            Err(error) => { scope.failures.insert(key, error); }
+        }
+    }
+    merge_sorted(&mut emails);
+    ((emails, total, threads), scope)
+}
+
 /// One page of a source's inbox (optionally narrowed by a text search).
+#[cfg(test)]
 fn source_page(src: &Source, text: Option<&str>, position: usize, limit: usize, collapse: bool, view: View) -> Result<SourcePage, String> {
     let boxes = mailboxes_of(&src.client, &src.account)?;
     let unread = inbox_of(&boxes).and_then(|i| i["unreadEmails"].as_i64()).unwrap_or(0);
-    let Some(filter) = source_filter(src, &boxes, text, view)? else { return Ok((vec![], 0, HashMap::new(), unread)); };
-    let (emails, total, threads) = source_list(&src.client, &src.user, src.shared.then_some(src.account.as_str()), boxes, &filter, position, limit, collapse)?;
+    let scope = test_scope(src, text, view);
+    let positions = HashMap::from([(src.key(), position)]);
+    let ((emails, total, threads), _) = page_resolved(scope, &positions, &HashMap::new(), limit, collapse);
     Ok((emails, total, threads, unread))
 }
 
@@ -584,17 +634,29 @@ fn source_list(c: &Client, login: &str, shared: Option<&str>, boxes: Vec<Value>,
             "properties": crate::jmap::email_list_properties()}, "1"],
         ["Thread/get", {"accountId": account, "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}}, "2"]
     ]))?;
-        (r[1][1]["list"].as_array().cloned().unwrap_or_default(),
-            r[0][1]["total"].as_u64().unwrap_or(0) as usize,
-            r[2][1]["list"].as_array().cloned().unwrap_or_default())
+        let incomplete = "The server did not return the complete mailbox page.";
+        if r.len() != 3 { return Err(incomplete.into()); }
+        let total = r[0][1]["total"].as_u64().ok_or(incomplete)? as usize;
+        let ids = r[0][1]["ids"].as_array().ok_or(incomplete)?;
+        let emails = r[1][1]["list"].as_array().ok_or(incomplete)?;
+        if ids.len() != emails.len() || (ids.is_empty() && total > position)
+            || !emails.iter().all(|mail| ids.contains(&mail["id"])) { return Err(incomplete.into()); }
+        (emails.clone(), total, r[2][1]["list"].as_array().cloned().unwrap_or_default())
     };
     let threads = threads.iter().filter_map(|t| {
         Some((row_id(login, shared, t["id"].as_str()?), t["emailIds"].as_array()?.len()))
     }).collect();
+    decorate_source_rows(&mut emails, c, login, shared, &boxes, filter, collapse);
+    remember_boxes(&source_key(login, shared), boxes);
+    if collapse { merge_sorted(&mut emails); }
+    Ok((emails, total, threads))
+}
+
+fn decorate_source_rows(emails: &mut [Value], c: &Client, login: &str, shared: Option<&str>, boxes: &[Value], filter: &Value, collapse: bool) {
     let key = source_key(login, shared);
     let host = crate::avatars::host_of(&c.base);
-    for m in &mut emails {
-        let roles = roles_in(&boxes, m);
+    for m in emails {
+        let roles = roles_in(boxes, m);
         crate::auth::prepare_sender_row(m, &host, &roles, false);
         tag_row(m, login, shared, &key);
         if collapse { m["__conversationFilter"] = filter.clone(); }
@@ -607,10 +669,6 @@ fn source_list(c: &Client, login: &str, shared: Option<&str>, boxes: Vec<Value>,
             }
         }
     }
-    // the rows' folders are this account's: their roles and move targets are read from here
-    remember_boxes(&key, boxes);
-    if collapse { merge_sorted(&mut emails); }
-    Ok((emails, total, threads))
 }
 
 /// Read enough messages for a page of conversations. Grouping is local to this
@@ -682,9 +740,12 @@ pub type Page = (Vec<Value>, usize, HashMap<String, usize>);
 
 /// One merged page: each source from `pos[key]` (0 when absent), `limit[key]` messages
 /// (`default_limit` when absent). Returns (emails, summed total, thread sizes).
+#[cfg(test)]
 pub fn fetch(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, view: View) -> Result<Page, String> {
-    let (page, failures) = fetch_partial(text, pos, limit, default_limit, collapse, view)?;
-    if page.0.is_empty() && !failures.is_empty() { Err(source_errors(&failures)) } else { Ok(page) }
+    let profiles = crate::oauth::descriptors().unwrap_or_default();
+    let request = Request::search(crate::gsearch::parse(text.as_deref().unwrap_or_default()), String::new(), &profiles);
+    let (page, scope) = page_resolved(resolve_view(request, view), pos, limit, default_limit, collapse);
+    if page.0.is_empty() && !scope.failures.is_empty() { Err(source_errors(&scope.failures)) } else { Ok(page) }
 }
 
 /// The paging caller needs to distinguish a source that failed from one that returned no rows.
@@ -696,40 +757,24 @@ pub fn source_errors(failures: &SourceFailures) -> String {
     messages.join("; ")
 }
 
-/// Discover the same accounts as the unified list. Serialize each write with that account's
-/// ordinary mail actions, then report successful updates and failures together.
-pub fn mark_read(view: View, text: Option<String>, users: Vec<String>) -> (usize, SourceFailures) {
-    let (sources, mut failures) = discover_sources(search_users(users, text.as_deref()), client, crate::oauth::login_label);
-    let (tx, rx) = std::sync::mpsc::channel();
-    for source in dedupe(sources) {
-        let label = crate::oauth::login_label(&source.user);
-        let key = source.key();
-        let client = source.client.clone();
-        let text = text.clone();
-        let tx = tx.clone();
-        crate::writeq::other(crate::writeq::global(), &client, move |c| {
-            mark_source_read(&source, c, text.as_deref(), view)
-        }, move |result| { let _ = tx.send((key, label, result)); });
-    }
-    drop(tx);
-    let mut marked = 0;
-    for (key, label, result) in rx {
-        let error = match result {
-            Ok((n, error)) => { marked += n; error }
-            Err(error) => Some(error),
-        };
-        if let Some(error) = error { failures.insert(key, format!("{label}: {error}")); }
-    }
-    (marked, failures)
+#[cfg(test)]
+fn test_scope(source: &Source, text: Option<&str>, view: View) -> ResolvedScope {
+    let login = crate::oauth::LoginId::from_entry(&json!({"loginId": source.user, "user": source.client.username}));
+    let request = Request::search(crate::gsearch::parse(text.unwrap_or_default()), String::new(), &[login]);
+    resolved_sources(ResolvedScope { request, ..Default::default() }, vec![source.clone()], view)
 }
 
-fn mark_source_read(source: &Source, c: &Client, text: Option<&str>, view: View) -> Result<(usize, Option<String>), String> {
-    let boxes = mailboxes_of(c, &source.account)?;
-    let Some(filter) = source_filter(source, &boxes, text, view)? else { return Ok((0, None)); };
-    if source.account == c.account { mark_matching_read(c, filter) }
-    else { mark_matching_read(&c.scoped(&source.account), filter) }
+#[cfg(test)]
+fn mark_source_read(source: &Source, _: &Client, text: Option<&str>, view: View) -> Result<(usize, Option<String>), String> {
+    let scope = test_scope(source, text, view);
+    let (marked, failures) = match scope.prepare(&HashSet::new()) {
+        Ok(plan) => plan.write(),
+        Err(_) => return Ok((0, None)),
+    };
+    Ok((marked, failures.into_values().next()))
 }
 
+#[cfg(test)]
 fn mark_matching_read(c: &Client, filter: Value) -> Result<(usize, Option<String>), String> {
     let filter = json!({"operator": "AND", "conditions": [filter, {"notKeyword": "$seen"}]});
     // Collect the IDs before writing so changing the unread set cannot shift later query pages.
@@ -752,6 +797,10 @@ pub(crate) mod scope_tests {
     type Writes = Arc<Mutex<Vec<(String, String)>>>;
 
     pub(crate) fn fixture(account: &str, login: &str, boxes: Vec<Value>, messages: Vec<Value>) -> (Source, Writes) {
+        fixture_with_failure(account, login, boxes, messages, Arc::default())
+    }
+
+    fn fixture_with_failure(account: &str, login: &str, boxes: Vec<Value>, messages: Vec<Value>, offline: Arc<std::sync::atomic::AtomicBool>) -> (Source, Writes) {
         let account = account.to_owned();
         let writes: Writes = Arc::default();
         let recorded = writes.clone();
@@ -767,13 +816,20 @@ pub(crate) mod scope_tests {
                 let response = match call[0].as_str().unwrap() {
                     "Mailbox/get" => json!({"list": boxes}),
                     "Email/query" => {
-                        found = messages.iter().filter(|m| crate::thread_rows::matches(&args["filter"], m)
+                        if offline.load(std::sync::atomic::Ordering::Relaxed) { return Err("Fixture list temporarily unavailable.".into()); }
+                        let hits: Vec<_> = messages.iter().filter(|m| crate::thread_rows::matches(&args["filter"], m)
                             .expect("fixture filters must be structurally evaluable")).cloned().collect();
-                        json!({"ids": found.iter().map(|m| &m["id"]).collect::<Vec<_>>(), "total": found.len()})
+                        let total = hits.len();
+                        found = hits.into_iter().skip(args["position"].as_u64().unwrap_or(0) as usize)
+                            .take(args["limit"].as_u64().unwrap_or(5000) as usize).collect();
+                        json!({"ids": found.iter().map(|m| &m["id"]).collect::<Vec<_>>(), "total": total})
                     }
-                    "Email/get" => json!({"list": found}),
+                    "Email/get" => json!({"state": "fixture-state", "list": args["ids"].as_array().map_or_else(|| found.clone(), |ids| {
+                        ids.iter().filter_map(|id| messages.iter().find(|m| &m["id"] == id).cloned()).collect()
+                    })}),
                     "Thread/get" => json!({"list": []}),
                     "Email/set" => {
+                        if let Some(state) = args["ifInState"].as_str() { assert_eq!(state, "fixture-state"); }
                         let mut updated = serde_json::Map::new();
                         for (id, patch) in args["update"].as_object().unwrap() {
                             assert_eq!(patch, &json!({"keywords/$seen": true}));
@@ -782,7 +838,7 @@ pub(crate) mod scope_tests {
                             message["keywords"]["$seen"] = json!(true);
                             updated.insert(id.clone(), Value::Null);
                         }
-                        json!({"updated": updated})
+                        json!({"updated": updated, "newState": "fixture-state"})
                     }
                     name => panic!("unexpected method {name}"),
                 };
@@ -794,12 +850,25 @@ pub(crate) mod scope_tests {
     }
 
     fn spam(account: &str, login: &str, tag: &str) -> (Source, Writes) {
+        spam_with_failure(account, login, tag, Arc::default())
+    }
+
+    fn spam_with_failure(account: &str, login: &str, tag: &str, offline: Arc<std::sync::atomic::AtomicBool>) -> (Source, Writes) {
         let box_id = format!("{account}-spam");
-        fixture(account, login, vec![json!({"id": box_id, "role": "junk"}), json!({"id": "inbox", "role": "inbox"})], vec![
+        fixture_with_failure(account, login, vec![json!({"id": box_id, "role": "junk"}), json!({"id": "inbox", "role": "inbox"})], vec![
             json!({"id": format!("{account}-plain"), "mailboxIds": {box_id.clone(): true}, "keywords": {}}),
             json!({"id": format!("{account}-tagged"), "mailboxIds": {box_id: true}, "keywords": {tag: true}}),
             json!({"id": format!("{account}-outside"), "mailboxIds": {"inbox": true}, "keywords": {}}),
-        ])
+        ], offline)
+    }
+
+    fn displayed(sources: Vec<Source>, query: &str, view: View, limit: usize) -> (Page, ResolvedScope) {
+        let logins: Vec<_> = sources.iter().map(|source| crate::oauth::LoginId::from_entry(&json!({
+            "loginId": source.user, "user": format!("{}@example.test", source.user)
+        }))).collect();
+        let request = Request::search(crate::gsearch::parse(query), "Spam".into(), &logins);
+        let scope = resolved_sources(ResolvedScope { request, ..Default::default() }, sources, view);
+        page_resolved(scope, &HashMap::new(), &HashMap::new(), limit, false)
     }
 
     fn listed(src: &Source, text: &str) -> Vec<String> {
@@ -855,34 +924,97 @@ pub(crate) mod scope_tests {
             assert_eq!(visible, [format!("{account}-plain")]);
         }
     }
-}
 
-pub fn fetch_partial(text: Option<String>, pos: &HashMap<String, usize>, limit: &HashMap<String, usize>, default_limit: usize, collapse: bool, view: View)
-    -> Result<(Page, SourceFailures), String>
-{
-    let users = users();
-    if users.is_empty() { return Err("No account is connected.".into()); }
-    let (srcs, mut failures) = discover_sources(search_users(users, text.as_deref()), client, crate::oauth::login_label);
-    let handles: Vec<_> = srcs.into_iter().map(|s| {
-        let key = s.key();
-        let p = pos.get(&key).copied().unwrap_or(0);
-        let l = limit.get(&key).copied().unwrap_or(default_limit).max(1);
-        let text = text.clone();
-        let name = if s.shared { format!("{} ({})", s.client.username, s.account) } else { s.client.username.clone() };
-        let job = std::thread::spawn(move || source_page(&s, text.as_deref(), p, l, collapse, view));
-        (key, name, job)
-    }).collect();
-    let (mut all, mut total, mut threads) = (vec![], 0, HashMap::new());
-    let mut counts = HashMap::new();
-    for (key, name, job) in handles {
-        match job.join().unwrap_or_else(|_| Err("Could not read mail.".into())) {
-            Ok((e, t, th, unread)) => { all.extend(e); total += t; threads.extend(th); counts.insert(key, unread); }
-            Err(e) => { failures.insert(key, format!("{name}: {e}")); }
+    #[test]
+    fn non_mail_requests_never_list_or_write_mail() {
+        for view in [View::Inboxes, View::AllMail, View::Unread, View::Starred] {
+            for kind in ["calendar", "contacts", "files"] {
+                let (personal, writes) = spam("personal-jmap", "personal", "$label:home");
+                let (work, work_writes) = spam("work-jmap", "work", "$label:office");
+                let query = format!("in:{kind} in:spam is:unread");
+                let ((rows, count, _), scope) = displayed(vec![personal, work], &query, view, 50);
+                assert_eq!(count, 0);
+                assert!(rows.is_empty());
+                assert!(scope.prepare(&HashSet::new()).err().unwrap().contains(kind));
+                assert_eq!(*writes.lock().unwrap(), []);
+                assert_eq!(*work_writes.lock().unwrap(), []);
+            }
         }
     }
-    UNREAD.lock().unwrap().get_or_insert_with(HashMap::new).extend(counts);
-    merge_sorted(&mut all);
-    Ok(((all, total, threads), failures))
+
+    #[test]
+    fn unlisted_recovered_account_receives_no_bulk_writes() {
+        let (personal, personal_writes) = spam("personal-jmap", "personal", "$label:home");
+        let offline = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (work, work_writes) = spam_with_failure("work-jmap", "work", "$label:project", offline.clone());
+        let query = "in:spam is:unread";
+        let sources = vec![personal, work];
+        let ((visible, total, _), scope) = displayed(sources.clone(), query, View::Inboxes, 50);
+        assert_eq!(visible.len(), 2);
+        assert_eq!(total, 2);
+        assert!(scope.failures.contains_key("work"));
+        assert!(scope.sources.iter().all(|source| source.route.account == "personal-jmap"));
+        offline.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(scope.prepare(&HashSet::new()).is_err());
+        assert_eq!(*personal_writes.lock().unwrap(), []);
+        assert_eq!(*work_writes.lock().unwrap(), []);
+        let ((_, total, _), scope) = displayed(sources, query, View::Inboxes, 50);
+        assert_eq!(total, 4);
+        assert_eq!(scope.prepare(&HashSet::new()).unwrap().write().0, 4);
+        assert_eq!(*personal_writes.lock().unwrap(), [("personal-jmap".into(), "personal-jmap-plain".into()), ("personal-jmap".into(), "personal-jmap-tagged".into())]);
+        assert_eq!(*work_writes.lock().unwrap(), [("work-jmap".into(), "work-jmap-plain".into()), ("work-jmap".into(), "work-jmap-tagged".into())]);
+    }
+
+    #[test]
+    fn no_tags_checks_imported_label_and_color_keywords_on_the_message() {
+        let _settings = crate::settings::CacheScope::new();
+        for (account, tag) in [("personal-jmap", "$label:imported-review"), ("work-jmap", "$color:legacy") ] {
+            let (src, writes) = spam(account, account, tag);
+            let query = "in:spam is:unread has:notag";
+            let ((rows, total, _), scope) = displayed(vec![src], query, View::Inboxes, 1);
+            assert_eq!(total, 1);
+            assert_eq!(scope.prepare(&HashSet::new()).unwrap().write().0, 1);
+            assert_eq!(*writes.lock().unwrap(), [(account.into(), format!("{account}-plain"))]);
+            assert_eq!(real_id(rows[0]["id"].as_str().unwrap()), format!("{account}-plain"));
+        }
+    }
+
+    #[test]
+    fn unresolved_or_conflicting_account_terms_produce_zero_writes() {
+        let (personal, personal_writes) = spam("personal-jmap", "personal", "$label:home");
+        let (work, writes) = spam("work-jmap", "work", "$label:project");
+        for query in ["account:unknown account:work in:spam", "account:personal account:work in:spam", "tag:does-not-exist in:spam"] {
+            let ((rows, total, _), scope) = displayed(vec![personal.clone(), work.clone()], query, View::Inboxes, 50);
+            assert!(scope.prepare(&HashSet::new()).is_err());
+            assert_eq!(*writes.lock().unwrap(), []);
+            assert_eq!(*personal_writes.lock().unwrap(), []);
+            assert!(rows.is_empty());
+            assert_eq!(total, 0);
+        }
+        let ((_, total, _), scope) = displayed(vec![personal, work], "account:work account:work@example.test in:spam", View::Inboxes, 50);
+        assert_eq!(total, 2);
+        assert_eq!(scope.prepare(&HashSet::new()).unwrap().write().0, 2);
+        assert_eq!(*personal_writes.lock().unwrap(), []);
+        assert_eq!(*writes.lock().unwrap(), [("work-jmap".into(), "work-jmap-plain".into()), ("work-jmap".into(), "work-jmap-tagged".into())]);
+    }
+
+    #[test]
+    fn bulk_mark_beyond_loaded_rows_waits_for_exact_count_confirmation() {
+        let (work, writes) = spam("work-jmap", "work", "$label:project");
+        let query = "in:spam is:unread";
+        let ((rows, total, _), scope) = displayed(vec![work.clone()], query, View::Inboxes, 1);
+        assert_eq!(total, 2);
+        let loaded = rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect();
+        let plan = scope.prepare(&loaded).unwrap();
+        assert!(plan.beyond_loaded);
+        assert_eq!(plan.count(), 2);
+        assert_eq!(*writes.lock().unwrap(), [], "the user has not confirmed the two-message write");
+        let ((rows, _, _), scope) = displayed(vec![work], query, View::Inboxes, 50);
+        let loaded = rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect();
+        assert!(!scope.prepare(&loaded).unwrap().beyond_loaded);
+        assert_eq!(plan.write().0, 2);
+        assert_eq!(*writes.lock().unwrap(), [("work-jmap".into(), "work-jmap-plain".into()), ("work-jmap".into(), "work-jmap-tagged".into())]);
+    }
 }
 
 /// Refresh the inbox unread count of every source (for the folder badge).
@@ -1256,10 +1388,10 @@ mod tests {
                 }
             }));
             let src = Source { user: account.into(), account: account.into(), client: c.clone(), shared: false };
-            let filter = source_filter(&src, &boxes, Some("in:trash"), View::Inboxes).unwrap().unwrap();
+            let filter = source_filter(&src, &boxes, &Request { query: crate::gsearch::parse("in:trash"), ..Default::default() }, View::Inboxes).unwrap().unwrap();
             assert_eq!(mark_matching_read(&c, filter).unwrap(), (1, None));
             assert_eq!(*written.lock().unwrap(), vec![expected]);
-            assert!(source_filter(&src, &boxes[..1], Some("in:trash"), View::Inboxes).unwrap().is_none());
+            assert!(source_filter(&src, &boxes[..1], &Request { query: crate::gsearch::parse("in:trash"), ..Default::default() }, View::Inboxes).is_err());
         }
     }
 
