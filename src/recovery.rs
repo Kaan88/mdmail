@@ -51,6 +51,8 @@ pub struct Entry {
     pub text: String,
     pub html: Option<String>,
     pub draft_signature: Option<(usize, usize)>,
+    body_origin_header: Option<String>,
+    plain_image_parts: Vec<(usize, String)>,
     // None means a legacy entry or malformed metadata. It cannot replace a server draft.
     pub inline: Option<Vec<InlineRef>>,
     pub in_reply_to: Vec<String>,
@@ -85,6 +87,8 @@ impl Entry {
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
             html: o.html.clone(),
             draft_signature: o.draft_signature,
+            body_origin_header: crate::rte::origin::draft_header(&o.text, &o.body_origins),
+            plain_image_parts: o.plain_image_parts.clone(),
             inline: Some(o.inline.iter().map(|(cid, part)| {
                 (cid.clone(), part.blob_id.clone(), part.name.clone(), part.mime.clone(), part.size)
             }).collect()),
@@ -153,7 +157,41 @@ impl Entry {
         self.restore_document(&mut HashSet::new())
     }
 
+    fn text_origins(&self) -> Vec<crate::rte::model::OriginSpan> {
+        self.body_origin_header.as_deref()
+            .and_then(|header| crate::rte::origin::read_draft_header(header, &self.text)).unwrap_or_default()
+    }
+
+    fn ordinary_image_indices(&self, origins: &[crate::rte::model::OriginSpan]) -> Vec<(usize, String)> {
+        if self.reassigned || self.plain_image_parts.is_empty() { return Vec::new(); }
+        let cids: HashSet<_> = crate::rte::origin::image_cids(origins).collect();
+        let mut index = 0;
+        let mut result = Vec::new();
+        for (row, (blob, name, mime, size)) in self.attachments.iter().enumerate() {
+            let valid = recover_attachment(blob, name, mime, *size).is_some();
+            if let Some((_, cid)) = self.plain_image_parts.iter().find(|(at, cid)| *at == row && cids.contains(cid.as_str())) {
+                if valid { result.push((index, cid.clone())); }
+            }
+            if valid || !self.rich_origin { index += 1; }
+        }
+        result
+    }
+
     fn restore_document(&self, omitted_quotes: &mut HashSet<String>) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
+        let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
+        let (mut doc, mut related, complete) = self.restore_body(omitted_quotes);
+        let spans = self.text_origins();
+        if !spans.is_empty() {
+            crate::rte::origin::restore(&mut doc, &self.text, &spans);
+            let attachments = self.attachments();
+            for (index, cid) in self.ordinary_image_indices(&spans) {
+                related.push((cid, attachments[index].clone()));
+            }
+        }
+        (doc, related, complete)
+    }
+
+    fn restore_body(&self, omitted_quotes: &mut HashSet<String>) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
         let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
         if !self.rich_origin { return self.legacy_document(); }
         use crate::rte::{html, model::{Doc, Kind}};
@@ -251,7 +289,7 @@ impl Entry {
             let crate::rte::model::Kind::Image(i) = &b.kind else { return None };
             Some((i.cid.clone()?, Attachment { blob_id: i.blob_id.clone()?, name: i.name.clone(), mime: i.mime.clone(), size: i.size }))
         });
-        let inline = crate::jmap::unique_inline(images.chain(quoted));
+        let inline = if self.html.is_some() { crate::jmap::unique_inline(images.chain(quoted)) } else { Vec::new() };
         let mut attachments = self.attachments();
         if self.rich_origin && !self.reassigned {
             let mut used = HashSet::new();
@@ -276,12 +314,16 @@ impl Entry {
         let forward_cid_attachments = self.forward_cid_attachments.iter()
             .filter(|cid| inline.iter().any(|(id, _)| id == *cid)).cloned().collect();
         let missing_files = self.files_for_restore(&omitted_quotes);
+        let body_origins = if text == self.text { self.text_origins() } else { Vec::new() };
+        let plain_image_parts = self.ordinary_image_indices(&body_origins);
         Outgoing {
             operation_scope: Some(self.id.clone()),
             rich_compose: Some(self.rich_origin),
             mail_account: (!self.reassigned).then(|| self.draft_account.clone()).flatten(),
             html,
             forward_cid_attachments,
+            body_origins,
+            plain_image_parts,
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
             subject: self.subject.clone(), text: text.into_owned(), attachments,
@@ -341,6 +383,7 @@ impl Entry {
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
             "html": self.html, "inline": self.inline, "draftSignature": self.draft_signature,
+            "bodyOrigin": self.body_origin_header, "plainImageParts": self.plain_image_parts,
             "draftId": self.draft_id, "draftAccount": self.draft_account, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
             "classification": self.classification.map(crate::classification::Label::name),
         })
@@ -415,6 +458,8 @@ impl Entry {
             unavailable, missing_files,
             html: v["html"].as_str().map(String::from),
             draft_signature: serde_json::from_value(v["draftSignature"].clone()).ok(),
+            body_origin_header: v["bodyOrigin"].as_str().map(str::to_owned),
+            plain_image_parts: serde_json::from_value(v["plainImageParts"].clone()).unwrap_or_default(),
             inline: if partial {
                 v["inline"].as_array().map(|parts| {
                     // Keep the other entries even when one record is unreadable.

@@ -1281,15 +1281,30 @@ impl Shell {
                 Event::Press { x, y, .. } | Event::Release { x, y, .. } | Event::PointerMove { x, y } => k.quote_pill() && k.parts_rect(CPart::Quote).contains(x, y),
                 _ => false,
             };
-            // Printable keys and committed text replace the current selection. Other editing
-            // commands, including undo and IME composition, can touch a different range.
+            // Preserve the selected occurrence when identical labels belong to different images.
             let typed = match event {
                 Event::Text(text) => Some(text.as_str()),
                 Event::Key(key) if mdshared_ui::keys::types_text(key.mods) => key.text.as_deref(),
                 _ => None,
             }.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
-            let replacement = typed.filter(|_| !k.rich_body_active() && focused == Some(CPart::Body) && !k.body.menu_open() && !k.body_composing())
-                .map(|text| (k.body_replacement(k.body.selection()), text));
+            let replacement = if !k.rich_body_active() && focused == Some(CPart::Body) && !k.body.menu_open() && !k.body_composing() {
+                use unicode_segmentation::UnicodeSegmentation;
+                let selection = k.body.selection();
+                let body = k.body.text();
+                let remove = match event {
+                    Event::Key(key) if !key.mods.ctrl && !key.mods.alt => match key.name {
+                        Some(KeyName::Backspace) if selection.is_empty() =>
+                            body[..selection.start].grapheme_indices(true).next_back().map(|(start, _)| start..selection.end),
+                        Some(KeyName::Delete) if selection.is_empty() =>
+                            body[selection.end..].graphemes(true).next().map(|next| selection.start..selection.end + next.len()),
+                        Some(KeyName::Backspace | KeyName::Delete) => Some(selection.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                typed.map(|text| (k.body_replacement(selection), text))
+                    .or_else(|| remove.map(|range| (k.body_replacement(range), "")))
+            } else { None };
             let on_body = focused == Some(CPart::Body);
             let pointer = match *event {
                 Event::Press { x, y, button: Button::Right, .. } if area.rect.contains(x, y) => Some((x, y)),
@@ -3395,6 +3410,28 @@ impl Shell {
                 k.sync_body();
                 let o = compose::outgoing(&k.saved_form());
                 serde_json::json!({"text": o.text, "html": o.html, "inline": o.inline.len()}).to_string()
+            }
+            "draft-wire" if self.demo => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                k.sync_body();
+                let out = compose::outgoing(&k.saved_form());
+                let sender = self.me().into_iter().next().unwrap_or_default();
+                let identity = serde_json::json!({"email": sender});
+                jmap::build_email_object(&out, &identity, "drafts", true, &sender)
+                    .map(|draft| draft.to_string()).unwrap_or_else(|err| format!("error draft-wire: {err}"))
+            }
+            "select-body" if self.demo => {
+                let Some((start, end)) = arg.split_once(' ').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))) else {
+                    return "usage: composer select-body START END".into();
+                };
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                if k.rich_body_active() || start > end || !k.body.text().is_char_boundary(start) || !k.body.text().is_char_boundary(end) {
+                    return "error select-body: invalid textarea range".into();
+                }
+                k.body.select_range(start..end);
+                self.focus.focus(Fid::Comp(CPart::Body));
+                cx.request_redraw_all();
+                "ok".into()
             }
             "discard" => { self.composer_act(cx, CPart::Discard); "ok".into() }
             "attach" => { self.composer_act(cx, CPart::Attach); "ok".into() }

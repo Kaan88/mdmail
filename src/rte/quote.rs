@@ -9,7 +9,8 @@
 //! the quote text is as it was, HTML derived from the edited lines (nested `>` as nested
 //! blockquotes) when it was changed.
 use super::html;
-use super::model::{Block, Doc, Kind};
+use super::model::{Block, Doc, Kind, OriginSpan, TextOrigin};
+use super::origin;
 
 /// What the quote was made of: its lead paragraphs (the "On ..., X wrote:" line; a forward's
 /// separator and header), the original as HTML and as text, and whether it is a reply's.
@@ -32,6 +33,8 @@ pub struct QuoteView {
     end: usize,
     /// The folded section's text, as it was folded (edits and all).
     hidden: String,
+    /// Ranges relative to the quote section, whether it is visible or folded.
+    spans: Vec<OriginSpan>,
     /// The text area's text when the offsets were last made right.
     last: String,
     /// The last fold or unfold, before and after: an undo or redo of it brings the text back to
@@ -47,6 +50,7 @@ struct Snap {
     at: usize,
     end: usize,
     hidden: String,
+    spans: Vec<OriginSpan>,
 }
 
 #[derive(Clone, Copy)]
@@ -144,22 +148,47 @@ fn strip_level(l: &str) -> &str {
 /// HTML for quote lines whose own level is off: plain lines as divs, lines still marked `>` as a
 /// nested blockquote (so "> > x" keeps its nesting).
 pub fn quote_html(lines: &[String]) -> String {
+    quote_html_with_images(&lines.join("\n"), &[])
+}
+
+fn quote_html_with_images(text: &str, spans: &[OriginSpan]) -> String {
     let open = format!("<blockquote class=\"gmail_quote\" type=\"cite\" style=\"{}\">", html::QUOTE_STYLE);
     let mut out = String::new();
     let mut depth = 0usize;
-    for line in lines {
+    for range in origin::line_spans(text) {
         #[cfg(test)]
         super::work::step();
         // the line's level: its leading `>` marks (levels past the cap flatten into the deepest)
-        let (mut l, mut level) = (line.as_str(), 0usize);
+        let line = &text[range.clone()];
+        let (mut l, mut level) = (line, 0usize);
         while l.starts_with('>') { l = strip_level(l); level += 1; }
         let level = level.min(html::MAX_QUOTE_DEPTH);
         while depth < level { out.push_str(&open); depth += 1; }
         while depth > level { out.push_str("</blockquote>"); depth -= 1; }
-        out.push_str(&format!("<div>{}</div>", if l.is_empty() { "<br>".to_string() } else { html::esc(l) }));
+        let mut inner = String::new();
+        let mut at = 0;
+        let line_origin = origin::slice(spans, range.end - l.len()..range.end);
+        for span in line_origin {
+            if let TextOrigin::Image(Some(cid)) = span.origin {
+                inner.push_str(&html::esc(&l[at..span.range.start]));
+                inner.push_str(&html::origin_image_html(&cid, &l[span.range.clone()]));
+                at = span.range.end;
+            }
+        }
+        inner.push_str(&html::esc(&l[at..]));
+        out.push_str(&format!("<div>{}</div>", if l.is_empty() { "<br>" } else { &inner }));
     }
     for _ in 0..depth { out.push_str("</blockquote>"); }
     out
+}
+
+fn lift_origins(quote: &Origin, block: &Block) -> Vec<OriginSpan> {
+    let prefix = 1 + quote.lead.iter().map(|line| line.len() + 1).sum::<usize>();
+    let mut spans = vec![origin::imported(0..prefix)];
+    let rendered = render(quote);
+    let source = origin::quote_origins(block, &quote.html, &quote.text);
+    origin::append(&mut spans, origin::project_quote(&quote.text, &source, &rendered), prefix);
+    spans
 }
 
 /// The part of `old` that changed: where it starts and where it ends in `old` and in `new`.
@@ -424,7 +453,8 @@ impl QuoteView {
             (with_gap(format!("{a}{tail_text}"), a.len()), a.len(), section)
         };
         let tail_at = text.len() - tail_body.len();
-        let q = QuoteView { origin, open, at: a.len(), end, hidden, last: text.clone(), toggled: None };
+        let spans = lift_origins(&origin, &blocks[qi]);
+        let q = QuoteView { origin, open, at: a.len(), end, hidden, spans, last: text.clone(), toggled: None };
         (text, Some(q), tail_at)
     }
 
@@ -446,7 +476,8 @@ impl QuoteView {
         } else {
             (with_gap(format!("{a}{tail_text}"), a.len()), a.len(), section)
         };
-        let q = QuoteView { origin, open, at: a.len(), end, hidden, last: text.clone(), toggled: None };
+        let spans = lift_origins(&origin, &blocks[qi]);
+        let q = QuoteView { origin, open, at: a.len(), end, hidden, spans, last: text.clone(), toggled: None };
         (text, Some(q))
     }
 
@@ -486,6 +517,7 @@ impl QuoteView {
             let hit = [&t.0, &t.1].into_iter().find(|s| s.text == text).cloned();
             if let Some(s) = hit {
                 (self.open, self.at, self.end, self.hidden) = (s.open, s.at, s.end, s.hidden);
+                self.spans = s.spans;
                 self.last = text.to_string();
                 self.toggled = Some(t);
                 return;
@@ -500,17 +532,19 @@ impl QuoteView {
 
     /// Follow a replacement whose range was captured before the text area edited it.
     pub fn track_replacement(&mut self, text: &str, old_len: usize, replaced: std::ops::Range<usize>, end: usize) {
-        if self.toggled.is_some() || self.last.len() != old_len || !self.last.is_char_boundary(replaced.start)
+        if self.last.len() != old_len || !self.last.is_char_boundary(replaced.start)
             || !self.last.is_char_boundary(replaced.end) {
             self.track(text);
             return;
         }
+        self.toggled = None;
         let start = replaced.start;
         self.shift_edit(text, (start, replaced.end, end));
         self.last.replace_range(replaced, &text[start..end]);
     }
 
     fn shift_edit(&mut self, text: &str, r: (usize, usize, usize)) {
+        let old_at = self.at;
         // an edit that starts above the open quote and ends inside it: all the changed text is
         // the user's, whole lines of it, and the quote starts after them
         let crossed = self.open && r.0 < self.at && self.at < r.1;
@@ -518,6 +552,12 @@ impl QuoteView {
         let at = floor(text, shift(self.at, r, true));
         self.at = if crossed { line_end(text, r.2) } else { line_end(text, at) };
         self.end = if self.open { floor(text, shift(self.end, r, false)).max(self.at) } else { self.at };
+        if self.open {
+            let mut spans = Vec::new();
+            origin::append(&mut spans, std::mem::take(&mut self.spans), old_at);
+            origin::edit(&mut spans, r);
+            self.spans = origin::slice(&spans, self.at..text.len());
+        }
     }
 
     /// Where the folded quote sits when text follows it: the pill belongs there, on the blank line
@@ -529,7 +569,7 @@ impl QuoteView {
     }
 
     fn snap(&self, text: &str) -> Snap {
-        Snap { text: text.to_string(), open: self.open, at: self.at, end: self.end, hidden: self.hidden.clone() }
+        Snap { text: text.to_string(), open: self.open, at: self.at, end: self.end, hidden: self.hidden.clone(), spans: self.spans.clone() }
     }
 
     /// The text before the section, the section, the text after it.
@@ -605,27 +645,53 @@ impl QuoteView {
     fn section_blocks(&self, s: &str) -> Vec<Block> {
         let o = &self.origin;
         let body = s.strip_prefix('\n').unwrap_or(s);
+        let spans = origin::slice(&self.spans, s.len() - body.len()..s.len());
         if !o.cite {
-            if s != expected(o) { return Doc::from_text(body).blocks; }
-            let mut v: Vec<Block> = o.lead.iter().map(|l| Block::para(l)).collect();
-            v.push(Block::new(Kind::Quoted { html: o.html.clone(), text: o.text.clone(), open: true, cite: false }));
+            if s != expected(o) { return origin::plain_doc(body, &spans).blocks; }
+            let quoted_at = body.len() - o.text.len();
+            let mut v = Vec::new();
+            let mut offset = 0;
+            for line in &o.lead {
+                let mut lead = Block::para(line);
+                origin::mark_block(&mut lead, &origin::slice(&spans, offset..offset + line.len()));
+                v.push(lead);
+                offset += line.len() + 1;
+            }
+            let mut quoted = Block::new(Kind::Quoted { html: o.html.clone(), text: o.text.clone(), open: true, cite: false });
+            quoted.quote_origins = Some(origin::slice(&spans, quoted_at..body.len()));
+            v.push(quoted);
             return v;
         }
         let lines: Vec<&str> = body.split('\n').collect();
-        let Some(i) = lines.iter().position(|l| l.starts_with('>')) else { return Doc::from_text(body).blocks };
+        let ranges: Vec<_> = origin::line_spans(body).collect();
+        let Some(i) = lines.iter().position(|l| l.starts_with('>')) else { return origin::plain_doc(body, &spans).blocks };
         let j = lines[i..].iter().position(|l| !l.starts_with('>')).map_or(lines.len(), |n| i + n);
-        let mut v: Vec<Block> = lines[..i].iter().map(|l| Block::para(l)).collect();
-        let q: Vec<String> = lines[i..j].iter().map(|l| strip_level(l).to_string()).collect();
-        let qtext = q.join("\n");
+        let mut v = if i == 0 { Vec::new() } else {
+            let end = ranges[i - 1].end;
+            origin::plain_doc(&body[..end], &origin::slice(&spans, 0..end)).blocks
+        };
+        let mut qtext = String::new();
+        let mut source = Vec::new();
+        for (line, range) in lines[i..j].iter().zip(&ranges[i..j]) {
+            if range.start != ranges[i].start { qtext.push('\n'); }
+            let stripped = strip_level(line);
+            origin::append(&mut source, origin::slice(&spans, range.end - stripped.len()..range.end), qtext.len());
+            qtext.push_str(stripped);
+        }
         let unchanged = if crate::compose::rich_editor_enabled() { qtext == o.text }
             else { qtext.trim_end() == o.text.trim_end() || (qtext.trim().is_empty() && o.text.trim().is_empty()) };
         let (qhtml, qtext) = if unchanged {
             (o.html.clone(), o.text.clone())
         } else {
-            (quote_html(&q), qtext)
+            (quote_html_with_images(&qtext, &source), qtext)
         };
-        v.push(Block::new(Kind::Quoted { html: qhtml, text: qtext, open: self.open, cite: true }));
-        if j < lines.len() { v.extend(Doc::from_text(&lines[j..].join("\n")).blocks); }
+        let mut quoted = Block::new(Kind::Quoted { html: qhtml, text: qtext, open: self.open, cite: true });
+        quoted.quote_origins = Some(source);
+        v.push(quoted);
+        if j < lines.len() {
+            let tail = ranges[j].start..body.len();
+            v.extend(origin::plain_doc(&body[tail.clone()], &origin::slice(&spans, tail)).blocks);
+        }
         v
     }
 }

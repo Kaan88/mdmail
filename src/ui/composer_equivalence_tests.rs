@@ -8,10 +8,14 @@ fn wire(out: &jmap::Outgoing, draft: bool) -> Value {
 
 fn record(rows: &mut Vec<Value>, name: &str, plain: bool, c: &mut Composer) {
     c.sync_body();
+    let mut draft = wire(&compose::outgoing(&c.saved_form()), true);
+    if let Some(header) = draft.as_object_mut().unwrap().shift_remove(&format!("header:{}:asText", rte::origin::DRAFT_HEADER)) {
+        assert!(rte::origin::read_draft_header(header.as_str().unwrap(), draft["bodyValues"]["t"]["value"].as_str().unwrap()).is_some());
+    }
     rows.push(json!({
         "case": name, "plain_text_only": plain,
         "send": wire(&compose::outgoing(&c.form()), false),
-        "draft": wire(&compose::outgoing(&c.saved_form()), true),
+        "draft": draft,
     }));
 }
 
@@ -237,8 +241,8 @@ fn flag_off_matches_dfca648_outgoing() {
     } else {
         let mut golden: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/compose-dfca648.json")).unwrap();
         // Keep the historical fixture intact and apply only the intentional wire changes:
-        // a plain reply or forward shows the retained photo in the tray, and a separately
-        // named part with the same blob still travels as its own attachment.
+        // plain replies and forwards project the retained photo as an image label and file,
+        // and a separately named part with the same blob travels as its own attachment.
         for (case, plain, file) in [
             ("folded signed reply", true, "Quoted.png"),
             ("unfolded signed reply", true, "Quoted.png"),
@@ -250,15 +254,44 @@ fn flag_off_matches_dfca648_outgoing() {
         ] {
             let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == plain).unwrap();
             for kind in ["send", "draft"] {
-                let part = json!({
+                let mut part = json!({
                     "blobId":"quoted-blob", "type":"image/png", "name":file, "disposition":"attachment"
                 });
+                if plain {
+                    let (source, caption) = if case.starts_with("forward") { ("Original text", "[Photo]") } else { ("> Original text", "> [Photo]") };
+                    let text = row[kind]["bodyValues"]["t"]["value"].as_str().unwrap();
+                    row[kind]["bodyValues"]["t"]["value"] = json!(text.replacen(source, &format!("{source}\n{caption}"), 1));
+                    if kind == "draft" {
+                        part["cid"] = json!("quoted-image");
+                        let header = format!("header:{}:asText", jmap::SIGNATURE_HEADER);
+                        if let Some((start, end)) = row[kind][&header].as_str().and_then(|range| range.split_once('-')) {
+                            let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap());
+                            row[kind][&header] = json!(format!("{}-{}", start + 1, end + 1));
+                        }
+                    }
+                }
                 let body = &mut row[kind]["bodyStructure"];
                 if let Some(parts) = body.get_mut("subParts").and_then(Value::as_array_mut) { parts.push(part); }
                 else {
                     assert_eq!(body["type"], "text/plain");
                     *body = json!({"type":"multipart/mixed", "subParts":[std::mem::take(body), part]});
                 }
+            }
+        }
+        for (case, blob, name, cid) in [("formatted reopened reply", "quoted-blob", "Quoted.png", "quoted-image"),
+            ("CID image", "photo-blob", "Photo.png", "photo")] {
+            let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == true).unwrap();
+            for kind in ["send", "draft"] {
+                let mail = &mut row[kind];
+                mail["bodyValues"].as_object_mut().unwrap().remove("h");
+                let mut parts = vec![json!({"partId":"t","type":"text/plain"})];
+                if case == "formatted reopened reply" {
+                    parts.push(json!({"blobId":"pdf-blob","type":"application/pdf","name":"Agenda.pdf","disposition":"attachment"}));
+                }
+                let mut part = json!({"blobId":blob,"type":"image/png","name":name,"disposition":"attachment"});
+                if kind == "draft" { part["cid"] = json!(cid); }
+                parts.push(part);
+                mail["bodyStructure"] = json!({"type":"multipart/mixed","subParts":parts});
             }
         }
         let golden = serde_json::to_string_pretty(&golden).unwrap() + "\n";

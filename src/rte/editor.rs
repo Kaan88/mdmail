@@ -273,7 +273,8 @@ impl Editor {
         let marks = self.current_marks();
         let stored = self.stored.take();
         self.delete_selection();
-        let marks = stored.unwrap_or(if self.sel.is_collapsed() { self.doc.blocks[self.sel.focus.b].marks_at(self.sel.focus.o) } else { marks });
+        let mut marks = stored.unwrap_or(if self.sel.is_collapsed() { self.doc.blocks[self.sel.focus.b].marks_at(self.sel.focus.o) } else { marks });
+        marks.origin = super::model::TextOrigin::Authored;
         // a code block or table cell keeps newlines; elsewhere a multi-line text becomes paragraphs
         let p = if text.contains('\n') && !matches!(self.focus_block().kind, Kind::Code | Kind::Cell { .. }) {
             let blocks: Vec<Block> = text.split('\n').map(|l| Block::with_text(Kind::Para, l, marks.clone())).collect();
@@ -932,6 +933,7 @@ impl Editor {
     fn replace_text_range(&mut self, range: Sel, text: &str, kind: EditKind, past_link: bool) {
         let before = std::mem::replace(&mut self.sel, range);
         let mut marks = self.current_marks();
+        marks.origin = super::model::TextOrigin::Authored;
         if past_link { marks.link = None; }
         self.sel = before;
         self.checkpoint(kind);

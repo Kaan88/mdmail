@@ -2096,7 +2096,7 @@ impl Client {
 
     /// Build the Email/set create object for a message.
     fn build_email(&self, o: &Outgoing, ident: &Value, mailbox: &str, draft: bool) -> R<Value> {
-        let Some(id) = o.replaces_draft.as_deref().filter(|_| !o.inline.is_empty()) else {
+        let Some(id) = o.replaces_draft.as_deref().filter(|_| !o.inline.is_empty() || !o.plain_image_parts.is_empty()) else {
             return build_email_object(o, ident, mailbox, draft, &self.username);
         };
         // An extracted MIME blob can be tied to the email that held it. The
@@ -2105,7 +2105,12 @@ impl Client {
         let saved = self.get_all("Email/get", &self.account, &[json!(id)], Some(&json!(["attachments"])))?;
         let mut outgoing = o.clone();
         let parts = saved.first().and_then(|m| m["attachments"].as_array()).map(Vec::as_slice).unwrap_or(&[]);
-        for (cid, image) in &mut outgoing.inline {
+        let ordinary: std::collections::HashMap<_, _> = outgoing.plain_image_parts.iter()
+            .map(|(index, cid)| (*index, cid.as_str())).collect();
+        let plain_images = outgoing.attachments.iter_mut().enumerate().filter_map(|(index, file)| {
+            ordinary.get(&index).map(|cid| (*cid, file))
+        });
+        for (cid, image) in outgoing.inline.iter_mut().map(|(cid, image)| (cid.as_str(), image)).chain(plain_images) {
             if let Some(blob) = parts.iter().find_map(|part| {
                 let stored_cid = crate::rte::html::content_id(part["cid"].as_str()?);
                 let stored_blob = part["blobId"].as_str().filter(|blob| !blob.is_empty())?;
@@ -3534,6 +3539,9 @@ pub struct Outgoing {
     pub rich_compose: Option<bool>,
     /// Related parts that also have an explicit attachment row in this draft.
     pub forward_cid_attachments: Vec<String>,
+    pub(crate) body_origins: Vec<crate::rte::model::OriginSpan>,
+    /// A plain draft's image node owns the ordinary MIME attachment at this index.
+    pub(crate) plain_image_parts: Vec<(usize, String)>,
     /// The recovery entry that identifies this edit across retries and restarts.
     pub operation_scope: Option<String>,
     /// The mail account holding this draft and its attachment blobs, if scoped.
@@ -3633,6 +3641,9 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
         if let Some((start, end)) = o.draft_signature {
             email[format!("header:{SIGNATURE_HEADER}:asText")] = json!(format!("{start}-{end}"));
         }
+        if let Some(value) = crate::rte::origin::draft_header(&o.text, &o.body_origins) {
+            email[format!("header:{}:asText", crate::rte::origin::DRAFT_HEADER)] = json!(value);
+        }
     }
     if o.read_receipt { email["header:Disposition-Notification-To:asAddresses"] = json!([{"email": from["email"]}]); }
     // both headers, as Bulwark: Outlook reads Importance (RFC 4021), most others X-Priority
@@ -3662,8 +3673,14 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
         email["bodyStructure"] = body;
     } else {
         let mut parts = vec![body];
-        for a in &o.attachments {
-            parts.push(json!({"blobId": a.blob_id, "type": a.mime, "name": a.name, "disposition": "attachment"}));
+        for (i, a) in o.attachments.iter().enumerate() {
+            let mut part = json!({"blobId": a.blob_id, "type": a.mime, "name": a.name, "disposition": "attachment"});
+            if draft && o.html.is_none() {
+                if let Some((_, cid)) = o.plain_image_parts.iter().find(|(position, _)| *position == i) {
+                    part["cid"] = json!(cid);
+                }
+            }
+            parts.push(part);
         }
         email["bodyStructure"] = json!({"type": "multipart/mixed", "subParts": parts});
     }

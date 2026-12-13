@@ -109,7 +109,8 @@ impl State {
 
     fn message_inline(&self, doc: &Doc) -> Vec<(String, Attachment)> {
         let quoted = if rich_editor_enabled() { self.retained_inline(doc) } else { quoted_inline_of(doc, &self.quoted_inline) };
-        outgoing_inline(rte::inline_images_of(doc), &quoted)
+        outgoing_inline(rte::inline_images_of(doc), &quoted).into_iter()
+            .filter(|(cid, _)| !self.removed_link_parts.contains_key(cid)).collect()
     }
 
     fn regular_attachments<'a>(&'a self, inline: &'a [(String, Attachment)]) -> impl Iterator<Item = (usize, &'a Attachment)> {
@@ -142,10 +143,26 @@ impl State {
     }
 
     fn outgoing_attachments(&self, inline: &[(String, Attachment)], current: &[(String, Attachment)]) -> Vec<Attachment> {
-        self.regular_attachments(inline).filter(|(row, _)| {
+        let rows = self.regular_attachments(inline).filter(|(row, _)| {
             !self.promoted_links.iter().any(|(cid, i)| row == i && self.plain_inline_rows.contains(cid)
                 && !current.iter().any(|(id, _)| id == cid))
-        }).map(|(_, part)| part.clone()).collect()
+        }).map(|(_, part)| part.clone());
+        let unlisted = current.iter().filter(|(cid, _)| !inline.iter().any(|(id, _)| id == cid)
+            && !self.promoted_links.iter().any(|(id, _)| id == cid)).map(|(_, part)| part.clone());
+        rows.chain(unlisted).collect()
+    }
+
+    fn plain_image_parts(&self, spans: &[rte::model::OriginSpan], current: &[(String, Attachment)]) -> Vec<(usize, String)> {
+        let image_cids: std::collections::HashSet<_> = rte::origin::image_cids(spans).collect();
+        let rows = self.attachments.iter().enumerate().filter(|(row, _)| {
+            !self.promoted_links.iter().any(|(cid, i)| row == i && self.plain_inline_rows.contains(cid)
+                && !current.iter().any(|(id, _)| id == cid))
+        }).map(|(row, _)| self.promoted_links.iter().find(|(_, i)| *i == row).map(|(cid, _)| cid));
+        let unlisted = current.iter().filter(|(cid, _)| !self.promoted_links.iter().any(|(id, _)| id == cid)).map(|(cid, _)| Some(cid));
+        rows.chain(unlisted).enumerate().filter_map(|(i, cid)| {
+            let cid = cid?;
+            image_cids.contains(cid.as_str()).then(|| (i, cid.clone()))
+        }).collect()
     }
 
     fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])
@@ -243,6 +260,18 @@ pub fn quote_only_next(text: Option<&str>) { QUOTE_NEXT.with(|q| *q.borrow_mut()
 /// Plain text as the quote's HTML: a block per line, escaped.
 fn text_quote_html(text: &str) -> String {
     text.lines().map(|l| format!("<div>{}</div>", if l.is_empty() { "<br>".into() } else { rte::html::esc(l) })).collect()
+}
+
+fn source_paragraph(text: &str) -> Block {
+    Block::with_text(Kind::Para, text, rte::model::Marks { origin: rte::model::TextOrigin::Imported, ..Default::default() })
+}
+
+fn source_quote(html: String, text: &str, open: bool, cite: bool) -> Block {
+    let (text, images) = rte::origin::from_quote_html(&html, text, plain_text_only());
+    let spans = rte::origin::imported_with_images(&text, images);
+    let mut block = Block::new(Kind::Quoted { html, text, open, cite });
+    block.quote_origins = Some(spans);
+    block
 }
 
 /// The quoted original of `m` as HTML (cleaned) and text.
@@ -1068,9 +1097,9 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
                 let sources = inline_sources(m, &qhtml);
                 let inline = sources.iter().map(|(cid, part)| (cid.clone(), source_attachment(part, "image"))).collect();
                 o.subject = forward_subject(&subj);
-                let blocks = vec![Block::para(""), Block::para("---------- Forwarded message ----------"),
-                    Block::para(&format!("From: {who}\nDate: {date}\nSubject: {subj}")),
-                    Block::new(Kind::Quoted { html: qhtml, text: qtext, open: true, cite: false })];
+                let blocks = vec![Block::para(""), source_paragraph("---------- Forwarded message ----------"),
+                    source_paragraph(&format!("From: {who}\nDate: {date}\nSubject: {subj}")),
+                    source_quote(qhtml, &qtext, true, false)];
                 rte::set_doc(Doc { blocks });
                 // carry the original attachments
                 let show_disposition = rich_editor_enabled() || plain_text_only();
@@ -1111,8 +1140,8 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
                 // the reply opens with the caret in the first paragraph; the second is the blank
                 // line that keeps the typed text off the attribution, in the rich editor and in
                 // the plain text area alike (Bulwark's gap above "On … wrote:")
-                let blocks = vec![Block::para(""), Block::para(""), Block::para(&format!("On {date}, {who} wrote:")),
-                    Block::new(Kind::Quoted { html: qhtml, text: qtext, open: only.is_some(), cite: true })];
+                let blocks = vec![Block::para(""), Block::para(""), source_paragraph(&format!("On {date}, {who} wrote:")),
+                    source_quote(qhtml, &qtext, only.is_some(), true)];
                 rte::set_doc(Doc { blocks });
                 ST.with(|s| {
                     let mut s = s.borrow_mut();
@@ -1290,12 +1319,68 @@ fn draft_body(m: &Value) -> DraftBody {
     DraftBody { html, inline, attachments }
 }
 
+fn draft_text_origins(m: &Value, text: &str) -> Vec<rte::model::OriginSpan> {
+    let name = rte::origin::DRAFT_HEADER;
+    let header = m[format!("header:{name}:asText")].as_str().map(str::to_owned)
+        .or_else(|| m["headers"].as_array().and_then(|headers| crate::reader::header(headers, name)));
+    if let Some(header) = header {
+        return rte::origin::read_draft_header(&header, text).unwrap_or_default();
+    }
+    // Older plain forwards have no provenance header. Recognize mdmail's generated
+    // envelope so the original source does not acquire authored placeholders on reopen.
+    let envelope: Vec<_> = rte::origin::line_spans(text).collect();
+    envelope.windows(4).find_map(|lines| {
+        let line = |i: usize| &text[lines[i].clone()];
+        (line(0) == "---------- Forwarded message ----------" && line(1).starts_with("From: ")
+            && line(2).starts_with("Date: ") && line(3).starts_with("Subject: "))
+            .then(|| vec![rte::origin::imported(lines[0].start..text.len())])
+    }).unwrap_or_default()
+}
+
+/// In a plain draft the CID is carried on the ordinary MIME file, as well as on its
+/// projected image node. Resolve it as a part, independently of the filename or label.
+fn bind_plain_draft_parts(m: &Value, plan: &mut DraftBody, origins: &[rte::model::OriginSpan]) {
+    let files = message_files(m);
+    let mut bound = std::collections::HashSet::new();
+    for cid in rte::origin::image_cids(origins) {
+        if !bound.insert(cid) { continue; }
+        let mut matches = files.iter().filter(|part| part["cid"].as_str().map(rte::html::content_id) == Some(cid));
+        if let Some(part) = matches.next().filter(|_| matches.next().is_none()) {
+            plan.inline.push((cid.to_owned(), source_attachment(part, "image")));
+        }
+    }
+    plan.attachments = files.into_iter().filter(|part| !part["cid"].as_str().is_some_and(|cid| {
+        plan.inline.iter().any(|(id, _)| id == rte::html::content_id(cid))
+    })).map(|part| source_attachment(part, "attachment")).collect();
+}
+
+fn project_draft_images(doc: &mut Doc) {
+    for block in &mut doc.blocks {
+        let Kind::Image(img) = &block.kind else { continue };
+        let label = if img.alt.is_empty() { if img.name.is_empty() { "image" } else { &img.name } } else { &img.alt };
+        let signature = block.signature;
+        *block = Block::with_text(Kind::Para, &format!("[{label}]"), rte::model::Marks {
+            origin: rte::model::TextOrigin::Image(img.cid.clone()), ..Default::default()
+        });
+        block.signature = signature;
+    }
+}
+
 fn owns_inline_image(doc: &Doc, cid: &str) -> bool {
     doc.blocks.iter().any(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_deref() == Some(cid)))
 }
 
 fn body_link_cids(doc: &Doc) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
     doc.blocks.iter().flat_map(|b| &b.runs).filter_map(|run| rte::html::cid_url(run.marks.link.as_deref()?))
+}
+
+fn body_image_cids(doc: &Doc) -> impl Iterator<Item = &str> {
+    doc.blocks.iter().flat_map(|block| {
+        block.runs.iter().filter_map(|run| match &run.marks.origin {
+            rte::model::TextOrigin::Image(Some(cid)) => Some(cid.as_str()),
+            _ => None,
+        }).chain(rte::origin::image_cids(block.quote_origins.as_deref().unwrap_or_default()))
+    })
 }
 
 /// Keep MIME parts referenced by a body link or a quoted original, even if an editor
@@ -1306,14 +1391,16 @@ fn retained_inline_of(doc: &Doc, inline: &[(String, Attachment)]) -> Vec<(String
         let Kind::Quoted { html, .. } = &b.kind else { return None; };
         Some(rte::html::cid_references(html))
     }).flatten().collect();
-    let linked: std::collections::HashSet<_> = body_link_cids(doc).collect();
+    let linked: std::collections::HashSet<_> = body_link_cids(doc)
+        .chain(body_image_cids(doc).map(std::borrow::Cow::Borrowed)).collect();
     inline.iter().filter(|(cid, _)| quoted.contains(cid) || linked.contains(cid.as_str())).cloned().collect()
 }
 
 fn quoted_inline_of(doc: &Doc, inline: &[(String, Attachment)]) -> Vec<(String, Attachment)> {
     let is_image = |cid: &str| doc.blocks.iter().any(|b| matches!(&b.kind, Kind::Image(i) if i.cid.as_deref() == Some(cid)));
-    inline.iter().filter(|(cid, _)| !is_image(cid) && doc.blocks.iter().any(|b| matches!(&b.kind,
-        Kind::Quoted { html, .. } if rte::html::cid_references(html).contains(cid)))).cloned().collect()
+    let nodes: std::collections::HashSet<_> = body_image_cids(doc).collect();
+    inline.iter().filter(|(cid, _)| !is_image(cid) && (nodes.contains(cid.as_str()) || doc.blocks.iter().any(|b| matches!(&b.kind,
+        Kind::Quoted { html, .. } if rte::html::cid_references(html).contains(cid))))).cloned().collect()
 }
 
 /// The inline images a message goes out with: those of the editor that have an uploaded blob, then
@@ -1361,14 +1448,19 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
         subject: m["subject"].as_str().unwrap_or("").to_string(),
         reply: ReplyFrom { draft_from, ..Default::default() },
     };
-    let plan = draft_body(m);
-    let blocks = if plan.html.trim().is_empty() { rte::html::import_text(&text_of(m)) } else { rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
+    let mut plan = draft_body(m);
+    let text = rte::quote::clean(&text_of(m));
+    let origins = draft_text_origins(m, &text);
+    let plain_body = plan.html.trim().is_empty();
+    if plain_body && !origins.is_empty() { bind_plain_draft_parts(m, &mut plan, &origins); }
+    let blocks = if plain_body { rte::html::import_text(&text) } else { rte::html::import_with_quotes(&rte::html::clean_draft_html(&plan.html)) };
     let mut doc = Doc { blocks };
     if rich_editor_enabled() {
         if let Some(restored) = rte::html::restore_draft_whitespace(&plan.html, &crate::body_text(m).1, &doc) {
             doc = restored;
         }
     }
+    if !origins.is_empty() { rte::origin::restore(&mut doc, &text, &origins); }
     let header = crate::jmap::SIGNATURE_HEADER;
     let direct = m[format!("header:{header}:asText")].as_str().map(str::to_owned);
     let value = direct.or_else(|| crate::reader::header(m["headers"].as_array()?, header));
@@ -1380,10 +1472,12 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
             }
         }
     }
+    if plain_text_only() { project_draft_images(&mut doc); }
     let retained = bind_inline(&mut doc, &plan.inline);
     // Only editor images need a preview download.
     let fetch = plan.inline.into_iter().filter(|(cid, _)| {
-        if rich_editor_enabled() { owns_inline_image(&doc, cid) }
+        if plain_text_only() { false }
+        else if rich_editor_enabled() { owns_inline_image(&doc, cid) }
         else { !retained.iter().any(|(id, _)| id == cid) }
     }).collect();
     ST.with(|s| {
@@ -1402,6 +1496,7 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
         s.references = m["references"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     });
     commit_rich_document(doc);
+    sync_attachment_tray(plain_text_only());
     (o, fetch)
 }
 
@@ -1436,8 +1531,8 @@ fn start_copy(m: &Value) -> Opening {
     let (o, _) = start_draft(m);
     if plain_copy {
         let plan = draft_body(m);
-        let text = text_alternative(m, rte::html::html_text_for_copy);
-        commit_rich_document(Doc { blocks: rte::html::import_text(&text) });
+        let text = text_alternative(m, rte::html::html_text_for_copy).replace("\r\n", "\n");
+        commit_rich_document(rte::origin::plain_doc(&text, &[rte::origin::imported(0..text.len())]));
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.attachments = plan.attachments;
@@ -1506,15 +1601,6 @@ pub(crate) fn commit_rich_document(doc: Doc) {
     rte::set_doc(doc);
 }
 
-pub fn quote_has_inline_images(quote: Option<&str>) -> bool {
-    let Some(html) = quote else { return false };
-    ST.with(|s| {
-        let s = s.borrow();
-        !s.quoted_inline.is_empty()
-            && rte::html::cid_references(html).iter().any(|cid| s.quoted_inline.iter().any(|(id, _)| id == cid))
-    })
-}
-
 /// Bind the image blocks in an imported draft or recovery entry to its stored MIME parts.
 pub fn bind_inline(doc: &mut Doc, inline: &[(String, Attachment)]) -> Vec<(String, Attachment)> {
     for block in &mut doc.blocks {
@@ -1538,11 +1624,11 @@ pub fn outgoing(f: &Fields) -> Outgoing {
         let s = s.borrow();
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
-        let (text, html, current) = rte::with(|editor| {
+        let (text, html, current, body_origins) = rte::with(|editor| {
             let body = s.message_body(&editor.doc);
             let text = rte::html::to_text(&body);
             let html = (!f.plain).then(|| rte::html::export(&body));
-            (text, html, s.message_inline(&body))
+            (text, html, s.message_inline(&body), rte::origin::projected(&body))
         });
         let inline = if f.plain { &[][..] } else { current.as_slice() };
         let attachments = s.outgoing_attachments(inline, &current);
@@ -1551,6 +1637,8 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             operation_scope: None,
             rich_compose: Some(rich_editor_enabled()),
             forward_cid_attachments: s.inline_attachment_rows(inline),
+            plain_image_parts: if f.plain { s.plain_image_parts(&body_origins, &current) } else { Vec::new() },
+            body_origins,
             mail_account: s.draft_account.clone(),
             from: from_email,
             // contact groups go out as their members, IDN domains in ASCII form
@@ -1626,6 +1714,7 @@ pub fn content_key(f: &Fields) -> u64 {
     (&o.from_override, &o.sub_address, &o.identity_id).hash(&mut h);
     for attachment in &o.attachments { (&attachment.name, &attachment.mime, attachment.size, &attachment.blob_id).hash(&mut h); }
     for (cid, attachment) in &o.inline { (cid, &attachment.blob_id).hash(&mut h); }
+    (&o.body_origins, &o.plain_image_parts).hash(&mut h);
     if o.rich_compose == Some(true) {
         for (_, attachment) in &o.inline { (&attachment.name, &attachment.mime, attachment.size).hash(&mut h); }
         o.forward_cid_attachments.hash(&mut h);
@@ -1951,16 +2040,26 @@ fn pre_send_warning(o: &Outgoing, prefs: &crate::settings::Settings, intent: Int
 }
 
 fn authored_placeholder_text(doc: &Doc) -> String {
+    use rte::model::TextOrigin;
     let mut body = String::new();
-    for (index, text) in rte::html::text_parts(doc) {
-        if matches!(doc.blocks[index].kind, Kind::Quoted { .. } | Kind::Quote | Kind::Image(_)) { continue; }
-        // Forward attributions are generated just before the original quote.
-        if text.starts_with("From: ") && text.lines().any(|line| line.starts_with("Subject: "))
-            && doc.blocks.get(index + 1).is_some_and(|b| matches!(b.kind, Kind::Quoted { cite: false, .. })) { continue; }
-        for line in text.lines().filter(|line| !line.starts_with('>')) {
-            body.push_str(line);
-            body.push('\n');
+    for block in &doc.blocks {
+        if let Kind::Quoted { text, .. } = &block.kind {
+            if let Some(spans) = &block.quote_origins {
+                let mut at = 0;
+                for span in spans {
+                    body.push_str(&text[at..span.range.start]);
+                    body.push('\n');
+                    at = span.range.end;
+                }
+                body.push_str(&text[at..]);
+            }
+        } else {
+            for run in &block.runs {
+                if run.marks.origin == TextOrigin::Authored { body.push_str(&run.text); }
+                else { body.push('\n'); }
+            }
         }
+        body.push('\n');
     }
     body
 }
@@ -2304,6 +2403,46 @@ line two"), "{t:?}");
     }
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn round6_reopened_plain_forward_preserves_source_origin() {
+        let _prefs = crate::settings::CacheScope::new();
+        let _legacy = RichEditorScope::for_mode(false);
+        crate::settings::set_pref("plainTextMode", json!(true));
+        let source = json!({"subject":"Timeline", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Original: {{project_code}}</p><img src=\"cid:p@test\" alt=\"Timeline\">"}},
+            "attachments":[{"cid":"p@test","blobId":"photo","name":"timeline.png","type":"image/png"}]});
+        start(ComposeKind::Forward, Some(&source), "", &[]);
+        let mut fields = Fields { to:"pat@example.org".into(), subject:"Update".into(), plain:true, ..Default::default() };
+        let mut saved = crate::jmap::build_email_object(&outgoing(&fields), &json!({"email":"me@example.org"}), "drafts", true, "me@example.org").unwrap();
+        saved["textBody"] = json!([{"partId":"t","type":"text/plain"}]);
+        saved["attachments"] = json!([saved["bodyStructure"]["subParts"][1].clone()]);
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        for plain in [true, false] {
+            let _mode = RichEditorScope::for_mode(!plain);
+            crate::settings::set_pref("plainTextMode", json!(plain));
+            start_draft(&saved);
+            assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Go(ref out, _)
+                if out.to == "pat@example.org" && out.html.is_none() && out.text.contains("{{project_code}}")
+                    && out.attachments.len() == 1 && out.attachments[0].blob_id == "photo"));
+            let mut doc = rte::doc();
+            let source = doc.blocks.iter_mut().find(|block| block.text().starts_with("Original:")).unwrap();
+            source.insert("Original: ".len(), "[Timeline] {{writer_code}} ", &Default::default());
+            commit_rich_document(doc);
+            assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Stop(ref why)
+                if why.contains("[Timeline]") && why.contains("{{writer_code}}") && !why.contains("{{project_code}}")));
+        }
+    }
+
+    #[test]
+    fn round6_authored_block_quote_still_checks_placeholders() {
+        let _mode = RichEditorScope::enabled();
+        start(ComposeKind::New, None, "", &[]);
+        commit_rich_document(Doc { blocks: vec![Block::with_text(Kind::Quote, "Offer valid until {{deadline}}.", Default::default())] });
+        let mut fields = Fields { to:"pat@example.org".into(), subject:"Announcement".into(), ..Default::default() };
+        let prefs = crate::settings::Settings::with_prefs(Default::default());
+        assert!(matches!(check_send(&mut fields, &prefs, None, ""), SendCheck::Stop(ref why) if why.contains("{{deadline}}")));
+    }
 
     #[test]
     fn recipients_round_trip() {
@@ -3200,6 +3339,7 @@ impl Snapshot {
         self.0.sync_plain_tray(doc, plain);
         let body = self.0.message_body(doc);
         out.text = rte::html::to_text(&body);
+        out.body_origins = rte::origin::projected(&body);
         let current = self.0.message_inline(&body);
         if !plain && (out.html.is_some() || self.0.requires_inline(&body)) {
             out.html = Some(rte::html::export(&body));
@@ -3207,6 +3347,7 @@ impl Snapshot {
         }
         out.forward_cid_attachments = self.0.inline_attachment_rows(&out.inline);
         out.attachments = self.0.outgoing_attachments(&out.inline, &current);
+        out.plain_image_parts = if out.html.is_none() { self.0.plain_image_parts(&out.body_origins, &current) } else { Vec::new() };
     }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
     pub fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])

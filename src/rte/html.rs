@@ -719,6 +719,11 @@ fn runs_html_with_whitespace(runs: &[Run], in_code: bool, exact_whitespace: bool
     let rich = crate::compose::rich_editor_enabled();
     for r in runs {
         let m = &r.marks;
+        if let super::model::TextOrigin::Image(Some(cid)) = &m.origin {
+            h.push_str(&origin_image_html(cid, &r.text));
+            prev_space = false;
+            continue;
+        }
         let significant_space = rich && exact_whitespace && !in_code
             && (r.text.ends_with(' ') || r.text.contains(|c: char| c.is_whitespace() && c != ' ' && c != '\n'));
         let mut t = if significant_space {
@@ -748,6 +753,11 @@ fn runs_html_with_whitespace(runs: &[Run], in_code: bool, exact_whitespace: bool
     h
 }
 
+pub(crate) fn origin_image_html(cid: &str, label: &str) -> String {
+    let alt = label.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(label);
+    format!("<img src=\"{}\" alt=\"{}\">", esc_attr(&cid_image_src(cid)), esc_attr(alt))
+}
+
 fn align_style(a: Align) -> String {
     if a == Align::Left { String::new() } else { format!("text-align:{};", a.css()) }
 }
@@ -763,6 +773,10 @@ fn block_html(block: &Block, empty_break: bool, exact_whitespace: bool) -> Strin
 
 pub fn image_src(img: &ImageData) -> String {
     let Some(id) = &img.cid else { return img.src.clone(); };
+    cid_image_src(id)
+}
+
+fn cid_image_src(id: &str) -> String {
     if !crate::compose::rich_editor_enabled() { return format!("cid:{id}"); }
     let mut url = String::from("cid:");
     for c in id.chars() {
@@ -1572,12 +1586,24 @@ pub(crate) fn remove_cid_uses(doc: &mut Doc, removed: impl Fn(&str) -> bool) {
                 }));
                 if let std::borrow::Cow::Owned(rewritten) = rewritten {
                     *html = rewritten;
-                    *text = remove_cid_suffixes(text, &dangling);
+                    let stripped = remove_cid_suffixes(text, &dangling);
+                    if let Some(origins) = &mut block.quote_origins {
+                        for span in origins.iter_mut() {
+                            if matches!(&span.origin, super::model::TextOrigin::Image(Some(cid)) if removed(cid)) {
+                                span.origin = super::model::TextOrigin::Imported;
+                            }
+                        }
+                        super::origin::edit(origins, super::quote::edit_region(text, &stripped));
+                    }
+                    *text = stripped;
                 }
             }
             _ => {}
         }
         for run in &mut block.runs {
+            if matches!(&run.marks.origin, super::model::TextOrigin::Image(Some(cid)) if removed(cid)) {
+                run.marks.origin = super::model::TextOrigin::Imported;
+            }
             if run.marks.link.as_deref().and_then(rich_cid_url).is_some_and(|id| removed(&id)) {
                 run.marks.link = None;
             }
@@ -1628,16 +1654,21 @@ pub const MAX_QUOTE_DEPTH: usize = 100;
 /// Text of an HTML fragment with the blockquote depth kept: a line inside two blockquotes gets
 /// "> > " in front, as a mail client writes it in text/plain.
 pub fn html_text_nested(h: &str) -> String {
-    quote_text_nested(h, false, false)
+    quote_text_nested(h, false, false).0
 }
 
 /// Editable copies represent generated image descriptions as quotations from the source.
 /// The quote prefix survives plain drafting, with the description still readable.
 pub(crate) fn html_text_for_copy(h: &str) -> String {
-    quote_text_nested(h, false, true)
+    quote_text_nested(h, false, true).0
 }
 
-fn quote_text_nested(h: &str, preserve_empty_tail: bool, quote_images: bool) -> String {
+pub(crate) fn html_quote_images(h: &str) -> (String, Vec<super::model::OriginSpan>) {
+    quote_text_nested(h, false, false)
+}
+
+fn quote_text_nested(h: &str, preserve_empty_tail: bool, quote_images: bool) -> (String, Vec<super::model::OriginSpan>) {
+    use super::model::{OriginSpan, TextOrigin};
     const OPEN: char = '\u{E000}';
     const CLOSE: char = '\u{E001}';
     let lower = h.to_ascii_lowercase();
@@ -1673,6 +1704,8 @@ fn quote_text_nested(h: &str, preserve_empty_tail: bool, quote_images: bool) -> 
     let mut depth = 0usize;
     let mut marks = String::new();
     let mut out: Vec<String> = vec![];
+    let mut images = Vec::new();
+    let mut offset = 0;
     for b in import_blocks(&marked, preserve_empty_tail) {
         #[cfg(test)]
         super::work::step();
@@ -1681,10 +1714,16 @@ fn quote_text_nested(h: &str, preserve_empty_tail: bool, quote_images: bool) -> 
             t if t == CLOSE.to_string() => { if depth > 0 { depth -= 1; marks.truncate(depth * 2); } }
             _ => {
                 let prefix = if quote_images && depth == 0 && matches!(b.kind, Kind::Image(_)) { "> " } else { marks.as_str() };
+                let image = if let Kind::Image(img) = &b.kind { Some(img.cid.clone()) } else { None };
                 let t = to_text(&Doc { blocks: vec![b] });
                 for l in t.split('\n') {
                     // RFC 3676: one "> " per level, ">" alone for an empty line
-                    out.push(if prefix.is_empty() { l.to_string() } else if l.is_empty() { prefix.trim_end().to_string() } else { format!("{prefix}{l}") });
+                    let line = if prefix.is_empty() { l.to_string() } else if l.is_empty() { prefix.trim_end().to_string() } else { format!("{prefix}{l}") };
+                    if let Some(cid) = &image {
+                        images.push(OriginSpan { range: offset + line.len() - l.len()..offset + line.len(), origin: TextOrigin::Image(cid.clone()) });
+                    }
+                    offset += line.len() + 1;
+                    out.push(line);
                 }
             }
         }
@@ -1692,7 +1731,7 @@ fn quote_text_nested(h: &str, preserve_empty_tail: bool, quote_images: bool) -> 
     if !preserve_empty_tail {
         while out.last().is_some_and(|l| l.is_empty()) { out.pop(); }
     }
-    out.join("\n")
+    (out.join("\n"), images)
 }
 /// Before the blockquote of a quote that was open when the draft was saved.
 /// A fresh random token (32 hex digits).
@@ -1843,7 +1882,7 @@ fn import_message(h: &str, omit_quotes: bool) -> Vec<Block> {
             let inner = inner.strip_prefix("<div>").and_then(|i| i.strip_suffix("</div>")).unwrap_or(inner).to_string();
             let mut blocks = import_part(&h[..a]);
             while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
-            blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false), html: inner, open: true, cite: false }));
+            blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false).0, html: inner, open: true, cite: false }));
             let tail = import_part(&h[b + fc.len()..]);
             if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
             return blocks;
@@ -1874,7 +1913,7 @@ fn import_message(h: &str, omit_quotes: bool) -> Vec<Block> {
     while blocks.last().is_some_and(|b| b.kind == Kind::Para && b.is_empty()) && blocks.len() > 1 { blocks.pop(); }
     if let Some(t) = attr.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) { blocks.push(Block::para(&t)); }
     let inner = h[inner_start..end].to_string();
-    blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false), html: inner, open, cite: true }));
+    blocks.push(Block::new(Kind::Quoted { text: quote_text_nested(&inner, preserve_empty_tail, false).0, html: inner, open, cite: true }));
     let tail = import_part(&h[after..]);
     if !(tail.len() == 1 && tail[0].is_empty()) { blocks.extend(tail); }
     blocks

@@ -42,6 +42,12 @@ $scenarios = @{
     'r26-plain' = 'intact_plain_forward_shows_its_inline_image_as_a_file'
     'r27' = 'template_undo_keeps_body_and_envelope_together_past_32_steps'
     'r29' = 'forwarded_image_description_does_not_trigger_placeholder_warning'
+    'r30' = 'reopened_image_draft_shows_and_sends_its_plain_attachment'
+    'r30-forward' = 'rich_forward_draft_reopens_and_sends_plain_with_named_files'
+    'r31' = 'plain_quote_keeps_the_other_image_after_delete_and_undo'
+    'r31-reply' = 'expanded_plain_reply_keeps_the_other_image_after_delete_and_undo'
+    'r32' = 'saved_plain_forward_keeps_imported_and_authored_text_distinct'
+    'r33' = 'authored_block_quote_warns_before_send'
 }
 
 function Command([string]$Line) {
@@ -107,6 +113,23 @@ function FromEdit([string]$Address) {
     Step "type $Address"
 }
 
+function SelectBody([string]$Needle, [switch]$AtStart) {
+    $body = (State).body
+    $at = $body.IndexOf($Needle, [StringComparison]::Ordinal)
+    Check ($at -ge 0) "No body text matches $Needle"
+    $start = [Text.Encoding]::UTF8.GetByteCount($body.Substring(0, $at))
+    $end = if ($AtStart) { $start } else { $start + [Text.Encoding]::UTF8.GetByteCount($Needle) }
+    Step "composer select-body $start $end"
+}
+
+function OpenFixture([string]$Json, [string]$Id) {
+    $fixture = Join-Path $runtime 'message.json'
+    $Json | Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
+    Step "reader-pref thread-from $fixture"
+    Step "open $Id"
+    Ready
+}
+
 foreach ($id in $Finding) {
     $runtime = Join-Path $Output "runtime-$suffix-$id-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $runtime | Out-Null
@@ -149,6 +172,100 @@ foreach ($id in $Finding) {
         Ready
 
         switch ($id) {
+            'r30' {
+                Step 'composer pref plainTextMode on'
+                Step 'click 108 193'
+                Ready
+                OpenFixture '[{"id":"a0-drafts-m0","keywords":{"$draft":true},"subject":"Saved image draft","to":[{"email":"pat@example.org"}],"htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":"<p>Here is the draft image.</p><img src=\"cid:photo@test\" alt=\"Photo\"><p>Thanks, Robin</p>"}},"attachments":[{"partId":"photo","cid":"photo@test","blobId":"photo","name":"photo.png","type":"image/png","size":512}]}]' 'a0-drafts-m0'
+                Check ((State).title -eq 'Draft' -and (State).attachments -contains 'photo.png') 'The reopened draft must show its named attachment'
+                Shot
+                Step 'composer send'
+                $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                Check ($entry.to -eq 'pat@example.org' -and $entry.text -match 'Here is the draft image\.' -and $entry.text -match 'Thanks, Robin' -and !$entry.html -and $entry.attachments.Count -eq 1 -and $entry.attachments[0] -eq 'photo.png') 'The accepted draft must be plain and include the visible file'
+            }
+            { $_ -in 'r30-forward','r31','r31-reply','r32' } {
+                if ($id -ne 'r30-forward') { Step 'composer pref plainTextMode on' }
+                OpenFixture '[{"id":"a0-inbox-m3","subject":"Project brief","from":[{"email":"robin@example.com"}],"htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":"<p>Original: {{project_code}}</p><img src=\"cid:map@test\" alt=\"Map\"><img src=\"cid:plan@test\" alt=\"Timeline\"><p>End of brief.</p>"}},"attachments":[{"partId":"map","cid":"map@test","blobId":"map","name":"map.png","type":"image/png","size":430},{"partId":"plan","cid":"plan@test","blobId":"timeline","name":"private-plan.png","type":"image/png","size":550},{"partId":"agenda","blobId":"agenda","name":"agenda.pdf","type":"application/pdf","size":330}]}]' 'a0-inbox-m3'
+                if ($id -eq 'r31-reply') {
+                    Step 'tool reply'
+                    Ready
+                    Step 'composer quote'
+                } else {
+                    Step 'tool forward'
+                    WaitForwardComposer
+                }
+                Step 'composer set to pat@example.org'
+                Ready
+                if ($id -in 'r30-forward','r32') {
+                    $draft = Command 'composer draft-wire' | ConvertFrom-Json
+                    Check ([bool]$draft.'header:X-Mdmail-Draft-Text-Origin:asText') 'The draft wire must persist text origins'
+                    $body = $draft.bodyStructure.subParts[0]
+                    $files = @($draft.bodyStructure.subParts | Select-Object -Skip 1)
+                    if ($id -eq 'r30-forward') {
+                        Check ($body.type -eq 'multipart/alternative') 'The initial forward must save as HTML'
+                        $parts = $body.subParts[1].subParts
+                        $draft | Add-Member -NotePropertyName htmlBody -NotePropertyValue @($parts[0])
+                        $files += @($parts | Select-Object -Skip 1)
+                        $body = $body.subParts[0]
+                    }
+                    $draft | Add-Member -NotePropertyName id -NotePropertyValue 'a0-drafts-m0'
+                    $draft | Add-Member -NotePropertyName textBody -NotePropertyValue @($body)
+                    $draft | Add-Member -NotePropertyName attachments -NotePropertyValue $files
+                    Step 'composer close'
+                    Ready
+                    Step 'composer pref plainTextMode on'
+                    Step 'click 108 193'
+                    Ready
+                    OpenFixture (ConvertTo-Json -InputObject @($draft) -Depth 20 -Compress) 'a0-drafts-m0'
+                    Check ((State).title -eq 'Draft' -and (State).attachments.Count -eq 3) 'The saved forward must reopen with all named attachments'
+                    if ($id -eq 'r32') {
+                        SelectBody 'Original:'
+                        Step 'type See: Original:'
+                        Ready
+                        Shot 'pr67-32-reopened-after'
+                    } else { Shot }
+                    Step 'composer send'
+                    Ready
+                    Check (!(State).open) 'Source placeholders and the captions must not trigger a warning'
+                    if ($id -eq 'r32') { Shot }
+                } else {
+                    SelectBody 'Original:'
+                    Step 'type See: Original:'
+                    Ready
+                    Check ((State).attachments -contains 'map.png' -and (State).attachments -contains 'private-plan.png') 'Typing next to the source lost an image node'
+                    SelectBody '[Map]'
+                    Step 'key Delete'
+                    Ready
+                    Check ((State).attachments -notcontains 'map.png' -and (State).attachments -contains 'private-plan.png') 'Delete must remove only the selected image'
+                    Shot
+                    Step 'key Ctrl+z'
+                    Ready
+                    Check ((State).attachments -contains 'map.png' -and (State).attachments -contains 'private-plan.png') 'Undo did not restore the selected image'
+                    Shot "pr67-$($id.Substring(1))-undo-after"
+                    SelectBody '[Map]'
+                    Step 'key Delete'
+                    Step 'composer send'
+                }
+                $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                $original = if ($id -eq 'r30-forward') { 'Original:' } else { 'See: Original:' }
+                Check ($entry.to -eq 'pat@example.org' -and $entry.text -match "$original \{\{project_code\}\}" -and $entry.text -match '\[Timeline\]' -and $entry.text -match 'End of brief' -and !$entry.html -and $entry.attachments -contains 'private-plan.png') 'The accepted message lost text, recipient, or its surviving image'
+                Check (($entry.attachments -contains 'map.png') -eq ($id -in 'r30-forward','r32') -and ($entry.attachments -contains 'agenda.pdf') -eq ($id -ne 'r31-reply')) 'The accepted filenames differ from the tray'
+            }
+            'r33' {
+                Step 'composer new pat@example.org'
+                Step 'composer set subject Proposed announcement'
+                Step 'composer blur'
+                Step 'key Ctrl+Shift+q'
+                Step 'type The offer is valid until {{deadline}}.'
+                Ready
+                Step 'composer send'
+                Ready
+                Check ((State).warn -eq 'Placeholder' -and (Command 'composer warn state') -match '\{\{deadline\}\}') 'The authored quote did not show its unresolved placeholder'
+                Shot
+                Step 'composer warn send'
+                $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                Check ($entry.to -eq 'pat@example.org' -and $entry.text -match '> The offer is valid until \{\{deadline\}\}' -and $entry.html -match '<blockquote[^>]*>.*\{\{deadline\}\}' -and !$entry.attachments.Count) 'The approved message must retain the quoted wording and no attachments'
+            }
             { $_ -in 'r26','r26-plain','r29' } {
                 if ($id -eq 'r26-plain') { Step 'composer pref plainTextMode on' }
                 $fixture = Join-Path $runtime 'forward-source.json'
