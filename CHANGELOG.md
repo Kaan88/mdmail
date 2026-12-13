@@ -21,6 +21,10 @@ Redesigned settings for Account, Password & sign-in, Folders & tags, Out of offi
 - Filters: a dragged filter lifts and follows the pointer, the others slide aside, and a faded slot shows where it will land. Conditions and actions read as one line of If/Then text, with the full text on hover.
 - Sign in again with a different method for the same account to keep its settings and drafts.
 - All mail and unified mailbox changes from device sync or Inbox settings sync now refresh the sidebar and any open All mail or All inboxes list.
+- Calendar: saving an event explains a missing start, a missing end or an end before the start, monthly repeats such as "the last Thursday" are kept, a dragged event lands where its preview showed, and the location stays visible from hover to click.
+- Tasks: search matches titles and notes, keeps its text and clear button in narrow windows, and focuses with /. Ticking a task off can be undone with Ctrl+Z.
+- Calendar and Tasks search come back as you left them, and no longer show up in Mail's search box. Clicking into search closes any open menu or date picker first, and never throws away a half-set custom repeat.
+- In Calendar and Tasks, the wheel over an open menu or date picker no longer scrolls what's underneath, and a menu's actions always apply to the item it was opened for. Clicks in the More menu no longer reach the task's Delete button underneath.
 
 ## 0.14.0 — 2026-12-13
 
