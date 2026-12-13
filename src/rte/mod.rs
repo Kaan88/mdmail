@@ -15,7 +15,7 @@ use editor::Editor;
 use model::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// Work counter for tests: every parsing loop step adds one. A test can then bound the work by
 /// input size, which is deterministic, instead of by elapsed time, which is not.
@@ -44,24 +44,37 @@ thread_local! {
 }
 
 type DecodedImage = (Raster, u32, u32);
+type ImageKey = [u8; 32];
 const IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Default)]
 struct ImageCache {
-    entries: HashMap<String, DecodedImage>,
-    recent: std::collections::VecDeque<String>,
+    entries: HashMap<ImageKey, DecodedImage>,
+    recent: std::collections::VecDeque<ImageKey>,
     bytes: usize,
+    keys: HashMap<*const Vec<u8>, (Weak<Vec<u8>>, ImageKey)>,
 }
 
 impl ImageCache {
-    fn get(&mut self, key: &str) -> Option<DecodedImage> {
+    fn key(&mut self, bytes: &Arc<Vec<u8>>) -> ImageKey {
+        use sha2::{Digest, Sha256};
+        let identity = Arc::as_ptr(bytes);
+        if let Some((_, key)) = self.keys.get(&identity) { return *key; }
+        let key = Sha256::digest(bytes.as_slice()).into();
+        if self.keys.len() >= 128 { self.keys.clear(); }
+        // The weak reference prevents address reuse without retaining the encoded bytes.
+        self.keys.insert(identity, (Arc::downgrade(bytes), key));
+        key
+    }
+
+    fn get(&mut self, key: &ImageKey) -> Option<DecodedImage> {
         let image = self.entries.get(key)?.clone();
         self.recent.retain(|old| old != key);
-        self.recent.push_back(key.to_string());
+        self.recent.push_back(*key);
         Some(image)
     }
 
-    fn insert(&mut self, key: String, image: DecodedImage) {
+    fn insert(&mut self, key: ImageKey, image: DecodedImage) {
         let size = image.0.as_raw().len();
         if size > IMAGE_CACHE_BYTES { return; }
         if let Some(old) = self.entries.remove(&key) {
@@ -73,7 +86,7 @@ impl ImageCache {
             self.bytes -= self.entries.remove(&oldest).unwrap().0.as_raw().len();
         }
         self.bytes += size;
-        self.recent.push_back(key.clone());
+        self.recent.push_back(key);
         self.entries.insert(key, image);
     }
 }
@@ -113,7 +126,7 @@ pub fn embed_template_images(blocks: &mut Vec<Block>) {
             img.src.clear();
             img.size = img.bytes.as_ref().map_or(0, |b| b.len());
             if img.name.is_empty() { img.name = "image".into(); }
-            IMAGES.with(|m| m.borrow_mut().insert(image_key(img), (raster, w, h)));
+            cache_image(img, (raster, w, h));
         } else {
             register_image(img);
         }
@@ -266,10 +279,15 @@ pub fn to_plain() {
 
 // ---------------------------------------------------------------- images
 
-pub fn image_key(img: &ImageData) -> String {
-    if let Some(c) = &img.cid { return format!("cid:{c}"); }
-    if !img.src.is_empty() && !img.src.starts_with("data:") { return img.src.clone(); }
-    format!("data:{}", img.bytes.as_ref().map(|b| b.len()).unwrap_or(0))
+fn image_key(img: &ImageData) -> Option<ImageKey> {
+    let bytes = img.bytes.as_ref()?;
+    Some(IMAGES.with(|cache| cache.borrow_mut().key(bytes)))
+}
+
+fn cache_image(img: &ImageData, decoded: DecodedImage) {
+    if let Some(key) = image_key(img) {
+        IMAGES.with(|m| m.borrow_mut().insert(key, decoded));
+    }
 }
 
 fn decode_image(bytes: &[u8]) -> Option<(Raster, u32, u32)> {
@@ -283,7 +301,7 @@ pub fn register_image(img: &ImageData) {
 }
 
 fn decoded_image(img: &ImageData) -> Option<DecodedImage> {
-    let key = image_key(img);
+    let key = image_key(img)?;
     if let Some(image) = IMAGES.with(|m| m.borrow_mut().get(&key)) { return Some(image); }
     let image = decode_image(img.bytes.as_ref()?)?;
     IMAGES.with(|m| m.borrow_mut().insert(key, image.clone()));
@@ -350,10 +368,7 @@ pub fn adopt_data_image(cid: &str, blob: &str, mime: &str, name: &str) {
         for b in &mut e.doc.blocks {
             if let Kind::Image(i) = &mut b.kind {
                 if i.cid.is_none() && i.src.starts_with("data:") {
-                    let old = image_key(i);
                     i.cid = Some(cid.into()); i.blob_id = Some(blob.into()); i.mime = mime.into(); i.name = name.into();
-                    let new = image_key(i);
-                    IMAGES.with(|m| { let mut m = m.borrow_mut(); if let Some(x) = m.get(&old) { m.insert(new, x); } });
                     return;
                 }
             }
@@ -363,8 +378,16 @@ pub fn adopt_data_image(cid: &str, blob: &str, mime: &str, name: &str) {
 
 /// Keep the downloaded bytes of an inline image for display.
 pub fn set_image_bytes(cid: &str, bytes: Vec<u8>) {
-    let Some(x) = decode_image(&bytes) else { return };
-    IMAGES.with(|m| m.borrow_mut().insert(format!("cid:{cid}"), x));
+    let bytes = Arc::new(bytes);
+    with(|editor| {
+        for block in &mut editor.doc.blocks {
+            if let Kind::Image(image) = &mut block.kind {
+                if image.cid.as_deref() == Some(cid) && image.bytes.is_none() {
+                    image.bytes = Some(bytes.clone());
+                }
+            }
+        }
+    });
 }
 
 fn new_cid() -> String {
@@ -424,8 +447,26 @@ fn cid_image(bytes: impl Into<Arc<Vec<u8>>>, mime: &str, name: &str, im: Raster,
     // large images are shown at most 600 px wide (the sent file keeps full resolution)
     let (dw, dh) = if w > 600 { (600, (h as f32 * 600.0 / w as f32) as u32) } else { (0, 0) };
     let img = ImageData { src: String::new(), cid: Some(cid), blob_id: None, mime: mime.into(), name: name.into(), size: bytes.len(), width: dw, height: dh, bytes: Some(bytes), alt: name.into() };
-    IMAGES.with(|m| m.borrow_mut().insert(image_key(&img), (im, w, h)));
+    cache_image(&img, (im, w, h));
     img
+}
+
+#[test]
+fn pr69_r3_12_reused_content_id_displays_each_drafts_encoded_pixels() {
+    let image = |pixels: [u8; 4]| {
+        let mut image = clipboard_image(arboard::ImageData {
+            width: 1, height: 1, bytes: pixels.to_vec().into(),
+        }).unwrap();
+        image.cid = Some("image001@example.test".into());
+        image
+    };
+    let blue = [0, 0, 255, 255];
+    let yellow = [255, 220, 0, 255];
+    let a = image(blue);
+    let b = image(yellow);
+    assert_eq!(image_pixels(&a).unwrap().get_pixel(0, 0).0, blue);
+    assert_eq!(image_pixels(&b).unwrap().get_pixel(0, 0).0, yellow);
+    assert_eq!(image_pixels(&a).unwrap().get_pixel(0, 0).0, blue);
 }
 
 #[test]
@@ -434,12 +475,13 @@ fn pr69_9_decoded_clipboard_images_are_evicted() {
     let old = clipboard_image(arboard::ImageData {
         width: w as usize, height: h as usize, bytes: vec![0; (w * h * 4) as usize].into(),
     }).unwrap();
-    let metadata = ImageData { bytes: None, ..old.clone() };
-    assert!(image_pixels(&metadata).is_some());
-    for _ in 0..9 {
-        cid_image(Vec::new(), "image/png", "next.png", Arc::new(image::RgbaImage::new(w, h)), w, h);
+    let key = image_key(&old).unwrap();
+    assert!(IMAGES.with(|cache| cache.borrow_mut().get(&key)).is_some());
+    assert!(image_pixels(&ImageData { bytes: None, ..old.clone() }).is_none());
+    for index in 0..9 {
+        cid_image(vec![index], "image/png", "next.png", Arc::new(image::RgbaImage::new(w, h)), w, h);
     }
-    assert!(image_pixels(&metadata).is_none(), "the first decoded raster should have been evicted");
+    assert!(IMAGES.with(|cache| cache.borrow_mut().get(&key)).is_none(), "the first decoded raster should have been evicted");
     assert_eq!(image_pixels(&old).unwrap().dimensions(), (w, h), "the live draft can re-decode the PNG");
 }
 

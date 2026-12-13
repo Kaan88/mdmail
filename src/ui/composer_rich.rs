@@ -344,6 +344,33 @@ impl RichBody {
         })
     }
 
+    pub(super) fn failed_image_review(&self) -> impl Iterator<Item = (usize, &ImageData, &str)> {
+        self.editor.doc.blocks.iter().filter_map(|block| match &block.kind {
+            Kind::Image(image) => Some(image),
+            _ => None,
+        }).enumerate().filter_map(|(index, image)| {
+            Some((index + 1, image, self.image_failure(image)?))
+        })
+    }
+
+    fn image_failure(&self, image: &ImageData) -> Option<&str> {
+        image.bytes.as_ref()?;
+        let cid = image.cid.as_deref()?;
+        if image.blob_id.is_some() || self.image_blobs.contains_key(cid) { return None; }
+        self.image_failures.get(cid).map(String::as_str)
+    }
+
+    pub(super) fn send_body_without_failed_images(&self) -> Option<Doc> {
+        let failed: std::collections::HashSet<&str> = self.unresolved_images()
+            .filter_map(|(image, error)| error.and(image.cid.as_deref())).collect();
+        if failed.is_empty() { return None; }
+        let mut doc = self.full_doc();
+        doc.blocks.retain(|block| !matches!(&block.kind, Kind::Image(image)
+            if image.blob_id.is_none() && image.cid.as_deref().is_some_and(|cid| failed.contains(cid))));
+        doc.fix();
+        Some(doc)
+    }
+
     pub(super) fn inline_previews(&self) -> Vec<(String, String, String)> {
         self.editor.doc.blocks.iter().filter_map(|block| {
             let Kind::Image(image) = &block.kind else { return None };
@@ -355,6 +382,10 @@ impl RichBody {
 
     pub(super) fn set_inline_bytes(&mut self, cid: &str, bytes: Vec<u8>) {
         self.downloaded_images.insert(cid.to_string(), Arc::new(bytes));
+        self.invalidate_image_height(cid);
+    }
+
+    fn invalidate_image_height(&mut self, cid: &str) {
         for (block, height) in self.editor.doc.blocks.iter().zip(&mut self.heights) {
             if matches!(&block.kind, Kind::Image(image) if image.cid.as_deref() == Some(cid)) { *height = None; }
         }
@@ -370,12 +401,13 @@ impl RichBody {
     }
 
     pub(super) fn note_image_blob(&mut self, cid: &str, blob: &str) {
-        self.image_failures.remove(cid);
+        if self.image_failures.remove(cid).is_some() { self.invalidate_image_height(cid); }
         self.image_blobs.insert(cid.to_string(), blob.to_string());
     }
 
     pub(super) fn note_image_failure(&mut self, cid: &str, error: String) {
         self.image_failures.insert(cid.to_string(), error);
+        self.invalidate_image_height(cid);
     }
 
     pub(super) fn inherit_image_state(&mut self, old: &mut Self) {
@@ -392,7 +424,10 @@ impl RichBody {
         let failed: Vec<String> = self.unresolved_images().filter_map(|(image, error)| error.and(image.cid.clone())).collect();
         for cid in failed.into_iter().rev() {
             if remove { self.remove_image(&cid); }
-            else { self.image_failures.remove(&cid); }
+            else {
+                self.image_failures.remove(&cid);
+                self.invalidate_image_height(&cid);
+            }
         }
     }
 
@@ -750,7 +785,7 @@ impl RichBody {
 
     fn row_height(&mut self, gfx: &mut Gfx, style: Style, index: usize) -> f32 {
         if let Kind::Image(image) = &self.editor.doc.blocks[index].kind {
-            return image_preview_size(&self.image_with_bytes(image), style.area.rect.w).1 + 8.0;
+            return image_preview_size(&self.image_with_bytes(image), style.area.rect.w).1 + self.image_row_spacing(image);
         }
         let ink = style.colors.placeholder;
         match self.quote_layout(gfx, style, index, ink) {
@@ -762,7 +797,7 @@ impl RichBody {
     fn height(&self, style: Style, i: usize) -> f32 {
         self.heights[i].unwrap_or_else(|| {
             if let Kind::Image(image) = &self.editor.doc.blocks[i].kind {
-                return fit_image_preview(image.width.max(96), image.height.max(96), style.area.rect.w).1 + 8.0;
+                return fit_image_preview(image.width.max(96), image.height.max(96), style.area.rect.w).1 + self.image_row_spacing(image);
             }
             let text = &self.projected.text[self.projected.range(i)];
             let size = self.row_size(style, i);
@@ -771,6 +806,10 @@ impl RichBody {
                 text.split('\n').map(|line| (line.len() as f32 / chars_per_line).ceil().max(1.0)).sum::<f32>();
             lines * size * super::composer::BODY_LINE
         })
+    }
+
+    fn image_row_spacing(&self, image: &ImageData) -> f32 {
+        8.0 + if self.image_failure(image).is_some() { 22.0 } else { 0.0 }
     }
 
     fn update_tops(&mut self, style: Style, composition: Option<(usize, usize, f32)>) {
@@ -959,10 +998,16 @@ impl RichBody {
             if let Kind::Image(image) = &self.editor.doc.blocks[i].kind {
                 let image = self.image_with_bytes(image);
                 let (w, h) = image_preview_size(&image, view.w);
-                let rect = Rect::new(x, y + 2.0, w, h);
+                let failed = self.image_failure(&image).is_some();
+                let rect = Rect::new(x, y + if failed { 24.0 } else { 2.0 }, w, h);
                 let all = self.editor.sel.start() <= Pos::new(i, 0) && self.editor.sel.end() >= Pos::new(i + 1, 0);
                 let radius = super::tokens::RADIUS_SM;
                 if all { p.rbox(rect.inset(-1.0), radius, palette.accent); }
+                if failed {
+                    p.icon(super::icons::IMAGE, 14.0, x + 7.0, y + 11.0, palette.danger);
+                    let label = format!("Upload failed · {}", image.name);
+                    p.text(area.face, super::tokens::TEXT_SMALL, x + 20.0, y + 11.0, &label, palette.danger, view.w - 28.0);
+                }
                 if let Some(pixels) = crate::rte::image_pixels(&image) {
                     p.image(pixels.as_raw(), pixels.width(), pixels.height(), rect, radius, 1.0);
                 } else {
@@ -1143,7 +1188,7 @@ impl RichBody {
         if range.is_empty() {
             let (index, at) = self.caret();
             let kind = &self.editor.doc.blocks[index].kind;
-            if kind.is_atomic() {
+            if kind.is_atomic() && !backward {
                 return self.edit(self.projected.starts[index]..self.projected.starts[index + 1], "", EditKind::Other, true);
             }
             if backward && at.offset == 0 && (kind.is_list() || matches!(kind, Kind::Heading(_) | Kind::Quote)) {
@@ -1864,6 +1909,23 @@ mod tests {
             colors: AreaColors::from_palette(&mdshared_ui::theme::LIGHT),
             link: [0, 0, 0],
         }
+    }
+
+    #[test]
+    fn pr69_r3_16_backspace_before_a_folded_quote_preserves_it() {
+        let mut body = RichBody::new(Doc { blocks: vec![Block::para("My reply"), Block::new(Kind::Quoted {
+            html: "<p>Original message</p>".into(), text: "Original message".into(), open: false, cite: true,
+        }), Block::para("")] });
+        let mut gfx = Gfx::new();
+        let at = body.projected.starts[1];
+        body.select(at..at);
+        assert!(body.delete(&mut gfx, style(), true, false));
+        assert!(crate::rte::html::export(&body.full_doc()).contains("Original message"));
+        assert_eq!(body.editor.sel.focus, Pos::new(0, "My reply".len()));
+        let at = body.projected.starts[body.quote_index().unwrap()];
+        body.select(at..at);
+        assert!(body.delete(&mut gfx, style(), false, false));
+        assert!(!crate::rte::html::export(&body.full_doc()).contains("Original message"));
     }
 
     #[test]

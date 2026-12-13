@@ -234,6 +234,7 @@ impl AfterSend {
 #[derive(Default)]
 pub struct DemoOut {
     pub sent: Vec<String>,
+    sent_content: Vec<serde_json::Value>,
     pub drafts: u32,
     pub(super) hold_park_save: bool,
     pub(super) templates: Vec<serde_json::Value>,
@@ -260,6 +261,11 @@ struct PendingSend {
     key: u64,
 }
 
+enum ApprovedSend {
+    OmitFailedImages(jmap::Outgoing, u64),
+    WithoutRecovery(jmap::Outgoing, u64),
+}
+
 /// The composer's window state that outlives one composer.
 #[derive(Default)]
 pub struct CompState {
@@ -281,6 +287,7 @@ pub struct CompState {
     send_check: Option<PendingSend>,
     repeat_send: Option<PendingSend>,
     recovery_send: Option<(jmap::Outgoing, u64)>,
+    image_omission_send: Option<(u64, jmap::Outgoing, u64)>,
     /// Counts sends: each send's own token (`Composer::sending`).
     pub send_seq: u64,
     /// Why the sending identities could not be read (the From row says it).
@@ -1531,7 +1538,10 @@ impl Shell {
                 self.focus.focus(Fid::Comp(CPart::From));
             }
             CPart::WarnDont => if let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) { w.dont = !w.dont; w.focus = CPart::WarnDont; },
-            CPart::WarnBack => if let Some(k) = self.composer.as_mut() { k.warn = None; k.note.clear(); compose::clear_acks(); },
+            CPart::WarnBack => {
+                self.comp.image_omission_send = None;
+                if let Some(k) = self.composer.as_mut() { k.warn = None; k.note.clear(); compose::clear_acks(); }
+            }
             CPart::WarnSend => {
                 let w = self.composer.as_mut().and_then(|k| k.warn.take());
                 if let Some(w) = w {
@@ -1544,10 +1554,11 @@ impl Shell {
                         }
                     }
                     if w.kind == composer::WarnKind::InlineImages {
-                        if let Some(k) = self.composer.as_mut() {
-                            k.resolve_failed_clipboard_images(true);
-                            k.sync_body();
-                        }
+                        let Some((key, outgoing, delay)) = self.comp.image_omission_send.take() else { return };
+                        let Some(k) = self.composer.as_mut() else { return };
+                        k.sync_body();
+                        if compose::content_key(&k.saved_form()) != key { return self.compose_send(cx, w.at); }
+                        return self.compose_send_inner(cx, w.at, Some(ApprovedSend::OmitFailedImages(outgoing, delay)));
                     }
                     return self.compose_send(cx, w.at);
                 }
@@ -1588,7 +1599,7 @@ impl Shell {
                 if let Some(k) = self.composer.as_mut() { k.close_find(); }
                 self.focus.focus(Fid::Comp(CPart::Body));
             }
-            CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr => {}
+            CPart::Field(_) | CPart::Body | CPart::Find | CPart::OverName | CPart::OverAddr | CPart::WarnImagePrevious | CPart::WarnImageNext => {}
         }
         cx.request_redraw_all();
     }
@@ -2170,7 +2181,7 @@ impl Shell {
         let Some(k) = self.composer.as_mut().filter(|k| k.gen == gen) else { return };
         k.sync_body();
         if compose::content_key(&k.saved_form()) == key {
-            self.compose_send_inner(cx, at, Some((outgoing, delay)));
+            self.compose_send_inner(cx, at, Some(ApprovedSend::WithoutRecovery(outgoing, delay)));
         } else {
             k.note = "The draft changed. Review it before sending.".into();
             k.note_error = true;
@@ -2180,7 +2191,7 @@ impl Shell {
 
     pub(super) fn cancel_send_without_recovery(&mut self) { self.comp.recovery_send = None; }
 
-    fn compose_send_inner(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>, approved: Option<(jmap::Outgoing, u64)>) {
+    fn compose_send_inner(&mut self, cx: &mut Cx<'_, Msg>, at: Option<i64>, approved: Option<ApprovedSend>) {
         if self.composer.as_ref().is_some_and(|k| k.sending.is_some()) { return; }
         // nothing sends past the send warnings dialog but its own Send anyway (which closes it first)
         if self.composer.as_ref().is_some_and(composer::modal_open) {
@@ -2197,12 +2208,6 @@ impl Shell {
         }
         if self.composer.as_ref().is_some_and(|k| self.dock.uploading(k.gen) > 0) {
             self.status = "Wait for the attachments to finish uploading.".as_info();
-            return cx.request_redraw_all();
-        }
-        if let Some(warn) = self.composer.as_ref().and_then(|k| k.clipboard_image_warning(at)) {
-            self.composer.as_mut().unwrap().warn = Some(warn);
-            self.menu = None;
-            if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
             return cx.request_redraw_all();
         }
         // some of them could not be carried in: asked each time (Back to editing the default)
@@ -2238,15 +2243,11 @@ impl Shell {
         let Some(k) = self.composer.as_mut() else { return };
         k.sync_body();
         k.sugg = None;
-        let mut f = k.form();
-        let send_anyway = approved.is_some();
+        let send_anyway = matches!(approved, Some(ApprovedSend::WithoutRecovery(..)));
+        let reviewed = approved.is_some();
         let check = match approved {
-            Some((outgoing, delay)) => SendCheck::Go(outgoing, delay),
-            None => {
-                let check = compose::check_send(&mut f, &crate::settings::Settings::load(), at, &k.note);
-                k.show_form(&f);
-                check
-            }
+            Some(ApprovedSend::OmitFailedImages(outgoing, delay) | ApprovedSend::WithoutRecovery(outgoing, delay)) => SendCheck::Go(outgoing, delay),
+            None => k.check_send(&crate::settings::Settings::load(), at),
         };
         match check {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
@@ -2265,9 +2266,23 @@ impl Shell {
                 }
             }
             SendCheck::Go(mut o, delay) => {
+                if !reviewed {
+                    if let Some(warn) = k.clipboard_image_warning(at) {
+                        k.show_inline_image_warning(warn);
+                        k.busy = None;
+                        self.comp.image_omission_send = Some((compose::content_key(&k.saved_form()), o, delay));
+                        self.menu = None;
+                        if !matches!(self.focus.focused(), Some(Fid::Comp(_))) { self.focus.focus(Fid::Comp(CPart::Send)); }
+                        if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+                        return cx.request_redraw_all();
+                    }
+                }
                 if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
                 o.operation_scope = Some(k.recovery.clone());
-                let entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, &o);
+                let send_body = k.send_body_without_failed_images();
+                let original = send_body.as_ref().map(|_| compose::outgoing(&k.saved_form()));
+                let mut entry = crate::recovery::Entry::from_outgoing(&k.recovery, &recovery_account, &k.title, &k.of, k.from_index, original.as_ref().unwrap_or(&o));
+                if send_body.is_some() { k.keep_local_images(&mut entry); }
                 let write = if self.demo_out.fail_send_recovery {
                     Err(std::io::Error::other("Recovery write refused by the demo"))
                 } else if matches!(self.session, Session::Live { .. }) { crate::recovery::put(entry) }
@@ -2287,7 +2302,7 @@ impl Shell {
                 k.ghost = None;
                 let smart = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref(crate::smart_compose::PREF, true);
                 let spelling = at.is_none() && matches!(&self.session, Session::Live { .. }) && settings::bool_pref("spellCheck", true);
-                let doc = crate::rte::doc();
+                let doc = send_body.unwrap_or_else(crate::rte::doc);
                 let written = (smart || spelling).then(|| {
                     let text = crate::smart_compose::written_doc(&doc);
                     if doc.blocks.iter().any(|block| block.signature) { return text; }
@@ -2346,6 +2361,11 @@ impl Shell {
         let PendingSend { gen, seq, outgoing: o, delay, at, snap, .. } = pending;
         let line = format!("from={} to={} cc={} bcc={} subject={} hold={} at={}", o.from, o.to, o.cc, o.bcc, o.subject, o.hold_seconds, o.send_at.unwrap_or(0));
         self.demo_out.sent.push(line);
+        self.demo_out.sent_content.push(serde_json::json!({
+            "text": o.text, "html": o.html, "inline": o.inline.iter().map(|(cid, part)| serde_json::json!({
+                "cid": cid, "blobId": part.blob_id, "name": part.name, "size": part.size,
+            })).collect::<Vec<_>>(),
+        }));
         // a reply joins the open conversation (`window/thread_web.rs`)
         let before = self.demo_out.thread.len();
         self.conv_demo_sent(&o);
@@ -2549,6 +2569,7 @@ impl Shell {
             Session::Restoring | Session::SignIn(_) => {}
             Session::Demo { .. } => {
                 self.demo_out.sent.pop();
+                self.demo_out.sent_content.pop();
                 // the reply leaves the conversation it joined
                 if self.demo_out.joined.pop() == Some(true) {
                     if let Some(m) = self.demo_out.thread.pop() { if let Some(i) = m["id"].as_str() { self.demo_out.gone.insert(i.to_string()); } }
@@ -2592,6 +2613,7 @@ impl Shell {
         self.comp.send_check = None;
         self.comp.repeat_send = None;
         self.comp.recovery_send = None;
+        self.comp.image_omission_send = None;
     }
 
     /// The send was taken back: the server put the message back in Drafts as `draft` (its id).
@@ -3269,7 +3291,7 @@ impl Shell {
             "unconfirmed-send" if self.demo => { self.demo_out.unconfirmed_send = true; "ok".into() },
             "fail-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = true; "ok".into() },
             "allow-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = false; "ok".into() },
-            "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts}).to_string(),
+            "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts, "content": self.demo_out.sent_content}).to_string(),
             _ => "usage: composer new [TO] | state | set to|cc|bcc|subject|body TEXT | type to|cc|bcc TEXT | pick [N] | backspace FIELD | blur | find TEXT|next|prev|close | schedule [N] | send | save | close | discard | attach | quote | outgoing | undo | outbox".into(),
         }
     }

@@ -36,7 +36,7 @@ pub struct PText { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub text: Str
 #[derive(Clone, Debug)]
 pub struct PBox { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub role: Role, pub border: f32, pub border_role: Role, pub radius: f32 }
 #[derive(Clone, Debug)]
-pub struct PImg { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub key: String, pub selected: bool, pub label: String }
+pub struct PImg { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub key: Option<super::ImageKey>, pub selected: bool, pub label: String }
 
 #[derive(Default)]
 pub struct Painted {

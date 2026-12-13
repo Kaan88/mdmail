@@ -19,7 +19,7 @@ use crate::compose::{self, Fields};
 use crate::recipients::{Sources, Suggestion};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
-use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
+use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb, Wrap};
 use mdshared_ui::textarea::{Area, AreaColors, DropReason, FindOptions, StepId, TabKey, TextArea, UndoEvent};
 use mdshared_ui::textfield::FieldInput;
 use mdshared_ui::theme::Palette;
@@ -232,6 +232,8 @@ pub enum Part {
     WarnDont,
     WarnBack,
     WarnSend,
+    WarnImagePrevious,
+    WarnImageNext,
     Send,
     Attach,
     /// Attach from Files (Bulwark file-picker-dialog): a file of the file storage, its blob reused.
@@ -452,6 +454,7 @@ pub struct Composer {
     pub over_error: Option<String>,
     /// The send warnings dialog, while open.
     pub warn: Option<SendWarn>,
+    image_review: ImageReviewPage,
     pub(super) dialog: Option<super::composer_dialog::Dialog>,
     pub(super) link_dialog: Option<LinkDialog>,
     /// High contrast in the last frame (for what `draw_menus` draws).
@@ -592,6 +595,7 @@ impl Composer {
             sub_address_edit: false,
             over_error: None,
             warn: None,
+            image_review: ImageReviewPage::default(),
             dialog: None,
             link_dialog: None,
             high_contrast: false,
@@ -1181,27 +1185,46 @@ impl Composer {
         self.rich_body.as_ref().is_some_and(|body| body.unresolved_images().next().is_some())
     }
 
-    fn failed_clipboard_images(&self) -> (usize, Option<&str>) {
-        self.rich_body.as_ref().map_or((0, None), |body| {
-            let mut errors = body.unresolved_images().filter_map(|(_, error)| error);
-            let first = errors.next();
-            (first.map_or(0, |_| 1 + errors.count()), first)
-        })
+    fn failed_clipboard_images(&self) -> usize {
+        self.rich_body.as_ref().map_or(0, |body| body.failed_image_review().count())
     }
 
     pub(super) fn clipboard_image_warning(&self, at: Option<i64>) -> Option<SendWarn> {
-        let (count, error) = self.failed_clipboard_images();
-        let msg = format!("Retry or remove the failed images, or confirm sending without them. {}", error?);
+        let count = self.failed_clipboard_images();
+        if count == 0 { return None; }
         Some(SendWarn {
             kind: WarnKind::InlineImages, title: format!("{count} inline {} could not be uploaded.", if count == 1 { "image" } else { "images" }),
-            msg, ..SendWarn::missing("", at)
+            ..SendWarn::missing("", at)
         })
+    }
+
+    pub(super) fn show_inline_image_warning(&mut self, warn: SendWarn) {
+        self.image_review = ImageReviewPage::default();
+        self.warn = Some(warn);
     }
 
     pub(super) fn resolve_failed_clipboard_images(&mut self, remove: bool) {
         if let Some(body) = &mut self.rich_body { body.resolve_failed_images(remove); }
         self.body_dirty = true;
         self.sync_rich_preview();
+    }
+
+    pub(super) fn send_body_without_failed_images(&self) -> Option<crate::rte::model::Doc> {
+        self.rich_body.as_ref()?.send_body_without_failed_images()
+    }
+
+    pub(super) fn check_send(&mut self, prefs: &crate::settings::Settings, at: Option<i64>) -> compose::SendCheck {
+        let mut form = self.form();
+        let body = self.send_body_without_failed_images();
+        if let Some(doc) = &body {
+            let inline = doc.blocks.iter().any(|block| matches!(block.kind, crate::rte::model::Kind::Image(_)))
+                || compose::draft_has_retained_inline(doc);
+            form.plain = !inline && (compose::plain_text_only()
+                || (!self.has_quote() && !has_body_formatting(doc) && !self.template_html));
+        }
+        let check = compose::check_send_with_body(&mut form, prefs, at, body.as_ref());
+        self.show_form(&form);
+        check
     }
 
     pub(super) fn keep_local_images(&self, entry: &mut crate::recovery::Entry) {
@@ -2299,7 +2322,7 @@ impl Composer {
             return Some(s.row_at(x, y).map_or(Part::SuggPopup, Part::Sugg));
         }
         self.parts.iter().rev()
-            .filter(|(p, _)| !modal || matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend))
+            .filter(|(p, _)| !modal || warning_part(*p))
             .filter(|(p, _)| !matches!(p, Part::Sugg(_)))
             .find(|(_, r)| r.contains(x, y)).map(|(p, _)| *p)
     }
@@ -2310,7 +2333,7 @@ impl Composer {
     pub fn rect(&self, part: Part) -> Option<Rect> {
         if part == Part::Body { return Some(self.body_rect); }
         // the dialog's parts are pushed last (`draw_menus`): they come before the form's
-        if matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend) {
+        if warning_part(part) {
             return self.parts.iter().rev().find(|(p, _)| *p == part).map(|(_, r)| *r);
         }
         self.parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r)
@@ -2671,6 +2694,24 @@ pub enum WarnDo {
     Act(Part),
 }
 
+fn warning_part(part: Part) -> bool {
+    matches!(part, Part::WarnDont | Part::WarnBack | Part::WarnSend | Part::WarnImagePrevious | Part::WarnImageNext)
+}
+
+#[derive(Default)]
+struct ImageReviewPage { first: usize, visible: usize, count: usize }
+
+impl ImageReviewPage {
+    fn step(&mut self, forward: bool) -> bool {
+        let next = if forward {
+            (self.first + self.visible).min(self.count.saturating_sub(self.visible))
+        } else {
+            self.first.saturating_sub(self.visible)
+        };
+        std::mem::replace(&mut self.first, next) != next
+    }
+}
+
 impl Composer {
     /// Every event while the send warnings dialog is up: it is modal, wherever the keyboard was
     /// (the list, the rail, the title row) and wherever the pointer is. Every key is the
@@ -2683,7 +2724,7 @@ impl Composer {
         use mdshared_ui::keys::KeyName;
         let hit = match *event {
             Event::PointerMove { x, y } | Event::Press { x, y, .. } | Event::Release { x, y, .. } =>
-                self.part_at(x, y).filter(|p| matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend)),
+                self.part_at(x, y).filter(|&p| warning_part(p)),
             _ => None,
         };
         let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
@@ -2704,6 +2745,8 @@ impl Composer {
                 WarnDo::Take(false)
             }
             Event::Release { button: Button::Left, .. } => match (w.pressed.take(), hit) {
+                (Some(part @ (Part::WarnImagePrevious | Part::WarnImageNext)), Some(q)) if part == q =>
+                    WarnDo::Take(self.image_review.step(part == Part::WarnImageNext)),
                 (Some(p), Some(q)) if p == q => WarnDo::Act(p),
                 _ => WarnDo::Take(false),
             },
@@ -2717,6 +2760,8 @@ impl Composer {
                 if kp.mods.ctrl || kp.mods.alt { return WarnDo::Take(false); }
                 match name {
                     KeyName::Tab => { w.step(!kp.mods.shift); WarnDo::Take(true) }
+                    KeyName::Up | KeyName::Down | KeyName::PageUp | KeyName::PageDown if w.kind == WarnKind::InlineImages =>
+                        WarnDo::Take(self.image_review.step(matches!(name, KeyName::Down | KeyName::PageDown))),
                     // the arrows only come back to Back to editing: Send anyway takes a Tab or a click
                     KeyName::Left | KeyName::Up | KeyName::Right | KeyName::Down => { w.focus = Part::WarnBack; w.kbd = true; WarnDo::Take(true) }
                     KeyName::Escape if !kp.repeat => WarnDo::Act(Part::WarnBack),
@@ -2728,6 +2773,8 @@ impl Composer {
                     _ => WarnDo::Take(false),
                 }
             }
+            Event::Wheel { dy, .. } if w.kind == WarnKind::InlineImages && dy != 0.0 =>
+                WarnDo::Take(self.image_review.step(dy < 0.0)),
             // typed text, the wheel, the other buttons, a native child (the reader's page) asking
             // for the keyboard: nothing behind the dialog gets them
             Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } | Event::Text(_) | Event::Preedit(_) | Event::ChildFocus(_) => WarnDo::Take(false),
@@ -2796,19 +2843,85 @@ pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialo
     super::confirm::dialog_with(heading, "", "Back to editing", "Send anyway", super::confirm::Tone::Careful).width(WARN_W).content(content_h.max(1.0))
 }
 
+fn draw_inline_image_warning(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, w: &SendWarn, high_contrast: bool) {
+    let Some(body) = c.rich_body.as_ref() else { return };
+    const ROW: f32 = 66.0;
+    let count = body.failed_image_review().count();
+    // Allow for the dialog margins, heading, paging controls and fixed footer.
+    let rows = ((window.h - 240.0) / ROW).floor().max(1.0) as usize;
+    let visible = rows.min(count);
+    let paging = visible < count;
+    let first = c.image_review.first.min(count - visible);
+    c.image_review = ImageReviewPage { first, visible, count };
+    let dlg = warn_dialog(w.heading(), 36.0 + ROW * visible as f32 + if paging { 36.0 } else { 0.0 });
+    let button_index = |part| match part { Part::WarnBack => Some(0), Part::WarnSend => Some(1), _ => None };
+    let look = super::dialog::Look {
+        disabled: 0, hover: w.hover.and_then(button_index), pressed: w.pressed.and_then(button_index),
+        focus: if w.kbd || high_contrast { button_index(w.focus) } else { None },
+    };
+    let (frame, _) = dlg.frame(p, pal, window, 13.0, look, 1.0, super::kit::key("inline-image-warn"));
+    let area = frame.content;
+    let clip = p.clip(area);
+    p.text(Face::Ui, tk::TEXT, area.x, area.y + 12.0, &w.title, pal.danger, area.w);
+    let mut y = area.y + 32.0;
+    for (position, image, error) in body.failed_image_review().skip(first).take(visible) {
+        let tile = Rect::new(area.x, y + 4.0, 64.0, 52.0);
+        p.rbox(tile, tk::RADIUS_SM, pal.hover);
+        if let Some(raster) = crate::rte::image_pixels(image) {
+            let scale = (tile.w / raster.width() as f32).min(tile.h / raster.height() as f32);
+            let (width, height) = (raster.width() as f32 * scale, raster.height() as f32 * scale);
+            let preview = Rect::new(tile.cx() - width / 2.0, tile.cy() - height / 2.0, width, height);
+            p.image(raster.as_raw(), raster.width(), raster.height(), preview, tk::RADIUS_SM, 1.0);
+        } else {
+            p.icon(icons::IMAGE, 16.0, tile.cx(), tile.cy(), pal.muted);
+        }
+        let x = tile.right() + 12.0;
+        let width = area.right() - x;
+        let name = format!("Image {position} · {}", image.name);
+        p.text(Face::Semibold, tk::TEXT, x, y + 15.0, &name, pal.text, width);
+        let row_clip = p.clip(Rect::new(x, y + 28.0, width, ROW - 28.0));
+        p.paragraph_wrapped(Face::Ui, tk::TEXT_SMALL, x, y + 28.0, width, error, pal.muted, Wrap::Anywhere);
+        p.restore(row_clip);
+        y += ROW;
+    }
+    if paging {
+        let summary = format!("{}–{} of {count}", first + 1, first + visible);
+        p.text_center(Face::Ui, tk::TEXT_SMALL, Rect::new(area.x, y, area.w, 30.0), &summary, pal.muted);
+        for (part, label, enabled) in [
+            (Part::WarnImagePrevious, "Previous", first > 0),
+            (Part::WarnImageNext, "Next", first + visible < count),
+        ] {
+            let width = button::width(p, label, button::Kind::Subtle);
+            let x = if part == Part::WarnImagePrevious { area.x } else { area.right() - width };
+            let rect = Rect::new(x, y, width, 30.0);
+            button::draw(p, pal, rect, label, button::Kind::Subtle, button::Look {
+                hovered: w.hover == Some(part), pressed: w.pressed == Some(part), disabled: !enabled, ..Default::default()
+            });
+            if enabled { c.parts.push((part, rect)); }
+        }
+    }
+    p.restore(clip);
+    dlg.finish(p, pal, &frame);
+    c.parts.push((Part::WarnBack, frame.buttons[0]));
+    c.parts.push((Part::WarnSend, frame.buttons[1]));
+}
+
 /// Draws the send warnings dialog over the window and lays out its parts.
 fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
     use mdshared_ui::infobar::{self, InfoBar, Severity};
     // this frame's parts only (nothing else clears them while another view is up)
-    c.parts.retain(|(p, _)| !matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend));
+    c.parts.retain(|(p, _)| !warning_part(*p));
     let Some(w) = c.warn.clone() else { return };
+    if w.kind == WarnKind::InlineImages {
+        draw_inline_image_warning(p, pal, window, c, &w, high_contrast);
+        return;
+    }
     let inner_w = WARN_W - 2.0 * mdshared_ui::overlay::DIALOG_PAD;
     // the row's own icon, as the mockup has them (the attachment's clip)
     let bar = (w.kind != WarnKind::Confirm).then(|| {
         let b = InfoBar::new(Severity::Warning, w.title.clone(), w.msg.clone()).closable(false);
         match w.kind {
             WarnKind::Attachment | WarnKind::Missing => b.icon(icons::CLIP),
-            WarnKind::InlineImages => b.icon(icons::IMAGE),
             _ => b,
         }
     });
@@ -3373,8 +3486,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
     // ---- the body: on the page, no frame and no ring; it never reaches into the tray
     let image_count = c.visible_images().count();
     let image_h = if image_count > 0 { 74.0f32.min((tray_top - y - 38.0).max(0.0)) } else { 0.0 };
-    let (failed_images, image_error) = c.failed_clipboard_images();
-    let image_error = image_error.map(str::to_string);
+    let failed_images = c.failed_clipboard_images();
     let failed_h = if failed_images > 0 { tk::BTN_H_SMALL + 8.0 } else { 0.0 };
     let body_bottom = tray_top - image_h - failed_h;
     let body_h = (body_bottom - y).max(0.0);
@@ -3500,7 +3612,7 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         }
         hairline(p, pal, x, body_bottom, w);
     }
-    if let Some(error) = image_error {
+    if failed_images > 0 {
         let top = tray_top - failed_h;
         hairline(p, pal, x, top, w);
         let mut edge = right;
@@ -3512,8 +3624,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             c.parts.push((part, r));
             edge = r.x - 4.0;
         }
-        let label = if failed_images == 1 { format!("Inline image upload failed. {error}") }
-            else { format!("{failed_images} inline image uploads failed. {error}") };
+        let label = if failed_images == 1 { "Inline image upload failed".into() }
+            else { format!("{failed_images} inline image uploads failed") };
         p.text(Face::Ui, m.text_small, x + ROW_PAD, top + failed_h / 2.0, &label, pal.danger, (edge - x - ROW_PAD).max(0.0));
     }
     if !atts.is_empty() {
@@ -3652,13 +3764,17 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
         s.view = lr;
         let keyboard = (highlight >= 0 && (s.first..s.first + visible).contains(&(highlight as usize)))
             .then_some(Part::Sugg(highlight as u16));
-        let lit = keyboard.or(look.hover.filter(|p| matches!(p, Part::Sugg(_))));
         crate::ui::elevation::mid(p, lr, 8.0, pal.dark);
         p.frame(lr, m.radius, pal.popup, pal.popup_line);
         for (line, (i, x)) in s.list.iter().enumerate().skip(s.first).take(visible).enumerate() {
             let row = crate::chips::suggestion_row(x);
             let rr = Rect::new(lr.x + SUGG_PAD, lr.y + SUGG_PAD + line as f32 * SUGG_ROW_H, lr.w - 2.0 * SUGG_PAD, SUGG_ROW_H);
-            if lit == Some(Part::Sugg(i as u16)) { p.rbox(rr, m.radius, pal.hover); }
+            let part = Some(Part::Sugg(i as u16));
+            if keyboard == part {
+                p.frame(rr, m.radius, if look.hover == part { pal.hover } else { pal.popup }, pal.accent);
+            } else if look.hover == part {
+                p.rbox(rr, m.radius, pal.hover);
+            }
             let icon_x = rr.x + 16.0;
             p.icon(if row.group { icons::PEOPLE } else { icons::USER }, 14.0, icon_x, rr.cy(), pal.muted);
             if row.detail.is_empty() {
@@ -3768,11 +3884,12 @@ pub fn draw_menus(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer
 mod tests {
     use super::*;
 
-    fn draw_review_composer(c: &mut Composer, look: &Look) {
+    fn draw_review_composer(c: &mut Composer, look: &Look) -> mdshared_text::Bitmap {
         let mut bitmap = mdshared_text::Bitmap::new(520, 480);
         let mut gfx = mdshared_ui::gfx::Gfx::new();
         let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
         draw(&mut painter, &Colours::new(false), &Metrics::DEFAULT, Rect::new(104.0, 40.0, 416.0, 440.0), c, look);
+        bitmap
     }
 
     fn review_look(focus: Part) -> Look {
@@ -3786,6 +3903,102 @@ mod tests {
             list: (0..10).map(|i| Suggestion { name: format!("Address {i}"), email: format!("a{i}@example.com"), group: None }).collect(),
             first: 0, wheel_y: 0.0, visible: 0, view: Rect::default(),
         });
+    }
+
+    #[test]
+    fn pr69_r3_14_pointer_and_tab_visibly_identify_different_rows() {
+        compose::reset();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        review_suggestions(&mut c);
+        let mut look = review_look(Part::Field(Fld::Bcc));
+        let before = draw_review_composer(&mut c, &look);
+        let keyboard = c.rect(Part::Sugg(0)).unwrap();
+        let pointer = c.rect(Part::Sugg(1)).unwrap();
+        look.hover = c.part_at(pointer.cx(), pointer.cy());
+        let after = draw_review_composer(&mut c, &look);
+        let sample = |bitmap: &mdshared_text::Bitmap, r: Rect, y: f32| {
+            let i = (y as usize * 520 + (r.right() - 12.0) as usize) * 4;
+            <[u8; 4]>::try_from(&bitmap.pixels[i..i + 4]).unwrap()
+        };
+        assert_eq!(c.visible_suggestion_pick(), Some(0));
+        assert_ne!(sample(&before, pointer, pointer.cy()), sample(&after, pointer, pointer.cy()), "the row under the pointer must visibly change");
+        assert_ne!(sample(&after, keyboard, keyboard.y), sample(&after, keyboard, keyboard.cy()), "the keyboard pick has a distinct outline");
+    }
+
+    fn review_inline_image(c: &mut Composer, name: &str, pixels: [u8; 4], result: Result<String, String>) -> String {
+        let mut image = crate::rte::clipboard_image(arboard::ImageData { width: 1, height: 1, bytes: pixels.to_vec().into() }).unwrap();
+        image.name = name.into();
+        let cid = image.cid.clone().unwrap();
+        c.rich_body.as_mut().unwrap().apply_format(|editor| editor.insert_image(image));
+        c.clipboard_image_result(&cid, &result);
+        c.body_dirty = true;
+        cid
+    }
+
+    #[test]
+    fn pr69_r3_13_approving_omission_preserves_the_editable_draft() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        let failed = review_inline_image(&mut c, "Seating plan.png", [0, 0, 255, 255], Err("Upload failed".into()));
+        let kept = review_inline_image(&mut c, "Teal control.png", [0, 190, 190, 255], Ok("teal-blob".into()));
+        c.sync_body();
+        let mut prefs = crate::settings::Settings::load();
+        prefs.prefs.insert("emptySubjectWarningEnabled".into(), true.into());
+        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Stop(why) if why == "Add at least one recipient."));
+        c.recip[0] = "ada@example.test".into();
+        assert!(matches!(c.check_send(&prefs, None), compose::SendCheck::Stop(why) if why.starts_with("The subject is empty")));
+        compose::clear_acks();
+        c.fields[Fld::Subject as usize].0.field_mut().set_text("Floor plan");
+        let compose::SendCheck::Go(out, _) = c.check_send(&prefs, None) else { panic!("draft failed validation") };
+        assert!(c.clipboard_image_warning(None).is_some());
+        let html = out.html.unwrap();
+        assert!(!html.contains(&failed) && html.contains(&kept));
+        assert_eq!(out.inline[0].0, kept);
+        assert_eq!(out.inline.len(), 1);
+        assert!(!out.text.contains("Seating plan.png"));
+        assert!(c.rich_body.as_ref().unwrap().unresolved_images().any(|(img, err)| {
+            img.cid.as_deref() == Some(&failed) && img.bytes.is_some() && err.is_some()
+        }));
+        let draft = compose::outgoing(&c.saved_form());
+        let mut recovery = crate::recovery::Entry::from_outgoing("draft", "demo", "Draft", "", 0, &draft);
+        c.keep_local_images(&mut recovery);
+        assert!(recovery.html.as_deref().unwrap().contains(&failed));
+        assert!(recovery.local_image_failures().any(|(cid, _)| cid == failed));
+    }
+
+    #[test]
+    fn pr69_r3_15_omission_review_identifies_each_failed_image() {
+        let (_feature, _prefs) = rich_prefs();
+        let mut c = Composer::new("New message", "", &opening("", "", ""));
+        review_inline_image(&mut c, "Seating plan.png", [0, 0, 255, 255], Err("Upload refused".into()));
+        review_inline_image(&mut c, "Teal control.png", [0, 190, 190, 255], Ok("teal-blob".into()));
+        review_inline_image(&mut c, "Room dimensions.png", [255, 220, 0, 255], Err("Network disconnected".into()));
+        let review = |c: &Composer| c.rich_body.as_ref().unwrap().failed_image_review().map(|(position, img, err)| {
+            (position, img.name.clone(), err.to_string(), crate::rte::image_pixels(img).unwrap().get_pixel(0, 0).0)
+        }).collect::<Vec<_>>();
+        assert_eq!(review(&c), vec![
+            (1, "Seating plan.png".into(), "Upload refused".into(), [0, 0, 255, 255]),
+            (3, "Room dimensions.png".into(), "Network disconnected".into(), [255, 220, 0, 255]),
+        ]);
+        for n in 0..5 {
+            review_inline_image(&mut c, "Clipboard image.png", [n, 0, 0, 255], Err("Try again".into()));
+        }
+        c.show_inline_image_warning(c.clipboard_image_warning(None).unwrap());
+        let mut bitmap = mdshared_text::Bitmap::new(520, 480);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let window = Rect::new(0.0, 0.0, 520.0, 480.0);
+        let pal = &mdshared_ui::theme::LIGHT;
+        draw_warn(&mut painter, pal, window, &mut c, false);
+        let next = c.rect(Part::WarnImageNext).unwrap();
+        let send = c.rect(Part::WarnSend).unwrap();
+        assert!(next.bottom() <= send.y && send.bottom() <= window.bottom(), "next {next:?}, send {send:?}");
+        let wheel = mdshared_ui::host::Event::Wheel { dx: 0.0, dy: -48.0, precise: false };
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
+        assert_eq!(c.warn_event(&wheel), WarnDo::Take(true));
+        draw_warn(&mut painter, pal, window, &mut c, false);
+        assert_eq!(c.image_review.first + c.image_review.visible, 7);
+        assert!(c.rect(Part::WarnImagePrevious).is_some());
     }
 
     #[test]

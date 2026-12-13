@@ -1250,17 +1250,18 @@ pub(crate) fn assistant_origins(origins: Vec<crate::assistant::tools::mail::Mess
 }
 
 pub fn outgoing(f: &Fields) -> Outgoing {
+    rte::with(|editor| outgoing_for_body(f, &editor.doc))
+}
+
+fn outgoing_for_body(f: &Fields, doc: &Doc) -> Outgoing {
     ST.with(|s| {
         let s = s.borrow();
         let from = usize::try_from(f.from_index).ok().and_then(|i| s.identities.get(i)).cloned().unwrap_or_default();
         let from_email = from.rsplit_once('<').map(|(_, e)| e.trim_end_matches('>').to_string()).unwrap_or(from);
-        let (text, html, inline) = rte::with(|editor| {
-            let body = s.message_body(&editor.doc);
-            let text = rte::html::to_text(&body);
-            let html = (!f.plain).then(|| rte::html::export(&body));
-            let inline = if f.plain { Vec::new() } else { s.message_inline(&body) };
-            (text, html, inline)
-        });
+        let body = s.message_body(doc);
+        let text = rte::html::to_text(&body);
+        let html = (!f.plain).then(|| rte::html::export(&body));
+        let inline = if f.plain { Vec::new() } else { s.message_inline(&body) };
         let attachments = s.regular_attachments(&inline).map(|(_, part)| part.clone()).collect();
         let (missing_attachments, missing_files) = s.missing_attachments(f.missing_attachments.as_deref(), &f.missing_files, &inline);
         Outgoing {
@@ -1287,7 +1288,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             identity_id: usize::try_from(f.from_index).ok().and_then(|i| s.identity_ids.get(i)).cloned().filter(|x| !x.is_empty()),
             missing_attachments,
             missing_files,
-            draft_signature: rte::html::signature_lines(&rte::doc()),
+            draft_signature: rte::html::signature_lines(doc),
             hold_seconds: 0,
             send_at: None,
             read_receipt: f.read_receipt,
@@ -1701,14 +1702,21 @@ pub enum SendCheck {
 /// send now; `status`: the status line shown now (a second press after "Press Send again to send."
 /// confirms). What is typed in the recipient fields is committed to chips first (`f` changes:
 /// show its fields again).
+#[cfg(test)]
 pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, _status: &str) -> SendCheck {
+    check_send_with_body(f, prefs, at, None)
+}
+
+/// `body` is a send-only projection when failed inline images need omission approval.
+pub(crate) fn check_send_with_body(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<i64>, body: Option<&Doc>) -> SendCheck {
     let intent = at.map_or(Intent::Send, Intent::Schedule);
     if crate::autosave::in_flight() {
         // the draft is being saved: send once it is, so the send replaces that draft
         crate::autosave::queue(match at { Some(t) => crate::autosave::Queued::Schedule(t), None => crate::autosave::Queued::Send });
         return SendCheck::Queued;
     }
-    if !f.plain && rte::inline_images().iter().any(|i| i.1.is_none()) {
+    let inline = || body.map_or_else(rte::inline_images, rte::inline_images_of);
+    if !f.plain && inline().iter().any(|i| i.1.is_none()) {
         return SendCheck::Stop("Wait for the images to finish uploading.".into());
     }
     f.commit_typed();
@@ -1718,7 +1726,10 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
         // Bulwark validation.invalid_recipients: never send a malformed mailbox
         return SendCheck::Stop(format!("Not a valid address: {}", bad.join(", ")));
     }
-    let mut o = outgoing(f);
+    let mut o = match body {
+        Some(doc) => outgoing_for_body(f, doc),
+        None => outgoing(f),
+    };
     if crate::jmap::parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).is_empty() {
         return SendCheck::Stop("Add at least one recipient.".into());
     }
