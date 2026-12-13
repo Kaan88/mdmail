@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proposal: a task workspace that fits the window</title>
+<!--
+  mdmail fixloop proposal (2026-12-13): the Tasks view at 620, 800 and 1280 px.
+
+  Today: in the smallest window a task opens on its own with Back (the last fix). At 800 px the
+  list and the detail share the window, the open task is not marked in the list, and a long title
+  is cut to a few words by its due date.
+
+  Proposal: the same three sizes, one set of rules. Two panes when the list can keep 324 px beside
+  the 340 px detail, otherwise one view with Back (as today). In a list narrower than about
+  440 px the due date and the priority flag move to a second line under the title. The open task
+  keeps a mark (fill, accent bar, bold title) while it is open, also after Back. The list keeps
+  its scroll position and the mark when returning from the detail and when the width changes.
+
+  The tasks are the review's demo list. All people and data are made up.
+
+  A state can be pinned with the address: ?w=620|800|1280 &sel=<task id>|none &view=list &sc=<px>
+  &side=1, and #dark or #light for the theme, as the other mockups have it.
+-->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<style>
+/* ---- the proposal page around the window: the mock's own frame, not part of the design ---- */
+.fx { max-width: 1400px; margin: 0 auto; padding: 66px 28px 72px; }
+.fx-title { margin: 0 0 8px; font-size: 24px; font-weight: var(--weight-semibold); line-height: 1.2; }
+.fx-lede { margin: 0; max-width: 960px; font-size: 14px; line-height: 1.55; }
+.fx-shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(212px, 1fr)); gap: 14px; margin: 20px 0 0; }
+.fx-shots figure { margin: 0; }
+.fx-shots a { display: block; }
+.fx-shots img { display: block; width: 100%; height: auto; background: var(--popup); border: 1px solid var(--popup-line); border-radius: var(--radius-card); box-shadow: var(--shadow-popup); }
+.fx-shots.even img { height: 250px; object-fit: contain; object-position: left top; }
+.fx-shots figcaption { margin-top: 8px; font-size: var(--sizes-text-small); line-height: 1.45; color: var(--muted); }
+.fx-shots figcaption b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-hint { margin: 10px 0 0; font-size: var(--sizes-text-small); color: var(--faint); }
+.fx-sec { margin-top: 22px; padding: 22px 26px 24px; background: var(--page); border: 1px solid var(--line); border-radius: var(--radius-card); }
+.fx-sec > h2 { margin: 0 0 6px; font-size: var(--text-title); font-weight: var(--weight-semibold); }
+.fx-sec > .fx-sub { margin: 0 0 16px; font-size: 13px; line-height: 1.5; color: var(--muted); }
+.fx-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; margin-bottom: 4px; }
+.fx-ctl .grp { display: flex; align-items: center; gap: 6px; }
+.fx-ctl .grp > .lab { margin-right: 4px; font-size: var(--sizes-text-small); font-weight: var(--weight-semibold); color: var(--muted); }
+.fx-ctl button { height: 28px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--button-fill); color: var(--text); font: inherit; cursor: pointer; }
+.fx-ctl button:hover { background: var(--hover); }
+.fx-ctl button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: var(--weight-semibold); }
+.fx-ctl button.quiet { border-style: dashed; color: var(--muted); }
+.fx-ctl button.quiet:hover { color: var(--text); }
+.fx-ctl button:focus-visible, .fx .link:focus-visible { outline: var(--focus-ring) solid var(--accent); outline-offset: var(--focus-gap); }
+.fx-stage { display: flex; justify-content: center; padding: 18px 0 0; }
+.fx-read { margin: 12px 0 0; font-size: var(--sizes-text-small); line-height: 1.5; color: var(--muted); text-align: center; }
+.fx-read b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-steps { margin: 0; padding: 0; list-style: none; counter-reset: s; display: flex; flex-direction: column; gap: 10px; }
+.fx-steps li { counter-increment: s; display: flex; align-items: flex-start; gap: 12px; font-size: 14px; line-height: 1.5; }
+.fx-steps li::before { content: counter(s); flex: none; width: 22px; height: 22px; border-radius: 11px; background: var(--on); color: var(--accent); font-size: 12px; font-weight: var(--weight-semibold); display: grid; place-items: center; }
+.fx-steps li b { font-weight: var(--weight-semibold); }
+.fx-rules { margin: 16px 0 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px; }
+.fx-rules li { padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); font-size: 12.5px; line-height: 1.4; color: var(--muted); background: var(--card-fill); }
+.fx-rules li b { display: block; color: var(--text); font-weight: var(--weight-semibold); }
+.fx-rules li b .n { color: var(--accent); }
+.fx-rules li.key { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 7%, var(--card-fill)); }
+.fx-dl { display: flex; flex-direction: column; gap: 16px; }
+.fx-d { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.fx-d:first-child { padding-top: 0; border-top: 0; }
+.fx-d > .q { font-size: 14px; font-weight: var(--weight-semibold); line-height: 1.4; }
+.fx-d > .q small { display: block; margin-top: 4px; font-size: 12px; font-weight: var(--weight-regular); color: var(--muted); line-height: 1.45; }
+.fx-d .opts { display: flex; flex-direction: column; gap: 8px; }
+.fx-opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--card-fill); font-size: 13px; line-height: 1.45; }
+.fx-opt.rec { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 6%, var(--card-fill)); }
+.fx-opt.alt { border-style: dashed; background: transparent; color: var(--muted); }
+.fx-opt .tag { flex: none; margin-top: 1px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); border-radius: 4px; font-size: 10.5px; font-weight: var(--weight-semibold); line-height: 17px; color: var(--accent); }
+.fx-opt .tag.alt { color: var(--muted); border-color: var(--line); }
+.fx-opt .try { margin-left: auto; flex: none; font-size: var(--sizes-text-small); font-weight: var(--weight-semibold); }
+.fx-same { margin: 0; padding: 0; list-style: none; columns: 2; column-gap: 36px; }
+.fx-same li { break-inside: avoid; display: flex; align-items: flex-start; gap: 10px; padding: 5px 0; font-size: 13.5px; line-height: 1.45; color: var(--muted); }
+.fx-same li .ic { margin-top: 3px; color: var(--success-ink); }
+.fx-same li b { color: var(--text); font-weight: var(--weight-semibold); }
+@media (max-width: 1100px) { .fx-d { grid-template-columns: 1fr; gap: 8px; } .fx-same { columns: 1; } }
+[hidden] { display: none !important; }
+
+/* ---- the window: the sidebar folded away in a narrow window, as today ---- */
+.tw-win[data-folded] .appmark { width: 136px; }
+.tw-win[data-folded] .titlebar .search { width: 270px; }
+.tw-unfold { margin-top: 6px; }
+.tw-unfold .ic { transform: scaleX(-1); }
+.tw-unfold.open .ic { transform: none; }
+.tw-win .calhead .when { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tw-win .calhead .small { white-space: nowrap; flex: none; }
+.tw-menu { right: 12px; top: 50px; left: auto; min-width: 176px; }
+.tw-menu .mi { cursor: default; }
+
+/* ---- the list ---- */
+.tw-body { flex: 1; min-height: 0; display: flex; }
+.tw-listpane { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+.tw-add { flex: none; padding: 0 16px 8px; }
+.tw-add .field { height: 36px; }
+.tw-add .ph { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tw-scrollwrap { position: relative; flex: 1; min-height: 0; display: flex; }
+.tw-scroll { flex: 1; min-width: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: none; padding-bottom: 8px; outline: none; }
+.tw-scroll::-webkit-scrollbar { display: none; }
+.tw-dhead { height: 32px; display: flex; align-items: center; padding: 0 20px; font-size: var(--sizes-text-small); font-weight: var(--weight-semibold); color: var(--muted); }
+.tw-dhead.danger { color: var(--danger); }
+
+/* a row: circle, title, and at the right the due date with the flag. With a note, the note is
+   the second line. In a narrow list (.tw-stack) the due date and the flag take that second line. */
+.tw-row { position: relative; height: 44px; margin: 0 8px 2px; padding: 0 12px; border-radius: var(--sizes-radius); display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto; grid-template-rows: 1fr 1fr; grid-template-areas: "tick title side" "tick notes side";
+  column-gap: 12px; align-items: center; cursor: default; }
+.tw-row.tw-one { grid-template-rows: 1fr; grid-template-areas: "tick title side"; }
+.tw-tick { grid-area: tick; border-radius: 50%; }
+.tw-title { grid-area: title; min-width: 0; align-self: end; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tw-notes { grid-area: notes; min-width: 0; align-self: start; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: var(--text-caption); }
+.tw-side { grid-area: side; display: flex; align-items: center; gap: 8px; justify-self: end; min-width: 0; }
+.tw-row.tw-one .tw-title { align-self: center; }
+.tw-stack .tw-row { grid-template-columns: 16px auto minmax(0, 1fr); grid-template-areas: "tick title title" "tick side notes"; }
+.tw-stack .tw-row.tw-one { grid-template-areas: "tick title title" "tick side side"; }
+.tw-stack .tw-side { justify-self: start; }
+.tw-stack .tw-notes { line-height: 22px; }
+
+/* the open task keeps its mark: the fill of a selected row, the accent bar, a bold title */
+.tw-row:hover { background: var(--hover); }
+.tw-row.tw-sel { background: var(--on); }
+.tw-row.tw-sel:hover { background: var(--on-hover); }
+.tw-row.tw-sel::before { content: ""; position: absolute; left: 0; top: var(--pane-mark-inset); bottom: var(--pane-mark-inset); width: var(--pane-mark-w); border-radius: 1.5px; background: var(--accent); }
+.tw-row.tw-sel .tw-title { font-weight: var(--weight-semibold); }
+.tw-row.tw-flash { animation: tw-flash 1.6s ease-out; }
+@keyframes tw-flash { 0%, 40% { background: color-mix(in srgb, var(--accent) 26%, var(--page)); } 100% { background: var(--on); } }
+.tw-row.tw-done .tw-title { text-decoration: line-through; color: var(--faint); }
+
+.tw-chip { height: 22px; padding: 0 12px; border-radius: 11px; display: inline-flex; align-items: center; flex: none; white-space: nowrap; font-size: var(--sizes-text-small);
+  background: color-mix(in srgb, var(--tone) 12%, var(--page)); border: 1px solid color-mix(in srgb, var(--tone) 35%, var(--page)); color: var(--tone); }
+.tw-chip.danger { --tone: var(--danger); }
+.tw-chip.neutral { --tone: var(--muted); }
+.tw-side .ic { flex: none; }
+
+/* ---- the detail: the same form alone (compact, with Back) or beside the list ---- */
+.tw-detail { width: 340px; flex: none; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--page); }
+.tw-detail.compact { width: auto; flex: 1; border-left: 0; }
+.tw-phead { height: 52px; flex: none; display: flex; align-items: center; gap: 14px; padding: 0 8px 0 12px; }
+.tw-phead .t { margin-left: 8px; font-weight: var(--weight-semibold); }
+.tw-phead .btn + .t { margin-left: 0; }
+.tw-dbody { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 16px; display: flex; flex-direction: column; gap: 12px; scrollbar-width: none; }
+.tw-dbody::-webkit-scrollbar { display: none; }
+.tw-tfield { height: 40px; }
+.tw-tfield input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; padding: 0; font: inherit; font-weight: var(--weight-semibold); color: var(--text); }
+.tw-tfield:focus-within { box-shadow: inset 0 -2px 0 var(--accent); border-bottom-color: var(--accent); }
+.tw-tfield .end .btn > .ic { color: var(--muted); }
+.tw-choice { min-height: 28px; }
+.tw-kv { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; align-items: center; font-size: var(--sizes-text); }
+.tw-kv > .k { color: var(--muted); font-size: var(--sizes-text-small); }
+.tw-kv .dropdown { width: 100%; min-width: 0; }
+.tw-kv .seg { width: 100%; max-width: 220px; }
+.tw-kv .seg > span { flex: 1; justify-content: center; padding: 0 4px; }
+.tw-due { align-items: flex-start; gap: 4px; }
+.tw-due .field { width: auto; min-width: 150px; }
+.tw-steps-head { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; }
+.tw-step { min-height: 30px; margin: 0 -4px; padding: 0 4px; border-radius: var(--sizes-radius); }
+.tw-step:hover { background: var(--hover); }
+.tw-step .off { text-decoration: line-through; color: var(--faint); }
+.tw-notes textarea { display: block; width: 100%; min-height: 62px; border: 0; outline: 0; background: transparent; resize: none; padding: 0; font: inherit; color: var(--text); }
+.tw-detail .btn.danger-hover:hover { color: var(--error-ink); background: var(--error-fill); }
+</style>
+</head>
+<body>
+<div class="mk"><a href="rd-index.html">&larr; Redesign</a><span class="mk-t">Proposal: a task workspace that fits the window</span><span class="mk-n">The same task at 620, 800 and 1280 px: one view with Back at the smallest size, then list and detail with the open task marked and the title kept readable.</span><button id="mk-theme" aria-pressed="false">Dark</button></div>
+
+<main class="fx">
+
+<section class="fx-problem">
+  <h1 class="fx-title">A task workspace that fits the window</h1>
+  <p class="fx-lede">In the smallest window a task now opens on its own, with Back. Between that and the full window there is a gap. At 800 px the list and the detail share the space: <b>nothing marks the task you have open</b>, and a long title is cut to a few words by its due date. The same task should read well, and stay findable, at every size.</p>
+  <div class="fx-shots even">
+    <figure><a href="assets/fixloop/tasks-compact.png" target="_blank" rel="noopener"><img src="assets/fixloop/tasks-compact.png" alt="Before the fix at 620 px: the list beside the detail leaves four rows with no readable title"></a><figcaption><b>Before, 620 px.</b> The list kept about 175 px beside the detail: four rows with no readable title.</figcaption></figure>
+    <figure><a href="assets/fixloop/compact-detail.png" target="_blank" rel="noopener"><img src="assets/fixloop/compact-detail.png" alt="Today at 620 px: a task opens on its own with Back"></a><figcaption><b>Today, 620 px.</b> A task opens on its own, with Back.</figcaption></figure>
+    <figure><a href="assets/fixloop/compact-back.png" target="_blank" rel="noopener"><img src="assets/fixloop/compact-back.png" alt="Today at 620 px: Back returns to the list; nothing says which task was open"></a><figcaption><b>Today, 620 px.</b> Back returns to the list. Nothing says which task was open.</figcaption></figure>
+    <figure><a href="assets/fixloop/tasks-narrow.png" target="_blank" rel="noopener"><img src="assets/fixloop/tasks-narrow.png" alt="Today at 800 px: list and detail share the window, the open task is not marked and long titles are cut"></a><figcaption><b>Today, 800 px.</b> List and detail share the window. The open task is not marked, and long titles are cut.</figcaption></figure>
+    <figure><a href="assets/fixloop/compact-back-bottom.png" target="_blank" rel="noopener"><img src="assets/fixloop/compact-back-bottom.png" alt="Today at 620 px: after scrolling down and coming back from a task, the list shows the same rows but nothing says which task was open"></a><figcaption><b>Today, 620 px, scrolled.</b> After Back the list position is already kept. Missing: the mark of the task you had open.</figcaption></figure>
+  </div>
+  <p class="fx-hint">Click a picture to open it at full size.</p>
+</section>
+
+<section class="fx-sec" id="proposal">
+  <h2>The proposal</h2>
+  <p class="fx-sub">The same list, the same open task, at three widths. Everything works: scroll the list, open a task, press Back, type in the title, change the priority. What you do at one width is kept at the next.</p>
+
+  <div class="fx-ctl" id="fx-ctl">
+    <span class="grp"><span class="lab">Window</span><button data-w="620" aria-pressed="false">620 px</button><button data-w="800" aria-pressed="true">800 px</button><button data-w="1280" aria-pressed="false">1280 px</button></span>
+    <button class="quiet" data-do="down">Scroll the list down</button>
+    <button class="quiet" data-do="reset">Start over</button>
+  </div>
+
+  <div class="stage fx-stage"><div class="win tw-win" id="win" data-folded>
+  <header class="titlebar"><span class="appmark"><i class="ic ic-mail"></i>mdmail</span><span class="field search " id="tw-search"><i class="ic ic-search"></i><span class="ph">Search tasks</span><span class="end"><span class="kbd">/</span></span></span><span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span></header>
+  <div class="winbody">
+  <nav class="rail"><span class="rail-btn" title="Mail"><i class="ic ic-mail s20"></i><span class="badge">23</span></span><span class="rail-btn on" title="Calendar"><i class="ic ic-calendar s20"></i></span><span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span><span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span><span class="spacer"></span><span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i><span class="dot"></span></span><span class="rail-btn" title="Settings"><i class="ic ic-gear s20"></i></span><span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28 ">RA</span></span><span class="rail-btn tw-unfold" id="tw-unfold" title="Show the sidebar"><i class="ic ic-chev-double s20"></i></span></nav>
+  <aside class="sidebar" id="tw-side" hidden>
+    <div style="padding:4px 0 6px 2px"><span class="btn accent"><i class="ic ic-plus"></i><span>New task</span></span></div>
+    <div class="hstack" style="padding:4px 4px 0 12px"><b class="grow">December 2026</b><span class="btn subtle sm icon"><i class="ic ic-chev-left s12"></i></span><span class="btn subtle sm icon"><i class="ic ic-right s12"></i></span></div>
+    <div class="minical"><span class="dn">M</span><span class="dn">T</span><span class="dn">W</span><span class="dn">T</span><span class="dn">F</span><span class="dn">S</span><span class="dn">S</span><span class="out">30</span><span class="">1</span><span class="">2</span><span class="">3</span><span class="">4</span><span class="">5</span><span class="">6</span><span class="sel">7</span><span class="sel">8</span><span class="sel">9</span><span class="sel">10</span><span class="sel">11</span><span class="sel">12</span><span class="today">13</span><span class="">14</span><span class="">15</span><span class="">16</span><span class="">17</span><span class="">18</span><span class="">19</span><span class="">20</span><span class="">21</span><span class="">22</span><span class="">23</span><span class="">24</span><span class="">25</span><span class="">26</span><span class="">27</span><span class="">28</span><span class="">29</span><span class="">30</span><span class="">31</span><span class="out">1</span><span class="out">2</span><span class="out">3</span></div>
+    <div class="scroll">
+      <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Task lists</span></div>
+      <div class="row on"><i class="ic ic-task"></i><span class="grow">My tasks</span><span class="count">7</span></div>
+      <div class="row"><i class="ic ic-task"></i><span class="grow">Work</span><span class="count">4</span></div>
+      <div class="row"><i class="ic ic-task"></i><span class="grow">Shopping</span><span class="count">3</span></div>
+      <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>My calendars</span><span class="act"><span class="btn subtle xs icon"><i class="ic ic-plus s12"></i></span></span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-1);border-color:var(--cal-1)"></span><span class="grow">Personal</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-2);border-color:var(--cal-2)"></span><span class="grow">Work</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-3);border-color:var(--cal-3)"></span><span class="grow">Family</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-4);border-color:var(--cal-4)"></span><span class="grow">Birthdays</span></div>
+      <div class="row"><span class="tick" style="border-color:var(--cal-5)"></span><span class="grow">Holidays</span></div>
+      <div class="row"><span class="tick on" style="background:var(--cal-1);border-color:var(--cal-1)"></span><span class="grow">My tasks</span></div>
+      <div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Subscribed</span></div>
+      <div class="row"><span class="tick on" style="background:var(--tile-8);border-color:var(--tile-8)"></span><span class="grow">Team events (webcal)</span></div>
+      <div class="row"><span class="tick" style="border-color:var(--tile-7)"></span><span class="grow ell" title="Example Rail timetable (webcal)">Example Rail timetable (webcal)</span></div>
+    </div>
+  </aside>
+  <main class="content">
+    <div class="pane fill">
+      <div class="calhead" id="tw-head"><span class="when" style="margin-left:0">My tasks</span><span class="muted small" id="tw-open">7 open</span><span class="grow"></span><span class="seg " id="tw-seg"><span class="">Day</span><span class="">Week</span><span class="">Month</span><span class="">Agenda</span><span class="on">Tasks</span></span><span class="btn subtle icon" id="tw-more" title="More" aria-label="More" aria-haspopup="true"><i class="ic ic-more"></i></span>
+        <div class="menu tw-menu" id="tw-menu" hidden>
+          <div class="mi" data-view="1"><span class="lead"></span>Day view</div><div class="mi" data-view="2"><span class="lead"></span>Week view</div><div class="mi" data-view="3"><span class="lead"></span>Month view</div><div class="mi" data-view="4"><span class="lead"></span>Agenda</div><div class="mi" data-view="5"><span class="lead"><i class="ic ic-check"></i></span>Tasks</div>
+        </div>
+      </div>
+      <div class="tw-body" id="tw-body">
+        <div class="tw-listpane" id="tw-listpane">
+          <div class="tw-add"><span class="field "><i class="ic ic-plus"></i><span class="ph">Add a task, e.g. &ldquo;Call the venue tomorrow 10:00&rdquo;</span></span></div>
+          <div class="tw-scrollwrap"><div class="tw-scroll" id="tw-scroll" tabindex="0" aria-label="Tasks"><div id="tw-list"></div></div><div class="sbar" id="tw-sbar"><i></i></div></div>
+        </div>
+        <aside class="tw-detail" id="tw-detail" aria-label="Task"></aside>
+      </div>
+    </div>
+    <div class="toasts" id="tw-toasts"></div>
+  </main>
+  </div>
+  </div></div>
+
+  <p class="fx-read" id="tw-read" aria-live="polite"></p>
+
+  <ol class="fx-rules">
+    <li><b>Two panes, or one</b>As today. Two panes as soon as the list can keep 324 px beside the 340 px detail; below that, the task on its own with Back.</li>
+    <li class="key"><b><span class="n">New &middot;</span> One line, or two</b>In a list narrower than about 440 px, the due date and the flag move to a second line under the title. The title keeps at least 220 px to itself.</li>
+    <li class="key"><b><span class="n">New &middot;</span> The open task is marked</b>Fill, a thin accent bar and a bold title, for as long as the task is open: also while you type in the detail, and after Back.</li>
+    <li class="key"><b><span class="n">New &middot;</span> Nothing is lost on the way back</b>The list keeps its scroll position and its mark when you press Back or change the width.</li>
+  </ol>
+</section>
+
+<section class="fx-sec">
+  <h2>What to try</h2>
+  <ol class="fx-steps">
+    <li><span><b>Press &ldquo;Scroll the list down&rdquo;, then switch to 620 px.</b> The open task takes the whole window, as today. Press <b>Back</b>: the same rows are on screen, and the row you had open is marked and blinks once.</span></li>
+    <li><span><b>At 800 px, read the list.</b> Due date and flag sit under each title, so &ldquo;Send the signed contract back&rdquo; reads in full. The open task keeps its mark on the left.</span></li>
+    <li><span><b>Click into the title and type.</b> The row follows as you type, and its mark stays.</span></li>
+    <li><span><b>Press &times; to close the detail, click another row, then switch to 1280 px.</b> The mark follows the task you opened. Rows are back on one line beside the full sidebar.</span></li>
+    <li><span><b>Go 620 &rarr; 800 &rarr; 1280 with a task open.</b> The same task stays open and the list keeps its place at every size.</span></li>
+    <li><span><b>At 800 px, press &raquo; at the bottom of the rail.</b> With the sidebar open, two panes no longer fit, so the open task takes the single view with Back. The rule follows the space, not the window's width.</span></li>
+  </ol>
+</section>
+
+<section class="fx-sec">
+  <h2>Decisions for you</h2>
+  <p class="fx-sub">Each choice lists the option we recommend first. Where the window above shows the other option, there is a link to try it.</p>
+  <div class="fx-dl">
+    <div class="fx-d"><div class="q">A task is open when the window becomes too narrow for two panes<small>This also happens at 800 px when the sidebar is opened.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>The task stays open as the single view. Back returns to the list, with the row marked. Nothing you were typing is hidden.</span><a class="link try" href="#proposal" data-try-w="620">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>Go straight back to the list, with the row marked. One less step to see other tasks, but the detail disappears under the pointer.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">When the due date moves to a second line</div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>Every row in a list narrower than about 440 px: one shape for the whole list, so the eye knows where the due date is.</span><a class="link try" href="#proposal" data-try-w="800">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>Only the rows where the due date crowds the title. More rows stay on one line, but the list mixes row heights.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">The mark of the open task</div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>The fill of a selected row, the thin accent bar and a bold title: the same mark as a selected message in Mail.</span><a class="link try" href="#proposal" data-try-w="800">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>Fill only, as the sidebar shows for a hovered row. Quieter, and easier to lose beside the detail.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">After Back in the small window</div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>The row you had open stays marked and blinks once, so you can see where you were and open it again with one click.</span><a class="link try" href="#proposal" data-try-w="620" data-try-back="1">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>No mark, as today. The list looks untouched; the task you had open is only found again by remembering it.</span></div>
+      </div></div>
+    <div class="fx-d"><div class="q">Priority in the list<small>The list shows no priority today; the detail does.</small></div>
+      <div class="opts">
+        <div class="fx-opt rec"><span class="tag">Recommended</span><span>A small flag on High-priority rows, next to the due date. It moves to the second line with the due date.</span><a class="link try" href="#proposal" data-try-w="800">Try it</a></div>
+        <div class="fx-opt alt"><span class="tag alt">Also possible</span><span>No priority in the list. The second line holds the due date only.</span></div>
+      </div></div>
+  </div>
+</section>
+
+<section class="fx-sec">
+  <h2>What stays the same</h2>
+  <ul class="fx-same">
+    <li><i class="ic ic-check s14"></i><span><b>The single view with Back</b> in the smallest window, as it works after the last fix, including the list position it already restores after Back.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>The detail's form:</b> title, Completed, Due, Priority, List, Repeat, Reminder, Status, Subtask of, Steps and notes. And its 340 px width.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>When two panes fit:</b> the list needs 324 px beside the detail, as today.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>The groups Overdue, Later and Done,</b> the order of the tasks in them, and the quick-add field.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>Rows are 44 px high</b> with a due date on the right in a wide list, as today. The second line only appears in a narrow list.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>Ticking a task, Undo and search</b> work as they do today.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>A title edit is kept</b> when you press Back and open the task again.</span></li>
+    <li><i class="ic ic-check s14"></i><span><b>The view switcher and the rail,</b> including the &raquo; that opens the sidebar in a narrow window. When the head gets too narrow, the views move under &ctdot;, as today.</span></li>
+  </ul>
+</section>
+
+</main>
+
+<script>
+(function () {
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+
+  /* the Light / Dark switch, as every mockup has it */
+  var h = document.documentElement, q = location.hash;
+  function rd(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function wr(k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+  var t = /dark/.test(q) ? 'dark' : (/light/.test(q) ? 'light' : (rd('bb-theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')));
+  h.dataset.theme = t;
+  var tb = document.getElementById('mk-theme'); tb.setAttribute('aria-pressed', t === 'dark');
+  tb.onclick = function () { t = h.dataset.theme === 'dark' ? 'light' : 'dark'; h.dataset.theme = t; wr('bb-theme', t); tb.setAttribute('aria-pressed', t === 'dark'); };
+
+  /* the demo list: the review's tasks. prio: high rows carry a flag. */
+  var BASE = [
+    { id: 't1', title: 'Send the signed contract back', day: '7 Dec', date: '7 Dec 2026', overdue: true, prio: 'high', notes: '', steps: [] },
+    { id: 't2', title: 'Book the lake house', day: '9 Dec', date: '9 Dec 2026', overdue: true, prio: 'high', notes: 'Deposit is 30%, the rest on arrival.', done: false,
+      steps: [{ t: 'Ask Delia for the final head count', d: true }, { t: 'Check the cancellation terms', d: true }, { t: 'Pay the deposit' }, { t: 'Send the address to everyone' }] },
+    { id: 't3', title: 'Pay the November invoice', day: '9 Dec', date: '9 Dec 2026', overdue: true, prio: 'normal', notes: '', steps: [] },
+    { id: 't4', title: 'Reply to Hana about clause 4.2', day: '9 Dec', date: '9 Dec 2026', overdue: true, prio: 'normal', notes: '', steps: [] },
+    { id: 't5', title: 'Finish the workshop slides', day: '11 Dec', date: '11 Dec 2026', overdue: true, prio: 'normal', notes: '', steps: [] },
+    { id: 't6', title: 'Buy a gift for Basil', day: '12 Dec', date: '12 Dec 2026', overdue: true, prio: 'normal', notes: '', steps: [] },
+    { id: 't7', title: 'Renew the domain', day: '29 Dec', date: '29 Dec 2026', overdue: false, prio: 'normal', notes: '', steps: [] },
+    { id: 't8', title: 'Back up the old server', day: '9 Dec', date: '9 Dec 2026', overdue: false, prio: 'normal', done: true, notes: '', steps: [] },
+    { id: 't9', title: 'Draft the Q3 agenda', day: '9 Dec', date: '9 Dec 2026', overdue: false, prio: 'normal', done: true, notes: '', steps: [] }
+  ];
+  var TASKS;
+  function byId(id) { for (var i = 0; i < TASKS.length; i++) { if (TASKS[i].id === id) return TASKS[i]; } return null; }
+  function group(t) { return t.done ? 'done' : (t.overdue ? 'overdue' : 'later'); }
+  /* Below this list width the due date and the flag take the second line, so the title keeps 220 px */
+  var STACK_W = 440;
+  function dueOf(t) { return (t.done || !t.overdue) ? { l: t.day, tone: 'neutral' } : { l: 'Overdue \u00b7 ' + t.day, tone: 'danger' }; }
+
+  /* what the window shows: its width, the open task, which of the two is shown when only one fits,
+     the list's scroll position, and whether the sidebar is open */
+  var S;
+  function start() {
+    TASKS = JSON.parse(JSON.stringify(BASE));
+    S = { w: 800, sel: 't1', view: 'list', scroll: 0, side: false, two: null, flash: false, menu: false, noSeg: false };
+    var P = new URLSearchParams(location.search);
+    if (['620', '800', '1280'].indexOf(P.get('w')) >= 0) S.w = +P.get('w');
+    if (S.w >= 1280 || P.get('side') === '1') S.side = true;   /* the full window shows the sidebar, as today */
+    if (P.get('sel') === 'none') S.sel = null; else if (P.get('sel') && byId(P.get('sel'))) S.sel = P.get('sel');
+    if (P.get('view') === 'list') S.view = 'list';
+    if (P.get('sc')) S.scroll = +P.get('sc');
+  }
+  start();
+
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+  function winH() { return S.w === 620 ? 560 : (S.w === 800 ? 600 : 800); }
+
+  /* the sizes: the window, the sidebar, and whether the list and the detail fit side by side */
+  function layout() {
+    var win = $('#win');
+    win.style.width = S.w + 'px';
+    win.style.height = winH() + 'px';
+    if (S.side) win.removeAttribute('data-folded'); else win.setAttribute('data-folded', '');
+    $('#tw-side').hidden = !S.side;
+    var un = $('#tw-unfold');
+    un.hidden = S.w >= 1280;
+    un.title = S.side ? 'Hide the sidebar' : 'Show the sidebar';
+    un.classList.toggle('open', S.side);
+    $('#tw-search').style.width = (S.w >= 1280 ? 520 : 270) + 'px';
+
+    var two = $('#tw-body').clientWidth >= 664;                 /* 324 px list + 340 px detail */
+    if (S.two != null && two !== S.two && !two && S.sel) S.view = 'detail';   /* an open task stays open when the room for two panes is gone */
+    S.two = two;
+    var task = S.sel ? byId(S.sel) : null;
+    var detail = !!task && (two || S.view === 'detail');
+    var list = !task || two || S.view === 'list';
+    $('#tw-listpane').hidden = !list;
+    var d = $('#tw-detail');
+    d.hidden = !detail;
+    d.classList.toggle('compact', !two);
+
+    // the view switcher stays only while it fits beside a readable title (as today); otherwise its views are under More
+    var seg = $('#tw-seg');
+    seg.hidden = false;
+    S.noSeg = $('#tw-head').clientWidth < seg.offsetWidth + 32 + 3 * 8 + 60 + 28;
+    seg.hidden = S.noSeg;
+    $('#tw-menu').hidden = !S.menu;
+    $('#tw-more').classList.toggle('open', !!S.menu);
+  }
+
+  /* the list. In a narrow list the due date and the flag take the second line (.tw-stack). */
+  function renderList() {
+    var box = $('#tw-list'), sc = $('#tw-scroll');
+    box.classList.toggle('tw-stack', $('#tw-listpane').clientWidth < STACK_W);
+    var h = '', titles = { overdue: 'Overdue', later: 'Later', done: 'Done' };
+    ['overdue', 'later', 'done'].forEach(function (g) {
+      var ts = TASKS.filter(function (t) { return group(t) === g; });
+      if (!ts.length) return;
+      h += '<div class="tw-dhead ' + (g === 'overdue' ? 'danger' : '') + '">' + titles[g] + '</div>';
+      ts.forEach(function (t) {
+        var d = dueOf(t), sel = S.sel === t.id;
+        h += '<div class="tw-row' + (t.notes ? '' : ' tw-one') + (t.done ? ' tw-done' : '') + (sel ? ' tw-sel' : '') + (sel && S.flash ? ' tw-flash' : '') + '" data-id="' + t.id + '">'
+          + '<span class="tick tw-tick' + (t.done ? ' on' : '') + '" title="' + (t.done ? 'Mark as not complete' : 'Mark as complete') + '"></span>'
+          + '<span class="tw-title">' + esc(t.title || 'Untitled task') + '</span>'
+          + (t.notes ? '<span class="tw-notes">' + esc(t.notes) + '</span>' : '')
+          + '<span class="tw-side"><span class="tw-chip ' + d.tone + '">' + d.l + '</span>' + (t.prio === 'high' ? '<i class="ic ic-flag s14 acc" title="High priority"></i>' : '') + '</span></div>';
+      });
+    });
+    box.innerHTML = h;
+    sc.scrollTop = S.scroll;
+    S.flash = false;
+    $('#tw-open').textContent = TASKS.filter(function (t) { return !t.done; }).length + ' open';
+    sbar();
+  }
+
+  /* the list's overlay scrollbar, drawn from its scroll position (scroll.rs: 3 px, 3 px from the edge) */
+  function sbar() {
+    var sc = $('#tw-scroll'), bar = $('#tw-sbar'), i = bar.firstElementChild;
+    var H = sc.clientHeight, full = sc.scrollHeight, max = full - H;
+    if (max <= 0) { bar.hidden = true; return; }
+    bar.hidden = false;
+    var th = Math.max(28, Math.round(H * H / full));
+    i.style.top = (4 + (sc.scrollTop / max) * (H - 8 - th)) + 'px';
+    i.style.height = th + 'px';
+  }
+
+  /* the detail: the task panel's form, alone with Back, or beside the list */
+  function detailHTML(t, compact) {
+    var h = '<div class="tw-phead">';
+    h += compact ? '<span class="btn subtle sm" data-act="back"><i class="ic ic-back"></i><span>Back</span></span><span class="t">Task</span>' : '<span class="t">Task</span>';
+    h += '<span class="grow"></span><span class="btn subtle sm icon danger-hover" data-act="del" title="Delete" aria-label="Delete"><i class="ic ic-delete"></i></span>';
+    if (!compact) h += '<span class="btn subtle sm icon" data-act="close" title="Close" aria-label="Close"><i class="ic ic-close"></i></span>';
+    h += '</div><div class="tw-dbody">';
+    h += '<label class="field tall tw-tfield"><input id="tw-title" value="' + esc(t.title) + '" aria-label="Title"><span class="end"><span class="btn subtle xs icon" data-act="cleartitle" title="Clear" aria-label="Clear"><i class="ic ic-close s12"></i></span></span></label>';
+    h += '<div class="choice tw-choice" data-act="done"><span class="tick' + (t.done ? ' on' : '') + '"></span><span>Completed</span></div>';
+    h += '<div class="tw-kv">'
+      + '<span class="k">Due</span><span class="vstack tw-due"><span class="field"><i class="ic ic-calendar"></i><span>' + t.date + (t.time ? ', ' + t.time : '') + '</span><span class="end"><i class="ic ic-close s12 muted"></i></span></span><span class="link small" data-act="time">' + (t.time ? 'Remove the time' : 'Add a time') + '</span></span>'
+      + '<span class="k">Priority</span><span class="seg">'
+      + [['low', 'Low'], ['normal', 'Normal'], ['high', 'High']].map(function (p) { return '<span data-act="prio" data-v="' + p[0] + '"' + (t.prio === p[0] ? ' class="on"' : '') + '>' + p[1] + '</span>'; }).join('')
+      + '</span>'
+      + '<span class="k">List</span><span class="dropdown"><span class="tagdot" style="background:var(--cal-1)"></span>My tasks</span>'
+      + '<span class="k">Repeat</span><span class="dropdown">Never</span>'
+      + '<span class="k">Reminder</span><span class="dropdown">None</span>'
+      + '<span class="k">Status</span><span class="dropdown">' + (t.done ? 'Completed' : 'Not started') + '</span>'
+      + '<span class="k">Subtask of</span><span class="dropdown">None</span>'
+      + '</div>';
+    var dn = t.steps.filter(function (s) { return s.d; }).length;
+    h += '<div class="tw-steps-head"><b>Steps</b>' + (t.steps.length ? '<span class="muted small">\u00b7 ' + dn + ' of ' + t.steps.length + '</span>' : '') + '</div>';
+    t.steps.forEach(function (s, i) { h += '<div class="choice tw-step" data-act="step" data-i="' + i + '"><span class="tick' + (s.d ? ' on' : '') + '"></span><span class="' + (s.d ? 'off' : '') + '">' + esc(s.t) + '</span></div>'; });
+    h += '<div class="hstack gap12"><span class="link small"><i class="ic ic-plus s12"></i> Add a step</span><span class="link small"><i class="ic ic-plus s12"></i> Add subtask\u2026</span></div>';
+    h += '<label class="field multi tw-notes"><textarea id="tw-notes" aria-label="Notes" placeholder="Notes">' + esc(t.notes) + '</textarea></label>';
+    return h + '</div>';
+  }
+
+  function renderDetail() {
+    var el = $('#tw-detail'), task = S.sel ? byId(S.sel) : null;
+    var old = el.querySelector('.tw-dbody'), sy = old ? old.scrollTop : 0;
+    var foc = document.activeElement ? document.activeElement.id : '';
+    if (el.hidden || !task) { el.innerHTML = ''; return; }
+    el.innerHTML = detailHTML(task, el.classList.contains('compact'));
+    el.querySelector('.tw-dbody').scrollTop = sy;
+    if (foc === 'tw-title') { var i = $('#tw-title'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+    if (foc === 'tw-notes') $('#tw-notes').focus();
+  }
+
+  /* the line under the window: what is kept at the moment */
+  function readout() {
+    var lp = $('#tw-listpane'), sc = $('#tw-scroll'), task = S.sel ? byId(S.sel) : null;
+    var max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    var out = 'Window <b>' + S.w + ' \u00d7 ' + winH() + '</b>' + (S.side ? ', sidebar open' : '') + ' \u00b7 ';
+    out += lp.hidden ? 'list hidden' : 'list <b>' + lp.clientWidth + ' px</b> wide, ' + ($('#tw-list').classList.contains('tw-stack') ? 'due date and flag on a <b>second line</b>' : '<b>one line</b> per row')
+      + ', scrolled <b>' + sc.scrollTop + '</b> of ' + max + ' px';
+    if (S.noSeg) out += ' \u00b7 ' + 'the view switcher is under ' + String.fromCharCode(8943);
+    out += ' \u00b7 ' + (task ? 'open: <b>' + esc(task.title || 'Untitled task') + '</b>' + ($('#tw-detail').hidden ? ', marked in the list' : (S.two ? ', beside the list' : ', own view with Back')) : 'nothing open');
+    $('#tw-read').innerHTML = out;
+  }
+
+  function render() { layout(); renderList(); renderDetail(); sync(); readout(); }
+  function sync() { $$('#fx-ctl [data-w]').forEach(function (b) { b.setAttribute('aria-pressed', String(+b.dataset.w === S.w)); }); }
+
+  var toastTimer = null;
+  function toast(msg, undoLabel, undo) {
+    var box = $('#tw-toasts'); box.innerHTML = '';
+    var el = document.createElement('div'); el.className = 'toast';
+    el.innerHTML = '<i class="ic ic-check"></i><span>' + esc(msg) + '</span>' + (undo ? '<span class="link">' + undoLabel + '</span>' : '');
+    if (undo) el.querySelector('.link').onclick = function () { undo(); toast('Undone'); };
+    box.appendChild(el);
+    clearTimeout(toastTimer); toastTimer = setTimeout(function () { el.remove(); }, 4200);
+  }
+
+  /* the list: a click on the circle completes the task, a click on the row opens it */
+  $('#tw-list').addEventListener('click', function (ev) {
+    var row = ev.target.closest('.tw-row'); if (!row) return;
+    var task = byId(row.dataset.id); if (!task) return;
+    if (ev.target.closest('.tw-tick')) { setDone(task, !task.done); return; }
+    S.sel = task.id; S.view = 'detail'; S.flash = false;
+    render();
+  });
+  function setDone(task, done) {
+    task.done = done;
+    renderList(); renderDetail(); readout();
+    toast(done ? 'Marked complete' : 'Marked as not complete', 'Undo', function () { setDone(task, !done); });
+  }
+
+  /* the detail */
+  $('#tw-detail').addEventListener('click', function (ev) {
+    var a = ev.target.closest('[data-act]'); if (!a) return;
+    var task = S.sel ? byId(S.sel) : null; if (!task) return;
+    var act = a.dataset.act;
+    if (act === 'back') { S.view = 'list'; S.flash = true; render(); return; }
+    if (act === 'close') { S.sel = null; render(); return; }
+    if (act === 'done') { setDone(task, !task.done); return; }
+    if (act === 'prio') { task.prio = a.dataset.v; renderList(); renderDetail(); return; }
+    if (act === 'step') { var s = task.steps[+a.dataset.i]; if (s) { s.d = !s.d; renderDetail(); } return; }
+    if (act === 'time') { task.time = task.time ? '' : '17:00'; renderDetail(); return; }
+    if (act === 'cleartitle') { task.title = ''; $('#tw-title').value = ''; $('#tw-title').focus(); renderList(); readout(); return; }
+    if (act === 'del') {
+      var i = TASKS.indexOf(task), sc = S.scroll, id = task.id;
+      TASKS.splice(i, 1); S.sel = null;
+      render();
+      toast('Deleted \u201c' + (task.title || 'Untitled task') + '\u201d', 'Undo', function () {
+        TASKS.splice(Math.min(i, TASKS.length), 0, task);
+        S.sel = id; S.view = 'detail'; S.scroll = sc;
+        render();
+      });
+    }
+  });
+  $('#tw-detail').addEventListener('input', function (ev) {
+    var task = S.sel ? byId(S.sel) : null; if (!task) return;
+    if (ev.target.id === 'tw-title') { task.title = ev.target.value; renderList(); readout(); }
+    if (ev.target.id === 'tw-notes') { task.notes = ev.target.value; renderList(); }
+  });
+
+  /* the list remembers its scroll position while it scrolls */
+  $('#tw-scroll').addEventListener('scroll', function () { S.scroll = this.scrollTop; sbar(); readout(); });
+
+  /* the switches above the window */
+  /* the full window shows the sidebar; a narrow one folds it away, as today */
+  $$('#fx-ctl [data-w]').forEach(function (b) { b.onclick = function () { S.w = +b.dataset.w; S.side = S.w >= 1280; S.flash = false; S.menu = false; render(); }; });
+  $('#tw-unfold').addEventListener('click', function () { S.side = !S.side; S.flash = false; S.menu = false; render(); });
+  $('#tw-more').addEventListener('click', function (ev) { ev.stopPropagation(); S.menu = !S.menu; render(); });
+  $('#tw-menu').addEventListener('click', function (ev) { if (ev.target.closest('.mi')) { S.menu = false; render(); } });
+  document.addEventListener('click', function (ev) { if (S.menu && !ev.target.closest('#tw-menu')) { S.menu = false; render(); } });
+  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape' && S.menu) { S.menu = false; render(); } });
+  $$('#fx-ctl [data-do]').forEach(function (b) {
+    b.onclick = function () {
+      if (b.dataset.do === 'reset') { start(); render(); return; }
+      if ($('#tw-listpane').hidden) { S.view = 'list'; S.flash = true; render(); }   /* the single view with Back: return to the list first */
+      var sc = $('#tw-scroll'); sc.scrollTop = sc.scrollHeight; S.scroll = sc.scrollTop; sbar(); readout();
+    };
+  });
+
+  /* "Try it" links in Decisions for you: put the window in the state the option describes */
+  $$('.try').forEach(function (a) {
+    a.onclick = function (ev) {
+      ev.preventDefault();
+      if (!S.sel) S.sel = 't1';
+      S.w = +a.dataset.tryW; S.side = S.w >= 1280; S.menu = false;
+      S.view = a.dataset.tryBack ? 'list' : 'detail';
+      S.flash = !!a.dataset.tryBack;
+      render();
+      document.getElementById('proposal').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    };
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

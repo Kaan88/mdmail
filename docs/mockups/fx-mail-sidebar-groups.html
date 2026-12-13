@@ -1,0 +1,808 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Proposal: combined mailboxes in their own group</title>
+<!-- mdmail fixloop proposal (2026-12-13), for the owner to try before anything is built.
+     Mail review, finding "two Starred rows": with combined mailboxes on, the sidebar shows two rows called Starred with
+     no boundary, and folded to icons All inboxes, Unread, All mail and Inbox share one tray.
+     Proposal: an "Across accounts" group above the name of the active account and its folders and tags; a distinct
+     glyph and a small stacked mark on each combined view; a divider between the groups in the icon strip; in compact
+     windows the button at the foot of the strip opens the sidebar with text labels, grouped the same way.
+     Built from tokens.css, icons.css and kit.css. The stacked mark and the account row are new; the rest is the
+     sidebar as it is today. Width switcher 1280 / 900. Try: find both Starred views; move a message into a nested
+     folder (drag it onto the sidebar, or use Move).
+     In a folded window the strip's button opens the whole sidebar, grouped (as today); pressing the list title opens a
+     folder menu with the same groups (the other option of decision 4). Menu headings and two-line menu rows are new.
+     All people, addresses and data are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css">
+<script>
+(function(){var h=document.documentElement,q=location.hash;
+function rd(k){try{return localStorage.getItem(k)}catch(e){return null}}
+var t=/dark/.test(q)?'dark':(/light/.test(q)?'light':(rd('bb-theme')||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')));
+h.dataset.theme=t;})();
+</script>
+<style>
+/* ---- the proposal page around the window (not part of the design) ---- */
+.fx { max-width: 1340px; margin: 0 auto; padding: 64px 24px 72px; display: flex; flex-direction: column; gap: 20px; font-size: 14px; line-height: 1.55; }
+.fx-sec { background: var(--popup); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 20px 22px; }
+.fx-kicker { font-size: 11.5px; font-weight: var(--weight-semibold); letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
+.fx h2 { font-size: var(--text-title); font-weight: var(--weight-semibold); margin: 2px 0 8px; }
+.fx p { margin: 0; }
+.fx .lede { max-width: 900px; }
+.fx .more { color: var(--muted); margin-top: 6px; max-width: 900px; }
+.fx-shots { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 18px 24px; margin-top: 16px; }
+.fx-shots figure { margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; max-width: 100%; }
+.fx-shots a { display: block; }
+.fx-shots img { display: block; height: 340px; width: auto; max-width: 100%; object-fit: contain; border: 1px solid var(--popup-line); border-radius: var(--sizes-radius); box-shadow: var(--shadow-popup); background: #fff; }
+.fx-shots figcaption { font-size: 12.5px; color: var(--muted); line-height: 1.45; max-width: 600px; }
+.fx-shots figcaption b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-ctl { position: sticky; top: 40px; z-index: 60; display: flex; align-items: center; flex-wrap: wrap; gap: 10px 24px; margin: -20px -22px 18px; padding: 10px 22px;
+  background: var(--popup); border-bottom: 1px solid var(--line); border-radius: var(--radius-card) var(--radius-card) 0 0; }
+.fx-ctl .grp { display: flex; align-items: center; gap: 8px; }
+.fx-ctl .lab { font-size: 12.5px; color: var(--muted); font-weight: var(--weight-semibold); white-space: nowrap; }
+.fx .seg > span { cursor: pointer; }
+.fx-stage { display: flex; justify-content: center; padding: 24px 0 4px; }
+.fx-status { text-align: center; font-size: 13px; color: var(--muted); min-height: 20px; margin-top: 8px; }
+.fx-status b { color: var(--text); font-weight: var(--weight-semibold); }
+.fx-notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; background: none; border: 0; padding: 0; }
+.fx-note { background: var(--popup); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 18px 20px 20px; }
+.fx-note h3 { margin: 0 0 10px; font-size: var(--sizes-text-heading); font-weight: var(--weight-semibold); }
+.fx-note ol, .fx-note ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; }
+.fx-note li::marker { color: var(--muted); }
+.fx-note .k { font-weight: var(--weight-semibold); }
+.decision { padding: 10px 0; border-top: 1px solid var(--line); }
+.decision:first-of-type { border-top: 0; padding-top: 0; }
+.decision .q { font-weight: var(--weight-semibold); margin-bottom: 4px; }
+.decision ul { padding-left: 16px; gap: 4px; font-size: 13px; }
+.decision .opt { color: var(--muted); }
+.decision .opt.rec { color: var(--text); }
+.tag-rec { display: inline-block; height: 18px; padding: 0 7px; border-radius: 9px; background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent); font-size: 10.5px; font-weight: var(--weight-semibold); line-height: 18px; margin-right: 4px; white-space: nowrap; }
+@media (max-width: 1000px) { .fx-notes { grid-template-columns: 1fr; } }
+
+/* ---- the window ---- */
+[hidden] { display: none !important; }
+.win { height: 800px; }
+.win[data-w="1280"] { width: 1280px; }
+.win[data-w="900"] { width: 900px; }
+.sb-open { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.sb-scroll { flex: 1; overflow-y: auto; scrollbar-width: none; position: relative; margin-top: 6px; }
+.sb-scroll::-webkit-scrollbar { display: none; }
+.sb-strip { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; align-items: center; position: relative; }
+.strip-scroll { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; align-items: center; gap: 2px; width: 100%; }
+.sb-strip .row { width: 40px; height: 34px; flex: none; padding: 0; justify-content: center; position: relative; }
+.sb-strip .fold-btn { width: 40px; height: 34px; flex: none; margin-top: 4px; }
+.pane.fill > .reader { min-height: 0; }
+.sb-strip .badge { position: absolute; top: 0; right: -3px; }
+.sb-strip .badge.quiet { top: auto; bottom: 0; right: -5px; background: var(--hover); color: var(--muted); }
+.sb-strip .hr { width: 28px; margin: 5px 0; flex: none; }
+.win:not(.side-open) .sb-open { display: none; }
+.win.side-open .sb-strip { display: none; }
+.win:not(.side-open) .sidebar { width: 52px; padding: 2px 6px 10px 0; align-items: center; }
+.win[data-w="900"] .appmark { width: 136px; flex-shrink: 0; }
+.win[data-w="900"] .titlebar .search { width: min(475px, calc(100% - 315px)); }
+.win[data-w="900"] .pane.list { width: min(381px, calc(100% - 321px)); }
+.win[data-w="900"] .cmdbar > .lbl > span, .win[data-w="900"] .cmdbar > [data-overflow],
+.win[data-w="900"] .cmdbar > [data-step], .win[data-w="900"] .cmdbar > .sep-v { display: none; }
+.win[data-w="900"] .rbody { padding-left: 20px; padding-right: 20px; }
+.win[data-w="900"] .rhead { padding: 14px 20px 10px; }
+
+/* the two groups: a quiet heading for the combined views, a hairline, then the account's own row */
+.grp-div { margin: 7px 10px 5px; }
+.acct-row { position: relative; height: 32px; margin: 0 0 2px; border-radius: var(--sizes-radius); display: flex; align-items: center; gap: 8px; padding: 0 10px 0 10px;
+  font-size: var(--sizes-text); font-weight: var(--weight-semibold); color: var(--text); white-space: nowrap; cursor: default; }
+.acct-row:hover { background: var(--hover); }
+.acct-row .chev { margin-left: auto; color: var(--muted); }
+.row .tailchev { margin-left: 0; color: var(--faint); }
+.row .leadchev { color: var(--faint); }
+.row .count.strong { color: var(--accent); }
+.win.dragging .row.nodrop { opacity: .45; }
+.row.drop { box-shadow: inset 0 0 0 2px var(--accent); background: var(--on); }
+
+/* combined views: their own glyph, a little smaller, with two short bars stacked at the lower right */
+.gi { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.25; stroke-linecap: round; stroke-linejoin: round; display: block; }
+.gi .b { transform-box: view-box; transform-origin: 0 0; }
+.gi.cmb .b { transform: scale(.74) translate(1px -.3px); }
+.gi .m { stroke-width: 1.6; }
+.gi .d { fill: currentColor; stroke: none; }
+.sb-strip .gi { width: 18px; height: 18px; }
+.c-inbox { color: var(--accent); } .c-star { color: var(--tag-yellow); } .c-draft, .c-sent { color: var(--tile-1); } .c-sched { color: var(--tile-8); }
+.c-team { color: var(--tile-2); } .c-arch, .c-spam, .c-trash { color: var(--muted); }
+
+/* the list */
+.mrow .hover-acts { display: none; background: var(--hover); }
+.mrow:hover .hover-acts, .mrow.hot .hover-acts { display: flex; }
+.mrow.drag-src { opacity: .5; }
+.empty .glyph .ic { width: 28px; height: 28px; }
+
+/* the account menu (menu rows with two lines) and the Move flyout's account line */
+.mi.acct { height: 44px; padding: 0 12px 0 6px; gap: 10px; }
+.mi.acct .l { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
+.mi.acct .l span { font-size: var(--sizes-text-small); color: var(--muted); }
+.mi.acct .hint { display: flex; align-items: center; gap: 6px; }
+.mi.acct .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
+.mi .lead .ic-check { color: var(--accent); }
+.mf-acct { display: flex; align-items: center; gap: 8px; font-weight: var(--weight-semibold); padding: 0 2px; }
+.mf-in { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; color: var(--text); outline: none; padding: 0; }
+.mf-in::placeholder { color: var(--muted); }
+.mf-tree { max-height: 290px; overflow: auto; scrollbar-width: none; margin: 0 -4px; padding: 0 4px; }
+#listPane .title { cursor: pointer; }
+#folderMenu .mi .ell { flex: 1; min-width: 0; }
+#folderMenu .mi.ind { padding-left: 30px; }
+#folderMenu .mi.on { background: var(--on); }
+#folderMenu .mi.on::before { content: ""; position: absolute; left: 5px; top: 8px; bottom: 8px; width: var(--pane-mark-w); border-radius: 1.5px; background: var(--accent); }
+#folderMenu .mi { position: relative; }
+#folderMenu .mi > .l b { font-weight: var(--weight-semibold); }
+.mf-tree::-webkit-scrollbar { display: none; }
+</style>
+</head>
+<body>
+<div class="mk"><a href="rd-index.html">&larr; Redesign</a><span class="mk-t">Proposal: combined mailboxes in their own group</span><span class="mk-n">Mail, for approval before anything is built. Try to find both Starred views, then move a message into a nested folder.</span><button id="mk-theme" aria-pressed="false">Dark</button></div>
+
+<main class="fx">
+
+<section class="fx-sec">
+  <div class="fx-kicker">Today</div>
+  <h2>Two rows called Starred, and five trays in a row</h2>
+  <p class="lede">With combined mailboxes on, the sidebar lists a combined Starred and then, further down, the account&rsquo;s own Starred. Nothing marks where one group ends and the other starts, so you cannot tell which one you are about to open. Folded to icons, All inboxes, Unread, All mail and Inbox all use the same tray, and the two Starred use the same star.</p>
+  <div class="fx-shots">
+    <figure><a href="assets/fixloop/unified-starred.png" target="_blank" rel="noopener" title="Open the full-size picture"><img src="assets/fixloop/unified-starred.png" width="1280" height="800" alt="Today: the sidebar with a combined Starred row and, lower down, the account's own Starred row, with nothing between the groups"></a>
+      <figcaption><b>Today, open.</b> The third row is the combined Starred. The other Starred sits under Inbox, 120 px lower.</figcaption></figure>
+    <figure><a href="assets/fixloop/folded-top.png" target="_blank" rel="noopener" title="Open the full-size picture"><img src="assets/fixloop/folded-top.png" width="540" height="580" alt="Today, folded to icons: All inboxes, Unread, Starred, All mail and Inbox use the same tray shape"></a>
+      <figcaption><b>Today, folded to icons at 540 px.</b> The same tray five times; the names only appear one by one on hover.</figcaption></figure>
+  </div>
+</section>
+
+<section class="fx-sec">
+  <div class="fx-ctl">
+    <div class="grp"><span class="lab">Window width</span>
+      <div class="seg" id="segW" role="group" aria-label="Window width"><span class="on" data-w="1280">1280 px</span><span data-w="900">900 px</span></div></div>
+    <span class="lab" style="font-weight:var(--weight-regular);color:var(--muted)">The sidebar folds by itself at 900 px and below. At any width, &laquo; at its foot folds it and &raquo; at the foot of the strip opens it.</span>
+  </div>
+
+  <div class="fx-kicker">Proposed</div>
+  <h2>Combined mailboxes in one group, the account&rsquo;s own folders under its name</h2>
+  <p class="lede">Combined views sit together under <b>Across accounts</b>. A hairline, then the name of the account whose folders and tags follow. Each combined view has its own glyph and a small stacked mark, so it still reads when the sidebar is folded to icons.</p>
+
+  <div class="fx-stage">
+<div class="win side-open" id="win" data-w="1280">
+  <header class="titlebar"><span class="appmark"><i class="ic ic-mail"></i>mdmail</span><span class="field search"><i class="ic ic-search"></i><span class="ph">Search mail</span><span class="end"><span class="kbd">/</span></span></span><span class="capbtns"><span class="capbtn"><i class="ic ic-win-min s10"></i></span><span class="capbtn"><i class="ic ic-win-max s10"></i></span><span class="capbtn close"><i class="ic ic-win-close s10"></i></span></span></header>
+  <div class="winbody">
+    <nav class="rail">
+      <span class="rail-btn on" title="Mail"><i class="ic ic-mail s20"></i><span class="badge" id="railBadge">39</span></span>
+      <span class="rail-btn" title="Calendar"><i class="ic ic-calendar s20"></i></span>
+      <span class="rail-btn" title="Contacts"><i class="ic ic-contacts s20"></i></span>
+      <span class="rail-btn" title="Files"><i class="ic ic-folder s20"></i></span>
+      <span class="spacer"></span>
+      <span class="rail-btn" title="Assistant (Ctrl+Shift+Y)"><svg viewBox="0 0 16 16" aria-hidden="true" style="width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.25;stroke-linejoin:round;stroke-linecap:round"><path d="M8 2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.7 6.8 7.5 3.7 6.3l3.1-1.2z M12.7 10l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5z"/></svg></span>
+      <span class="rail-btn" title="Notifications"><i class="ic ic-bell s20"></i></span>
+      <span class="rail-btn" title="Settings"><i class="ic ic-gear s20"></i></span>
+      <span class="rail-btn" title="Robin Ashgrove"><span class="av t8 s28" id="railAv">RA</span></span>
+    </nav>
+
+    <aside class="sidebar" id="side">
+      <div class="sb-open">
+        <div class="hstack" style="gap:6px;padding:4px 0 6px 2px"><span class="btn accent grow" style="justify-content:flex-start;padding:0 14px" title="Compose (c)"><i class="ic ic-edit"></i><span>Compose</span></span></div>
+        <div class="sb-scroll">
+          <div id="grp">
+            <div class="exp-head" id="grpHead" title="Show or hide the combined views"><i class="ic ic-down s12" id="grpChev"></i><span>Across accounts</span></div>
+            <div class="row vrow nodrop" data-view="all"><span class="gslot" data-gi="inbox"></span><span class="ell">All inboxes</span><span class="count" id="cAll">39</span></div>
+            <div class="row vrow nodrop" data-view="unread"><span class="gslot" data-gi="unread"></span><span class="ell">Unread</span></div>
+            <div class="row vrow nodrop" data-view="starred-all"><span class="gslot" data-gi="star"></span><span class="ell">Starred</span></div>
+            <div class="row vrow nodrop" data-view="allmail"><span class="gslot" data-gi="layers"></span><span class="ell">All mail</span></div>
+            <div class="hr grp-div"></div>
+          </div>
+          <div class="acct-row" id="acctRow" title="Switch account"><span class="av t8 s20" id="acctAv">RA</span><span class="ell" id="acctName">robin@example.com</span><i class="ic ic-down s12 chev"></i></div>
+          <div id="tree"></div>
+        </div>
+        <div style="padding:0 2px 10px;display:flex;flex-direction:column;gap:8px">
+          <span class="btn subtle sm icon" style="width:28px;height:28px" id="foldBtn" title="Fold the sidebar"><i class="ic ic-chev-double"></i></span>
+          <div class="hstack" style="justify-content:space-between;font-size:var(--text-caption);color:var(--muted)"><span>Storage</span><span>2.1 GB of 10 GB</span></div>
+          <div class="progress"><i style="width:21%"></i></div>
+        </div>
+      </div>
+      <div class="sb-strip" id="sbStrip"></div>
+    </aside>
+
+    <main class="content">
+      <div class="pane list" id="listPane">
+        <div class="pane-head"><span class="title" id="listTitle" style="margin-right:2px">Inbox</span><i class="ic ic-down s12" id="titleChev" hidden style="color:var(--muted);margin-right:6px" title="Choose a mailbox"></i><span class="switch lit">All</span><span class="switch">Unread</span><span class="switch">Starred</span><span class="grow"></span><span class="btn subtle icon" title="Refresh"><i class="ic ic-reload"></i></span><span class="btn subtle icon" title="More"><i class="ic ic-more"></i></span></div>
+        <div class="mlist" id="mlist"></div>
+      </div>
+      <div class="split"></div>
+      <div class="pane fill" id="readerPane"></div>
+    </main>
+  </div>
+  <div class="tip" id="tip" hidden></div>
+  <div class="menu" id="acctMenu" hidden></div>
+  <div class="menu" id="folderMenu" hidden style="min-width:296px;padding-bottom:4px"></div>
+  <div class="flyout" id="moveFly" hidden style="width:316px;padding:12px;display:flex;flex-direction:column;gap:8px">
+    <div class="muted small">Move 1 message to</div>
+    <div class="mf-acct" id="mfAcct"></div>
+    <span class="field search focus" style="height:30px"><i class="ic ic-search"></i><input class="mf-in" id="mfFilter" placeholder="Find a folder" aria-label="Find a folder"></span>
+    <div class="mf-tree" id="mfTree"></div>
+    <div class="hr"></div>
+    <div class="hstack gap8"><span class="btn subtle sm lbl" id="mfNew" title="New folder under Projects"><i class="ic ic-plus"></i><span>New folder</span></span><span class="grow"></span><span class="btn std sm" id="mfCancel">Cancel</span><span class="btn accent sm" id="mfMove" style="opacity:.5">Move</span></div>
+  </div>
+</div>
+  </div>
+  <p class="fx-status" id="status"></p>
+</section>
+
+<section class="fx-notes">
+  <div class="fx-note">
+    <h3>What to try</h3>
+    <ol>
+      <li><span class="k">Find both Starred views.</span> Press Starred under Across accounts, then Starred under robin@example.com. The list title says which one you opened.</li>
+      <li><span class="k">Fold the sidebar.</span> Press &laquo; at its foot, or go to 900 px. The combined views keep their own glyphs with a stacked mark, and a divider separates the two groups. Rest on an icon for its name.</li>
+      <li><span class="k">In a folded window</span> press &raquo; at the foot of the strip. The sidebar opens with text labels, in the same two groups; pick a folder and it folds again. Or press the list title: a folder menu opens with the same two groups.</li>
+      <li><span class="k">Move a message into a nested folder.</span> Drag the Example Bank message onto the sidebar, rest on Offsite until it opens, and drop it on Venue. Or rest on a row, press its Move button and pick Projects &rsaquo; Offsite &rsaquo; Venue.</li>
+      <li><span class="k">Press the account name</span> and switch to Robin (work). The group above does not change; the folders and tags under the name do.</li>
+    </ol>
+  </div>
+  <div class="fx-note">
+    <h3>Decisions for you</h3>
+    <div class="decision">
+      <div class="q">1. Name of the group</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>&ldquo;Across accounts&rdquo;, so the rows can keep their short names.</li>
+        <li class="opt">&ldquo;All accounts&rdquo;.</li>
+        <li class="opt">No group. Name the combined rows in full (&ldquo;Starred across accounts&rdquo;) and leave the rest as today.</li>
+      </ul>
+    </div>
+    <div class="decision">
+      <div class="q">2. How a combined view is marked</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>Its own glyph, with a small stacked mark at the lower right. The mark is what tells All inboxes from Inbox and the two Starred apart when folded.</li>
+        <li class="opt">Own glyphs only, without the mark. The two pairs above then look the same when folded.</li>
+        <li class="opt">Names only. The strip stays as it is today.</li>
+      </ul>
+    </div>
+    <div class="decision">
+      <div class="q">3. The account name</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>A row that also opens the account menu, so switching accounts is one press where the folders change.</li>
+        <li class="opt">A plain heading. Accounts keep switching from the picture at the foot of the left bar, as now.</li>
+      </ul>
+    </div>
+    <div class="decision">
+      <div class="q">4. Text labels in a compact window</div>
+      <ul>
+        <li class="opt rec"><span class="tag-rec">Recommended</span>The button at the foot of the strip opens the whole sidebar for one choice, in the same two groups. The button exists today; only the grouping is new.</li>
+        <li class="opt">A folder menu under the list title instead, with the same two groups. It covers less of the window and needs one more press for nested folders. Both are drawn.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="fx-note">
+    <h3>What stays the same</h3>
+    <ul>
+      <li>Which combined views exist, and that you can turn them off in the account menu or in Settings.</li>
+      <li>Only the folders and tags of the active account are listed, as now.</li>
+      <li>Unread counts, which folders are open or closed, the Folders and Tags sections, and the storage line.</li>
+      <li>The sidebar&rsquo;s width, its fold button, and the names that appear when you rest on a folded icon.</li>
+      <li>A combined view is not a folder, so you cannot drop a message on one. While you drag, those rows are dimmed.</li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<script>
+(function () {
+  var h = document.documentElement, tb = document.getElementById('mk-theme');
+  function wr(k, v) { try { localStorage.setItem(k, v) } catch (e) { } }
+  tb.setAttribute('aria-pressed', h.dataset.theme === 'dark');
+  tb.onclick = function () { var t = h.dataset.theme === 'dark' ? 'light' : 'dark'; h.dataset.theme = t; wr('bb-theme', t); tb.setAttribute('aria-pressed', t === 'dark'); };
+
+  var $ = function (s, r) { return (r || document).querySelector(s); }, $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+  var win = $('#win'), side = $('#side'), treeEl = $('#tree'), stripEl = $('#sbStrip'), listEl = $('#mlist'), readerEl = $('#readerPane');
+  var status = $('#status'), menu = $('#acctMenu'), fly = $('#moveFly'), tip = $('#tip');
+
+  /* ---- glyphs: the kit's 16 px paths, stroked like the kit ---- */
+  var P = {
+    inbox: 'M2 9.5l1.8-6a.6.6 0 0 1 .6-.5h7.2a.6.6 0 0 1 .6.5L14 9.5V13a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 2 13zM2 9.5h3.5l1 1.8h3l1-1.8H14',
+    unread: 'M1.5 4.5h10.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4.5zM1.6 5.3l5.4 4 5.4-4',
+    star: 'M8 1.8l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 11.6l-3.8 2 .7-4.3-3.1-3 4.3-.6z',
+    layers: 'M2.5 5.5L8 2.5l5.5 3L8 8.5zM2.5 8.5L8 11.5l5.5-3M2.5 11l5.5 3 5.5-3',
+    DOT: 'M13.6 2.3a1.5 1.5 0 1 0-3 0a1.5 1.5 0 1 0 3 0z',
+    MARK: 'M9.6 12.1h4.9M9.6 14.5h4.9'
+  };
+  function cmbIcon(kind) {
+    return '<svg class="gi cmb" viewBox="0 0 16 16" aria-hidden="true"><path class="b" d="' + P[kind] + '"/>' + (kind === 'unread' ? '<path class="d" d="' + P.DOT + '"/>' : '') + '<path class="m" d="' + P.MARK + '"/></svg>';
+  }
+  var VIEW_NAMES = { all: 'All inboxes', unread: 'Unread', 'starred-all': 'Starred across accounts', allmail: 'All mail' };
+
+  /* ---- made-up mail: two accounts ---- */
+  function r(o) { return o; }
+  var PERSONAL = {
+    key: 'personal', name: 'Robin Ashgrove', email: 'robin@example.com', ini: 'RA', tile: 't8', domain: 'example.com',
+    sys: [
+      { id: 'inbox', name: 'Inbox', icon: 'ic-inbox', color: 'c-inbox', count: 23, open: true, kids: [{ id: 'team', name: 'Team', icon: 'ic-folder', color: 'c-team', count: 12 }] },
+      { id: 'starred', name: 'Starred', icon: 'ic-star', color: 'c-star' },
+      { id: 'drafts', name: 'Drafts', icon: 'ic-draft', color: 'c-draft' },
+      { id: 'scheduled', name: 'Scheduled', icon: 'ic-clock', color: 'c-sched' },
+      { id: 'sent', name: 'Sent', icon: 'ic-send', color: 'c-sent' },
+      { id: 'archive', name: 'Archive', icon: 'ic-archive', color: 'c-arch', count: 7, open: true, kids: [{ id: 'y2025', name: '2025', icon: 'ic-folder', color: 'c-team', count: 12 }] },
+      { id: 'spam', name: 'Spam', icon: 'ic-spam', color: 'c-spam', count: 9 },
+      { id: 'trash', name: 'Trash', icon: 'ic-delete', color: 'c-trash' }
+    ],
+    own: [{ id: 'projects', name: 'Projects', count: 16, open: true, kids: [
+      { id: 'q3', name: 'Q3 report', count: 10 },
+      { id: 'offsite', name: 'Offsite', count: 6, open: false, kids: [{ id: 'venue', name: 'Venue', count: 8 }] },
+      { id: 'receipts', name: 'Receipts', count: 14 },
+      { id: 'travel', name: 'Travel', count: 8 } ] } ],
+    tags: [['Work', 'blue'], ['Urgent', 'red'], ['Receipts', 'green'], ['Travel', 'purple'], ['News', 'teal']],
+    inbox: [
+      r({ id: 'p-digest', from: 'The Example Digest', ini: 'TE', tile: 't6', subj: 'This week: twelve small tools worth a look', prev: 'A calendar that fits in a terminal, a font viewer and a tiny image tool.', date: '10:41', g: 'Today', t: 1130, tag: ['News', 'teal'] }),
+      r({ id: 'p-bank', from: 'Example Bank Security', ini: 'EB', tile: 't9', subj: 'Action required: confirm your account today', prev: 'We noticed unusual sign-in activity. Confirm your details within 24 hours.', date: '04:32', g: 'Today', t: 1129, clip: true, tag: ['Blue', 'blue'] }),
+      r({ id: 'p-delia', from: 'Delia Marsh', ini: 'DM', tile: 't7', subj: 'Invitation: Design review, Thursday 10:00', prev: 'Let\u2019s go through the new reader together. Bring your notes.', date: 'Yesterday', g: 'Yesterday', t: 1127, unread: true, clip: true }),
+      r({ id: 'p-hana1', from: 'Hana Ito', ini: 'HI', tile: 't7', subj: 'Re: Photos from the offsite', prev: 'Here are the two I promised, and the agenda for next time.', date: 'Yesterday', g: 'Yesterday', t: 1126, unread: true, clip: true, n: 3, tag: ['Red', 'red'] }),
+      r({ id: 'p-robin', from: 'Robin Ashgrove', ini: 'RA', tile: 't2', subj: 'Re: Photos from the offsite', prev: 'Lovely, thank you! Can you send the one by the lake?', date: 'Fri', g: 'Friday', t: 1124, unread: true, n: 3 }),
+      r({ id: 'p-hana2', from: 'Hana Ito', ini: 'HI', tile: 't7', subj: 'Photos from the offsite', prev: 'We had a great time. I\u2019ll send the photos once I\u2019ve sorted them.', date: 'Fri', g: 'Friday', t: 1123, unread: true, star: true, n: 3, tag: ['Blue', 'blue'] }),
+      r({ id: 'p-hana3', from: 'Hana Ito', ini: 'HI', tile: 't7', subj: 'Your statement is available', prev: 'Invoice INV-20481 for 14.00 EUR is attached. No action is needed.', date: 'Thu', g: 'Thursday', t: 1121, unread: true, clip: true }),
+      r({ id: 'p-elio', from: 'Elio Brandt', ini: 'EB', tile: 't9', subj: 'Budget sheet, second pass', prev: 'The numbers in column F are estimates again. See what you think.', date: 'Thu', g: 'Thursday', t: 1120 })
+    ],
+    starred: [
+      r({ id: 'p-hana2x', from: 'Hana Ito', ini: 'HI', tile: 't7', subj: 'Photos from the offsite', prev: 'We had a great time. I\u2019ll send the photos once I\u2019ve sorted them.', date: 'Fri', g: 'Friday', t: 1123, star: true, n: 3, tag: ['Blue', 'blue'] }),
+      r({ id: 'p-ravi', from: 'Ravi Menon', ini: 'RM', tile: 't6', subj: 'Weekly status', prev: 'There\u2019s a new place by the station. They do soup and not much else.', date: '1 Dec', g: 'December', t: 1110, star: true }),
+      r({ id: 'p-basil1', from: 'Basil Quarry', ini: 'BQ', tile: 't6', subj: 'Photos from Saturday', prev: 'There\u2019s a new place by the station. They do soup and an...', date: '20 Nov', g: 'November', t: 1090, star: true, tag: ['Blue', 'blue'] }),
+      r({ id: 'p-basil2', from: 'Basil Quarry', ini: 'BQ', tile: 't6', subj: 'Budget sheet, second pass', prev: 'The lake house has room for twelve and a kitchen. T...', date: '16 Nov', g: 'November', t: 1088, star: true }),
+      r({ id: 'p-cloud1', from: 'Example Cloud', ini: 'EC', tile: 't4', subj: 'Your invoice for November is ready', prev: 'Done with steps 1 to 6. DNS is the last one.', date: '15 Nov', g: 'November', t: 1087, star: true, tag: ['Blue', 'blue'] }),
+      r({ id: 'p-lena', from: 'Lena Sorrel', ini: 'LS', tile: 't2', subj: 'Slides for the workshop', prev: 'Clause 4.2 still says thirty days. Was that on purpose?', date: '10 Nov', g: 'November', t: 1085, star: true, tag: ['Blue', 'blue'] })
+    ]
+  };
+  var WORK = {
+    key: 'work', name: 'Robin (work)', email: 'r.ashgrove@example.org', ini: 'RW', tile: 't1', domain: 'example.org',
+    sys: [
+      { id: 'inbox', name: 'Inbox', icon: 'ic-inbox', color: 'c-inbox', count: 16, open: false, kids: [{ id: 'clients', name: 'Clients', icon: 'ic-folder', color: 'c-team', count: 8 }] },
+      { id: 'starred', name: 'Starred', icon: 'ic-star', color: 'c-star' },
+      { id: 'drafts', name: 'Drafts', icon: 'ic-draft', color: 'c-draft' },
+      { id: 'scheduled', name: 'Scheduled', icon: 'ic-clock', color: 'c-sched' },
+      { id: 'sent', name: 'Sent', icon: 'ic-send', color: 'c-sent' },
+      { id: 'archive', name: 'Archive', icon: 'ic-archive', color: 'c-arch', count: 10, open: false, kids: [{ id: 'acme', name: 'Acme', icon: 'ic-folder', color: 'c-team', count: 6 }] },
+      { id: 'spam', name: 'Spam', icon: 'ic-spam', color: 'c-spam', count: 4 },
+      { id: 'trash', name: 'Trash', icon: 'ic-delete', color: 'c-trash' }
+    ],
+    own: [{ id: 'wprojects', name: 'Projects', count: 10, open: false, kids: [
+      { id: 'wq3', name: 'Q3 report', count: 8 }, { id: 'globex', name: 'Globex', count: 12, open: false, kids: [{ id: 'wg', name: 'Invoices', count: 3 }] } ] },
+      { id: 'wreceipts', name: 'Receipts', count: 11 }],
+    tags: [['Red', 'red'], ['Orange', 'orange'], ['Yellow', 'yellow'], ['Green', 'green'], ['Blue', 'blue'], ['Purple', 'purple'], ['Pink', 'pink']],
+    inbox: [
+      r({ id: 'w-digest', from: 'The Example Digest', ini: 'TE', tile: 't6', subj: 'This week: twelve small tools worth a...', prev: 'A calendar that fits in a terminal, a font v...', date: '05:24', g: 'Today', t: 1128, tag: ['Blue', 'blue'] }),
+      r({ id: 'w-bank', from: 'Example Bank Security', ini: 'EB', tile: 't9', subj: 'Action required: confirm your account', prev: 'We noticed unusual sign-in activity. Confirm y...', date: 'Fri', g: 'Friday', t: 1122, unread: true, clip: true }),
+      r({ id: 'w-delia', from: 'Delia Marsh', ini: 'DM', tile: 't7', subj: 'Invitation: Design review, Thursday 10:00', prev: 'Let\u2019s go through the new reader together.', date: 'Fri', g: 'Friday', t: 1119 }),
+      r({ id: 'w-hana', from: 'Hana Ito', ini: 'HI', tile: 't7', subj: 'Re: Photos from the offsite', prev: 'Here are the two I promised, and the agenda.', date: 'Tue', g: 'Tuesday', t: 1115 }),
+      r({ id: 'w-me', from: 'Robin (work)', ini: 'RW', tile: 't1', subj: 'Re: Photos from the offsite', prev: 'Lovely, thank you! Can you send the one by the lake?', date: 'Tue', g: 'Tuesday', t: 1114 }),
+      r({ id: 'w-sol', from: 'Sol Abernathy', ini: 'SA', tile: 't6', subj: 'Weekly status', prev: 'The lake house has room for twelve and a kitchen.', date: 'Sat', g: 'Yesterday', t: 1126, star: true }),
+      r({ id: 'w-hana2', from: 'Hana Ito', ini: 'HI', tile: 't7', subj: 'Photos from the offsite', prev: 'We had a great time. I\u2019ll send the photos.', date: '6 Dec', g: 'December', t: 1109, unread: true }),
+      r({ id: 'w-tomas', from: 'Tomas Reyes', ini: 'TR', tile: 't4', subj: 'Reminder: expenses due Friday', prev: 'Done with steps 1 to 6. DNS is the last one.', date: '5 Dec', g: 'December', t: 1108, unread: true }),
+      r({ id: 'w-welcome', from: 'The Example Digest', ini: 'TE', tile: 't6', subj: 'Welcome to the team', prev: 'A calendar that fits in a terminal, a font v...', date: '4 Dec', g: 'December', t: 1107, unread: true }),
+      r({ id: 'w-rail', from: 'Example Rail', ini: 'ER', tile: 't3', subj: 'Re: Room booking', prev: 'Coach 5, seat 41. Show this code at the gate.', date: '3 Dec', g: 'December', t: 1106, clip: true }),
+      r({ id: 'w-elio', from: 'Elio Brandt', ini: 'EB', tile: 't9', subj: 'Photos from Saturday', prev: 'Coach 5, seat 41. Show this code at the...', date: '2 Dec', g: 'December', t: 1105, clip: true, star: true }),
+      r({ id: 'w-juno', from: 'Juno Ashby', ini: 'JA', tile: 't2', subj: 'Your parcel is on its way', prev: 'Uploaded the good ones. The one by the bridge...', date: '28 Nov', g: 'November', t: 1096, unread: true, star: true })
+    ],
+    starred: [
+      r({ id: 'w-solx', from: 'Sol Abernathy', ini: 'SA', tile: 't6', subj: 'Weekly status', prev: 'The lake house has room for twelve and a kitchen.', date: 'Sat', g: 'Yesterday', t: 1126, star: true }),
+      r({ id: 'w-eliox', from: 'Elio Brandt', ini: 'EB', tile: 't9', subj: 'Photos from Saturday', prev: 'Uploaded the good ones. The one by the bridge came out better than I thought.', date: '2 Dec', g: 'December', t: 1105, star: true }),
+      r({ id: 'w-junox', from: 'Juno Ashby', ini: 'JA', tile: 't2', subj: 'Your parcel is on its way', prev: 'Expected Thursday between 9 and 13. Track it with the link below.', date: '28 Nov', g: 'November', t: 1096, star: true }),
+      r({ id: 'w-mira', from: 'Mira Okafor', ini: 'MO', tile: 't3', subj: 'Re: Venue for the team offsite', prev: 'The lake house has room for twelve and a kitchen.', date: '22 Nov', g: 'November', t: 1092, star: true, clip: true })
+    ]
+  };
+  var ACC = { personal: PERSONAL, work: WORK };
+  function allMessages() { return PERSONAL.inbox.concat(WORK.inbox, PERSONAL.starred, WORK.starred); }
+  function accOf(m) { return m.id.charAt(0) === 'w' ? WORK : PERSONAL; }
+  function merge(a, b) { return a.concat(b).filter(function (m) { return !m.moved; }).sort(function (x, y) { return y.t - x.t; }); }
+  function rowsFor(view, acc) {
+    var A = ACC[acc];
+    if (view === 'all') return merge(PERSONAL.inbox, WORK.inbox);
+    if (view === 'unread') return merge(PERSONAL.inbox, WORK.inbox).filter(function (m) { return m.unread; });
+    if (view === 'starred-all') return merge(PERSONAL.starred, WORK.starred);
+    if (view === 'allmail') return merge(merge(PERSONAL.inbox, WORK.inbox), merge(PERSONAL.starred, WORK.starred));
+    if (view === 'f:inbox') return merge(A.inbox, []);
+    if (view === 'f:starred') return merge(A.starred, []);
+    if (view.indexOf('f:tag-') === 0) return merge(merge(PERSONAL.inbox, WORK.inbox).filter(function (m) { return m.tag && m.tag[0] === view.slice(6); }), []);
+    return genericRows(view.slice(2));
+  }
+  function combined(view) { return view === 'all' || view === 'unread' || view === 'starred-all' || view === 'allmail'; }
+
+  /* ---- the state ---- */
+  var q = location.hash;
+  var st = { w: +((/w=(\d+)/.exec(q) || [])[1] || 1280), acc: 'personal', view: 'f:inbox', open: null, tempOpen: false, manualFold: false,
+    unified: true, grpOpen: true, moveId: null, moveTo: null, filter: '', mfOpen: {}, toast: null, rows: [] };
+  if (st.w !== 900) st.w = 1280;
+  if (st.w === 900 && /open/.test(q)) st.tempOpen = true;
+  if (/account=work/.test(q)) st.acc = 'work';
+  var mv = /view=([\w-]+)/.exec(q);
+  if (mv) st.view = VIEW_NAMES[mv[1]] ? mv[1] : 'f:' + mv[1];
+  var mm = /message=([\w-]+)/.exec(q);
+  if (mm) st.open = mm[1];
+
+  function sideIsOpen() { return st.w <= 900 ? st.tempOpen : !st.manualFold; }
+  function setSideOpen(open) { if (st.w <= 900) st.tempOpen = open; else st.manualFold = !open; renderFrame(); }
+  function findMsg(id) { return allMessages().concat(st.rows).filter(function (m) { return m.id === id; })[0]; }
+  function genericRows(folder) {
+    return [
+      r({ id: 'g-' + folder + '-1', from: 'Example Billing', ini: 'EB', tile: 't9', subj: 'Receipt for ' + folder, prev: 'Thank you. A receipt is attached for your records.', date: 'Mon', g: 'This week', t: 50 }),
+      r({ id: 'g-' + folder + '-2', from: 'Basil Quarry', ini: 'BQ', tile: 't6', subj: 'Notes for ' + folder, prev: 'The notes from Thursday, with the two open questions at the end.', date: 'Tue', g: 'Last week', t: 40 }),
+      r({ id: 'g-' + folder + '-3', from: 'Lena Sorrel', ini: 'LS', tile: 't2', subj: 'Checklist', prev: 'Steps 1 to 6 are done. DNS is the last one.', date: 'Wed', g: 'Last week', t: 30 })
+    ];
+  }
+
+  /* ---- the sidebar, open: the account's folders and tags under its name ---- */
+  function sysRow(f) {
+    var chev = f.kids ? '<i class="ic ' + (f.open ? 'ic-down' : 'ic-right') + ' s12 tailchev" data-chev="' + f.id + '" title="' + (f.open ? 'Collapse' : 'Expand') + '"></i>' : '';
+    return '<div class="row frow" data-fid="' + f.id + '">' + '<i class="ic ' + f.icon + ' ' + f.color + '"></i><span class="ell">' + f.name + '</span>' +
+      (f.count ? '<span class="count' + (f.id === 'inbox' ? ' strong' : '') + '">' + f.count + '</span>' : '') + chev + '</div>' +
+      (f.kids && f.open ? f.kids.map(function (k) { return '<div class="row frow indent" data-fid="' + k.id + '"><i class="ic ' + k.icon + ' ' + k.color + '"></i><span class="ell">' + k.name + '</span><span class="count">' + k.count + '</span></div>'; }).join('') : '');
+  }
+  function ownRows(list, depth) {
+    return list.map(function (f) {
+      var pad = 10 + 20 * depth + (depth ? 8 : 0);
+      return '<div class="row frow" data-fid="' + f.id + '" style="padding-left:' + pad + 'px">' +
+        (f.kids ? '<i class="ic ' + (f.open ? 'ic-down' : 'ic-right') + ' s12 leadchev" data-chev="' + f.id + '" title="' + (f.open ? 'Collapse' : 'Expand') + '"></i>' : '') +
+        '<i class="ic ic-folder fc-folder"></i><span class="ell">' + f.name + '</span><span class="count">' + f.count + '</span></div>' +
+        (f.kids && f.open ? ownRows(f.kids, depth + 1) : '');
+    }).join('');
+  }
+  function renderTree() {
+    var a = ACC[st.acc];
+    treeEl.innerHTML = a.sys.map(sysRow).join('') +
+      '<div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Folders</span><span class="act"><span class="btn subtle xs icon"><i class="ic ic-plus s12"></i></span></span></div>' +
+      ownRows(a.own, 0) +
+      '<div class="exp-head" style="margin-top:6px"><i class="ic ic-down s12"></i><span>Tags</span><span class="act"><span class="btn subtle xs icon"><i class="ic ic-plus s12"></i></span></span></div>' +
+      a.tags.map(function (t) { return '<div class="row"><span class="tagdot" style="background:var(--tag-' + t[1] + ');margin:0 4px"></span><span class="ell">' + t[0] + '</span></div>'; }).join('');
+    $$('.vrow', side).forEach(function (x) { x.classList.toggle('on', x.dataset.view === st.view); });
+    $$('.frow', treeEl).forEach(function (x) {
+      var f = folderById(x.dataset.fid);
+      x.classList.toggle('on', !!f && st.view === 'f:' + f.id);
+    });
+    $('#acctAv').className = 'av s20 ' + a.tile; $('#acctAv').textContent = a.ini; $('#acctName').textContent = a.email;
+    $('#grp').style.display = st.unified ? '' : 'none';
+    $('#grpChev').className = 'ic ' + (st.grpOpen ? 'ic-down' : 'ic-right') + ' s12';
+    $$('.vrow, .grp-div', $('#grp')).forEach(function (x) { x.style.display = st.grpOpen ? '' : 'none'; });
+    $$('.gslot', side).forEach(function (s) { s.innerHTML = cmbIcon(s.dataset.gi); });
+  }
+  function folderById(id) {
+    var a = ACC[st.acc], all = [];
+    a.sys.forEach(function (f) { all.push(f); (f.kids || []).forEach(function (k) { all.push(k); }); });
+    (function walk(list, path) { list.forEach(function (f) { all.push(f); if (f.kids) walk(f.kids, path); }); })(a.own, []);
+    return all.filter(function (f) { return f.id === id; })[0];
+  }
+  function folderPath(id) {
+    var a = ACC[st.acc], found = null;
+    a.sys.forEach(function (f) { if (f.id === id) found = [f.name]; (f.kids || []).forEach(function (k) { if (k.id === id) found = [f.name, k.name]; }); });
+    (function walk(list, path) { list.forEach(function (f) { if (f.id === id) found = path.concat([f.name]); if (f.kids) walk(f.kids, path.concat([f.name])); }); })(a.own, []);
+    return found || [];
+  }
+  function toggleFolder(id, open) {
+    var a = ACC[st.acc], hit = false;
+    a.sys.concat(a.own).forEach(function (f) { if (f.id === id) { f.open = open === undefined ? !f.open : open; hit = true; } });
+    if (!hit) (function walk(list) { list.forEach(function (f) { if (f.id === id) { f.open = open === undefined ? !f.open : open; hit = true; } if (f.kids) walk(f.kids); }); })(a.own);
+    renderTree(); renderStrip(); reveal(id);
+  }
+  function reveal(id) {
+    var el = treeEl.querySelector('.frow[data-fid="' + id + '"]'), sc = $('.sb-scroll'); if (!el || !sc) return;
+    var last = el, n = el.nextElementSibling, pad = parseFloat(getComputedStyle(el).paddingLeft);
+    while (n && n.classList.contains('frow') && parseFloat(getComputedStyle(n).paddingLeft) > pad) { last = n; n = n.nextElementSibling; }
+    var over = last.offsetTop + last.offsetHeight - (sc.scrollTop + sc.clientHeight);
+    if (over > 0) sc.scrollTop += over + 6;
+  }
+
+  /* ---- the sidebar, folded to icons: the same two groups with a divider ---- */
+  function renderStrip() {
+    var a = ACC[st.acc], h = '<span class="btn accent icon" style="width:40px;height:36px;margin:4px 0 8px;flex:none" title="Compose"><i class="ic ic-edit"></i></span>';
+    if (st.unified) {
+      h += '<div class="hr"></div>' +
+        '<div class="row vrow nodrop" data-view="all" data-tip="All inboxes, across 2 accounts">' + cmbIcon('inbox') + '<span class="badge">39</span></div>' +
+        '<div class="row vrow nodrop" data-view="unread" data-tip="Unread, across 2 accounts">' + cmbIcon('unread') + '</div>' +
+        '<div class="row vrow nodrop" data-view="starred-all" data-tip="Starred across accounts">' + cmbIcon('star') + '</div>' +
+        '<div class="row vrow nodrop" data-view="allmail" data-tip="All mail, across 2 accounts">' + cmbIcon('layers') + '</div>' +
+        '<div class="hr grp-line"></div>';
+    }
+    h += a.sys.map(function (f) {
+      return '<div class="row frow" data-fid="' + f.id + '" data-tip="' + f.name + ' in ' + a.email + '"><i class="ic ' + f.icon + ' s18 ' + f.color + '"></i>' +
+        (f.count ? '<span class="badge' + (f.id === 'inbox' ? '' : ' quiet') + '">' + f.count + '</span>' : '') + '</div>';
+    }).join('');
+    h += '<div class="hr"></div>' + a.own.map(function (f) {
+      return '<div class="row" data-tip="' + f.name + ' in ' + a.email + '"><i class="ic ic-folder s18 fc-folder"></i><span class="badge quiet">' + f.count + '</span></div>';
+    }).join('') + '<div class="hr"></div>' +
+      a.tags.map(function (t) { return '<div class="row" data-tip="Tag ' + t[0] + '"><span class="tagdot" style="background:var(--tag-' + t[1] + ')"></span></div>'; }).join('');
+    h += '</div><span class="btn subtle sm icon fold-btn" id="unfoldBtn" title="Open the sidebar"><i class="ic ic-chev-double" style="transform:scaleX(-1)"></i></span>';
+    stripEl.innerHTML = h.replace('<div class="hr"></div>', '<div class="strip-scroll"><div class="hr"></div>');
+    $$('.vrow', stripEl).forEach(function (x) { x.classList.toggle('on', x.dataset.view === st.view); });
+    $$('.frow', stripEl).forEach(function (x) { var f = folderById(x.dataset.fid); x.classList.toggle('on', !!f && st.view === 'f:' + f.id); });
+  }
+
+  /* ---- the list ---- */
+  function rowHTML(m) {
+    return '<div class="mrow' + (m.unread ? ' unread' : '') + (st.open === m.id ? ' on' : '') + '" data-id="' + m.id + '" draggable="true">' +
+      '<span class="udot"></span><span class="av ' + m.tile + '">' + m.ini + '</span><div class="body">' +
+      '<div class="l1"><span class="from">' + m.from + '</span>' + (m.clip ? '<i class="ic ic-clip"></i>' : '') + (m.star ? '<i class="ic ic-star star"></i>' : '') +
+      '<span class="date">' + m.date + '</span>' + (m.n ? '<span class="count">' + m.n + '</span>' : '') + '</div>' +
+      '<div class="l2"><span class="subj">' + m.subj + '</span></div>' +
+      '<div class="l3"><span class="prev">' + m.prev + '</span>' + (m.tag ? '<span class="chip"><span class="tagdot" style="background:var(--tag-' + m.tag[1] + ')"></span>' + m.tag[0] + '</span>' : '') + '</div></div>' +
+      '<span class="hover-acts">' +
+      '<span class="btn subtle icon" data-act="move" title="Move to a folder"><i class="ic ic-move-to"></i></span>' +
+      '<span class="btn subtle icon" data-act="archive" title="Archive"><i class="ic ic-archive"></i></span>' +
+      '<span class="btn subtle icon" data-act="delete" title="Delete"><i class="ic ic-delete"></i></span>' +
+      '<span class="btn subtle icon" data-act="star" title="Star"><i class="ic ic-star"></i></span>' +
+      '<span class="btn subtle icon" data-act="more" title="More"><i class="ic ic-more"></i></span></span></div>';
+  }
+  function renderList() {
+    var rows = rowsFor(st.view, st.acc), a = ACC[st.acc], h = '', g = null;
+    rows.forEach(function (m) { if (m.g !== g) { g = m.g; h += '<div class="dhead">' + g + '</div>'; } h += rowHTML(m); });
+    var name = viewName(st.view);
+    if (!rows.length) h = '<div class="empty"><div class="glyph"><i class="ic ic-inbox s28"></i></div><h3>Nothing here</h3><p>There is no mail in ' + name + '.</p></div>';
+    listEl.innerHTML = h;
+    st.rows = rows;
+    $('#listTitle').textContent = name;
+    $('#titleChev').hidden = sideIsOpen();
+    $('#railBadge').textContent = combined(st.view) ? '39' : a.sys[0].count;
+  }
+  function viewName(view) {
+    if (combined(view)) return VIEW_NAMES[view];
+    if (view.indexOf('f:tag-') === 0) return view.slice(6);
+    var f = folderById(view.slice(2)); return f ? f.name : '';
+  }
+
+  /* ---- the reading pane ---- */
+  function toolbar() {
+    return '<div class="cmdbar"><span class="btn subtle lbl"><i class="ic ic-reply"></i><span>Reply</span></span>' +
+      '<span class="btn subtle icon" title="Reply all (a)"><i class="ic ic-reply-all"></i></span><span class="btn subtle icon" title="Forward (f)"><i class="ic ic-fwd"></i></span><span class="sep-v"></span>' +
+      '<span class="btn subtle icon" title="Archive (e)"><i class="ic ic-archive"></i></span><span class="btn subtle icon" title="Delete (#)"><i class="ic ic-delete"></i></span><span class="btn subtle icon" title="Report spam" data-overflow><i class="ic ic-spam"></i></span><span class="sep-v"></span>' +
+      '<span class="btn subtle lbl" id="tbMove" title="Move to a folder"><i class="ic ic-move-to"></i><span>Move</span><i class="ic ic-down chev"></i></span>' +
+      '<span class="btn subtle icon" title="Tag (l)" data-overflow><i class="ic ic-tag"></i></span><span class="btn subtle icon" title="Mark as unread" data-overflow><i class="ic ic-unread"></i></span><span class="btn subtle icon" title="Star (s)" data-overflow><i class="ic ic-star"></i></span>' +
+      '<span class="grow"></span><span class="btn subtle icon" title="Newer (k)" data-step><i class="ic ic-up"></i></span><span class="btn subtle icon" title="Older (j)" data-step><i class="ic ic-down"></i></span><span class="btn subtle icon" title="More actions"><i class="ic ic-more"></i></span>' +
+      '<span class="btn subtle icon" title="Assistant (Ctrl+Shift+Y)"><svg viewBox="0 0 16 16" aria-hidden="true" style="width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.25;stroke-linejoin:round;stroke-linecap:round"><path d="M2 2.5h12a.5.5 0 0 1 .5.5v10a.5.5 0 0 1-.5.5H2a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5zM10.5 2.5v11"/></svg></span></div><div class="split h"></div>';
+  }
+  function renderReader() {
+    if (!st.open || !findMsg(st.open) || findMsg(st.open).moved) {
+      st.open = null;
+      readerEl.innerHTML = '<div class="empty"><div class="glyph"><i class="ic ic-mail s28"></i></div><h3>No message selected</h3><p>Choose a message in the list to read it here.</p><p class="small"><span class="kbd">j</span> <span class="kbd">k</span> to move, <span class="kbd">Enter</span> to open</p></div><div class="toasts" id="toasts"></div>';
+      renderToast();
+      return;
+    }
+    var m = findMsg(st.open), a = accOf(m), who = m.from.replace(/\s*\(work\)/, ''), company = /^The |^Example /.test(who);
+    var addr = m.id === 'p-digest' || m.id === 'w-digest' || m.id === 'w-welcome' ? 'digest@news.example.net' : company ? 'no-reply@' + a.domain : who.toLowerCase().replace(/[^a-z ]/g, '').replace(/\s+/g, '.') + '@' + a.domain;
+    readerEl.innerHTML = '<section class="reader">' + toolbar() +
+      '<div class="rwrap" style="flex:1;min-height:0;position:relative;display:flex"><div class="rscroll" style="flex:1;min-width:0;overflow-y:auto;scrollbar-width:none">' +
+      '<div class="rhead"><h1 class="rsubj">' + m.subj + '</h1><div class="rfrom"><span class="av ' + m.tile + ' s40">' + m.ini + '</span><div class="who"><div class="hstack gap8"><span class="n">' + who + '</span><span class="a">&lt;' + addr + '&gt;</span></div><div class="a">to me</div></div><span class="when">' + m.date + '</span><span class="btn subtle icon' + (m.star ? ' on' : '') + '"><i class="ic ic-star s14"></i></span></div></div>' +
+      '<div class="rbody"><p>' + m.prev + '</p><p>That is all from me for now. If anything is unclear, a short reply is enough.</p><p>Thanks,<br>' + (company ? who : who.split(' ')[0]) + '</p></div>' +
+      '</div><div class="toasts" id="toasts"></div></div></section>';
+    renderToast();
+  }
+
+  /* ---- moving a message ---- */
+  function renderToast() {
+    var t = $('#toasts'); if (!t || !st.toast) return;
+    t.innerHTML = '<div class="toast">' + st.toast.icon + st.toast.text + ' <span class="link" id="toastUndo">Undo</span><i class="ic ic-close" id="toastX"></i></div>';
+    $('#toastUndo').onclick = function () { var m = st.toast.msg; delete m.moved; st.toast = null; renderList(); renderReader(); };
+    $('#toastX').onclick = function () { st.toast = null; t.innerHTML = ''; };
+  }
+  function moveMessage(id, fid) {
+    var m = allMessages().filter(function (x) { return x.id === id; })[0]; if (!m) return;
+    m.moved = true;
+    var p = folderPath(fid);
+    st.toast = { msg: m, icon: '<i class="ic ic-folder fc-folder"></i>', text: 'Moved to ' + p.join(' \u203a ') };
+    closeFly();
+    if (st.open === id) st.open = null;
+    renderList(); renderReader();
+  }
+  function quickAction(m, act) {
+    if (act === 'star') { m.star = !m.star; renderList(); return; }
+    if (act === 'more') return;
+    m.moved = true;
+    st.toast = { msg: m, icon: '<i class="ic ' + (act === 'archive' ? 'ic-archive' : 'ic-delete') + '"></i>', text: act === 'archive' ? 'Moved to Archive' : 'Moved to Trash' };
+    if (st.open === m.id) st.open = null;
+    renderList(); renderReader();
+  }
+
+  /* ---- the Move flyout: text labels, the account's name, nested folders ---- */
+  function deepMatch(f) {
+    return !st.filter || f.name.toLowerCase().indexOf(st.filter) >= 0 || (f.kids || []).some(deepMatch);
+  }
+  function flyRows(list, depth) {
+    return list.map(function (f) {
+      if (!deepMatch(f)) return '';
+      var pad = 10 + 20 * depth;
+      return '<div class="row" data-fid="' + f.id + '" style="padding-left:' + pad + 'px">' +
+        (f.kids ? '<i class="ic ' + (st.filter || st.mfOpen[f.id] ? 'ic-down' : 'ic-right') + ' s12 leadchev" data-mfchev="' + f.id + '"></i>' : '') +
+        '<i class="ic ic-folder fc-folder"></i><span class="ell">' + (st.filter && f.name.toLowerCase().indexOf(st.filter) >= 0 ? '<mark class="hl">' + f.name + '</mark>' : f.name) + '</span></div>' +
+        (f.kids && (st.filter || st.mfOpen[f.id]) ? flyRows(f.kids, depth + 1) : '');
+    }).join('');
+  }
+  function renderFly() {
+    var a = ACC[st.acc];
+    $('#mfAcct').innerHTML = '<span class="av ' + a.tile + ' s20">' + a.ini + '</span><span>' + a.email + '</span>';
+    var top = a.sys.filter(function (f) { return f.id === 'inbox' || f.id === 'archive'; }).map(function (f) {
+      if (st.filter && f.name.toLowerCase().indexOf(st.filter) < 0) return '';
+      return '<div class="row" data-fid="' + f.id + '"><i class="ic ' + f.icon + ' ' + f.color + '"></i><span class="ell">' + f.name + '</span></div>';
+    }).join('');
+    $('#mfTree').innerHTML = top + flyRows(a.own, 0);
+    $$('#mfTree .row').forEach(function (x) { x.classList.toggle('on', x.dataset.fid === st.moveTo); });
+    $('#mfMove').style.opacity = st.moveTo ? '1' : '.5';
+  }
+  function openFly(id, anchor) {
+    st.moveId = id; st.moveTo = null; st.filter = ''; st.mfOpen = {}; $('#mfFilter').value = '';
+    fly.hidden = false; renderFly();
+    if (!anchor.getBoundingClientRect().width) anchor = anchor.closest('.mrow') || listEl;
+    var wr = win.getBoundingClientRect(), ar = anchor.getBoundingClientRect();
+    var left = Math.max(8, Math.min(ar.left - wr.left - 8, wr.width - 316 - 8));
+    var top = ar.bottom - wr.top + 6; if (top + 470 > wr.height) top = Math.max(8, ar.top - wr.top - 470);
+    fly.style.left = left + 'px'; fly.style.top = top + 'px';
+    $('#mfFilter').focus();
+  }
+  function closeFly() { fly.hidden = true; st.moveId = null; }
+  function confirmFly() { if (st.moveTo && st.moveId) moveMessage(st.moveId, st.moveTo); }
+
+  /* ---- the account menu ---- */
+  function renderMenu(anchor) {
+    anchor = anchor || $('#acctRow');
+    menu.innerHTML = '<div class="mhead">Accounts</div>' + [PERSONAL, WORK].map(function (a) {
+      return '<div class="mi acct" data-acc="' + a.key + '"><span class="av ' + a.tile + ' s20">' + a.ini + '</span><span class="l"><b>' + a.name + '</b><span>' + a.email + '</span></span><span class="hint">' + (st.acc === a.key ? '<span class="dot"></span>' : '') + a.sys[0].count + '</span></div>';
+    }).join('') + '<div class="msep"></div>' +
+      '<div class="mi" data-menu="add"><span class="lead"><i class="ic ic-plus"></i></span><span>Add account</span></div>' +
+      '<div class="mi" data-menu="manage"><span class="lead"><i class="ic ic-gear"></i></span><span>Manage accounts</span></div>' +
+      '<div class="mi" data-menu="unified"><span class="lead"><i class="ic ic-inbox"></i></span><span>Unified inbox</span><span class="hint">' + (st.unified ? '<i class="ic ic-check s12"></i>' : '') + '</span></div>' +
+      '<div class="msep"></div><div class="mi" data-menu="signout"><span class="lead"><i class="ic ic-sign-out"></i></span><span>Sign out of ' + ACC[st.acc].email + '</span></div>';
+    var wr = win.getBoundingClientRect(), ar = anchor.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(ar.left - wr.left, wr.width - 290)) + 'px'; menu.style.top = (ar.bottom - wr.top + 4) + 'px';
+    menu.hidden = false;
+  }
+
+  /* ---- the other option of decision 4: a folder menu under the list title, in the same two groups ---- */
+  function renderFolderMenu() {
+    var a = ACC[st.acc], h = '';
+    var item = function (view, icon, name, count, depth, tip) {
+      var on = st.view === view;
+      return '<div class="mi' + (depth ? ' ind' : '') + (on ? ' on' : '') + '" data-mview="' + view + '"' + (tip ? ' title="' + tip + '"' : '') + '><span class="lead">' + icon + '</span><span class="ell">' + name + '</span>' +
+        (on ? '<span class="hint"><i class="ic ic-check s12"></i></span>' : count ? '<span class="hint">' + count + '</span>' : '') + '</div>';
+    };
+    if (st.unified) {
+      h += '<div class="mhead">Across accounts</div>' +
+        item('all', cmbIcon('inbox'), 'All inboxes', '39', 0) + item('unread', cmbIcon('unread'), 'Unread', '', 0) +
+        item('starred-all', cmbIcon('star'), 'Starred', '', 0) + item('allmail', cmbIcon('layers'), 'All mail', '', 0) + '<div class="msep"></div>';
+    }
+    h += '<div class="mi acct" data-macc><span class="av ' + a.tile + ' s20">' + a.ini + '</span><span class="l"><b>' + a.email + '</b></span><i class="ic ic-down s12 muted"></i></div>';
+    h += a.sys.map(function (f) {
+      return item('f:' + f.id, '<i class="ic ' + f.icon + ' ' + f.color + '"></i>', f.name, f.count ? String(f.count) : '', 0, f.name + ' in ' + a.email) +
+        (f.open ? (f.kids || []).map(function (k) { return item('f:' + k.id, '<i class="ic ' + k.icon + ' ' + k.color + '"></i>', k.name, String(k.count), 1); }).join('') : '');
+    }).join('');
+    h += '<div class="msep"></div><div class="mhead">Folders</div>';
+    (function walk(list, depth) { list.forEach(function (f) {
+      h += item('f:' + f.id, '<i class="ic ic-folder fc-folder"></i>', f.name, String(f.count), depth);
+      if (f.open && f.kids) walk(f.kids, depth + 1);
+    }); })(a.own, 0);
+    h += '<div class="msep"></div><div class="mhead">Tags</div>' + a.tags.map(function (t) {
+      return item('f:tag-' + t[0], '<span class="tagdot" style="background:var(--tag-' + t[1] + ')"></span>', t[0], '', 0);
+    }).join('');
+    var fm = $('#folderMenu'); fm.innerHTML = h;
+    var wr = win.getBoundingClientRect(), tr = $('#listPane .pane-head').getBoundingClientRect();
+    fm.style.left = (tr.left - wr.left + 4) + 'px'; fm.style.top = (tr.bottom - wr.top + 4) + 'px';
+    fm.style.maxHeight = Math.min(600, wr.height - (tr.bottom - wr.top) - 16) + 'px'; fm.style.overflow = 'auto'; fm.style.scrollbarWidth = 'none';
+    fm.hidden = false;
+  }
+  function closeMenu() { menu.hidden = true; $('#folderMenu').hidden = true; }
+
+  /* ---- the frame ---- */
+  function renderFrame() {
+    win.dataset.w = st.w; win.classList.toggle('side-open', sideIsOpen());
+    $$('#segW span').forEach(function (s) { s.classList.toggle('on', +s.dataset.w === st.w); });
+    $('#titleChev').hidden = sideIsOpen();
+    var a = ACC[st.acc], av = $('#railAv'); av.className = 'av s28 ' + a.tile; av.textContent = a.ini;
+    var open = sideIsOpen();
+    if (st.w === 1280) status.innerHTML = open ? '<b>1280 px, sidebar open.</b> The combined group sits above the account\u2019s name.' : '<b>1280 px, sidebar folded to icons.</b> A divider separates the two groups; rest on an icon for its name, or press the list title for a folder menu.';
+    else status.innerHTML = open ? '<b>900 px, sidebar opened from the strip.</b> Text labels, the same two groups. It folds again after you choose.' : '<b>900 px, folded by itself.</b> Each combined view keeps its glyph and stacked mark. Press \u00bb at the foot of the strip for the whole sidebar, or the list title for a folder menu.';
+  }
+  function renderAll() { renderFrame(); renderTree(); renderStrip(); renderList(); renderReader(); }
+
+  /* ---- events ---- */
+  $$('#segW span').forEach(function (s) { s.onclick = function () { if (+s.dataset.w === st.w) return; st.w = +s.dataset.w; st.tempOpen = false; closeFly(); closeMenu(); renderAll(); }; });
+  function goView(view) {
+    st.view = view; st.open = null; closeFly(); closeMenu();
+    if (st.w <= 900 && st.tempOpen) st.tempOpen = false;       // the strip's sidebar folds after one choice
+    renderAll();
+  }
+  side.addEventListener('click', function (e) {
+    var chev = e.target.closest('[data-chev]'); if (chev) { toggleFolder(chev.dataset.chev); return; }
+    if (e.target.closest('#grpHead')) { st.grpOpen = !st.grpOpen; renderTree(); return; }
+    var mfchev = e.target.closest('[data-mfchev]'); if (mfchev) return;
+    var v = e.target.closest('.vrow'); if (v) { goView(v.dataset.view); return; }
+    var f = e.target.closest('.frow'); if (f) { goView('f:' + f.dataset.fid); return; }
+    if (e.target.closest('#acctRow')) { renderMenu(); e.stopPropagation(); return; }
+    if (e.target.closest('#foldBtn')) { setSideOpen(false); return; }
+    if (e.target.closest('#unfoldBtn')) { setSideOpen(true); return; }
+    var tg = e.target.closest('.tagdot'); if (tg) return;
+  });
+  $('#folderMenu').addEventListener('click', function (e) {
+    if (e.target.closest('[data-macc]')) { $('#folderMenu').hidden = true; renderMenu(e.target.closest('[data-macc]')); return; }
+    var it = e.target.closest('[data-mview]'); if (!it) return;
+    goView(it.dataset.mview);
+  });
+  menu.addEventListener('click', function (e) {
+    var a = e.target.closest('[data-acc]'); if (a) { st.acc = a.dataset.acc; st.view = 'f:inbox'; st.open = null; closeMenu(); renderAll(); return; }
+    var m = e.target.closest('[data-menu]'); if (!m) return;
+    if (m.dataset.menu === 'unified') { st.unified = !st.unified; if (!st.unified && combined(st.view)) st.view = 'f:inbox'; closeMenu(); renderAll(); return; }
+    closeMenu();
+  });
+  listEl.addEventListener('click', function (e) {
+    var act = e.target.closest('[data-act]'), row = e.target.closest('.mrow'); if (!row) return;
+    var m = findMsg(row.dataset.id); if (!m) return;
+    if (act) { if (act.dataset.act === 'move') openFly(m.id, act); else quickAction(m, act.dataset.act); return; }
+    if (st.open === m.id) return;
+    st.open = m.id; closeFly(); renderList(); renderReader();
+  });
+  readerEl.addEventListener('click', function (e) { var b = e.target.closest('#tbMove'); if (b && st.open) openFly(st.open, b); });
+  $('#listPane .pane-head').addEventListener('click', function (e) {
+    if (e.target.closest('#listTitle') || e.target.closest('#titleChev')) { if (sideIsOpen()) return; $('#folderMenu').hidden ? renderFolderMenu() : closeMenu(); }
+  });
+
+  /* drag a message onto a folder in the sidebar */
+  var dragId = null, dwell = null, dropFid = null;
+  function clearDrop() { dropFid = null; $$('.row.drop', side).forEach(function (x) { x.classList.remove('drop'); }); }
+  listEl.addEventListener('dragstart', function (e) {
+    var row = e.target.closest('.mrow'); if (!row) return;
+    dragId = row.dataset.id; row.classList.add('drag-src');
+    try { e.dataTransfer.setData('text/plain', dragId); e.dataTransfer.effectAllowed = 'move'; } catch (x) { }
+    win.classList.add('dragging'); closeFly(); closeMenu();
+  });
+  function endDrag() { dragId = null; clearTimeout(dwell); win.classList.remove('dragging'); clearDrop(); $$('.drag-src').forEach(function (x) { x.classList.remove('drag-src'); }); }
+  listEl.addEventListener('dragend', endDrag);
+  side.addEventListener('dragover', function (e) {
+    var f = e.target.closest('.frow'); if (!f || !dragId) return;
+    e.preventDefault(); try { e.dataTransfer.dropEffect = 'move'; } catch (x) { }
+    if (dropFid !== f.dataset.fid) { clearDrop(); dropFid = f.dataset.fid; f.classList.add('drop'); arm(f); }
+  });
+  side.addEventListener('drop', function (e) {
+    var f = e.target.closest('.frow'); if (!f || !dragId) return;
+    e.preventDefault(); var id = dragId; endDrag(); moveMessage(id, f.dataset.fid);
+  });
+  function arm(f) {
+    clearTimeout(dwell);
+    var fd = folderById(f.dataset.fid); if (!fd || !fd.kids || fd.open) return;
+    dwell = setTimeout(function () { toggleFolder(fd.id, true); if (dropFid) { var again = $('.frow[data-fid="' + dropFid + '"]', side); if (again) again.classList.add('drop'); } }, 700);
+  }
+  treeEl.addEventListener('dragleave', function (e) { if (!treeEl.contains(e.relatedTarget)) { clearTimeout(dwell); clearDrop(); } });
+
+  /* names when you rest on a folded icon */
+  stripEl.addEventListener('mouseover', function (e) {
+    var s = e.target.closest('[data-tip]'); if (!s) { tip.hidden = true; return; }
+    var wr = win.getBoundingClientRect(), sr = s.getBoundingClientRect();
+    tip.textContent = s.dataset.tip; tip.hidden = false;
+    tip.style.left = (sr.right - wr.left + 8) + 'px'; tip.style.top = (sr.top - wr.top + 4) + 'px';
+  });
+  stripEl.addEventListener('mouseleave', function () { tip.hidden = true; });
+
+  /* the Move flyout */
+  $('#mfTree').addEventListener('click', function (e) {
+    var c = e.target.closest('[data-mfchev]'); if (c) { st.mfOpen[c.dataset.mfchev] = !st.mfOpen[c.dataset.mfchev]; renderFly(); return; }
+    var row = e.target.closest('.row'); if (!row) return;
+    st.moveTo = row.dataset.fid; renderFly();
+  });
+  $('#mfTree').addEventListener('dblclick', function (e) { var row = e.target.closest('.row'); if (row && st.moveId) moveMessage(st.moveId, row.dataset.fid); });
+  $('#mfFilter').oninput = function () { st.filter = this.value.trim().toLowerCase(); renderFly(); };
+  $('#mfFilter').onkeydown = function (e) { if (e.key === 'Enter') confirmFly(); if (e.key === 'Escape') closeFly(); };
+  $('#mfMove').onclick = confirmFly;
+  $('#mfCancel').onclick = closeFly;
+  $('#mfNew').onclick = function () { var a = ACC[st.acc]; var id = 'new' + Date.now(); a.own[0].kids = a.own[0].kids || []; a.own[0].kids.push({ id: id, name: 'New folder', count: 0 }); a.own[0].open = true; st.mfOpen[a.own[0].id] = true; st.moveTo = id; st.filter = ''; $('#mfFilter').value = ''; renderFly(); renderTree(); renderStrip(); };
+  /* A click that redraws the flyout's tree detaches its own target before it reaches the document, so look at
+     the path the event was sent along, not at where the target is now. */
+  function sentAlong(e, el, sel) {
+    var path = e.composedPath ? e.composedPath() : [];
+    if (path.indexOf(el) >= 0) return true;
+    return path.some(function (n) { return n instanceof Element && n.matches(sel); });
+  }
+  document.addEventListener('click', function (e) {
+    if (!fly.hidden && !sentAlong(e, fly, '[data-act="move"], #tbMove')) closeFly();
+    if (!menu.hidden && !sentAlong(e, menu, '#acctRow, [data-macc]')) closeMenu();
+    if (!$('#folderMenu').hidden && !sentAlong(e, $('#folderMenu'), '#listTitle, #titleChev')) closeMenu();
+  });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { closeFly(); closeMenu(); } });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
