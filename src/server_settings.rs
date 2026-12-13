@@ -614,6 +614,8 @@ pub fn set_account(cache: &Shared, key: &str) {
     k.new_book.clear();
     k.contact_categories = None;
     k.mailboxes.clear();
+    k.calendars.clear();
+    k.new_cal.clear();
     k.filters_loaded = false;
     k.filter_state.clear();
     k.rule_editor = None;
@@ -960,9 +962,11 @@ pub fn load(tab: &str, c: &Client, cache: &Shared) {
             }
             "calendars" => {
                 let acc = c.personal_account_for(crate::calendar::CAL).ok_or("This login has no personal calendar account.")?;
-                let r = c.call(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "color", "isDefault", "isVisible", "isSubscribed", "sortOrder", "myRights", "description"]}, "c"]]))?;
+                let r = c.call(json!([["Calendar/get", {"accountId": acc, "ids": null, "properties": ["id", "name", "color", "isDefault", "isVisible", "isSubscribed", "sortOrder", "myRights", "description", "defaultAlertsWithTime", "defaultAlertsWithoutTime"]}, "c"]]))?;
                 if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
-                cache.lock().unwrap_or_else(|e| e.into_inner()).calendars = sorted_calendars(r[0][1]["list"].as_array().map(|a| a.as_slice()).unwrap_or(&[]));
+                let calendars = r[0][1]["list"].as_array().ok_or("The server did not return the calendars.")?;
+                let mut k = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if k.account == key && k.vac_epoch == epoch { k.calendars = sorted_calendars(calendars); }
             }
             "addressbooks" => {
                 let acc = c.personal_account_for(crate::contacts::CAP).ok_or("This login has no personal address books.")?;
@@ -1252,7 +1256,8 @@ pub fn rows(tab: &str, cache: &Shared, prefs: &crate::settings::Settings) -> Opt
                 out.push(row("text", &format!("server.cal.rename:{id}"), "Name", "", name, false));
                 let color = cal["color"].as_str().unwrap_or("#3b82f6").to_lowercase();
                 let mut labels: Vec<&str> = CAL_COLORS.iter().map(|c| c.1).collect();
-                let idx = CAL_COLORS.iter().position(|c| c.0 == color).unwrap_or_else(|| { labels.push("Custom"); labels.len() - 1 });
+                let idx = CAL_COLORS.iter().position(|c| c.0 == color).unwrap_or(labels.len());
+                labels.push("Custom");
                 let mut r = sel(&format!("server.cal.color:{id}"), "Colour", &labels, idx as i32);
                 r.text = s(&color);
                 out.push(r);
@@ -1848,7 +1853,7 @@ fn button_impl(key: &str, cache: &Shared, confirmed: bool) -> Option<crate::secu
         if name.is_empty() { return None; }
         return Some(Box::new(move |c: &Client, k: &Shared| {
             let n = if book { k.lock().unwrap_or_else(|e| e.into_inner()).books.len() } else { k.lock().unwrap_or_else(|e| e.into_inner()).calendars.len() };
-            let obj = if book { json!({"name": name}) } else { json!({"name": name, "color": CAL_COLORS[n % CAL_COLORS.len()].0, "isVisible": true}) };
+            let obj = if book { json!({"name": name}) } else { calendar_create(&name, CAL_COLORS[n % CAL_COLORS.len()].0) };
             collection_set(c, book, json!({"create": {"n": obj}}))?;
             let mut g = k.lock().unwrap_or_else(|e| e.into_inner());
             if book { g.new_book.clear() } else { g.new_cal.clear() }
@@ -2455,7 +2460,9 @@ impl<J> PendingJobs<J> {
 /// Calendar/set or AddressBook/set with the account filled in; the first SetError is the error.
 pub fn collection_set(c: &Client, book: bool, mut args: Value) -> Result<(), String> {
     let (method, cap) = if book { ("AddressBook/set", "urn:ietf:params:jmap:contacts") } else { ("Calendar/set", "urn:ietf:params:jmap:calendars") };
-    args["accountId"] = json!(c.account_for(cap));
+    args["accountId"] = json!(if book { c.account_for(cap) } else {
+        c.personal_account_for(cap).ok_or("This login has no personal calendar account.")?
+    });
     let r = c.call(json!([[method, args, "s"]]))?;
     if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
     for k in ["notCreated", "notUpdated", "notDestroyed"] {
@@ -2500,6 +2507,26 @@ pub(crate) fn change_book(c: &Client, change: BookChange) -> Result<(), String> 
         }
         _ => Err("Enter an address book name.".into()),
     }
+}
+
+pub(crate) fn calendar_create(name: &str, color: &str) -> Value {
+    json!({"name": name, "color": color, "isVisible": true})
+}
+
+/// Read the affected calendars on the write worker, then apply a Calendar/set guarded
+/// by that read's state. The normal Settings write queue reloads after either outcome.
+pub(crate) fn calendar_update(
+    c: &Client, ids: Option<&[String]>, properties: &[&str],
+    plan: impl FnOnce(&[Value]) -> Result<Value, String>,
+) -> Result<(), String> {
+    let account = c.personal_account_for(crate::calendar::CAL).ok_or("This login has no personal calendar account.")?;
+    let r = c.call(json!([["Calendar/get", {"accountId": account, "ids": ids, "properties": properties}, "c"]]))?;
+    if r[0][0] == "error" { return Err(crate::jmap::method_error(&r[0][1])); }
+    let state = r[0][1]["state"].as_str().ok_or("The server did not return a calendar state.")?;
+    let list = r[0][1]["list"].as_array().ok_or("The server did not return the calendars.")?;
+    let update = plan(list)?;
+    if update.as_object().is_some_and(|m| m.is_empty()) { return Ok(()); }
+    collection_set(c, false, json!({"ifInState": state, "update": update}))
 }
 
 /// Make a calendar / address book the default. Stalwart sets it through the

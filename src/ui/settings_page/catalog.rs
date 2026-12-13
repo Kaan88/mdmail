@@ -69,7 +69,12 @@ fn extra(page: &str) -> &'static [(&'static str, &'static str)] {
         ],
         settings::page::COMPOSING => &[("Email templates", "templates new template edit template delete template save template placeholders favourite Bulwark")],
         settings::page::RECOVERY => &[("Recover deleted items", "restore recoverable messages deleted mail load more sign in again")],
-        settings::page::CALENDAR => &[("Calendars", "new calendar create calendar name colour show in calendar default calendar set as default delete calendar")],
+        settings::page::CALENDAR => &[
+            ("Your calendars", "new calendar create calendar name colour color show in calendar default calendar set as default delete calendar default reminders timed all-day drag reorder sort order"),
+            ("Views & hours", "calendar views working hours first day of week"),
+            ("Invitations, birthdays & tasks", "event alerts reminder sound calendar notifications"),
+            ("Use calendars in other apps (CalDAV)", "caldav server settings"),
+        ],
         settings::page::CONTACTS => &[
             ("Address books", "new address book create address book name default address book set as default delete address book"),
             ("Contact categories", "rename category remove category keywords categories"),
@@ -324,6 +329,8 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
         super::YOUR_ADDRESSES => Some((settings::page::ACCOUNT, "Your addresses")),
         "externalContentPolicy" => Some((settings::page::PRIVACY, "Remote content")),
         "trustedSenders" | "trustedSendersText" => Some((settings::page::PRIVACY, "Trusted senders")),
+        "calendar.link.caldav" => Some((settings::page::SECURITY, "Use your mail in other apps")),
+        "calendar.link.notifications" => Some((settings::page::NOTIFICATIONS, "Calendar notifications")),
         _ => None,
     };
     if let Some((page, label)) = fixed { return Some((page, label.into())); }
@@ -333,7 +340,7 @@ pub(super) fn deep_link(key: &str) -> Option<(&'static str, String)> {
     })
 }
 
-pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::FILTERS | settings::page::VACATION | settings::page::RECOVERY | settings::page::CONTACTS) }
+pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECURITY | settings::page::FOLDERS | settings::page::FILTERS | settings::page::VACATION | settings::page::RECOVERY | settings::page::CONTACTS | settings::page::CALENDAR) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }

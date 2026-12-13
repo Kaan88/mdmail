@@ -791,7 +791,7 @@ pub const PAGES: [PageDef; 22] = [
     PageDef { id: page::FILTERS, label: "Filters", group: "mail", parts: &[all("filters")], aliases: &["rules"], earlier_names: &["Rules & auto-reply", "Filters & out of office", "Rules"] },
     PageDef { id: page::VACATION, label: "Out of office", group: "mail", parts: &[all("vacation")], aliases: &[], earlier_names: &["Rules & auto-reply", "Filters & out of office", "auto-reply"] },
     PageDef { id: page::RECOVERY, label: "Recover deleted items", group: "mail", parts: &[all("recover")], aliases: &["recover", "recover-deleted-items"], earlier_names: &[] },
-    PageDef { id: page::CALENDAR, label: "Calendar", group: "apps", parts: &[all("calendar"), all("calendars")], aliases: &["calendars"], earlier_names: &[] },
+    PageDef { id: page::CALENDAR, label: "Calendar", group: "apps", parts: &[all("calendars"), all("calendar")], aliases: &["calendars"], earlier_names: &[] },
     PageDef { id: page::CONTACTS, label: "Contacts", group: "apps", parts: &[all("contacts"), all("addressbooks")], aliases: &["addressbooks"], earlier_names: &[] },
     PageDef { id: page::FILES, label: "Files", group: "apps", parts: &[all("files")], aliases: &[], earlier_names: &[] },
     PageDef { id: page::AI, label: "AI Assistant", group: "apps", parts: &[all("ai")], aliases: &[], earlier_names: &[] },

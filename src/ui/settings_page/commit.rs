@@ -30,9 +30,10 @@ fn in_form(key: &str) -> bool {
 pub fn of(r: &SettingRow) -> Option<Commit> {
     match r.kind.as_str() {
         "section" | "empty" | "value" | "meter" | "vacation-space" | "vacation-template"
-        | "vacation-preview" | "vacation-forward-save" => None,
+        | "vacation-preview" | "vacation-forward-save" | "calendar-day" => None,
         // a multi-line row opens an editor with its own Save and Cancel
         "textarea" => Some(Commit::Form),
+        _ if r.key.starts_with("calendar.draft.") || r.key.starts_with("calendar.alert:") => Some(Commit::Form),
         _ if in_form(&r.key) => Some(Commit::Form),
         "text" | "password" => Some(Commit::Field),
         _ => Some(Commit::Immediate),

@@ -1,0 +1,1641 @@
+//! Calendar settings. Local preferences still use the Settings form and its usual commit path.
+
+use super::*;
+use crate::server_settings::{self as server, CAL_COLORS};
+use crate::ui::{icons, press::Press};
+use mdshared_ui::{cursor::Cursor, gfx::Rgb, tooltip::Over};
+use serde_json::Map;
+use std::sync::Arc;
+
+pub(super) const COLUMN: f32 = 720.0;
+const HEADING: &str = "calendar.new";
+const DAYS: &str = "calendar.working-days";
+const SAVE: &str = "calendar.save";
+const COLOR: &str = "calendar.draft.color";
+const HEX: &str = "calendar.draft.hex";
+const NAME: &str = "server.cal.newname";
+const VISIBLE: &str = "calendar.draft.visible";
+const ALERTS: [&str; 2] = ["defaultAlertsWithTime", "defaultAlertsWithoutTime"];
+const GRIP: &str = "M5 4h.1M5 8h.1M5 12h.1M10 4h.1M10 8h.1M10 12h.1";
+const CHANGED: &str = "The calendars changed on the server. Check the updated list and try again.";
+const TIMED: [(&str, &str); 7] = [
+    ("At time of event", "PT0S"),
+    ("5 minutes before", "-PT5M"),
+    ("10 minutes before", "-PT10M"),
+    ("15 minutes before", "-PT15M"),
+    ("30 minutes before", "-PT30M"),
+    ("1 hour before", "-PT1H"),
+    ("1 day before", "-P1D"),
+];
+const ALL_DAY: [(&str, &str); 4] = [
+    ("At 9:00 on the day", "PT9H"),
+    ("At 9:00 the day before", "-PT15H"),
+    ("2 days before", "-P2D"),
+    ("1 week before", "-P1W"),
+];
+
+fn presets(group: usize) -> &'static [(&'static str, &'static str)] {
+    if group == 0 {
+        &TIMED
+    } else {
+        &ALL_DAY
+    }
+}
+
+fn alert(offset: &str) -> Value {
+    json!({"@type": "Alert", "action": "display",
+        "trigger": {"@type": "OffsetTrigger", "offset": offset, "relativeTo": "start"}})
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Action {
+    New,
+    Grip,
+    Color,
+    Edit,
+    Reminders,
+    Default,
+    Delete,
+    Visible,
+    Up,
+    Down,
+    Day,
+}
+
+impl Action {
+    fn title(self) -> &'static str {
+        match self {
+            Self::New => "New calendar",
+            Self::Grip => "Drag to reorder. Use Alt+Up or Alt+Down on a focused calendar.",
+            Self::Color => "Change colour",
+            Self::Edit => "Edit calendar",
+            Self::Reminders => "Default reminders",
+            Self::Default => "Set as default",
+            Self::Delete => "Delete calendar",
+            Self::Visible => "Show in calendar",
+            Self::Up => "Move up",
+            Self::Down => "Move down",
+            Self::Day => "Working day",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Hit {
+    row: usize,
+    action: Action,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Editor {
+    New,
+    Edit,
+    Color,
+    Reminders,
+    Delete,
+}
+
+struct Panel {
+    editor: Editor,
+    id: String,
+    epoch: u64,
+    before: Value,
+    draft: Value,
+    custom: bool,
+}
+
+impl Panel {
+    fn new(editor: Editor, id: &str, epoch: u64, before: Value) -> Self {
+        let custom = palette_index(before["color"].as_str().unwrap_or_default()) == CAL_COLORS.len();
+        let draft = before.clone();
+        Self { editor, id: id.into(), epoch, before, draft, custom }
+    }
+}
+
+type Order = Vec<(String, Option<i64>)>;
+
+struct Drag {
+    row: usize,
+    start: f32,
+    order: Order,
+}
+
+#[derive(Default)]
+pub(super) struct View {
+    panel: Option<Panel>,
+    saving: Option<Arc<()>>,
+    error: String,
+    body: Rect,
+    cards: Vec<(usize, Rect)>,
+    hits: Vec<(Hit, Rect)>,
+    press: Press<Hit>,
+    pointer: Option<(f32, f32)>,
+    drag: Option<Drag>,
+    order: Order,
+    day: usize,
+    card_action: usize,
+    focus: Option<String>,
+}
+
+impl View {
+    fn at(&self, x: f32, y: f32) -> Option<Hit> {
+        self.body.contains(x, y).then(|| self.hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)).flatten()
+    }
+
+    fn gap(&self, x: f32, y: f32) -> Option<(usize, f32)> {
+        if !self.body.contains(x, y) {
+            return None;
+        }
+        let (_, first) = self.cards.first()?;
+        let (_, last) = self.cards.last()?;
+        if x < first.x || x > first.right() || y < first.y - 10.0 || y > last.bottom() + 10.0 {
+            return None;
+        }
+        Some(
+            self.cards
+                .iter()
+                .enumerate()
+                .find(|(_, (_, rect))| y < rect.cy())
+                .map_or((self.cards.len(), last.bottom()), |(index, (_, rect))| (index, rect.y)),
+        )
+    }
+
+    pub(super) fn cancel(&mut self) -> bool {
+        self.drag.take().is_some() | self.press.cancel()
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.cancel();
+        self.hits.clear();
+        self.cards.clear();
+    }
+}
+
+fn palette_index(color: &str) -> usize {
+    CAL_COLORS.iter().position(|(hex, _)| color.eq_ignore_ascii_case(hex)).unwrap_or(CAL_COLORS.len())
+}
+
+fn custom_color(color: &str) -> Option<&str> {
+    let hex = color.trim().strip_prefix('#')?;
+    (matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| color.trim())
+}
+
+fn button(key: &str, label: &str, desc: &str, title: &str) -> SettingRow {
+    row_of("button", key.into(), label, desc, title)
+}
+
+fn section(label: &str, desc: &str) -> SettingRow {
+    row_of("section", String::new(), label, desc, "")
+}
+
+fn order_of(list: &[Value]) -> Order {
+    server::sorted_calendars(list)
+        .into_iter()
+        .filter_map(|cal| Some((cal["id"].as_str()?.to_string(), cal["sortOrder"].as_i64())))
+        .collect()
+}
+
+fn moved(order: &Order, id: &str, gap: usize) -> Option<Vec<String>> {
+    let from = order.iter().position(|(key, _)| key == id)?;
+    if gap > order.len() || gap == from || gap == from + 1 {
+        return None;
+    }
+    let mut ids: Vec<_> = order.iter().map(|(id, _)| id.clone()).collect();
+    let id = ids.remove(from);
+    ids.insert(gap - usize::from(gap > from), id);
+    Some(ids)
+}
+
+fn reorder_patch(live: &[Value], before: &Order, moved_id: &str, ids: &[String]) -> Result<Value, String> {
+    if order_of(live) != *before {
+        return Err(CHANGED.into());
+    }
+    let index = ids.iter().position(|id| id == moved_id).ok_or(CHANGED)?;
+    let rank = |id: &String| before.iter().find(|(key, _)| key == id).and_then(|(_, rank)| *rank).unwrap_or(0);
+    let lower = index.checked_sub(1).map_or(0, |i| rank(&ids[i]).saturating_add(1));
+    let upper = ids.get(index + 1).map_or(i64::from(i32::MAX), |id| rank(id).saturating_sub(1));
+    if lower >= 0 && lower <= upper && lower <= i64::from(i32::MAX) {
+        // Prefer a single write. Leave some room on either side for subsequent moves.
+        let value = if index + 1 == ids.len() { lower } else { lower + (upper.min(i64::from(i32::MAX)) - lower) / 2 };
+        return Ok(json!({moved_id: {"sortOrder": value}}));
+    }
+    // Use the old slots when their values are distinct. Tied or missing values need
+    // distinct ranks so the server and other clients agree.
+    let ranks: Vec<_> = before.iter().map(|(_, rank)| rank.unwrap_or(0)).collect();
+    let distinct = ranks.windows(2).all(|r| r[0] < r[1]) && ranks.iter().all(|&r| r >= 0);
+    let mut update = Map::new();
+    for (i, id) in ids.iter().enumerate() {
+        let rank = if distinct { ranks[i] } else { i as i64 };
+        if live.iter().find(|cal| cal["id"] == *id).is_none_or(|cal| cal["sortOrder"].as_i64().unwrap_or(0) != rank) {
+            update.insert(id.clone(), json!({"sortOrder": rank}));
+        }
+    }
+    Ok(Value::Object(update))
+}
+
+/// Prepare a Calendar settings save for the shared worker, with no optimistic cache changes.
+pub(in crate::ui) fn write(key: &str, data: Value) -> crate::security::Job {
+    if key == "server.cal.create" {
+        return Box::new(move |client, cache| {
+            server::collection_set(client, false, json!({"create": {"n": data}}))?;
+            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.account == client.state_key() {
+                cache.new_cal.clear();
+            }
+            Ok(())
+        });
+    }
+    if key == "server.cal.order" {
+        return Box::new(move |client, _| {
+            let before: Order = serde_json::from_value(data["before"].clone()).map_err(|e| e.to_string())?;
+            let id = data["id"].as_str().unwrap_or("");
+            let ids = moved(&before, id, data["gap"].as_u64().unwrap_or(0) as usize).ok_or_else(|| CHANGED.to_string())?;
+            server::calendar_update(client, None, &["id", "name", "sortOrder"], |live| {
+                reorder_patch(live, &before, id, &ids)
+            })
+        });
+    }
+    let id = key.split_once(':').map_or("", |(_, id)| id).to_string();
+    Box::new(move |client, _| {
+        let patch = data["patch"].as_object().ok_or("Missing calendar changes.")?;
+        let mut properties = vec!["id"];
+        properties.extend(patch.keys().map(String::as_str));
+        server::calendar_update(client, Some(&[id.clone()]), &properties, |live| {
+            let calendar = live.iter().find(|cal| cal["id"] == id).ok_or(CHANGED)?;
+            if patch.keys().any(|field| calendar[field] != data["before"][field]) {
+                return Err(CHANGED.into());
+            }
+            Ok(json!({id: patch}))
+        })
+    })
+}
+
+pub(super) fn advanced(row: &SettingRow) -> bool {
+    matches!(
+        row.key.as_str(),
+        "calendarMonthTimedEvents" | "calendarFreeScroll" | "calendarHoverPreview" | "calendar.link.caldav"
+    )
+}
+
+pub(super) fn hide_advanced(rows: &mut Vec<SettingRow>) {
+    rows.retain(|row| !advanced(row));
+}
+
+pub(super) fn stable_row(row: &SettingRow) -> bool {
+    matches!(row.kind.as_str(), "calendar-card" | "calendar-heading")
+        || matches!(row.key.as_str(), NAME | SAVE | COLOR | HEX | VISIBLE)
+        || row.key.starts_with("server.cal.rename:")
+        || row.key.starts_with("calendar.alert:")
+        || row.key.starts_with("calendar.add-alert:")
+}
+
+/// Build the searchable rows before disclosure or the Advanced switch removes anything.
+pub(super) fn catalog_rows(rows: &mut Vec<SettingRow>, prefs: &Settings) {
+    let at = rows.iter().position(|r| r.kind == "section" && r.label == "Views").unwrap_or(rows.len());
+    rows.insert(
+        at,
+        button(
+            "calendar.link.caldav",
+            "Use calendars in other apps (CalDAV)",
+            "Server address and app passwords for phone or desktop calendar apps.",
+            "Server settings",
+        ),
+    );
+    if let Some(views) = rows.get_mut(at + 1) {
+        views.label = "Views & hours".into();
+        views.desc = "Choose how Calendar opens, how long new events last and what the grid shows.".into();
+    }
+    let first = match prefs.int("firstDayOfWeek", 1) {
+        6 => "Saturday",
+        0 => "Sunday",
+        _ => "Monday",
+    };
+    let at = rows.iter().position(|r| r.kind == "section" && r.label == "Working days").unwrap_or(rows.len());
+    rows.insert(
+        at,
+        button(
+            "calendar.link.first",
+            "First day of week",
+            &format!("{first}. Used by the calendar grid and working days below."),
+            "In General",
+        ),
+    );
+    rows.push(button(
+        "calendar.link.notifications",
+        "Event alerts & reminder sound",
+        "Desktop calendar notifications and audio for upcoming events.",
+        "In Notifications",
+    ));
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows.drain(..) {
+        if row.label == "Calendars" && row.kind == "section" {
+            row.label = "Your calendars".into();
+            row.desc = "Manage calendars on this account. Drag a row’s grip to reorder.".into();
+        }
+        let calendar = row.key.strip_prefix("calset:").map(str::to_string);
+        if row.key.starts_with("server.cal.delete:") {
+            row.label = "Delete calendar".into();
+        }
+        if row.label == "Could not load from the server" {
+            row.text = std::mem::take(&mut row.desc);
+        }
+        if row.key == "calendarViewMode" {
+            row.desc = "Changing the view in Calendar updates this setting too.".into();
+        }
+        out.push(row);
+        if let Some(id) = calendar {
+            out.push(button(
+                &format!("calendar.reminders:{id}"),
+                "Default reminders",
+                "Timed and all-day events",
+                "Edit reminders",
+            ));
+            out.push(button(&format!("calendar.reorder:{id}"), "Reorder calendars", "", "Go to calendar row"));
+        }
+    }
+    *rows = out;
+}
+
+impl Page {
+    pub(super) fn calendar_rows(&mut self, rows: &mut Vec<SettingRow>) {
+        if !self.query.is_empty() {
+            return;
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        let source = self.srv.as_ref().map(|srv| srv.lock().unwrap_or_else(|e| e.into_inner()));
+        let calendars = source.as_ref().map_or(&[][..], |k| k.calendars.as_slice());
+        self.calendar.order = order_of(calendars);
+        let loading = self.waits_for_server() && source.as_ref().is_some_and(|k| !k.demo && k.error.is_empty());
+        let panel = self.calendar.panel.as_ref().filter(|p| source.as_ref().is_some_and(|k| k.sec.epoch == p.epoch));
+        let account_caption = panel.and_then(|_| self.editor_account_caption());
+        for mut row in rows.drain(..) {
+            if row.kind == "section" && row.label == "Your calendars" && !row.desc.starts_with("Sign in") {
+                if loading {
+                    row.desc = "Reading calendars from your mail server…".into();
+                }
+                if calendars.is_empty() && !loading && source.as_ref().is_some_and(|k| k.error.is_empty()) {
+                    row.desc = "Create a calendar to organise your events.".into();
+                }
+                row.kind = "calendar-heading".into();
+                row.key = HEADING.into();
+                row.text = Action::New.title().into();
+                out.push(row);
+                if let Some(panel) = panel.filter(|p| p.editor == Editor::New) {
+                    self.calendar.panel_rows(&mut out, panel, account_caption.as_deref());
+                }
+                continue;
+            }
+            if let Some(id) = row.key.strip_prefix("calset:") {
+                let id = id.to_string();
+                let Some(cal) = calendars.iter().find(|cal| cal["id"] == id) else {
+                    continue;
+                };
+                row.kind = "calendar-card".into();
+                row.text = cal["color"].as_str().unwrap_or(CAL_COLORS[0].0).into();
+                row.on = cal["isVisible"] != false;
+                row.index = i32::from(cal["isDefault"] == true);
+                out.push(row);
+                if let Some(panel) = panel.filter(|p| p.id == id) {
+                    self.calendar.panel_rows(&mut out, panel, account_caption.as_deref());
+                }
+                continue;
+            }
+            if row.key.starts_with("server.cal.")
+                || row.key.starts_with("calendar.reminders:")
+                || row.key.starts_with("calendar.reorder:")
+            {
+                continue;
+            }
+            if row.key.starts_with("workday:") {
+                if !out.iter().any(|r| r.key == DAYS) {
+                    out.push(row_of(
+                        "calendar-days",
+                        DAYS.into(),
+                        "Your working days",
+                        "Use Left or Right to choose a day, then Space to toggle it.",
+                        "",
+                    ));
+                }
+                row.kind = "calendar-day".into();
+            }
+            out.push(row);
+        }
+        *rows = out;
+    }
+}
+
+impl View {
+    fn panel_rows(&self, out: &mut Vec<SettingRow>, panel: &Panel, account_caption: Option<&str>) {
+        let Panel { editor, draft, before, .. } = panel;
+        let name = before["name"].as_str().unwrap_or("Calendar");
+        let caption = |description: &str| match account_caption {
+            Some(account) if !description.is_empty() => format!("{account} · {description}"),
+            Some(account) => account.into(),
+            None => description.into(),
+        };
+        match editor {
+            Editor::Delete => {
+                out.push(section(
+                    &format!("Delete calendar “{name}”?"),
+                    &caption("This also deletes all events in the calendar."),
+                ));
+            }
+            Editor::Reminders => {
+                out.push(section(
+                    &format!("Default reminders for {name}"),
+                    &caption("Used by events set to use their calendar’s reminders."),
+                ));
+                for (group, field) in ALERTS.iter().enumerate() {
+                    out.push(section(if group == 0 { "Timed events" } else { "All-day events" }, ""));
+                    for (id, value) in draft[field].as_object().into_iter().flatten() {
+                        let supported = value["action"].as_str().unwrap_or("display") == "display"
+                            && value["trigger"]["@type"].as_str().unwrap_or("OffsetTrigger") == "OffsetTrigger"
+                            && value["trigger"]["relativeTo"].as_str().unwrap_or("start") == "start";
+                        let options = presets(group);
+                        let equivalent = supported
+                            .then(|| {
+                                let duration = crate::reminders::offset_ms(value["trigger"]["offset"].as_str()?)?;
+                                options.iter().position(|(_, offset)| crate::reminders::offset_ms(offset) == Some(duration))
+                            })
+                            .flatten();
+                        let mut row = server::sel(
+                            &format!("calendar.alert:{group}:{id}"),
+                            "Reminder",
+                            &options.iter().map(|(title, _)| *title).collect::<Vec<_>>(),
+                            equivalent.unwrap_or(options.len()) as i32,
+                        );
+                        row.options
+                            .push(if equivalent.is_some() { "Remove reminder" } else { "Existing reminder (keep)" }.into());
+                        if equivalent.is_none() {
+                            row.options.push("Remove reminder".into());
+                        }
+                        out.push(row);
+                    }
+                    out.push(button(
+                        &format!("calendar.add-alert:{group}"),
+                        "",
+                        "",
+                        if group == 0 { "Add timed reminder" } else { "Add all-day reminder" },
+                    ));
+                }
+            }
+            Editor::New | Editor::Edit | Editor::Color => {
+                out.push(section(
+                    &match editor {
+                        Editor::New => "New calendar".into(),
+                        Editor::Edit => format!("Edit {name}"),
+                        _ => format!("Colour for {name}"),
+                    },
+                    &caption(""),
+                ));
+                if *editor != Editor::Color {
+                    let key = if *editor == Editor::New { NAME.into() } else { format!("server.cal.rename:{}", panel.id) };
+                    out.push(row_of("text", key, "Calendar name", "", draft["name"].as_str().unwrap_or("")));
+                }
+                let mut options: Vec<_> = CAL_COLORS.iter().map(|(_, name)| *name).collect();
+                options.push("Custom");
+                let color = draft["color"].as_str().unwrap_or("");
+                out.push(server::sel(
+                    COLOR,
+                    "Colour",
+                    &options,
+                    if panel.custom { CAL_COLORS.len() } else { palette_index(color) } as i32,
+                ));
+                if panel.custom {
+                    out.push(row_of("text", HEX.into(), "Custom colour", "Enter an RGB hex value, such as #8b5cf6.", color));
+                }
+                if *editor == Editor::Edit {
+                    out.push(SettingRow {
+                        kind: "toggle".into(),
+                        key: VISIBLE.into(),
+                        label: "Show in calendar".into(),
+                        on: draft["isVisible"] != false,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        if !self.error.is_empty() {
+            out.push(row_of("value", String::new(), &self.error, "", ""));
+        }
+        let action = match editor {
+            _ if self.saving.is_some() => "Saving…",
+            Editor::New => "Create",
+            Editor::Delete => "Delete calendar",
+            _ => "Save",
+        };
+        out.push(button(SAVE, "", "", action));
+    }
+}
+
+fn card_actions(row: &SettingRow) -> &'static [Action] {
+    if row.index == 1 {
+        &[Action::Edit, Action::Reminders, Action::Color, Action::Visible, Action::Up, Action::Down]
+    } else {
+        &[
+            Action::Edit,
+            Action::Reminders,
+            Action::Color,
+            Action::Visible,
+            Action::Default,
+            Action::Delete,
+            Action::Up,
+            Action::Down,
+        ]
+    }
+}
+
+impl Page {
+    fn calendar_waits(&self) -> bool {
+        self.waits_for_server()
+            && self.srv.as_ref().is_some_and(|cache| !cache.lock().unwrap_or_else(|e| e.into_inner()).demo)
+    }
+
+    fn calendar_mode(&self) -> bool {
+        self.tab_id() == settings::page::CALENDAR && self.query.is_empty() && !self.in_list()
+    }
+
+    pub(super) fn calendar_focus(&mut self, p: &mut Painter, body: Rect) {
+        if let Some(key) = self.calendar.focus.take() {
+            if let Some(i) = self.rows.iter().position(|r| r.key == key) {
+                self.form.layout(p, body);
+                self.form.focus_row(self.control_id(i));
+            }
+        }
+    }
+
+    fn calendar_order(&self) -> Option<Order> {
+        let cache = self.srv.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
+        Some(order_of(&cache.calendars))
+    }
+
+    fn calendar_open(&mut self, editor: Editor, id: &str) -> Act {
+        if self.calendar_waits() {
+            return Act::Say(self.wait_text().into());
+        }
+        if self.calendar.saving.is_some() {
+            return Act::Redraw;
+        }
+        if self.calendar.panel.is_some() {
+            return Act::Say("Save or cancel the open calendar editor first.".into());
+        }
+        let Some(cache) = &self.srv else {
+            return Act::None;
+        };
+        let (epoch, before) = {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let before = if editor == Editor::New {
+                server::calendar_create(&cache.new_cal, CAL_COLORS[cache.calendars.len() % CAL_COLORS.len()].0)
+            } else {
+                let Some(cal) = cache.calendars.iter().find(|cal| cal["id"] == id) else {
+                    return Act::Say(CHANGED.into());
+                };
+                if editor == Editor::Delete && cal["isDefault"] == true {
+                    return Act::Say(CHANGED.into());
+                }
+                cal.clone()
+            };
+            (cache.sec.epoch, before)
+        };
+        if !self.query.is_empty() {
+            self.find.field_mut().set_text("");
+            self.search("");
+            self.find_focus = false;
+        }
+        self.calendar.error.clear();
+        self.calendar.panel = Some(Panel::new(editor, id, epoch, before));
+        self.calendar.focus = Some(match editor {
+            Editor::New => NAME.into(),
+            Editor::Edit => format!("server.cal.rename:{id}"),
+            Editor::Reminders => "calendar.add-alert:0".into(),
+            Editor::Color => COLOR.into(),
+            Editor::Delete => SAVE.into(),
+        });
+        self.load();
+        Act::Redraw
+    }
+
+    fn calendar_cancel_editor(&mut self) -> Act {
+        if self.calendar.saving.is_some() {
+            return Act::Redraw;
+        }
+        if let Some(panel) = self.calendar.panel.take() {
+            self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
+            self.calendar.error.clear();
+            self.load();
+        }
+        Act::Redraw
+    }
+
+    pub(super) fn calendar_apply(&mut self, key: &str, value: &FormValue) -> Option<Act> {
+        if self.tab_id() != settings::page::CALENDAR {
+            return None;
+        }
+        if let Some(id) = key.strip_prefix("server.cal.color:").filter(|_| *value == FormValue::Choice(CAL_COLORS.len())) {
+            return Some(self.calendar_open(Editor::Color, id));
+        }
+        if !self.query.is_empty() {
+            return None;
+        }
+        let panel = self.calendar.panel.as_mut()?;
+        if self.calendar.saving.is_some()
+            && (key.starts_with("calendar.") || key == NAME || key.starts_with("server.cal.rename:"))
+        {
+            return Some(Act::Redraw);
+        }
+        match (key, value) {
+            (NAME, FormValue::Text(text)) if panel.editor == Editor::New => panel.draft["name"] = json!(text),
+            (k, FormValue::Text(text)) if k.starts_with("server.cal.rename:") => panel.draft["name"] = json!(text),
+            (COLOR, FormValue::Choice(i)) => {
+                panel.custom = *i >= CAL_COLORS.len();
+                if let Some((hex, _)) = CAL_COLORS.get(*i) {
+                    panel.draft["color"] = json!(hex);
+                }
+            }
+            (HEX, FormValue::Text(hex)) => panel.draft["color"] = json!(hex),
+            (VISIBLE, FormValue::Bool(on)) => panel.draft["isVisible"] = json!(on),
+            (k, FormValue::Choice(i)) if k.starts_with("calendar.alert:") => {
+                let (group, id) = k.strip_prefix("calendar.alert:")?.split_once(':')?;
+                let group: usize = group.parse().ok()?;
+                let alerts = panel.draft[ALERTS[group]].as_object_mut()?;
+                let choices = presets(group);
+                if let Some((_, offset)) = choices.get(*i) {
+                    // A selection of the current offset leaves the original id, metadata and
+                    // representation intact. A changed reminder gets a fresh id.
+                    let old = alerts.get(id)?;
+                    if old["action"].as_str().unwrap_or("display") != "display"
+                        || old["trigger"]["@type"].as_str().unwrap_or("OffsetTrigger") != "OffsetTrigger"
+                        || old["trigger"]["relativeTo"].as_str().unwrap_or("start") != "start"
+                        || old["trigger"]["offset"].as_str().and_then(crate::reminders::offset_ms)
+                            != crate::reminders::offset_ms(offset)
+                    {
+                        alerts.remove(id);
+                        let fresh = crate::login_store::new_id();
+                        self.calendar.focus = Some(format!("calendar.alert:{group}:{fresh}"));
+                        alerts.insert(fresh, alert(offset));
+                    }
+                } else if *i > choices.len() || self.rows.iter().any(|r| r.key == k && r.options.len() == choices.len() + 1)
+                {
+                    alerts.remove(id);
+                    self.calendar.focus = Some(format!("calendar.add-alert:{group}"));
+                }
+            }
+            _ => return None,
+        }
+        self.calendar.error.clear();
+        self.load();
+        Some(Act::Redraw)
+    }
+
+    pub(super) fn calendar_action(&mut self, key: &str, slot: Option<Slot>) -> Option<Act> {
+        if self.tab_id() != settings::page::CALENDAR {
+            return None;
+        }
+        if matches!(key, HEADING | "server.cal.create") {
+            return Some(self.calendar_open(Editor::New, ""));
+        }
+        if key == SAVE {
+            return Some(if slot == Some(Slot::Pill) { self.calendar_cancel_editor() } else { self.calendar_save() });
+        }
+        if let Some(group) = key.strip_prefix("calendar.add-alert:").and_then(|s| s.parse::<usize>().ok()) {
+            if self.calendar.saving.is_some() {
+                return Some(Act::Redraw);
+            }
+            let panel = self.calendar.panel.as_mut()?;
+            let field = ALERTS[group];
+            if !panel.draft[field].is_object() {
+                panel.draft[field] = json!({});
+            }
+            let id = crate::login_store::new_id();
+            panel.draft[field][&id] = alert(if group == 0 { "-PT15M" } else { "PT9H" });
+            self.calendar.focus = Some(format!("calendar.alert:{group}:{id}"));
+            self.load();
+            return Some(Act::Redraw);
+        }
+        if let Some(id) = key.strip_prefix("calendar.reminders:") {
+            return Some(self.calendar_open(Editor::Reminders, id));
+        }
+        if let Some(id) = key.strip_prefix("calendar.reorder:") {
+            self.find.field_mut().set_text("");
+            self.search("");
+            self.find_focus = false;
+            self.calendar.focus = Some(format!("calset:{id}"));
+            return Some(Act::Redraw);
+        }
+        if let Some(id) = key.strip_prefix("server.cal.delete:") {
+            return Some(self.calendar_open(Editor::Delete, id));
+        }
+        if let Some(id) = key.strip_prefix("calset:") {
+            return Some(self.calendar_open(Editor::Edit, id));
+        }
+        None
+    }
+
+    fn calendar_save(&mut self) -> Act {
+        if self.calendar.saving.is_some() {
+            return Act::Redraw;
+        }
+        if self.calendar_waits() {
+            return Act::Say(self.wait_text().into());
+        }
+        let Some(panel) = self.calendar.panel.as_ref() else {
+            return Act::None;
+        };
+        let Some(cache) = self.srv.as_ref() else {
+            return Act::None;
+        };
+        if cache.lock().unwrap_or_else(|e| e.into_inner()).sec.epoch != panel.epoch {
+            return Act::Say(CHANGED.into());
+        }
+        if panel.editor == Editor::Delete {
+            let (key, epoch) = (format!("server.cal.delete:{}", panel.id), panel.epoch);
+            self.calendar_cancel_editor();
+            return Act::CalendarDelete { key, epoch };
+        }
+        let name = panel.draft["name"].as_str().unwrap_or("").trim();
+        let raw_color = panel.draft["color"].as_str().unwrap_or("");
+        let color = custom_color(raw_color);
+        let error = if matches!(panel.editor, Editor::New | Editor::Edit) && name.is_empty() {
+            "Enter a calendar name."
+        } else if panel.editor != Editor::Reminders
+            && (panel.editor == Editor::New || panel.draft["color"] != panel.before["color"])
+            && color.is_none()
+        {
+            "Enter a colour like #8b5cf6."
+        } else {
+            ""
+        };
+        if !error.is_empty() {
+            self.calendar.error = error.into();
+            self.load();
+            return Act::Redraw;
+        }
+        let (key, data) = match panel.editor {
+            Editor::New => ("server.cal.create".into(), server::calendar_create(name, color.unwrap())),
+            editor => {
+                let mut patch = Map::new();
+                let mut update = |field: &str, value: Value| {
+                    if panel.before[field] != value {
+                        patch.insert(field.into(), value);
+                    }
+                };
+                if editor == Editor::Reminders {
+                    for field in ALERTS {
+                        if panel.draft[field] == panel.before[field] {
+                            continue;
+                        }
+                        let value = &panel.draft[field];
+                        let empty = value.as_object().is_some_and(Map::is_empty);
+                        if empty && panel.before[field].is_null() {
+                            continue;
+                        }
+                        update(field, if empty { Value::Null } else { value.clone() });
+                    }
+                } else {
+                    if panel.draft["color"] != panel.before["color"] {
+                        update("color", json!(color.unwrap().to_ascii_lowercase()));
+                    }
+                    if editor == Editor::Edit {
+                        if panel.draft["name"] != panel.before["name"] {
+                            update("name", json!(name));
+                        }
+                        if (panel.draft["isVisible"] != false) != (panel.before["isVisible"] != false) {
+                            update("isVisible", json!(panel.draft["isVisible"] != false));
+                        }
+                    }
+                }
+                if patch.is_empty() {
+                    return self.calendar_cancel_editor();
+                }
+                let field = match editor {
+                    Editor::Color => "color",
+                    Editor::Reminders => "alerts",
+                    _ => "rename",
+                };
+                (format!("server.cal.{field}:{}", panel.id), json!({"before": panel.before, "patch": patch}))
+            }
+        };
+        self.calendar_begin_write(key, data)
+    }
+
+    fn calendar_begin_write(&mut self, key: String, data: Value) -> Act {
+        self.calendar.error.clear();
+        self.calendar.saving = Some(Arc::new(()));
+        self.load();
+        Act::CalendarSave(key, data)
+    }
+
+    pub(in crate::ui) fn calendar_save_token(&self) -> Option<Arc<()>> {
+        self.calendar.saving.clone()
+    }
+
+    pub(in crate::ui) fn calendar_save_finished(&mut self, token: &Arc<()>, result: &Result<(), String>) {
+        if !self.calendar.saving.as_ref().is_some_and(|current| Arc::ptr_eq(current, token)) {
+            return;
+        }
+        self.calendar.saving = None;
+        if let Err(error) = result {
+            self.calendar.error = error.clone();
+        } else if let Some(panel) = self.calendar.panel.take() {
+            self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
+        }
+    }
+
+    fn calendar_move(&mut self, order: Order, id: &str, gap: usize) -> Act {
+        if self.calendar.saving.is_some() || moved(&order, id, gap).is_none() {
+            return Act::Redraw;
+        }
+        if self.calendar.panel.is_some() {
+            return Act::Say("Save or cancel the open calendar editor first.".into());
+        }
+        if self.calendar_waits() {
+            return Act::Say(self.wait_text().into());
+        }
+        if self.calendar_order().as_ref() != Some(&order) {
+            return Act::Say(CHANGED.into());
+        }
+        self.calendar_begin_write("server.cal.order".into(), json!({"before": order, "id": id, "gap": gap}))
+    }
+
+    fn calendar_activate(&mut self, hit: Hit) -> Act {
+        let Some(row) = self.rows.get(hit.row) else {
+            return Act::None;
+        };
+        if hit.action == Action::Day {
+            let on = row.on;
+            return self.apply(self.control_id(hit.row), FormValue::Bool(!on));
+        }
+        if hit.action == Action::New {
+            return self.calendar_open(Editor::New, "");
+        }
+        let Some(id) = row.key.strip_prefix("calset:").map(str::to_string) else {
+            return Act::None;
+        };
+        if self.calendar_waits() {
+            return Act::Say(self.wait_text().into());
+        }
+        if self.calendar.saving.is_some() {
+            return Act::Redraw;
+        }
+        match hit.action {
+            Action::Edit => self.calendar_open(Editor::Edit, &id),
+            Action::Color => self.calendar_open(Editor::Color, &id),
+            Action::Reminders => self.calendar_open(Editor::Reminders, &id),
+            Action::Delete => self.calendar_open(Editor::Delete, &id),
+            Action::Default => Act::Button(format!("server.cal.default:{id}")),
+            Action::Visible => Act::Server(format!("server.cal.visible:{id}"), json!(!row.on)),
+            Action::Up | Action::Down => {
+                let order = self.calendar.order.clone();
+                let Some(index) = order.iter().position(|(key, _)| key == &id) else {
+                    return Act::Say(CHANGED.into());
+                };
+                let gap = if hit.action == Action::Up { index.saturating_sub(1) } else { index + 2 };
+                self.calendar_move(order, &id, gap)
+            }
+            _ => Act::Redraw,
+        }
+    }
+
+    pub(super) fn calendar_press(&mut self, x: f32, y: f32) -> Option<Act> {
+        if !self.calendar_mode() || self.dropdown_open() {
+            return None;
+        }
+        if !self.calendar.body.contains(x, y) {
+            return None;
+        }
+        let hit = self.calendar.at(x, y);
+        let row =
+            hit.map(|h| h.row).or_else(|| self.calendar.cards.iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| *i))?;
+        self.kb = false;
+        self.calendar.card_action = 0;
+        if hit.is_some_and(|h| h.action == Action::Day) {
+            self.calendar.day =
+                self.rows.iter().filter(|r| r.kind == "calendar-day").position(|r| r.key == self.rows[row].key).unwrap_or(0);
+            if let Some(i) = self.row_by_key(settings::page::CALENDAR, DAYS) {
+                self.form.focus_row(self.control_id(i));
+            }
+        } else {
+            self.form.focus_row(self.control_id(row));
+        }
+        self.calendar.pointer = Some((x, y));
+        if hit.is_some_and(|h| h.action == Action::Grip) {
+            if self.calendar.saving.is_none() {
+                self.calendar.drag = Some(Drag { row, start: y, order: self.calendar.order.clone() });
+            }
+        } else {
+            self.calendar.press.arm(hit);
+        }
+        Some(Act::Redraw)
+    }
+
+    pub(super) fn calendar_release(&mut self, x: f32, y: f32) -> Option<Act> {
+        if let Some(drag) = self.calendar.drag.take() {
+            let drop = self.calendar.gap(x, y).filter(|_| (drag.start - y).abs() >= 4.0);
+            let Some((gap, _)) = drop else {
+                return Some(Act::Redraw);
+            };
+            let Some(id) = self.rows.get(drag.row).and_then(|r| r.key.strip_prefix("calset:")).map(str::to_string) else {
+                return Some(Act::Redraw);
+            };
+            return Some(self.calendar_move(drag.order, &id, gap));
+        }
+        self.calendar.press.armed()?;
+        let hit = self.calendar.at(x, y);
+        let hit = self.calendar.press.release(hit);
+        Some(hit.map_or(Act::Redraw, |hit| self.calendar_activate(hit)))
+    }
+
+    pub(super) fn calendar_key(&mut self, key: &KeyName, mods: Mods, repeat: bool) -> Option<Act> {
+        if !self.calendar_mode() || self.dropdown_open() || mods.ctrl || mods.shift {
+            return None;
+        }
+        if *key == KeyName::Escape {
+            if self.calendar.cancel() {
+                return Some(Act::Redraw);
+            }
+            if self.calendar.panel.is_some() {
+                return Some(self.calendar_cancel_editor());
+            }
+        }
+        let row = self.form_row_index(self.form.focus_id()?)?;
+        let setting = self.rows.get(row)?;
+        if setting.kind == "calendar-card" {
+            let actions = card_actions(setting);
+            let action = match key {
+                KeyName::Up => Action::Up,
+                KeyName::Down => Action::Down,
+                KeyName::Left | KeyName::Right if !mods.alt => {
+                    let step = if *key == KeyName::Right { 1 } else { actions.len() - 1 };
+                    self.calendar.card_action = (self.calendar.card_action + step) % actions.len();
+                    self.kb = true;
+                    return Some(Act::Redraw);
+                }
+                KeyName::Enter if mods.alt => Action::Edit,
+                KeyName::Delete => Action::Delete,
+                KeyName::Space => Action::Visible,
+                KeyName::Enter => actions[self.calendar.card_action % actions.len()],
+                _ => return None,
+            };
+            self.kb = true;
+            return Some(if repeat { Act::Redraw } else { self.calendar_activate(Hit { row, action }) });
+        }
+        if setting.key == DAYS && !mods.alt {
+            self.kb = true;
+            return match key {
+                KeyName::Left | KeyName::Right => {
+                    self.calendar.day = (self.calendar.day + if *key == KeyName::Left { 6 } else { 1 }) % 7;
+                    Some(Act::Redraw)
+                }
+                KeyName::Space | KeyName::Enter if !repeat => {
+                    let row =
+                        self.rows.iter().enumerate().filter(|(_, r)| r.kind == "calendar-day").nth(self.calendar.day)?.0;
+                    Some(self.calendar_activate(Hit { action: Action::Day, row }))
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    pub(super) fn calendar_controls(&self, row: &SettingRow) -> Option<RowControls> {
+        (row.key == SAVE).then(|| RowControls::new().button(&row.text).pill("Cancel").pill_pressable(true))
+    }
+
+    pub(super) fn calendar_decorate(&mut self) {
+        let Some(row) = self.rows.iter().position(|r| r.key == COLOR) else {
+            return;
+        };
+        let custom = self.calendar.panel.as_ref().and_then(|p| p.draft["color"].as_str()).unwrap_or("");
+        let colors = CAL_COLORS
+            .iter()
+            .map(|(hex, _)| swatch(hex, [128; 3]))
+            .chain(std::iter::once(swatch(custom, [128; 3])))
+            .collect();
+        self.form.show_as_swatches(self.control_id(row), colors);
+    }
+
+    pub(super) fn calendar_pointer(&mut self, x: f32, y: f32) -> bool {
+        if !self.calendar_mode() {
+            return false;
+        }
+        let old = self.calendar.pointer.replace((x, y));
+        let over = |(x, y)| {
+            self.calendar.body.contains(x, y)
+                && (self.calendar.at(x, y).is_some() || self.calendar.cards.iter().any(|(_, r)| r.contains(x, y)))
+        };
+        self.calendar.drag.is_some() || over((x, y)) || old.is_some_and(over)
+    }
+
+    pub(in crate::ui) fn calendar_cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        if !self.calendar_mode() || self.dropdown_open() {
+            return None;
+        }
+        if self.calendar.drag.is_some() {
+            return Some(Cursor::Grabbing);
+        }
+        self.calendar.at(x, y).map(|hit| if hit.action == Action::Grip { Cursor::Grab } else { Cursor::Hand })
+    }
+
+    pub(in crate::ui) fn calendar_tip(&self, x: f32, y: f32) -> Option<Over<String>> {
+        if !self.calendar_mode() || self.dropdown_open() || self.calendar.drag.is_some() {
+            return None;
+        }
+        let hit = self.calendar.at(x, y)?;
+        let anchor = self.calendar.hits.iter().find(|(h, _)| *h == hit)?.1;
+        let text = if hit.action == Action::Day { self.rows.get(hit.row)?.label.clone() } else { hit.action.title().into() };
+        Some(Over { key: format!("calendar-{}-{:?}", hit.row, hit.action), text, anchor })
+    }
+
+    pub(super) fn draw_calendar(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics, glide: bool) {
+        self.calendar.hits.clear();
+        self.calendar.cards.clear();
+        let body = self.form.body_rect();
+        self.calendar.body = body;
+        let focus = if self.kb && !self.find_focus { self.form.focus_id() } else { None };
+        let text = m.text;
+        let small = m.text_small;
+        let clip = p.clip(body);
+        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| advanced(row)) {
+            let Some(rect) = self.row_rect_of(i) else {
+                continue;
+            };
+            if rect.bottom() <= body.y || rect.y >= body.bottom() {
+                continue;
+            }
+            let left = rect.x + 14.0;
+            let right = self.control_rect_of(i, None).map_or(rect.right(), |r| r.x) - 8.0;
+            let width = p.measure(Face::Semibold, small, "Advanced") + 12.0;
+            let label_x = left + p.measure(Face::Ui, text, &row.label) + 8.0;
+            let label_y = rect.cy() - if row.desc.is_empty() { 0.0 } else { 8.0 };
+            if right - left < width {
+                continue;
+            }
+            let (tag_x, tag_y) = if label_x + width <= right {
+                (label_x, label_y)
+            } else {
+                let y = rect.cy() + 10.0;
+                p.fill(Rect::new(left, y - 8.0, right - left, 16.0), pal.page);
+                let help_x = left + width + 6.0;
+                p.text(Face::Ui, small, help_x, y, &row.desc, pal.muted, (right - help_x).max(0.0));
+                (left, y)
+            };
+            let tag = Rect::new(tag_x, tag_y - 8.0, width, 16.0);
+            p.rbox(tag, 4.0, pal.on);
+            p.text(Face::Semibold, small, tag.x + 6.0, tag_y, "Advanced", pal.accent, tag.w - 12.0);
+        }
+        if !self.calendar_mode() {
+            p.restore(clip);
+            return;
+        }
+        let count = self.rows.iter().filter(|r| r.kind == "calendar-card").count();
+        for (i, row) in self.rows.iter().enumerate() {
+            if !matches!(row.kind.as_str(), "calendar-card" | "calendar-heading" | "calendar-days") {
+                continue;
+            }
+            let Some(rect) = self.row_rect_of(i) else {
+                continue;
+            };
+            let focused = focus == Some(self.control_id(i));
+            if row.kind == "calendar-card" {
+                self.calendar.cards.push((i, rect));
+            }
+            if rect.bottom() <= body.y || rect.y >= body.bottom() {
+                continue;
+            }
+            p.fill(rect, pal.page);
+            let pointer = self.calendar.pointer.filter(|&(x, y)| body.contains(x, y));
+            let cy = rect.cy();
+            match row.kind.as_str() {
+                "calendar-heading" => {
+                    let title = if count == 0 { row.label.clone() } else { format!("{}  {count}", row.label) };
+                    let w = (p.measure(Face::Ui, text, &row.text) + 23.0).min(rect.w * 0.46);
+                    let button_rect = Rect::new(rect.right() - w - 2.0, cy - 19.0, w, 26.0);
+                    let hit = Hit { row: i, action: Action::New };
+                    button::draw(
+                        p,
+                        pal,
+                        button_rect,
+                        &row.text,
+                        button::Kind::Secondary,
+                        button::Look {
+                            pressed: self.calendar.press.is(&hit),
+                            hovered: pointer.is_some_and(|(x, y)| button_rect.contains(x, y)),
+                            ..Default::default()
+                        },
+                    );
+                    if focused {
+                        mdshared_ui::focus::draw_ring(p, pal, button_rect, 5.0);
+                    }
+                    let width = (button_rect.x - rect.x - 10.0).max(0.0);
+                    p.text(Face::Semibold, text + 3.0, rect.x + 2.0, cy - 9.0, &title, pal.text, width);
+                    p.text(Face::Ui, small, rect.x + 2.0, cy + 13.0, &row.desc, pal.muted, (rect.w - 8.0).max(0.0));
+                    self.calendar.hits.push((hit, button_rect));
+                }
+                "calendar-days" => {
+                    let w = ((rect.w - 26.0) / 7.0).clamp(12.0, 41.0);
+                    let strip = w * 7.0 + 24.0;
+                    let label = p.measure(Face::Semibold, text, &row.label);
+                    let stacked = rect.w < label + strip + 12.0;
+                    let x = if stacked { rect.x + 1.0 } else { rect.right() - strip };
+                    let label_y = if stacked { cy - 15.0 } else { cy - 7.0 };
+                    p.text(
+                        Face::Semibold,
+                        text,
+                        rect.x + 1.0,
+                        label_y,
+                        &row.label,
+                        pal.text,
+                        if stacked { rect.w } else { (x - rect.x - 10.0).max(0.0) },
+                    );
+                    if let Some(note) = self.scope_help("workday:0", "") {
+                        let note_x = if stacked { rect.x + label + 12.0 } else { rect.x + 1.0 };
+                        let note_y = if stacked { label_y } else { cy + 9.0 };
+                        let right = if stacked { rect.right() } else { x - 10.0 };
+                        p.text(Face::Ui, small, note_x, note_y, &note, pal.muted, (right - note_x).max(0.0));
+                    }
+                    let y = if stacked { cy + 7.0 } else { cy };
+                    for (d, (index, day)) in
+                        self.rows.iter().enumerate().filter(|(_, r)| r.kind == "calendar-day").enumerate()
+                    {
+                        let r = Rect::new(x + d as f32 * (w + 4.0), y - 10.0, w, 22.0);
+                        let hit = Hit { row: index, action: Action::Day };
+                        let hot = pointer.is_some_and(|(x, y)| r.contains(x, y));
+                        p.frame(
+                            r,
+                            5.0,
+                            if day.on {
+                                pal.accent
+                            } else if hot {
+                                pal.hover
+                            } else {
+                                pal.field
+                            },
+                            if day.on { pal.accent } else { pal.line },
+                        );
+                        let name = &day.label[..if w < 26.0 { 1 } else { 3 }];
+                        let label_x = r.cx() - p.measure(Face::Semibold, small, name) / 2.0;
+                        p.text(
+                            Face::Semibold,
+                            small,
+                            label_x,
+                            r.cy(),
+                            name,
+                            if day.on { pal.on_accent } else { pal.text },
+                            r.w,
+                        );
+                        if focused && self.calendar.day == d {
+                            mdshared_ui::focus::draw_ring(p, pal, r, 4.0);
+                        }
+                        self.calendar.hits.push((hit, r));
+                    }
+                    p.fill(Rect::new(rect.x, rect.bottom() - 1.0, rect.w, 1.0), pal.line);
+                }
+                _ => {
+                    let grabbed = self.calendar.drag.as_ref().is_some_and(|drag| drag.row == i);
+                    let hovered = pointer.is_some_and(|(x, y)| rect.contains(x, y));
+                    let face = if hovered && !grabbed { pal.hover } else { pal.page };
+                    p.frame(rect, 5.0, face, if focused { pal.accent } else { pal.line });
+                    if grabbed && glide {
+                        continue;
+                    }
+                    let grip = Rect::new(rect.x + 4.0, cy - 12.0, 21.0, 24.0);
+                    let dot = Rect::new(grip.right() + 3.0, cy - 11.0, 22.0, 22.0);
+                    let switch = Rect::new(rect.right() - 44.0, cy - 10.0, 36.0, 20.0);
+                    let rgb = swatch(&row.text, pal.accent);
+                    p.icon(GRIP, 15.0, grip.cx(), cy, pal.muted);
+                    p.rbox(Rect::new(dot.cx() - 7.0, cy - 7.0, 14.0, 14.0), 7.0, rgb);
+                    toggle::draw_toggle(p, pal, switch, &Toggle::new(row.on), toggle::Look::default());
+                    let selected = card_actions(row)[self.calendar.card_action % card_actions(row).len()];
+                    self.calendar.hits.extend(
+                        [(Action::Grip, grip), (Action::Color, dot), (Action::Visible, switch)]
+                            .into_iter()
+                            .map(|(action, rect)| (Hit { row: i, action }, rect)),
+                    );
+                    let mut right = switch.x - 3.0;
+                    if (hovered || focused) && !grabbed {
+                        let ordinal = self.calendar.cards.len();
+                        for (action, icon, shown, enabled) in [
+                            (Action::Delete, icons::DELETE, row.index == 0, true),
+                            (Action::Default, icons::STAR, row.index == 0, true),
+                            (Action::Reminders, icons::BELL, true, true),
+                            (Action::Edit, icons::EDIT, true, true),
+                            (Action::Down, icons::DOWN, rect.w >= 390.0, ordinal < count),
+                            (Action::Up, icons::UP, rect.w >= 390.0, ordinal > 1),
+                        ] {
+                            if !shown {
+                                continue;
+                            }
+                            let w = if rect.w < 310.0 { 19.0 } else { 24.0 };
+                            let r = Rect::new(right - w, cy - 12.0, w, 24.0);
+                            if enabled && pointer.is_some_and(|(x, y)| r.contains(x, y)) {
+                                p.rbox(r, 4.0, pal.on);
+                            }
+                            p.icon(icon, 13.0, r.cx(), r.cy(), if enabled { pal.text } else { pal.muted });
+                            if enabled {
+                                self.calendar.hits.push((Hit { row: i, action }, r));
+                            }
+                            right = r.x;
+                        }
+                        if focused {
+                            if let Some((_, r)) =
+                                self.calendar.hits.iter().find(|(hit, _)| hit.row == i && hit.action == selected)
+                            {
+                                mdshared_ui::focus::draw_ring(p, pal, *r, 4.0);
+                            }
+                        }
+                    }
+                    let x = dot.right() + 5.0;
+                    let width = (right - x - 4.0).max(0.0);
+                    let state = if row.index == 1 {
+                        if row.on {
+                            "Default"
+                        } else {
+                            "Default · Hidden"
+                        }
+                    } else if !row.on {
+                        "Hidden"
+                    } else {
+                        ""
+                    };
+                    let ink = if row.on && !grabbed { pal.text } else { pal.muted };
+                    p.text(Face::Semibold, text, x, if state.is_empty() { cy } else { cy - 7.0 }, &row.label, ink, width);
+                    if !state.is_empty() {
+                        p.text(Face::Ui, small, x, cy + 8.0, state, pal.muted, width);
+                    }
+                }
+            }
+        }
+        if let (Some(drag), Some((x, y))) = (self.calendar.drag.as_ref(), self.calendar.pointer) {
+            if (y - drag.start).abs() >= 4.0 {
+                if let Some((_, rect)) = self.calendar.cards.iter().find(|(i, _)| *i == drag.row) {
+                    if glide {
+                        let lift = Rect::new(rect.x + 3.0, y - rect.h / 2.0, (rect.w - 6.0).max(0.0), rect.h);
+                        p.frame(lift, 5.0, pal.popup, pal.accent);
+                        let row = &self.rows[drag.row];
+                        p.rbox(Rect::new(lift.x + 11.0, lift.cy() - 6.0, 12.0, 12.0), 6.0, swatch(&row.text, pal.accent));
+                        p.text(
+                            Face::Semibold,
+                            text,
+                            lift.x + 33.0,
+                            lift.cy(),
+                            &row.label,
+                            pal.text,
+                            (lift.w - 44.0).max(0.0),
+                        );
+                    }
+                    if let Some((gap, line)) = self.calendar.gap(x, y) {
+                        if self
+                            .calendar
+                            .cards
+                            .iter()
+                            .position(|(i, _)| *i == drag.row)
+                            .is_some_and(|from| gap != from && gap != from + 1)
+                        {
+                            p.fill(Rect::new(rect.x, line - 1.0, rect.w, 2.0), pal.accent);
+                        }
+                    }
+                }
+            }
+        }
+        p.restore(clip);
+    }
+}
+
+fn swatch(hex: &str, fallback: Rgb) -> Rgb {
+    crate::calendar::hex_color(hex).map_or(fallback, |c| [c.red(), c.green(), c.blue()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{jmap::Client, settings::CacheScope};
+    use mdshared_ui::gfx::Gfx;
+    use std::sync::Mutex;
+
+    fn fixture() -> Vec<Value> {
+        vec![
+            json!({"id":"a", "name":"Personal", "color":"#3b82f6", "isDefault":true,
+                "defaultAlertsWithTime":{"keep":alert("-PT15M"), "custom":{"action":"email", "trigger":{"@type":"AbsoluteTrigger","when":"2026-12-14T11:00:00Z"}}},
+                "defaultAlertsWithoutTime":{"day":alert("PT9H")}}),
+            json!({"id":"b", "name":"Work", "color":"#22c55e"}),
+            json!({"id":"c", "name":"Weekend", "color":"#123456", "isVisible":false, "sortOrder":5}),
+        ]
+    }
+
+    fn page() -> Page {
+        let mut page = Page::new(false, settings::Account::default());
+        page.srv = Some(server::Shared::default());
+        page.srv.as_ref().unwrap().lock().unwrap().calendars = server::sorted_calendars(&fixture());
+        assert!(page.open_id("calendar"));
+        page.server_ready = true;
+        page.load();
+        page
+    }
+
+    fn draw(page: &mut Page, width: u32) {
+        let mut bmp = mdshared_text::Bitmap::new(width, 950);
+        let mut gfx = Gfx::new();
+        page.draw_page(
+            &mut Painter::new(&mut bmp, &mut gfx, 1.0),
+            &mdshared_ui::theme::LIGHT,
+            Rect::new(0.0, 0.0, width as f32, 950.0),
+            &Metrics::DEFAULT,
+            false,
+            &mut Animator::default(),
+        );
+    }
+
+    fn control(page: &Page, key: &str) -> u32 {
+        page.control_id(page.row_by_key("calendar", key).unwrap())
+    }
+
+    fn fake(live: Vec<Value>, refusal: bool) -> (Client, Arc<Mutex<Vec<Value>>>) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let out = writes.clone();
+        let client =
+            Client::fake("https://calendar-settings.example.test", "personal", &[crate::calendar::CAL], move |calls| {
+                let (method, args, tag) = (calls[0][0].as_str().unwrap(), &calls[0][1], &calls[0][2]);
+                assert_eq!(args["accountId"], "personal");
+                Ok(vec![match method {
+                    "Calendar/get" => json!([method, {"list":live, "state":"current"}, tag]),
+                    "Calendar/set" => {
+                        out.lock().unwrap().push(args.clone());
+                        if refusal {
+                            json!([method, {"notUpdated":{"a":{"type":"forbidden"}}}, tag])
+                        } else {
+                            json!([method, {"updated":{}}, tag])
+                        }
+                    }
+                    _ => panic!("unexpected {method}"),
+                }])
+            });
+        (client, writes)
+    }
+
+    #[test]
+    fn calendar_inventory_and_availability_are_built_in_mockup_order() {
+        let _prefs = CacheScope::new();
+        let mut page = page();
+        let keys: Vec<_> = page.rows.iter().map(|r| r.key.as_str()).collect();
+        assert!(keys.iter().position(|&k| k == HEADING) < keys.iter().position(|&k| k == "calendarViewMode"));
+        assert_eq!(
+            page.rows
+                .iter()
+                .filter(|r| r.kind == "calendar-card")
+                .map(|r| (r.key.as_str(), r.on, r.index))
+                .collect::<Vec<_>>(),
+            [("calset:a", true, 1), ("calset:b", true, 0), ("calset:c", false, 0)]
+        );
+        for key in [
+            "defaultEventLength",
+            "calendarDayStartHour",
+            "calendarLimitHours",
+            "calendarDayEndHour",
+            "showWeekNumbers",
+            "showTimeInMonthView",
+            "calendarTintedEvents",
+            "calendarFreeScroll",
+            "calendarHoverPreview",
+            "calendarMonthTimedEvents",
+            "calendarHideNonWorkingDays",
+            "calendarInvitationParsingEnabled",
+            "showBirthdayCalendar",
+            "enableCalendarTasks",
+            "showTasksOnCalendar",
+            "calendar.link.first",
+            "calendar.link.caldav",
+            "calendar.link.notifications",
+        ] {
+            assert!(keys.contains(&key), "{key}");
+        }
+        assert_eq!(page.calendar_open(Editor::Delete, "a"), Act::Say(CHANGED.into()));
+        assert_eq!(page.calendar_open(Editor::Delete, "b"), Act::Redraw);
+        assert!(page.rows.iter().any(|r| r.desc == "This also deletes all events in the calendar."));
+        assert!(matches!(page.calendar_save(), Act::CalendarDelete { key, .. } if key == "server.cal.delete:b"));
+        page.server_ready = false;
+        page.load();
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Say(SERVER_WAIT.into()));
+        page.srv.as_ref().unwrap().lock().unwrap().error = "calendar temporarily unavailable".into();
+        page.load();
+        assert!(page.rows.iter().any(|r| r.key == "server.rule.reload"));
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Say(SERVER_FAILED.into()));
+        page.srv = None;
+        page.load();
+        assert!(page.rows.iter().any(|r| r.desc.starts_with("Sign in to an account")));
+        assert!(!page.rows.iter().any(|r| r.key == HEADING));
+    }
+
+    #[test]
+    fn working_days_follow_week_start_and_keep_the_existing_pref() {
+        let _prefs = CacheScope::new();
+        Settings::put("firstDayOfWeek", Some(json!(6)));
+        let mut page = page();
+        draw(&mut page, 540);
+        assert!(page.form.focus_row(control(&page, DAYS)));
+        draw(&mut page, 540);
+        let days: Vec<_> = page
+            .calendar
+            .hits
+            .iter()
+            .filter(|(h, _)| h.action == Action::Day)
+            .map(|(h, r)| (page.rows[h.row].key.clone(), *r))
+            .collect();
+        assert_eq!(
+            days.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(),
+            ["workday:6", "workday:0", "workday:1", "workday:2", "workday:3", "workday:4", "workday:5"]
+        );
+        assert!(days.windows(2).all(|pair| pair[0].1.y == pair[1].1.y && pair[0].1.right() <= pair[1].1.x));
+        let sat = days[0].1;
+        page.press(sat.cx(), sat.cy(), Mods::default(), 1);
+        assert_eq!(page.release(sat.cx(), sat.cy()), Act::Applied("workday:6".into()));
+        assert_eq!(Settings::load().working_days(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(page.key(&KeyName::Right, Mods::default(), None), Act::Redraw);
+        assert_eq!(page.key(&KeyName::Space, Mods::default(), None), Act::Applied("workday:0".into()));
+        assert_eq!(Settings::load().working_days(), (0..7).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn calendar_uses_the_shared_account_header_and_form_spacing() {
+        let _prefs = CacheScope::new();
+        let mut page = page();
+        page.account.email = "robin@example.test".into();
+        page.managed_accounts = (0..2).map(|i| row_of("account-card", format!("accounts.remove.{i}"), "", "", "")).collect();
+        page.load();
+        draw(&mut page, 900);
+        let chooser = page.header_account_anchor().unwrap();
+        let body = page.form.body_rect();
+        assert!(chooser.bottom() < body.y);
+        assert!(page.wheel(body.cx(), body.cy(), 600.0));
+        draw(&mut page, 900);
+        assert_eq!(page.header_account_anchor(), Some(chooser));
+        assert_eq!(page.press(chooser.cx(), chooser.cy(), Mods::default(), 1), Act::Redraw);
+        assert_eq!(page.release(chooser.cx(), chooser.cy()), Act::Button("settings.account".into()));
+        assert!(!page.rows.iter().any(|r| r.key == "settings.account"));
+        assert!(page.form.column_rect().right() <= body.right() - SCROLLBAR_LANE);
+        assert_eq!(page.form.rows().iter().filter(|r| matches!(r, Row::Header(label) if label == FORM_TAIL)).count(), 1);
+        assert_eq!(page.calendar_open(Editor::Reminders, "a"), Act::Redraw);
+        assert!(page
+            .rows
+            .iter()
+            .any(|r| r.label == "Default reminders for Personal" && r.desc.starts_with("For robin@example.test")));
+    }
+
+    #[test]
+    fn editors_send_the_existing_create_and_calendar_update_shapes() {
+        let _prefs = CacheScope::new();
+        let mut page = page();
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Redraw);
+        assert_eq!(page.calendar_save(), Act::Redraw);
+        assert_eq!(page.calendar.error, "Enter a calendar name.");
+        page.apply(control(&page, NAME), FormValue::Text(" Travel ".into()));
+        page.apply(control(&page, COLOR), FormValue::Choice(CAL_COLORS.len()));
+        page.apply(control(&page, HEX), FormValue::Text("not a colour".into()));
+        assert_eq!(page.calendar_save(), Act::Redraw);
+        assert_eq!(page.calendar.error, "Enter a colour like #8b5cf6.");
+        page.apply(control(&page, HEX), FormValue::Text("#C0FFEE".into()));
+        let Act::CalendarSave(key, data) = page.calendar_save() else {
+            panic!("create");
+        };
+        let (client, sent) = fake(fixture(), false);
+        write(&key, data)(&client, page.srv.as_ref().unwrap()).unwrap();
+        assert_eq!(sent.lock().unwrap()[0]["create"]["n"], json!({"name":"Travel","color":"#C0FFEE","isVisible":true}));
+        let token = page.calendar_save_token().unwrap();
+        page.calendar_save_finished(&token, &Ok(()));
+        page.calendar_open(Editor::Edit, "c");
+        page.apply(control(&page, "server.cal.rename:c"), FormValue::Text(" Travel plans ".into()));
+        page.apply(control(&page, VISIBLE), FormValue::Bool(true));
+        let Act::CalendarSave(key, data) = page.calendar_save() else {
+            panic!("edit");
+        };
+        write(&key, data)(&client, page.srv.as_ref().unwrap()).unwrap();
+        assert_eq!(sent.lock().unwrap()[1]["update"]["c"], json!({"name":"Travel plans","isVisible":true}));
+    }
+
+    #[test]
+    fn advanced_switch_hides_rows_and_search_reveals_actions_and_settings() {
+        let _prefs = CacheScope::new();
+        Settings::put(settings::SHOW_ADVANCED_KEY, Some(json!(false)));
+        let mut page = page();
+        assert!(!page.rows.iter().any(advanced));
+        for (query, key) in [
+            ("event hover preview", "calendarHoverPreview"),
+            ("caldav", "calendar.link.caldav"),
+            ("default reminders", "calendar.reminders:a"),
+            ("reorder calendars", "calendar.reorder:a"),
+        ] {
+            page.search(query);
+            assert!(page.open_id("calendar"), "{query}");
+            assert!(page.row_by_key("calendar", key).is_some(), "{query}: {key}");
+        }
+        page.server_ready = false;
+        assert_eq!(page.calendar_action("calendar.reminders:a", None), Some(Act::Say(SERVER_WAIT.into())));
+        page.server_ready = true;
+        assert_eq!(page.calendar_action("calendar.reminders:a", None), Some(Act::Redraw));
+        assert!(page.query.is_empty() && !page.rows.iter().any(advanced));
+        assert!(page.row_by_key("calendar", "calendar.add-alert:0").is_some());
+    }
+
+    #[test]
+    fn reminder_edit_preserves_existing_alerts_and_writes_only_the_changed_map() {
+        let _prefs = CacheScope::new();
+        let mut page = page();
+        assert_eq!(page.calendar_open(Editor::Reminders, "a"), Act::Redraw);
+        assert_eq!(page.calendar_save(), Act::Redraw);
+        assert!(page.calendar.panel.is_none());
+        page.calendar_open(Editor::Reminders, "a");
+        page.calendar_action("calendar.add-alert:0", None);
+        page.apply(control(&page, "calendar.alert:0:keep"), FormValue::Choice(1));
+        let Act::CalendarSave(key, data) = page.calendar_save() else {
+            panic!("timed write");
+        };
+        let (client, sent) = fake(fixture(), false);
+        write(&key, data.clone())(&client, page.srv.as_ref().unwrap()).unwrap();
+        let sent = sent.lock().unwrap();
+        let patch = &sent[0]["update"]["a"];
+        assert_eq!(sent[0]["ifInState"], "current");
+        assert!(patch.get(ALERTS[1]).is_none());
+        assert_eq!(patch[ALERTS[0]]["custom"], fixture()[0][ALERTS[0]]["custom"]);
+        assert!(patch[ALERTS[0]].get("keep").is_none());
+        let offsets: Vec<_> =
+            patch[ALERTS[0]].as_object().unwrap().values().filter_map(|a| a["trigger"]["offset"].as_str()).collect();
+        assert_eq!(offsets.len(), 2);
+        assert!(offsets.contains(&"-PT5M") && offsets.contains(&"-PT15M"));
+        let token = page.calendar_save_token().unwrap();
+        page.calendar_save_finished(&token, &Err("Forbidden".into()));
+        assert_eq!(page.calendar.error, "Forbidden");
+        assert!(page.calendar.panel.is_some());
+        page.calendar_cancel_editor();
+        page.calendar_open(Editor::Reminders, "a");
+        page.apply(control(&page, "calendar.alert:1:day"), FormValue::Choice(4));
+        let Act::CalendarSave(key, cleared) = page.calendar_save() else {
+            panic!("all-day write");
+        };
+        assert_eq!(cleared["patch"], json!({"defaultAlertsWithoutTime":null}));
+        let mut live = fixture();
+        live[0][ALERTS[1]] = json!({"new": alert("-P1D")});
+        let (client, sent) = fake(live, false);
+        assert_eq!(write(&key, cleared)(&client, page.srv.as_ref().unwrap()), Err(CHANGED.into()));
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(crate::reminders::offset_ms(ALL_DAY[0].1), Some(9 * 60 * 60 * 1000));
+        assert_eq!(crate::reminders::offset_ms(ALL_DAY[1].1), Some(-15 * 60 * 60 * 1000));
+    }
+
+    #[test]
+    fn drag_and_keyboard_reorder_and_refusals_leave_cache_authoritative() {
+        let _prefs = CacheScope::new();
+        let mut page = page();
+        draw(&mut page, 900);
+        let grip = page
+            .calendar
+            .hits
+            .iter()
+            .find(|(h, _)| h.action == Action::Grip && page.rows[h.row].key == "calset:c")
+            .unwrap()
+            .1;
+        let first = page.calendar.cards[0].1;
+        let x = grip.cx();
+        page.press(x, grip.cy(), Mods::default(), 1);
+        assert_eq!(page.release(x + 35.0, grip.cy()), Act::Redraw, "horizontal movement alone");
+        page.press(x, grip.cy(), Mods::default(), 1);
+        page.pointer_move(x, first.y + 3.0);
+        let Act::CalendarSave(key, data) = page.release(x, first.y + 3.0) else {
+            panic!("drag save");
+        };
+        assert_eq!(data["gap"], 0);
+        let (client, sent) = fake(fixture(), false);
+        write(&key, data.clone())(&client, page.srv.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            sent.lock().unwrap()[0]["update"],
+            json!({"a":{"sortOrder":1}, "b":{"sortOrder":2}, "c":{"sortOrder":0}})
+        );
+        assert_eq!(page.calendar_order().unwrap(), order_of(&fixture()), "UI waits for the server");
+        let token = page.calendar_save_token().unwrap();
+        page.calendar_save_finished(&token, &Ok(()));
+        let mut reordered = fixture();
+        for (cal, order) in reordered.iter_mut().zip([1, 2, 0]) {
+            cal["sortOrder"] = json!(order);
+        }
+        page.srv.as_ref().unwrap().lock().unwrap().calendars = server::sorted_calendars(&reordered);
+        page.load();
+        draw(&mut page, 900);
+        assert!(page.form.focus_row(control(&page, "calset:c")));
+        let Act::CalendarSave(key, keyboard) = page.key(&KeyName::Down, Mods { alt: true, ..Mods::default() }, None) else {
+            panic!("keyboard save");
+        };
+        let (client, sent) = fake(reordered.clone(), true);
+        assert!(write(&key, keyboard.clone())(&client, page.srv.as_ref().unwrap()).is_err());
+        assert_eq!(sent.lock().unwrap()[0]["update"], json!({"c":{"sortOrder":1},"a":{"sortOrder":0}}));
+        assert_eq!(page.calendar_order().unwrap(), order_of(&reordered));
+        let (client, sent) = fake(fixture(), false);
+        assert_eq!(write(&key, keyboard)(&client, page.srv.as_ref().unwrap()), Err(CHANGED.into()));
+        assert!(sent.lock().unwrap().is_empty());
+
+        let mut spaced = fixture();
+        for (cal, rank) in spaced.iter_mut().zip([10, 20, 30]) {
+            cal["sortOrder"] = json!(rank);
+        }
+        let before = order_of(&spaced);
+        let ids = moved(&before, "c", 0).unwrap();
+        assert_eq!(reorder_patch(&spaced, &before, "c", &ids), Ok(json!({"c":{"sortOrder":4}})));
+    }
+}
