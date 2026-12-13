@@ -672,7 +672,15 @@ impl Shell {
         let metrics = Metrics { mark_w: self.m.mark_w + crate::platform::macos::title_inset(cx.window(), &self.windowed_title_inset), ..self.m };
         #[cfg(not(target_os = "macos"))]
         let metrics = self.m;
-        layout::frame(w, h, &metrics, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open))
+        self.layout_frame(w, h, &metrics)
+    }
+
+    fn layout_frame(&self, w: f32, h: f32, metrics: &Metrics) -> Frame {
+        let mut frame = layout::frame(w, h, metrics, &self.side, &self.list, self.auto_sidebar().then_some(!self.compact_side_open));
+        if frame.search.is_none() && self.view == RailItem::Calendar {
+            frame.search = layout::compact_calendar_search_rect(w, metrics);
+        }
+        frame
     }
 
     fn assistant_other_min(&self) -> f32 {
@@ -5570,8 +5578,10 @@ impl App for Shell {
             self.after(cx);
             return;
         }
-        // The Calendar page handles presses itself, so the toast over it gets the pointer first.
-        if self.cal_on() && !self.cal_modal() && !popup_owns_pointer && self.toast_event(cx, &event) {
+        // A toast over Calendar gets the pointer before the page, except over its open More menu.
+        let over_calendar_more = self.cal_on() && popup::event_point(&event, self.pointer)
+            .is_some_and(|(x, y)| self.cal.page.as_ref().is_some_and(|p| p.more_contains(x, y)));
+        if self.cal_on() && !self.cal_modal() && !popup_owns_pointer && !over_calendar_more && self.toast_event(cx, &event) {
             self.after(cx);
             return;
         }
@@ -6757,6 +6767,29 @@ mod tests {
         assert_eq!(motion_policy("off"), Policy::Always);
         assert_eq!(motion_policy("system"), Policy::System);
         assert_eq!(motion_policy(""), Policy::System);
+    }
+
+    #[test]
+    fn pr66_9_narrow_tasks_keep_the_search_query_and_clear_control() {
+        use super::{chrome, layout, Metrics, RailItem, Shell};
+
+        let mut shell = Shell::new(true);
+        shell.view = RailItem::Calendar;
+        shell.responsive.fold = true;
+        let mut page = shell.cal_new_page();
+        page.set_view(crate::ui::calendar_page::View::Tasks);
+        page.query = "zzznotask".into();
+        shell.cal.page = Some(page);
+        shell.search.field_mut().set_text("zzznotask");
+
+        let search = shell.layout_frame(440.0, 560.0, &Metrics::DEFAULT).search.expect("the active query has an editable field");
+        let clear = shell.search.clear_rect(search).expect("the query can be cleared");
+        assert!(search.contains(clear.cx(), clear.cy()));
+        assert!(layout::caption(440.0, 2).x - search.right() >= chrome::DRAG_MIN);
+        let full = shell.layout_frame(480.0, 560.0, &Metrics::DEFAULT).search.unwrap();
+        assert_eq!(full, layout::search_rect(480.0, &Metrics::DEFAULT, 103.0).unwrap());
+        shell.view = RailItem::Mail;
+        assert!(shell.layout_frame(440.0, 560.0, &Metrics::DEFAULT).search.is_none());
     }
 
     #[test]

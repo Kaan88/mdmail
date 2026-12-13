@@ -2263,15 +2263,18 @@ impl Shell {
         let keys_here = self.focus.focused() == Some(Fid::Calendar);
         let scale = cx.scale();
         let Some(page) = self.cal.page.as_mut() else { return false };
-        let location = page.preview_location_event(cx, keys_here, event);
-        if matches!(location, AreaOutcome::Focus) {
-            self.focus.focus(Fid::Calendar);
-            self.focus.pointer_used();
-            cx.request_redraw_all();
+        let more_open = page.more_open();
+        if !more_open {
+            let location = page.preview_location_event(cx, keys_here, event);
+            if matches!(location, AreaOutcome::Focus) {
+                self.focus.focus(Fid::Calendar);
+                self.focus.pointer_used();
+                cx.request_redraw_all();
+            }
+            if location.taken() { return true; }
+            // Fields get their edit menus and drags first unless More is over them.
+            if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
         }
-        if location.taken() { return true; }
-        // the single-line fields' edit menus, drags and Shift+F10 (`ui::textin`), before the notes
-        if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
         if let Some(act) = page.dropdown_event(cx, keys_here, event) {
             if matches!(event, Event::Press { .. }) {
                 self.focus.focus(Fid::Calendar);
@@ -2301,7 +2304,7 @@ impl Shell {
             }
         }
         // the task panel's notes, the same way
-        if let Some(page) = self.cal.page.as_mut().filter(|p| p.view == View::Tasks && p.editor.is_none() && !asking) {
+        if let Some(page) = self.cal.page.as_mut().filter(|p| p.view == View::Tasks && p.editor.is_none() && !asking && !more_open) {
             if let Some(tp) = page.task_panel.as_mut().filter(|t| !t.overlay_open()) {
                 let area = Area::new(tp.notes_rect, Face::Ui, 13.0, scale);
                 let focused = tp.notes_focused() && keys_here;
@@ -2326,7 +2329,7 @@ impl Shell {
                 // Event hover preview: the delay runs on a timer (`peek_fire` when it is over)
                 if let Some(ms) = page.take_peek_arm() { self.timers.arm_in(Timer::CalPeek, cx.now(), std::time::Duration::from_millis(ms)); }
                 let Some(page) = self.cal.page.as_mut() else { return false };
-                let mine = (page.modal() || page.ctx_open()) && area.contains(x, y);
+                let mine = (page.modal() || page.ctx_open() || page.more_contains(x, y)) && area.contains(x, y);
                 // the I-beam over a text field (the window's own move sets it when the move is not ours)
                 if mine { cx.set_cursor(crate::ui::textin::cursor(page, x, y).unwrap_or(Cursor::Default)); }
                 return mine;

@@ -282,9 +282,21 @@ pub fn search_anchor(m: &Metrics, side: &Splitter, content_x: f32) -> f32 {
 /// least width.
 pub fn search_rect(w: f32, m: &Metrics, content_x: f32) -> Option<Rect> {
     let left = (content_x + m.search_gap).max(m.mark_w);
+    title_search_rect(w, m, left, m.search_min)
+}
+
+/// Calendar can use the spare title-bar space beside the wordmark when its aligned field is hidden.
+/// The same editable field and clear button stay available while the view is filtered.
+pub(super) fn compact_calendar_search_rect(w: f32, m: &Metrics) -> Option<Rect> {
+    let mark_inset = m.mark_w - Metrics::DEFAULT.mark_w;
+    let left = (mark_inset + 46.0 + m.mark_text * 4.0).ceil();
+    title_search_rect(w, m, left, 96.0)
+}
+
+fn title_search_rect(w: f32, m: &Metrics, left: f32, min_width: f32) -> Option<Rect> {
     let right = caption(w, 2).x - chrome::DRAG_MIN;
     let width = (right - left).min(m.search_w);
-    (width >= m.search_min).then(|| Rect::new(left, ((m.title_h - m.search_h) / 2.0).round(), width.floor(), m.search_h))
+    (width >= min_width).then(|| Rect::new(left, ((m.title_h - m.search_h) / 2.0).round(), width.floor(), m.search_h))
 }
 
 /// Caption button `n` from the right: 0 close, 1 maximize, 2 minimize.

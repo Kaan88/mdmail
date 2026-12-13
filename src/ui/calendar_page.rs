@@ -375,7 +375,7 @@ struct Drag {
 }
 
 #[derive(Clone, Debug)]
-struct MenuState { anchor: Rect, items: Vec<(String, MenuAct)>, at: usize }
+struct MenuState { anchor: Rect, rect: Rect, items: Vec<(String, MenuAct)>, at: usize }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuAct { Refresh, GoToday, Prev, Next, View(View), Import, ImportUrl, Subscribe }
@@ -1364,6 +1364,12 @@ impl Page {
         if self.ask.is_none() { if let Some(g) = self.dlg.as_mut() { return g.pointer_move(x, y); } }
         if self.ask.is_none() { if let Some(ed) = self.editor.as_mut() { return ed.pointer_move(x, y); } }
         if let Some(m) = self.ctx.as_mut() { return m.route_pointer(x, y).changed; }
+        if self.more_open() {
+            self.ptr = (x, y);
+            let Some(row) = self.more_row_at(x, y) else { return false };
+            let menu = self.menu.as_mut().unwrap();
+            return std::mem::replace(&mut menu.at, row) != row;
+        }
         if self.ask.is_none() && self.view == View::Tasks {
             if let Some(tp) = self.task_panel.as_mut() {
                 let inside = tp.contains(x, y);
@@ -1655,9 +1661,11 @@ impl Page {
             if !self.preview_contains(x, y) { self.close_preview(); }
             return Act::Redraw;
         }
-        if self.menu.is_some() {
-            let h = self.hit(x, y);
-            if !matches!(h, Some(Hit::Menu(_))) { self.menu = None; return Act::Redraw; }
+        if self.more_open() {
+            let row = self.more_row_at(x, y);
+            self.pressed = row.map(Hit::Menu);
+            if let Some(row) = row { self.menu.as_mut().unwrap().at = row; }
+            return Act::Redraw;
         }
         // the task panel takes the presses on it; a press elsewhere leaves it, and what it held goes first
         let mut before = Act::None;
@@ -1790,6 +1798,14 @@ impl Page {
             m.pointer(x, y);
             return match m.activate() { Some((a, _)) => { self.ctx = None; self.ctx_chose(a) } None => Act::None };
         }
+        if self.more_open() {
+            let pressed = self.pressed.take();
+            if let Some(Hit::Menu(row)) = pressed {
+                if self.more_row_at(x, y) == Some(row) { return self.choose_more(row); }
+            }
+            if !self.more_contains(x, y) { self.menu_close(); }
+            return Act::Redraw;
+        }
         if self.ask.is_none() && self.view == View::Tasks {
             if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.pressing() || tp.contains(x, y)) { let a = tp.release(x, y); return self.panel_act(a); }
         }
@@ -1833,7 +1849,6 @@ impl Page {
             Hit::Seg(i) => { self.set_view(VIEWS[i.min(VIEWS.len() - 1)]); Act::Range }
             Hit::TaskClose => self.close_task_panel(),
             Hit::More => self.open_more(),
-            Hit::Menu(i) => self.choose_more(i),
             Hit::Event(id) | Hit::Row(id) => self.preview_event(id, x, y),
             Hit::Preview(Some(action)) => self.preview_action(action),
             Hit::Rsvp(i) => self.rsvp_answer(i),
@@ -2025,7 +2040,7 @@ impl Page {
     }
 
     pub(super) fn dropdown_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>, keyed: bool, event: &mdshared_ui::host::Event) -> Option<Act> {
-        if self.ask.is_some() || self.ctx.is_some() { return None; }
+        if self.ask.is_some() || self.ctx.is_some() || self.more_open() { return None; }
         if let Some(dialog) = self.dlg.as_mut() {
             return dialog.dropdown_event(cx, keyed, event).then_some(Act::Redraw);
         }
@@ -2047,7 +2062,7 @@ impl Page {
         if let Some(g) = self.dlg.as_mut().filter(|_| self.ask.is_none()) { return if g.wheel(dy) { Act::Redraw } else { Act::None }; }
         // an open time list in the editor scrolls under the wheel (the pointer's place)
         if let Some(ed) = self.editor.as_mut().filter(|_| self.ask.is_none() && self.dlg.is_none()) { let (x, y) = ed.pointer(); return if ed.wheel(x, y, dy) { Act::Redraw } else { Act::None }; }
-        if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() { return Act::None; }
+        if self.editor.is_some() || self.ask.is_some() || self.dlg.is_some() || self.more_open() { return Act::None; }
         let peeked = self.unpeek() | self.close_preview();
         if self.view == View::Tasks {
             if let Some(tp) = self.task_panel.as_mut().filter(|tp| tp.contains(tp.ptr.0, tp.ptr.1)) { return if tp.wheel(dy) { Act::Redraw } else { Act::None }; }
@@ -2126,12 +2141,15 @@ impl Page {
         if !items.iter().any(|(_, a)| *a == MenuAct::GoToday) {
             items.push(("Go to today".into(), MenuAct::GoToday));
         }
-        self.menu = Some(MenuState { anchor, items, at: 0 });
+        self.pressed = None;
+        self.hover = None;
+        self.menu = Some(MenuState { anchor, rect: Rect::default(), items, at: 0 });
         Act::Redraw
     }
 
     fn choose_more(&mut self, i: usize) -> Act {
         let Some(m) = self.menu.take() else { return Act::None };
+        self.pressed = None;
         match m.items.get(i).map(|x| x.1) {
             Some(MenuAct::Refresh) => Act::Refresh,
             Some(MenuAct::GoToday) => self.nav("today"),
@@ -2146,9 +2164,23 @@ impl Page {
     }
 
     /// The head's More menu closes (a dialog takes its place).
-    pub fn menu_close(&mut self) { self.menu = None; }
+    pub fn menu_close(&mut self) {
+        if self.menu.take().is_some() { self.pressed = None; }
+    }
 
     pub(super) fn more_open(&self) -> bool { self.menu.is_some() }
+
+    pub(super) fn more_contains(&self, x: f32, y: f32) -> bool {
+        self.menu.as_ref().is_some_and(|menu| menu.rect.contains(x, y))
+    }
+
+    fn more_row_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.more_contains(x, y) { return None; }
+        self.hits.iter().rev().find_map(|(hit, rect)| match hit {
+            Hit::Menu(row) if rect.contains(x, y) => Some(*row),
+            _ => None,
+        })
+    }
 
     pub fn open_subscribe(&mut self) -> Act {
         self.menu = None;
@@ -2294,7 +2326,7 @@ impl Page {
         if let Some(menu) = self.menu.as_mut() {
             let last = menu.items.len().saturating_sub(1);
             match name {
-                KeyName::Escape | KeyName::Tab => self.menu = None,
+                KeyName::Escape | KeyName::Tab => self.menu_close(),
                 KeyName::Down => menu.at = if menu.at == last { 0 } else { menu.at + 1 },
                 KeyName::Up => menu.at = if menu.at == 0 { last } else { menu.at - 1 },
                 KeyName::Home => menu.at = 0,
@@ -2747,18 +2779,22 @@ impl Page {
     }
 
     fn draw_menu(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics) {
-        let Some(mut menu) = self.menu.clone() else { return };
+        let Some(menu) = self.menu.as_mut() else { return };
         // under the More button as drawn this frame (a menu opened before a draw, or a resize since)
         if let Some(r) = self.hits.iter().find(|(h, _)| *h == Hit::More).map(|(_, r)| *r) { menu.anchor = r; }
         let w = menu.items.iter().map(|(l, _)| p.measure(Face::Ui, tk::TEXT_MENU, l)).fold(120.0f32, f32::max) + 32.0;
         let h = menu.items.len() as f32 * 32.0 + 8.0;
         let x = (menu.anchor.right() - w).max(8.0);
         let r = Rect::new(x, menu.anchor.bottom() + 4.0, w, h);
+        menu.rect = r;
         crate::ui::elevation::mid(p, r, 8.0, pal.dark);
         p.frame(r, tk::RADIUS_POPUP, pal.popup, pal.popup_line);
         for (i, (label, _)) in menu.items.iter().enumerate() {
             let row = Rect::new(r.x + 4.0, r.y + 4.0 + i as f32 * 32.0, r.w - 8.0, 32.0);
-            kit::fill(p, control_key(&Hit::Menu(i)), row, tk::RADIUS, pal.hover, pal.press, kit::Ix { hovered: menu.at == i || self.hover == Some(Hit::Menu(i)), ..self.ix(&Hit::Menu(i)) });
+            if menu.at == i {
+                let fill = if self.pressed == Some(Hit::Menu(i)) { pal.press } else { pal.hover };
+                p.rbox(row, tk::RADIUS, fill);
+            }
             p.text(Face::Ui, tk::TEXT_MENU, row.x + 12.0, row.cy(), label, pal.text, row.w - 24.0);
             self.hits.push((Hit::Menu(i), row));
         }
@@ -3725,6 +3761,10 @@ impl Page {
 
     fn context_for(&mut self, forced: Option<Hit>, x: f32, y: f32) -> Act {
         if self.modal() { return Act::None; }
+        if self.more_open() {
+            if !self.more_contains(x, y) { self.menu_close(); }
+            return Act::Redraw;
+        }
         // a right click on the preview's card is one on its event
         let on_card = self.preview.as_ref().filter(|p| p.rect.contains(x, y)).map(|p| p.id.clone())
             .or_else(|| self.peek.clone().filter(|_| self.peek_rect.is_some_and(|r| r.contains(x, y))));
@@ -4793,6 +4833,75 @@ mod tests {
         page.select_task(Some("t1".into()));
         page.submit_search("plants".into(), 995.0);
         assert!(page.task_panel.is_some(), "wide results already have their own pane");
+    }
+
+    #[test]
+    fn pr66_7_more_rows_own_clicks_over_compact_task_detail() {
+        for (index, view) in [(0, View::Day), (1, View::Week)] {
+            let mut page = with_tasks();
+            page.set_view(View::Tasks);
+            let task = page.tasks[0].clone();
+            page.tasks.extend((0..6).map(|i| TaskItem { id: format!("other-{i}"), ..task.clone() }));
+            page.select_task(Some("t1".into()));
+            page.set_query("plants".into());
+            fixloop_draw(&mut page, 620, 560, 104.0);
+            page.open_more();
+            fixloop_draw(&mut page, 620, 560, 104.0);
+            assert_eq!(page.menu.as_ref().unwrap().items[index].1, MenuAct::View(view));
+            let row = page.hits.iter().find(|(hit, _)| *hit == Hit::Menu(index)).unwrap().1;
+            let (x, y) = (row.right() - 16.0, if index == 0 { row.cy() } else { row.bottom() - 2.0 });
+            assert!(page.task_panel.as_ref().unwrap().contains(x, y));
+            if index == 1 {
+                assert!(page.task_panel.as_ref().unwrap().text_at(x, y).is_some(), "Week overlaps the task title");
+            }
+            page.pointer_move(x, y);
+            page.press(x, y, 1);
+            assert!(!page.task_panel.as_ref().unwrap().has_focus(), "a More press cannot focus the task's title");
+            let action = page.release(x, y);
+            assert!(!page.has_ask(), "a More click cannot reach Delete");
+            assert!(matches!(action, Act::Range));
+            assert_eq!(page.view, view);
+            assert!(!page.more_open());
+        }
+
+        let mut page = with_tasks();
+        page.set_view(View::Tasks);
+        page.select_task(Some("t1".into()));
+        fixloop_draw(&mut page, 620, 560, 104.0);
+        page.open_more();
+        fixloop_draw(&mut page, 620, 560, 104.0);
+        page.press(155.0, 119.0, 1);
+        page.release(155.0, 119.0);
+        assert!(!page.more_open());
+        assert!(page.task_panel.is_some(), "dismissing More does not press Back");
+    }
+
+    #[test]
+    fn pr66_12_more_pointer_and_keyboard_share_the_active_row() {
+        let mut page = with_tasks();
+        page.set_view(View::Tasks);
+        let task = page.tasks[0].clone();
+        page.tasks.extend((0..6).map(|i| TaskItem { id: format!("other-{i}"), ..task.clone() }));
+        page.set_query("plants".into());
+        fixloop_draw(&mut page, 620, 560, 104.0);
+        page.open_more();
+        let initial = fixloop_draw(&mut page, 620, 560, 104.0);
+        assert_eq!(page.menu.as_ref().unwrap().items[1].1, MenuAct::View(View::Week));
+        let day = page.hits.iter().find(|(hit, _)| *hit == Hit::Menu(0)).unwrap().1;
+        let week = page.hits.iter().find(|(hit, _)| *hit == Hit::Menu(1)).unwrap().1;
+
+        page.pointer_move(week.cx(), week.cy());
+        assert_eq!(page.menu.as_ref().unwrap().at, 1);
+        let moved = fixloop_draw(&mut page, 620, 560, 104.0);
+        let color = |image: &mdshared_text::Bitmap, row: Rect| {
+            let at = (row.cy() as usize * 620 + row.right() as usize - 16) * 4;
+            <[u8; 4]>::try_from(&image.pixels[at..at + 4]).unwrap()
+        };
+        assert_ne!(color(&initial, day), color(&initial, week));
+        assert_eq!(color(&moved, week), color(&initial, day));
+        assert_eq!(color(&moved, day), color(&initial, week));
+        assert!(matches!(page.key(&KeyName::Enter, Mods::default(), None), Act::Range));
+        assert_eq!(page.view, View::Week);
     }
 
     #[test]
