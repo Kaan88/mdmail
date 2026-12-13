@@ -423,10 +423,9 @@ impl Shell {
         let foot = Rect::new(card.x + 1.0, card.bottom() - FOOT_H, card.w - 2.0, FOOT_H - 1.0);
         p.fill(Rect::new(foot.x, foot.y, foot.w, px), pal.popup_line);
         use mdshared_ui::toggle::{TOGGLE_H, TOGGLE_W};
-        let dw = p.measure(Face::Ui, tk::TEXT, "Do not disturb") + 28.0 + TOGGLE_W;
-        let dr = Rect::new(foot.x + 9.0, foot.y + 8.0, dw, tk::BTN_H_SMALL);
+        let dr = dnd_rect(p, foot);
         fill(p, c, &CHit::Dnd, dr, m.radius);
-        p.text(Face::Ui, tk::TEXT, dr.x + 10.0, dr.cy(), "Do not disturb", pal.text, dw);
+        p.text(Face::Ui, tk::TEXT, dr.x + 10.0, dr.cy(), "Do not disturb", pal.text, dr.w);
         let sw = Rect::new(dr.right() - 10.0 - TOGGLE_W, dr.cy() - TOGGLE_H / 2.0, TOGGLE_W, TOGGLE_H);
         kit::toggle(p, &pal, kit::key("centre-dnd"), sw, dnd, kit::Ix::of(hov(c, &CHit::Dnd), c.press.is(&CHit::Dnd)));
         c.hits.push((CHit::Dnd, dr));
@@ -525,9 +524,47 @@ impl Shell {
     }
 }
 
+fn dnd_rect(p: &mut Painter, foot: Rect) -> Rect {
+    let width = p.measure(Face::Ui, tk::TEXT, "Do not disturb") + 28.0 + mdshared_ui::toggle::TOGGLE_W;
+    Rect::new(foot.x + 9.0, foot.y + 8.0, width, tk::BTN_H_SMALL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r4_1_file_drop_refusal_above_the_centre_preserves_do_not_disturb() {
+        let _prefs = settings::CacheScope::new();
+        for (width, height) in [(520, 480), (620, 620)] {
+            settings::Settings::put("doNotDisturb", Some(json!(false)));
+            let mut shell = Shell::new(true);
+            shell.ov.centre = Some(Centre::new());
+            let mut bitmap = mdshared_text::Bitmap::new(width, height);
+            let mut gfx = mdshared_ui::gfx::Gfx::new();
+            let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
+            let (w, h) = (width as f32, height as f32);
+            let card = shell.centre_rect((w, h));
+            let foot = Rect::new(card.x + 1.0, card.bottom() - FOOT_H, card.w - 2.0, FOOT_H - 1.0);
+            let control = dnd_rect(&mut p, foot);
+            shell.ov.centre.as_mut().unwrap().rect = card;
+            shell.file_drop.refusal = Some("Close the open popover first, then drop the files again.");
+            shell.draw_file_drop_refusal(&mut p, w, h);
+            let (x, y) = (190.0, h - 33.0);
+            assert!(control.contains(x, y) && shell.ov.drop_refusal.unwrap().contains(x, y));
+            let mut centre_press = crate::ui::press::Press::new();
+            let events = [Event::Press { x, y, button: Button::Left, clicks: 1 }, Event::Release { x, y, button: Button::Left }];
+            for event in &events {
+                if shell.overlay_pointer(event, None).is_none()
+                    && matches!(centre_press.event(event, |x, y| control.contains(x, y).then_some(CHit::Dnd)), Some(Pressed::Fire(CHit::Dnd)))
+                {
+                    crate::ui::settings_page::Page::set_do_not_disturb(None, true);
+                }
+            }
+            assert!(!settings::bool_pref("doNotDisturb", false), "the covered switch acted at {w}×{h}");
+            assert!(shell.ov.centre.is_some());
+        }
+    }
 
     #[test]
     fn the_centre_bar_pages_and_drags_inside_the_list() {

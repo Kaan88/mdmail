@@ -5374,6 +5374,25 @@ impl App for Shell {
         // the keyboard's Menu key is Shift+F10 everywhere (toolkit #192): the list row's, the
         // message body's and a conversation card's menus, a text box's edit menu
         let event = menu_key_as_shift_f10(event);
+        if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
+        if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
+        // Route painted overlays before any page or popup can react to the pointer.
+        if let Some(action) = self.overlay_pointer(&event, self.transfer_pointer_rects(cx)) {
+            self.tip_hide();
+            if matches!(event, Event::Press { .. }) {
+                self.go_armed = None;
+                self.ai_cancel_press();
+            }
+            if matches!(event, Event::Press { .. } | Event::Release { .. }) {
+                self.pressed = None;
+                self.rx.pressed_row = None;
+            }
+            self.drop_hover(cx);
+            if let Some(target) = action { self.activate(cx, target); }
+            cx.request_redraw_all();
+            self.after(cx);
+            return;
+        }
         if self.cal_on() {
             if let Event::Press { x, y, .. } = event {
                 let f = self.frame(cx);
@@ -5408,23 +5427,6 @@ impl App for Shell {
             cx.cancel_timer(super::cal_dialogs::IMPORT_BAR_TIMER);
             cx.request_redraw_all();
         }
-        if super::framerec::recording() { super::framerec::event(&format!("event {event:?}")); }
-        // wherever the event goes, this is where the pointer is
-        if let Event::PointerMove { x, y } = event { self.pointer = (x, y); }
-        if let Some(action) = self.overlay_pointer(&event, self.transfer_pointer_rects(cx)) {
-            self.tip_hide();
-            if matches!(event, Event::Press { .. }) {
-                self.go_armed = None;
-                self.ai_cancel_press();
-                self.pressed = None;
-                self.rx.pressed_row = None;
-            }
-            self.drop_hover(cx);
-            if let Some(target) = action { self.activate(cx, target); }
-            cx.request_redraw_all();
-            self.after(cx);
-            return;
-        }
         // a page shown as a layer (Windows) has no window of its own: the pointer over it is its
         #[cfg(windows)]
         if self.page_pointer(cx, &event) { return; }
@@ -5433,17 +5435,15 @@ impl App for Shell {
         // the tooltip sees every event first (a press, a key or the wheel takes it away)
         self.tip_event(cx, &event);
         if let Event::PointerMove { x, y } = event {
-            if !self.popups().over(x, y) && !self.modal_open() && !self.cal_modal() {
-                if let Some(target) = self.painted_overlay_target(x, y, self.transfer_pointer_rects(cx)) {
-                    if self.hover != Some(target) {
-                        self.drop_hover(cx);
-                        self.hover = Some(target);
-                        cx.request_redraw_all();
-                    }
-                    cx.set_cursor(Cursor::Default);
-                    self.after(cx);
-                    return;
+            if let Some(target) = self.painted_overlay_target(x, y, self.transfer_pointer_rects(cx)) {
+                if self.hover != Some(target) {
+                    self.drop_hover(cx);
+                    self.hover = Some(target);
+                    cx.request_redraw_all();
                 }
+                cx.set_cursor(Cursor::Default);
+                self.after(cx);
+                return;
             }
         }
         // the specimen takes the pointer over the content while it shows (its live row lights)
