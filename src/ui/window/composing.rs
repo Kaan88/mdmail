@@ -940,6 +940,7 @@ impl Shell {
                         let same = crate::autosave::gen() == gen
                             && sh.composer.as_ref().map(|k| (k.gen, k.from_index, k.from_override.clone())) == from_then;
                         if let (Some(e), Some(k), true) = (found, sh.composer.as_mut(), same) {
+                            k.commit_template_recipients();
                             k.from_override = Some((String::new(), e));
                             k.from_chosen = true;
                             k.note.clear();
@@ -1258,7 +1259,7 @@ impl Shell {
                     let (ff, input) = &mut ov[i];
                     match ff.on_event_pass(cx, input, r, focused == Some(part), event) {
                         FieldOutcome::Focus => { self.focus.focus(Fid::Comp(part)); self.focus.pointer_used(); cx.request_redraw_all(); return true; }
-                        FieldOutcome::Edited => { k.over_error = None; cx.request_redraw_all(); return true; }
+                        FieldOutcome::Edited => { k.commit_template_recipients(); k.over_error = None; cx.request_redraw_all(); return true; }
                         o if o.taken() => return true,
                         _ => {}
                     }
@@ -1805,13 +1806,12 @@ impl Shell {
                 if let Some(subject) = fields.subject { k.set_text(Fld::Subject, &subject); }
                 for (field, addrs) in [(Fld::To, fields.to), (Fld::Cc, fields.cc), (Fld::Bcc, fields.bcc)] {
                     if let Some(addrs) = addrs {
-                        let i = field as usize;
-                        k.set_recipient_chips(field, crate::chips::commit(&k.recip[i], &addrs));
+                        k.merge_template_recipients(field, &addrs);
                         if field != Fld::To { k.show_cc = true; }
                     }
                 }
                 if let Some(index) = fields.identity.as_deref().and_then(compose::choose_identity) {
-                    self.compose_from(cx, index);
+                    self.apply_compose_from(cx, index, false);
                 }
                 if let Some(k) = self.composer.as_mut() { k.record_template(before); }
                 self.focus.focus(Fid::Comp(CPart::Body));
@@ -2178,13 +2178,20 @@ impl Shell {
     /// The From menu chose identity `i`.
     /// The From menu's rows past the identities come as the indexes `composer::FROM_*`.
     pub(super) fn compose_from(&mut self, cx: &mut Cx<'_, Msg>, i: usize) {
+        self.apply_compose_from(cx, i, true);
+    }
+
+    fn apply_compose_from(&mut self, cx: &mut Cx<'_, Msg>, i: usize, writer: bool) {
         match i {
             composer::FROM_NONE => {}
             composer::FROM_SUB_ADDRESS => {
                 if let Some(k) = self.composer.as_mut() { k.open_sub_address(); }
                 self.focus.focus(Fid::Comp(CPart::OverAddr));
             }
-            composer::FROM_CLEAR_SUB_ADDRESS => crate::subaddr::clear_tag(),
+            composer::FROM_CLEAR_SUB_ADDRESS => {
+                if let Some(k) = self.composer.as_mut() { k.commit_template_recipients(); }
+                crate::subaddr::clear_tag();
+            }
             composer::FROM_OVERRIDE => return self.composer_act(cx, CPart::Override),
             composer::FROM_NEW_MASKED => return self.new_masked(cx),
             composer::FROM_MASKED_GAP => {
@@ -2201,10 +2208,14 @@ impl Shell {
             }
             _ => if let Some(m) = composer::masked_of(i) {
                 if let (Some((_, e)), Some(k)) = (self.masked_addresses().get(m).cloned(), self.composer.as_mut()) {
+                    if writer { k.commit_template_recipients(); }
                     k.from_override = Some((String::new(), e));
                     k.from_chosen = true;
                 }
-            } else if let Some(k) = self.composer.as_mut() { compose::restore_sub_address(None); k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None; },
+            } else if let Some(k) = self.composer.as_mut() {
+                if writer { k.commit_template_recipients(); }
+                compose::restore_sub_address(None); k.from_index = i; k.from_chosen = true; k.from_override = None; k.from_addr = compose::from_address(i as i32); k.from_id = compose::identity_id_at(i); k.from_note = None;
+            },
         }
         if let Some(k) = self.composer.as_mut() { k.refresh_signature(); }
         // a sign-off suggested for the old sender is made again for the new one

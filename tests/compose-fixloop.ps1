@@ -22,7 +22,7 @@ $scenarios = @{
     '8' = 'demo_accepts_a_scheduled_reply'
     '12' = 'late_signatures_and_from_changes_keep_the_written_body'
     '14' = 'ctrl_z_undoes_the_template_subject_and_body'
-    'r1' = 'template_undo_keeps_only_the_later_recipient'
+    'r1' = 'template_undo_leaves_recipients_after_a_writer_edit'
     'r2' = 'late_forward_keeps_the_new_composer_and_focus'
     'r4' = 'resend_after_undo_warns_about_the_missing_file'
     'r5' = 'truncated_reader_body_cannot_be_forwarded'
@@ -34,6 +34,10 @@ $scenarios = @{
     'r14' = 'template_redo_preserves_the_writers_reentered_recipient'
     'r15' = 'editable_draft_copy_sends_new_bold_text'
     'r18' = 'warning_track_and_thumb_scroll_before_approval'
+    'r19' = 'template_replay_keeps_blind_recipient_blind'
+    'r20' = 'plain_forward_keeps_every_source_file'
+    'r21' = 'html_media_forward_has_readable_plain_text'
+    'r24' = 'repeated_template_shows_one_chip_per_field'
 }
 
 function Command([string]$Line) {
@@ -141,6 +145,85 @@ foreach ($id in $Finding) {
         Ready
 
         switch ($id) {
+            { $_ -in 'r19','r24' } {
+                Step 'click 110 253'
+                Ready
+                Step 'open a0-sent-m12'
+                Ready
+                Step 'tool more'
+                Step 'menu-pick Save as template'
+                Ready
+                Step 'key Ctrl+a'
+                Step 'type Recipient template'
+                Step 'click 848 470'
+                Ready
+                Step 'composer new'
+                Step 'composer templates'
+                Ready
+                Step 'click 488 298'
+                Ready
+                $ada = (State).to
+                Check ($ada -match 'ada@') 'Ada was not inserted by the template'
+                if ($id -eq 'r19') {
+                    Step 'composer blur'
+                    Step 'key Ctrl+z'
+                    Step "composer set to $ada"
+                    Step 'composer blur'
+                    Step 'key Ctrl+y'
+                    Step 'composer set to pat@example.org'
+                    Step 'composer set cc copy@example.org'
+                    Step "composer set bcc $ada, private@example.org"
+                    Step 'composer blur'
+                    Step 'key Ctrl+z'
+                    Step 'key Ctrl+y'
+                    Ready
+                    Check ((((State).to -match 'ada@') -eq $Before.IsPresent) -and (State).bcc -match 'ada@') 'The visible and blind recipient fields do not match the expected replay behavior'
+                } else {
+                    Step 'composer templates'
+                    Ready
+                    Step 'click 488 298'
+                    Ready
+                    $duplicates = [regex]::Matches((State).to, 'ada@').Count
+                    Check ($duplicates -eq $(if ($Before) { 2 } else { 1 })) 'Unexpected number of chips after two insertions'
+                }
+                Shot
+                Step 'composer attachdemo review.pdf 2'
+                $expected = Command 'composer outgoing' | ConvertFrom-Json
+                Step 'composer send'
+                $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                Check ($entry.text -eq $expected.text -and $entry.html -eq $expected.html -and $entry.attachments -contains 'review.pdf') 'The outbox received the wrong text, HTML, or file'
+                if ($id -eq 'r19') {
+                    Check (($entry.to -match 'ada@') -eq $Before.IsPresent -and $entry.to -match 'pat@example.org' -and $entry.cc -eq 'copy@example.org' -and $entry.bcc -match 'ada@' -and $entry.bcc -match 'private@example.org') 'Template replay changed the accepted envelope'
+                } else {
+                    Check ([regex]::Matches($entry.to, 'ada@').Count -eq 1) 'The accepted envelope should contain one Ada'
+                }
+            }
+            { $_ -in 'r20','r21' } {
+                if ($id -eq 'r20') { Step 'composer pref plainTextMode on' }
+                $fixture = Join-Path $runtime 'mixed-media.json'
+                '[{"id":"a0-inbox-m3","subject":"Review media","from":[{"email":"robin@example.com"}],"textBody":[{"partId":"h","type":"text/html"},{"partId":"front","type":"image/png","cid":"front@photo","blobId":"front","name":"front.png"}],"htmlBody":[{"partId":"h","type":"text/html"},{"partId":"front","type":"image/png","cid":"front@photo","blobId":"front","name":"front.png"}],"bodyValues":{"h":{"value":"<p>First paragraph.</p><img src=\"cid:front@photo\"><p>Final instruction.</p>"}},"attachments":[{"partId":"back","blobId":"back","type":"image/png","name":"back.png"},{"partId":"loose","blobId":"loose","type":"image/png","name":"loose.png"}]}]' |
+                    Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
+                Step "reader-pref thread-from $fixture"
+                Step 'open a0-inbox-m3'
+                Ready
+                Step 'tool forward'
+                WaitForwardComposer
+                Step 'composer set to pat@example.org'
+                Step 'composer set cc copy@example.org'
+                Step 'composer set bcc blind@example.org'
+                Ready
+                Shot
+                Step 'composer send'
+                $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                Check ($entry.to -eq 'pat@example.org' -and $entry.cc -eq 'copy@example.org' -and $entry.bcc -eq 'blind@example.org') 'The accepted envelope changed'
+                Check ($entry.text -match 'First paragraph' -and $entry.text -match 'Final instruction' -and ($entry.text -match '<p>') -eq $Before.IsPresent) 'The accepted plain text does not match the expected conversion'
+                Check ($entry.attachments -contains 'back.png' -and $entry.attachments -contains 'loose.png') 'The outbox lost an ordinary file'
+                if ($id -eq 'r20') {
+                    Check (!$entry.html -and ($entry.attachments -contains 'front.png') -ne $Before.IsPresent) 'Plain Forward did not retain the referenced image exactly once'
+                } else {
+                    Check ($entry.html -match 'cid:front@photo' -and $entry.attachments.Count -eq 3) 'Rich Forward lost the HTML reference or files'
+                }
+            }
             'r13' {
                 $fixture = Join-Path $runtime 'media-in-body.json'
                 '[{"id":"a0-inbox-m3","subject":"Media between two sections","from":[{"email":"robin@example.com"}],"textBody":[{"partId":"first","type":"text/plain"},{"partId":"photo","type":"image/jpeg","name":"inline.jpg","blobId":"demo-photo","size":1200},{"partId":"last","type":"text/plain"}],"htmlBody":[{"partId":"first","type":"text/plain"},{"partId":"photo","type":"image/jpeg","name":"inline.jpg","blobId":"demo-photo","size":1200},{"partId":"last","type":"text/plain"}],"bodyValues":{"first":{"value":"First section is complete."},"last":{"value":"Final instruction: wait for approval."}}}]' |
@@ -286,13 +369,13 @@ foreach ($id in $Finding) {
                 Ready
                 Shot
                 $state = State
-                Check (($state.to -match 'ada@') -eq $Before.IsPresent -and $state.to -match 'pat@example.org') 'Template undo left an unintended recipient'
+                Check ($state.to -match 'ada@' -and $state.to -match 'pat@example.org') 'Undo changed recipients after the writer edited a field'
                 Check (!$state.subject) 'Template undo left the template subject'
                 Step 'composer set subject Message for Pat only'
                 Step 'composer set body Hello Pat.'
                 Step 'composer send'
                 $outgoing = (Command 'composer outbox' | ConvertFrom-Json).sent[-1]
-                Check (($outgoing -match 'ada@') -eq $Before.IsPresent -and $outgoing -match 'pat@example.org') 'The outgoing envelope differs from the corrected recipients'
+                Check ($outgoing -match 'ada@' -and $outgoing -match 'pat@example.org') 'The outgoing envelope differs from the committed recipients'
             }
             'r2' {
                 Step 'pane off'

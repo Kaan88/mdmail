@@ -117,6 +117,15 @@ impl State {
         })
     }
 
+    fn outgoing_attachments(&self, inline: &[(String, Attachment)], plain: bool) -> Vec<Attachment> {
+        let mut files: Vec<_> = self.regular_attachments(inline).map(|(_, part)| part.clone()).collect();
+        if self.forwarding && plain {
+            files.extend(self.quoted_inline.iter().filter(|(cid, _)| !self.removed_link_parts.contains_key(cid)
+                && !self.promoted_links.iter().any(|(id, _)| id == cid)).map(|(_, part)| part.clone()));
+        }
+        files
+    }
+
     fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])
         -> (Option<String>, Vec<(String, usize)>)
     {
@@ -216,16 +225,10 @@ fn text_quote_html(text: &str) -> String {
 
 /// The quoted original of `m` as HTML (cleaned) and text.
 pub(crate) fn quoted_of(m: &Value) -> (String, String) {
-    let (_, text) = crate::body_text(m);
-    // an HTML-only message lists its HTML part as the text body too (RFC 8621 4.1.4): that
-    // is markup, not text to quote
-    let text = if text_is_html(m, &text) { String::new() } else { text };
-    // JMAP lists a plain message's text/plain part as its htmlBody too: that is text, never markup
+    let text = text_of(m);
     let html = if is_plain_draft(m) { String::new() } else { cid_html(m) };
     if !html.trim().is_empty() {
-        let h = rte::html::clean_quoted_html(&html);
-        let t = if text.trim().is_empty() { rte::html::html_text_nested(&h) } else { text };
-        (h, t)
+        (rte::html::clean_quoted_html(&html), text)
     } else {
         (text_quote_html(&text), text)
     }
@@ -304,35 +307,91 @@ pub fn thread_references(parent_refs: &[String], parent_in_reply_to: &[String], 
 
 /// The HTML body with its original cid: image references (the reader swaps them for data: URIs).
 fn cid_html(m: &Value) -> String {
-    m["htmlBody"].as_array().map(|parts| parts.iter().filter_map(|p| {
-        let pid = p["partId"].as_str()?;
-        m["__cidBodyValues"][pid].as_str().or(m["bodyValues"][pid]["value"].as_str()).map(String::from)
-    }).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    body_segments(m, "htmlBody").map(|(_, value, html)| if html { value.to_owned() } else { text_quote_html(value) })
+        .collect::<Vec<_>>().join("\n")
 }
 
 /// The cid parts of `m` that `html` references (Bulwark collectInlineImageCids).
 fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
-    let cids = rte::html::cid_references(html);
-    message_files(m).into_iter().filter_map(|a| {
-        let cid = rte::html::content_id(a["cid"].as_str()?).to_string();
-        cids.contains(&cid).then(|| (cid, Attachment {
-            blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("image").into(),
-            mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
-        }))
+    inline_sources(m, html).into_iter().map(|(cid, part)| (cid, source_attachment(part, "image"))).collect()
+}
+
+fn source_attachment(part: &Value, fallback_name: &str) -> Attachment {
+    Attachment {
+        blob_id: part["blobId"].as_str().unwrap_or("").into(), name: part["name"].as_str().unwrap_or(fallback_name).into(),
+        mime: part["type"].as_str().unwrap_or("application/octet-stream").into(), size: part["size"].as_u64().unwrap_or(0) as usize,
+    }
+}
+
+fn inline_sources<'a>(message: &'a Value, html: &str) -> Vec<(String, &'a Value)> {
+    let files = message_files(message);
+    let refs: Vec<_> = body_segments(message, "htmlBody").filter(|(_, _, html)| *html)
+        .map(|(id, source, _)| (id, rte::html::cid_references(source))).collect();
+    let mut seen = std::collections::HashSet::new();
+    rte::html::cid_references(html).into_iter().filter(|cid| seen.insert(cid.clone())).filter_map(|cid| {
+        let parts: Vec<_> = files.iter().copied().filter(|p| p["cid"].as_str().map(rte::html::content_id) == Some(cid.as_str())).collect();
+        if let [part] = parts.as_slice() { return Some((cid, *part)); }
+        // A repeated CID can name different parts in different MIME alternatives. Bind it
+        // relative to the HTML part that actually uses it, never the attachment array order.
+        let mut selected = refs.iter().filter(|(_, uses)| uses.contains(&cid))
+            .map(|(id, _)| scoped_inline_source(message, id, &parts));
+        let part = selected.next()??;
+        selected.all(|other| other.is_some_and(|p| std::ptr::eq(p, part))).then_some((cid, part))
     }).collect()
+}
+
+fn scoped_inline_source<'a>(message: &Value, html_id: &str, parts: &[&'a Value]) -> Option<&'a Value> {
+    let mut path = Vec::new();
+    if !mime_path(&message["bodyStructure"], html_id, &mut path) {
+        // Some cached or synthetic messages have only the flattened alternatives.
+        let listed = |key: &str, part: &Value| message[key].as_array().into_iter().flatten().any(|p| same_source_part(p, part));
+        let mut candidates = parts.iter().copied().filter(|p| listed("htmlBody", p) && !listed("textBody", p));
+        let part = candidates.next()?;
+        return candidates.next().is_none().then_some(part);
+    }
+    let mut ranked: Vec<_> = parts.iter().copied().filter_map(|part| {
+        let mut candidate = Vec::new();
+        if !mime_path(&message["bodyStructure"], part["partId"].as_str()?, &mut candidate) { return None; }
+        let depth = path.iter().zip(&candidate).take_while(|(a, b)| std::ptr::eq(**a, **b)).count();
+        let ancestors = &path[..depth];
+        // Crossing alternative branches would select a resource belonging to another body.
+        if ancestors.last().is_some_and(|p| p["type"].as_str().is_some_and(|ty| ty.eq_ignore_ascii_case("multipart/alternative"))) { return None; }
+        let related = ancestors.iter().rposition(|p| p["type"].as_str().is_some_and(|ty| ty.eq_ignore_ascii_case("multipart/related")));
+        Some(((related, depth), part))
+    }).collect();
+    ranked.sort_unstable_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let &(score, part) = ranked.first()?;
+    (ranked.get(1).map(|(next, _)| *next) != Some(score)).then_some(part)
+}
+
+fn mime_path<'a>(part: &'a Value, id: &str, path: &mut Vec<&'a Value>) -> bool {
+    path.push(part);
+    if part["partId"] == id || part["subParts"].as_array().into_iter().flatten().any(|child| mime_path(child, id, path)) {
+        return true;
+    }
+    path.pop();
+    false
+}
+
+fn same_source_part(a: &Value, b: &Value) -> bool {
+    match (a["partId"].as_str(), b["partId"].as_str()) {
+        (Some(a), Some(b)) => a == b,
+        _ => a["blobId"].is_string() && ["blobId", "cid", "name", "type", "size"].iter().all(|key| a[*key] == b[*key]),
+    }
 }
 
 /// Media can be listed only in the body alternatives. Keep referenced parts inline and
 /// carry media with no HTML reference as a file so its blob still goes with the message.
 fn message_files(m: &Value) -> Vec<&Value> {
-    let mut files: Vec<_> = m["attachments"].as_array().into_iter().flatten().collect();
-    for media in ["htmlBody", "textBody"].into_iter()
+    let media = ["htmlBody", "textBody"].into_iter()
         .flat_map(|key| m[key].as_array().into_iter().flatten())
-        .filter(|part| !crate::jmap::is_text_body_part(part) && part["blobId"].is_string())
-    {
-        if !files.iter().any(|part| (media["partId"].is_string() && part["partId"] == media["partId"])
-            || (part["blobId"] == media["blobId"] && part["cid"] == media["cid"])) {
-            files.push(media);
+        .filter(|part| !crate::jmap::is_text_body_part(part) && part["blobId"].is_string());
+    let mut files: Vec<&Value> = Vec::new();
+    for part in m["attachments"].as_array().into_iter().flatten().chain(media) {
+        match files.iter().position(|other| same_source_part(other, part)) {
+            Some(i) if files[i]["partId"].is_null() && part["partId"].is_string() => files[i] = part,
+            Some(_) => {}
+            None => files.push(part),
         }
     }
     files
@@ -342,17 +401,27 @@ fn message_files(m: &Value) -> Vec<&Value> {
 pub enum ComposeKind { New, Reply, ReplyAll, Forward }
 
 pub(crate) fn text_of(m: &Value) -> String {
-    let (html, text) = crate::body_text(m);
-    if text.trim().is_empty() { crate::html_to_text(&html) } else { text }
+    let render = |key| body_segments(m, key).map(|(_, value, html)| {
+        if html { rte::html::html_text_nested(&rte::html::clean_quoted_html(value)) } else { value.to_owned() }
+    }).collect::<Vec<_>>().join("\n");
+    let text = render("textBody");
+    if text.trim().is_empty() { render("htmlBody") } else { text }
 }
 
-/// Whether the message's text body is its HTML part (no plain alternative).
-fn text_is_html(m: &Value, text: &str) -> bool {
-    let parts = m["textBody"].as_array().cloned().unwrap_or_default();
-    if !parts.is_empty() && parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/html"))) { return true; }
-    // parts without a type (the demo's): markup from the first character
-    let t = text.trim_start().to_ascii_lowercase();
-    parts.iter().all(|p| p["type"].is_null()) && (t.starts_with("<html") || t.starts_with("<!doctype") || t.starts_with("<body") || t.starts_with("<div"))
+fn body_segments<'a>(m: &'a Value, key: &str) -> impl Iterator<Item = (&'a str, &'a str, bool)> {
+    let html_body = key == "htmlBody";
+    m[key].as_array().into_iter().flatten().filter_map(move |part| {
+        if !crate::jmap::is_text_body_part(part) { return None; }
+        let id = part["partId"].as_str()?;
+        let value = m["__cidBodyValues"][id].as_str().or(m["bodyValues"][id]["value"].as_str())?;
+        let html = part["type"].as_str().map_or_else(|| {
+            let html_alternative = m["htmlBody"].as_array().into_iter().flatten()
+                .any(|p| p["partId"] == id && p["type"].as_str().is_none_or(|ty| ty.eq_ignore_ascii_case("text/html")));
+            let legacy_prefix = value.trim_start().get(..value.trim_start().len().min(9)).unwrap_or("").to_ascii_lowercase();
+            html_body || html_alternative || ["<html", "<!doctype", "<body", "<div"].iter().any(|tag| legacy_prefix.starts_with(tag))
+        }, |ty| ty.eq_ignore_ascii_case("text/html"));
+        Some((id, value, html))
+    })
 }
 
 /// The short type badge on a composer attachment chip: the extension, upper case, at most 4 letters.
@@ -970,36 +1039,21 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
         };
         match kind {
             ComposeKind::Forward => {
-                let rich = rich_editor_enabled();
-                let mut inline = inline_parts(m, &qhtml);
-                if rich { inline = crate::jmap::unique_inline(inline.into_iter()); }
+                let sources = inline_sources(m, &qhtml);
+                let inline = sources.iter().map(|(cid, part)| (cid.clone(), source_attachment(part, "image"))).collect();
                 o.subject = forward_subject(&subj);
                 let blocks = vec![Block::para(""), Block::para("---------- Forwarded message ----------"),
                     Block::para(&format!("From: {who}\nDate: {date}\nSubject: {subj}")),
                     Block::new(Kind::Quoted { html: qhtml, text: qtext, open: true, cite: false })];
                 rte::set_doc(Doc { blocks });
                 // carry the original attachments
-                let mut forward_cid_attachments = std::collections::HashSet::new();
-                let mut matched = std::collections::HashSet::new();
+                let plain = plain_text_only();
+                let forward_cid_attachments = sources.iter().filter(|(_, part)| plain
+                    || (rich_editor_enabled() && part["disposition"] == "attachment"))
+                    .map(|(cid, _)| cid.clone()).collect();
                 let atts: Vec<Attachment> = message_files(m).into_iter()
-                    .filter(|a| {
-                        if !rich {
-                            return !inline.iter().any(|(_, i)| a["blobId"].as_str() == Some(i.blob_id.as_str()));
-                        }
-                        let Some(cid) = a["cid"].as_str().map(rte::html::content_id) else { return true; };
-                        let used_inline = inline.iter().any(|(id, part)| {
-                            id == cid && a["blobId"].as_str() == Some(&part.blob_id)
-                                && a["name"].as_str().unwrap_or("image") == part.name
-                                && a["size"].as_u64().unwrap_or(0) as usize == part.size
-                        }) && matched.insert(cid.to_owned());
-                        if used_inline && a["disposition"] == "attachment" {
-                            forward_cid_attachments.insert(cid.to_owned());
-                        }
-                        !used_inline
-                    }).map(|a| Attachment {
-                    blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("attachment").into(),
-                    mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
-                }).collect();
+                    .filter(|part| !sources.iter().any(|(_, selected)| std::ptr::eq(*part, *selected)))
+                    .map(|part| source_attachment(part, "attachment")).collect();
                 ST.with(|s| {
                     let mut s = s.borrow_mut();
                     s.attachments = atts;
@@ -1202,13 +1256,11 @@ fn draft_body(m: &Value) -> DraftBody {
     let plain_only = is_plain_draft(m);
     let html = if plain_only { String::new() } else { cid_html(m) };
     let html = if html.trim().is_empty() && !plain_only { crate::body_text(m).0 } else { html };
-    let inline = inline_parts(m, &html);
-    let attachments = message_files(m).into_iter().filter(|a| {
-        !a["cid"].as_str().is_some_and(|c| inline.iter().any(|(id, _)| id == rte::html::content_id(c)))
-    }).map(|a| Attachment {
-        blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("attachment").into(),
-        mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
-    }).collect();
+    let sources = inline_sources(m, &html);
+    let attachments = message_files(m).into_iter()
+        .filter(|part| !sources.iter().any(|(_, selected)| std::ptr::eq(*part, *selected)))
+        .map(|part| source_attachment(part, "attachment")).collect();
+    let inline = sources.into_iter().map(|(cid, part)| (cid, source_attachment(part, "image"))).collect();
     DraftBody { html, inline, attachments }
 }
 
@@ -1358,14 +1410,7 @@ fn start_copy(m: &Value) -> Opening {
     let (o, _) = start_draft(m);
     if plain_copy {
         let plan = draft_body(m);
-        let plain = m["textBody"].as_array().into_iter().flatten()
-            .filter(|part| part["type"].as_str().is_some_and(|ty| ty.eq_ignore_ascii_case("text/plain")))
-            .filter_map(|part| m["bodyValues"][part["partId"].as_str()?]["value"].as_str())
-            .collect::<Vec<_>>().join("\n");
-        let text = if !plain.trim().is_empty() { plain } else {
-            let (_, text) = quoted_of(m);
-            if text.trim().is_empty() { crate::html_to_text(&crate::body_text(m).0) } else { text }
-        };
+        let text = text_of(m);
         commit_rich_document(Doc { blocks: rte::html::import_text(&text) });
         ST.with(|s| {
             let mut s = s.borrow_mut();
@@ -1474,7 +1519,7 @@ pub fn outgoing(f: &Fields) -> Outgoing {
             let inline = if f.plain { Vec::new() } else { s.message_inline(&body) };
             (text, html, inline)
         });
-        let attachments = s.regular_attachments(&inline).map(|(_, part)| part.clone()).collect();
+        let attachments = s.outgoing_attachments(&inline, f.plain);
         let (missing_attachments, missing_files) = s.missing_attachments(f.missing_attachments.as_deref(), &f.missing_files, &inline);
         Outgoing {
             operation_scope: None,
@@ -2720,6 +2765,89 @@ line two"), "{t:?}");
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn round4_plain_forward_carries_referenced_media_once() {
+        let m = json!({"subject":"Photos", "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<p>Look</p><img src=\"cid:front@photo\">"}},
+            "attachments":[{"partId":"2","cid":"front@photo","blobId":"a","name":"front.png","type":"image/png"},
+                {"partId":"3","blobId":"b","name":"back.png","type":"image/png"}]});
+        for rich in [false, true] {
+            let _editor = RichEditorScope::for_mode(rich);
+            start(ComposeKind::Forward, Some(&m), "", &[]);
+            let html = outgoing(&Fields::default());
+            assert_eq!(html.inline[0].1.name, "front.png");
+            assert_eq!(html.attachments.len(), 1);
+            let out = outgoing(&Fields { plain: true, ..Default::default() });
+            assert!(out.html.is_none() && out.inline.is_empty());
+            let mut names = out.attachments.iter().map(|p| p.name.as_str()).collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(names, ["back.png", "front.png"]);
+        }
+    }
+
+    #[test]
+    fn round4_html_segments_become_readable_text_in_source_order() {
+        let html_parts = json!([{"partId":"h","type":"text/html"}, {"partId":"p","type":"image/png","cid":"photo@demo","blobId":"image","name":"photo.png"}]);
+        let mut m = json!({"subject":"Agenda", "inReplyTo":["thread@demo"],
+            "textBody":html_parts, "htmlBody":html_parts,
+            "bodyValues":{"h":{"value":"<form><input></form><p>Approve the agenda.</p><img src=\"cid:photo@demo\">"},
+                "a":{"value":"Before <literal>"}, "z":{"value":"After"}}});
+        m["textBody"].as_array_mut().unwrap().insert(0, json!({"partId":"a","type":"text/plain"}));
+        m["textBody"].as_array_mut().unwrap().push(json!({"partId":"z","type":"text/plain"}));
+        let readable = |text: &str| text.lines().filter(|line| *line != "[image]").collect::<Vec<_>>().join("\n");
+        let text = "Before <literal>\nApprove the agenda.\nAfter";
+        for rich in [true, false] {
+            let _editor = RichEditorScope::for_mode(rich);
+            start(ComposeKind::Forward, Some(&m), "", &[]);
+            let out = outgoing(&Fields { plain: !rich, ..Default::default() });
+            assert!(readable(&out.text).contains(text), "{}", out.text);
+            assert_eq!(out.html.is_some(), rich);
+            start_editable_copy(&m);
+            let copy = outgoing(&Fields { plain: true, ..Default::default() });
+            assert_eq!(readable(&copy.text), text);
+            assert_eq!(copy.in_reply_to, ["thread@demo"]);
+            assert_eq!(copy.attachments[0].name, "photo.png");
+        }
+    }
+
+    #[test]
+    fn round4_duplicate_cid_resolves_in_the_selected_mime_entity() {
+        let _editor = RichEditorScope::enabled();
+        let mut m = json!({"subject":"Photos", "htmlBody":[{"partId":"2.1","type":"text/html"}],
+            "textBody":[{"partId":"1.1","type":"text/plain"}],
+            "bodyValues":{"2.1":{"value":"<img src=\"cid:shared@photo\">"},"1.1":{"value":"Photo"}},
+            "bodyStructure":{"type":"multipart/alternative","subParts":[
+                {"type":"multipart/related","subParts":[{"partId":"1.1"},{"partId":"1.2"}]},
+                {"type":"multipart/related","subParts":[{"partId":"2.1"},{"partId":"2.2"}]}]},
+            "attachments":[{"partId":"1.2","blobId":"thumb","cid":"shared@photo","name":"thumbnail.png","type":"image/png"},
+                {"partId":"2.2","blobId":"detail","cid":"shared@photo","name":"detail.png","type":"image/png"}]});
+        for _ in 0..2 {
+            start(ComposeKind::Forward, Some(&m), "", &[]);
+            let out = outgoing(&Fields::default());
+            assert_eq!(out.inline.iter().map(|(_, p)| p.blob_id.as_str()).collect::<Vec<_>>(), ["detail"]);
+            assert_eq!(out.attachments.iter().map(|p| p.blob_id.as_str()).collect::<Vec<_>>(), ["thumb"]);
+            assert!(out.html.unwrap().contains("cid:shared@photo"));
+            m["attachments"].as_array_mut().unwrap().reverse();
+        }
+    }
+
+    #[test]
+    fn round4_equal_blobs_with_distinct_part_ids_stay_separate() {
+        let _editor = RichEditorScope::enabled();
+        let parts = json!([{"partId":"a","blobId":"same","type":"image/png","name":"before.png"},
+            {"partId":"b","blobId":"same","type":"image/png","name":"after.png"}]);
+        let m = json!({"textBody":parts,"htmlBody":parts,
+            "attachments":[{"blobId":"same","type":"image/png","name":"before.png"}]});
+        start(ComposeKind::Forward, Some(&m), "", &[]);
+        let names = || outgoing(&Fields::default()).attachments.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(names(), ["before.png", "after.png"]);
+        start_draft(&m);
+        assert_eq!(names(), ["before.png", "after.png"]);
+        start_as_new(&m);
+        assert_eq!(names(), ["before.png", "after.png"]);
+    }
 
     #[test]
     fn round3_body_list_media_survives_forward_draft_and_edit_as_new() {
@@ -2993,12 +3121,12 @@ impl Snapshot {
     pub(crate) fn refresh_parked_body(&self, doc: &Doc, out: &mut Outgoing) {
         let body = self.0.message_body(doc);
         out.text = rte::html::to_text(&body);
-        if out.html.is_some() || self.0.requires_inline(&body) {
+        if out.html.is_some() || (!self.0.forwarding && self.0.requires_inline(&body)) {
             out.html = Some(rte::html::export(&body));
             out.inline = self.0.message_inline(&body);
         }
         out.forward_cid_attachments = self.0.inline_attachment_rows(&out.inline);
-        out.attachments = self.0.regular_attachments(&out.inline).map(|(_, part)| part.clone()).collect();
+        out.attachments = self.0.outgoing_attachments(&out.inline, out.html.is_none());
     }
     pub fn attachment_count(&self) -> usize { self.0.attachments.len() }
     pub fn missing_attachments(&self, warning: Option<&str>, expected: &[(String, usize)], inline: &[(String, Attachment)])

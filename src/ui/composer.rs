@@ -308,7 +308,7 @@ pub(super) struct TemplateState {
     doc: crate::rte::model::Doc,
     selection: std::ops::Range<usize>,
     recip: [String; 3],
-    text: [String; 4],
+    subject: String,
     show_cc: bool,
     sender: TemplateSender,
     html: bool,
@@ -317,9 +317,17 @@ pub(super) struct TemplateState {
 struct TemplateEdit {
     before: TemplateState,
     after: TemplateState,
-    recipients: [Vec<crate::recipients::Recipient>; 3],
-    added: [Vec<crate::recipients::Recipient>; 3],
+    recipients_committed: bool,
     undone: bool,
+}
+
+fn unique_template_chips(chips: &str) -> Vec<crate::recipients::Recipient> {
+    let mut addresses = std::collections::HashSet::new();
+    let mut groups = std::collections::HashSet::new();
+    crate::recipients::parse_list(chips).into_iter().filter(|chip| {
+        if chip.group.is_some() { groups.insert(crate::recipients::format_entry(chip)) }
+        else { addresses.insert(crate::recipients::to_ascii_email(&chip.email).to_lowercase()) }
+    }).collect()
 }
 
 /// The composer's state on screen.
@@ -636,6 +644,7 @@ impl Composer {
     /// Sets a field's whole content (recipients become chips).
     pub fn set_text(&mut self, f: Fld, t: &str) {
         if f == Fld::Subject { return self.fields[f as usize].0.field_mut().set_text(t); }
+        if !self.input(f).is_empty() { self.commit_template_recipients(); }
         self.set_recipient_chips(f, crate::chips::commit("", t));
         self.fields[f as usize].0.field_mut().set_text("");
         self.sugg = None;
@@ -644,15 +653,19 @@ impl Composer {
 
     pub(super) fn set_recipient_chips(&mut self, field: Fld, chips: String) {
         let index = field as usize;
-        if !self.template_edits.is_empty() && self.recip[index] != chips {
-            let current = crate::recipients::parse_list(&chips);
-            // Once removed by the writer, an address typed again belongs to the writer.
-            for edit in self.template_edits.iter_mut().filter(|edit| !edit.undone) {
-                edit.recipients[index].retain(|recipient| !edit.added[index].contains(recipient) || current.contains(recipient));
-                edit.added[index].retain(|recipient| current.contains(recipient));
-            }
-        }
+        if self.recip[index] != chips { self.commit_template_recipients(); }
+        let chips = if self.template_edits.is_empty() { chips }
+            else { crate::recipients::format_list(&unique_template_chips(&chips)) };
         self.recip[index] = chips;
+    }
+
+    pub(super) fn commit_template_recipients(&mut self) {
+        for edit in &mut self.template_edits { edit.recipients_committed = true; }
+    }
+
+    pub(super) fn merge_template_recipients(&mut self, field: Fld, addresses: &str) {
+        let chips = &mut self.recip[field as usize];
+        *chips = crate::chips::commit(chips, addresses);
     }
 
     /// The chips of a recipient field.
@@ -674,6 +687,7 @@ impl Composer {
     /// anything else asks for suggestions.
     pub fn recip_edited(&mut self, f: Fld, src: Option<&Sources>) {
         if f == Fld::Subject { return; }
+        self.commit_template_recipients();
         self.armed = None;
         let i = f as usize;
         let input = self.input(f).to_string();
@@ -847,7 +861,7 @@ impl Composer {
             doc: crate::rte::doc(),
             selection: self.body.selection(),
             recip: self.recip.clone(),
-            text: Fld::ALL.map(|field| self.input(field).to_string()),
+            subject: self.input(Fld::Subject).to_string(),
             show_cc: self.show_cc,
             sender: self.template_sender(),
             html: self.template_html,
@@ -855,19 +869,13 @@ impl Composer {
     }
 
     pub(super) fn record_template(&mut self, before: TemplateState) {
+        for chips in &mut self.recip {
+            *chips = crate::recipients::format_list(&unique_template_chips(chips));
+        }
         let after = self.template_state();
-        let recipients: [Vec<_>; 3] = std::array::from_fn(|i| {
-            let mut previous = crate::recipients::parse_list(&before.recip[i]);
-            crate::recipients::parse_list(&after.recip[i]).into_iter().filter(|recipient| {
-                if let Some(index) = previous.iter().position(|old| old == recipient) {
-                    previous.remove(index);
-                    false
-                } else { true }
-            }).collect()
-        });
         self.template_edits.retain(|edit| !edit.undone);
         if self.template_edits.len() == 32 { self.template_edits.remove(0); }
-        self.template_edits.push(TemplateEdit { before, after, added: recipients.clone(), recipients, undone: false });
+        self.template_edits.push(TemplateEdit { before, after, recipients_committed: false, undone: false });
     }
 
     fn template_history(&mut self, redo: bool) -> bool {
@@ -890,9 +898,11 @@ impl Composer {
         if !same_body { return false; }
         from.doc = doc.clone();
         let (from, to) = (from.clone(), to.clone());
-        let recipients = if redo { edit.recipients.clone() } else { edit.added.clone() };
-        // This change is replay, not a writer edit to the transaction's own recipient chips.
-        edit.undone = true;
+        // An untouched template may retract the chips it added once. Replay never
+        // adds an address back, even if the writer has not edited any fields yet.
+        let retract_recipients = !redo && !edit.recipients_committed;
+        edit.recipients_committed = true;
+        edit.undone = !redo;
         if from.doc != to.doc {
             use mdshared_ui::textarea::MenuAction;
             let action = if redo { MenuAction::Redo } else { MenuAction::Undo };
@@ -908,36 +918,23 @@ impl Composer {
             self.body.select_range(selection.clone());
             if let Some(rich) = &mut self.rich_body { rich.select(selection); }
         }
-        for (i, field) in Fld::ALL.into_iter().enumerate() {
-            if from.text[i] != to.text[i] && self.input(field) == from.text[i] {
-                self.fields[i].0.field_mut().set_text(&to.text[i]);
+        let subject = Fld::Subject as usize;
+        if self.input(Fld::Subject) == from.subject {
+            self.fields[subject].0.field_mut().set_text(&to.subject);
+        }
+        if retract_recipients {
+            for (i, chips) in self.recip.iter_mut().enumerate() {
+                let before = unique_template_chips(&to.recip[i]);
+                let after = unique_template_chips(&from.recip[i]);
+                let mut current = unique_template_chips(chips);
+                current.retain(|chip| !after.contains(chip) || before.contains(chip));
+                *chips = crate::recipients::format_list(&current);
+            }
+            if self.show_cc == from.show_cc {
+                self.show_cc = to.show_cc || [Fld::Cc, Fld::Bcc].into_iter().any(|field| !self.text(field).is_empty());
             }
         }
-        let mut added = std::array::from_fn(|_| Vec::new());
-        for (field, introduced) in [Fld::To, Fld::Cc, Fld::Bcc].into_iter().zip(recipients) {
-            if introduced.is_empty() { continue; }
-            let mut recipients = crate::recipients::parse_list(&self.recip[field as usize]);
-            for address in introduced {
-                if redo {
-                    let already_present = recipients.iter().any(|recipient| recipient == &address
-                        || (recipient.group.is_none() && address.group.is_none() && !address.email.is_empty()
-                            && recipient.email.eq_ignore_ascii_case(&address.email)));
-                    if !already_present {
-                        added[field as usize].push(address.clone());
-                        recipients.push(address);
-                    }
-                } else if let Some(index) = recipients.iter().position(|recipient| recipient == &address) {
-                    recipients.remove(index);
-                }
-            }
-            self.set_recipient_chips(field, crate::recipients::format_list(&recipients));
-        }
-        self.template_edits[index].added = added;
-        self.template_edits[index].undone = !redo;
-        if self.show_cc == from.show_cc {
-            self.show_cc = to.show_cc || [Fld::Cc, Fld::Bcc].into_iter().any(|field| !self.text(field).is_empty());
-        }
-        if self.template_sender() == from.sender {
+        if retract_recipients && from.sender != to.sender && self.template_sender() == from.sender {
             self.from_index = compose::identity_by(&to.sender.identity, &to.sender.address).unwrap_or(to.sender.index);
             self.from_chosen = to.sender.chosen;
             self.from_addr = to.sender.address;
@@ -2508,6 +2505,7 @@ impl Composer {
                 self.over_error = Some(err);
                 return false;
             }
+            self.commit_template_recipients();
             self.cancel_override();
             return true;
         }
@@ -2523,6 +2521,7 @@ impl Composer {
         // the address as parsed ("Robin <r@x>" gives r@x); its name when Name is empty
         let entry = &list[0];
         let name = if typed_name.is_empty() { entry.name.trim().to_string() } else { typed_name };
+        self.commit_template_recipients();
         self.from_override = Some((name, entry.email.trim().to_string()));
         self.from_chosen = true;
         self.over = None;
@@ -4040,7 +4039,7 @@ mod tests {
     }
 
     #[test]
-    fn template_undo_and_redo_include_the_envelope_and_inline_files() {
+    fn template_undo_retracts_envelope_and_redo_restores_only_content() {
         use mdshared_ui::textarea::MenuAction;
         use serde_json::json;
         let _mode = compose::RichEditorScope::enabled();
@@ -4074,13 +4073,13 @@ mod tests {
         assert!(compose::outgoing(&c.saved_form()).inline.is_empty());
         assert!(c.body_menu_action(MenuAction::Redo));
         assert_eq!(c.text(Fld::Subject), "Template subject");
-        assert_eq!(c.text(Fld::Cc), "cc@example.com");
-        assert_eq!(c.from_index, 1);
+        assert!(c.text(Fld::Cc).is_empty());
+        assert_eq!(c.from_index, 0);
         assert_eq!(compose::outgoing(&c.saved_form()).inline[0].1.blob_id, "template-logo");
     }
 
     #[test]
-    fn rereview_template_undo_removes_inserted_recipients_and_keeps_later_edits() {
+    fn rereview_template_undo_keeps_all_recipients_after_a_writer_edit() {
         let _mode = compose::RichEditorScope::enabled();
         let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
         let mut composer = Composer::new("New", "", &opening);
@@ -4099,12 +4098,72 @@ mod tests {
         assert!(composer.undo_body());
         let output = compose::outgoing(&composer.saved_form());
         for field in [output.to, output.cc, output.bcc] {
-            assert_eq!(field, "keep@example.org, pat@example.org");
+            assert_eq!(field, "keep@example.org, Ada <ada@example.org>, pat@example.org");
         }
     }
 
     #[test]
-    fn round3_template_redo_only_owns_chips_it_inserts() {
+    fn round4_template_replay_never_exposes_a_recipient_moved_to_bcc() {
+        use mdshared_ui::textarea::MenuAction;
+        let _editor = compose::RichEditorScope::enabled();
+        for field in [Fld::To, Fld::Cc, Fld::Bcc] {
+            let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+            let mut c = Composer::new("New", "", &opening);
+            let before = c.template_state();
+            c.insert_template_body(&serde_json::json!({"body":"Template body"}), &Default::default());
+            c.set_text(Fld::Subject, "Template subject");
+            c.set_text(field, "Ada <ada@example.org>");
+            c.record_template(before);
+            assert!(c.undo_body());
+            c.set_text(field, "Ada <ada@example.org>");
+            assert!(c.body_menu_action(MenuAction::Redo));
+            c.set_text(field, "pat@example.org");
+            c.set_text(Fld::Bcc, "Ada <ada@example.org>, blind@example.org");
+            assert!(c.undo_body());
+            assert!(c.text(Fld::Subject).is_empty());
+            assert!(c.body_menu_action(MenuAction::Redo));
+            let out = compose::outgoing(&c.saved_form());
+            assert_eq!(out.subject, "Template subject");
+            assert!(!out.to.contains("ada@") && !out.cc.contains("ada@"));
+            assert_eq!(out.bcc, "Ada <ada@example.org>, blind@example.org");
+        }
+        let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+        let mut c = Composer::new("New", "", &opening);
+        let before = c.template_state();
+        c.insert_template_body(&serde_json::json!({"body":"Template body"}), &Default::default());
+        c.merge_template_recipients(Fld::To, "ada@example.org");
+        c.record_template(before);
+        c.open_override();
+        c.over.as_mut().unwrap()[1].0.field_mut().set_text("alias@example.org");
+        assert!(c.commit_override());
+        assert!(c.undo_body());
+        assert!(c.body_menu_action(MenuAction::Redo));
+        let out = compose::outgoing(&c.saved_form());
+        assert_eq!(out.to, "ada@example.org");
+        assert_eq!(out.from_override.unwrap().1, "alias@example.org");
+    }
+
+    #[test]
+    fn round4_repeated_templates_deduplicate_recipient_chips_per_field() {
+        let _editor = compose::RichEditorScope::enabled();
+        let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+        let mut c = Composer::new("New", "", &opening);
+        for _ in 0..2 {
+            let before = c.template_state();
+            c.insert_template_body(&serde_json::json!({"body":"Template"}), &Default::default());
+            for field in [Fld::To, Fld::Cc, Fld::Bcc] {
+                c.merge_template_recipients(field, "Ada <ada@example.org>");
+            }
+            c.record_template(before);
+        }
+        for field in [Fld::To, Fld::Cc, Fld::Bcc] { assert_eq!(c.chips(field).len(), 1); }
+        assert!(c.undo_body());
+        assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Redo));
+        for field in [Fld::To, Fld::Cc, Fld::Bcc] { assert_eq!(c.chips(field).len(), 1); }
+    }
+
+    #[test]
+    fn round3_template_redo_keeps_exactly_the_writers_recipient_chips() {
         let _editor = compose::RichEditorScope::enabled();
         let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
         let mut c = Composer::new("New", "", &opening);
@@ -4121,7 +4180,7 @@ mod tests {
         for (field, address) in fields {
             let chips = crate::recipients::parse_list(&c.text(field));
             assert_eq!(chips.iter().filter(|chip| chip.email == address).count(), 1);
-            assert!(chips.iter().any(|chip| chip.email == "template-only@example.org"));
+            assert!(!chips.iter().any(|chip| chip.email == "template-only@example.org"));
         }
         assert!(c.undo_body());
         let output = compose::outgoing(&c.saved_form());
@@ -4512,10 +4571,12 @@ mod tests {
         let wire = crate::jmap::build_email_object(&sent, &json!({"email":"self@example.test"}), "sent", false, "self@example.test").unwrap();
         let parts = wire["bodyStructure"]["subParts"].as_array().unwrap();
         assert_eq!(parts[0]["type"], "text/plain");
-        assert_eq!(parts.len(), 3);
-        for (part, name) in parts[1..].iter().zip(["Separately attached.png", "Team.png"]) {
+        assert_eq!(parts.len(), 4);
+        for (part, (name, blob)) in parts[1..].iter().zip([
+            ("Separately attached.png", "team-chart"), ("Team.png", "team-chart"), ("Costs.png", "cost-chart"),
+        ]) {
             assert_eq!(part["name"], name);
-            assert_eq!(part["blobId"], "team-chart");
+            assert_eq!(part["blobId"], blob);
             assert_eq!(part["disposition"], "attachment");
         }
     }
@@ -4749,7 +4810,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_only_drops_original_inline_parts_of_new_replies_and_forwards() {
+    fn plain_text_only_forwards_original_inline_parts_as_files() {
         use serde_json::json;
         let _feature = compose::RichEditorScope::enabled();
         let _prefs = crate::settings::CacheScope::new();
@@ -4770,7 +4831,7 @@ mod tests {
             let out = compose::outgoing(&c.form());
             assert!(out.html.is_none() && out.inline.is_empty());
             assert!(out.text.contains("My text") && out.text.contains("Original"));
-            assert_eq!(out.attachments.len(), usize::from(matches!(kind, compose::ComposeKind::Forward)));
+            assert_eq!(out.attachments.len(), if kind == compose::ComposeKind::Forward { 2 } else { 0 });
         }
     }
 

@@ -4443,9 +4443,9 @@ fn list_only_requests_ordered_headers_with_web_logos_on() {
 }
 
 pub const SPAM_AI_TEXT: &str = "header:X-Spam-AI:asText";
-pub const EMAIL_FULL_PROPERTIES: [&str; 26] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
+pub const EMAIL_FULL_PROPERTIES: [&str; 27] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
     "from", "to", "cc", "bcc", "replyTo", "sender", "subject", "messageId", "inReplyTo", "references",
-    "textBody", "htmlBody", "attachments", "bodyValues", "hasAttachment", "preview", "headers", "blobId", SPAM_AI_TEXT];
+    "textBody", "htmlBody", "bodyStructure", "attachments", "bodyValues", "hasAttachment", "preview", "headers", "blobId", SPAM_AI_TEXT];
 
 pub const BODY_PROPERTIES: [&str; 9] = ["partId", "blobId", "size", "name", "type", "charset", "cid", "disposition", "language"];
 

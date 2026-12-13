@@ -235,7 +235,22 @@ fn flag_off_matches_dfca648_outgoing() {
     if let Some(path) = std::env::var_os("MDMAIL_EQUIVALENCE_OUTPUT") {
         std::fs::write(path, &actual).unwrap();
     } else {
-        let golden = include_str!("../../tests/fixtures/compose-dfca648.json").replace("\r\n", "\n");
+        let mut golden: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/compose-dfca648.json")).unwrap();
+        // Keep the historical fixture intact and apply only the intentional wire changes:
+        // a plain forward carries the quoted photo, and a separately named part with the
+        // same blob still travels as its own attachment.
+        for (case, plain, file) in [
+            ("forward with regular and related parts", true, "Quoted.png"),
+            ("forward attachment disposition and shared blob", false, "Separate.png"),
+        ] {
+            let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == plain).unwrap();
+            for kind in ["send", "draft"] {
+                row[kind]["bodyStructure"]["subParts"].as_array_mut().unwrap().push(json!({
+                    "blobId":"quoted-blob", "type":"image/png", "name":file, "disposition":"attachment"
+                }));
+            }
+        }
+        let golden = serde_json::to_string_pretty(&golden).unwrap() + "\n";
         if actual != golden {
             let at = actual.bytes().zip(golden.bytes()).position(|(a, b)| a != b).unwrap_or(actual.len().min(golden.len()));
             let line = actual.as_bytes()[..at].iter().filter(|b| **b == b'\n').count();
