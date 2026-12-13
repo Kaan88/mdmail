@@ -1639,12 +1639,11 @@ impl Client {
         let mut m = r[0][1]["list"][0].clone();
         if m.is_null() { return Err("Message not found.".into()); }
         m["__bodyLimit"] = json!(OPEN_BODY_MAX_BYTES);
-        // Bulwark getEmail: a shown body cut at the open limit is fetched again with the larger one
-        // (lib/jmap/client.ts refetchTruncatedBodyValues). A failure keeps the cut body; the reader's
-        // notice then offers "Load full message".
-        if crate::reader::displayed_truncated(&m) {
-            if let Ok((values, keywords)) = self.refetch_body_values(id) {
-                apply_refetched_bodies(&mut m, values, keywords);
+        // The reader can display part of a message. Composition needs every text section.
+        if text_body_values(&m).any(|body| body["isTruncated"] == true) {
+            match self.refetch_body_values(id) {
+                Ok((values, keywords)) => apply_refetched_bodies(&mut m, values, keywords),
+                Err(error) => m["__bodyRefetchError"] = json!(error),
             }
         }
         self.annotate_sender(&mut m, true);
@@ -2416,6 +2415,7 @@ impl Client {
     }
 
     fn recover_canceled_submission(&self, op: &mut Operation, email: &str, outgoing: &Outgoing) -> R<Option<String>> {
+        crate::schedule::clear_filing(self, &self.account_for("urn:ietf:params:jmap:submission"), email, "");
         let scope = outgoing.operation_scope.as_deref();
         let backup = scope.and_then(|scope| self.submission_backup(op, scope).ok().flatten());
         let adopted = self.refused_send_copy(op, email, outgoing)?;
@@ -2868,12 +2868,23 @@ impl Client {
                 return Err(error);
             }
         };
+        if let (Some(at), Some(filing)) = (o.send_at, &o.scheduled_filing) {
+            // The Email ID already exists. Saving the plan now lets a restart find its
+            // submission even if the server accepted it after the send window closed.
+            if let Err(error) = crate::schedule::remember_filing(self, "", &draft_copy, at, filing.clone()) {
+                *adopted = self.refused_send_copy(&mut op, &draft_copy, o)?;
+                return Err(format!("Could not save the scheduled filing choice: {error}"));
+            }
+        }
         // On servers that check it, the state precondition also stops a delayed request from
         // being accepted after a reconciliation read saw a later submission state. Stalwart checks
         // `ifInState` on EmailSubmission/set since 1.2.0 (crates/jmap/src/submission/set.rs), but older
         // servers do not and an answer can be lost, so an approved re-send first looks for a late
         // submission (`settle_unconfirmed_submission`).
-        op.begin(Phase::Submit(draft_copy.clone()), Some(sub_state.clone()))?;
+        if let Err(error) = op.begin(Phase::Submit(draft_copy.clone()), Some(sub_state.clone())) {
+            if o.scheduled_filing.is_some() { crate::schedule::clear_filing(self, &sub_acc, &draft_copy, ""); }
+            return Err(error);
+        }
         let submit = |sender: &str| -> R<Option<Value>> {
             let replies = self.operation_request(json!([["EmailSubmission/set", {
                 "accountId": sub_acc, "ifInState": sub_state,
@@ -2929,6 +2940,7 @@ impl Client {
         let sid = match submission {
             Ok(id) => id,
             Err(error) => {
+                if o.scheduled_filing.is_some() { crate::schedule::clear_filing(self, &sub_acc, &draft_copy, ""); }
                 *adopted = self.refused_send_copy(&mut op, &draft_copy, o)?;
                 return Err(error);
             }
@@ -2936,6 +2948,9 @@ impl Client {
         // Stalwart refuses recipients at RCPT yet still creates a final submission whose
         // deliveryStatus says `delivered: "no"` (F11): read it rather than report a plain send.
         self.check_refused(&mut op, o, &sub_acc, &sid, Some(&draft_copy), created_reply.as_ref().unwrap_or(&Value::Null), adopted)?;
+        if let Some(at) = o.send_at.filter(|_| o.scheduled_filing.is_some()) {
+            crate::schedule::reschedule_filing(self, &sub_acc, &draft_copy, "", Some((&sid, at)));
+        }
         self.retire_journaled_draft(&op, &draft_copy);
         if o.operation_scope.is_some() { let _ = op.record(Phase::Sent(sid.clone())); }
         else { op.clear(); }
@@ -2961,6 +2976,7 @@ impl Client {
                     op.clear();
                     return Err(format!("{refused} The message is in Sent."));
                 };
+                if o.scheduled_filing.is_some() { crate::schedule::clear_filing(self, sub_acc, email, sid); }
                 if self.restore_draft_in(&self.account, email) {
                     let _ = self.call(json!([["EmailSubmission/set", {"accountId": sub_acc, "destroy": [sid]}, "d"]]));
                 }
@@ -2997,6 +3013,9 @@ impl Client {
             let email = match &op.phase { Some(Phase::Submit(email)) => Some(email.clone()), _ => None };
             let sub_acc = self.account_for("urn:ietf:params:jmap:submission");
             self.check_refused(&mut op, o, &sub_acc, &sid, email.as_deref(), &Value::Null, adopted)?;
+            if let (Some(email), Some(at)) = (email, o.send_at.filter(|_| o.scheduled_filing.is_some())) {
+                crate::schedule::reschedule_filing(self, &sub_acc, &email, "", Some((&sid, at)));
+            }
         }
         if let Some(Phase::Submit(email)) = &op.phase { self.retire_journaled_draft(&op, email); }
         if !op.same_content { return Err("The earlier version was sent. Review your changes before sending again.".into()); }
@@ -3102,6 +3121,7 @@ impl Client {
                 }
             }
         };
+        crate::schedule::reschedule_filing(self, &acc, &email_id, id, None);
         let create = |until: Option<i64>| -> Resubmit {
             let mut mail_from = json!({"email": from});
             if let Some(t) = until {
@@ -3113,7 +3133,7 @@ impl Client {
             if let Some(sent) = &sent {
                 args["onSuccessUpdateEmail"] = json!({"#n": {"mailboxIds": { sent.as_str(): true }, "keywords/$draft": null}});
             }
-            match resubmit_reply(self.operation_request(json!([["EmailSubmission/set", args, "s"]]))) {
+            let result = match resubmit_reply(self.operation_request(json!([["EmailSubmission/set", args, "s"]]))) {
                 // the answer was lost: the server says whether it made one
                 Resubmit::Lost => self.settle_lost_submission(&acc, &email_id, id, RECHECK_WAIT),
                 // something changed since the cancel: an earlier create of this reschedule may
@@ -3124,7 +3144,16 @@ impl Client {
                     Err(_) => Resubmit::Lost,
                 },
                 made => made,
+            };
+            let replacement = match &result {
+                Resubmit::Made(new) => until.map(|at| (new.as_str(), at)),
+                Resubmit::Found(new, at) => at.or(until).map(|at| (new.as_str(), at)),
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                crate::schedule::reschedule_filing(self, &acc, &email_id, id, Some(replacement));
             }
+            result
         };
         let mut keep_record = false;
         let res = match create(Some(at_ms)) {
@@ -3150,6 +3179,7 @@ impl Client {
                             Resubmit::Refused(_) | Resubmit::Mismatch => {}
                         },
                         RescheduleFallback::RestoreDraft => {
+                            crate::schedule::clear_filing(self, &acc, &email_id, id);
                             // the message lives in the submission's account (RFC 8621 §7)
                             if self.restore_draft_in(&acc, &email_id) {
                                 out = Err(format!("Reschedule failed: {e}. The message is back in Drafts."));
@@ -3202,7 +3232,7 @@ impl Client {
     /// (what a create whose answer was lost may have made); None when there is none. Err when
     /// the server's answers do not add up (a record it listed but did not return).
     /// With it, its release time (Unix ms) when the server gives one.
-    fn live_submission_of(&self, acc: &str, email: &str, except: &str) -> R<Option<(String, Option<i64>)>> {
+    pub(crate) fn live_submission_of(&self, acc: &str, email: &str, except: &str) -> R<Option<(String, Option<i64>)>> {
         let ids = self.query_all("EmailSubmission/query", acc, json!({"filter": {"emailIds": [email]}}))?;
         let ids: Vec<Value> = ids.into_iter().filter(|s| s != except).collect();
         if ids.is_empty() { return Ok(None); }
@@ -3265,6 +3295,7 @@ impl Client {
     fn restore_canceled(&self, acc: &str, submission: &Value) -> R<Option<DraftLocation>> {
         let id = submission["id"].as_str().unwrap_or_default();
         let eid = submission["emailId"].as_str().ok_or("The server did not identify the canceled message.")?;
+        crate::schedule::clear_filing(self, acc, eid, id);
         if !self.restore_draft_in(acc, eid) { return Err(DRAFTS_RESTORE_FAILED.into()); }
         let _ = self.call(json!([["EmailSubmission/set", {"accountId": acc, "destroy": [id]}, "d"]]));
         Ok(Some(DraftLocation { account: acc.into(), id: eid.into() }))
@@ -3390,6 +3421,20 @@ pub const OPEN_BODY_MAX_BYTES: u64 = 2_000_000;
 /// "unlimited"; a body past this stays cut and the notice points at the source.
 pub const TRUNCATED_BODY_REFETCH_MAX_BYTES: u64 = 8_000_000;
 
+pub(crate) fn is_text_body_part(part: &Value) -> bool {
+    // Full Email/get includes type. Older local messages can omit it for a text part.
+    part["type"].as_str().is_none_or(|mime| mime.split_once('/')
+        .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("text")))
+}
+
+pub(crate) fn text_body_values(message: &Value) -> impl Iterator<Item = &Value> {
+    ["textBody", "htmlBody"].into_iter()
+        .flat_map(|key| message[key].as_array().into_iter().flatten())
+        .filter(|part| is_text_body_part(part))
+        .filter_map(|part| part["partId"].as_str())
+        .map(|id| &message["bodyValues"][id])
+}
+
 /// The Email/get that fetches the body values of one message again with the larger limit.
 pub fn refetch_body_request(account: &str, id: &str) -> Value {
     json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["id", "bodyValues", "keywords"],
@@ -3401,6 +3446,7 @@ pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>, keyword
     if let Some(message) = m.as_object_mut() {
         message.remove("__bodyLinksOff");
         message.remove("__unknownBodyPolicy");
+        message.remove("__bodyRefetchError");
     }
     if let Some(fresh) = keywords.as_object().filter(|map| map.get("$phishing").is_none_or(Value::is_boolean)) {
         let mut merged = m["keywords"].as_object().cloned().unwrap_or_default();
@@ -3502,6 +3548,7 @@ pub struct Outgoing {
     pub rich_compose: Option<bool>,
     /// Related parts that also have an explicit attachment row in this draft.
     pub forward_cid_attachments: Vec<String>,
+    pub(crate) body_origins: Vec<crate::rte::model::OriginSpan>,
     /// The recovery entry that identifies this edit across retries and restarts.
     pub operation_scope: Option<String>,
     /// The mail account holding this draft and its attachment blobs, if scoped.
@@ -3524,6 +3571,7 @@ pub struct Outgoing {
     pub hold_seconds: u64,
     /// Scheduled send: release time (Unix ms). The hold is worked out right before the request.
     pub send_at: Option<i64>,
+    pub(crate) scheduled_filing: Option<crate::schedule::Filing>,
     pub read_receipt: bool,
     /// Delivery notification (DSN, Bulwark `requestDsn`): NOTIFY on each recipient, only sent when the server offers DSN.
     pub request_dsn: bool,
@@ -3599,6 +3647,9 @@ pub(crate) fn build_email_object(o: &Outgoing, ident: &Value, mailbox: &str, dra
         }
         if let Some((start, end)) = o.draft_signature {
             email[format!("header:{SIGNATURE_HEADER}:asText")] = json!(format!("{start}-{end}"));
+        }
+        if let Some(value) = crate::rte::origin::draft_header(&o.text, &o.body_origins) {
+            email[format!("header:{}:asText", crate::rte::origin::DRAFT_HEADER)] = json!(value);
         }
     }
     if o.read_receipt { email["header:Disposition-Notification-To:asAddresses"] = json!([{"email": from["email"]}]); }
@@ -4453,9 +4504,9 @@ fn list_only_requests_ordered_headers_with_web_logos_on() {
 }
 
 pub const SPAM_AI_TEXT: &str = "header:X-Spam-AI:asText";
-pub const EMAIL_FULL_PROPERTIES: [&str; 26] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
+pub const EMAIL_FULL_PROPERTIES: [&str; 27] = ["id", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "sentAt",
     "from", "to", "cc", "bcc", "replyTo", "sender", "subject", "messageId", "inReplyTo", "references",
-    "textBody", "htmlBody", "attachments", "bodyValues", "hasAttachment", "preview", "headers", "blobId", SPAM_AI_TEXT];
+    "textBody", "htmlBody", "bodyStructure", "attachments", "bodyValues", "hasAttachment", "preview", "headers", "blobId", SPAM_AI_TEXT];
 
 pub const BODY_PROPERTIES: [&str; 9] = ["partId", "blobId", "size", "name", "type", "charset", "cid", "disposition", "language"];
 
@@ -4518,6 +4569,36 @@ mod tests {
         });
         let email = client.email_body("e").unwrap();
         assert_eq!(email[SPAM_AI_TEXT], "transactional; tier=1");
+    }
+
+    #[test]
+    fn round3_full_fetch_retries_secondary_text_and_explains_failure_or_size_limit() {
+        for result in ["whole", "too large", "offline"] {
+            let client = client_with(stalwart_session(), move |calls| {
+                assert_eq!(calls[0][1]["accountId"], "d");
+                let mut message = json!({"id":"e", "keywords":{},
+                    "textBody":[{"partId":"first","type":"text/plain"},{"partId":"end","type":"text/plain"}],
+                    "htmlBody":[{"partId":"html","type":"text/html"}],
+                    "bodyValues":{"first":{"value":"First section"}, "html":{"value":"<p>HTML</p>"},
+                        "end":{"value":"Incomplete","isTruncated":true}}});
+                if calls[0][1]["maxBodyValueBytes"] == TRUNCATED_BODY_REFETCH_MAX_BYTES {
+                    if result == "offline" { return Err("Connection reset.".into()); }
+                    if result == "whole" { message["bodyValues"]["end"] = json!({"value":"Final instruction"}); }
+                } else {
+                    assert_eq!(calls[0][1]["maxBodyValueBytes"], OPEN_BODY_MAX_BYTES);
+                }
+                Ok(vec![json!(["Email/get", {"list":[message]}, "g"])])
+            });
+            let message = client.email_full("e", false).unwrap();
+            match result {
+                "whole" => {
+                    assert_eq!(message["bodyValues"]["end"]["value"], "Final instruction");
+                    assert!(crate::compose::require_complete_body(&message).is_ok());
+                }
+                "too large" => assert!(crate::compose::require_complete_body(&message).unwrap_err().contains("8 MB")),
+                _ => assert!(crate::compose::require_complete_body(&message).unwrap_err().contains("Connection reset")),
+            }
+        }
     }
 
     #[test]

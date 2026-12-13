@@ -2,16 +2,22 @@ use super::*;
 use crate::{jmap, recovery::Entry, rte::{self, html, model::Doc}};
 use serde_json::{json, Value};
 
+const PUNCTUATED_IMAGES: &str = "<p>Pictures</p><img src=\"cid:dir/image%25.png\"><img src=\"CID:dir%2Fimage.png\">";
+
 fn wire(out: &jmap::Outgoing, draft: bool) -> Value {
     jmap::build_email_object(out, &json!({"email":"self@example.test"}), "fixture-box", draft, "self@example.test").unwrap()
 }
 
 fn record(rows: &mut Vec<Value>, name: &str, plain: bool, c: &mut Composer) {
     c.sync_body();
+    let mut draft = wire(&compose::outgoing(&c.saved_form()), true);
+    if let Some(header) = draft.as_object_mut().unwrap().shift_remove(&format!("header:{}:asText", rte::origin::DRAFT_HEADER)) {
+        assert!(rte::origin::read_draft_header(header.as_str().unwrap(), draft["bodyValues"]["t"]["value"].as_str().unwrap()).is_some());
+    }
     rows.push(json!({
         "case": name, "plain_text_only": plain,
         "send": wire(&compose::outgoing(&c.form()), false),
-        "draft": wire(&compose::outgoing(&c.saved_form()), true),
+        "draft": draft,
     }));
 }
 
@@ -90,7 +96,7 @@ fn compatibility_edges(rows: &mut Vec<Value>) {
     rows.push(json!({"case":"reader stylesheet and conditional CID", "refs":html::cid_references(html_source),
         "reader":html::replace_cid(html_source, "logo", "data:image/png;base64,AA==")}));
 
-    let img = "<p>Pictures</p><img src=\"cid:dir/image%25.png\"><img src=\"CID:dir%2Fimage.png\">";
+    let img = PUNCTUATED_IMAGES;
     rows.push(json!({"case":"CID URL punctuation and case", "refs":html::cid_references(img), "gate":html::plain_image_draft(img),
         "images":html::image_cids(img), "html":html::export(&Doc { blocks:html::import(img) })}));
     let draft = json!({"id":"punctuation","htmlBody":[{"partId":"h","type":"text/html"}],"bodyValues":{"h":{"value":img}},
@@ -235,7 +241,75 @@ fn flag_off_matches_dfca648_outgoing() {
     if let Some(path) = std::env::var_os("MDMAIL_EQUIVALENCE_OUTPUT") {
         std::fs::write(path, &actual).unwrap();
     } else {
-        let golden = include_str!("../../tests/fixtures/compose-dfca648.json").replace("\r\n", "\n");
+        let mut golden: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/compose-dfca648.json")).unwrap();
+        // Keep the historical fixture intact and apply only the intentional wire changes:
+        // plain replies and forwards project the retained photo as an image label and file,
+        // and a separately named part with the same blob travels as its own attachment.
+        for (case, plain, file) in [
+            ("folded signed reply", true, "Quoted.png"),
+            ("unfolded signed reply", true, "Quoted.png"),
+            ("signed reply line-break join", true, "Quoted.png"),
+            ("signed reply line-break join undo", true, "Quoted.png"),
+            ("signed reply line-break join redo", true, "Quoted.png"),
+            ("forward with regular and related parts", true, "Quoted.png"),
+            ("forward attachment disposition and shared blob", false, "Separate.png"),
+        ] {
+            let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == plain).unwrap();
+            for kind in ["send", "draft"] {
+                let part = json!({
+                    "blobId":"quoted-blob", "type":"image/png", "name":file, "disposition":"attachment"
+                });
+                if plain {
+                    let (source, caption) = if case.starts_with("forward") { ("Original text", "[Photo]") } else { ("> Original text", "> [Photo]") };
+                    let text = row[kind]["bodyValues"]["t"]["value"].as_str().unwrap();
+                    row[kind]["bodyValues"]["t"]["value"] = json!(text.replacen(source, &format!("{source}\n{caption}"), 1));
+                    if kind == "draft" {
+                        let header = format!("header:{}:asText", jmap::SIGNATURE_HEADER);
+                        if let Some((start, end)) = row[kind][&header].as_str().and_then(|range| range.split_once('-')) {
+                            let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap());
+                            row[kind][&header] = json!(format!("{}-{}", start + 1, end + 1));
+                        }
+                    }
+                }
+                let body = &mut row[kind]["bodyStructure"];
+                if let Some(parts) = body.get_mut("subParts").and_then(Value::as_array_mut) { parts.push(part); }
+                else {
+                    assert_eq!(body["type"], "text/plain");
+                    *body = json!({"type":"multipart/mixed", "subParts":[std::mem::take(body), part]});
+                }
+            }
+        }
+        for (case, blob, name) in [("formatted reopened reply", "quoted-blob", "Quoted.png"),
+            ("CID image", "photo-blob", "Photo.png")] {
+            let row = golden.iter_mut().find(|row| row["case"] == case && row["plain_text_only"] == true).unwrap();
+            for kind in ["send", "draft"] {
+                let mail = &mut row[kind];
+                mail["bodyValues"].as_object_mut().unwrap().remove("h");
+                let mut parts = vec![json!({"partId":"t","type":"text/plain"})];
+                if case == "formatted reopened reply" {
+                    parts.push(json!({"blobId":"pdf-blob","type":"application/pdf","name":"Agenda.pdf","disposition":"attachment"}));
+                }
+                parts.push(json!({"blobId":blob,"type":"image/png","name":name,"disposition":"attachment"}));
+                mail["bodyStructure"] = json!({"type":"multipart/mixed","subParts":parts});
+            }
+        }
+        // An untouched draft keeps the MIME alternatives supplied by the fixture.
+        let saved_reply = golden.iter().find(|row| row["case"] == "signed reply line-break join redo"
+            && row["plain_text_only"] == false).unwrap()["draft"]["bodyValues"]["h"]["value"]
+            .as_str().unwrap().replacen("Hi<strong>", "<strong>Hi</strong><strong>", 1);
+        for row in golden.iter_mut().filter(|row| row["case"] == "formatted reopened reply") {
+            for kind in ["send", "draft"] {
+                row[kind]["bodyValues"]["t"]["value"] = message()["bodyValues"]["t"]["value"].clone();
+                if row["plain_text_only"] == false { row[kind]["bodyValues"]["h"]["value"] = json!(saved_reply); }
+            }
+        }
+        let row = golden.iter_mut().find(|row| row["case"] == "CID URL punctuation draft MIME").unwrap();
+        for kind in ["send", "draft"] {
+            row[kind]["bodyValues"]["h"]["value"] = json!(PUNCTUATED_IMAGES);
+            row[kind]["bodyStructure"]["subParts"][1]["subParts"].as_array_mut().unwrap().push(
+                json!({"blobId":"escaped-image","type":"image/png","name":"Escaped.png","disposition":"inline","cid":"dir%2Fimage.png"}));
+        }
+        let golden = serde_json::to_string_pretty(&golden).unwrap() + "\n";
         if actual != golden {
             let at = actual.bytes().zip(golden.bytes()).position(|(a, b)| a != b).unwrap_or(actual.len().min(golden.len()));
             let line = actual.as_bytes()[..at].iter().filter(|b| **b == b'\n').count();

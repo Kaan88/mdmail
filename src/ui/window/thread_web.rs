@@ -533,10 +533,19 @@ impl Shell {
     /// The same for message `id` (a menu keeps the id: the cards' places can change while it is up).
     pub(super) fn card_answer_id(&mut self, cx: &mut Cx<'_, Msg>, kind: Kind, id: &str) {
         let id = id.to_string();
-        let loaded = self.reader.guard.current() == Some(id.as_str()) || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
+        let loaded = (self.reader.guard.current() == Some(id.as_str()) && self.rx.msg.is_some())
+            || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
+        if kind == Kind::Forward {
+            let cached = loaded.then(|| self.card_message(&id)).flatten();
+            return self.forward_message(cx, &id, cached);
+        }
         match (loaded, self.card_message(&id)) {
             (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
-            _ => { self.rx.cards.then = Some((id.clone(), kind)); self.load_card(cx, &id); }
+            _ => {
+                self.rx.cards.then = Some((id.clone(), kind));
+                self.load_card(cx, &id);
+                cx.request_redraw_all();
+            }
         }
     }
 
@@ -950,12 +959,16 @@ impl Shell {
                     if self.composer.is_none() && self.draft_is_ours(id) { self.compose_draft(cx, &m); }
                     else { self.status = "This draft opens from the Drafts folder.".as_warning(); }
                 }
-                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) { self.compose_answer(cx, kind, id, &m); }
+                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) {
+                    self.compose_answer(cx, kind, id, &m);
+                }
                 self.refresh_quick_who();
             }
             Err(e) => {
                 if let Some(b) = self.reader.cards.get_mut(id) { b.failed(e.clone()); }
-                if self.rx.cards.then.as_ref().is_some_and(|(t, _)| t == id) { self.rx.cards.then = None; self.status = format!("Could not load the message: {e}").as_error(); }
+                if self.rx.cards.then.take_if(|(t, _)| t == id).is_some() {
+                    self.status = format!("Could not load the message: {e}").as_error();
+                }
                 if self.rx.cards.draft.as_deref() == Some(id) { self.rx.cards.draft = None; }
             }
         }

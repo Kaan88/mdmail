@@ -82,6 +82,8 @@ pub enum Ask {
     RuleTrash { folder: String, name: String, steps: crate::filters_x::Steps, state: String, trashed: usize },
     Files(Vec<(String, bool)>),
     Draft(u64),
+    EditableDraftCopy(Box<Value>),
+    RetryForward { row: String, error: String },
     MaskedAddress(u64),
     SendWithoutRecovery { gen: u64, key: u64, at: Option<i64> },
     RepeatUnconfirmedSend,
@@ -152,8 +154,8 @@ impl Ask {
             // the opt-in archive question guards against stray keys: Cancel stays its default
             Ask::Mail { action, permanent, archive_label, .. } => if permanent.is_empty() && (action == "archive" || archive_label.is_some()) { Careful } else { Destructive },
             Ask::AfterFolderExport { action, .. } => if *action == "archive" { Careful } else { Destructive },
-            Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
-            Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
+            Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } | Ask::RetryForward { .. } => Plain,
+            Ask::MergeContacts { .. } | Ask::EditableDraftCopy(_) | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
             | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } | Ask::MarkRead { .. } => Careful,
         }
@@ -270,9 +272,16 @@ struct FolderDrop { id: String, zone: &'static str }
 /// press or key meant for what was there before must not answer it).
 pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
+#[test]
+fn rereview_fresh_retry_is_ready_without_the_confirmation_delay() {
+    let question = Ask::RetryForward { row: "message".into(), error: "Offline".into() };
+    assert!(!settling(&question, Some(std::time::Duration::from_millis(100))));
+}
+
 /// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
 /// for retention and the asynchronous After export prompt).
 pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
+    if matches!(a, Ask::RetryForward { .. }) { return false; }
     // a question whose Enter runs its action can come up a moment after the user's own act (a
     // copy waiting for its rows): it takes no stray key until it settles
     (a.tone() == crate::ui::confirm::Tone::Plain || matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_))) && since.is_some_and(|d| d < ASK_SETTLE)
@@ -1091,6 +1100,9 @@ impl Shell {
                 "Keep your draft on this device to recover it the next time you open mdmail.".into(),
                 "Keep on device and quit",
             ),
+            Ask::EditableDraftCopy(_) => ("This draft has unsupported formatting".into(),
+                "An editable copy keeps the recipients and attachments. The original draft stays in Drafts.".into(), "Create editable copy"),
+            Ask::RetryForward { error, .. } => ("Could not load the original message".into(), error.clone(), "Retry"),
             Ask::QuitWithoutSaving => (
                 "Quit without saving?".into(),
                 "Unsaved draft changes may be lost.".into(),
@@ -1283,6 +1295,8 @@ impl Shell {
             Ask::MergeContacts { sets, skipped } => self.contacts_merge(cx, sets, skipped),
             Ask::Files(items) => self.files_delete(cx, items),
             Ask::Draft(gen) if gen == crate::autosave::gen() => self.compose_discard(cx),
+            Ask::EditableDraftCopy(message) => self.compose_as_new(cx, &message, true),
+            Ask::RetryForward { row, .. } => self.card_answer_id(cx, super::super::actions::Kind::Forward, &row),
             Ask::MaskedAddress(gen) if gen == crate::autosave::gen() && self.composer.is_some() => self.create_masked(cx),
             Ask::SendWithoutRecovery { gen, key, at } => self.send_without_recovery(cx, gen, key, at),
             Ask::QuitWithoutSaving => self.quit_without_saving(cx),
@@ -1393,6 +1407,10 @@ impl Shell {
     pub(super) fn folder_ui_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if let Some(a) = self.fm.ask.clone() {
             let hit = |s: &Self, x: f32, y: f32| s.fm.ask_hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
+            if matches!(a, Ask::RetryForward { .. }) && self.fm.ask_hits.is_empty()
+                && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Enter | KeyName::Space))) {
+                return true;
+            }
             // a question that turns on deleting for good takes nothing for a moment after it shows
             if settling(&a, self.fm.ask_at.map(|t| t.elapsed())) && matches!(event, Event::Press { .. } | Event::Key(_) | Event::Release { .. } | Event::Text(_)) {
                 return true;
@@ -2044,6 +2062,7 @@ impl Shell {
                 "label": self.fm.drag.source().and_then(|ids| self.folded_mail_drop_label(ids)),
                 "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
                 "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus)),
+                "ask_ready": !self.fm.ask_hits.is_empty(),
                 "ask_title": self.fm.ask.as_ref().map(|a| self.ask_words(a).0)}).to_string(),
         }
     }

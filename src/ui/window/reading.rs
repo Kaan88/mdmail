@@ -1100,7 +1100,7 @@ impl Shell {
     pub(super) fn message_is_draft(&self, id: &str) -> bool {
         if !self.draft_is_ours(id) { return false; }
         match self.rx.msg.as_deref().filter(|m| m["id"] == id) {
-            Some(message) => activates_draft(OpenMode::Activate, message, || self.parked_rich_draft(message).is_some()),
+            Some(message) => activates_draft(OpenMode::Activate, message),
             None => mail::email(id).is_some_and(|m| m["keywords"]["$draft"] == true),
         }
     }
@@ -1119,9 +1119,8 @@ impl Shell {
         match res {
             // a draft opens in the composer (Bulwark), unless one is open already; only the active
             // login's own account (a unified row of another login or a shared account would be
-            // saved and sent through this one). Rich drafts stay in the reader so their formatting
-            // and inline images are preserved.
-            Ok((m, _, _)) if activates_draft(mode, &m, || self.parked_rich_draft(&m).is_some())
+            // saved and sent through this one).
+            Ok((m, _, _)) if activates_draft(mode, &m)
                 && self.composer.is_none() && self.view == RailItem::Mail
                 && self.draft_is_ours(id) => {
                 self.reader_closed();
@@ -1940,6 +1939,9 @@ impl Shell {
             self.status = "Select one message to reply or forward.".as_info();
             return;
         };
+        if kind == Kind::Forward {
+            return self.card_answer_id(cx, kind, id);
+        }
         let m = self.rx.msg.as_deref().filter(|m| m["id"] == id.as_str()).cloned().or_else(|| mail::email(id));
         let Some(m) = m else { self.status = "Open a message to answer it.".as_info(); return; };
         self.compose_answer(cx, kind, id, &m);
@@ -3403,8 +3405,8 @@ fn tag_of(id: &Pick) -> Option<String> {
 
 fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| crate::tags::has(m, tag)) }
 
-fn activates_draft(mode: OpenMode, message: &Value, parked: impl FnOnce() -> bool) -> bool {
-    mode == OpenMode::Activate && message["keywords"]["$draft"] == true && (parked() || crate::compose::composer_draft(message))
+fn activates_draft(mode: OpenMode, message: &Value) -> bool {
+    mode == OpenMode::Activate && message["keywords"]["$draft"] == true
 }
 
 fn reader_seen_action(seen: bool) -> (&'static str, &'static str) {
@@ -3434,8 +3436,21 @@ pub(super) fn risky_dialog(w: f32) -> crate::ui::dialog::Dialog {
 #[test]
 fn layout_preview_keeps_an_editable_draft_in_the_reader() {
     let draft = json!({"keywords": {"$draft":true}, "textBody":[{"partId":"1","type":"text/plain"}]});
-    assert!(activates_draft(OpenMode::Activate, &draft, || false));
-    assert!(!activates_draft(OpenMode::LayoutPreview, &draft, || false));
+    assert!(activates_draft(OpenMode::Activate, &draft));
+    assert!(!activates_draft(OpenMode::LayoutPreview, &draft));
+}
+
+#[cfg(test)]
+#[test]
+fn activating_an_unsupported_draft_offers_to_continue_it() {
+    let draft = json!({
+        "keywords": {"$draft": true},
+        "htmlBody": [{"partId": "h", "type": "text/html"}],
+        "bodyValues": {"h": {"value": "<form><input value='unsupported'></form><p>Draft</p>"}}
+    });
+    assert!(!crate::compose::composer_draft(&draft));
+    assert!(activates_draft(OpenMode::Activate, &draft));
+    assert!(!activates_draft(OpenMode::LayoutPreview, &draft));
 }
 
 #[cfg(test)]

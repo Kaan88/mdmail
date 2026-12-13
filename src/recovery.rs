@@ -61,6 +61,7 @@ pub struct Entry {
     pub text: String,
     pub html: Option<String>,
     pub draft_signature: Option<(usize, usize)>,
+    body_origin_header: Option<String>,
     // None means a legacy entry or malformed metadata. It cannot replace a server draft.
     pub inline: Option<Vec<InlineRef>>,
     local_images: Vec<LocalImage>,
@@ -96,6 +97,7 @@ impl Entry {
             to: o.to.clone(), cc: o.cc.clone(), bcc: o.bcc.clone(), subject: o.subject.clone(), text: o.text.clone(),
             html: o.html.clone(),
             draft_signature: o.draft_signature,
+            body_origin_header: crate::rte::origin::draft_header(&o.text, &o.body_origins),
             inline: Some(o.inline.iter().map(|(cid, part)| {
                 (cid.clone(), part.blob_id.clone(), part.name.clone(), part.mime.clone(), part.size)
             }).collect()),
@@ -197,7 +199,24 @@ impl Entry {
         self.restore_document(&mut HashSet::new())
     }
 
+    fn text_origins(&self) -> Vec<crate::rte::model::OriginSpan> {
+        let mut spans = self.body_origin_header.as_deref()
+            .and_then(|header| crate::rte::origin::read_draft_header(header, &self.text)).unwrap_or_default();
+        if self.html.is_none() { crate::rte::origin::detach_images(&mut spans); }
+        spans
+    }
+
     fn restore_document(&self, omitted_quotes: &mut HashSet<String>) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
+        let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
+        let (mut doc, related, complete) = self.restore_body(omitted_quotes);
+        let spans = self.text_origins();
+        if !spans.is_empty() {
+            crate::rte::origin::restore(&mut doc, &self.text, &spans);
+        }
+        (doc, related, complete)
+    }
+
+    fn restore_body(&self, omitted_quotes: &mut HashSet<String>) -> (crate::rte::model::Doc, Vec<(String, Attachment)>, bool) {
         let _mode = crate::compose::RichEditorScope::for_mode(self.rich_origin);
         if !self.rich_origin { return self.legacy_document(); }
         use crate::rte::{html, model::{Doc, Kind}};
@@ -296,7 +315,7 @@ impl Entry {
             let crate::rte::model::Kind::Image(i) = &b.kind else { return None };
             Some((i.cid.clone()?, Attachment { blob_id: i.blob_id.clone()?, name: i.name.clone(), mime: i.mime.clone(), size: i.size }))
         });
-        let inline = crate::jmap::unique_inline(images.chain(quoted));
+        let inline = if self.html.is_some() { crate::jmap::unique_inline(images.chain(quoted)) } else { Vec::new() };
         let mut attachments = self.attachments();
         if self.rich_origin && !self.reassigned {
             let mut used = HashSet::new();
@@ -325,12 +344,14 @@ impl Entry {
             _ => None,
         }).collect();
         let missing_files = self.files_for_restore(&omitted_quotes, &local);
+        let body_origins = if text == self.text { self.text_origins() } else { Vec::new() };
         Outgoing {
             operation_scope: Some(self.id.clone()),
             rich_compose: Some(self.rich_origin),
             mail_account: (!self.reassigned).then(|| self.draft_account.clone()).flatten(),
             html,
             forward_cid_attachments,
+            body_origins,
             inline,
             from: self.from.clone(), to: self.to.clone(), cc: self.cc.clone(), bcc: self.bcc.clone(),
             subject: self.subject.clone(), text: text.into_owned(), attachments,
@@ -390,6 +411,7 @@ impl Entry {
             "inReplyTo": self.in_reply_to, "references": self.references, "answering": self.answering, "forwarding": self.forwarding,
             "attachments": self.attachments.iter().map(|(b, n, m, s)| json!([b, n, m, s])).collect::<Vec<_>>(),
             "html": self.html, "inline": self.inline, "localImages": self.local_images, "draftSignature": self.draft_signature,
+            "bodyOrigin": self.body_origin_header,
             "draftId": self.draft_id, "draftAccount": self.draft_account, "priority": self.priority, "at": self.at, "missingAttachments": self.missing,
             "classification": self.classification.map(crate::classification::Label::name),
         })
@@ -465,6 +487,7 @@ impl Entry {
             html: v["html"].as_str().map(String::from),
             local_images: serde_json::from_value(v["localImages"].clone()).unwrap_or_default(),
             draft_signature: serde_json::from_value(v["draftSignature"].clone()).ok(),
+            body_origin_header: v["bodyOrigin"].as_str().map(str::to_owned),
             inline: if partial {
                 v["inline"].as_array().map(|parts| {
                     // Keep the other entries even when one record is unreadable.

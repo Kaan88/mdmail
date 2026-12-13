@@ -7,6 +7,7 @@ pub mod html;
 pub mod layout;
 pub mod model;
 pub mod quote;
+pub(crate) mod origin;
 pub mod sanitize;
 pub mod spell;
 

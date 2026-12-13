@@ -16,10 +16,25 @@ pub struct Marks {
     pub highlight: Option<String>,
     /// Font size in px (None = body size).
     pub size: Option<u8>,
+    pub(crate) origin: TextOrigin,
 }
 
 impl Marks {
-    pub fn is_plain(&self) -> bool { *self == Marks::default() }
+    pub fn is_plain(&self) -> bool { *self == Marks { origin: self.origin.clone(), ..Marks::default() } }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum TextOrigin {
+    #[default]
+    Authored,
+    Imported,
+    Image(Option<String>),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OriginSpan {
+    pub range: std::ops::Range<usize>,
+    pub origin: TextOrigin,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -99,6 +114,8 @@ pub struct Block {
     /// Nesting level for list items (0 = top level).
     pub indent: u8,
     pub runs: Vec<Run>,
+    /// In the unprefixed text of a quoted block. None denotes an untouched imported quote.
+    pub(crate) quote_origins: Option<Vec<OriginSpan>>,
 }
 
 impl Block {
@@ -111,7 +128,7 @@ impl Block {
         !matches!(self.kind, Kind::Para | Kind::Quoted { .. } | Kind::Image(_))
             || self.align != Align::Left || self.runs.iter().any(|run| !run.marks.is_plain())
     }
-    pub fn new(kind: Kind) -> Self { Block { kind, signature: false, align: Align::Left, indent: 0, runs: vec![] } }
+    pub fn new(kind: Kind) -> Self { Block { kind, signature: false, align: Align::Left, indent: 0, runs: vec![], quote_origins: None } }
     pub fn para(text: &str) -> Self { Self::with_text(Kind::Para, text, Marks::default()) }
     pub fn with_text(kind: Kind, text: &str, marks: Marks) -> Self {
         let mut b = Block::new(kind);
@@ -433,7 +450,7 @@ impl Doc {
         let signature = blk.signature;
         // Splitting at the signature's start inserts a new ordinary paragraph above it.
         if p.o == 0 && !tail.is_empty() { blk.signature = false; }
-        let mut nb = Block { kind, signature, align: blk.align, indent: blk.indent, runs: tail };
+        let mut nb = Block { kind, signature, align: blk.align, indent: blk.indent, runs: tail, quote_origins: None };
         nb.normalize();
         self.blocks.insert(p.b + 1, nb);
         Pos::new(p.b + 1, 0)

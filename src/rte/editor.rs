@@ -10,6 +10,7 @@ pub enum EditKind { Typing, Delete, Other }
 type Snapshot = (Doc, Sel, Option<Marks>);
 
 struct Step {
+    id: u64,
     snapshot: Snapshot,
     marks_only: bool,
 }
@@ -69,7 +70,7 @@ impl Editor {
         let merge = matches!(k, EditKind::Typing | EditKind::Delete)
             && self.last.is_some_and(|(lk, t)| lk == k && now.duration_since(t) < Duration::from_millis(1200));
         if !merge {
-            self.push_undo(Step { snapshot: (self.doc.clone(), self.sel, self.stored.clone()), marks_only });
+            self.push_checkpoint(marks_only);
         }
         self.redo.clear();
         self.last = Some((k, now));
@@ -82,10 +83,35 @@ impl Editor {
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
     pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
 
+    pub(crate) fn history_step(&self, redo: bool) -> Option<u64> {
+        if redo { self.redo.last().map(|step| step.id) } else { self.undo.back().map(|(step, _)| step.id) }
+    }
+
+    pub(crate) fn has_history_step(&self, id: u64) -> bool {
+        self.undo.iter().any(|(step, _)| step.id == id) || self.redo.iter().any(|step| step.id == id)
+    }
+
+    /// An automatic signature change is outside body editing. Rebase the text history so
+    /// undoing a paragraph cannot put the previous sender's signature back.
+    pub(crate) fn rebase_signature(&mut self, change: &crate::compose::SignatureChange) {
+        if !change.apply(&mut self.doc, &mut self.sel) { return; }
+        let undo = std::mem::take(&mut self.undo);
+        self.undo_bytes = 0;
+        for (mut step, _) in undo {
+            change.apply(&mut step.snapshot.0, &mut step.snapshot.1);
+            self.push_undo(step);
+        }
+        for step in &mut self.redo {
+            change.apply(&mut step.snapshot.0, &mut step.snapshot.1);
+        }
+        self.break_group();
+        self.version = self.version.wrapping_add(1);
+    }
+
     pub fn undo(&mut self) -> bool {
-        let Some((Step { snapshot: (d, s, marks), marks_only }, bytes)) = self.undo.pop_back() else { return false };
+        let Some((Step { id, snapshot: (d, s, marks), marks_only }, bytes)) = self.undo.pop_back() else { return false };
         self.undo_bytes -= bytes;
-        self.redo.push(Step { snapshot: (std::mem::replace(&mut self.doc, d), self.sel, self.stored.take()), marks_only });
+        self.redo.push(Step { id, snapshot: (std::mem::replace(&mut self.doc, d), self.sel, self.stored.take()), marks_only });
         self.sel = s;
         self.after_change();
         self.stored = marks;
@@ -93,14 +119,24 @@ impl Editor {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(Step { snapshot: (d, s, marks), marks_only }) = self.redo.pop() else { return false };
+        let Some(Step { id, snapshot: (d, s, marks), marks_only }) = self.redo.pop() else { return false };
         let old = std::mem::replace(&mut self.doc, d);
         let stored = self.stored.take();
-        self.push_undo(Step { snapshot: (old, self.sel, stored), marks_only });
+        self.push_undo(Step { id, snapshot: (old, self.sel, stored), marks_only });
         self.sel = s;
         self.after_change();
         self.stored = marks;
         true
+    }
+
+    fn push_checkpoint(&mut self, marks_only: bool) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_STEP: AtomicU64 = AtomicU64::new(1);
+        self.push_undo(Step {
+            id: NEXT_STEP.fetch_add(1, Ordering::Relaxed),
+            snapshot: (self.doc.clone(), self.sel, self.stored.clone()),
+            marks_only,
+        });
     }
 
     fn push_undo(&mut self, step: Step) {
@@ -237,7 +273,8 @@ impl Editor {
         let marks = self.current_marks();
         let stored = self.stored.take();
         self.delete_selection();
-        let marks = stored.unwrap_or(if self.sel.is_collapsed() { self.doc.blocks[self.sel.focus.b].marks_at(self.sel.focus.o) } else { marks });
+        let mut marks = stored.unwrap_or(if self.sel.is_collapsed() { self.doc.blocks[self.sel.focus.b].marks_at(self.sel.focus.o) } else { marks });
+        marks.origin = super::model::TextOrigin::Authored;
         // a code block or table cell keeps newlines; elsewhere a multi-line text becomes paragraphs
         let p = if text.contains('\n') && !matches!(self.focus_block().kind, Kind::Code | Kind::Cell { .. }) {
             let blocks: Vec<Block> = text.split('\n').map(|l| Block::with_text(Kind::Para, l, marks.clone())).collect();
@@ -270,7 +307,7 @@ impl Editor {
                 _ => None,
             };
             if let Some(k) = kind {
-                self.push_undo(Step { snapshot: (self.doc.clone(), self.sel, self.stored.clone()), marks_only: false });
+                self.push_checkpoint(false);
                 let b = &mut self.doc.blocks[p.b];
                 b.cut(0, p.o);
                 b.kind = k;
@@ -290,7 +327,7 @@ impl Editor {
             if inner.is_empty() || inner.starts_with(' ') || inner.ends_with(' ') { continue; }
             if d == "*" && (inner.contains('*') || before[..open].ends_with('*')) { continue; }
             if d == "`" && inner.contains('`') { continue; }
-            self.push_undo(Step { snapshot: (self.doc.clone(), self.sel, self.stored.clone()), marks_only: false });
+            self.push_checkpoint(false);
             let b = &mut self.doc.blocks[p.b];
             b.cut(close, close + d.len());
             b.cut(open, open + d.len());
@@ -896,6 +933,7 @@ impl Editor {
     fn replace_text_range(&mut self, range: Sel, text: &str, kind: EditKind, past_link: bool) {
         let before = std::mem::replace(&mut self.sel, range);
         let mut marks = self.current_marks();
+        marks.origin = super::model::TextOrigin::Authored;
         if past_link { marks.link = None; }
         self.sel = before;
         self.checkpoint(kind);
