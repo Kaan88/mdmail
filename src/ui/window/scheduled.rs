@@ -389,6 +389,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
     use serde_json::json;
 
     fn held_row(id: &str) { held_row_as(id, "sub-1") }
@@ -491,7 +492,8 @@ mod tests {
         assert_eq!((title.as_str(), button), ("Cancel this scheduled send?", "Cancel send"));
         assert!(body.contains("Drafts"));
         assert!(!shell.sched_modal());
-        shell.sched.dialog = Some((Dialog::reschedule(None, chrono::Local::now(), 7 * 86400), "held2".into(), "sub-1".into()));
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 14, 7, 0, 0).unwrap();
+        shell.sched.dialog = Some((Dialog::reschedule(None, now, 7 * 86400), "held2".into(), "sub-1".into()));
         assert!(shell.sched_modal());
         assert_eq!(shell.sched.dialog.as_ref().unwrap().0.title(), "Reschedule send");
     }
