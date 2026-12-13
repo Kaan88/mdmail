@@ -23,6 +23,7 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Timelike};
 use mdshared_ui::controls::button;
 use mdshared_ui::controls::field::{self, FramedField};
 use mdshared_ui::gfx::{mix, Face, Painter, Rect, Rgb};
+use mdshared_ui::textarea::{Area, AreaColors, TextArea};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::menu::{Item, Lead, MarkedItem, Menu};
 use mdshared_ui::overlay;
@@ -41,6 +42,8 @@ const CHIP_H: f32 = 20.0;
 const MONTH_HEAD: f32 = 28.0;
 const DETAILS_W: f32 = 320.0;
 const TASKS_DETAILS_W: f32 = 340.0;
+const TASK_LIST_MIN_W: f32 = 324.0;
+const TASK_TITLE_MIN_W: f32 = 120.0;
 /// The first hour the time grid shows at the top (the mockups' 07:00).
 pub const FIRST_HOUR: i32 = 7;
 /// What a free scroll moves per step: a wheel's notch (`mdshared_ui::host::WHEEL_LINE`).
@@ -104,6 +107,7 @@ pub struct Details {
     pub duration: Option<Duration>,
     pub repeat: String,
     pub location: String,
+    pub meeting_link: Option<String>,
     pub calendar: String,
     pub color: Rgb,
     /// (name, status label, tone: 1 accepted, 2 waiting, 0 other)
@@ -121,13 +125,16 @@ pub struct Details {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PreviewAction { Edit, Delete, More, Close, Note }
+enum PreviewAction { Edit, Delete, More, Close, Join, Note }
 
 struct EventPreview {
     id: String,
     clicked: (f32, f32),
     rect: Rect,
     focus: Option<PreviewAction>,
+    location: TextArea,
+    location_area: Option<Area>,
+    location_focused: bool,
 }
 
 /// The three answers to an invitation, as the details panel and the context menu offer them
@@ -207,6 +214,7 @@ pub enum Act {
     /// Open the editor on a copy of an occurrence.
     Duplicate(String),
     OpenAttachment(String),
+    OpenMeeting(String),
     /// Save the event of an occurrence as an .ics file (Bulwark "Export as .ics").
     ExportIcs(String),
     /// Move an event to another calendar (the occurrence, the calendar id).
@@ -563,6 +571,7 @@ pub struct Page {
     /// The preview's card as last drawn (the pointer may move onto it), and whether the pointer
     /// has left the event and the card waits out its grace.
     peek_rect: Option<Rect>,
+    peek_anchor: Option<Rect>,
     peek_leave: bool,
     /// The card's event and where it was pressed (a double click on the card opens it).
     card_press: Option<(String, (f32, f32))>,
@@ -695,7 +704,7 @@ impl Page {
             rsvp_note: { let mut f = FramedField::new().with_undo().with_placeholder("Add a note for the organiser (optional)"); f.set_escape_clears(true); f }, rsvp_focus: false, rsvp_for: String::new(), task_in: textin::input("mdmail.field.cal-task"), rsvp_in: textin::input("mdmail.field.cal-rsvp"),
             hour_from: 0, hour_to: 24, day_start: FIRST_HOUR + 1, all_hours: false, allday_open: false, view_pref: String::new(), hour_h: HOUR, shown_days: None, working: vec![1, 2, 3, 4, 5],
             tinted: true, month_style: 0, free_scroll: true, free_start: None, wheel_acc: 0.0, agenda_days: crate::calendar::AGENDA_DAYS, agenda_extending: false, agenda_row_scale: 1.0,
-            hover_delay: 500, event_len: 60, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
+            hover_delay: 500, event_len: 60, peek_wait: None, peek: None, peek_arm: None, peek_rect: None, peek_anchor: None, peek_leave: false, card_press: None, ptr: (-1.0, -1.0),
         }
     }
 
@@ -971,6 +980,26 @@ impl Page {
         self.task_list.as_ref().and_then(|id| self.task_lists.iter().find(|l| &l.0 == id)).map_or_else(|| "My tasks".to_string(), |l| l.1.clone())
     }
 
+    fn task_matches(task: &TaskItem, query: &str) -> bool {
+        query.is_empty() || task.title.to_lowercase().contains(query) || task.notes.to_lowercase().contains(query)
+    }
+
+    pub(super) fn set_query(&mut self, query: String) -> Act {
+        if self.query == query { return Act::None; }
+        self.query = query;
+        if self.view != View::Tasks { return Act::None; }
+        self.scroll = 0.0;
+        let query = self.query.trim().to_lowercase();
+        if self.task_sel.as_ref().is_some_and(|id| self.tasks.iter().any(|t| &t.id == id && !Self::task_matches(t, &query))) {
+            return self.select_task(None);
+        }
+        Act::Redraw
+    }
+
+    fn task_pending(&self, task: &TaskItem) -> bool {
+        self.task_ticks.contains(&task.tick_target.occurrence_id(&task.id))
+    }
+
     /// Opens (or closes, `None`) a task's panel; what the panel held that was not written yet goes first.
     pub fn select_task(&mut self, id: Option<String>) -> Act {
         let out = match self.task_panel.as_mut() { Some(tp) if id.as_deref() != Some(tp.id.as_str()) => { let a = tp.flush(); self.panel_act(a) } _ => Act::None };
@@ -1005,6 +1034,12 @@ impl Page {
             }
             self.task_panel = Some(tp);
             self.refresh_task_parents();
+        }
+        if let Some(panel) = self.task_panel.as_mut() {
+            let occurrence = panel.tick_target.occurrence_id(&panel.id);
+            panel.pending_completion = self.task_ticks.contains(&occurrence);
+            panel.saving_completion = self.task_ticks_saving.contains(&occurrence);
+            panel.sync_progress(&item);
         }
     }
 
@@ -1052,7 +1087,7 @@ impl Page {
             TAct::Redraw => Act::Redraw,
             TAct::Unused => Act::Unused,
             TAct::PatchAndTab(id, patch) => self.task_panel_patch(id, patch, true),
-            TAct::Close => { self.task_panel = None; self.task_sel = None; Act::Redraw }
+            TAct::Close => self.close_task_panel(),
             TAct::Delete(id) => {
                 if !self.task_writable(&id) { return Act::Say("This calendar is read-only.".into()); }
                 self.confirm_focus = super::confirm::Choice::Cancel;
@@ -1061,6 +1096,7 @@ impl Page {
             }
             TAct::Patch(id, patch) => self.task_panel_patch(id, patch, false),
             TAct::NewSubtask(id, title) => Act::NewSubtask(id, title),
+            TAct::CancelCompletion(occurrence) => Act::UntickTask(occurrence),
         }
     }
 
@@ -1327,6 +1363,7 @@ impl Page {
         if let Some(d) = self.drag.as_mut() {
             if !d.moved && ((x - d.from.0).abs() > DRAG_PX || (y - d.from.1).abs() > DRAG_PX) { d.moved = true; }
             if d.moved {
+                self.ptr = (x, y);
                 let target = Self::drop_at(&self.view, &self.cols, geo, d, x, y);
                 d.to = target;
                 self.unpeek();
@@ -1368,7 +1405,7 @@ impl Page {
     pub fn peek_redraw(&self, was: Option<Rect>) -> crate::ui::fx::Redraw {
         use crate::ui::fx::{union, Redraw};
         let now = match self.peek.as_deref() {
-            Some(id) => match self.peek_zone(id) { Some(z) => Some(z), None => return Redraw::Whole },
+            Some(_) => match self.peek_zone() { Some(z) => Some(z), None => return Redraw::Whole },
             None => None,
         };
         // the card's shadow reaches past it
@@ -1383,9 +1420,9 @@ impl Page {
     /// Everywhere the preview card of event `id` can be drawn, shadow included: beside the
     /// event's block, on either side, at any height a card of two to four lines has there. None
     /// for an agenda row, which places it by its text.
-    fn peek_zone(&self, id: &str) -> Option<Rect> {
+    fn peek_zone(&self) -> Option<Rect> {
         const W: f32 = 280.0;
-        let at = self.hits.iter().find(|(h, _)| matches!(h, Hit::Event(i) | Hit::Row(i) if i == id)).map(|(_, r)| *r)?;
+        let at = self.peek_anchor?;
         if at.w > 400.0 { return None; }
         let area = self.content;
         let (top, hmin, hmax) = (area.y + HEAD_H, 62.0f32, 102.0f32);
@@ -1435,10 +1472,15 @@ impl Page {
     fn peek_follow(&mut self) -> bool {
         if self.peek_quiet() { return self.unpeek(); }
         let ev = self.peek_target();
-        // on the card itself: it stays while the pointer reads it
-        if self.peek.is_some() && self.on_card() { self.peek_leave = false; self.peek_wait = None; return false; }
-        if ev == self.peek {
-            if ev.is_some() { self.peek_leave = false; }
+        if ev.is_some() && ev == self.peek {
+            let anchor = ev.as_deref().and_then(|id| self.hover_anchor(id));
+            self.peek_wait = None;
+            self.peek_leave = false;
+            return std::mem::replace(&mut self.peek_anchor, anchor) != anchor;
+        }
+        // The card stays while the pointer reads it, including over other events behind it.
+        if self.peek.is_some() && self.on_card() {
+            self.peek_leave = false;
             self.peek_wait = None;
             return false;
         }
@@ -1452,7 +1494,12 @@ impl Page {
             return self.unpeek();
         }
         self.peek_leave = false;
-        if self.hover_delay == 0 { self.peek = ev; self.peek_wait = None; return true; }
+        if self.hover_delay == 0 {
+            self.peek_anchor = ev.as_deref().and_then(|id| self.hover_anchor(id));
+            self.peek = ev;
+            self.peek_wait = None;
+            return true;
+        }
         if self.peek_wait != ev { self.peek_wait = ev; self.peek_arm = Some(self.hover_delay as u64); }
         self.peek.take().is_some()
     }
@@ -1471,6 +1518,12 @@ impl Page {
 
     fn on_card(&self) -> bool { self.peek_rect.is_some_and(|r| r.contains(self.ptr.0, self.ptr.1)) }
 
+    fn hover_anchor(&self, id: &str) -> Option<Rect> {
+        self.hits.iter().rev().find(|(h, r)| {
+            matches!(h, Hit::Event(i) | Hit::Row(i) if i == id) && r.contains(self.ptr.0, self.ptr.1)
+        }).map(|(_, r)| *r)
+    }
+
     /// Where the preview card was last drawn.
     pub fn peek_rect(&self) -> Option<Rect> { self.peek_rect }
 
@@ -1480,6 +1533,7 @@ impl Page {
         self.peek_arm = None;
         self.peek_leave = false;
         self.peek_rect = None;
+        self.peek_anchor = None;
         self.peek.take().is_some()
     }
 
@@ -1501,6 +1555,7 @@ impl Page {
         }
         let Some(id) = self.peek_wait.take() else { return false };
         if self.peek_target().as_deref() != Some(id.as_str()) { return false; }
+        self.peek_anchor = self.hover_anchor(&id);
         self.peek = Some(id);
         true
     }
@@ -2184,10 +2239,11 @@ impl Page {
             }
             if super::calendar_dropdown::tab_key(name, mods) {
                 use super::calendar_dropdown::next_stop;
-                let stops: Vec<_> = [PreviewAction::Edit, PreviewAction::Delete, PreviewAction::More, PreviewAction::Close, PreviewAction::Note].into_iter()
+                let stops: Vec<_> = [PreviewAction::Edit, PreviewAction::Delete, PreviewAction::More, PreviewAction::Close, PreviewAction::Join, PreviewAction::Note].into_iter()
                     .filter(|action| self.hits.iter().any(|(hit, _)| *hit == Hit::Preview(Some(*action)))).map(Some).collect();
                 if !stops.is_empty() {
                     let preview = self.preview.as_mut().unwrap();
+                    preview.location_focused = false;
                     preview.focus = next_stop(&stops, preview.focus, mods.shift);
                 }
                 return Act::Redraw;
@@ -2398,14 +2454,38 @@ impl Page {
         if self.occ(&id).is_some_and(|o| o.kind == 0) {
             self.unpeek();
             self.card_press = Some((id.clone(), (x, y)));
-            self.preview = Some(EventPreview { id, clicked: (x, y), rect: Rect::default(), focus: None });
+            self.preview = Some(EventPreview {
+                id, clicked: (x, y), rect: Rect::default(), focus: None,
+                location: TextArea::new().read_only(true).timer_name("mdmail.area.cal-location").menu_look(super::elevation::menu_look()),
+                location_area: None, location_focused: false,
+            });
         }
         Act::Redraw
+    }
+
+    pub(super) fn preview_location_event<M: 'static>(&mut self, cx: &mut mdshared_ui::host::Cx<'_, M>,
+        keyed: bool, event: &mdshared_ui::host::Event) -> mdshared_ui::textarea::Outcome {
+        use mdshared_ui::{host::Event, textarea::Outcome};
+        if self.modal() || self.ctx_open() { return Outcome::Unused; }
+        let Some(preview) = self.preview.as_mut() else { return Outcome::Unused };
+        let Some(area) = preview.location_area else { return Outcome::Unused };
+        let outcome = preview.location.on_event(cx, area, keyed && preview.location_focused, event);
+        if matches!(outcome, Outcome::Focus) {
+            preview.location_focused = true;
+            preview.focus = None;
+        } else if matches!(event, Event::Press { x, y, .. } if !area.rect.contains(*x, *y)) && !outcome.taken() {
+            preview.location_focused = false;
+        }
+        outcome
     }
 
     fn preview_action(&mut self, action: PreviewAction) -> Act {
         let Some(preview) = self.preview.as_ref() else { return Act::None };
         let id = preview.id.clone();
+        if action == PreviewAction::Join {
+            return self.details.as_ref().filter(|d| d.id == id).and_then(|d| d.meeting_link.clone())
+                .map_or(Act::Redraw, Act::OpenMeeting);
+        }
         if action == PreviewAction::More {
             let anchor = self.hits.iter().find(|(h, _)| *h == Hit::Preview(Some(action))).map_or(preview.rect, |(_, r)| *r);
             let items = self.event_menu(&id);
@@ -2418,7 +2498,7 @@ impl Page {
             PreviewAction::Edit => Act::Edit(id),
             PreviewAction::Delete => self.ask_delete(id),
             PreviewAction::Note => Act::EditNote(id),
-            PreviewAction::Close | PreviewAction::More => Act::Redraw,
+            PreviewAction::Close | PreviewAction::More | PreviewAction::Join => Act::Redraw,
         }
     }
 
@@ -2439,6 +2519,8 @@ impl Page {
         let color = details.map_or_else(|| self.color_of_occ(o), |d| d.color);
         let duration = details.and_then(|d| d.duration).unwrap_or(o.end - o.start);
         let when = format!("{} · {}", self.fmt.when(o), crate::cal_fmt::event_duration(duration, o.all_day));
+        let location = o.location.clone();
+        let has_meeting = details.is_some_and(|d| d.meeting_link.is_some());
         let title = if o.title.is_empty() { "Untitled event" } else { &o.title }.to_string();
         let calendar = details.map(|d| d.calendar.as_str()).filter(|n| !n.is_empty())
             .or_else(|| self.cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.as_str())).unwrap_or("Calendar").to_string();
@@ -2449,10 +2531,14 @@ impl Page {
         if w < 100.0 || bounds.h < 100.0 { self.close_preview(); return; }
         let text_w = w - 56.0;
         let when_h = p.paragraph_height_wrapped(Face::Ui, m.text_small, text_w, &when, Wrap::Anywhere);
+        let location_h = if location.is_empty() { 0.0 } else {
+            (p.paragraph_height(Face::Ui, m.text_small, text_w - 16.0, &location) + 10.0).clamp(28.0, 60.0)
+        };
+        let meeting_h = if has_meeting { 32.0 } else { 0.0 };
         let notes_h = if notes.is_empty() { 0.0 } else {
             p.paragraph_height_wrapped(Face::Ui, m.text, text_w, &notes, Wrap::Anywhere).min(88.0) + 10.0
         };
-        let h = (98.0 + when_h + notes_h + if editable { 36.0 } else { 0.0 }).min(bounds.h);
+        let h = (98.0 + when_h + location_h + meeting_h + notes_h + if editable { 36.0 } else { 0.0 }).min(bounds.h);
         let r = preview_rect(bounds, anchor, w, h);
         self.preview.as_mut().unwrap().rect = r;
         crate::ui::elevation::mid(p, r, tk::RADIUS_POPUP, pal.dark);
@@ -2477,6 +2563,24 @@ impl Page {
         p.icon(icons::CLOCK, 14.0, x - 15.0, r.y + 80.0, pal.muted);
         p.paragraph_wrapped(Face::Ui, m.text_small, x, r.y + 71.0, text_w, &when, pal.text, Wrap::Anywhere);
         let mut y = r.y + 71.0 + when_h;
+        let preview = self.preview.as_mut().unwrap();
+        preview.location_area = None;
+        if location_h > 0.0 {
+            p.icon(icons::INFO, 14.0, x - 15.0, y + 13.0, pal.muted);
+            let area = Area::new(Rect::new(x - 6.0, y, text_w + 6.0, location_h.min((r.bottom() - y).max(0.0))), Face::Ui, m.text_small, p.scale);
+            if preview.location.text() != &*location { preview.location.set_text(&location); }
+            preview.location.draw(p, area, &AreaColors::from_palette(pal), preview.location_focused, false);
+            preview.location_area = Some(area);
+            y += location_h;
+        }
+        if has_meeting && y + meeting_h <= r.bottom() {
+            let button = Rect::new(r.x + 10.0, y, r.w - 20.0, tk::BTN_H_SMALL);
+            let hit = Hit::Preview(Some(PreviewAction::Join));
+            kit::button(p, pal, control_key(&hit), button, Some(icons::VIDEO), "Join meeting", kit::Role::Subtle, self.ix(&hit));
+            if focus == Some(PreviewAction::Join) { mdshared_ui::focus::draw_ring(p, pal, button, tk::RADIUS); }
+            self.hits.push((hit, button));
+            y += meeting_h;
+        }
         p.icon(icons::CALENDAR, 14.0, x - 15.0, y + 14.0, pal.muted);
         p.text(Face::Ui, m.text_small, x, y + 14.0, &calendar, pal.text, text_w);
         y += 26.0;
@@ -2495,13 +2599,14 @@ impl Page {
             self.hits.push((hit, note));
         }
         p.restore(clip);
+        if let Some(preview) = self.preview.as_mut() { preview.location.draw_menu(p, pal, self.win); }
     }
 
     /// The hover preview of an event (Event hover preview): a card beside it with its title,
     /// when, place and calendar (Bulwark's detail popover on hover). Gone when the event is.
     fn draw_peek(&mut self, p: &mut Painter, pal: &Palette, m: &Metrics) {
         let Some(id) = self.peek.clone() else { self.peek_rect = None; return };
-        let at = self.hits.iter().find(|(h, _)| matches!(h, Hit::Event(i) | Hit::Row(i) if *i == id)).map(|(_, r)| *r);
+        let at = self.peek_anchor;
         let (Some(o), Some(at)) = (self.occ(&id).cloned(), at) else { self.unpeek(); return };
         let cal = self.cals.iter().find(|c| c.id == o.calendar).map(|c| c.name.clone()).unwrap_or_default();
         let w = 280.0;
@@ -2569,9 +2674,18 @@ impl Page {
         if self.view == View::Tasks {
             let tt = self.tasks_title();
             let tx = head.x + 16.0;
-            let tw = p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, cy, &tt, pal.text, (end - tx - 8.0).max(0.0));
-            let open = self.tasks.iter().filter(|t| !t.finished).count();
-            p.text(Face::Ui, m.text_small, tx + tw + 12.0, cy + 1.0, &format!("{open} open"), pal.muted, (end - tx - tw - 20.0).max(0.0));
+            let query = self.query.trim().to_lowercase();
+            let count = if query.is_empty() {
+                let open = self.tasks.iter().filter(|t| !t.finished && !self.task_pending(t)).count();
+                format!("{open} open")
+            } else {
+                let matches = self.tasks.iter().filter(|t| Self::task_matches(t, &query)).count();
+                if matches == 1 { "1 match".into() } else { format!("{matches} matches") }
+            };
+            let available = (end - tx - 6.0).max(0.0);
+            let count_w = (p.measure(Face::Ui, m.text_small, &count) + 2.0).min(available);
+            let tw = p.text(Face::Semibold, tk::TEXT_PAGE_TITLE * m.text_scale, tx, cy, &tt, pal.text, (available - count_w - 8.0).max(0.0));
+            p.text(Face::Ui, m.text_small, tx + tw + 8.0, cy + 1.0, &count, pal.muted, count_w);
         } else {
             // Keep date navigation and a readable heading before the view selector.
             let mut x = head.x + 16.0;
@@ -2753,6 +2867,11 @@ impl Page {
                     y += m.row_pitch;
                     if row.bottom() > side.bottom() { break; }
                     let (id, name, _color, n) = self.task_lists[i].clone();
+                    let pending = self.task_ticks.iter().filter(|key| {
+                        let task = crate::calendar::base_id(key);
+                        self.task_links.iter().any(|link| link.id == task && link.list == id)
+                    }).count() as i32;
+                    let n = (n - pending).max(0);
                     let on = self.task_list.as_deref() == Some(id.as_str());
                     kit::row_fill(p, pal, control_key(&Hit::TaskList(i)), row, on, self.ix(&Hit::TaskList(i)));
                     p.icon(icons::CHECK_CIRCLE, 16.0, row.x + 20.0, row.cy(), if on { pal.accent } else { pal.muted });
@@ -2973,14 +3092,42 @@ impl Page {
             }
         }
         // a drag's landing
-        if let Some(d) = self.drag.as_ref().filter(|d| d.moved) {
-            if let Some(to) = d.to {
-                if let Some((_, col)) = self.cols.iter().find(|(day, _)| *day == to.date()) {
-                    let mins = (to.hour() * 60 + to.minute()) as i64;
-                    let (s, e) = if cut { (mins.max(m0), (mins + d.dur.num_minutes()).min(m1).max(mins.max(m0))) } else { (mins, mins + d.dur.num_minutes()) };
-                    let r = if d.all_day { Rect::new(col.x + 4.0, ad.y + 3.0, col.w - 8.0, CHIP_H) } else { Rect::new(col.x + 2.0, y_at(s), col.w - 6.0, ((e - s) as f32 / 60.0 * hh - 2.0).max(18.0)) };
-                    p.frame(r, tk::RADIUS_SM, mix(pal.page, pal.accent, 0.25), pal.accent);
+        if let Some((d, to, col)) = self.drag.as_ref().filter(|d| d.moved).and_then(|d| {
+            let to = d.to?;
+            let (_, col) = self.cols.iter().find(|(day, _)| *day == to.date())?;
+            Some((d, to, col))
+        }) {
+            let mins = (to.hour() * 60 + to.minute()) as i64;
+            let s = mins.max(m0);
+            let e = (mins + d.dur.num_minutes()).min(m1).max(s);
+            let lane = if d.all_day { ad } else { grid };
+            let y = if d.all_day { ad.y + 3.0 } else { y_at(s) };
+            let h = if d.all_day { CHIP_H } else { ((e - s) as f32 / 60.0 * hh - 2.0).max(18.0) };
+            let x = if d.all_day { col.x + 4.0 } else { col.x + 2.0 };
+            let w = if d.all_day { col.w - 8.0 } else { col.w - 6.0 };
+            let r = Rect::new(x, y.max(lane.y), w, ((y + h).min(lane.bottom()) - y.max(lane.y)).max(0.0));
+            let title = self.occ(&d.id).map_or("", |o| o.title.as_ref());
+            let time = self.fmt.time_range(to, to + d.dur);
+            let title_line = (m.text_small * 1.3).ceil();
+            let time_line = (m.text_caption * 1.3).ceil();
+            let time_fits = r.h >= title_line + time_line + 6.0 && p.measure(Face::Ui, m.text_caption, &time) <= r.w - 12.0;
+            if r.h > 0.0 && r.w > 0.0 {
+                p.frame(r, tk::RADIUS_SM, mix(pal.page, pal.accent, 0.25), pal.accent);
+                let inner = p.clip(r);
+                p.text(Face::Semibold, m.text_small, r.x + 6.0, r.y + (3.0 + title_line / 2.0).min(r.h / 2.0), title, pal.text, (r.w - 12.0).max(0.0));
+                if !d.all_day && time_fits {
+                    p.text(Face::Ui, m.text_caption, r.x + 6.0, r.y + 3.0 + title_line + time_line / 2.0, &time, pal.text, r.w - 12.0);
                 }
+                p.restore(inner);
+            }
+            if !d.all_day && !time_fits {
+                let w = (p.measure(Face::Semibold, m.text_caption, &time) + 18.0).min(main.w);
+                let x = if self.ptr.0 + 12.0 + w <= main.right() { self.ptr.0 + 12.0 } else { self.ptr.0 - 12.0 - w };
+                let x = x.clamp(main.x, main.right() - w);
+                let y = (self.ptr.1 + 12.0).clamp(body.y, (body.bottom() - 22.0).max(body.y));
+                let label = Rect::new(x, y, w, 22.0);
+                p.frame(label, tk::RADIUS_SM, pal.popup, pal.accent);
+                p.text_center(Face::Semibold, m.text_caption, label, &time, pal.text);
             }
         }
         p.restore(clip);
@@ -3328,44 +3475,50 @@ impl Page {
 
     fn draw_tasks(&mut self, p: &mut Painter, pal: &Palette, body: Rect, m: &Metrics, focused: bool) {
         self.sync_panel();
-        let panel = self.task_sel.as_ref().and_then(|id| self.tasks.iter().find(|t| &t.id == id)).cloned();
-        let w = body.w - if panel.is_some() { TASKS_DETAILS_W } else { 0.0 };
+        if let Some(panel) = self.task_panel.as_mut().filter(|_| body.w < TASKS_DETAILS_W + TASK_LIST_MIN_W) {
+            panel.draw(p, pal, body, m, focused, self.today, true);
+            return;
+        }
+        let w = body.w - if self.task_panel.is_some() { TASKS_DETAILS_W } else { 0.0 };
         let fr = Rect::new(body.x + 16.0, body.y, (w - 32.0).max(0.0), 36.0);
         crate::ui::fieldstyle::draw_framed(p, pal, fr, &mut self.task_field, field::Look { focused: self.task_focus, ..Default::default() }, crate::ui::caret::on(self.task_focus && focused, fr));
         self.hits.push((Hit::TaskAdd, fr));
         let list = Rect::new(body.x, fr.bottom() + 8.0, w, (body.bottom() - fr.bottom() - 8.0).max(0.0));
         let tone_of = |t: &TaskItem| if t.finished { 3 } else if t.due_tone == 2 { 0 } else if t.due_tone == 1 { 1 } else { 2 };
         // a subtask is listed right under its parent (Bulwark nestTasks) when both are in one group
-        let placed = crate::cal_extra::task_groups(&self.tasks, tone_of);
+        let query = self.query.trim().to_lowercase();
+        let tasks = if query.is_empty() {
+            std::borrow::Cow::Borrowed(self.tasks.as_slice())
+        } else {
+            std::borrow::Cow::Owned(self.tasks.iter().filter(|t| Self::task_matches(t, &query)).cloned().collect::<Vec<_>>())
+        };
+        let placed = crate::cal_extra::task_groups(&tasks, tone_of);
         let sections: Vec<usize> = placed.iter().map(|g| g.0).collect();
         let titles = ["Overdue", "Today", "Later", "Done"];
         let groups = (0..titles.len()).filter(|&i| sections.contains(&i)).count();
         self.scroll_area = list;
-        self.scroll_height = groups as f32 * 32.0 + self.tasks.len() as f32 * 46.0;
+        self.scroll_height = groups as f32 * 32.0 + tasks.len() as f32 * 46.0;
         self.scroll = self.scroll.clamp(0.0, (self.scroll_height - list.h).max(0.0));
         let mut y = list.y - self.scroll;
         let clip = p.clip(list);
-        let mut any = false;
         for (s, title) in titles.iter().enumerate() {
-            let items: Vec<TaskItem> = self.tasks.iter().zip(&placed).filter(|(_, g)| g.0 == s).map(|(t, g)| TaskItem { depth: g.1, ..t.clone() }).collect();
-            if items.is_empty() { continue; }
-            any = true;
+            if !sections.contains(&s) { continue; }
             let h = Rect::new(list.x + 16.0, y, list.w - 32.0, 32.0);
             p.text(Face::Semibold, m.text_small, h.x + 4.0, h.cy(), title, if s == 0 { pal.danger } else { pal.muted }, h.w);
             y += 32.0;
-            for t in items {
+            for (t, &(_, depth)) in tasks.iter().zip(&placed).filter(|(_, g)| g.0 == s) {
                 let row = Rect::new(list.x + 8.0, y, list.w - 16.0, 44.0);
                 y += 46.0;
                 if row.bottom() < list.y || row.y > list.bottom() { continue; }
                 let hit = Hit::TaskRow(t.id.clone(), t.tick_target.clone());
                 kit::fill(p, control_key(&hit), row, tk::RADIUS, pal.hover, pal.press, self.ix(&hit));
                 // a subtask starts further in, one step per level, up to four (Bulwark DEPTH_INDENT)
-                let indent = t.depth.clamp(0, 4) as f32 * 24.0;
+                let indent = (depth.clamp(0, 4) as f32 * 24.0).min((row.w - 52.0 - TASK_TITLE_MIN_W).max(0.0));
                 let rad = Rect::new(row.x + 12.0 + indent, row.cy() - 8.0, 16.0, 16.0);
                 let tick = Hit::TaskBox(t.id.clone(), t.tick_target.clone());
                 let occurrence = t.tick_target.occurrence_id(&t.id);
                 let saving = self.task_ticks_saving.contains(&occurrence);
-                let checked = t.done || self.task_ticks.contains(&occurrence);
+                let checked = t.done || self.task_pending(t);
                 if !saving && self.hover.as_ref() == Some(&tick) && self.task_writable(&t.id) {
                     let outline = Rect::new(rad.x - 2.0, rad.y - 2.0, rad.w + 4.0, rad.h + 4.0);
                     p.frame(outline, outline.w / 2.0, pal.page, pal.accent);
@@ -3378,12 +3531,17 @@ impl Page {
                 }
                 let tx = rad.right() + 12.0;
                 let mut right = row.right() - 12.0;
-                if !t.due.is_empty() {
-                    let cw = p.measure(Face::Ui, m.text_small, &t.due) + 24.0;
+                let cw = (p.measure(Face::Ui, m.text_small, &t.due) + 24.0).min(right - tx - TASK_TITLE_MIN_W - 8.0);
+                if !t.due.is_empty() && cw >= 40.0 {
                     let chip = Rect::new(right - cw, row.cy() - 11.0, cw, 22.0);
                     let tone = match t.due_tone { 2 => pal.danger, 1 => pal.warn, _ => pal.muted };
                     p.frame(chip, chip.h / 2.0, mix(pal.page, tone, 0.12), mix(pal.page, tone, 0.35));
-                    p.text_center(Face::Ui, m.text_small, chip, &t.due, if t.due_tone == 0 { pal.muted } else { tone });
+                    let ink = if t.due_tone == 0 { pal.muted } else { tone };
+                    if p.measure(Face::Ui, m.text_small, &t.due) <= cw - 24.0 {
+                        p.text_center(Face::Ui, m.text_small, chip, &t.due, ink);
+                    } else {
+                        p.text(Face::Ui, m.text_small, chip.x + 8.0, chip.cy(), &t.due, ink, cw - 16.0);
+                    }
                     right = chip.x - 8.0;
                 }
                 let ink = if checked { pal.faint } else { pal.text };
@@ -3397,12 +3555,14 @@ impl Page {
                 self.hits.push((tick, Rect::new(rad.x - 6.0, row.y, 28.0, row.h)));
             }
         }
-        if !any { p.text_center(Face::Ui, m.text, Rect::new(list.x, list.y, list.w, 100.0), "No tasks. Type one above and press Enter.", pal.muted); }
+        if tasks.is_empty() {
+            let message = if query.is_empty() { "No tasks. Type one above and press Enter." } else { "No tasks match your search." };
+            p.text_center(Face::Ui, m.text, Rect::new(list.x, list.y, list.w, 100.0), message, pal.muted);
+        }
         p.restore(clip);
-        if panel.is_some() {
+        if let Some(tp) = self.task_panel.as_mut() {
             let r = Rect::new(body.right() - TASKS_DETAILS_W, body.y - 1.0, TASKS_DETAILS_W, body.h + 1.0);
-            let today = self.today;
-            if let Some(tp) = self.task_panel.as_mut() { tp.draw(p, pal, r, m, focused, today); }
+            tp.draw(p, pal, r, m, focused, self.today, false);
         }
     }
 
@@ -3918,9 +4078,10 @@ mod tests {
         // leaving every control and moving again over a plain slot: nothing to draw
         assert_eq!(page.pointer_move_redraw(new.cx() + 1.0, new.cy()), Redraw::Nothing);
         // the preview card: its zone is a strip beside the event, not the window
-        let id = page.hits.iter().find_map(|(h, r)| match h { Hit::Event(id) if r.w < 400.0 => Some(id.clone()), _ => None });
-        if let Some(id) = id {
-            let zone = page.peek_zone(&id).expect("a zone beside a block");
+        let event = page.hits.iter().find_map(|(h, r)| match h { Hit::Event(id) if r.w < 400.0 => Some((id.clone(), *r)), _ => None });
+        if let Some((id, anchor)) = event {
+            page.peek_anchor = Some(anchor);
+            let zone = page.peek_zone().expect("a zone beside a block");
             assert!(zone.w * zone.h < 0.2 * 1280.0 * 800.0, "{zone:?}");
             page.peek = Some(id);
             assert!(matches!(page.peek_redraw(None), Redraw::Rect(r) if r == zone));
@@ -4537,6 +4698,104 @@ mod tests {
 
     fn task_row(p: &Page, id: &str) -> Rect {
         p.hits.iter().find(|(h, _)| matches!(h, Hit::TaskRow(i, _) if i == id)).map(|(_, r)| *r).expect("the row")
+    }
+
+    #[test]
+    fn fixloop_tasks_searches_titles_and_notes() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        p.tasks[1].notes = "Bring WATER".into();
+        p.query = "  water ".into();
+        drawn(&mut p);
+        assert!(p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(id, _) if id == "t1")));
+        assert!(p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(id, _) if id == "t2")));
+        p.query = "Filed".into();
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(id, _) if id == "t1")));
+        p.query = "no match".into();
+        drawn(&mut p);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(..))));
+    }
+
+    fn fixloop_draw(p: &mut Page, w: usize, h: usize, side: f32) -> mdshared_text::Bitmap {
+        let mut bitmap = mdshared_text::Bitmap::new(w as _, h as _);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        p.draw(&mut painter, &crate::ui::metrics::Colours::new(false), Rect::new(0.0, 40.0, side, h as f32 - 40.0),
+            Rect::new(side, 40.0, w as f32 - side, h as f32 - 40.0), Rect::new(0.0, 0.0, w as f32, h as f32), &Metrics::DEFAULT, false);
+        bitmap
+    }
+
+    #[test]
+    fn fixloop_compact_task_detail_restores_list() {
+        let mut p = with_tasks();
+        p.view = View::Tasks;
+        p.select_task(Some("t1".into()));
+        fixloop_draw(&mut p, 620, 560, 104.0);
+        assert!(!p.hits.iter().any(|(h, _)| matches!(h, Hit::TaskRow(..))));
+        assert!(p.task_panel.is_some());
+        p.close_task_panel();
+        fixloop_draw(&mut p, 620, 560, 104.0);
+        assert!(task_row(&p, "t1").w > 320.0);
+    }
+
+    #[test]
+    fn fixloop_clicked_preview_draws_location() {
+        let mut p = page();
+        p.cals = cal_a();
+        p.occs = vec![ev("e", p.today, 9, 0, 60)];
+        drawn(&mut p);
+        let r = p.rect_of_event("e").unwrap();
+        p.preview_event("e".into(), r.cx(), r.cy());
+        drawn(&mut p);
+        let initial = p.preview.as_ref().unwrap().rect.h;
+        p.occs[0].location = "Room 2, third floor".into();
+        p.details = Some(Details { id: "e".into(), meeting_link: Some("https://meet.example.test/planning".into()), ..Details::default() });
+        drawn(&mut p);
+        let preview = p.preview.as_ref().unwrap();
+        assert!(preview.rect.h > initial);
+        assert!(preview.location.is_read_only() && preview.location_area.is_some());
+        assert_eq!(preview.location.text(), "Room 2, third floor");
+        assert!(p.hits.iter().any(|(h, _)| *h == Hit::Preview(Some(PreviewAction::Join))));
+        assert!(matches!(p.preview_action(PreviewAction::Join), Act::OpenMeeting(url) if url == "https://meet.example.test/planning"));
+    }
+
+    #[test]
+    fn fixloop_drag_draws_title_at_destination() {
+        let mut p = page();
+        p.cals = cal_a();
+        p.set_view(View::Week);
+        p.occs = vec![ev("e", p.today, 9, 0, 60)];
+        drawn(&mut p);
+        let r = p.rect_of_event("e").unwrap();
+        let col = p.cols.iter().find(|(date, _)| *date == p.today + Duration::days(1)).unwrap().1;
+        p.press(r.cx(), r.y + 10.0, 1);
+        p.pointer_move(col.cx(), r.y + 10.0);
+        let before = fixloop_draw(&mut p, 1200, 800, 260.0);
+        p.occs[0].title = "Lunch with Ivo".into();
+        let after = fixloop_draw(&mut p, 1200, 800, 260.0);
+        assert!((r.y as usize..(r.y + r.h) as usize).any(|y| {
+            let start = (y * 1200 + col.x as usize + 4) * 4;
+            let end = (y * 1200 + col.right() as usize - 5) * 4;
+            before.pixels[start..end] != after.pixels[start..end]
+        }), "the title changes pixels inside the landing block");
+    }
+
+    #[test]
+    fn fixloop_multiday_hover_anchors_to_the_chip_under_the_pointer() {
+        let mut p = page();
+        p.cals = cal_a();
+        p.set_view(View::Week);
+        p.hover_delay = 0;
+        let mut event = allday("e", p.today - Duration::days(2));
+        event.end += Duration::days(1);
+        p.occs = vec![event];
+        drawn(&mut p);
+        let chips: Vec<_> = p.hits.iter().filter_map(|(h, r)| matches!(h, Hit::Event(id) if id == "e").then_some(*r)).collect();
+        assert_eq!(chips.len(), 2);
+        p.pointer_move(chips[1].cx(), chips[1].cy());
+        drawn(&mut p);
+        assert!(p.peek_rect.unwrap().x >= chips[1].right());
     }
 
     #[test]

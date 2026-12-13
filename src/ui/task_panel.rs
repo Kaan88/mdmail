@@ -52,6 +52,7 @@ pub enum TAct {
     Patch(String, Map<String, Value>),
     /// Make a subtask of the task (its id) with this title (Bulwark "Add subtask…", #1048).
     NewSubtask(String, String),
+    CancelCompletion(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,8 @@ pub struct TaskPanel {
     base: TaskForm,
     title: FramedField,
     done: bool,
+    pub(super) pending_completion: bool,
+    pub(super) saving_completion: bool,
     due: DatePicker,
     priority: i32,
     lists: Vec<(String, String, Rgb)>,
@@ -147,7 +150,8 @@ impl TaskPanel {
         let mut step_field = FramedField::new().with_undo().with_placeholder("Add a step");
         step_field.set_escape_clears(true);
         TaskPanel {
-            id: t.id.clone(), tick_target: t.tick_target.clone(), base: f.clone(), title, done: f.progress == 2, due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
+            id: t.id.clone(), tick_target: t.tick_target.clone(), base: f.clone(), title, done: f.progress == 2, pending_completion: false, saving_completion: false,
+            due, priority: f.priority, lists, locked: false, list: f.list.clone(), repeat: f.repeat,
             repeat_text: t.repeat_text.clone(), rule: f.rule.clone(), cust: None, steps: f.steps.clone(), adding: false, sub_mode: false, parent: f.parent.clone(), parents: vec![], parent_title: String::new(), pending_sub: None, step_field, title_in: textin::input("mdmail.field.task-title"), step_in: textin::input("mdmail.field.task-step"), notes, notes_rect: Rect::default(), notes_failed: false, alert: f.alert, progress: f.progress,
             focus: PFoc::None, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, ptr: (0.0, 0.0), rect: Rect::default(), body: Rect::default(), due_r: Rect::default(),
             scroll: 0.0, bar: super::kit::scroll::Scroll::new("task-panel-bar"), content_h: 0.0, today, first_weekday: if first_dow == 0 { 6 } else { 0 },
@@ -158,6 +162,16 @@ impl TaskPanel {
     pub fn is_clean(&self) -> bool { self.form() == self.base }
     /// The state last written.
     pub fn written(&self) -> &TaskForm { &self.base }
+    pub(super) fn sync_progress(&mut self, item: &TaskItem) {
+        // A completion can land while a title or notes edit still owns the panel.
+        if self.tick_target.rid == item.tick_target.rid && self.form_progress() == self.base.progress
+            && self.base.progress != item.form.progress
+        {
+            self.set_progress(item.form.progress);
+            self.base.progress = item.form.progress;
+            self.tick_target = item.tick_target.clone();
+        }
+    }
     pub fn set_locked(&mut self, on: bool) { self.locked = on; }
     /// The tasks the "Subtask of" list offers (uid, title).
     pub fn set_parents(&mut self, v: Vec<(String, String)>, parent_title: String) { self.parents = v; self.parent_title = parent_title; }
@@ -213,7 +227,7 @@ impl TaskPanel {
             title: self.title.text().to_string(), notes: self.notes.text().to_string(),
             due_date: date.map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default(),
             has_time: time.is_some(), due_time: time.map(|t| format!("{:02}:{:02}", t.hour(), t.minute())).unwrap_or_else(|| "09:00".into()),
-            priority: self.priority, progress: if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress }, repeat: self.repeat, alert: self.alert,
+            priority: self.priority, progress: self.form_progress(), repeat: self.repeat, alert: self.alert,
             rule: self.rule.clone().filter(|_| self.repeat == 5), alerts: self.base.alerts.clone(), default_alerts: self.base.default_alerts, start: self.base.start.clone(), due_raw: self.base.due_raw.clone(),
             steps: self.steps.clone(), list: self.list.clone(),
             uid: self.base.uid.clone(), parent: self.parent.clone(), related: self.base.related.clone(),
@@ -223,8 +237,8 @@ impl TaskPanel {
     /// What the panel holds now, for the automation channel.
     pub fn summary(&self) -> Value {
         let f = self.form();
-        serde_json::json!({"id": self.id, "title": f.title, "done": self.done, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
-            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": f.progress, "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
+        serde_json::json!({"id": self.id, "title": f.title, "done": self.status() == 2, "due": f.due_date, "time": f.has_time.then_some(f.due_time.clone()), "priority": f.priority,
+            "list": f.list, "parent": f.parent, "repeat": f.repeat, "reminder": f.alert, "progress": self.status(), "steps": f.steps.iter().map(|s| serde_json::json!({"title": s.0, "done": s.1})).collect::<Vec<_>>(), "notes": f.notes, "notes_retry": self.notes_failed, "focus": format!("{:?}", self.focus)})
     }
 
     // ---- the automation channel and tests set the fields as hands would ----
@@ -384,9 +398,11 @@ impl TaskPanel {
         let Some(p) = self.pressed.take() else { return TAct::Redraw };
         if self.hit_at(x, y).as_ref() != Some(&p) { return TAct::Redraw; }
         match p {
-            PHit::Close => { self.commit_step_text(); return match self.flush() { TAct::Patch(i, q) => TAct::Patch(i, q), _ => TAct::Close }; }
+            PHit::Close => { self.commit_step_text(); return TAct::Close; }
             PHit::Delete => return TAct::Delete(self.id.clone()),
             PHit::RetryNotes => return self.retry_notes(),
+            PHit::Done if self.saving_completion => return TAct::Redraw,
+            PHit::Done if self.pending_completion => return TAct::CancelCompletion(self.tick_target.occurrence_id(&self.id)),
             PHit::Done => self.done = !self.done,
             PHit::Time => {
                 if self.due.date().is_some() {
@@ -515,7 +531,13 @@ impl TaskPanel {
                     DropKind::List => { if let Some(list) = self.lists.get(i) { self.list.clone_from(&list.0); } }
                     DropKind::Repeat => return Some(self.choose_repeat(i)),
                     DropKind::Reminder => self.set_alert(i as i32),
-                    DropKind::Status => self.set_progress(i as i32),
+                    DropKind::Status => {
+                        if self.saving_completion || (self.pending_completion && i == 2) { return Some(TAct::Redraw); }
+                        self.set_progress(i as i32);
+                        if self.pending_completion && self.is_clean() {
+                            return Some(TAct::CancelCompletion(self.tick_target.occurrence_id(&self.id)));
+                        }
+                    }
                     DropKind::Parent => { let uid = if i == 0 { String::new() } else { self.parents.get(i - 1).map(|p| p.0.clone()).unwrap_or_default() }; self.set_parent(&uid); }
                 }
                 Some(self.flush_idle())
@@ -526,7 +548,9 @@ impl TaskPanel {
     }
 
     /// The status the panel shows: the done box decides Completed.
-    fn status(&self) -> i32 { if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress } }
+    fn status(&self) -> i32 { if self.pending_completion { 2 } else { self.form_progress() } }
+
+    fn form_progress(&self) -> i32 { if self.done { 2 } else if self.progress == 2 { 0 } else { self.progress } }
 
     fn commit_step_text(&mut self) {
         // a subtask's title left in the field is made (never a step); the field closes
@@ -647,7 +671,7 @@ impl TaskPanel {
         self.hits.push((hit, r));
     }
 
-    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics, focused: bool, today: NaiveDate) {
+    pub fn draw(&mut self, p: &mut Painter, pal: &Palette, r: Rect, m: &Metrics, focused: bool, today: NaiveDate, compact: bool) {
         self.today = today;
         self.rect = r;
         self.hits.clear();
@@ -655,10 +679,20 @@ impl TaskPanel {
         p.fill(r, pal.page);
         p.fill(Rect::new(r.x, r.y, 1.0, r.h), pal.line);
         // the head stays; the rest scrolls
-        p.text(Face::Semibold, m.text, r.x + 16.0, r.y + 26.0, "Task", pal.text, 120.0);
-        let close = Rect::new(r.right() - 40.0, r.y + 10.0, 32.0, 32.0);
-        self.icon_btn(p, pal, close, icons::CROSS, PHit::Close);
-        let del = Rect::new(close.x - 34.0, close.y, 32.0, 32.0);
+        let mut right = r.right() - 8.0;
+        if compact {
+            let back = Rect::new(r.x + 12.0, r.y + 10.0, 76.0, 32.0);
+            let ix = super::kit::Ix::of(self.hover == Some(PHit::Close), self.pressed == Some(PHit::Close));
+            super::kit::button(p, pal, super::kit::key("task-back"), back, Some(icons::BACK), "Back", super::kit::Role::Subtle, ix);
+            self.hits.push((PHit::Close, back));
+            p.text(Face::Semibold, m.text, back.right() + 14.0, back.cy(), "Task", pal.text, 120.0);
+        } else {
+            p.text(Face::Semibold, m.text, r.x + 16.0, r.y + 26.0, "Task", pal.text, 120.0);
+            let close = Rect::new(right - 32.0, r.y + 10.0, 32.0, 32.0);
+            self.icon_btn(p, pal, close, icons::CROSS, PHit::Close);
+            right = close.x - 2.0;
+        }
+        let del = Rect::new(right - 32.0, r.y + 10.0, 32.0, 32.0);
         self.icon_btn(p, pal, del, icons::DELETE, PHit::Delete);
         self.body = Rect::new(r.x + 1.0, r.y + 52.0, r.w - 1.0, (r.h - 52.0).max(0.0));
         let clip = p.clip(self.body);
@@ -674,7 +708,7 @@ impl TaskPanel {
         // done
         let label = "Completed";
         let dr = checkbox::rect(p, Rect::new(x0, y, iw, 28.0), label);
-        checkbox::draw(p, pal, dr, label, if self.done { State::Checked } else { State::Unchecked }, ChoiceLook { hovered: self.hover == Some(PHit::Done), ..Default::default() });
+        checkbox::draw(p, pal, dr, label, if self.status() == 2 { State::Checked } else { State::Unchecked }, ChoiceLook { hovered: self.hover == Some(PHit::Done), ..Default::default() });
         self.hits.push((PHit::Done, dr));
         y += 28.0 + 8.0;
         // due

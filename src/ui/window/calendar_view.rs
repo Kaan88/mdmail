@@ -28,6 +28,8 @@ pub(super) struct CalUi {
     displayed_expansion: Option<Arc<CalExpansion>>,
     task_ticks_waiting: HashMap<String, TaskTickTarget>,
     task_ticks_committed: HashSet<String>,
+    task_completion_writing: Option<(u64, Vec<String>)>,
+    task_undo_after_write: HashSet<u64>,
     task_batch_writes: usize,
     #[cfg(test)]
     task_results: Option<std::sync::mpsc::Sender<TaskBatchCompletion>>,
@@ -383,10 +385,16 @@ impl Shell {
     /// The Calendar screen is the view and has its page (it draws its own sidebar).
     pub(super) fn cal_on(&self) -> bool { self.view == RailItem::Calendar && self.cal.page.is_some() && !self.signed_out() }
 
-    /// The search field's text filters the events on screen.
-    pub(super) fn cal_search(&mut self) {
+    /// The search field's text filters the current calendar or task list.
+    pub(super) fn cal_search(&mut self, cx: &mut Cx<'_, Msg>) {
         let q = self.search.text().to_string();
-        if let Some(p) = self.cal.page.as_mut() { p.query = q; }
+        if let Some(p) = self.cal.page.as_mut() {
+            let act = p.set_query(q);
+            if p.view == View::Tasks {
+                self.cal_act(cx, act);
+                return;
+            }
+        }
         self.cal_expand();
     }
 
@@ -399,7 +407,11 @@ impl Shell {
         let view = self.cal.page.is_some();
         self.cal = CalUi { notes_by_login: std::mem::take(&mut self.cal.notes_by_login),
             task_write_revision: self.cal.task_write_revision + 1, ..CalUi::default() };
-        if view { self.cal.page = Some(self.cal_new_page()); }
+        if view {
+            let mut page = self.cal_new_page();
+            if self.view == RailItem::Calendar { page.query = self.search.text().to_string(); }
+            self.cal.page = Some(page);
+        }
     }
 
     fn cal_notes_login(&self) -> Option<String> {
@@ -431,12 +443,18 @@ impl Shell {
     /// The rail's Calendar.
     pub(super) fn open_calendar(&mut self) {
         let notice = self.leave_settings_notice();
+        let returning = self.view != RailItem::Calendar;
         // a leave of the mail page records what its list showed at its top (`mail_page_left`,
         // only from the mail page: a hop between two other pages keeps the snapshot)
         self.mail_page_left();
         self.view = RailItem::Calendar;
         self.status.clear();
         if self.cal.page.is_none() { self.cal.page = Some(self.cal_new_page()); }
+        if returning {
+            let query = &self.cal.page.as_ref().unwrap().query;
+            if query.is_empty() { self.search.clear(); }
+            else { self.search.field_mut().set_text(query); }
+        }
         self.cal_load(false);
         // the calendar settings may have changed while away (Settings is a view of its own)
         self.cal_sync();
@@ -748,7 +766,8 @@ impl Shell {
         let events = self.cal.task_batch_events.as_ref().unwrap_or(&self.cal.events).clone();
         let job = Arc::new(CalExpansion { events, prefs: cpf, from, to, people,
             hidden: page.cals.iter().filter(|c| !c.shown).map(|c| c.id.clone()).collect(),
-            query: page.query.trim().to_lowercase(), view: page.view, fmt: page.fmt, today: page.today,
+            query: if page.view == View::Tasks { String::new() } else { page.query.trim().to_lowercase() },
+            view: page.view, fmt: page.fmt, today: page.today,
             cals: self.cal.cals.clone(), subs: self.cal.subs.clone(), tasks_enabled: page.tasks_enabled,
             task_list: page.task_list.clone() });
         let latest = self.cal.next_expansion.as_ref().or(self.cal.expansion.as_ref()).or(self.cal.displayed_expansion.as_ref());
@@ -970,9 +989,11 @@ impl Shell {
                 .or_else(|| event["duration"].as_str().and_then(recurrence::duration_secs).and_then(chrono::Duration::try_seconds))
         };
         let color = calendar::event_color(&event).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_else(|| page.color_for(&o.calendar));
+        let meeting_link = reqwest::Url::parse(cal_editor::meeting_link_of(&event).trim()).ok()
+            .filter(|url| matches!(url.scheme(), "https" | "http") && url.has_host()).map(String::from);
         Some(Details {
             id: id.to_string(), title: o.title.to_string(), when: page.fmt.when(o), repeat, location: o.location.to_string(),
-            calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color, duration,
+            meeting_link, calendar: cal.map(cal_editor::calendar_label).unwrap_or_default(), color, duration,
             guests, guests_line: line, guests_note, notes: cal_editor::description_text(&event), editable: o.kind == 0 && page.writable(&o.calendar),
             rsvp_note: mine.as_ref().map(|m| m.2.clone()).unwrap_or_default(), rsvp: mine.map(|m| m.1),
         })
@@ -1123,7 +1144,7 @@ impl Shell {
                     self.cal_duplicate(&id, None);
                 }
             }
-            Act::OpenAttachment(url) => crate::platform::open_url(&url),
+            Act::OpenAttachment(url) | Act::OpenMeeting(url) => crate::platform::open_url(&url),
             Act::ExportIcs(id) => self.cal_export_ics(&id),
             Act::SetCalendar(id, cal) => {
                 let id = calendar::base_id(&id);
@@ -1222,6 +1243,43 @@ impl Shell {
         self.cal.task_ticks_waiting.insert(occurrence.clone(), target);
         page.task_ticks.insert(occurrence);
         self.timers.arm(Timer::TaskTicks, now);
+        self.cal_offer_waiting_task_undo();
+    }
+
+    fn cal_offer_waiting_task_undo(&mut self) {
+        let count = self.cal.task_ticks_waiting.len();
+        let message = if count == 1 { "Task marked complete".into() } else { format!("{count} tasks marked complete") };
+        self.status = Status::success(message).with_action(self.undo_action(UndoOp::TaskPending));
+    }
+
+    pub(super) fn cal_task_undo_op(&self) -> Option<UndoOp> {
+        if !self.cal.task_ticks_waiting.is_empty() { return Some(UndoOp::TaskPending); }
+        if let Some((batch, _)) = &self.cal.task_completion_writing {
+            if !self.cal.task_undo_after_write.contains(batch) { return Some(UndoOp::TaskSaving(*batch)); }
+        }
+        match self.status.action() {
+            Some(StatusAction::Undo { login, op: op @ (UndoOp::TaskBatch(_) | UndoOp::TaskReopen { .. }) })
+                if *login == self.retry_login() => Some(op.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn cal_undo_waiting_task_ticks(&mut self) {
+        let waiting = std::mem::take(&mut self.cal.task_ticks_waiting);
+        if let Some(page) = self.cal.page.as_mut() {
+            page.task_ticks.retain(|id| !waiting.contains_key(id));
+        }
+        self.timers.cancel(Timer::TaskTicks);
+        self.status = Status::success("Task completion undone");
+    }
+
+    pub(super) fn cal_undo_saving_task_ticks(&mut self, batch: u64) {
+        let Some((_, ids)) = self.cal.task_completion_writing.as_ref().filter(|(id, _)| *id == batch) else { return };
+        if !self.cal.task_undo_after_write.insert(batch) { return; }
+        if let Some(page) = self.cal.page.as_mut() {
+            for id in ids { page.task_ticks.remove(id); }
+        }
+        self.status = Status::info("Undoing task completion…");
     }
 
     fn cal_task_act(&mut self, act: Act, now: Instant) {
@@ -1251,6 +1309,10 @@ impl Shell {
         if self.cal.task_ticks_waiting.remove(id).is_none() { return; }
         if let Some(page) = self.cal.page.as_mut() { page.task_ticks.remove(id); }
         if self.cal.task_ticks_waiting.is_empty() { self.timers.cancel(Timer::TaskTicks); }
+        if matches!(self.status.action(), Some(StatusAction::Undo { op: UndoOp::TaskPending, .. })) {
+            if self.cal.task_ticks_waiting.is_empty() { self.status = Status::success("Task completion undone"); }
+            else { self.cal_offer_waiting_task_undo(); }
+        }
     }
 
     fn cal_cancel_task_ticks_for(&mut self, id: &str) {
@@ -1323,6 +1385,12 @@ impl Shell {
     fn cal_write_task_batch(&mut self, changes: Vec<TaskChange>, completing: Vec<String>) {
         self.cal.task_batch_writes += 1;
         let batch = NEXT_TASK_BATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !completing.is_empty() {
+            self.cal.task_completion_writing = Some((batch, completing.clone()));
+            if self.cal.task_ticks_waiting.is_empty() {
+                self.status = Status::info("Saving task completion…").with_action(self.undo_action(UndoOp::TaskSaving(batch)));
+            }
+        }
         let events = self.cal.events.clone();
         self.cal.task_batch_events.get_or_insert_with(|| events.clone());
         let (cals, subs) = (self.cal.cals.clone(), self.cal.subs.clone());
@@ -1439,6 +1507,10 @@ impl Shell {
 
     fn cal_finish_task_batch(&mut self, batch: u64, result: TaskBatchResult, completing: &[String]) {
         self.cal.task_batch_writes = self.cal.task_batch_writes.saturating_sub(1);
+        if self.cal.task_completion_writing.as_ref().is_some_and(|(id, _)| *id == batch) {
+            self.cal.task_completion_writing = None;
+        }
+        let undo_requested = self.cal.task_undo_after_write.remove(&batch);
         let count = result.written.len();
         if !completing.is_empty() {
             self.cal.task_ticks_committed.extend(result.written.iter().cloned());
@@ -1463,6 +1535,11 @@ impl Shell {
                 } else { reload = true; }
             }
         }
+        if undo_requested && !result.restore.is_empty() {
+            self.cal_undo_task_batch(result.restore);
+            if reload && matches!(self.session, Session::Live { .. }) { self.cal_load(true); }
+            return;
+        }
         let undo = (!result.restore.is_empty()).then(|| self.undo_action(UndoOp::TaskBatch(result.restore)));
         let message = match (!completing.is_empty(), count) {
             (true, 1) => "Task completed".to_string(),
@@ -1478,6 +1555,9 @@ impl Shell {
         } else if count != 0 {
             let status = Status::success(message);
             self.status = match undo { Some(action) => status.with_action(action).tied("task-batch", batch), None => status };
+        }
+        if !self.cal.task_ticks_waiting.is_empty() && !self.status.is_problem() {
+            self.cal_offer_waiting_task_undo();
         }
         if reload && matches!(self.session, Session::Live { .. }) { self.cal_load(true); }
         if self.cal.task_batch_writes == 0 {
@@ -2179,6 +2259,13 @@ impl Shell {
         let keys_here = self.focus.focused() == Some(Fid::Calendar);
         let scale = cx.scale();
         let Some(page) = self.cal.page.as_mut() else { return false };
+        let location = page.preview_location_event(cx, keys_here, event);
+        if matches!(location, AreaOutcome::Focus) {
+            self.focus.focus(Fid::Calendar);
+            self.focus.pointer_used();
+            cx.request_redraw_all();
+        }
+        if location.taken() { return true; }
         // the single-line fields' edit menus, drags and Shift+F10 (`ui::textin`), before the notes
         if crate::ui::textin::before(cx, page, keys_here, event) { cx.request_redraw_all(); return true; }
         if let Some(act) = page.dropdown_event(cx, keys_here, event) {
@@ -2263,7 +2350,7 @@ impl Shell {
                 }
             }
             Event::Press { x, y, button: Button::Left, clicks } if area.contains(x, y) => {
-                self.status.clear();
+                if self.cal_task_undo_op().is_none() { self.status.clear(); }
                 self.focus.focus(Fid::Calendar);
                 self.focus.pointer_used();
                 let Some(page) = self.cal.page.as_mut() else { return false };
@@ -3592,6 +3679,42 @@ mod tests {
         shell.cal_finish_task_batch(1, result, &["a".into()]);
         let next = &shell.cal.page.as_ref().unwrap().tasks.iter().find(|t| t.id == "a").unwrap().tick_target.rid;
         assert_eq!(next.as_deref(), Some("2026-12-13T09:00:00"), "the fresh server row should be visible even before the full reload");
+    }
+
+    #[test]
+    fn fixloop_calendar_reentry_restores_visible_search() {
+        let mut shell = task_tick_shell();
+        shell.cal.page.as_mut().unwrap().query = "Dentist".into();
+        shell.view = RailItem::Contacts;
+        shell.search.clear();
+        shell.open_calendar();
+        assert_eq!(shell.search.text(), "Dentist");
+        assert_eq!(shell.cal.page.as_ref().unwrap().query, "Dentist");
+    }
+
+    #[test]
+    fn fixloop_pending_task_completion_reaches_panel_and_undo() {
+        let mut shell = task_tick_shell();
+        let page = shell.cal.page.as_mut().unwrap();
+        page.set_view(View::Tasks);
+        page.select_task(Some("a".into()));
+        tick_row(&mut shell, "a", Instant::now());
+        let page = shell.cal.page.as_mut().unwrap();
+        page.draw_for_test();
+        let panel = page.panel_summary().unwrap();
+        assert_eq!(panel["done"], true);
+        assert!(matches!(shell.cal_task_undo_op(), Some(UndoOp::TaskPending)));
+        assert!(matches!(shell.status.action(), Some(StatusAction::Undo { op: UndoOp::TaskPending, .. })));
+        shell.cal_undo_waiting_task_ticks();
+        let page = shell.cal.page.as_mut().unwrap();
+        page.draw_for_test();
+        assert_eq!(page.panel_summary().unwrap()["progress"], 1);
+        assert!(!shell.timers.is_armed(Timer::TaskTicks));
+        tick_row(&mut shell, "a", Instant::now());
+        shell.cal_flush_task_ticks();
+        let Some(UndoOp::TaskBatch(restore)) = shell.cal_task_undo_op() else { panic!("the committed batch is undoable"); };
+        shell.cal_undo_task_batch(restore);
+        assert_eq!(shell.cal.events[0]["progress"], "in-process");
     }
 
     #[test]

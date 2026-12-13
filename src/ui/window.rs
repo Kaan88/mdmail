@@ -3749,7 +3749,7 @@ impl Shell {
                 self.menu = None;
                 cx.request_redraw_all();
             }
-            FieldOutcome::Edited if self.cal_on() => self.cal_search(),
+            FieldOutcome::Edited if self.cal_on() => self.cal_search(cx),
             FieldOutcome::Edited if self.title_search_edited(cx) => {}
             FieldOutcome::Edited => { self.sx.closed = false; self.sx.active = -1; self.timers.arm(Timer::Search, cx.now()); }
             _ => {}

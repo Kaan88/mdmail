@@ -177,6 +177,7 @@ pub struct Editor {
     reveal_notes: bool,
     ptr: (f32, f32),
     pub error: Option<String>,
+    validate_dates: bool,
     pub busy: bool,
     grant_revoked: bool,
     /// The save waits for the answer of which occurrences.
@@ -229,7 +230,7 @@ impl Editor {
             me, first_weekday: 0, focus: Foc::Title, drop: None, dismissed_drop: None, hits: vec![], hover: None, pressed: None, start_r: Rect::default(), end_r: Rect::default(),
             area: Rect::default(), panel: Rect::default(), body: Rect::default(), full_view: false, scroll: 0.0, scroll_height: 0.0,
             bar: super::kit::scroll::Scroll::new(EDITOR_BAR_TIMER), reveal_notes: false,
-            ptr: (0.0, 0.0), error: None, busy: false, grant_revoked: false, pending: None,
+            ptr: (0.0, 0.0), error: None, validate_dates: false, busy: false, grant_revoked: false, pending: None,
             today: NaiveDate::default(), act: EdAct::None,
         }
     }
@@ -520,9 +521,33 @@ impl Editor {
         Out { form: self.form(), event: self.event.clone(), occ: self.occ.clone(), id: self.occ_id.clone(), series: self.series }
     }
 
-    /// The save the window runs: None while an address is still being typed wrong.
+    fn date_error(&self) -> Option<(Foc, &'static str)> {
+        if self.start.date().is_none() { return Some((Foc::StartDate, "Choose a start date.")); }
+        if self.end.date().is_none() { return Some((Foc::EndDate, "Choose an end date.")); }
+        let (start, end) = (self.start_dt(), self.end_dt());
+        // The all-day end date is inclusive. Preserve stored intervals whose seconds the pickers round away.
+        let instant = self.event.as_ref().and_then(|event| event["duration"].as_str())
+            .and_then(crate::recurrence::duration_secs) == Some(0);
+        let unchanged_times = self.event.is_some() && self.initial.as_ref().is_some_and(|f| !f.all_day && f.start == start && f.end == end);
+        if end < start || (end == start && !self.all_day.on() && !instant && !unchanged_times) {
+            let focus = if self.all_day.on() || end.date() < start.date() { Foc::EndDate } else { Foc::EndTime };
+            return Some((focus, "End must be after the start."));
+        }
+        None
+    }
+
+    /// The save the window runs, once the draft's required fields are valid.
     pub fn save_out(&mut self) -> Option<Out> {
-        if !self.can_save() || (!self.guest_tf.text().trim().is_empty() && !self.add_guest()) { return None; }
+        if !self.can_save() { return None; }
+        self.validate_dates = true;
+        if let Some((focus, _)) = self.date_error() {
+            self.error = None;
+            self.focus = focus;
+            self.reveal_focused();
+            return None;
+        }
+        self.validate_dates = false;
+        if !self.guest_tf.text().trim().is_empty() && !self.add_guest() { return None; }
         if self.time_zone().is_some_and(|z| crate::recurrence::tz_of(z).is_none()
             && self.event.as_ref().and_then(|e| e["timeZone"].as_str()) != Some(z)) {
             self.error = Some("Enter an IANA time zone such as Europe/Istanbul, or clear the field for floating time.".into());
@@ -854,7 +879,9 @@ impl Editor {
             let st = s.date().and_hms_opt(9, 0, 0).unwrap();
             self.start.set_time(Some(time_of(st)));
             self.end.set_time(Some(time_of(st + Duration::hours(1))));
-            if e.date() < s.date() { self.end.set_date(Some(date_of(s.date()))); }
+            if self.start.date().is_some() && self.end.date().is_some() && e.date() < s.date() {
+                self.end.set_date(Some(date_of(s.date())));
+            }
             // a timed event needs a zone; without one it would save as floating time
             if self.zone.field().text().is_empty() { self.zone.field_mut().set_text(&crate::platform::local_tz()); }
         }
@@ -1044,6 +1071,7 @@ impl Editor {
 
     fn after_start(&mut self, before: Option<Date>) {
         // the end keeps its distance from the start (Bulwark shiftedEnd)
+        if self.start.date().is_none() || self.end.date().is_none() { return; }
         let Some(b) = before else { return };
         let prev_start = naive_date(b).and_time(self.start.time().map(|t| chrono::NaiveTime::from_hms_opt(t.hour() as u32, t.minute() as u32, 0).unwrap()).unwrap_or_default());
         let end_before = self.end_dt();
@@ -1102,6 +1130,7 @@ impl Editor {
 
     fn after_start_time(&mut self, before: NaiveDateTime) {
         // moving the start time moves the end with it, by the step just made
+        if self.start.date().is_none() || self.end.date().is_none() { return; }
         if let Some(e) = ce::shifted_end(before, self.end_dt(), self.start_dt()) { self.end.set_date(Some(date_of(e.date()))); self.end.set_time(Some(time_of(e))); }
     }
 
@@ -1249,10 +1278,12 @@ impl Editor {
         let timed = !self.all_day.on();
         let date_w = if timed { 150.0 + datepicker::TIME_GAP + datepicker::TIME_LIST_W } else { 150.0 };
         let wide = field_w >= 2.0 * date_w + 36.0 + 103.0;
+        let date_error = self.validate_dates.then(|| self.date_error()).flatten();
+        let date_error_h = if date_error.is_some() { 20.0 } else { 0.0 };
         let show_send = self.organizer && !self.guests.is_empty();
         let guest_h = self.guest_tf.layout(p, Rect::new(field_x, 0.0, field_w, ROW)).height.max(ROW);
         let overlap = self.overlap_lines();
-        let notes_offset = 40.0 + GAP + if wide { ROW + GAP } else { 2.0 * ROW + 8.0 + GAP }
+        let notes_offset = 40.0 + GAP + date_error_h + if wide { ROW + GAP } else { 2.0 * ROW + 8.0 + GAP }
             + if timed { ROW + GAP + 17.0 } else { 0.0 }
             + ROW + GAP + ROW + 22.0 + GAP + ROW + n_rows.max(1) as f32 * (ROW + 6.0) + GAP
             + 2.0 * (ROW + GAP) + guest_h + GAP + if show_send { 30.0 } else { 0.0 };
@@ -1278,13 +1309,19 @@ impl Editor {
         let pick_w = if wide { date_w } else { date_w.min((field_w - 145.0).max(90.0)) };
         if !wide {
             p.text(Face::Ui, m.text_small, field_x, y + ROW / 2.0, "Starts", pal.muted, 44.0);
-            p.text(Face::Ui, m.text_small, field_x, y + ROW * 1.5 + 8.0, "Ends", pal.muted, 44.0);
         }
         self.start_r = Rect::new(field_x + if wide { 0.0 } else { 45.0 }, y, pick_w, ROW);
         datepicker::draw(p, pal, self.start_r, &mut self.start, &labels, datepicker::Look { date_focused: self.focus == Foc::StartDate && focused, time_focused: self.focus == Foc::StartTime && focused, ring, ..Default::default() });
         self.hits.push((EHit::Start, self.start_r));
         if wide { p.text(Face::Ui, tk::TEXT, self.start_r.right() + 10.0, y + ROW / 2.0, "to", pal.muted, 20.0); }
-        else { y += ROW + 8.0; }
+        else {
+            y += ROW + 8.0;
+            if let Some((Foc::StartDate, error)) = date_error {
+                p.text(Face::Ui, m.text_small, self.start_r.x, y + 2.0, error, pal.danger, field_w - 45.0);
+                y += date_error_h;
+            }
+            p.text(Face::Ui, m.text_small, field_x, y + ROW / 2.0, "Ends", pal.muted, 44.0);
+        }
         self.end_r = Rect::new(if wide { self.start_r.right() + 36.0 } else { self.start_r.x }, y, pick_w, ROW);
         datepicker::draw(p, pal, self.end_r, &mut self.end, &labels, datepicker::Look { date_focused: self.focus == Foc::EndDate && focused, time_focused: self.focus == Foc::EndTime && focused, ring, ..Default::default() });
         self.hits.push((EHit::End, self.end_r));
@@ -1294,6 +1331,13 @@ impl Editor {
         let all_day = Rect::new(tg.x, y, tg.w + 70.0, ROW);
         if focused && self.focus == Foc::Button(EHit::AllDay) { mdshared_ui::focus::draw_ring(p, pal, all_day, tk::RADIUS); }
         self.hits.push((EHit::AllDay, all_day));
+        if let Some((focus, error)) = date_error {
+            if wide || focus != Foc::StartDate {
+                let x = if focus == Foc::StartDate { self.start_r.x } else { self.end_r.x };
+                p.text(Face::Ui, m.text_small, x, y + ROW + 10.0, error, pal.danger, x0 + iw - x);
+                y += date_error_h;
+            }
+        }
         y += ROW + GAP;
         if timed {
             self.icon_row(p, pal, x0, y, icons::GLOBE);
@@ -1302,7 +1346,8 @@ impl Editor {
             let on = self.focus == Foc::Zone && focused;
             crate::ui::fieldstyle::draw_framed(p, pal, zone, &mut self.zone, field::Look { focused: on, ..Default::default() }, crate::ui::caret::on(on, zone));
             self.hits.push((EHit::Zone, zone));
-            let hint = self.time_zone().filter(|z| *z != crate::platform::local_tz() && crate::recurrence::tz_of(z).is_some())
+            let hint = self.time_zone().filter(|z| self.start.date().is_some() && self.end.date().is_some()
+                && *z != crate::platform::local_tz() && crate::recurrence::tz_of(z).is_some())
                 .map(|z| ce::your_time(self.start_dt(), self.end_dt(), false, z))
                 .unwrap_or_else(|| "IANA time zone, e.g. Europe/Istanbul".into());
             p.text(Face::Ui, m.text_small, field_x, y + ROW + 11.0, &hint, pal.muted, field_w);
@@ -1820,6 +1865,31 @@ mod tests {
         // while it saves, no field has the keyboard (Shift+F10 and a menu's Paste reach nothing)
         e.busy = true;
         assert_eq!(e.text_focus(), None);
+    }
+
+    #[test]
+    fn fixloop_event_requires_dates_and_order() {
+        let start = dt("2026-11-27T14:00:00");
+        let end = dt("2026-11-27T15:00:00");
+        let editor = || Editor::new_event(start, end, false, &cals(), vec![], "UTC".into(), None);
+        let mut e = editor();
+        e.start.set_date(None);
+        assert!(e.save_out().is_none());
+        assert_eq!(e.focus, Foc::StartDate);
+        let mut e = editor();
+        e.end.set_date(None);
+        assert!(e.save_out().is_none());
+        assert_eq!(e.focus, Foc::EndDate);
+        e.set_range(start, start - Duration::hours(1));
+        assert!(e.save_out().is_none());
+        assert_eq!(e.focus, Foc::EndTime);
+        e.set_range(start, start);
+        assert!(e.save_out().is_none());
+        e.set_all_day_on(true);
+        assert!(e.save_out().is_some(), "a single all-day date is valid");
+        e.set_all_day_on(false);
+        e.set_range(start, end);
+        assert!(e.save_out().is_some());
     }
 
     #[test]

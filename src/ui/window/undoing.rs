@@ -51,6 +51,19 @@ impl Shell {
     /// Ctrl+Z that no field took (`key`): the mail stack where mail has the keyboard
     /// ([`mail_undo_here`]), else only a held send, as before. True: something was undone.
     pub(super) fn ctrl_z(&mut self, cx: &mut Cx<'_, Msg>, focused: Option<Fid>) -> bool {
+        if self.cal_on() && focused != Some(Fid::Search)
+            && self.cal.page.as_ref().is_some_and(|p| !p.wants_text() && !p.popup_open())
+        {
+            if let Some(op) = self.cal_task_undo_op() {
+                match op {
+                    super::status::UndoOp::TaskPending => self.cal_undo_waiting_task_ticks(),
+                    super::status::UndoOp::TaskSaving(batch) => self.cal_undo_saving_task_ticks(batch),
+                    _ => self.run_status_action(cx),
+                }
+                cx.request_redraw_all();
+                return true;
+            }
+        }
         if mail_undo_here(self.view, focused, self.fm.rename.is_some()) && self.can_undo() { return self.undo_last(cx); }
         if self.undo.is_some() && focused != Some(Fid::Search) { return self.undo_send(cx); }
         false
