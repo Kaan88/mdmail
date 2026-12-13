@@ -1,0 +1,654 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Redesign: Calendar</title>
+<!-- mdmail redesign 2026-12: Calendar settings.
+     Inventory of today's Settings > Calendar page (src/settings.rs PAGES[CALENDAR], parts: "calendar" + "calendars";
+     ui/settings-schema.json; src/server_settings.rs; src/ui/settings_page/catalog.rs):
+     Part "calendar" (grouped by src/settings.rs CALENDAR):
+       Views:
+         1. calendarViewMode ("Calendar opens in": Month, Week, Day, Agenda; default Month)
+         2. defaultEventLength ("Default event length": 15 min, 30 min, 45 min, 1 hour, 1.5 hours, 2 hours; default 1 hour)
+         3. calendarDayStartHour ("Day starts at": 0:00..12:00; default 8:00; always active)
+         4. calendarLimitHours ("Limit visible hours": toggle; default off)
+         5. calendarDayEndHour ("Day ends at": 13:00..24:00; default 20:00; child of calendarLimitHours)
+         6. showWeekNumbers ("Show week numbers": toggle; default off)
+         7. showTimeInMonthView ("Show time in month view": toggle; default off)
+         8. calendarMonthTimedEvents ("Timed events in month view": Bar, Coloured text, Dot and text; default Bar)
+         9. calendarTintedEvents ("Tint events with calendar colours": toggle; default on)
+        10. calendarFreeScroll ("Free scrolling": toggle; default on)
+        11. calendarHoverPreview ("Event hover preview": Instant, 0.5-second delay, 1-second delay, 2-second delay, Disabled; default 0.5s)
+       Working days:
+        12. calendarHideNonWorkingDays ("Hide non-working days": toggle; default off)
+        13. workday:0..6 / calendarWorkingDays (7 day toggles ordered from firstDayOfWeek; default Mon-Fri)
+       Invitations, birthdays & tasks:
+        14. calendarInvitationParsingEnabled ("Show invitations from mail": toggle; default on)
+        15. showBirthdayCalendar ("Contact birthday calendar": toggle; default off)
+        16. enableCalendarTasks ("Tasks": toggle; default on)
+        17. showTasksOnCalendar ("Show tasks on calendar": toggle; default on; child of enableCalendarTasks)
+     Part "calendars" (src/server_settings.rs, personal account only):
+       Calendars:
+        18. server.cal.newname + server.cal.create (Create a new calendar)
+        19. Per calendar (calset:{id}, sorted by sortOrder then name):
+            - server.cal.rename:{id} (Name)
+            - server.cal.color:{id} (Colour: 14 CAL_COLORS presets + Custom)
+            - server.cal.visible:{id} (Show in calendar toggle)
+            - server.cal.default:{id} (Default calendar badge / Set as default button)
+            - server.cal.delete:{id} (Delete calendar with confirmation; non-default only)
+        20. Offline note when signed out (server_settings::offline_note("calendars"))
+     Related settings that live on other pages today (cross-linked, not duplicated):
+       - firstDayOfWeek ("First day of week": Monday / Saturday / Sunday) -> Settings > General > Dates & times
+       - calendarNotificationsEnabled & calendarNotificationSound -> Settings > Notifications > Calendar notifications
+       - CalDAV address ("Use your mail in other apps") -> Settings > Password & sign-in
+     Archived (docs/ARCHIVE.md, NOT brought back):
+       - Group B: Shared calendars and calendar sharing (shareWith) — personal calendars only.
+       - Group K: Out-of-office calendar blocks.
+     Bulwark 1.22.2 (commit 933bc18f) visual additions marked "New (Bulwark has it)":
+       - Per-calendar default reminders editor (defaultAlertsWithTime / defaultAlertsWithoutTime; reminders.rs already reads them).
+       - Drag handle to reorder calendars (sortOrder; server_settings.rs already sorts by it).
+     All names and addresses are made up. -->
+<link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="icons.css"><link rel="stylesheet" href="kit.css"><link rel="stylesheet" href="rd.css">
+<style>
+/* Page-only styles for rd-settings-calendar.html (cal-* prefixed) */
+.cal-new { font-size: 10px; font-weight: var(--weight-semibold); color: var(--warning-ink); background: var(--warning-fill);
+  border: 1px solid var(--warning-line); border-radius: 4px; padding: 0 5px; line-height: 16px; white-space: nowrap; }
+.rd-row.cal-dis > .l { opacity: .55; }
+.rd-row.cal-dis > .c { opacity: .45; pointer-events: none; }
+.rd-list.cal-list { overflow: visible; }
+.rd-list.cal-list > :first-child { border-top-left-radius: var(--radius-card); border-top-right-radius: var(--radius-card); }
+.rd-list.cal-list > :last-child { border-bottom-left-radius: var(--radius-card); border-bottom-right-radius: var(--radius-card); }
+.cal-item { position: relative; }
+.cal-item.cal-hidden .l { opacity: .55; }
+.cal-item.cal-dragging { opacity: .35; }
+.cal-item.cal-drop-before::before, .cal-item.cal-drop-after::after { content: ""; position: absolute; left: -1px; right: -1px; height: 2px; background: var(--accent); z-index: 4; }
+.cal-item.cal-drop-before::before { top: -1px; } .cal-item.cal-drop-after::after { bottom: -1px; }
+.cal-grip { color: var(--faint); cursor: grab; font-size: 13px; line-height: 1; user-select: none; letter-spacing: -2px; margin-right: -4px; }
+.cal-dot-wrap { position: relative; flex: none; display: flex; align-items: center; }
+.cal-dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--text) 14%, transparent); padding: 0; cursor: pointer; flex: none; transition: transform .1s; }
+.cal-dot:hover { transform: scale(1.14); }
+.cal-pop { position: absolute; left: 0; top: calc(100% + 6px); z-index: 20; width: 224px; padding: 10px; background: var(--popup);
+  border: 1px solid var(--popup-line); border-radius: var(--sizes-radius-popup); box-shadow: var(--shadow-popup); display: flex; flex-direction: column; gap: 8px; }
+.cal-swatches { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.cal-sw { width: 22px; height: 22px; border-radius: 50%; border: 0; padding: 0; cursor: pointer; position: relative; transition: transform .1s; }
+.cal-sw:hover { transform: scale(1.12); }
+.cal-sw.on { box-shadow: 0 0 0 2px var(--popup), 0 0 0 4px var(--text); }
+.cal-sw.cal-sw-custom { background: var(--field); border: 1px dashed var(--edge-strong); color: var(--muted); display: grid; place-items: center; font-size: 12px; font-weight: 600; overflow: hidden; }
+.cal-sw.cal-sw-custom input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+.cal-vis { cursor: pointer; }
+.cal-inline { margin: 0; border-radius: 0; border-left: 0; border-right: 0; border-bottom: 0; }
+.cal-days { display: flex; gap: 4px; flex-wrap: wrap; }
+.cal-day { min-width: 40px; height: var(--control-h); padding: 0 8px; border-radius: var(--radius-control); border: 1px solid var(--line);
+  background: var(--field); color: var(--muted); font-size: var(--sizes-text-small); font-weight: var(--weight-semibold); cursor: pointer; }
+.cal-day:hover { border-color: var(--edge-hot); color: var(--text); }
+.cal-day.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.cal-alerts { display: flex; flex-direction: column; gap: 6px; }
+.cal-alert { display: flex; align-items: center; gap: 6px; }
+.cal-alert select { flex: 1; }
+.cal-check { margin-top: 8px; padding-top: 20px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 8px; }
+.cal-check h3 { margin: 0; font-size: var(--sizes-text); font-weight: var(--weight-semibold); color: var(--muted); }
+.cal-check p { margin: 0; font-size: var(--text-caption); color: var(--muted); }
+.cal-check table { width: 100%; border-collapse: collapse; font-size: var(--text-caption); }
+.cal-check th, .cal-check td { text-align: left; padding: 5px 8px; border-top: 1px solid var(--line); vertical-align: top; }
+.cal-check th { color: var(--muted); font-weight: var(--weight-semibold); border-top: 0; }
+.cal-check td:first-child { font-weight: var(--weight-semibold); white-space: nowrap; }
+.cal-check .cal-where { color: var(--muted); }
+</style>
+</head>
+<body data-kind="settings" data-active="calendar" data-title="Calendar" data-note="Try: New calendar; click a colour dot; hover a calendar to Edit, set Default reminders, star as default or Delete on the row; drag ⠿ to reorder; toggle Limit visible hours, Working days, Tasks, and Show advanced settings.">
+<template id="page">
+<div class="rd-col">
+  <div class="rd-head">
+    <h1>Calendar</h1>
+    <p>Your calendars, how views and working hours behave, invitations, birthdays and tasks.</p>
+  </div>
+
+  <!-- Section 1: Your calendars (part "calendars") -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Your calendars <span class="badge quiet" id="calCount">3</span></h2>
+        <p>Create, rename, recolour, show or hide, and delete calendars on robin@example.com. Drag <span style="letter-spacing:-2px">⠿</span> to reorder <span class="cal-new">New (Bulwark has it)</span>.</p>
+      </div>
+      <div class="act"><button class="btn std sm" id="newCalBtn"><i class="ic ic-plus"></i>New calendar</button></div>
+    </header>
+
+    <div class="rd-panel accent" id="newCalForm" hidden>
+      <div class="rd-fl">
+        <label for="newCalName">Calendar name</label>
+        <input class="field" id="newCalName" placeholder="e.g. Side projects, Travel">
+      </div>
+      <div class="rd-fl">
+        <label>Colour</label>
+        <div class="cal-swatches" id="newCalSwatches"></div>
+      </div>
+      <div class="foot">
+        <button class="btn accent sm" id="createCalBtn" disabled>Create</button>
+        <button class="btn subtle sm" id="cancelNewCalBtn">Cancel</button>
+      </div>
+    </div>
+
+    <div class="rd-list cal-list" id="calList"></div>
+
+    <div class="rd-rows" style="margin-top:2px">
+      <div class="rd-row" data-adv>
+        <div class="l">
+          <b>Use calendars in other apps (CalDAV) <span class="tag-adv">Advanced</span></b>
+          <span>Server address and app passwords for phone or desktop calendar apps.</span>
+        </div>
+        <div class="c"><a class="link" href="rd-settings-security.html">Server settings <i class="ic ic-right" style="width:12px;height:12px"></i></a></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: Views & hours (part "calendar", group "Views") -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Views &amp; hours</h2>
+        <p>How the calendar opens, event duration, visible hours and how events look on the grid.</p>
+      </div>
+    </header>
+    <div class="rd-rows">
+      <div class="rd-row">
+        <div class="l">
+          <b>Calendar opens in</b>
+          <span>The view the calendar shows when you open it. Picking Month, Week, Day or Agenda in the calendar changes it too.</span>
+        </div>
+        <div class="c">
+          <select class="dropdown" style="min-width:150px">
+            <option selected>Month</option>
+            <option>Week</option>
+            <option>Day</option>
+            <option>Agenda</option>
+          </select>
+        </div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Default event length</b>
+          <span>How long a new event is when you click a time in the calendar or create one.</span>
+        </div>
+        <div class="c">
+          <select class="dropdown" style="min-width:150px">
+            <option>15 minutes</option>
+            <option>30 minutes</option>
+            <option>45 minutes</option>
+            <option selected>1 hour</option>
+            <option>1.5 hours</option>
+            <option>2 hours</option>
+          </select>
+        </div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Day starts at</b>
+          <span>Where the day and week views start. With limited hours, earlier events are hidden.</span>
+        </div>
+        <div class="c">
+          <select class="dropdown" id="dayStart" style="min-width:110px"></select>
+        </div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Limit visible hours</b>
+          <span>Show only these hours in the day and week views. Events outside them stay reachable from the arrows at the top and bottom of each day.</span>
+        </div>
+        <div class="c"><span class="toggle" id="limitHours" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row sub cal-dis" id="dayEndRow">
+        <div class="l">
+          <b>Day ends at</b>
+          <span id="dayEndHelp">Available when Limit visible hours is on.</span>
+        </div>
+        <div class="c">
+          <select class="dropdown" id="dayEnd" style="min-width:110px"></select>
+        </div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Show week numbers</b>
+          <span>Display week numbers in the mini-calendar.</span>
+        </div>
+        <div class="c"><span class="toggle" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Show time in month view</b>
+          <span>Display event times in the month calendar view.</span>
+        </div>
+        <div class="c"><span class="toggle" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Tint events with calendar colours</b>
+          <span>Show events in a light tint of their calendar colour with a coloured bar at the start, instead of solid blocks.</span>
+        </div>
+        <div class="c"><span class="toggle on" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row" data-adv>
+        <div class="l">
+          <b>Timed events in month view <span class="tag-adv">Advanced</span></b>
+          <span>How events with a start time look in the month view. All-day and multi-day events stay bars.</span>
+        </div>
+        <div class="c">
+          <select class="dropdown" style="min-width:150px">
+            <option selected>Bar</option>
+            <option>Coloured text</option>
+            <option>Dot and text</option>
+          </select>
+        </div>
+      </div>
+      <div class="rd-row" data-adv>
+        <div class="l">
+          <b>Free scrolling <span class="tag-adv">Advanced</span></b>
+          <span>The wheel moves the month a week at a time, Shift+wheel the day and week a day; the agenda reads on at its end.</span>
+        </div>
+        <div class="c"><span class="toggle on" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row" data-adv>
+        <div class="l">
+          <b>Event hover preview <span class="tag-adv">Advanced</span></b>
+          <span>Show a detail popover when hovering over calendar events.</span>
+        </div>
+        <div class="c">
+          <select class="dropdown" style="min-width:150px">
+            <option>Instant</option>
+            <option selected>0.5-second delay</option>
+            <option>1-second delay</option>
+            <option>2-second delay</option>
+            <option>Disabled</option>
+          </select>
+        </div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>First day of week</b>
+          <span>Set under General &rsaquo; Dates &amp; times. Used by the calendar grid and working days below.</span>
+        </div>
+        <div class="c"><span class="muted">Monday</span><span class="chip outline">In General</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: Working days (part "calendar", group "Working days") -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Working days</h2>
+        <p>The days the week view keeps when non-working days are hidden; the others are shaded.</p>
+      </div>
+    </header>
+    <div class="rd-rows">
+      <div class="rd-row">
+        <div class="l">
+          <b>Hide non-working days</b>
+          <span>Leave the days you don't work out of the week view. Their events still show in the month, day and agenda views.</span>
+        </div>
+        <div class="c"><span class="toggle" id="hideNonWork" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Your working days</b>
+          <span id="workSummary">Monday to Friday · Saturday and Sunday are shaded.</span>
+        </div>
+        <div class="c">
+          <div class="cal-days" id="dayPills" role="group" aria-label="Working days"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: Invitations, birthdays & tasks (part "calendar", group "Invitations, birthdays & tasks") -->
+  <section class="rd-sec">
+    <header>
+      <div class="t">
+        <h2>Invitations, birthdays &amp; tasks</h2>
+        <p>Mail invitations, contact birthdays, tasks and reminder alerts.</p>
+      </div>
+    </header>
+    <div class="rd-rows">
+      <div class="rd-row">
+        <div class="l">
+          <b>Show invitations from mail</b>
+          <span>Detect calendar invitations in email attachments and show calendar actions.</span>
+        </div>
+        <div class="c"><span class="toggle on" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Contact birthday calendar</b>
+          <span>Show a virtual calendar with birthdays from your contacts.</span>
+        </div>
+        <div class="c"><span class="toggle" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Tasks</b>
+          <span>Show a tasks view in the calendar for managing to-dos.</span>
+        </div>
+        <div class="c"><span class="toggle on" id="enableTasks" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row sub" id="showTasksRow">
+        <div class="l">
+          <b>Show tasks on calendar</b>
+          <span id="showTasksHelp">Display tasks on the month, week and day calendar views.</span>
+        </div>
+        <div class="c"><span class="toggle on" id="showTasks" style="cursor:pointer"></span></div>
+      </div>
+      <div class="rd-row">
+        <div class="l">
+          <b>Event alerts &amp; reminder sound</b>
+          <span>Desktop alerts and audio tone for upcoming events.</span>
+        </div>
+        <div class="c"><span class="muted">On · Involved</span><span class="chip outline">In Notifications</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Visible audit checklist -->
+  <section class="cal-check" aria-label="Inventory checklist">
+    <h3>Everything from today's page</h3>
+    <p>Every control built today by <code>src/settings.rs</code> (<code>calendar</code>) and <code>src/server_settings.rs</code> (<code>calendars</code>), and where it lives here. Team/shared-calendar sharing stays archived (<code>ARCHIVE.md</code> Group B).</p>
+    <table>
+      <thead><tr><th>Today's item</th><th>Key</th><th>Where it lives now</th></tr></thead>
+      <tbody>
+        <tr><td>New calendar + Create</td><td class="mono">server.cal.newname / create</td><td class="cal-where">Your calendars &rsaquo; New calendar button (inline form)</td></tr>
+        <tr><td>Rename calendar</td><td class="mono">server.cal.rename:{id}</td><td class="cal-where">Your calendars &rsaquo; hover Edit icon (inline form)</td></tr>
+        <tr><td>Calendar colour (14 presets + Custom)</td><td class="mono">server.cal.color:{id}</td><td class="cal-where">Your calendars &rsaquo; colour dot popover &amp; Edit form</td></tr>
+        <tr><td>Show in calendar</td><td class="mono">server.cal.visible:{id}</td><td class="cal-where">Your calendars &rsaquo; row toggle &amp; Edit form</td></tr>
+        <tr><td>Default calendar / Set as default</td><td class="mono">server.cal.default:{id}</td><td class="cal-where">Your calendars &rsaquo; Default chip &amp; hover Star / Edit</td></tr>
+        <tr><td>Delete calendar (non-default)</td><td class="mono">server.cal.delete:{id}</td><td class="cal-where">Your calendars &rsaquo; hover Delete icon (asks on the row)</td></tr>
+        <tr><td>Calendar opens in</td><td class="mono">calendarViewMode</td><td class="cal-where">Views &amp; hours &rsaquo; Calendar opens in</td></tr>
+        <tr><td>Default event length</td><td class="mono">defaultEventLength</td><td class="cal-where">Views &amp; hours &rsaquo; Default event length</td></tr>
+        <tr><td>Day starts at</td><td class="mono">calendarDayStartHour</td><td class="cal-where">Views &amp; hours &rsaquo; Day starts at (always active)</td></tr>
+        <tr><td>Limit visible hours</td><td class="mono">calendarLimitHours</td><td class="cal-where">Views &amp; hours &rsaquo; Limit visible hours</td></tr>
+        <tr><td>Day ends at</td><td class="mono">calendarDayEndHour</td><td class="cal-where">Views &amp; hours &rsaquo; indented child under Limit visible hours</td></tr>
+        <tr><td>Show week numbers</td><td class="mono">showWeekNumbers</td><td class="cal-where">Views &amp; hours &rsaquo; Show week numbers</td></tr>
+        <tr><td>Show time in month view</td><td class="mono">showTimeInMonthView</td><td class="cal-where">Views &amp; hours &rsaquo; Show time in month view</td></tr>
+        <tr><td>Tint events with calendar colours</td><td class="mono">calendarTintedEvents</td><td class="cal-where">Views &amp; hours &rsaquo; Tint events with calendar colours</td></tr>
+        <tr><td>Timed events in month view</td><td class="mono">calendarMonthTimedEvents</td><td class="cal-where">Views &amp; hours &rsaquo; Advanced row</td></tr>
+        <tr><td>Free scrolling</td><td class="mono">calendarFreeScroll</td><td class="cal-where">Views &amp; hours &rsaquo; Advanced row</td></tr>
+        <tr><td>Event hover preview</td><td class="mono">calendarHoverPreview</td><td class="cal-where">Views &amp; hours &rsaquo; Advanced row</td></tr>
+        <tr><td>Hide non-working days</td><td class="mono">calendarHideNonWorkingDays</td><td class="cal-where">Working days &rsaquo; Hide non-working days</td></tr>
+        <tr><td>Working days (7 day toggles)</td><td class="mono">workday:0..6 (calendarWorkingDays)</td><td class="cal-where">Working days &rsaquo; 7-day pill strip on one row</td></tr>
+        <tr><td>Show invitations from mail</td><td class="mono">calendarInvitationParsingEnabled</td><td class="cal-where">Invitations, birthdays &amp; tasks</td></tr>
+        <tr><td>Contact birthday calendar</td><td class="mono">showBirthdayCalendar</td><td class="cal-where">Invitations, birthdays &amp; tasks</td></tr>
+        <tr><td>Tasks</td><td class="mono">enableCalendarTasks</td><td class="cal-where">Invitations, birthdays &amp; tasks</td></tr>
+        <tr><td>Show tasks on calendar</td><td class="mono">showTasksOnCalendar</td><td class="cal-where">Invitations, birthdays &amp; tasks &rsaquo; indented child under Tasks</td></tr>
+        <tr><td>First day of week / Reminder sounds / CalDAV</td><td class="mono">firstDayOfWeek, calendarNotifications*</td><td class="cal-where">Still on General, Notifications &amp; Password &amp; sign-in; cross-linked here</td></tr>
+        <tr><td>Default reminders per calendar <span class="cal-new">New (Bulwark has it)</span></td><td class="mono">defaultAlertsWithTime / WithoutTime</td><td class="cal-where">Your calendars &rsaquo; hover Bell icon (inline editor; reminders.rs reads it)</td></tr>
+        <tr><td>Reorder calendars <span class="cal-new">New (Bulwark has it)</span></td><td class="mono">sortOrder</td><td class="cal-where">Your calendars &rsaquo; drag handle ⠿ (server_settings.rs sorts by it)</td></tr>
+      </tbody>
+    </table>
+  </section>
+</div>
+</template>
+<script>
+var CAL_COLORS = [
+  ['#3b82f6', 'Blue'], ['#ef4444', 'Red'], ['#22c55e', 'Green'], ['#f59e0b', 'Amber'],
+  ['#8b5cf6', 'Violet'], ['#ec4899', 'Pink'], ['#14b8a6', 'Teal'], ['#f97316', 'Orange'],
+  ['#06b6d4', 'Cyan'], ['#84cc16', 'Lime'], ['#6366f1', 'Indigo'], ['#a855f7', 'Purple'],
+  ['#e11d48', 'Rose'], ['#0ea5e9', 'Sky']
+];
+var TIMED_ALERTS = ['At time of event', '5 minutes before', '10 minutes before', '15 minutes before', '30 minutes before', '1 hour before', '1 day before'];
+var ALLDAY_ALERTS = ['At 9:00 on the day', 'At 9:00 the day before', '2 days before', '1 week before'];
+var DAYS = [
+  { d: 1, s: 'Mon', f: 'Monday' }, { d: 2, s: 'Tue', f: 'Tuesday' }, { d: 3, s: 'Wed', f: 'Wednesday' },
+  { d: 4, s: 'Thu', f: 'Thursday' }, { d: 5, s: 'Fri', f: 'Friday' }, { d: 6, s: 'Sat', f: 'Saturday' }, { d: 0, s: 'Sun', f: 'Sunday' }
+];
+var CALS = [
+  { id: 'c1', name: 'Personal', color: '#3b82f6', visible: true, def: true, timed: ['15 minutes before'], allday: ['At 9:00 on the day'] },
+  { id: 'c2', name: 'Work', color: '#22c55e', visible: true, def: false, timed: ['10 minutes before'], allday: [] },
+  { id: 'c3', name: 'Family', color: '#f59e0b', visible: false, def: false, timed: ['30 minutes before'], allday: ['At 9:00 the day before'] }
+];
+var workDays = { 1: true, 2: true, 3: true, 4: true, 5: true, 6: false, 0: false };
+var editId = null, alertId = null, confirmId = null, popId = null, newColor = '#8b5cf6', nextCalId = 4, dragIdx = -1;
+
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'); }
+function isPreset(hex) { return CAL_COLORS.some(function (c) { return c[0].toLowerCase() === (hex || '').toLowerCase(); }); }
+function swatchHtml(selected, cls) {
+  var custom = !isPreset(selected);
+  return CAL_COLORS.map(function (c) {
+    var on = c[0].toLowerCase() === (selected || '').toLowerCase() ? ' on' : '';
+    return '<button type="button" class="cal-sw' + on + '" data-col="' + c[0] + '" title="' + c[1] + '" aria-label="' + c[1] + '" style="background:' + c[0] + '"></button>';
+  }).join('') +
+    '<label class="cal-sw cal-sw-custom' + (custom ? ' on' : '') + '" title="Custom colour" style="' + (custom ? 'background:' + esc(selected) + ';border-style:solid' : '') + '">' +
+    '<input type="color" class="' + (cls || 'custom-col') + '" value="' + esc(selected || '#3b82f6') + '">' + (custom ? '' : '+') + '</label>';
+}
+function alertSummary(cal) {
+  var parts = [];
+  if (cal.timed.length) parts.push(cal.timed[0] + (cal.timed.length > 1 ? ' (+' + (cal.timed.length - 1) + ')' : ''));
+  if (cal.allday.length) parts.push('all-day: ' + cal.allday[0]);
+  return parts.length ? 'Reminders: ' + parts.join(' · ') : 'No default reminders';
+}
+function renderCals(freshId) {
+  var list = $('#calList');
+  list.innerHTML = '';
+  CALS.forEach(function (cal, idx) {
+    if (editId === cal.id) {
+      var ed = document.createElement('div');
+      ed.className = 'rd-panel accent cal-inline';
+      ed.innerHTML =
+        '<div class="rd-fl"><label>Calendar name</label><input class="field" id="edName" value="' + esc(cal.name) + '"></div>' +
+        '<div class="rd-fl"><label>Colour</label><div class="cal-swatches" id="edSwatches">' + swatchHtml(cal.color, 'ed-custom') + '</div></div>' +
+        '<div class="rd-rows"><div class="rd-row" style="min-height:36px;padding:6px 0"><div class="l"><b>Show in calendar</b></div><div class="c"><span class="toggle' + (cal.visible ? ' on' : '') + '" id="edVis" style="cursor:pointer"></span></div></div></div>' +
+        '<div class="foot"><button class="btn accent sm" id="edSave">Save</button><button class="btn subtle sm" id="edCancel">Cancel</button><span class="grow"></span>' +
+        (cal.def ? '<span class="small muted">Default calendar</span>' : '<button class="btn std sm" id="edDef"><i class="ic ic-star"></i>Set as default</button>') + '</div>';
+      list.appendChild(ed);
+      var picked = cal.color, vis = cal.visible;
+      var inp = $('#edName', ed);
+      inp.focus(); inp.select();
+      function wireEdSw() {
+        $$('.cal-sw[data-col]', ed).forEach(function (b) {
+          b.onclick = function () { picked = b.dataset.col; $('#edSwatches', ed).innerHTML = swatchHtml(picked, 'ed-custom'); wireEdSw(); };
+        });
+        var ci = $('.ed-custom', ed);
+        if (ci) ci.onchange = function () { picked = ci.value; $('#edSwatches', ed).innerHTML = swatchHtml(picked, 'ed-custom'); wireEdSw(); };
+      }
+      wireEdSw();
+      $('#edVis', ed).onclick = function () { vis = !vis; this.classList.toggle('on', vis); };
+      $('#edSave', ed).onclick = function () {
+        var v = inp.value.trim(); if (!v) return;
+        cal.name = v; cal.color = picked; cal.visible = vis; editId = null; renderCals(cal.id);
+      };
+      inp.onkeydown = function (e) { if (e.key === 'Enter') $('#edSave', ed).click(); if (e.key === 'Escape') { editId = null; renderCals(); } };
+      $('#edCancel', ed).onclick = function () { editId = null; renderCals(); };
+      var defBtn = $('#edDef', ed);
+      if (defBtn) defBtn.onclick = function () { CALS.forEach(function (c) { c.def = c.id === cal.id; }); editId = null; renderCals(cal.id); };
+      return;
+    }
+
+    if (alertId === cal.id) {
+      var ap = document.createElement('div');
+      ap.className = 'rd-panel accent cal-inline';
+      var tCopy = cal.timed.slice(), aCopy = cal.allday.slice();
+      function drawAlerts() {
+        ap.innerHTML =
+          '<div style="display:flex;align-items:center;gap:8px"><span class="cal-dot" style="background:' + esc(cal.color) + ';cursor:default"></span><b>Default reminders for “' + esc(cal.name) + '”</b><span class="cal-new">New (Bulwark has it)</span></div>' +
+          '<span class="small muted">Applied automatically to new events in this calendar.</span>' +
+          '<div class="rd-fl"><label>Timed events</label><div class="cal-alerts" id="tList"></div><a class="link small" id="addT" style="width:max-content"><i class="ic ic-plus s12"></i> Add timed reminder</a></div>' +
+          '<div class="rd-fl"><label>All-day events</label><div class="cal-alerts" id="aList"></div><a class="link small" id="addA" style="width:max-content"><i class="ic ic-plus s12"></i> Add all-day reminder</a></div>' +
+          '<div class="foot"><button class="btn accent sm" id="alSave">Save</button><button class="btn subtle sm" id="alCancel">Cancel</button></div>';
+        function fill(selId, arr, opts) {
+          var box = $(selId, ap);
+          if (!arr.length) { box.innerHTML = '<span class="rd-empty">None</span>'; return; }
+          box.innerHTML = arr.map(function (v, i) {
+            return '<div class="cal-alert"><select class="dropdown" data-i="' + i + '">' +
+              opts.map(function (o) { return '<option' + (o === v ? ' selected' : '') + '>' + o + '</option>'; }).join('') +
+              '</select><button type="button" class="btn icon sm subtle" data-rm="' + i + '" title="Remove"><i class="ic ic-close"></i></button></div>';
+          }).join('');
+          $$('select', box).forEach(function (s) { s.onchange = function () { arr[+s.dataset.i] = s.value; }; });
+          $$('[data-rm]', box).forEach(function (b) { b.onclick = function () { arr.splice(+b.dataset.rm, 1); drawAlerts(); }; });
+        }
+        fill('#tList', tCopy, TIMED_ALERTS);
+        fill('#aList', aCopy, ALLDAY_ALERTS);
+        $('#addT', ap).onclick = function () { tCopy.push('15 minutes before'); drawAlerts(); };
+        $('#addA', ap).onclick = function () { aCopy.push('At 9:00 on the day'); drawAlerts(); };
+        $('#alSave', ap).onclick = function () { cal.timed = tCopy; cal.allday = aCopy; alertId = null; renderCals(cal.id); };
+        $('#alCancel', ap).onclick = function () { alertId = null; renderCals(); };
+      }
+      drawAlerts();
+      list.appendChild(ap);
+      return;
+    }
+
+    if (confirmId === cal.id) {
+      var cf = document.createElement('div');
+      cf.className = 'rd-item confirm focus';
+      cf.innerHTML =
+        '<i class="ic ic-warn" style="color:var(--error-ink)"></i>' +
+        '<div class="l"><b>Delete “' + esc(cal.name) + '”?</b><span>Deletes this calendar and all its events.</span></div>' +
+        '<div style="display:flex;gap:6px"><button class="btn danger sm yes">Delete</button><button class="btn std sm no">Keep</button></div>';
+      cf.querySelector('.yes').onclick = function () { CALS = CALS.filter(function (c) { return c.id !== cal.id; }); confirmId = null; renderCals(); };
+      cf.querySelector('.no').onclick = function () { confirmId = null; renderCals(); };
+      list.appendChild(cf);
+      return;
+    }
+
+    var row = document.createElement('div');
+    row.className = 'rd-item cal-item' + (cal.visible ? '' : ' cal-hidden') + (freshId === cal.id ? ' fresh' : '') + (popId === cal.id ? ' focus' : '');
+    row.draggable = true;
+    row.dataset.idx = idx;
+    var sub = (cal.visible ? 'Shown in calendar' : 'Hidden from calendar') + ' · ' + alertSummary(cal);
+    row.innerHTML =
+      '<span class="cal-grip" title="Drag to reorder (New: Bulwark has it)">⠿</span>' +
+      '<div class="cal-dot-wrap">' +
+        '<button type="button" class="cal-dot" style="background:' + esc(cal.color) + '" title="Change colour" aria-label="Change colour"></button>' +
+        (popId === cal.id ? '<div class="cal-pop"><div class="cal-swatches">' + swatchHtml(cal.color, 'pop-custom') + '</div></div>' : '') +
+      '</div>' +
+      '<div class="l"><b>' + esc(cal.name) +
+        (cal.def ? ' <span class="chip outline" style="height:18px"><i class="ic ic-star"></i>Default</span>' : '') +
+      '</b><span>' + esc(sub) + '</span></div>' +
+      '<div class="acts">' +
+        '<button type="button" class="btn icon xs subtle ed" title="Edit name and colour"><i class="ic ic-edit"></i></button>' +
+        '<button type="button" class="btn icon xs subtle al" title="Default reminders (New: Bulwark has it)"><i class="ic ic-bell"></i></button>' +
+        (cal.def ? '' : '<button type="button" class="btn icon xs subtle mkdef" title="Set as default calendar"><i class="ic ic-star"></i></button>') +
+        (cal.def ? '' : '<button type="button" class="btn icon xs subtle danger-hover del" title="Delete calendar"><i class="ic ic-delete"></i></button>') +
+      '</div>' +
+      '<span class="toggle cal-vis' + (cal.visible ? ' on' : '') + '" title="Show in calendar"></span>';
+
+    row.querySelector('.cal-dot').onclick = function (e) { e.stopPropagation(); popId = popId === cal.id ? null : cal.id; renderCals(); };
+    if (popId === cal.id) {
+      var pop = row.querySelector('.cal-pop');
+      pop.onclick = function (e) { e.stopPropagation(); };
+      $$('.cal-sw[data-col]', pop).forEach(function (b) {
+        b.onclick = function () { cal.color = b.dataset.col; popId = null; renderCals(cal.id); };
+      });
+      var pc = $('.pop-custom', pop);
+      if (pc) pc.onchange = function () { cal.color = pc.value; popId = null; renderCals(cal.id); };
+    }
+    row.querySelector('.cal-vis').onclick = function () { cal.visible = !cal.visible; renderCals(); };
+    row.querySelector('.ed').onclick = function () { popId = null; alertId = null; confirmId = null; editId = cal.id; renderCals(); };
+    row.querySelector('.al').onclick = function () { popId = null; editId = null; confirmId = null; alertId = cal.id; renderCals(); };
+    var mkdef = row.querySelector('.mkdef');
+    if (mkdef) mkdef.onclick = function () { CALS.forEach(function (c) { c.def = c.id === cal.id; }); renderCals(cal.id); };
+    var del = row.querySelector('.del');
+    if (del) del.onclick = function () { popId = null; editId = null; alertId = null; confirmId = cal.id; renderCals(); };
+
+    row.ondragstart = function (e) { dragIdx = idx; row.classList.add('cal-dragging'); e.dataTransfer.effectAllowed = 'move'; };
+    row.ondragend = function () { row.classList.remove('cal-dragging'); clearDrops(); };
+    row.ondragover = function (e) { e.preventDefault(); clearDrops(); var r = row.getBoundingClientRect(); row.classList.add(e.clientY < r.top + r.height / 2 ? 'cal-drop-before' : 'cal-drop-after'); };
+    row.ondrop = function (e) {
+      e.preventDefault();
+      var before = row.classList.contains('cal-drop-before'); clearDrops();
+      var to = idx + (before ? 0 : 1); if (dragIdx < to) to--;
+      if (dragIdx >= 0 && to !== dragIdx) { var m = CALS.splice(dragIdx, 1)[0]; CALS.splice(to, 0, m); renderCals(m.id); }
+    };
+    list.appendChild(row);
+  });
+  $('#calCount').textContent = CALS.length;
+}
+function clearDrops() { $$('.cal-drop-before,.cal-drop-after').forEach(function (x) { x.classList.remove('cal-drop-before', 'cal-drop-after'); }); }
+
+function renderNewSwatches() {
+  var box = $('#newCalSwatches');
+  box.innerHTML = swatchHtml(newColor, 'new-custom');
+  $$('.cal-sw[data-col]', box).forEach(function (b) { b.onclick = function () { newColor = b.dataset.col; renderNewSwatches(); }; });
+  var ci = $('.new-custom', box);
+  if (ci) ci.onchange = function () { newColor = ci.value; renderNewSwatches(); };
+}
+
+function renderHours() {
+  var st = $('#dayStart'), en = $('#dayEnd');
+  st.innerHTML = ''; en.innerHTML = '';
+  for (var h = 0; h <= 12; h++) {
+    var o = document.createElement('option'); o.value = h; o.textContent = h + ':00'; if (h === 8) o.selected = true; st.appendChild(o);
+  }
+  for (var h2 = 13; h2 <= 24; h2++) {
+    var o2 = document.createElement('option'); o2.value = h2; o2.textContent = h2 + ':00'; if (h2 === 20) o2.selected = true; en.appendChild(o2);
+  }
+}
+
+function renderWorkDays() {
+  var box = $('#dayPills');
+  box.innerHTML = DAYS.map(function (x) {
+    return '<button type="button" class="day-pill' + (workDays[x.d] ? ' on' : '') + '" data-d="' + x.d + '" aria-pressed="' + (!!workDays[x.d]) + '" title="' + x.f + '">' + x.s + '</button>';
+  }).join('');
+  $$('.cal-day', box).forEach(function (b) {
+    b.onclick = function () {
+      var d = +b.dataset.d;
+      var count = DAYS.filter(function (x) { return workDays[x.d]; }).length;
+      if (workDays[d] && count <= 1) return;
+      workDays[d] = !workDays[d];
+      renderWorkDays();
+    };
+  });
+  var on = DAYS.filter(function (x) { return workDays[x.d]; }).map(function (x) { return x.s; });
+  var off = DAYS.filter(function (x) { return !workDays[x.d]; }).map(function (x) { return x.s; });
+  var hide = $('#hideNonWork').classList.contains('on');
+  var sum = on.join(', ');
+  if (off.length) sum += ' · ' + off.join(', ') + (hide ? ' hidden in week view.' : ' shaded in week view.');
+  else sum += ' · all 7 days shown as working days.';
+  $('#workSummary').textContent = sum;
+}
+
+window.onShell = function () {
+  renderCals();
+  renderNewSwatches();
+  renderHours();
+  renderWorkDays();
+
+  var form = $('#newCalForm'), nameIn = $('#newCalName'), createBtn = $('#createCalBtn'), newBtn = $('#newCalBtn');
+  newBtn.onclick = function () {
+    editId = null; alertId = null; confirmId = null; popId = null; renderCals();
+    form.hidden = false; newBtn.disabled = true; nameIn.value = ''; createBtn.disabled = true;
+    newColor = CAL_COLORS[CALS.length % CAL_COLORS.length][0]; renderNewSwatches();
+    nameIn.focus();
+  };
+  nameIn.oninput = function () { createBtn.disabled = !nameIn.value.trim(); };
+  nameIn.onkeydown = function (e) { if (e.key === 'Enter' && !createBtn.disabled) createBtn.click(); if (e.key === 'Escape') $('#cancelNewCalBtn').click(); };
+  $('#cancelNewCalBtn').onclick = function () { form.hidden = true; newBtn.disabled = false; };
+  createBtn.onclick = function () {
+    var nm = nameIn.value.trim(); if (!nm) return;
+    var id = 'c' + (nextCalId++);
+    CALS.push({ id: id, name: nm, color: newColor, visible: true, def: false, timed: [], allday: [] });
+    form.hidden = true; newBtn.disabled = false;
+    renderCals(id);
+  };
+
+  document.addEventListener('click', function () { if (popId) { popId = null; renderCals(); } });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && popId) { popId = null; renderCals(); } });
+
+  $$('.toggle').forEach(function (t) {
+    if (t.id === 'adv' || t.classList.contains('cal-vis')) return;
+    t.onclick = function () {
+      t.classList.toggle('on');
+      if (t.id === 'limitHours') {
+        var on = t.classList.contains('on');
+        $('#dayEndRow').classList.toggle('cal-dis', !on);
+        $('#dayEndHelp').textContent = on ? 'The last hour shown in the day and week views.' : 'Available when Limit visible hours is on.';
+      }
+      if (t.id === 'enableTasks') {
+        var ton = t.classList.contains('on');
+        $('#showTasksRow').classList.toggle('cal-dis', !ton);
+        $('#showTasksHelp').textContent = ton ? 'Display tasks on the month, week and day calendar views.' : 'Available when Tasks is on.';
+      }
+      if (t.id === 'hideNonWork') renderWorkDays();
+    };
+  });
+};
+</script>
+<script src="rd.js"></script>
+</body>
+</html>
