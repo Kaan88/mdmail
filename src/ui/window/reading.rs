@@ -98,13 +98,41 @@ fn reader_security_uses_the_shared_account_folder_roles() {
 }
 
 #[test]
+fn tag_actions_use_the_message_roles_for_archive_trash_and_mixed_rows() {
+    let mut shell = Shell::new(true);
+    shell.open_tag = Some("blue".into());
+    mail::install_mailboxes("tags", "test-tags", vec![
+        json!({"id": "in", "role": "inbox"}), json!({"id": "arc", "role": "archive"}),
+        json!({"id": "tr", "role": "trash"}),
+    ]);
+    mail::set_conv_messages(vec![
+        json!({"id": "archived", "mailboxIds": {"arc": true}}),
+        json!({"id": "trashed", "mailboxIds": {"tr": true}}),
+    ]);
+    let archive = vec!["archived".to_string()];
+    let trash = vec!["trashed".to_string()];
+    let mixed = [archive[0].clone(), trash[0].clone()];
+    let folder = shell.mail_action_folder();
+    let archive_label = shell.archive_slot(&archive, folder, false).map(|(_, label)| label);
+    let trash_label = shell.archive_slot(&trash, folder, false).map(|(_, label)| label);
+    let mixed_label = shell.archive_slot(&mixed, folder, false).map(|(_, label)| label);
+    let groups = mail::role_groups(folder, &mixed);
+    mail::set_conv_messages(vec![]);
+    mail::install_mailboxes("tags", "test-tags", vec![]);
+    assert_eq!(archive_label, Some("Move to Inbox"));
+    assert_eq!(trash_label, Some("Restore"));
+    assert_eq!(mixed_label, None);
+    assert_eq!(groups, vec![("archive".into(), archive), ("trash".into(), trash)]);
+}
+
+#[test]
 fn the_spam_banner_uses_the_qualified_row_for_its_junk_action() {
     let login = "banner-test@example.test";
     let account = "shared-banner-test";
     let row = crate::unified::row_id(login, Some(account), "email");
     let key = crate::unified::source_key(login, Some(account));
     let mut shell = Shell::new(true);
-    shell.searching = Some("mail".into());
+    shell.searching = Some(ActiveSearch { text: "mail".into(), scope: SearchScope::Account, date_preset: None });
     mail::install_mailboxes("active", "test", vec![json!({"id": "collision", "role": "inbox"})]);
     crate::unified::remember_boxes(&key, vec![json!({"id": "collision", "role": "junk"})]);
     let msg = json!({"id": "email", "mailboxIds": {"collision": true}});
@@ -270,6 +298,8 @@ fn owner_stalwart_forward_keeps_only_the_receiving_servers_results() {
 /// What the window's menu is for: the account switcher, or a mail command.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
+    SearchChip(crate::gsearch::ChipTerm),
+    ClearSearchFilters,
     Acct(Acct),
     Do(Cmd),
     From(usize),
@@ -295,6 +325,7 @@ pub enum Pick {
     Edit(mdshared_ui::textarea::MenuAction),
     SettingsAccount(String),
     SettingsTag { login: String, tag: String, choice: usize },
+    SearchDate(Option<u8>),
     /// A range of the admin dashboard's range menu (`dashboard::RANGES`).
     Admin(u8),
 }
@@ -1561,7 +1592,7 @@ impl Shell {
     }
 
     pub(super) fn mail_action_folder(&self) -> &str {
-        mail::action_folder(self.open.as_deref().unwrap_or_default(), self.searching.is_some())
+        mail::action_folder(self.open.as_deref().unwrap_or_default(), self.searching.is_some() || self.open_tag.is_some())
     }
 
     pub(super) fn acting_role(&self, ids: &[String]) -> String {
@@ -1765,6 +1796,7 @@ impl Shell {
         let Session::Live { client } = &self.session else {
             // nothing goes to a server: the change is final
             mail::settle(&p.revert, true);
+            if p.plan.removed && self.open_tag.is_some() && self.mlist.rows.is_empty() { self.more_if_near_end(cx); }
             cx.request_redraw_all();
             return true;
         };
@@ -1853,7 +1885,22 @@ impl Shell {
     }
 
     pub(super) fn after_local(&mut self, cx: &mut Cx<'_, Msg>, plan: &mail::ApplyPlan) {
-        if self.demo && matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
+        if self.demo {
+            if matches!(plan.action.as_str(), "pin" | "unpin") { mail::sort_demo_pins(); }
+            let tags: Vec<_> = mail::action_keywords(&plan.action).into_iter().filter(|(key, _)| crate::tags::id_of_keyword(key).is_some()).collect();
+            let tag_move = self.open_tag.is_some() && !plan.permanent && mail::uses_move_scope(&plan.action);
+            for (keyword, on) in &tags { demo::edit_tags(&plan.ids, keyword, *on); }
+            if tag_move { demo::move_tagged(&plan.ids, &plan.action, &plan.move_scope, &plan.archive_mode, self.demo_now); }
+            if !tags.is_empty() || tag_move {
+                if let Some(id) = self.open_tag.as_deref() {
+                    self.demo_list = match &self.searching {
+                        Some(search) => self.demo_search(search),
+                        None => self.demo_tag_list(id),
+                    };
+                    crate::listcache::with(|cache| cache.clear());
+                }
+            }
+        }
         self.mlist.rebuild(mail::list_rows());
         self.folders_changed(cx);
         if plan.close_reader {
@@ -1969,7 +2016,7 @@ impl Shell {
             Some(Do::Compose(k)) => self.compose(cx, k, from_list),
             Some(Do::Mail(a)) => {
                 let ids = self.targets(from_list);
-                let action = if a == "archive" && self.searching.is_some() { SLOT } else { &a };
+                let action = if a == "archive" && self.mail_action_folder() == mail::SEARCH { SLOT } else { &a };
                 self.act(cx, ids, action, from_list);
             }
             None => return false,
@@ -3221,7 +3268,7 @@ impl Shell {
             "tag" => {
                 let id = rest.trim();
                 let ids = self.targets(false);
-                let on = ids.first().and_then(|i| mail::email(i)).is_some_and(|m| m["keywords"][format!("$label:{id}").as_str()].as_bool() == Some(true));
+                let on = ids.first().and_then(|i| mail::email(i)).is_some_and(|m| crate::tags::has(&m, id));
                 self.act(cx, ids, &format!("{}:{id}", if on { "untag" } else { "tag" }), false);
                 format!("ok {}", self.rx.last)
             }
@@ -3353,8 +3400,7 @@ fn tag_of(id: &Pick) -> Option<String> {
     (verb == "tag" || verb == "untag").then(|| tag.to_string())
 }
 
-/// Whether the message `m` has tag `tag` (its `$label:` keyword).
-fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| m["keywords"][format!("$label:{tag}").as_str()].as_bool() == Some(true)) }
+fn has_tag(m: Option<&Value>, tag: &str) -> bool { m.is_some_and(|m| crate::tags::has(m, tag)) }
 
 fn activates_draft(mode: OpenMode, message: &Value, parked: impl FnOnce() -> bool) -> bool {
     mode == OpenMode::Activate && message["keywords"]["$draft"] == true && (parked() || crate::compose::composer_draft(message))
@@ -3406,7 +3452,7 @@ fn delayed_read_refreshes_the_visible_command_without_inverting_a_captured_choic
 
 fn menu_has_tag(message: Option<&Value>, tag: &str, from_list: bool) -> bool {
     if from_list {
-        message.is_some_and(|m| crate::thread_rows::any_keyword(m, &format!("$label:{tag}")))
+        message.is_some_and(|m| crate::thread_rows::members(m).any(|member| crate::tags::has(member, tag)))
     } else {
         has_tag(message, tag)
     }
@@ -3671,7 +3717,7 @@ mod search_action_tests {
     fn search_from_trash() -> Shell {
         let mut shell = Shell::new(true);
         shell.open = Some("tr".into());
-        shell.searching = Some("meeting".into());
+        shell.searching = Some(ActiveSearch { text: "meeting".into(), scope: SearchScope::Account, date_preset: None });
         shell
     }
 

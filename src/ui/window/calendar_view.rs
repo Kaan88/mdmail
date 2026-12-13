@@ -3705,7 +3705,9 @@ mod tests {
     fn pr66_rail_search_keeps_each_views_query_with_its_results() {
         let mut shell = task_tick_shell();
         shell.view = RailItem::Mail;
-        shell.searching = Some("contract".into());
+        shell.searching = Some(crate::ui::window::ActiveSearch {
+            text: "contract".into(), scope: crate::ui::window::SearchScope::Account, date_preset: None,
+        });
         shell.search.field_mut().set_text("unsubmitted mail text");
         shell.timers.arm(Timer::Search, Instant::now());
 
@@ -3716,7 +3718,7 @@ mod tests {
             assert!(!shell.timers.is_armed(Timer::Search));
             shell.switch_view(RailItem::Mail);
             assert_eq!(shell.search.text(), "contract");
-            assert_eq!(shell.searching.as_deref(), Some("contract"));
+            assert_eq!(shell.search_text(), Some("contract"));
         }
 
         let mut contacts = crate::ui::contacts_page::Page::new();

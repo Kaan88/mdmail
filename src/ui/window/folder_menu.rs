@@ -72,6 +72,7 @@ pub enum FCmd {
 /// What the confirm dialog asks about.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
+    MarkRead { scope: String, count: usize },
     Empty { folder: String, ids: Arc<[(String, jmap::DeleteConfirmation)]> }, Delete(String), TagDelete(String),
     Contact(String),
     /// Merge duplicate contacts: each set to merge, by its cards' ids.
@@ -149,13 +150,35 @@ impl Ask {
             Ask::MaskedAddress(_) | Ask::SettingsImport | Ask::CopyConversation { .. } => Plain,
             Ask::MergeContacts { .. } | Ask::SendWithoutRecovery { .. } | Ask::RepeatUnconfirmedSend | Ask::LoseSettings { .. }
             | Ask::SettingsReset | Ask::A11yReset | Ask::DeviceSyncReupload | Ask::CancelSend { .. } | Ask::ClaudeExecutable(_) | Ask::OpenLink(_)
-            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } => Careful,
+            | Ask::FolderRole { .. } | Ask::BlockSender { .. } | Ask::Retention { .. } | Ask::RuleTrash { .. } | Ask::MarkRead { .. } => Careful,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AskHit { Yes, No, SaveEditor(crate::ui::confirm::SaveChoice) }
+
+#[test]
+fn bulk_dialog_keeps_full_scope_and_filters_in_wrapped_body() {
+    let shell = Shell::new(true);
+    let query = crate::gsearch::parse("account:robin@example.com is:untagged");
+    let login = crate::oauth::LoginId::from_entry(&json!({"loginId":"robin","user":"robin@example.com"}));
+    let (source, writes) = crate::unified::scope_tests::fixture("robin-mail", "robin", vec![json!({"id":"inbox","role":"inbox"})], vec![
+        json!({"id":"plain","mailboxIds":{"inbox":true},"keywords":{}}),
+        json!({"id":"tagged","mailboxIds":{"inbox":true},"keywords":{"$label:other":true}}),
+    ]);
+    let request = crate::mail_scope::Request::search(query, "All inboxes".into(), &[login]);
+    let resolved = crate::unified::resolved_sources(crate::mail_scope::ResolvedScope { request, ..Default::default() }, vec![source], crate::unified::View::Inboxes);
+    let plan = resolved.prepare(&Default::default()).unwrap();
+    let scope = crate::mail_scope::read_scope_text(&resolved.request.title, &resolved.request.query);
+    let a = Ask::MarkRead { scope, count: plan.count() };
+    let (title, body, _) = shell.ask_words(&a);
+    assert_eq!(title, "Mark 1 message as read?");
+    assert!(body.contains("All inboxes") && body.contains("robin@example.com") && body.contains("No tags"));
+    assert_eq!(*writes.lock().unwrap(), []);
+    assert_eq!(plan.write().0, 1);
+    assert_eq!(*writes.lock().unwrap(), [("robin-mail".into(), "plain".into())]);
+}
 
 /// What a rename field names.
 #[derive(Clone, Debug, PartialEq)]
@@ -171,6 +194,8 @@ struct DeferredListPress {
 #[derive(Default)]
 pub struct FolderUi {
     pub ask: Option<Ask>,
+    pub(super) pending_read: Option<(u64, String, super::list_head::PendingRead)>,
+    pub(super) mark_read_after_search: Option<u64>,
     pub(super) claude_reply: Option<std::sync::mpsc::Sender<bool>>,
     ask_login: String,
     empty_request: u64,
@@ -678,31 +703,9 @@ impl Shell {
         });
     }
 
-    /// Mark all as read: the list's rows at once when it shows that folder, the count, then the server.
+    /// The folder and subtree menu share the list command's confirmed-ID writer.
     fn folder_mark_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, tree: bool) {
-        if let Some((_, account, folder)) = crate::shared_mail::folder_ref(id) {
-            if crate::shared_mail::folder(id).is_none() { return; }
-            return self.mark_query_read(cx, Some(account), json!({"inMailbox": folder}));
-        }
-        let name = self.tree.label(&Key::Folder(id.to_string()));
-        let folders = if tree { crate::folders::subtree(&mail::mailboxes(), id) } else { vec![id.to_string()] };
-        if self.demo {
-            let ids: Vec<_> = mail::list_ids().into_iter().filter(|id| mail::email(id)
-                .is_some_and(|m| folders.iter().any(|f| m["mailboxIds"][f] == true))).collect();
-            mail::patch_local(&ids, |m| m["keywords"]["$seen"] = json!(true));
-            self.mlist.rebuild(mail::list_rows());
-            mail::patch_mailboxes(|boxes| for m in boxes {
-                if m["id"].as_str().is_some_and(|id| folders.iter().any(|f| f == id)) { m["unreadEmails"] = json!(0); }
-            });
-            self.folders_changed(cx);
-        }
-        let id = id.to_string();
-        let done = if tree { format!("{name} and its subfolders marked as read") } else { format!("{name} marked as read") };
-        self.folder_write(move |c| {
-            let folders = if tree { crate::folders::subtree(&c.mailboxes()?, &id) } else { folders };
-            let (_, bad) = c.mark_folders_read(&folders)?;
-            if bad.is_empty() { Ok(()) } else { Err(bad.join("; ")) }
-        }, done);
+        self.mark_sidebar_read(cx, id, tree);
     }
 
     // ---------------- Move to ----------------
@@ -961,6 +964,9 @@ impl Shell {
     pub(super) fn ask_words(&self, a: &Ask) -> (String, String, &'static str) {
         let folder = |id: &str| self.tree.label(&Key::Folder(id.to_string()));
         match a {
+            Ask::MarkRead { scope, count } => (format!("Mark {} {noun} as read?", count,
+                noun = if *count == 1 { "message" } else { "messages" }),
+                scope.clone(), "Mark as read"),
             Ask::Empty { folder: id, ids } => {
                 let n = ids.len();
                 let noun = if n == 1 { "message" } else { "messages" };
@@ -1123,6 +1129,7 @@ impl Shell {
     /// The dialog's answer.
     pub(super) fn ask_answer(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
         let Some(a) = self.fm.ask.take() else { return };
+        if matches!(&a, Ask::MarkRead { .. }) { return self.answer_mark_read(cx, yes); }
         if let Ask::SaveEditor(editor) = a {
             use crate::ui::confirm::SaveChoice;
             return self.answer_editor_change(cx, editor, if yes { SaveChoice::Save } else { SaveChoice::Cancel });
@@ -1193,7 +1200,7 @@ impl Shell {
                 self.folders_changed(cx);
                 self.folder_write(move |c| c.delete_folder_tree(&list, &id).map(|_| ()), format!("Folder {name} deleted"));
             }
-            Ask::Retention { .. } => {}
+            Ask::Retention { .. } | Ask::MarkRead { .. } => {}
             Ask::RuleTrash { folder, name, steps, state, .. } => self.apply_rule_on_folder(cx, folder, name, steps, state),
             Ask::TagDelete(id) => { self.delete_tag_definition(cx, &id); }
             Ask::SavedSearchDelete { login, id, .. } => {

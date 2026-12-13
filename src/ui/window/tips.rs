@@ -268,7 +268,7 @@ impl Shell {
                 let row = self.mlist.rows.get(i)?;
                 let box_rect = self.mlist.row_rect(self.list_body(&f), i)?;
                 let rect = mlist::RowControls::load().rect_of(box_rect, &self.m, row, action)?;
-                let label = if action == mlist::RowAction::Archive && self.searching.is_some() {
+                let label = if action == mlist::RowAction::Archive && self.mail_action_folder() == mail::SEARCH {
                     self.archive_slot(std::slice::from_ref(&row.id), self.mail_action_folder(), true)
                         .map_or("Archive", |(_, label)| label)
                 } else { action.label(row) };
@@ -317,6 +317,11 @@ impl Shell {
                 format!("{} {noun}{suffix}", fmt_count(total))
             }
             HeadPart::Refresh => tip::keyed("Refresh", Cmd::Refresh),
+            HeadPart::Check => {
+                if self.mlist.selected_count() >= self.mlist.rows.len() { "Clear selection" }
+                else if mail::has_more() { "Select all loaded" }
+                else { "Select all" }.into()
+            }
             HeadPart::Sel(a) => {
                 let cmd = match a { SelAct::Archive => Cmd::Archive, SelAct::Delete => Cmd::Delete, SelAct::Read => Cmd::Read, SelAct::Move => Cmd::Move, SelAct::Tag => Cmd::Tag, SelAct::Spam => Cmd::Spam };
                 tip::keyed(self.sel_label(a, &self.targets(true)), cmd)

@@ -5,6 +5,43 @@ use crate::ui::tokens as tk;
 use super::*;
 use mdshared_ui::controls::{button, checkbox, ChoiceLook};
 
+#[test]
+fn opening_virtual_folders_resolves_unified_views_and_exact_ids() {
+    let shell = Shell::new(true);
+    for (id, expected, unread) in [
+        (crate::unified::FOLDER_ID, vec!["a", "b", "c"], vec!["a", "b"]),
+        (crate::shared_mail::ALL_MAIL, vec!["a", "b", "c", "d"], vec!["a", "b", "d"]),
+        (crate::unified::UNREAD_FOLDER, vec!["a", "b", "d"], vec!["a", "b", "d"]),
+        (crate::unified::STARRED_FOLDER, vec!["a", "c"], vec!["a"]),
+    ] {
+        let filter = shell.folder_list_filter(id);
+        let row = |id, folder: &str, unread: bool, starred: bool| json!({"id":id,"mailboxIds":{folder:true},"keywords":{"$seen":!unread,"$flagged":starred}});
+        let (source, writes) = crate::unified::scope_tests::fixture("open-fixture", "fixture",
+            vec![json!({"id":"inbox","role":"inbox"}), json!({"id":"projects"})],
+            vec![row("a","inbox",true,true), row("b","inbox",true,false), row("c","inbox",false,true), row("d","projects",true,false)]);
+        let scope = crate::unified::resolved_sources(Default::default(), vec![source.clone()], crate::unified::View::from_filter(&filter));
+        let (rows, scope) = if filter["unified"] == true {
+            let ((rows, _, _), scope) = crate::unified::page_resolved(scope, &Default::default(), &Default::default(), 50, false);
+            (rows, scope)
+        } else {
+            let (page, _) = mail::fetch_view(&source.client, filter, 50, &[], None, false, Default::default()).unwrap();
+            (page.emails, (*page.mail_scope.unwrap()).clone())
+        };
+        scope.prepare(&Default::default()).unwrap().write();
+        let mut listed: Vec<_> = rows.iter().map(|m| crate::unified::real_id(m["id"].as_str().unwrap())).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, expected, "{id}");
+        assert_eq!(*writes.lock().unwrap(), unread.into_iter().map(|id| ("open-fixture".to_owned(), id.to_owned())).collect::<Vec<_>>());
+    }
+    assert_eq!(shell.folder_list_filter("__scheduled"), json!({"scheduled":true}));
+    assert!(shell.folder_list_filter(mail::STARRED).to_string().contains("$flagged"));
+}
+
+pub(super) enum PendingRead {
+    Live(Option<Arc<crate::mail_scope::ResolvedScope>>, crate::mail_scope::ReadPlan),
+    Demo(usize, Vec<(String, usize)>),
+}
+
 /// The list's tab: which of the folder's messages it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tab { #[default] All, Unread, Starred }
@@ -22,6 +59,40 @@ impl Tab {
             Tab::Starred => m["keywords"]["$flagged"] == true,
         }
     }
+}
+
+#[test]
+fn a_tag_search_with_a_folder_operator_names_both() {
+    let mut shell = Shell::new(true);
+    mail::install_mailboxes("tags", "test-tags", vec![json!({"id": "tr", "role": "trash"})]);
+    shell.tree.sync(&[], &[mail::Tag { id: "blue".into(), name: "Blue".into(), ..Default::default() }], |_| false);
+    shell.searching = Some(ActiveSearch { text: "in:trash".into(), scope: SearchScope::Tag("blue".into()), date_preset: None });
+    let title = shell.search_scope_title();
+    mail::install_mailboxes("tags", "test-tags", vec![]);
+    assert_eq!(title, "Trash · Blue");
+}
+
+#[test]
+fn trash_search_title_keeps_the_unified_starred_or_unread_restriction() {
+    let mut shell = Shell::new(true);
+    for (id, expected) in [(crate::unified::STARRED_FOLDER, "Trash · Starred"),
+                           (crate::unified::UNREAD_FOLDER, "Trash · Unread")] {
+        shell.searching = Some(ActiveSearch { text: "in:trash".into(), scope: SearchScope::Folder(id.into()), date_preset: None });
+        assert_eq!(shell.search_scope_title(), expected);
+    }
+}
+
+#[test]
+fn local_starred_uses_the_explicit_trash_mailbox_and_names_both() {
+    mail::install_mailboxes("starred", "local-starred", vec![json!({"id": "trash", "role": "trash"})]);
+    let scope = SearchScope::Folder(mail::STARRED.into());
+    let filter = scope.filter("in:trash");
+    let tagged = |flagged| json!({"mailboxIds": {"trash": true}, "keywords": {"$flagged": flagged}});
+    assert_eq!(crate::thread_rows::matches(&filter, &tagged(true)), Some(true));
+    assert_eq!(crate::thread_rows::matches(&filter, &tagged(false)), Some(false));
+    let mut shell = Shell::new(true);
+    shell.searching = Some(ActiveSearch { text: "in:trash".into(), scope, date_preset: None });
+    assert_eq!(shell.search_scope_title(), "Trash · Starred");
 }
 
 /// What the selection bar does to the selected messages (the mockup's order).
@@ -55,7 +126,7 @@ impl SelAct {
 
 /// A part of the list head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(u8), ClearAll, RetentionOn, Retry }
+pub enum HeadPart { Name, Tab(Tab), Refresh, More, Check, Sel(SelAct), SelMore, Clear, Filters, Chip(usize), FilterOverflow, ClearAll, RetentionOn, Retry }
 
 impl HeadPart {
     /// The tooltip of an icon button (`window/tips.rs` adds the key).
@@ -64,7 +135,6 @@ impl HeadPart {
             HeadPart::Refresh => "Refresh",
             HeadPart::More => "More",
             HeadPart::SelMore => "More actions",
-            HeadPart::Check => "Select all",
             HeadPart::Filters => "Search filters",
             HeadPart::Sel(a) => a.label(),
             _ => return None,
@@ -89,15 +159,6 @@ impl Shell {
     /// Whether the open list has tabs (the scheduled view has none).
     pub(super) fn tabs_shown(&self) -> bool { self.open.as_deref() != Some("__scheduled") && self.searching.is_none() }
 
-    /// The search text a list asks for: `text` with the tab's predicate added.
-    pub(super) fn with_tab(&self, text: Option<String>) -> Option<String> {
-        match (text, self.tab.predicate().filter(|_| self.tabs_shown())) {
-            (t, None) => t,
-            (Some(t), Some(p)) => Some(format!("{t} {p}")),
-            (None, Some(p)) => Some(p.to_string()),
-        }
-    }
-
     /// Where the active tab's underline belongs (x, width), from the last frame's tab places.
     pub(super) fn tab_underline_target(&self) -> Option<(f32, f32)> {
         let r = self.head_geo.iter().find(|(part, _)| *part == HeadPart::Tab(self.tab)).map(|(_, r)| *r)?;
@@ -118,23 +179,25 @@ impl Shell {
         let Session::Demo { account } = self.session else { return base };
         let base = match base {
             DemoList::Folder(id) if crate::unified::is_folder(&id) => {
-                DemoList::Search(demo::unified_hits(account, &id, self.demo_now, None))
+                DemoList::Search { account, hits: demo::unified_hits(account, &self.demo_login(account), &id, self.demo_now, None) }
             }
             _ => base,
         };
         if self.tab == Tab::All || !self.tabs_shown() { return base; }
-        let hits: Vec<(String, usize)> = match base {
-            DemoList::Folder(id) => (0..demo::total(account, &id)).map(|k| (id.clone(), k)).collect(),
-            DemoList::Search(h) => h,
+        let (account, hits) = match base {
+            DemoList::Folder(id) => (account, (0..demo::total(account, &id)).map(|k| (id.clone(), k)).collect::<Vec<_>>()),
+            DemoList::Search { account, hits } => (account, hits),
         };
-        DemoList::Search(hits.into_iter().filter(|(id, k)| self.tab.shows(&demo::message(account, id, *k, self.demo_now))).collect())
+        let hits = hits.into_iter().filter(|(id, k)| self.tab.shows(&demo::message(account, id, *k, self.demo_now))).collect();
+        DemoList::Search { account, hits }
     }
 
     /// The list shown again from the top (a tab, refresh in the demo).
     pub(super) fn relist(&mut self, cx: &mut Cx<'_, Msg>) {
-        if self.searching.is_some() {
-            self.searching = None;
-            self.run_search(cx, false);
+        if let Some(search) = self.searching.clone() {
+            self.load_search(cx, search);
+        } else if let Some(id) = self.open_tag.clone() {
+            self.load_tag(cx, &id);
         } else if let Some(id) = self.open.clone() {
             let filter = self.folder_list_filter(&id);
             let demo = self.demo_tabbed(DemoList::Folder(id));
@@ -142,63 +205,218 @@ impl Shell {
         }
     }
 
-    pub(super) fn mark_query_read(&mut self, cx: &mut Cx<'_, Msg>, account: Option<&str>, filter: Value) {
-        let Session::Live { client } = &self.session else { return };
-        if let Some(account) = account {
-            if let Err(error) = crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter) {
-                self.status = error.as_warning();
-                return cx.request_redraw_all();
+    fn mark_all_read_allowed(&self) -> bool {
+        if self.conn.down() { return false; }
+        if self.search_pending() {
+            return matches!(self.session, Session::Live { .. } | Session::Demo { .. });
+        }
+        if mail::list_loading() || mail::list_scope_reason().is_some() { return false; }
+        let filter = mail::list_filter();
+        match &self.session {
+            Session::Live { client } => mail::list_scope().is_some_and(|scope| scope.can_write()) &&
+                filter["__sharedAccount"].as_str().is_none_or(|account| {
+                    crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter["filter"]).is_ok()
+                }),
+            Session::Demo { .. } => self.demo_list.is_some(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
+        if self.search_pending() {
+            self.run_search(cx, false);
+            if mail::list_loading() {
+                self.fm.mark_read_after_search = Some(mail::list_generation());
+                return;
             }
         }
-        let session = client.clone();
-        let account_is_shared = account.is_some();
-        let scoped = account.map(|a| Arc::new(client.scoped(a)));
-        let writer = scoped.as_ref().unwrap_or(client);
-        self.status = "Marking as read\u{2026}".as_info();
-        crate::writeq::other(crate::writeq::global(), writer, move |c| {
-            if account_is_shared { crate::shared_mail::mark_read_by_query(c, filter) }
-            else { crate::ctxmenu::mark_read_by_query(c, filter) }
-        }, move |res| {
-            post::hop(move |sh, cx| {
-                if !sh.is_live(&session) { return; }
-                sh.status = match res {
-                    Ok(n) => marked_note(n).into(),
-                    Err(e) => format!("Could not mark them as read: {e}").as_error(),
+        if !self.mark_all_read_allowed() || self.fm.pending_read.is_some() { return; }
+        let generation = mail::list_generation();
+        let loaded = self.loaded_mark_read_ids();
+        let details = crate::mail_scope::read_scope_text(&self.scope_words(), &mail::list_request().query);
+        match &self.session {
+            Session::Live { client } => {
+                let Some(scope) = mail::list_scope() else { return; };
+                let displayed = scope.clone();
+                self.prepare_live_mark_read(cx, client.clone(), Some(displayed), details, move || Ok(scope), loaded);
+            }
+            Session::Demo { account } => {
+                let Some(list) = &self.demo_list else { return; };
+                let (account, hits) = match list {
+                    DemoList::Folder(id) => (*account, (0..demo::total(*account, id)).map(|k| (id.clone(), k)).collect()),
+                    DemoList::Search { account, hits } => (*account, hits.clone()),
                 };
-                sh.reload_folders_from(false);
-                sh.reload_list();
-                cx.request_redraw_all();
+                self.prepare_demo_mark_read(cx, generation, details, account, hits);
+            }
+            _ => {}
+        }
+    }
+
+    fn loaded_mark_read_ids(&self) -> std::collections::HashSet<String> {
+        let mut loaded = std::collections::HashSet::new();
+        if !mail::list_loading() {
+            mail::visit_list_messages(|id, _| { loaded.insert(id.to_owned()); });
+        }
+        loaded
+    }
+
+    pub(super) fn mark_sidebar_read(&mut self, cx: &mut Cx<'_, Msg>, id: &str, tree: bool) {
+        if self.fm.pending_read.is_some() || self.conn.down() { return; }
+        let title = self.tree.label(&Key::Folder(id.to_owned()));
+        let mut details = if tree { format!("{title} and its subfolders") } else { title };
+        if let Some(account) = self.accounts.get(self.active) {
+            details.push_str(&format!(" · {}", account.email));
+        }
+        match &self.session {
+            Session::Live { client } => {
+                let id = id.to_owned();
+                let session = client.clone();
+                let loaded = self.loaded_mark_read_ids();
+                self.prepare_live_mark_read(cx, session.clone(), None, details.clone(), move || {
+                    let shared = crate::shared_mail::folder_ref(&id);
+                    let (login, account, root) = shared.unwrap_or((session.login_key(), &session.account, &id));
+                    if login != session.login_key() { return Err("The folder belongs to another login.".into()); }
+                    let scope = crate::mail_scope::ResolvedScope::folder(session.in_account(Some(account)), login.to_owned(),
+                        root, tree, shared.is_some(), details)?;
+                    Ok(Arc::new(scope))
+                }, loaded);
+            }
+            Session::Demo { account } => {
+                let account = *account;
+                let folders = if tree { crate::folders::subtree(&mail::mailboxes(), id) } else { vec![id.to_owned()] };
+                let hits = folders.into_iter().flat_map(|id| (0..demo::total(account, &id)).map(move |k| (id.clone(), k))).collect();
+                self.prepare_demo_mark_read(cx, mail::list_generation(), details, account, hits);
+            }
+            _ => {}
+        }
+    }
+
+    fn prepare_live_mark_read(&mut self, cx: &mut Cx<'_, Msg>, client: Arc<jmap::Client>,
+                              displayed: Option<Arc<crate::mail_scope::ResolvedScope>>, details: String,
+                              resolve: impl FnOnce() -> Result<Arc<crate::mail_scope::ResolvedScope>, String> + Send + 'static,
+                              loaded: std::collections::HashSet<String>) {
+        let generation = mail::list_generation();
+        self.status = "Counting unread messages…".as_info();
+        std::thread::spawn(move || {
+            let plan = resolve().and_then(|scope| scope.prepare(&loaded));
+            post::hop(move |sh, cx| {
+                if !sh.is_live(&client) || mail::list_generation() != generation || sh.fm.ask.is_some() { return; }
+                if displayed.is_some() && sh.search_pending() {
+                    sh.run_search(cx, false);
+                    return;
+                }
+                if displayed.as_ref().is_some_and(|scope| !mail::list_scope().is_some_and(|current| Arc::ptr_eq(&current, scope))) {
+                    sh.status = "The list changed. Run Mark all as read again.".as_warning();
+                    return cx.request_redraw_all();
+                }
+                match plan {
+                    Ok(plan) => {
+                        let details = crate::mail_scope::add_read_accounts(details, plan.account_labels());
+                        sh.offer_mark_read(cx, generation, details, plan.count(), plan.beyond_loaded, PendingRead::Live(displayed, plan));
+                    }
+                    Err(error) => { sh.status = error.as_warning(); cx.request_redraw_all(); }
+                }
             });
         });
         cx.request_redraw_all();
     }
 
-    fn mark_all_read_allowed(&self) -> bool {
-        let filter = mail::list_filter();
-        if let (Session::Live { client }, Some(account)) = (&self.session, filter["__sharedAccount"].as_str()) {
-            return crate::shared_mail::check_read_filter(client, client.login_key(), account, &filter["filter"]).is_ok();
-        }
-        self.shared_action_error(&mail::list_ids(), "read", self.open.as_deref().unwrap_or(mail::CONV)).is_none()
+    fn prepare_demo_mark_read(&mut self, cx: &mut Cx<'_, Msg>, generation: u64, details: String, account: usize, mut hits: Vec<(String, usize)>) {
+        let details = crate::mail_scope::add_read_accounts(details, self.accounts.iter().filter(|row| row.demo_index == Some(account)).map(|row| &row.email));
+        let loaded = self.loaded_mark_read_ids();
+        hits.retain(|(id, k)| demo::message(account, id, *k, self.demo_now)["keywords"]["$seen"] != true);
+        let beyond_loaded = hits.iter().any(|(id, k)| demo::message(account, id, *k, self.demo_now)["id"]
+            .as_str().is_some_and(|id| !loaded.contains(id)));
+        self.offer_mark_read(cx, generation, details, hits.len(), beyond_loaded, PendingRead::Demo(account, hits));
     }
 
-    /// Everything the list's filter finds is marked read (on the server, past the loaded rows),
-    /// then the list and the counts are fetched again.
-    pub(super) fn mark_all_read(&mut self, cx: &mut Cx<'_, Msg>) {
-        let filter = mail::list_filter();
-        let virtual_list = mail::is_virtual(&filter);
-        match &self.session {
-            Session::Live { .. } if !virtual_list || filter["__sharedAccount"].is_string() => {
-                if let Some(account) = filter["__sharedAccount"].as_str() {
-                    self.mark_query_read(cx, Some(account), filter["filter"].clone());
-                } else { self.mark_query_read(cx, None, filter); }
+    fn scope_words(&self) -> String {
+        mail::list_scope().map(|scope| scope.request.title.clone())
+            .filter(|title| !title.is_empty()).unwrap_or_else(|| {
+                let title = mail::list_request().title;
+                if title.is_empty() { self.list_title() } else { title }
+            })
+    }
+
+    fn offer_mark_read(&mut self, cx: &mut Cx<'_, Msg>, generation: u64, title: String, count: usize,
+                       beyond_loaded: bool, pending: PendingRead) {
+        if count == 0 { self.status = marked_note(0).into(); return cx.request_redraw_all(); }
+        self.fm.pending_read = Some((generation, title.clone(), pending));
+        if beyond_loaded {
+            self.status.clear();
+            self.ask_open(super::folder_menu::Ask::MarkRead { scope: title, count });
+            cx.request_redraw_all();
+        } else { self.answer_mark_read(cx, true); }
+    }
+
+    pub(super) fn answer_mark_read(&mut self, cx: &mut Cx<'_, Msg>, yes: bool) {
+        let Some((generation, details, pending)) = self.fm.pending_read.take() else { return; };
+        if !yes || generation != mail::list_generation() {
+            return cx.request_redraw_all();
+        }
+        if matches!(&pending, PendingRead::Live(Some(_), _) | PendingRead::Demo(..)) && self.search_pending() {
+            self.run_search(cx, false);
+            return;
+        }
+        match pending {
+            PendingRead::Live(scope, plan) => {
+                if scope.as_ref().is_some_and(|scope| !self.mark_all_read_allowed() || !mail::list_scope().is_some_and(|current| Arc::ptr_eq(&current, scope))) {
+                    self.status = "The list changed. Run Mark all as read again.".as_warning();
+                    return cx.request_redraw_all();
+                }
+                let Session::Live { client } = &self.session else { return; };
+                let client = client.clone();
+                self.status = "Marking as read…".as_info();
+                std::thread::spawn(move || {
+                    let confirmed = plan.count();
+                    let outcome = plan.execute();
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&client) { return; }
+                        use crate::mail_scope::ReadOutcome;
+                        match outcome {
+                            ReadOutcome::Reconfirm(plan) if plan.count() > 0 && generation == mail::list_generation()
+                                && sh.fm.ask.is_none() => {
+                                let count = plan.count();
+                                let summary = if count == confirmed { format!("The mailbox scope changed. Confirm these {count} messages again.") }
+                                    else { format!("The scope changed from {confirmed} to {count} matching messages.") };
+                                let revised = format!("{summary}\n{details}");
+                                sh.offer_mark_read(cx, generation, revised, count, true, PendingRead::Live(scope, plan));
+                            }
+                            ReadOutcome::Reconfirm(plan) => sh.status = format!("{} of {confirmed} confirmed messages still match. No messages changed.", plan.count()).as_warning(),
+                            ReadOutcome::Blocked(reason) => {
+                                if let Some(scope) = &scope { mail::invalidate_read_scope(scope, &reason); }
+                                sh.status = format!("No messages changed. {reason}").as_warning();
+                            }
+                            ReadOutcome::Applied { confirmed, marked, failures } => {
+                                sh.status = if failures.is_empty() { marked_note(marked).into() }
+                                    else { format!("Confirmed {confirmed}. Changed {marked}. Skipped {}. {}",
+                                        confirmed - marked, crate::unified::source_errors(&failures)).as_warning() };
+                                sh.reload_folders_from(false);
+                                sh.reload_list();
+                            }
+                        }
+                        cx.request_redraw_all();
+                    });
+                });
             }
-            // the demo, and the virtual lists (no one query finds them): the loaded rows
-            _ => {
-                let ids: Vec<String> = self.mlist.rows.iter().map(|r| r.id.clone())
-                    .filter(|i| mail::email(i).is_some_and(|m| crate::thread_rows::unread(&m))).collect();
-                let n = ids.len();
-                // refused (a login of those rows is not connected): the reason stays on screen
-                if n > 0 && !self.act(cx, ids, "read!", true) { return; }
+            PendingRead::Demo(account, hits) => {
+                let n = demo::mark_hits_read(account, &hits, self.demo_now);
+                if matches!(self.session, Session::Demo { account: active } if active == account) {
+                    let counts = demo::mailboxes(account);
+                    mail::patch_mailboxes(|boxes| {
+                        for b in boxes {
+                            if let Some(count) = counts.iter().find(|c| c["id"] == b["id"]) {
+                                b["unreadEmails"] = count["unreadEmails"].clone();
+                                b["unreadThreads"] = count["unreadThreads"].clone();
+                            }
+                        }
+                    });
+                } else if let Some(row) = self.accounts.iter_mut().find(|row| row.demo_index == Some(account)) {
+                    row.unread = demo::inbox_unread(account);
+                }
+                crate::listcache::with(|cache| cache.clear());
+                self.folders_changed(cx);
+                self.relist(cx);
                 self.status = marked_note(n).into();
             }
         }
@@ -253,6 +471,7 @@ impl Shell {
             HeadPart::Clear => self.leave_checks(cx),
             HeadPart::Filters => { if self.sx.panel.is_some() { self.close_filters(cx); } else { self.open_filters(cx); } }
             HeadPart::Chip(_) | HeadPart::ClearAll => self.chip_removed(cx, part),
+            HeadPart::FilterOverflow => self.chip_overflow_menu(cx, rect),
             HeadPart::RetentionOn => self.retention_offer(cx),
             HeadPart::Sel(SelAct::Tag) => self.tag_menu(cx, true, (rect.x, rect.bottom())),
             HeadPart::Sel(a) => {
@@ -333,11 +552,8 @@ impl Shell {
         if self.selection_bar() { return self.draw_selection_bar(p, head); }
         let pal = self.col.pal;
         let m = self.m;
-        if self.searching.is_some() { return self.draw_results_head(p, head); }
-        let name = match &self.searching {
-            Some(t) => format!("Results for \u{201c}{t}\u{201d}"),
-            None => self.tree.selected_folder().and_then(|id| self.tree.folder(id)).map(|x| x.name.clone()).unwrap_or_default(),
-        };
+        if self.searching.is_some() || !self.search.text().trim().is_empty() { return self.draw_results_head(p, head); }
+        let name = self.list_title();
         let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
         let tabs = if self.tabs_shown() {
             let mut order = vec![self.tab];
@@ -394,7 +610,9 @@ impl Shell {
         p.text(Face::Semibold, m.text_title, nr.x, nr.cy(), "Results", pal.text, tw + 1.0);
         self.head_geo.push((HeadPart::Name, nr));
         let (total, _) = mail::list_counts();
-        let found = if mail::list_loading() { "Searching\u{2026}".to_string() } else { format!("{} found in All folders", fmt_count(total)) };
+        let found = if self.search_pending() || mail::list_loading() { "Searching\u{2026}".to_string() }
+            else if mail::list_scope().is_some_and(|scope| !scope.failures.is_empty()) { format!("{} found · Partial results", fmt_count(total)) }
+            else { format!("{} found in {}", fmt_count(total), self.search_scope_title()) };
         p.text(Face::Ui, m.text_small, nr.right() + 6.0, head.cy(), &found, pal.muted, head.w - tw - 140.0);
         let more = Rect::new(head.right() - PAD_R - BTN, (head.cy() - BTN / 2.0).round(), BTN, BTN);
         self.icon_button(p, more, HeadPart::More, icons::MORE);
@@ -404,6 +622,46 @@ impl Shell {
         let look = button::Look { hovered: self.hover == Some(t), pressed: self.pressed == Some(t), open: self.sx.panel.is_some() || !self.result_chips().is_empty(), ..Default::default() };
         button::draw_with_icon(p, &pal, r, Some(icons::FILTER), "Filters", button::Kind::Subtle, look);
         self.head_geo.push((HeadPart::Filters, r));
+    }
+
+    pub(super) fn list_title(&self) -> String {
+        if let Some(id) = &self.open_tag {
+            return self.tree.label(&Key::Tag(id.clone()));
+        }
+        self.open.as_deref().and_then(|id| self.tree.folder(id)).map(|f| f.name.clone()).unwrap_or_default()
+    }
+
+    fn search_scope_title(&self) -> String {
+        let Some(search) = self.searching.as_ref() else { return String::new() };
+        let resolved = mail::list_request().title;
+        if !resolved.is_empty() { return self.scope_words(); }
+        #[cfg(test)]
+        { return self.describe_search_scope(&search.scope, &crate::gsearch::parse(&search.text)); }
+        #[cfg(not(test))]
+        { let _ = search; self.scope_words() }
+    }
+
+    pub(super) fn describe_search_scope(&self, scope: &SearchScope, parsed: &crate::gsearch::Parsed) -> String {
+        let unified = matches!(scope, SearchScope::Folder(id) if crate::unified::is_folder(id));
+        if let Some(role) = parsed.mailbox_role {
+            let name = if role == "trash" { "Trash" } else { "Spam" };
+            return match scope {
+                SearchScope::Tag(id) => format!("{name} · {}", self.tree.label(&Key::Tag(id.clone()))),
+                SearchScope::Folder(id) if id == crate::unified::STARRED_FOLDER || id == mail::STARRED => format!("{name} · Starred"),
+                SearchScope::Folder(id) if id == crate::unified::UNREAD_FOLDER => format!("{name} · Unread"),
+                _ => name.into(),
+            };
+        }
+        match scope {
+            SearchScope::Account => "All folders".into(),
+            SearchScope::Tag(id) => self.tree.label(&Key::Tag(id.clone())),
+            SearchScope::Folder(id) if id == "__scheduled" => "All folders".into(),
+            SearchScope::Folder(id) => {
+                let name = self.tree.label(&Key::Folder(id.clone()));
+                if parsed.include_trash_and_junk && !unified && id != mail::STARRED { format!("{name} or Spam/Trash") }
+                else { name }
+            }
+        }
     }
 
     fn draw_selection_bar(&mut self, p: &mut Painter, head: Rect) {

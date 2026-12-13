@@ -974,6 +974,12 @@ impl Client {
         Ok(out)
     }
 
+    pub(crate) fn get_email_exact(&self, account: &str, ids: &[Value], properties: &Value) -> R<Vec<Value>> {
+        let rows = self.get_all("Email/get", account, ids, Some(properties))?;
+        validate_email_ids(ids, &rows)?;
+        Ok(rows)
+    }
+
     /// `X/changes` (RFC 8620 §5.2). `Ok(None)` when the server can't compute a delta from `since`
     /// (cannotCalculateChanges, any method error, or a Stalwart state that went backwards):
     /// the caller then re-fetches in full.
@@ -1161,34 +1167,6 @@ impl Client {
         result
     }
 
-    /// Mark every unread message of these folders read: the unread ids of all of them are read
-    /// first (a message in two folders once), then set in groups of at most maxObjectsInSet.
-    /// Returns (marked, failures).
-    pub fn mark_folders_read(&self, folders: &[String]) -> R<(usize, Vec<String>)> {
-        let mut ids: Vec<String> = vec![];
-        let mut seen = std::collections::HashSet::new();
-        let mut failed = vec![];
-        for f in folders {
-            // a folder that cannot be read leaves the others to go on
-            let found = match self.query_all("Email/query", &self.account, json!({"filter": {"inMailbox": f, "notKeyword": "$seen"}, "limit": self.max_set()})) {
-                Ok(v) => v,
-                Err(e) => { failed.push(format!("{f}: {e}")); continue }
-            };
-            for id in found.iter().filter_map(|v| v.as_str()) {
-                if seen.insert(id.to_string()) { ids.push(id.to_string()); }
-            }
-        }
-        let mut marked = 0;
-        for group in crate::folders::batches(&ids, self.max_set()) {
-            // a transport error mid-way keeps what was marked so far
-            match self.set_keyword(group, "$seen", true) {
-                Ok((ok, bad)) => { marked += ok; failed.extend(bad); }
-                Err(e) => { failed.push(e); break }
-            }
-        }
-        Ok((marked, failed))
-    }
-
     /// Freeze the IDs before showing the Empty Trash or Junk confirmation.
     pub(crate) fn empty_mailbox_snapshot(&self, folder: &str) -> R<Vec<(String, DeleteConfirmation)>> {
         let ids = self.query_all("Email/query", &self.account, json!({"filter": {"inMailbox": folder}}))?;
@@ -1214,6 +1192,31 @@ impl Client {
         let state = reply[1]["state"].as_str().ok_or("The server did not return the message state.")?;
         let list = reply[1]["list"].as_array().ok_or("The server did not return the messages.")?;
         Ok((state.into(), list.clone()))
+    }
+
+    /// The final scope check reads the mailbox selection and Email state in the same request.
+    pub(crate) fn read_scope_snapshot(&self) -> R<(Vec<Value>, String)> {
+        let reply = self.call(json!([
+            ["Mailbox/get", {"accountId": self.account, "ids": null, "properties": MAILBOX_PROPERTIES}, "m"],
+            ["Email/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "e"],
+        ]))?;
+        let boxes = reply.iter().find(|r| r[0] == "Mailbox/get" && r[2] == "m")
+            .and_then(|r| r[1]["list"].as_array()).ok_or("The server did not confirm the mailbox selection.")?;
+        if boxes.len() >= self.max_get() {
+            // A capped Mailbox/get needs a paged read. Check its state again together
+            // with Email state so an intervening mailbox change invalidates the result.
+            let (boxes, mailbox_state) = self.mailboxes_with_state()?;
+            let reply = self.call(json!([
+                ["Mailbox/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "m"],
+                ["Email/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "e"],
+            ]))?;
+            let state = reply.iter().find(|r| r[0] == "Mailbox/get" && r[2] == "m").and_then(|r| r[1]["state"].as_str());
+            if state.is_none() || state != mailbox_state.as_deref() {
+                return Err("The mailboxes changed during verification. Run Mark all as read again.".into());
+            }
+            return Ok((boxes, read_state_at(&reply, "e")?));
+        }
+        Ok((boxes.clone(), read_state_at(&reply, "e")?))
     }
 
     /// None is an explicit stateMismatch. The caller must re-read before another attempt.
@@ -1295,6 +1298,10 @@ impl Client {
         self.list_page_sorted(filter, position, anchor, limit, self.folder_list_sort(collapse), collapse)
     }
 
+    pub(crate) fn list_page_recent(&self, filter: Value, position: usize, anchor: Option<&str>, limit: usize, collapse: bool) -> R<ListPage> {
+        self.list_page_sorted(filter, position, anchor, limit, list_sort(), collapse)
+    }
+
     fn folder_list_sort(&self, collapse: bool) -> Value {
         let mut sort = list_sort();
         // For a collapsed query the pin ranks the thread, leaving the newest
@@ -1327,6 +1334,7 @@ impl Client {
             let r = self.request(json!([["Email/query", q, "0"],
                 ["Email/get", {"accountId": self.account, "ids": [], "properties": ["id"]}, "e"],
                 ["Thread/get", {"accountId": self.account, "ids": []}, "t"]]))?;
+            if r.is_empty() { return Err("The server returned an incomplete list page.".into()); }
             if r[0][0] == "error" {
                 if anchor.is_some() && r[0][1]["type"] == "anchorNotFound" { return self.list_page_sorted(filter, position, None, limit, sort, collapse); }
                 if sort[0]["property"] != "receivedAt" && r[0][1]["type"] == "unsupportedSort" {
@@ -1334,9 +1342,10 @@ impl Client {
                 }
                 return Err(method_error(&r[0][1]));
             }
+            if r.len() != 3 { return Err("The server returned an incomplete list page.".into()); }
             let states = &r[1..];
-            let ids = r[0][1]["ids"].as_array().cloned().unwrap_or_default();
-            let mut emails = self.get_all("Email/get", &self.account, &ids, Some(&props))?;
+            let ids = list_page_ids(&r[0][1], position, limit, anchor)?;
+            let mut emails = self.get_email_exact(&self.account, ids, &props)?;
             for m in &mut emails { self.annotate_sender(m, false); }
             let order: HashMap<&str, usize> = ids.iter().enumerate().filter_map(|(i, v)| Some((v.as_str()?, i))).collect();
             emails.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
@@ -1350,6 +1359,7 @@ impl Client {
                 email_state: states[0][1]["state"].as_str().map(String::from),
                 thread_state: states[1][1]["state"].as_str().map(String::from),
                 can_calculate_changes: r[0][1]["canCalculateChanges"].as_bool().unwrap_or(false),
+                mail_scope: None,
             });
         }
         let r = self.request(json!([
@@ -1364,6 +1374,7 @@ impl Client {
                 "#ids": {"resultOf": "1", "name": "Email/get", "path": "/list/*/threadId"}
             }, "2"]
         ]))?;
+        if r.is_empty() { return Err("The server returned an incomplete list page.".into()); }
         if r[0][0] == "error" && anchor.is_some() && r[0][1]["type"] == "anchorNotFound" {
             return self.list_page_sorted(filter, position, None, limit, sort, collapse);
         }
@@ -1371,8 +1382,10 @@ impl Client {
             return self.list_without_pin_sort(filter, position, anchor, limit, collapse);
         }
         if let Some(err) = r.iter().find(|x| x[0] == "error") { return Err(method_error(&err[1])); }
-        let mut emails = r[1][1]["list"].as_array().cloned().unwrap_or_default();
-        let ids = r[0][1]["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if r.len() != 3 { return Err("The server returned an incomplete list page.".into()); }
+        let mut emails = r[1][1]["list"].as_array().cloned().ok_or("The server returned an incomplete list page.")?;
+        let ids = list_page_ids(&r[0][1], position, limit, anchor)?;
+        validate_email_ids(ids, &emails)?;
         let order: HashMap<_, _> = ids.iter().enumerate().filter_map(|(i, id)| Some((id.as_str()?, i))).collect();
         emails.sort_by_key(|m| order.get(m["id"].as_str().unwrap_or("")).copied().unwrap_or(usize::MAX));
         for m in &mut emails { self.annotate_sender(m, false); }
@@ -1386,6 +1399,7 @@ impl Client {
             email_state: r[1][1]["state"].as_str().map(String::from),
             thread_state: r[2][1]["state"].as_str().map(String::from),
             can_calculate_changes: r[0][1]["canCalculateChanges"].as_bool().unwrap_or(false),
+            mail_scope: None,
         })
     }
 
@@ -1416,7 +1430,7 @@ impl Client {
         }
         let ids: Vec<_> = ids.into_iter().map(Value::from).collect();
         let props = email_list_properties();
-        let others = self.get_all("Email/get", account, &ids, Some(&props))?;
+        let others = self.get_email_exact(account, &ids, &props)?;
         let hits = if others.iter().any(|m| crate::thread_rows::matches(filter, m).is_none()) {
             Some(self.conversation_hits(account, filter, state)?)
         } else { None };
@@ -3917,6 +3931,48 @@ pub(crate) fn created_id(resp: &Value, key: &str) -> R<String> {
 /// The message list order (Email/query and Email/queryChanges must use the same sort).
 pub fn list_sort() -> Value { json!([{"property": "receivedAt", "isAscending": false}]) }
 
+pub(crate) fn validate_email_ids(ids: &[Value], rows: &[Value]) -> R<()> {
+    let bad = "The server returned missing, unexpected, or duplicate message IDs.";
+    let mut expected = HashSet::new();
+    for id in ids {
+        if !expected.insert(id.as_str().filter(|id| !id.is_empty()).ok_or(bad)?) { return Err(bad.into()); }
+    }
+    for row in rows {
+        if !expected.remove(row["id"].as_str().ok_or(bad)?) { return Err(bad.into()); }
+    }
+    if !expected.is_empty() { return Err(bad.into()); }
+    Ok(())
+}
+
+fn read_state_at(replies: &[Value], call_id: &str) -> R<String> {
+    replies.iter().find(|r| r[0] == "Email/get" && r[2] == call_id)
+        .and_then(|r| r[1]["state"].as_str()).map(str::to_owned)
+        .ok_or_else(|| "The server did not return the message state.".into())
+}
+
+pub(crate) const LIST_PAGE_STALLED: &str = "The anchored mail page did not advance.";
+
+fn list_page_ids<'a>(query: &'a Value, position: usize, limit: usize, anchor: Option<&str>) -> R<&'a [Value]> {
+    if anchor.is_some() && limit > 0 && query["ids"].as_array().is_some_and(Vec::is_empty)
+        && query["total"].as_u64().is_some_and(|total| query["position"].as_u64().unwrap_or(position as u64) < total)
+    {
+        return Err(LIST_PAGE_STALLED.into());
+    }
+    list_query_ids(query, anchor.is_none().then_some(position), limit)
+}
+
+pub(crate) fn list_query_ids(query: &Value, position: Option<usize>, limit: usize) -> R<&[Value]> {
+    let bad = "The server returned an incomplete list page.";
+    let ids = query["ids"].as_array().ok_or(bad)?;
+    let total = query["total"].as_u64().ok_or(bad)? as usize;
+    let position = query["position"].as_u64().map(|n| n as usize).or(position);
+    if let Some(pos) = position {
+        let remaining = total.saturating_sub(pos);
+        if ids.len() > remaining.min(limit) || (ids.is_empty() && remaining > 0 && limit > 0) { return Err(bad.into()); }
+    } else if ids.len() > total.min(limit) { return Err(bad.into()); }
+    Ok(ids)
+}
+
 /// A `Foo/changes` response (RFC 8620 §5.2).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Changes {
@@ -4187,6 +4243,7 @@ pub struct ListPage {
     pub thread_state: Option<String>,
     /// Email/query `canCalculateChanges` (RFC 8620 §5.5).
     pub can_calculate_changes: bool,
+    pub mail_scope: Option<std::sync::Arc<crate::mail_scope::ResolvedScope>>,
 }
 
 /// What changed in a list (see [`Client::list_delta`]).

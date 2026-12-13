@@ -83,7 +83,10 @@ impl Shell {
     pub(super) fn refresh_mail(&mut self, cx: &mut Cx<'_, Msg>) {
         if self.conn.down() { return self.retry_now(cx); }
         match &self.session {
-            Session::Live { .. } => { self.reload_folders(); if !self.reload_list() { self.relist(cx); } }
+            Session::Live { .. } => {
+                self.reload_folders();
+                if mail::list_scope().is_some_and(|s| !s.failures.is_empty()) || !self.reload_list() { self.relist(cx); }
+            }
             Session::Demo { .. } if crate::jmap::offline_simulated() => {
                 post::hop(|sh, cx| sh.conn_failed(cx, crate::jmap::SIMULATED_OFFLINE, true));
             }

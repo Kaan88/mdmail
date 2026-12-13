@@ -228,8 +228,8 @@ pub fn restore_patch(m: &Value, action: &str, read_after: bool) -> Value {
         let boxes: Map<String, Value> = m["mailboxIds"].as_object().map(|o| o.iter().filter(|(_, v)| **v == true).map(|(k, _)| (k.clone(), json!(true))).collect()).unwrap_or_default();
         p.insert("mailboxIds".into(), Value::Object(boxes));
         kws.extend(move_keywords(action, read_after).into_iter().map(String::from));
-    } else if let Some((kw, _)) = crate::mail::action_keyword(action) {
-        kws.push(kw);
+    } else {
+        kws.extend(crate::mail::action_keywords(action).into_iter().map(|(kw, _)| kw));
     }
     for kw in kws {
         p.insert(crate::jmap::keyword_path(&kw), if had(&kw) { json!(true) } else { Value::Null });
@@ -253,6 +253,14 @@ pub fn restore_patch_in(m: &Value, action: &str, read_after: bool, loaded: &[Str
 /// changed (a star on a selection where some were starred already unstars only the others).
 /// Empty for a move.
 pub fn keyword_undo(u: &MailUndo) -> Vec<(String, Vec<String>)> {
+    if let Some(tag) = u.action.strip_prefix("untag:") {
+        return [("$label:", "tag:"), ("$color:", "tag-color:")].into_iter().filter_map(|(key, back)| {
+            let keyword = format!("{key}{tag}");
+            let ids: Vec<_> = u.rows.iter().filter(|(_, m)| m["keywords"][&keyword] == true)
+                .filter_map(|(_, m)| m["id"].as_str().map(str::to_owned)).collect();
+            (!ids.is_empty()).then(|| (format!("{back}{tag}"), ids))
+        }).collect();
+    }
     let Some((kw, on)) = crate::mail::action_keyword(&u.action) else { return vec![] };
     let back = match u.action.as_str() {
         "star" => "unstar".to_string(),
@@ -261,7 +269,8 @@ pub fn keyword_undo(u: &MailUndo) -> Vec<(String, Vec<String>)> {
         "unpin" => "pin".to_string(),
         "read" => "unread".to_string(),
         "unread" => "read".to_string(),
-        a => match a.split_once(':') { Some(("tag", t)) => format!("untag:{t}"), Some((_, t)) => format!("tag:{t}"), None => return vec![] },
+        a if a.starts_with("tag:") => format!("untag-label:{}", &a[4..]),
+        _ => return vec![],
     };
     let ids: Vec<String> = u.rows.iter()
         .filter(|(_, m)| (m["keywords"][kw.as_str()] == true) != on)
@@ -401,7 +410,7 @@ mod tests {
         let m = msg("a", &["inbox"], &["$flagged", "$label:work"]);
         assert_eq!(restore_patch(&m, "unstar", false), json!({"keywords/$flagged": true}));
         assert_eq!(restore_patch(&m, "read", false), json!({"keywords/$seen": null}));
-        assert_eq!(restore_patch(&m, "untag:work", false), json!({"keywords/$label:work": true}));
+        assert_eq!(restore_patch(&m, "untag:work", false), json!({"keywords/$label:work": true, "keywords/$color:work": null}));
     }
 
     #[test]
@@ -414,7 +423,7 @@ mod tests {
         let u = entry("unread", vec![msg("a", &["in"], &["$seen"])]);
         assert_eq!(keyword_undo(&u), vec![("read".to_string(), vec!["a".to_string()])]);
         let u = entry("tag:work", vec![msg("a", &["in"], &[]), msg("b", &["in"], &["$label:work"])]);
-        assert_eq!(keyword_undo(&u), vec![("untag:work".to_string(), vec!["a".to_string()])]);
+        assert_eq!(keyword_undo(&u), vec![("untag-label:work".to_string(), vec!["a".to_string()])]);
         let u = entry("untag:work", vec![msg("a", &["in"], &["$label:work"])]);
         assert_eq!(keyword_undo(&u), vec![("tag:work".to_string(), vec!["a".to_string()])]);
         // nothing changed: nothing to undo

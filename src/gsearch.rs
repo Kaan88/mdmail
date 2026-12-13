@@ -51,6 +51,11 @@ pub struct Parsed {
     pub terms: Vec<String>,
     pub scope: Scope,
     pub account: Option<String>,
+    pub accounts: Vec<String>,
+    pub content_scopes: Vec<Scope>,
+    pub tag_terms: Vec<String>,
+    pub restricted_term_error: Option<String>,
+    pub field_terms: Vec<(&'static str, String, bool)>,
     pub mail: MailFilters,
     /// `in:trash` / `in:junk`.
     pub mailbox_role: Option<&'static str>,
@@ -73,7 +78,7 @@ fn scope_alias(s: &str) -> Option<Scope> {
     })
 }
 
-pub const OPERATORS: [&str; 12] = ["in", "account", "from", "to", "subject", "has", "is", "after", "before", "body", "larger", "smaller"];
+pub const OPERATORS: [&str; 13] = ["in", "account", "tag", "from", "to", "subject", "has", "is", "after", "before", "body", "larger", "smaller"];
 
 /// A size term in KB as bytes (sizeFilterBytes): `500`, `500k`, `500kb`, `2m`, `2mb`; None when
 /// it is not a positive number.
@@ -109,11 +114,7 @@ pub fn tokenize(raw: &str) -> Vec<Token> {
             let key: String = ch[i..j].iter().collect();
             let mut k = j + 1;
             if at(k) == Some('"') {
-                k += 1;
-                let vs = k;
-                while k < ch.len() && ch[k] != '"' { k += 1; }
-                let value: String = ch[vs..k].iter().collect();
-                if k < ch.len() { k += 1; }
+                let (value, k) = read_phrase(&ch, k);
                 out.push(Token { key: Some(key.to_lowercase()), value, quoted: true, original: ch[start..k].iter().collect() });
                 i = k;
                 continue;
@@ -132,10 +133,7 @@ pub fn tokenize(raw: &str) -> Vec<Token> {
             continue;
         }
         if ch[i] == '"' {
-            let mut k = i + 1;
-            while k < ch.len() && ch[k] != '"' { k += 1; }
-            let value: String = ch[i + 1..k].iter().collect();
-            if k < ch.len() { k += 1; }
+            let (value, k) = read_phrase(&ch, i);
             out.push(Token { key: None, value, quoted: true, original: ch[start..k].iter().collect() });
             i = k;
             continue;
@@ -149,13 +147,46 @@ pub fn tokenize(raw: &str) -> Vec<Token> {
     out
 }
 
+fn read_phrase(chars: &[char], start: usize) -> (String, usize) {
+    let mut i = start + 1;
+    let mut value = String::new();
+    while let Some(&ch) = chars.get(i) {
+        i += 1;
+        match ch {
+            '"' => break,
+            '\\' if chars.get(i).is_some_and(|next| matches!(next, '"' | '\'' | '\\')) => {
+                value.push(chars[i]);
+                i += 1;
+            }
+            _ => value.push(ch),
+        }
+    }
+    (value, i)
+}
+
+fn encode_phrase(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len() + 2);
+    encoded.push('"');
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\'' | '\\') { encoded.push('\\'); }
+        encoded.push(ch);
+    }
+    encoded.push('"');
+    encoded
+}
+
+pub fn field_value(value: &str) -> String {
+    if value.contains(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\\')) { encode_phrase(value) }
+    else { value.to_owned() }
+}
+
 pub fn parse(raw: &str) -> Parsed {
     let mut p = Parsed { raw: raw.to_string(), ..Default::default() };
     let mut text: Vec<String> = vec![];
     let mut push = |p: &mut Parsed, v: &str, quoted: bool| {
         let t = v.trim();
         if t.is_empty() { return; }
-        text.push(if quoted { format!("\"{t}\"") } else { t.to_string() });
+        text.push(if quoted { encode_phrase(t) } else { t.to_string() });
         p.terms.push(t.to_lowercase());
     };
     for tok in tokenize(raw) {
@@ -168,40 +199,73 @@ pub fn parse(raw: &str) -> Parsed {
         let mut used = true;
         match key {
             "in" => match lower.as_str() {
-                l if scope_alias(l).is_some() => p.scope = scope_alias(l).unwrap(),
-                "trash" | "bin" => { p.scope = Scope::Mail; p.mailbox_role = Some("trash"); }
-                "junk" | "spam" => { p.scope = Scope::Mail; p.mailbox_role = Some("junk"); }
-                _ => used = false,
+                l if scope_alias(l).is_some() => { p.scope = scope_alias(l).unwrap(); p.content_scopes.push(p.scope); }
+                "trash" | "bin" | "junk" | "spam" => {
+                    let role = if matches!(lower.as_str(), "trash" | "bin") { "trash" } else { "junk" };
+                    if p.mailbox_role.is_some_and(|old| old != role) {
+                        p.restricted_term_error = Some("Choose one mailbox role for this search.".into());
+                    }
+                    p.scope = Scope::Mail;
+                    p.mailbox_role = Some(role);
+                }
+                _ => { p.restricted_term_error = Some(format!("Unknown search scope “{value}”.")); used = false; }
             },
-            "account" => if lower.is_empty() { used = false } else { p.account = Some(lower) },
-            "from" => if value.is_empty() { used = false } else { p.mail.from = Some(value) },
-            "to" => if value.is_empty() { used = false } else { p.mail.to = Some(value) },
-            "subject" => if value.is_empty() { used = false } else { p.mail.subject = Some(value) },
-            "body" => if value.is_empty() { used = false } else { p.mail.body = Some(value) },
-            "larger" => match size_bytes(&value) { Some(b) => p.mail.min_size = Some(b), None => used = false },
-            "smaller" => match size_bytes(&value) { Some(b) => p.mail.max_size = Some(b), None => used = false },
+            "account" => { p.accounts.push(lower.clone()); p.account = Some(lower); }
+            "tag" => p.tag_terms.push(value),
+            "from" | "to" | "subject" | "body" if !value.is_empty() => {
+                let (field, value_slot) = match key {
+                    "from" => ("from", &mut p.mail.from), "to" => ("to", &mut p.mail.to),
+                    "subject" => ("subject", &mut p.mail.subject), _ => ("body", &mut p.mail.body),
+                };
+                value_slot.get_or_insert_with(|| value.clone());
+                p.field_terms.push((field, value, tok.quoted));
+            }
+            "larger" => match size_bytes(&value) { Some(b) => p.mail.min_size = Some(p.mail.min_size.map_or(b, |old| old.max(b))), None => used = false },
+            "smaller" => match size_bytes(&value) { Some(b) => p.mail.max_size = Some(p.mail.max_size.map_or(b, |old| old.min(b))), None => used = false },
             "has" => match lower.as_str() {
                 "attachment" | "attachments" | "file" => p.mail.has_attachment = Some(true),
                 "notag" | "notags" => p.mail.untagged = true,
                 _ => used = false,
             },
             "is" => match lower.as_str() {
-                "unread" => p.mail.unread = Some(true),
-                "read" => p.mail.unread = Some(false),
-                "starred" | "flagged" => p.mail.starred = Some(true),
-                "unstarred" => p.mail.starred = Some(false),
+                "unread" | "read" => set_state(&mut p.mail.unread, lower == "unread", &mut p.restricted_term_error, "Read and Unread cannot both apply."),
+                "starred" | "flagged" | "unstarred" => set_state(&mut p.mail.starred, lower != "unstarred", &mut p.restricted_term_error, "Starred and Unstarred cannot both apply."),
                 "anything" | "any" => p.include_trash_and_junk = true,
                 "untagged" => p.mail.untagged = true,
                 _ => used = false,
             },
-            "after" => if valid_date(&value) { p.mail.after = Some(value) } else { used = false },
-            "before" => if valid_date(&value) { p.mail.before = Some(value) } else { used = false },
+            "after" => if valid_date(&value) {
+                if p.mail.after.as_ref().is_none_or(|old| old < &value) { p.mail.after = Some(value); }
+            } else { used = false },
+            "before" => if valid_date(&value) {
+                if p.mail.before.as_ref().is_none_or(|old| old > &value) { p.mail.before = Some(value); }
+            } else { used = false },
             _ => used = false,
         }
-        if used { p.has_operators = true; } else { push(&mut p, &tok.original, false); }
+        if used { p.has_operators = true; } else {
+            p.restricted_term_error.get_or_insert_with(|| format!("Can't resolve the search restriction “{}”.", tok.original));
+            push(&mut p, &tok.original, false);
+        }
+    }
+    if p.mail.after.as_ref().zip(p.mail.before.as_ref()).is_some_and(|(after, before)| after > before) {
+        p.restricted_term_error.get_or_insert_with(|| "The date bounds do not overlap.".into());
+    }
+    if p.mail.min_size.zip(p.mail.max_size).is_some_and(|(min, max)| min >= max) {
+        p.restricted_term_error.get_or_insert_with(|| "The size bounds do not overlap.".into());
     }
     p.text = text.join(" ");
     p
+}
+
+fn set_state(state: &mut Option<bool>, next: bool, error: &mut Option<String>, reason: &str) {
+    if state.is_some_and(|old| old != next) { error.get_or_insert_with(|| reason.into()); }
+    state.get_or_insert(next);
+}
+
+impl Parsed {
+    pub fn field_values(&self, field: &'static str) -> impl Iterator<Item = &str> {
+        self.field_terms.iter().filter_map(move |(name, value, _)| (*name == field).then_some(value.as_str()))
+    }
 }
 
 /// Rewrite the `in:` and `account:` operators of a query (the scope chips are sugar over them).
@@ -239,12 +303,10 @@ pub fn split_search_text(raw: &str) -> Vec<String> {
     while i < ch.len() {
         if ch[i].is_whitespace() { i += 1; continue; }
         if ch[i] == '"' {
-            let mut k = i + 1;
-            while k < ch.len() && ch[k] != '"' { k += 1; }
-            let phrase: String = ch[i + 1..k].iter().collect();
+            let (phrase, end) = read_phrase(&ch, i);
             let phrase = phrase.trim();
-            if !phrase.is_empty() { parts.push(format!("\"{phrase}\"")); }
-            i = (k + 1).min(ch.len());
+            if !phrase.is_empty() { parts.push(encode_phrase(phrase)); }
+            i = end;
             continue;
         }
         let mut k = i;
@@ -272,12 +334,22 @@ pub fn text_conditions(raw: &str, property: &str) -> Vec<Value> {
     parts.into_iter().map(|p| json!({ property: p })).collect()
 }
 
-fn and_all(conds: Vec<Value>) -> Value {
+pub(crate) fn and_all(conds: Vec<Value>) -> Value {
     match conds.len() {
         0 => json!({}),
         1 => conds.into_iter().next().unwrap(),
         _ => json!({"operator": "AND", "conditions": conds}),
     }
+}
+
+/// An explicit restriction could not be resolved. Use a valid, contradictory JMAP filter.
+pub fn no_mail_filter() -> Value {
+    json!({"operator": "AND", "conditions": [{"hasKeyword": "$seen"}, {"notKeyword": "$seen"}]})
+}
+
+pub fn empty_mail_scope(filter: &Value) -> bool {
+    filter["operator"] == "AND" && (filter == &no_mail_filter()
+        || filter["conditions"].as_array().is_some_and(|parts| parts.iter().any(empty_mail_scope)))
 }
 
 /// End of a local day as UTC, for `before:` (inclusive, like Bulwark's setHours(23,59,59,999)).
@@ -289,13 +361,10 @@ fn day_bound(d: &str, end: bool) -> Option<String> {
     Some(local.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-/// The keyword prefixes a tag is stored under (TAG_KEYWORD_PREFIXES).
-const TAG_KEYWORD_PREFIXES: [&str; 2] = ["$label:", "$color:"];
-
 /// "No tags": one `notKeyword` per known tag and prefix (untaggedConditions); JMAP cannot ask
 /// for "no keyword starting with".
 pub fn untagged_conditions(tag_ids: &[String]) -> Vec<Value> {
-    tag_ids.iter().flat_map(|id| TAG_KEYWORD_PREFIXES.iter().map(move |pre| json!({"notKeyword": format!("{pre}{id}")}))).collect()
+    tag_ids.iter().flat_map(|id| crate::tags::keywords(id).map(|keyword| json!({"notKeyword": keyword}))).collect()
 }
 
 /// The mail conditions of a parsed query (buildJMAPFilter), without the folder scope; the
@@ -307,13 +376,21 @@ pub fn mail_conditions(p: &Parsed) -> Vec<Value> {
 
 /// `mail_conditions` with the tag ids `is:untagged` leaves out.
 pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
+    if p.restricted_term_error.is_some() { return vec![no_mail_filter()]; }
     let mut c: Vec<Value> = vec![];
     if !p.text.trim().is_empty() { c.extend(text_conditions(&p.text, "text")); }
     let m = &p.mail;
-    if let Some(v) = &m.from { c.extend(text_conditions(v, "from")); }
-    if let Some(v) = &m.to { c.extend(text_conditions(v, "to")); }
-    if let Some(v) = &m.subject { c.extend(text_conditions(v, "subject")); }
-    if let Some(v) = &m.body { c.extend(text_conditions(v, "body")); }
+    if p.field_terms.is_empty() {
+        for (key, value) in [("from", &m.from), ("to", &m.to), ("subject", &m.subject), ("body", &m.body)] {
+            if let Some(v) = value { c.extend(text_conditions(v, key)); }
+        }
+    } else {
+        for (key, value, phrase) in &p.field_terms {
+            if *phrase {
+                c.push(json!({*key: encode_phrase(value)}));
+            } else { c.extend(text_conditions(value, key)); }
+        }
+    }
     if let Some(a) = m.has_attachment { c.push(json!({"hasAttachment": a})); }
     if let Some(d) = m.after.as_deref().and_then(|d| day_bound(d, false)) { c.push(json!({"after": d})); }
     if let Some(d) = m.before.as_deref().and_then(|d| day_bound(d, true)) { c.push(json!({"before": d})); }
@@ -331,10 +408,16 @@ pub fn mail_conditions_with(p: &Parsed, tag_ids: &[String]) -> Vec<Value> {
 /// current folder, or allows them in an unscoped search. `role_id` resolves their ids.
 pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     let p = parse(text);
-    let mut c = mail_conditions(&p);
-    // `is:untagged` with no tags defined leaves nothing out: every message matches
-    if c.is_empty() && !p.include_trash_and_junk && !p.mail.untagged { c.push(json!({"text": text.trim()})); }
-    if let Some(id) = p.mailbox_role.and_then(&role_id) {
+    mailbox_filter(&p, mail_conditions(&p), folder, role_id)
+}
+
+pub(crate) fn mailbox_filter(p: &Parsed, mut c: Vec<Value>, folder: Option<&str>, role_id: impl Fn(&str) -> Option<String>) -> Value {
+    // `is:untagged` with no tags defined leaves nothing out: every message matches.
+    if c.is_empty() && !p.has_operators && p.mailbox_role.is_none() && !p.include_trash_and_junk && !p.mail.untagged {
+        c.push(json!({"text": p.raw.trim()}));
+    }
+    if let Some(role) = p.mailbox_role {
+        let Some(id) = role_id(role) else { return no_mail_filter(); };
         c.insert(0, json!({"inMailbox": id}));
     } else if let Some(folder) = folder.filter(|f| !f.is_empty()) {
         let mut folders = vec![json!({"inMailbox": folder})];
@@ -352,9 +435,13 @@ pub fn mailbox_search_filter(text: &str, folder: Option<&str>, role_id: impl Fn(
 /// The filter for "Search everything": everything but Trash and Spam (Bulwark's default
 /// scope), `in:trash` / `in:junk` that folder alone, `is:anything` every folder.
 pub fn global_mail_filter(p: &Parsed, role_id: impl Fn(&str) -> Option<String>) -> Value {
-    let mut c = mail_conditions(p);
+    global_filter(p, mail_conditions(p), role_id)
+}
+
+pub(crate) fn global_filter(p: &Parsed, mut c: Vec<Value>, role_id: impl Fn(&str) -> Option<String>) -> Value {
     if let Some(role) = p.mailbox_role {
-        if let Some(id) = role_id(role) { c.push(json!({"inMailbox": id})); }
+        let Some(id) = role_id(role) else { return no_mail_filter(); };
+        c.push(json!({"inMailbox": id}));
     } else if !p.include_trash_and_junk {
         let skip: Vec<String> = ["trash", "junk"].iter().filter_map(|r| role_id(r)).collect();
         if !skip.is_empty() { c.push(json!({"inMailboxOtherThan": skip})); }
@@ -368,24 +455,83 @@ pub fn has_remote_query(p: &Parsed, scope: Scope) -> bool {
     scope == Scope::Mail && (p.mail != MailFilters::default() || p.mailbox_role.is_some())
 }
 
-/// The removable chips of a mail search: (operator key, label, value) for each operator in force.
-pub fn chips(p: &Parsed) -> Vec<(&'static str, String, String)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTerm {
+    Operator(&'static str),
+    Attachment,
+    Read,
+    Star,
+    Untagged,
+    Mailbox,
+}
+
+impl ChipTerm {
+    pub fn matches(self, token: &Token) -> bool {
+        let value = token.value.trim().to_ascii_lowercase();
+        let key = token.key.as_deref();
+        match self {
+            Self::Operator(op) => key == Some(op) && match op {
+                "after" | "before" => valid_date(&value),
+                "larger" | "smaller" => size_bytes(&value).is_some(),
+                _ => !value.is_empty(),
+            },
+            Self::Attachment => key == Some("has") && matches!(value.as_str(), "attachment" | "attachments" | "file"),
+            Self::Read => key == Some("is") && matches!(value.as_str(), "read" | "unread"),
+            Self::Star => key == Some("is") && matches!(value.as_str(), "starred" | "flagged" | "unstarred"),
+            Self::Untagged => matches!((key, value.as_str()), (Some("is"), "untagged") | (Some("has"), "notag" | "notags")),
+            Self::Mailbox => key == Some("in") && matches!(value.as_str(), "trash" | "bin" | "junk" | "spam"),
+        }
+    }
+
+    pub fn remove(self, query: &str) -> String {
+        tokenize(query).into_iter().filter(|token| !self.matches(token))
+            .map(|token| token.original).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The removable chips of a mail search: (condition, label, value) for each condition in force.
+pub fn chips(p: &Parsed) -> Vec<(ChipTerm, String, String)> {
+    use ChipTerm::*;
     let m = &p.mail;
     let mut v = vec![];
-    if let Some(x) = &m.from { v.push(("from", "From".into(), x.clone())); }
-    if let Some(x) = &m.to { v.push(("to", "To".into(), x.clone())); }
-    if let Some(x) = &m.subject { v.push(("subject", "Subject".into(), x.clone())); }
-    if let Some(x) = &m.body { v.push(("body", "Body".into(), x.clone())); }
-    if m.has_attachment == Some(true) { v.push(("has", "Attachments".into(), "Yes".into())); }
-    if let Some(x) = &m.after { v.push(("after", "After".into(), x.clone())); }
-    if let Some(x) = &m.before { v.push(("before", "Before".into(), x.clone())); }
-    match m.unread { Some(true) => v.push(("is", "Unread".into(), String::new())), Some(false) => v.push(("is", "Read".into(), String::new())), None => {} }
-    match m.starred { Some(s) => v.push(("is", "Starred".into(), if s { "Yes".into() } else { "No".into() })), None => {} }
-    if let Some(b) = m.min_size { v.push(("larger", "Larger than".into(), kb_label(b))); }
-    if let Some(b) = m.max_size { v.push(("smaller", "Smaller than".into(), kb_label(b))); }
-    if m.untagged { v.push(("is", "No tags".into(), String::new())); }
-    if let Some(r) = p.mailbox_role { v.push(("in", "In".into(), if r == "trash" { "Trash".into() } else { "Spam".into() })); }
+    if !p.accounts.is_empty() { v.push((Operator("account"), "Account".into(), p.accounts.join(", "))); }
+    if !p.tag_terms.is_empty() { v.push((Operator("tag"), "Tag".into(), p.tag_terms.join(", "))); }
+    for (key, label, field) in [("from", "From", &m.from), ("to", "To", &m.to), ("subject", "Subject", &m.subject), ("body", "Body", &m.body)] {
+        if let Some(value) = field {
+            let terms = p.field_values(key).collect::<Vec<_>>();
+            v.push((Operator(key), label.into(), if terms.is_empty() { value.clone() } else { terms.join(" · ") }));
+        }
+    }
+    if m.has_attachment == Some(true) { v.push((Attachment, "Attachments".into(), "Yes".into())); }
+    if let Some(x) = &m.after { v.push((Operator("after"), "After".into(), x.clone())); }
+    if let Some(x) = &m.before { v.push((Operator("before"), "Before".into(), x.clone())); }
+    let tokens = tokenize(&p.raw);
+    for (term, label, values) in [(Read, "Read state", ["unread", "read"]), (Star, "Star state", ["starred", "unstarred"])] {
+        let has = |value: &str| tokens.iter().any(|t| term.matches(t) && (t.value.eq_ignore_ascii_case(value)
+            || (value == "starred" && t.value.eq_ignore_ascii_case("flagged"))));
+        if values.iter().all(|value| has(value)) { v.push((term, label.into(), values.join(" · "))); }
+        else if term == Read {
+            if let Some(unread) = m.unread { v.push((term, if unread { "Unread" } else { "Read" }.into(), String::new())); }
+        } else if let Some(starred) = m.starred { v.push((term, "Starred".into(), if starred { "Yes" } else { "No" }.into())); }
+    }
+    if let Some(b) = m.min_size { v.push((Operator("larger"), "Larger than".into(), kb_label(b))); }
+    if let Some(b) = m.max_size { v.push((Operator("smaller"), "Smaller than".into(), kb_label(b))); }
+    if m.untagged { v.push((Untagged, "No tags".into(), String::new())); }
+    if let Some(r) = p.mailbox_role {
+        let multiple = tokens.iter().filter(|t| Mailbox.matches(t)).any(|t| {
+            let trash = matches!(t.value.to_ascii_lowercase().as_str(), "trash" | "bin");
+            trash != (r == "trash")
+        });
+        v.push((Mailbox, "In".into(), if multiple { "Spam · Trash" } else if r == "trash" { "Trash" } else { "Spam" }.into()));
+    }
     v
+}
+
+#[test]
+fn narrow_filter_chips_pin_account_and_count_every_hidden_restriction() {
+    let chips = chips(&parse("account:work in:spam is:unread has:attachment is:untagged invoice"));
+    assert_eq!(chips.len(), 5);
+    assert_eq!(chips[0], (ChipTerm::Operator("account"), "Account".into(), "work".into()));
 }
 
 /// Bytes as the KB a chip shows (`512 KB`).
@@ -731,7 +877,7 @@ mod tests {
         assert_eq!((bad.mail.min_size, bad.mail.max_size), (None, None));
         assert_eq!(bad.text, "larger:big smaller:0");
         let c = mail_conditions_with(&p, &["red".to_string()]);
-        assert!(c.contains(&json!({"body": "wire transfer"})));
+        assert!(c.contains(&json!({"body": "\"wire transfer\""})));
         assert!(c.contains(&json!({"minSize": 512000})));
         assert!(c.contains(&json!({"maxSize": 2097152})));
         assert!(c.contains(&json!({"notKeyword": "$label:red"})));
@@ -826,9 +972,19 @@ mod tests {
     #[test]
     fn chips_follow_operators() {
         let c = chips(&parse("from:ann is:unread has:attachment in:junk"));
-        let keys: Vec<&str> = c.iter().map(|x| x.0).collect();
-        assert_eq!(keys, vec!["from", "has", "is", "in"]);
+        let keys: Vec<_> = c.iter().map(|x| x.0).collect();
+        assert_eq!(keys, vec![ChipTerm::Operator("from"), ChipTerm::Attachment, ChipTerm::Read, ChipTerm::Mailbox]);
         assert_eq!(c[0].2, "ann");
+    }
+
+    #[test]
+    fn removing_a_chip_preserves_other_conditions_with_the_same_operator() {
+        let query = r#"is:unread is:flagged has:"notag" has:file is:untagged is:anything "is:read""#;
+        assert_eq!(ChipTerm::Untagged.remove(query), r#"is:unread is:flagged has:file is:anything "is:read""#);
+        assert_eq!(ChipTerm::Attachment.remove(query), r#"is:unread is:flagged has:"notag" is:untagged is:anything "is:read""#);
+        assert_eq!(ChipTerm::Star.remove(query), r#"is:unread has:"notag" has:file is:untagged is:anything "is:read""#);
+        assert_eq!(ChipTerm::Operator("before").remove("before:tomorrow before:2025-09-30"),
+            "before:tomorrow");
     }
 
     #[test]

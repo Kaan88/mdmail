@@ -14,6 +14,22 @@ pub const SEPARATOR: char = '/';
 /// The longest keyword Stalwart keeps (bytes), so the id gets what is left after `$label:`.
 pub const MAX_KEYWORD: usize = 128;
 const PREFIX: &str = "$label:";
+const PREFIXES: [&str; 2] = [PREFIX, "$color:"];
+
+pub(crate) fn keywords(id: &str) -> [String; 2] { PREFIXES.map(|prefix| format!("{prefix}{id}")) }
+
+pub(crate) fn id_of_keyword(keyword: &str) -> Option<&str> {
+    PREFIXES.iter().find_map(|prefix| keyword.strip_prefix(prefix)).filter(|id| !id.is_empty())
+}
+
+pub(crate) fn message_ids(message: &Value) -> impl Iterator<Item = &str> {
+    message["keywords"].as_object().into_iter().flatten()
+        .filter_map(|(key, on)| (*on == true).then(|| id_of_keyword(key)).flatten())
+}
+
+pub(crate) fn has(message: &Value, id: &str) -> bool { message_ids(message).any(|candidate| candidate == id) }
+
+pub(crate) fn has_any(message: &Value) -> bool { message_ids(message).next().is_some() }
 
 /// The seven colour tags a new account starts with (Bulwark DEFAULT_KEYWORDS).
 pub fn defaults() -> Vec<TagDef> {
@@ -318,10 +334,9 @@ pub fn discover<'a>(messages: impl IntoIterator<Item = &'a Value>) -> Discovery 
     let mut seen = HashSet::new();
     for m in messages {
         if !m["id"].as_str().is_some_and(|id| seen.insert(id)) { continue; }
-        for (keyword, on) in m["keywords"].as_object().into_iter().flatten() {
-            if let Some(tag) = keyword.strip_prefix(PREFIX).filter(|tag| *on == true && valid_id(tag)) {
-                *counts.entry(tag.to_string()).or_insert(0) += 1;
-            }
+        let tags: HashSet<_> = message_ids(m).filter(|tag| valid_id(tag)).collect();
+        for tag in tags {
+            *counts.entry(tag.to_string()).or_insert(0) += 1;
         }
     }
     Discovery { scanned: seen.len(), found: counts.into_iter().collect() }

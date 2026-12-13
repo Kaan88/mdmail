@@ -73,7 +73,7 @@ impl Shell {
                 let make = {
                     let src = demo_list.clone();
                     move || match &src {
-                        Some(DemoList::Search(hits)) => demo::search_page(account, hits, 0, n, now, load.collapse),
+                        Some(DemoList::Search { account, hits }) => demo::search_page(*account, hits, 0, n, now, load.collapse),
                         Some(DemoList::Folder(id)) => demo::page(account, id, 0, n, now, load.collapse),
                         None => demo::page(account, "", 0, 0, now, load.collapse),
                     }
@@ -107,6 +107,7 @@ impl Shell {
                 }
             }
             Session::Live { client, .. } => {
+                let request = mail::list_request();
                 if load.filter["unified"] == true && crate::unified::cross_account() {
                     crate::unified::warm_up(Some(Arc::new(|| {
                         post::hop(|sh, cx| {
@@ -133,8 +134,12 @@ impl Shell {
                     }
                 }
                 std::thread::spawn(move || {
-                    let res = mail::fetch_list(&c, load.filter.clone(), load.page, &[], load.unread_first, load.collapse);
-                    if cacheable { if let Ok((p, s)) = &res { listcache::with(|l| l.put_if(epoch, key, p.clone(), *s)); } }
+                    let res = mail::fetch_view(&c, load.filter.clone(), load.page, &[], load.unread_first, load.collapse, request);
+                    if cacheable { if let Ok((p, s)) = &res {
+                        let mut cached = p.clone();
+                        cached.mail_scope = None;
+                        listcache::with(|l| l.put_if(epoch, key, cached, *s));
+                    } }
                     post::hop(move |sh, cx| {
                         if !sh.is_live(&c) { return; }
                         // the window's connection state: a cached page behind a failed refresh

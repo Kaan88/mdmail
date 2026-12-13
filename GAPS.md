@@ -394,6 +394,9 @@ Low items from the GLM-5.4, GPT Pro and Fable reviews; none blocked a merge.
 
 ## Archived and deferred
 
+- **Mail search review** (PR #64 round 4). PR64-25 tracks merging unqualified cross-account demo hits. PR64-26 tracks demo recipient, body and size predicates. PR64-27 tracks keeping the demo fixture's role inventory in sync with settings changes. PR64-28 tracks demo and live `is:anything` scope differences in unified views. PR64-29 tracks switching the inclusive Before date to the exclusive start of the next local day.
+- **Mail demo review** (PR #64 round 5). PR64-37 tracks re-evaluating an open No tags search and its action after a tag edit. PR64-38 tracks duplicate demo hits in expanded All mail confirmations. PR64-39 tracks showing unresolved tag errors in unified demo views.
+
 - **Team and organisation features.** Shared mailboxes, shared calendars and address books, file
   sharing, meeting invitations and RSVP, server change notices, contact groups and mailing lists,
   organisation classification labels, the External sender chip and external-recipient warnings,

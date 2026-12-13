@@ -860,7 +860,7 @@ impl Shell {
         Some(match action {
             Delete => "delete", Star if row.flagged => "unstar", Star => "star",
             Read if row.unread => "read!", Read => "unread!",
-            Archive if self.searching.is_some() => super::reading::SLOT,
+            Archive if self.mail_action_folder() == mail::SEARCH => super::reading::SLOT,
             Archive => "archive", Tag => "tag",
             Spam if self.acting_role(std::slice::from_ref(&row.id)) == "junk" => "notspam",
             Spam => "spam", More | CopyCode => return None,
