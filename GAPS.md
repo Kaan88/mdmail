@@ -129,6 +129,17 @@ planned, or delete it:
   Edit addresses and the General settings tab). Redraw it as a recognisable cog with solid teeth,
   in the toolkit so every app gets it, or as an mdmail-own glyph.
 
+## Owner todos (2026-12-14)
+
+- **Light mode shows part of an HTML mail dark.** A Discourse notification (the Stalwart forum reply of
+  2026-12-13) renders in light mode with a black frame around the message and its middle section on a
+  near-black background with light text, while the header and footer stay white. Bulwark shows the
+  whole message white. `dark_mail::resolve_color_scheme_media` already pins the mail's
+  `prefers-color-scheme` queries to the app theme, so the cause is elsewhere (the dark-mail pass running
+  in light mode, another dark-mode selector, or a background the renderer reads wrongly); not traced yet.
+  Owner screenshots: `.claude/release-0.15-state/todo-light-mode-dark-body/` (local).
+
+
 ## Owner todos (2026-12-11)
 
 - Done in 0.12.0 (#28): **AI can't read long emails.** The AI assistant fails on long messages; find the limit
