@@ -1625,12 +1625,11 @@ impl Client {
         let mut m = r[0][1]["list"][0].clone();
         if m.is_null() { return Err("Message not found.".into()); }
         m["__bodyLimit"] = json!(OPEN_BODY_MAX_BYTES);
-        // Bulwark getEmail: a shown body cut at the open limit is fetched again with the larger one
-        // (lib/jmap/client.ts refetchTruncatedBodyValues). A failure keeps the cut body; the reader's
-        // notice then offers "Load full message".
-        if crate::reader::displayed_truncated(&m) {
-            if let Ok((values, keywords)) = self.refetch_body_values(id) {
-                apply_refetched_bodies(&mut m, values, keywords);
+        // The reader can display part of a message. Composition needs every text section.
+        if text_body_values(&m).any(|body| body["isTruncated"] == true) {
+            match self.refetch_body_values(id) {
+                Ok((values, keywords)) => apply_refetched_bodies(&mut m, values, keywords),
+                Err(error) => m["__bodyRefetchError"] = json!(error),
             }
         }
         self.annotate_sender(&mut m, true);
@@ -3408,6 +3407,20 @@ pub const OPEN_BODY_MAX_BYTES: u64 = 2_000_000;
 /// "unlimited"; a body past this stays cut and the notice points at the source.
 pub const TRUNCATED_BODY_REFETCH_MAX_BYTES: u64 = 8_000_000;
 
+pub(crate) fn is_text_body_part(part: &Value) -> bool {
+    // Full Email/get includes type. Older local messages can omit it for a text part.
+    part["type"].as_str().is_none_or(|mime| mime.split_once('/')
+        .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("text")))
+}
+
+pub(crate) fn text_body_values(message: &Value) -> impl Iterator<Item = &Value> {
+    ["textBody", "htmlBody"].into_iter()
+        .flat_map(|key| message[key].as_array().into_iter().flatten())
+        .filter(|part| is_text_body_part(part))
+        .filter_map(|part| part["partId"].as_str())
+        .map(|id| &message["bodyValues"][id])
+}
+
 /// The Email/get that fetches the body values of one message again with the larger limit.
 pub fn refetch_body_request(account: &str, id: &str) -> Value {
     json!([["Email/get", {"accountId": account, "ids": [id], "properties": ["id", "bodyValues", "keywords"],
@@ -3419,6 +3432,7 @@ pub fn apply_refetched_bodies(m: &mut Value, values: Map<String, Value>, keyword
     if let Some(message) = m.as_object_mut() {
         message.remove("__bodyLinksOff");
         message.remove("__unknownBodyPolicy");
+        message.remove("__bodyRefetchError");
     }
     if let Some(fresh) = keywords.as_object().filter(|map| map.get("$phishing").is_none_or(Value::is_boolean)) {
         let mut merged = m["keywords"].as_object().cloned().unwrap_or_default();
@@ -4494,6 +4508,36 @@ mod tests {
         });
         let email = client.email_body("e").unwrap();
         assert_eq!(email[SPAM_AI_TEXT], "transactional; tier=1");
+    }
+
+    #[test]
+    fn round3_full_fetch_retries_secondary_text_and_explains_failure_or_size_limit() {
+        for result in ["whole", "too large", "offline"] {
+            let client = client_with(stalwart_session(), move |calls| {
+                assert_eq!(calls[0][1]["accountId"], "d");
+                let mut message = json!({"id":"e", "keywords":{},
+                    "textBody":[{"partId":"first","type":"text/plain"},{"partId":"end","type":"text/plain"}],
+                    "htmlBody":[{"partId":"html","type":"text/html"}],
+                    "bodyValues":{"first":{"value":"First section"}, "html":{"value":"<p>HTML</p>"},
+                        "end":{"value":"Incomplete","isTruncated":true}}});
+                if calls[0][1]["maxBodyValueBytes"] == TRUNCATED_BODY_REFETCH_MAX_BYTES {
+                    if result == "offline" { return Err("Connection reset.".into()); }
+                    if result == "whole" { message["bodyValues"]["end"] = json!({"value":"Final instruction"}); }
+                } else {
+                    assert_eq!(calls[0][1]["maxBodyValueBytes"], OPEN_BODY_MAX_BYTES);
+                }
+                Ok(vec![json!(["Email/get", {"list":[message]}, "g"])])
+            });
+            let message = client.email_full("e", false).unwrap();
+            match result {
+                "whole" => {
+                    assert_eq!(message["bodyValues"]["end"]["value"], "Final instruction");
+                    assert!(crate::compose::require_complete_body(&message).is_ok());
+                }
+                "too large" => assert!(crate::compose::require_complete_body(&message).unwrap_err().contains("8 MB")),
+                _ => assert!(crate::compose::require_complete_body(&message).unwrap_err().contains("Connection reset")),
+            }
+        }
     }
 
     #[test]

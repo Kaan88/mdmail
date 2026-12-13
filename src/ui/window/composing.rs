@@ -242,6 +242,7 @@ impl AfterSend {
 #[derive(Default)]
 pub struct DemoOut {
     pub sent: Vec<String>,
+    accepted: Vec<Value>,
     pub drafts: u32,
     pub(super) hold_park_save: bool,
     pub(super) templates: Vec<serde_json::Value>,
@@ -2433,6 +2434,11 @@ impl Shell {
         let PendingSend { gen, seq, outgoing: o, delay, at, snap, .. } = pending;
         let line = format!("from={} to={} cc={} bcc={} subject={} hold={} at={}", o.from, o.to, o.cc, o.bcc, o.subject, o.hold_seconds, o.send_at.unwrap_or(0));
         self.demo_out.sent.push(line);
+        self.demo_out.accepted.push(serde_json::json!({
+            "to": o.to, "cc": o.cc, "bcc": o.bcc, "subject": o.subject, "text": o.text, "html": o.html,
+            "attachments": o.attachments.iter().chain(o.inline.iter().map(|(_, part)| part))
+                .map(|part| &part.name).collect::<Vec<_>>()
+        }));
         // a reply joins the open conversation (`window/thread_web.rs`)
         let before = self.demo_out.thread.len();
         self.conv_demo_sent(&o);
@@ -2668,6 +2674,7 @@ impl Shell {
             Session::Restoring | Session::SignIn(_) => {}
             Session::Demo { .. } => {
                 self.demo_out.sent.pop();
+                self.demo_out.accepted.pop();
                 // the reply leaves the conversation it joined
                 if self.demo_out.joined.pop() == Some(true) {
                     if let Some(m) = self.demo_out.thread.pop() { if let Some(i) = m["id"].as_str() { self.demo_out.gone.insert(i.to_string()); } }
@@ -3411,7 +3418,7 @@ impl Shell {
             "fail-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = true; "ok".into() },
             "fail-forward" if self.demo => { self.demo_out.fail_forward = true; "ok".into() },
             "allow-send-recovery" if self.demo => { self.demo_out.fail_send_recovery = false; "ok".into() },
-            "outbox" => serde_json::json!({"sent": self.demo_out.sent, "drafts": self.demo_out.drafts}).to_string(),
+            "outbox" => serde_json::json!({"sent": self.demo_out.sent, "accepted": self.demo_out.accepted, "drafts": self.demo_out.drafts}).to_string(),
             _ => "usage: composer new [TO] | state | set to|cc|bcc|subject|body TEXT | type to|cc|bcc TEXT | pick [N] | backspace FIELD | blur | find TEXT|next|prev|close | schedule [N] | send | save | close | discard | attach | quote | outgoing | undo | outbox".into(),
         }
     }

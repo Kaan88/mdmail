@@ -41,6 +41,7 @@ struct State {
     /// Explicit removals are owned by the draft, outside the body undo history.
     removed_link_parts: std::collections::HashMap<String, Attachment>,
     reopened: bool,
+    editable_copy: bool,
     /// Bulwark's sub-address tag: From goes out as `user{delimiter}tag@domain` of the identity.
     sub_tag: String,
     recovered_sub_address: Option<String>,
@@ -230,22 +231,19 @@ pub(crate) fn quoted_of(m: &Value) -> (String, String) {
     }
 }
 
-/// Readers may display a partial value. A composer uses every text/HTML body part
-/// to build a quote or a copy, so a missing or truncated part blocks that operation.
+/// A quote or copy needs every text section. Inline media are carried by blob ID.
 pub(crate) fn require_complete_body(message: &Value) -> Result<(), String> {
-    let incomplete = ["textBody", "htmlBody"].iter().any(|key| {
-        message[*key].as_array().into_iter().flatten().any(|part| {
-            part["partId"].as_str().is_some_and(|id| {
-                let body = &message["bodyValues"][id];
-                body["isTruncated"] == true || !body["value"].is_string()
-            })
-        })
-    });
-    if incomplete {
-        Err("The full message body could not be loaded. The server returned an incomplete copy.".into())
-    } else {
-        Ok(())
+    let truncated = crate::jmap::text_body_values(message).any(|body| body["isTruncated"] == true);
+    if !truncated && crate::jmap::text_body_values(message).all(|body| body["value"].is_string()) {
+        return Ok(());
     }
+    if let Some(error) = message["__bodyRefetchError"].as_str() {
+        return Err(format!("The request for the full message body failed. {error}"));
+    }
+    if truncated && message["__bodyLimit"].as_u64() == Some(crate::jmap::TRUNCATED_BODY_REFETCH_MAX_BYTES) {
+        return Err("A text section is too large. The server still cut it at the 8 MB limit.".into());
+    }
+    Err("The full message body could not be loaded. The server returned an incomplete copy.".into())
 }
 
 /// Bulwark formatRecipient: the bare address when there is no distinct name, otherwise
@@ -315,13 +313,29 @@ fn cid_html(m: &Value) -> String {
 /// The cid parts of `m` that `html` references (Bulwark collectInlineImageCids).
 fn inline_parts(m: &Value, html: &str) -> Vec<(String, Attachment)> {
     let cids = rte::html::cid_references(html);
-    m["attachments"].as_array().map(|a| a.iter().filter_map(|a| {
+    message_files(m).into_iter().filter_map(|a| {
         let cid = rte::html::content_id(a["cid"].as_str()?).to_string();
         cids.contains(&cid).then(|| (cid, Attachment {
             blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("image").into(),
             mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
         }))
-    }).collect()).unwrap_or_default()
+    }).collect()
+}
+
+/// Media can be listed only in the body alternatives. Keep referenced parts inline and
+/// carry media with no HTML reference as a file so its blob still goes with the message.
+fn message_files(m: &Value) -> Vec<&Value> {
+    let mut files: Vec<_> = m["attachments"].as_array().into_iter().flatten().collect();
+    for media in ["htmlBody", "textBody"].into_iter()
+        .flat_map(|key| m[key].as_array().into_iter().flatten())
+        .filter(|part| !crate::jmap::is_text_body_part(part) && part["blobId"].is_string())
+    {
+        if !files.iter().any(|part| (media["partId"].is_string() && part["partId"] == media["partId"])
+            || (part["blobId"] == media["blobId"] && part["cid"] == media["cid"])) {
+            files.push(media);
+        }
+    }
+    files
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -967,7 +981,7 @@ fn start_with_other_addresses(kind: ComposeKind, m: Option<&Value>, me: &str, mi
                 // carry the original attachments
                 let mut forward_cid_attachments = std::collections::HashSet::new();
                 let mut matched = std::collections::HashSet::new();
-                let atts: Vec<Attachment> = m["attachments"].as_array().cloned().unwrap_or_default().iter()
+                let atts: Vec<Attachment> = message_files(m).into_iter()
                     .filter(|a| {
                         if !rich {
                             return !inline.iter().any(|(_, i)| a["blobId"].as_str() == Some(i.blob_id.as_str()));
@@ -1062,7 +1076,8 @@ struct DraftBody {
 /// A draft with no body at all (an empty or missing htmlBody) counts as plain.
 pub fn is_plain_draft(m: &Value) -> bool {
     m["htmlBody"].as_array().is_none_or(|parts|
-        parts.iter().all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/plain"))))
+        parts.iter().filter(|p| crate::jmap::is_text_body_part(p))
+            .all(|p| p["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("text/plain"))))
 }
 
 /// Whether the composer can open draft `m`: a plain one, or an HTML one the composer itself made
@@ -1188,12 +1203,12 @@ fn draft_body(m: &Value) -> DraftBody {
     let html = if plain_only { String::new() } else { cid_html(m) };
     let html = if html.trim().is_empty() && !plain_only { crate::body_text(m).0 } else { html };
     let inline = inline_parts(m, &html);
-    let attachments = m["attachments"].as_array().map(|all| all.iter().filter(|a| {
+    let attachments = message_files(m).into_iter().filter(|a| {
         !a["cid"].as_str().is_some_and(|c| inline.iter().any(|(id, _)| id == rte::html::content_id(c)))
     }).map(|a| Attachment {
         blob_id: a["blobId"].as_str().unwrap_or("").into(), name: a["name"].as_str().unwrap_or("attachment").into(),
         mime: a["type"].as_str().unwrap_or("application/octet-stream").into(), size: a["size"].as_u64().unwrap_or(0) as usize,
-    }).collect()).unwrap_or_default();
+    }).collect();
     DraftBody { html, inline, attachments }
 }
 
@@ -1332,7 +1347,11 @@ pub fn start_as_new(m: &Value) -> Opening {
     o
 }
 
-pub(crate) fn start_editable_copy(m: &Value) -> Opening { start_copy(m) }
+pub(crate) fn start_editable_copy(m: &Value) -> Opening {
+    let opening = start_copy(m);
+    ST.with(|s| s.borrow_mut().editable_copy = true);
+    opening
+}
 
 fn start_copy(m: &Value) -> Opening {
     let plain_copy = !composer_draft(m);
@@ -1366,6 +1385,10 @@ fn start_copy(m: &Value) -> Opening {
 
 /// The composer opened a saved or recovered draft.
 pub fn reopened() -> bool { ST.with(|s| s.borrow().reopened) }
+
+pub(crate) fn uses_reopened_editor() -> bool {
+    ST.with(|s| { let s = s.borrow(); s.reopened && !s.editable_copy })
+}
 
 pub(crate) fn draft_has_retained_inline(doc: &Doc) -> bool {
     ST.with(|s| s.borrow().requires_inline(doc))
@@ -2697,6 +2720,39 @@ line two"), "{t:?}");
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn round3_body_list_media_survives_forward_draft_and_edit_as_new() {
+        let _editor = RichEditorScope::enabled();
+        let message = serde_json::json!({
+            "id":"source", "subject":"Two sections", "to":[{"email":"pat@example.org"}],
+            "textBody":[{"partId":"first","type":"text/plain"},
+                {"partId":"photo","type":"image/jpeg","blobId":"jpeg-blob","name":"inline.jpg","size":123},
+                {"partId":"last","type":"text/plain"}],
+            "htmlBody":[{"partId":"first","type":"text/plain"},
+                {"partId":"photo","type":"image/jpeg","blobId":"jpeg-blob","name":"inline.jpg","size":123},
+                {"partId":"last","type":"text/plain"}],
+            "bodyValues":{"first":{"value":"First section"}, "last":{"value":"Final instruction"}}
+        });
+        assert!(require_complete_body(&message).is_ok());
+        assert!(composer_draft(&message));
+        let forward = start(ComposeKind::Forward, Some(&message), "", &[]);
+        assert!(forward.subject.contains("Two sections"));
+        check_body_and_media();
+        start_draft(&message);
+        check_body_and_media();
+        start_as_new(&message);
+        check_body_and_media();
+
+        fn check_body_and_media() {
+            let output = outgoing(&Fields::default());
+            assert!(output.text.contains("First section") && output.text.contains("Final instruction"), "{}", output.text);
+            assert_eq!(output.attachments.iter().map(|part| part.blob_id.as_str()).collect::<Vec<_>>(), ["jpeg-blob"]);
+        }
+        let mut partial = message;
+        partial["bodyValues"]["last"]["isTruncated"] = serde_json::json!(true);
+        assert!(require_complete_body(&partial).is_err());
+    }
 
     #[test]
     fn rereview_editable_reply_copy_keeps_thread_and_account() {

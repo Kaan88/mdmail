@@ -194,7 +194,7 @@ pub(crate) fn quotes_on_text_area() -> QuotesOnTextArea { QuotesOnTextArea(QUOTE
 fn opt_in_body(doc: &crate::rte::model::Doc, enabled: bool) -> Option<Box<RichBody>> {
     #[cfg(test)]
     if QUOTES_ON_TEXT_AREA.with(|f| f.get()) && crate::rte::quote::island_start(doc).is_some() { return None; }
-    (enabled && (!compose::reopened() || has_draft_formatting(doc)) && RichBody::supported(doc))
+    (enabled && (!compose::uses_reopened_editor() || has_draft_formatting(doc)) && RichBody::supported(doc))
         .then(|| Box::new(RichBody::new(doc.clone())))
 }
 
@@ -317,6 +317,7 @@ pub(super) struct TemplateState {
 struct TemplateEdit {
     before: TemplateState,
     after: TemplateState,
+    recipients: [Vec<crate::recipients::Recipient>; 3],
     added: [Vec<crate::recipients::Recipient>; 3],
     undone: bool,
 }
@@ -647,6 +648,7 @@ impl Composer {
             let current = crate::recipients::parse_list(&chips);
             // Once removed by the writer, an address typed again belongs to the writer.
             for edit in self.template_edits.iter_mut().filter(|edit| !edit.undone) {
+                edit.recipients[index].retain(|recipient| !edit.added[index].contains(recipient) || current.contains(recipient));
                 edit.added[index].retain(|recipient| current.contains(recipient));
             }
         }
@@ -854,7 +856,7 @@ impl Composer {
 
     pub(super) fn record_template(&mut self, before: TemplateState) {
         let after = self.template_state();
-        let added = std::array::from_fn(|i| {
+        let recipients: [Vec<_>; 3] = std::array::from_fn(|i| {
             let mut previous = crate::recipients::parse_list(&before.recip[i]);
             crate::recipients::parse_list(&after.recip[i]).into_iter().filter(|recipient| {
                 if let Some(index) = previous.iter().position(|old| old == recipient) {
@@ -865,7 +867,7 @@ impl Composer {
         });
         self.template_edits.retain(|edit| !edit.undone);
         if self.template_edits.len() == 32 { self.template_edits.remove(0); }
-        self.template_edits.push(TemplateEdit { before, after, added, undone: false });
+        self.template_edits.push(TemplateEdit { before, after, added: recipients.clone(), recipients, undone: false });
     }
 
     fn template_history(&mut self, redo: bool) -> bool {
@@ -888,8 +890,9 @@ impl Composer {
         if !same_body { return false; }
         from.doc = doc.clone();
         let (from, to) = (from.clone(), to.clone());
-        let added = edit.added.clone();
-        edit.undone = !redo;
+        let recipients = if redo { edit.recipients.clone() } else { edit.added.clone() };
+        // This change is replay, not a writer edit to the transaction's own recipient chips.
+        edit.undone = true;
         if from.doc != to.doc {
             use mdshared_ui::textarea::MenuAction;
             let action = if redo { MenuAction::Redo } else { MenuAction::Undo };
@@ -910,19 +913,27 @@ impl Composer {
                 self.fields[i].0.field_mut().set_text(&to.text[i]);
             }
         }
-        for (field, introduced) in [Fld::To, Fld::Cc, Fld::Bcc].into_iter().zip(added) {
+        let mut added = std::array::from_fn(|_| Vec::new());
+        for (field, introduced) in [Fld::To, Fld::Cc, Fld::Bcc].into_iter().zip(recipients) {
             if introduced.is_empty() { continue; }
             let mut recipients = crate::recipients::parse_list(&self.recip[field as usize]);
             for address in introduced {
-                let current = recipients.iter().position(|recipient| recipient == &address);
-                match (redo, current) {
-                    (true, None) => recipients.push(address),
-                    (false, Some(index)) => { recipients.remove(index); }
-                    _ => {}
+                if redo {
+                    let already_present = recipients.iter().any(|recipient| recipient == &address
+                        || (recipient.group.is_none() && address.group.is_none() && !address.email.is_empty()
+                            && recipient.email.eq_ignore_ascii_case(&address.email)));
+                    if !already_present {
+                        added[field as usize].push(address.clone());
+                        recipients.push(address);
+                    }
+                } else if let Some(index) = recipients.iter().position(|recipient| recipient == &address) {
+                    recipients.remove(index);
                 }
             }
             self.set_recipient_chips(field, crate::recipients::format_list(&recipients));
         }
+        self.template_edits[index].added = added;
+        self.template_edits[index].undone = !redo;
         if self.show_cc == from.show_cc {
             self.show_cc = to.show_cc || [Fld::Cc, Fld::Bcc].into_iter().any(|field| !self.text(field).is_empty());
         }
@@ -2746,7 +2757,8 @@ pub struct SendWarn {
     pub pressed: Option<Part>,
     pub scroll: f32,
     pub scroll_max: f32,
-    scroll_track: Rect,
+    scroll_viewport: Rect,
+    scroll_pointer: mdshared_ui::scroll::BarPointer,
     pub(super) needs_scroll: bool,
 }
 
@@ -2778,9 +2790,15 @@ impl Composer {
             _ => None,
         };
         let Some(w) = self.warn.as_mut() else { return WarnDo::Window };
+        let bar = w.scroll_pointer_event(event);
+        if bar.over {
+            let changed = w.hover.take().is_some() || bar.redraw();
+            w.pressed = None;
+            return WarnDo::Take(changed);
+        }
         match *event {
             Event::PointerMove { .. } => {
-                let changed = w.hover != hit;
+                let changed = w.hover != hit || bar.redraw();
                 w.hover = hit;
                 WarnDo::Take(changed)
             }
@@ -2810,8 +2828,8 @@ impl Composer {
                     KeyName::Tab => { w.step(!kp.mods.shift); WarnDo::Take(true) }
                     // the arrows only come back to Back to editing: Send anyway takes a Tab or a click
                     KeyName::Left | KeyName::Up | KeyName::Right | KeyName::Down => { w.focus = Part::WarnBack; w.kbd = true; WarnDo::Take(true) }
-                    KeyName::PageUp if w.scroll_max > 0.0 => w.scroll_by(-w.scroll_track.h * 0.8),
-                    KeyName::PageDown if w.scroll_max > 0.0 => w.scroll_by(w.scroll_track.h * 0.8),
+                    KeyName::PageUp if w.scroll_max > 0.0 => w.scroll_by(-w.scroll_viewport.h * 0.8),
+                    KeyName::PageDown if w.scroll_max > 0.0 => w.scroll_by(w.scroll_viewport.h * 0.8),
                     KeyName::Home if w.scroll_max > 0.0 => w.scroll_by(-w.scroll_max),
                     KeyName::End if w.scroll_max > 0.0 => w.scroll_by(w.scroll_max),
                     KeyName::Escape if !kp.repeat => WarnDo::Act(Part::WarnBack),
@@ -2833,6 +2851,33 @@ impl Composer {
 }
 
 impl SendWarn {
+    fn scroll_pointer_event(&mut self, event: &mdshared_ui::host::Event) -> mdshared_ui::scroll::BarOutcome {
+        use mdshared_ui::{host::{Button, Event}, scroll, viewport::Viewport};
+
+        let height = self.scroll_viewport.h;
+        let content = height + self.scroll_max;
+        let bars = (scroll::scrollbar(self.scroll_viewport, content, height, self.scroll), None);
+        let mut viewport = Viewport::new((0.0, f64::from(content)), (0.0, f64::from(height)));
+        viewport.offset.1 = f64::from(self.scroll);
+        let result = match *event {
+            Event::PointerMove { x, y } => self.scroll_pointer.pointer_move(&mut viewport, bars, x, y),
+            Event::Press { x, y, button: Button::Left, clicks: 1 } =>
+                self.scroll_pointer.press(&mut viewport, bars, x, y, std::time::Instant::now()),
+            Event::Release { x, y, button: Button::Left } => self.scroll_pointer.release(bars, x, y),
+            Event::PointerLeave => {
+                self.scroll_pointer.leave();
+                scroll::BarOutcome::default()
+            }
+            Event::PressLost { .. } | Event::Focus(false) => {
+                self.scroll_pointer.cancel();
+                scroll::BarOutcome::default()
+            }
+            _ => scroll::BarOutcome::default(),
+        };
+        self.scroll = viewport.offset.1 as f32;
+        result
+    }
+
     fn scroll_by(&mut self, dy: f32) -> WarnDo {
         self.scroll = (self.scroll + dy).clamp(0.0, self.scroll_max);
         WarnDo::Take(true)
@@ -2874,7 +2919,7 @@ impl SendWarn {
             return None;
         };
         Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None,
-            scroll: 0.0, scroll_max: 0.0, scroll_track: Rect::default(), needs_scroll: false })
+            scroll: 0.0, scroll_max: 0.0, scroll_viewport: Rect::default(), scroll_pointer: Default::default(), needs_scroll: false })
     }
 
     /// The dialog's title.
@@ -2898,7 +2943,7 @@ impl SendWarn {
     pub fn missing(why: &str, at: Option<i64>) -> SendWarn {
         SendWarn { kind: WarnKind::Missing, title: "The original's attachments are not attached.".into(), msg: why.to_string(), at,
             dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None,
-            scroll: 0.0, scroll_max: 0.0, scroll_track: Rect::default(), needs_scroll: false }
+            scroll: 0.0, scroll_max: 0.0, scroll_viewport: Rect::default(), scroll_pointer: Default::default(), needs_scroll: false }
     }
 }
 
@@ -2916,6 +2961,7 @@ pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialo
 fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
     use mdshared_ui::gfx::Wrap;
     use mdshared_ui::infobar::{self, InfoBar, Severity};
+    use mdshared_ui::scroll;
     // this frame's parts only (nothing else clears them while another view is up)
     c.parts.retain(|(p, _)| !matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend));
     let Some(w) = c.warn.clone() else { return };
@@ -2946,17 +2992,16 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
     let viewport = Rect::new(x, y, inner_w, row_view_h.min((frame.content.h - check_h).max(0.0)));
     let scroll_max = (rows_h - viewport.h).max(0.0);
     let scroll = w.scroll.min(scroll_max);
-    let track = Rect::new(viewport.right() - 5.0, viewport.y, 5.0, viewport.h);
     if let Some(w) = &mut c.warn {
         w.scroll = scroll;
         w.scroll_max = scroll_max;
-        w.scroll_track = track;
+        w.scroll_viewport = viewport;
         w.needs_scroll = needs_scroll;
     }
     let clip = p.clip(viewport);
     let mut top = y - scroll;
     for ((title, details), height) in rows.into_iter().zip(row_heights) {
-        let width = inner_w - if scroll_max > 0.0 { 9.0 } else { 0.0 };
+        let width = inner_w - if scroll_max > 0.0 { 12.0 } else { 0.0 };
         let bar = InfoBar::new(Severity::Warning, title, "").closable(false);
         let bar = if matches!(w.kind, WarnKind::Attachment | WarnKind::Missing) { bar.icon(icons::CLIP) } else { bar };
         let r = Rect::new(x, top, width, height);
@@ -2965,9 +3010,8 @@ fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, hig
         top += height + 8.0;
     }
     p.restore(clip);
-    if scroll_max > 0.0 {
-        let thumb_h = (viewport.h * viewport.h / rows_h).max(14.0).min(viewport.h);
-        p.rbox(Rect::new(track.x, track.y + (track.h - thumb_h) * scroll / scroll_max, track.w, thumb_h), tk::RADIUS_SM.min(track.w / 2.0), pal.muted);
+    if let Some((track, thumb)) = scroll::scrollbar(viewport, rows_h, viewport.h, scroll) {
+        scroll::draw_scrollbar(p, pal, track, thumb, w.scroll_pointer.active().0);
     }
     let y = viewport.bottom();
     // the check: "Don't warn me ... again"
@@ -4057,6 +4101,79 @@ mod tests {
         for field in [output.to, output.cc, output.bcc] {
             assert_eq!(field, "keep@example.org, pat@example.org");
         }
+    }
+
+    #[test]
+    fn round3_template_redo_only_owns_chips_it_inserts() {
+        let _editor = compose::RichEditorScope::enabled();
+        let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+        let mut c = Composer::new("New", "", &opening);
+        let fields = [(Fld::To, "ada@example.org"), (Fld::Cc, "cc@example.org"), (Fld::Bcc, "bcc@example.org")];
+        let before = c.template_state();
+        c.insert_template_body(&serde_json::json!({"body":"Template"}), &Default::default());
+        for (field, user) in fields { c.set_text(field, &format!("{user}, template-only@example.org")); }
+        c.record_template(before);
+        assert!(c.undo_body());
+        c.set_text(Fld::To, "ada@example.org, pat@example.org");
+        c.set_text(Fld::Cc, "cc@example.org");
+        c.set_text(Fld::Bcc, "My Contact <bcc@example.org>");
+        assert!(c.body_menu_action(mdshared_ui::textarea::MenuAction::Redo));
+        for (field, address) in fields {
+            let chips = crate::recipients::parse_list(&c.text(field));
+            assert_eq!(chips.iter().filter(|chip| chip.email == address).count(), 1);
+            assert!(chips.iter().any(|chip| chip.email == "template-only@example.org"));
+        }
+        assert!(c.undo_body());
+        let output = compose::outgoing(&c.saved_form());
+        assert_eq!(output.to, "ada@example.org, pat@example.org");
+        assert_eq!(output.cc, "cc@example.org");
+        assert_eq!(output.bcc, "My Contact <bcc@example.org>");
+    }
+
+    #[test]
+    fn round3_editable_reply_copy_accepts_new_formatting() {
+        let _editor = compose::RichEditorScope::enabled();
+        let source = serde_json::json!({
+            "id":"source", "__draftAccount":"owner", "inReplyTo":["thread@example.org"],
+            "to":[{"email":"pat@example.org"}], "htmlBody":[{"partId":"html","type":"text/html"}],
+            "bodyValues":{"html":{"value":"<form><input></form><p>Earlier text</p>"}}
+        });
+        assert!(!compose::composer_draft(&source));
+        let opening = compose::start_editable_copy(&source);
+        let mut c = Composer::new("Editable draft copy", "", &opening);
+        assert!(c.rich_body_active());
+        assert!(c.apply_format(Format::Mark(crate::rte::model::Mark::Bold)));
+        assert!(c.insert_body_text("Bold review"));
+        c.body_dirty = true;
+        c.sync_body();
+        let output = compose::outgoing(&c.saved_form());
+        assert!(output.html.as_ref().is_some_and(|html| html.contains("<strong>Bold review</strong>")), "{:?}", output.html);
+        assert_eq!(output.to, "pat@example.org");
+        assert_eq!(output.in_reply_to, ["thread@example.org"]);
+        assert_eq!(output.mail_account.as_deref(), Some("owner"));
+        assert!(output.replaces_draft.is_none());
+    }
+
+    #[test]
+    fn round3_warning_scrollbar_pages_and_captures_the_thumb() {
+        use mdshared_ui::host::{Button, Event};
+        let mut c = Composer::new("New", "", &compose::Opening::default());
+        let mut warn = SendWarn::missing("Long file list", None);
+        warn.scroll_viewport = Rect::new(0.0, 50.0, 105.0, 120.0);
+        warn.scroll_max = 150.0;
+        c.warn = Some(warn);
+        let press = |x, y| Event::Press { x, y, button: Button::Left, clicks: 1 };
+        let release = |x, y| Event::Release { x, y, button: Button::Left };
+        c.warn_event(&press(97.0, 155.0));
+        c.warn_event(&release(97.0, 155.0));
+        assert!((0.0..150.0).contains(&c.warn.as_ref().unwrap().scroll) && c.warn.as_ref().unwrap().scroll > 0.0);
+        c.warn.as_mut().unwrap().scroll = 0.0;
+        c.warn_event(&press(97.0, 65.0));
+        c.warn_event(&Event::PointerMove { x: 40.0, y: 190.0 });
+        assert_eq!(c.warn.as_ref().unwrap().scroll, 150.0);
+        c.warn_event(&release(40.0, 190.0));
+        c.warn_event(&Event::PointerMove { x: 40.0, y: 50.0 });
+        assert_eq!(c.warn.as_ref().unwrap().scroll, 150.0);
     }
 
     #[test]

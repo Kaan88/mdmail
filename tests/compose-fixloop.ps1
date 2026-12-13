@@ -30,6 +30,10 @@ $scenarios = @{
     'r8' = 'combined_warnings_wrap_and_scroll_at_minimum_width'
     'r11' = 'malformed_recipient_has_inline_error_and_focus'
     'r12' = 'retry_accepts_a_fresh_enter_as_soon_as_visible'
+    'r13' = 'body_list_media_survives_the_forward_send'
+    'r14' = 'template_redo_preserves_the_writers_reentered_recipient'
+    'r15' = 'editable_draft_copy_sends_new_bold_text'
+    'r18' = 'warning_track_and_thumb_scroll_before_approval'
 }
 
 function Command([string]$Line) {
@@ -137,6 +141,126 @@ foreach ($id in $Finding) {
         Ready
 
         switch ($id) {
+            'r13' {
+                $fixture = Join-Path $runtime 'media-in-body.json'
+                '[{"id":"a0-inbox-m3","subject":"Media between two sections","from":[{"email":"robin@example.com"}],"textBody":[{"partId":"first","type":"text/plain"},{"partId":"photo","type":"image/jpeg","name":"inline.jpg","blobId":"demo-photo","size":1200},{"partId":"last","type":"text/plain"}],"htmlBody":[{"partId":"first","type":"text/plain"},{"partId":"photo","type":"image/jpeg","name":"inline.jpg","blobId":"demo-photo","size":1200},{"partId":"last","type":"text/plain"}],"bodyValues":{"first":{"value":"First section is complete."},"last":{"value":"Final instruction: wait for approval."}}}]' |
+                    Set-Content -LiteralPath $fixture -Encoding utf8NoBOM
+                Step "reader-pref thread-from $fixture"
+                Step 'open a0-inbox-m3'
+                Ready
+                Step 'tool forward'
+                if ($Before) {
+                    WaitForwardRetry
+                    Check (!(State).open -and !(Command 'composer outbox' | ConvertFrom-Json).sent.Count) 'The baseline should refuse the forward'
+                    Shot
+                } else {
+                    WaitForwardComposer
+                    Step 'composer set to pat@example.org'
+                    Ready
+                    Shot
+                    Step 'composer send'
+                    $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                    Check ($entry.to -eq 'pat@example.org' -and $entry.text -match 'First section is complete' -and $entry.text -match 'Final instruction: wait for approval' -and $entry.attachments.Count -eq 1 -and $entry.attachments[0] -eq 'inline.jpg') 'The outbox lost the recipient, text, or image blob'
+                }
+            }
+            'r14' {
+                Step 'click 110 253'
+                Ready
+                Step 'open a0-sent-m12'
+                Ready
+                Step 'tool more'
+                Step 'menu-pick Save as template'
+                Ready
+                Step 'key Ctrl+a'
+                Step 'type Recipient template'
+                Step 'click 848 470'
+                Ready
+                Step 'composer new'
+                Step 'composer templates'
+                Ready
+                Step 'click 488 298'
+                Ready
+                $ada = (State).to
+                Check ($ada -match 'ada@') 'The demo template did not insert Ada'
+                Step 'composer blur'
+                Step 'key Ctrl+z'
+                Check (!(State).to) 'The first Undo did not remove the template recipient'
+                Step "composer set to $ada, pat@example.org"
+                Step 'composer blur'
+                Step 'key Ctrl+y'
+                Step 'key Ctrl+z'
+                Ready
+                Shot
+                $to = (State).to
+                Check (($to -match 'ada@') -ne $Before.IsPresent -and $to -match 'pat@example.org') 'The second Undo did not preserve the re-entered recipients'
+                Step 'composer set subject Review for both'
+                Step 'composer set body Please review the figures.'
+                Step 'composer attachdemo figures.pdf 2'
+                Step 'composer send'
+                $outbox = Command 'composer outbox' | ConvertFrom-Json
+                Check (($outbox.sent[-1] -match 'ada@') -ne $Before.IsPresent -and $outbox.sent[-1] -match 'pat@example.org') 'The outbox received the wrong recipients'
+                if (!$Before) {
+                    Check ($outbox.accepted[-1].text -eq 'Please review the figures.' -and $outbox.accepted[-1].attachments[0] -eq 'figures.pdf') 'The outbox received the wrong body or file'
+                }
+            }
+            'r15' {
+                Step 'click 108 194'
+                Ready
+                Step 'open 0'
+                Ready
+                Step 'key Tab'
+                Step 'key Enter'
+                Ready
+                $copy = State
+                Check ($copy.title -eq 'Editable draft copy' -and $copy.to -match '@' -and $copy.copy_notice) 'The draft copy did not open with recipients'
+                Step 'composer set subject Agenda review'
+                Step 'composer blur'
+                Step 'key Ctrl+b'
+                Step 'type Bold review'
+                Step 'key Enter'
+                Step 'composer attachdemo agenda.pdf 2'
+                Ready
+                Shot
+                $body = Command 'composer outgoing' | ConvertFrom-Json
+                Check ($body.text -match 'Bold review' -and (($body.html -match '<strong>Bold review</strong>') -ne $Before.IsPresent) -and ((State).rich_body -ne $Before.IsPresent)) 'The new copy has the wrong editor or outgoing formatting'
+                Step 'composer send'
+                $outbox = Command 'composer outbox' | ConvertFrom-Json
+                Check ($outbox.sent.Count -eq 1) 'The editable copy did not reach the outbox'
+                if (!$Before) {
+                    Check ($outbox.accepted[-1].to -eq $copy.to -and $outbox.accepted[-1].html -match '<strong>Bold review</strong>' -and $outbox.accepted[-1].attachments -contains 'agenda.pdf') 'The outbox lost the recipients, formatting, or attachment'
+                }
+            }
+            'r18' {
+                Step 'resize 520 480'
+                Step 'theme dark'
+                ComposeMessage ''
+                $file = ('approved-financial-' * 15) + 'ENDING.xlsx'
+                Step "composer missing $file"
+                Step 'composer set body Attached {{project_owner}}, {{billing_contact}}, {{contract_number}}, {{delivery_location}}, {{reviewer_name}}, {{purchase_order}}, {{final_approval}}.'
+                Step 'composer send'
+                Ready
+                Check ((Command 'composer warn state' | ConvertFrom-Json).scroll_max -gt 0) 'The warning list did not overflow'
+                Step 'composer warn send'
+                Check ((State).warn -eq 'Combined') 'Approval was enabled before the full warning list was shown'
+                Step 'click 473 349'
+                Ready
+                Check (((Command 'composer warn state' | ConvertFrom-Json).scroll -gt 0) -ne $Before.IsPresent) 'The track click did not have the expected effect'
+                if (!$Before) { Shot 'pr67-18-track-after' }
+                Step 'key Home'
+                Ready
+                Step 'down 473 190'
+                Step 'hover 441 335'
+                Step 'up 441 335'
+                Ready
+                Shot
+                $warning = Command 'composer warn state' | ConvertFrom-Json
+                Check (($warning.scroll -ge ($warning.scroll_max - 0.5)) -ne $Before.IsPresent) 'The warning thumb did not reach the end while dragged off the track'
+                if (!$Before) {
+                    Step 'composer warn send'
+                    $entry = (Command 'composer outbox' | ConvertFrom-Json).accepted[-1]
+                    Check ($entry.to -match 'ada' -and $entry.text -match 'final_approval' -and !$entry.attachments.Count) 'The approved warning did not send the expected draft'
+                }
+            }
             'r1' {
                 Step 'click 110 253'
                 Ready
