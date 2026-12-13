@@ -5059,7 +5059,7 @@ impl Shell {
         self.mlist.set_avatar(m.list_avatar);
         let avatar_hot = hover.filter(|&r| self.mlist.on_tick(body, r, px, py));
         let blocked_buttons = hover.map(|i| self.row_blocked_buttons(i)).unwrap_or_default();
-        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons };
+        let look = mlist::Look { hover, pressed: self.pressed == self.hover && hover.is_some(), ring: self.focus.is_focused(Fid::List) && self.focus.ring_visible(Fid::List), checks: self.fx.row_checks.clone(), avatar_hot, button_hot, button_focus, blocked_buttons, live_action_clock: self.rx.row_action_clock.is_none() };
         let pointer_in = body.contains(px, py);
         self.empty_btn = None;
         let (empty, loading) = self.list_flags();

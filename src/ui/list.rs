@@ -207,11 +207,11 @@ impl MessageList {
         Some(Rect::new(r.x + 6.0 + 14.0, r.y + pad + 2.0, side, side))
     }
 
-    /// The avatar or visible dense checkmark: where a click changes the checks.
+    /// The avatar or, in check mode, the dense check area.
     pub fn on_tick(&self, area: Rect, r: usize, x: f32, y: f32) -> bool {
         let Some(rect) = self.row_rect(area, r) else { return false };
         if let Some(avatar) = self.avatar_rect(rect) { return avatar.inset(-4.0).contains(x, y); }
-        self.checks() && self.sel.contains(r)
+        self.checks()
             && Rect::new(rect.x + DENSE_MARK_OFFSET - 7.0, rect.cy() - 7.0, 14.0, 14.0).contains(x, y)
     }
 
@@ -532,7 +532,7 @@ impl MessageList {
         let visible = || self.painted_actions.iter().filter(|part| part.id == row.id && part.action == action);
         let Some(part) = visible().find(|part| part.visible.contains(point.0, point.1)) else { return false };
         visible().any(|p| p.bounds == part.bounds && p.visible.contains(pointer.0, pointer.1))
-            && (!action.needs_dwell() || now.saturating_duration_since(part.since) >= Duration::from_millis(ROW_ACTION_ARM_MS))
+            && part.pending_elapsed(now).is_none()
     }
 
     pub fn clear_action_paint(&mut self) { self.painted_actions.clear(); }
@@ -617,6 +617,8 @@ pub struct Look {
     pub button_hot: Option<RowAction>,
     pub button_focus: Option<usize>,
     pub blocked_buttons: Vec<RowAction>,
+    /// A frozen demo clock repaints only when automation asks for a frame.
+    pub live_action_clock: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -625,8 +627,8 @@ pub enum RowAction { More, Delete, Star, Read, Archive, Tag, Spam, CopyCode }
 impl RowAction {
     fn needs_dwell(self) -> bool {
         match self {
-            Self::Delete | Self::Archive | Self::Spam => true,
-            Self::Star | Self::Read | Self::More | Self::Tag | Self::CopyCode => false,
+            Self::Delete | Self::Archive | Self::Spam | Self::Star | Self::Read => true,
+            Self::More | Self::Tag | Self::CopyCode => false,
         }
     }
 
@@ -811,7 +813,23 @@ struct PaintedAction {
     action: RowAction,
     bounds: Rect,
     visible: Rect,
-    since: Instant,
+    /// First hover paint at these pixels. Keyboard-revealed controls start ready.
+    since: Option<Instant>,
+}
+
+impl PaintedAction {
+    fn pending_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.since.filter(|_| self.action.needs_dwell())
+            .map(|since| now.saturating_duration_since(since))
+            .filter(|&elapsed| elapsed < Duration::from_millis(ROW_ACTION_ARM_MS))
+    }
+
+    fn opacity(&self, now: Instant) -> f32 {
+        let Some(elapsed) = self.pending_elapsed(now) else { return 1.0 };
+        let progress = elapsed.as_secs_f32() / Duration::from_millis(ROW_ACTION_ARM_MS).as_secs_f32();
+        // Leave a visible last step at the boundary after blending to 8-bit pixels.
+        0.25 + 0.73 * progress
+    }
 }
 
 fn outside(r: Rect, damage: Rect) -> impl Iterator<Item = Rect> {
@@ -829,7 +847,7 @@ fn outside(r: Rect, damage: Rect) -> impl Iterator<Item = Rect> {
 
 /// Keep the first paint time at pixels that still show the same button. A newly exposed
 /// portion starts its own dwell, even if a different part of the button was visible before.
-fn record_painted_action(parts: &mut Vec<PaintedAction>, previous: &[PaintedAction], id: &str, action: RowAction, bounds: Rect, visible: Rect, now: Instant) {
+fn record_painted_action(parts: &mut Vec<PaintedAction>, previous: &[PaintedAction], id: &str, action: RowAction, bounds: Rect, visible: Rect, since: Option<Instant>) {
     let mut fresh = vec![visible];
     for old in previous.iter().filter(|old| old.id == id && old.action == action && old.bounds == bounds) {
         if let Some(overlap) = mdshared_ui::a11y::clip(visible, old.visible) {
@@ -837,7 +855,7 @@ fn record_painted_action(parts: &mut Vec<PaintedAction>, previous: &[PaintedActi
             fresh = fresh.into_iter().flat_map(|rect| outside(rect, overlap)).collect();
         }
     }
-    parts.extend(fresh.into_iter().map(|visible| PaintedAction { id: id.to_owned(), action, bounds, visible, since: now }));
+    parts.extend(fresh.into_iter().map(|visible| PaintedAction { id: id.to_owned(), action, bounds, visible, since }));
 }
 
 /// A rounded avatar tile with the sender's letters, as the mockups draw it.
@@ -881,7 +899,8 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let check = look.check_of(i, checks && selected);
                 let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, checks, check, ctx: ctx == Some(i), avatar_hot: look.avatar_hot == Some(i) };
                 let row = &list.rows[i];
-                let show_actions = hot || cursor || look.button_focus == Some(i);
+                let keyboard_actions = cursor || look.button_focus == Some(i);
+                let show_actions = hot || keyboard_actions;
                 let parts = controls.parts(r, m, show_actions);
                 let geo = super::skeleton::row_geo(r, m);
                 let replace_status = geo.dense && !parts.is_empty() && show_actions;
@@ -900,24 +919,41 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 })
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
                 let code = controls.code_rect(r, m, row);
-                if let Some(clip) = paint {
-                    for (action, rect) in parts.iter().copied().chain(code.map(|r| (RowAction::CopyCode, r))) {
-                        if let Some(hit) = mdshared_ui::a11y::clip(rect, clip) {
-                            record_painted_action(&mut list.painted_actions, &previous, &row.id, action, rect, hit, now);
-                        }
+                if let (Some(rect), Some(clip)) = (code, paint) {
+                    if let Some(hit) = mdshared_ui::a11y::clip(rect, clip) {
+                        record_painted_action(&mut list.painted_actions, &previous, &row.id, RowAction::CopyCode, rect, hit, None);
                     }
                 }
                 super::kit::animate(p, super::kit::key(("list-row", row.list_key())), r, super::kit::Ix::of(hot, look.pressed), |p, h, pr| {
                     draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, (left, subject_x, right), code, controls.more, replace_status);
                 });
                 for (action, rect) in parts {
+                    let Some(hit) = paint.and_then(|clip| mdshared_ui::a11y::clip(rect, clip)) else { continue };
+                    let pending_from = hot.then_some(now);
+                    let first = list.painted_actions.len();
+                    record_painted_action(&mut list.painted_actions, &previous, &row.id, action, rect, hit, pending_from);
                     let blocked = hot && look.blocked_buttons.contains(&action);
-                    if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
-                        p.rbox(rect, tk::RADIUS_SM, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
+                    let pointed = hot && look.button_hot == Some(action);
+                    for part in &list.painted_actions[first..] {
+                        let clip = p.clip(part.visible);
+                        let alpha = part.opacity(now);
+                        let ground = (alpha < 1.0).then(|| p.snapshot(rect));
+                        if !blocked && (pointed || (controls.floating && action != RowAction::More)) {
+                            p.rbox(rect, tk::RADIUS_SM, if pointed { pal.press } else { pal.popup });
+                        }
+                        let ink = if blocked { pal.faint } else if action == RowAction::Star && row.flagged { tk::STAR } else { pal.muted };
+                        p.icon(action.icon(), 14.0, rect.cx(), rect.cy(), ink);
+                        if let Some(ground) = ground { p.fade(&ground, alpha); }
+                        p.restore(clip);
+
+                        if let Some(elapsed) = part.pending_elapsed(now).filter(|_| look.live_action_clock) {
+                            let remaining = Duration::from_millis(ROW_ACTION_ARM_MS) - elapsed;
+                            super::kit::redraw_at(rect, now + remaining.min(Duration::from_millis(16)));
+                        }
                     }
-                    if action == RowAction::More && look.button_focus == Some(i) { mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0); }
-                    let ink = if blocked { pal.faint } else if action == RowAction::Star && row.flagged { tk::STAR } else { pal.muted };
-                    p.icon(action.icon(), 14.0, rect.cx(), rect.cy(), ink);
+                    if action == RowAction::More && look.button_focus == Some(i) {
+                        mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0);
+                    }
                 }
             }
             None => {}
@@ -1023,6 +1059,10 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
     // one-line row (no avatar to turn) shows a small check there instead
     if dense && st.check > 0.0 {
         p.icon(icons::CHECK, 10.0, r.x + DENSE_MARK_OFFSET, b.cy(), mix(base, pal.accent, st.check));
+    } else if dense && st.checks && st.avatar_hot {
+        let mark = Rect::new(r.x + DENSE_MARK_OFFSET - 5.0, b.cy() - 5.0, 10.0, 10.0);
+        p.outline(mark, tk::RADIUS_TRACK, pal.accent);
+        if row.unread { p.rbox(mark.inset(3.0), tk::RADIUS_TRACK, pal.accent); }
     } else if row.unread { p.rbox(Rect::new(b.x + 4.0, b.cy() - 3.0, 6.0, 6.0), tk::RADIUS_XS, pal.accent); }
     let strong = if row.unread { Face::Semibold } else { Face::Ui };
     let sender = if row.draft { format!("Draft \u{b7} {}", row.sender) } else { row.sender.clone() };
@@ -1166,6 +1206,86 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn pr65_21_hover_action_opacity_tracks_arming_in_every_layout() {
+        use RowAction::{Archive, Delete, Spam};
+        let mut list = list(&[("", 1)], 200.0);
+        let id = list.rows[0].id.clone();
+        let metrics = Metrics::default();
+        let start = Instant::now();
+        for height in [26.0, 32.0, 78.0, 86.0] {
+            for corner in [None, Some("top-left"), Some("top-right"), Some("bottom-left"), Some("bottom-right")] {
+                for more in [false, true] {
+                    let controls = RowControls { more, floating: corner.is_some(), corner: corner.unwrap_or("").into(),
+                        actions: vec![Delete, Archive, Spam] };
+                    let row = Rect::new(285.0, 193.0, 995.0, height);
+                    for action in [Delete, Archive, Spam] {
+                        let button = controls.rect_of(row, &metrics, &list.rows[0], action).unwrap();
+                        let point = (button.cx(), button.cy());
+                        list.painted_actions.clear();
+                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, Some(start));
+                        let mut previous_alpha = 0.0;
+                        for ms in [0, 120, 299, 300, 500] {
+                            let now = start + Duration::from_millis(ms);
+                            let alpha = list.painted_actions[0].opacity(now);
+                            let armed = list.action_accepts_press(0, action, point, point, now);
+                            assert_eq!(alpha == 1.0, armed, "{action:?} at {ms} ms in {height}px, {corner:?}, More={more}");
+                            assert_eq!(armed, ms >= 300);
+                            if ms <= 300 { assert!(alpha > previous_alpha, "the button should fade in"); }
+                            previous_alpha = alpha;
+                        }
+                        let keyboard = std::mem::take(&mut list.painted_actions);
+                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, None);
+                        assert_eq!(list.painted_actions[0].opacity(start), 1.0);
+                        assert!(list.action_accepts_press(0, action, point, point, start));
+                        list.painted_actions.clear();
+                        record_painted_action(&mut list.painted_actions, &keyboard, &id, action, button, button, None);
+                        assert!(!list.action_accepts_press(0, action, point, point, start), "changing focus must not skip an active hover dwell");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pr65_22_clicking_the_same_dense_tick_rechecks_only_that_row() {
+        for height in [26.0, 32.0] {
+            let mut list = MessageList::new(height, 28.0);
+            let area = Rect::new(285.0, 80.0, 382.0, 620.0);
+            list.set_view(area.h);
+            list.replace(rows(&[("", 50)]));
+            list.select_all();
+            let row = list.row_rect(area, 2).unwrap();
+            let point = (row.x + DENSE_MARK_OFFSET, row.cy());
+            for expected in [49, 50] {
+                assert_eq!(list.hit(area, point.0, point.1), Some(Hit::Row(2)));
+                list.click(2, Mods::default());
+                list.release_tick(area, point.0, point.1);
+                assert_eq!(list.selected_count(), expected, "check at {height}px");
+                assert_eq!(list.sel.iter().collect::<Vec<_>>(), (0..50).filter(|i| *i != 2 || expected == 50).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn pr65_23_star_and_read_wait_for_the_same_dwell_but_menus_do_not() {
+        let mut list = list(&[("", 1)], 200.0);
+        let id = list.rows[0].id.clone();
+        let rect = Rect::new(300.0, 50.0, 26.0, 22.0);
+        let point = (rect.cx(), rect.cy());
+        let start = Instant::now();
+        for action in [RowAction::Star, RowAction::Read, RowAction::More, RowAction::Tag] {
+            list.painted_actions.clear();
+            record_painted_action(&mut list.painted_actions, &[], &id, action, rect, rect, Some(start));
+            let menu = matches!(action, RowAction::More | RowAction::Tag);
+            for ms in [0, 40, 120, 299, 300, 500] {
+                let now = start + Duration::from_millis(ms);
+                assert_eq!(list.action_accepts_press(0, action, point, point, now), menu || ms >= 300, "{action:?} at {ms} ms");
+                assert_eq!(list.painted_actions[0].opacity(now) == 1.0, menu || ms >= 300);
+            }
+        }
+    }
+
+    #[test]
     fn pr65_17_destructive_quick_actions_require_300_ms_of_visible_time() {
         let mut list = list(&[("", 1)], 200.0);
         let id = list.rows[0].id.clone();
@@ -1182,7 +1302,7 @@ mod tests {
                         let button = controls.rect_of(row, &metrics, &list.rows[0], action).unwrap();
                         let point = (button.cx(), button.cy());
                         list.painted_actions.clear();
-                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, first_frame);
+                        record_painted_action(&mut list.painted_actions, &[], &id, action, button, button, Some(first_frame));
                         for ms in [16, 40, 299, 300, 301] {
                             let accepted = list.action_accepts_press(0, action, point, point, first_frame + Duration::from_millis(ms));
                             if accepted != (ms >= 300) { early.push((height, corner, more, action, ms)); }
@@ -1206,19 +1326,19 @@ mod tests {
         let first = (20.0, 15.0);
         let exposed = (20.0, 25.0);
         let mut previous = Vec::new();
-        record_painted_action(&mut previous, &[], &id, RowAction::Delete, bounds, upper, start);
-        record_painted_action(&mut list.painted_actions, &previous, &id, RowAction::Delete, bounds, bounds, later);
+        record_painted_action(&mut previous, &[], &id, RowAction::Delete, bounds, upper, Some(start));
+        record_painted_action(&mut list.painted_actions, &previous, &id, RowAction::Delete, bounds, bounds, Some(later));
         assert!(list.action_accepts_press(0, RowAction::Delete, first, first, now));
         assert!(!list.action_accepts_press(0, RowAction::Delete, exposed, exposed, now));
         assert!(!list.action_accepts_press(0, RowAction::Delete, first, (0.0, 0.0), now));
         assert!(!list.action_accepts_press(1, RowAction::Delete, first, first, now));
         list.clear_action_paint();
-        record_painted_action(&mut list.painted_actions, &[], &id, RowAction::Delete, bounds, bounds, later);
+        record_painted_action(&mut list.painted_actions, &[], &id, RowAction::Delete, bounds, bounds, Some(later));
         assert!(!list.action_accepts_press(0, RowAction::Delete, first, first, now));
 
-        for action in [RowAction::Star, RowAction::Read, RowAction::More, RowAction::Tag] {
+        for action in [RowAction::More, RowAction::Tag] {
             list.clear_action_paint();
-            record_painted_action(&mut list.painted_actions, &[], &id, action, bounds, bounds, now);
+            record_painted_action(&mut list.painted_actions, &[], &id, action, bounds, bounds, Some(now));
             assert!(!list.action_accepts_press(0, action, first, (0.0, 0.0), now));
             assert!(list.action_accepts_press(0, action, first, first, now));
         }

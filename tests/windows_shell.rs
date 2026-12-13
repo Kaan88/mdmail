@@ -355,7 +355,6 @@ fn pr65_16_delete_painted_for_keyboard_focus_accepts_the_first_click() {
     assert_eq!(test.state("shell")["focus"], "RowActions");
     test.send("row-action-clock start");
     test.repaint();
-    test.send("row-action-clock 300");
     let controls = test.controls();
     let delete = controls["buttons"].as_array().unwrap().iter().find(|part| part["action"] == "Delete").unwrap();
     test.send(&format!("click {} {}", delete["x"], delete["y"]));

@@ -77,3 +77,18 @@ The Windows demo ran at 1280 × 800 on private desktops with disposable profiles
 | PR65-19 | Idle rows with persistent More | [Before](round-five/PR65-19-idle-status-before-light.png) · [After](round-five/PR65-19-idle-status-after-light.png) | [Before](round-five/PR65-19-idle-status-before-dark.png) · [After](round-five/PR65-19-idle-status-after-dark.png) |
 | PR65-20 | Tag button in the wide left-floating row | [Before](round-five/PR65-20-tag-button-before-light.png) · [After](round-five/PR65-20-tag-button-after-light.png) | [Before](round-five/PR65-20-tag-button-before-dark.png) · [After](round-five/PR65-20-tag-button-after-dark.png) |
 | PR65-20 | Picker after clicking Tag | [Before](round-five/PR65-20-tag-picker-before-light.png) · [After](round-five/PR65-20-tag-picker-after-light.png) | [Before](round-five/PR65-20-tag-picker-before-dark.png) · [After](round-five/PR65-20-tag-picker-after-dark.png) |
+
+## PR #65 sixth review
+
+The Windows demo ran at 1280 × 800 on private desktops with disposable profiles. The fade captures use the demo clock to hold each elapsed time exactly. The second check hit and the 40 ms sender click use the normal pointer handlers.
+
+| Finding | Captured state | Light | Dark |
+| --- | --- | --- | --- |
+| PR65-21 | First hover frame | [Before](round-six/PR65-21-0ms-before-light.png) · [After](round-six/PR65-21-0ms-after-light.png) | [Before](round-six/PR65-21-0ms-before-dark.png) · [After](round-six/PR65-21-0ms-after-dark.png) |
+| PR65-21 | Hover at 120 ms | [Before](round-six/PR65-21-120ms-before-light.png) · [After](round-six/PR65-21-120ms-after-light.png) | [Before](round-six/PR65-21-120ms-before-dark.png) · [After](round-six/PR65-21-120ms-after-dark.png) |
+| PR65-21 | Hover at 299 ms | [Before](round-six/PR65-21-299ms-before-light.png) · [After](round-six/PR65-21-299ms-after-light.png) | [Before](round-six/PR65-21-299ms-before-dark.png) · [After](round-six/PR65-21-299ms-after-dark.png) |
+| PR65-21 | Hover at 300 ms | [Before](round-six/PR65-21-300ms-before-light.png) · [After](round-six/PR65-21-300ms-after-light.png) | [Before](round-six/PR65-21-300ms-before-dark.png) · [After](round-six/PR65-21-300ms-after-dark.png) |
+| PR65-21 | Settled hover at 500 ms | [Before](round-six/PR65-21-500ms-before-light.png) · [After](round-six/PR65-21-500ms-after-light.png) | [Before](round-six/PR65-21-500ms-before-dark.png) · [After](round-six/PR65-21-500ms-after-dark.png) |
+| PR65-22 | 49 checks after removing Delia | [Before](round-six/PR65-22-after-uncheck-before-light.png) · [After](round-six/PR65-22-after-uncheck-after-light.png) | [Before](round-six/PR65-22-after-uncheck-before-dark.png) · [After](round-six/PR65-22-after-uncheck-after-dark.png) |
+| PR65-22 | Second click in the same check area | [Before](round-six/PR65-22-click-again-before-light.png) · [After](round-six/PR65-22-click-again-after-light.png) | [Before](round-six/PR65-22-click-again-before-dark.png) · [After](round-six/PR65-22-click-again-after-dark.png) |
+| PR65-23 | Click on the sender after a 40 ms approach | [Before](round-six/PR65-23-click-40ms-before-light.png) · [After](round-six/PR65-23-click-40ms-after-light.png) | [Before](round-six/PR65-23-click-40ms-before-dark.png) · [After](round-six/PR65-23-click-40ms-after-dark.png) |

@@ -166,6 +166,16 @@ pub fn end_frame() -> Option<(Rect, Instant)> {
 /// Whether the kit has anything moving (between `begin_frame` and `end_frame`).
 pub fn moving() -> bool { KIT.with(|k| k.borrow().moving.is_some()) }
 
+/// Repaint a control whose progress is driven by its own clock.
+pub fn redraw_at(r: Rect, at: Instant) {
+    KIT.with(|k| {
+        let mut k = k.borrow_mut();
+        if !k.in_frame { return; }
+        k.moving = Some(k.moving.map_or(r, |m| crate::ui::fx::union(m, r)));
+        k.anim.wake_at(at);
+    });
+}
+
 /// How far `id`'s flag is on its way to `on`, 0 to 1: at once outside a frame, in a snap frame,
 /// under high contrast or with motion off; else faded by `motion`. A control first seen with the
 /// flag on fades in (the pointer came onto it); `r` is named as moving while it runs.
