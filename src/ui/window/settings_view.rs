@@ -537,6 +537,7 @@ impl Shell {
                             self.settings_act(cx, act);
                         }
                     }
+                    InlineEditorTarget::CloseCalendar => {}
                 }
             }
             SettingsLeave::Inline { .. } => {}

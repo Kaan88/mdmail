@@ -86,6 +86,7 @@ impl Page {
         match view.editor.as_ref()? {
             Editor::NewTag if view.original_tag.0 != self.tag_name || view.original_tag.1 != self.tag_colour || !view.hex.is_empty() =>
                 Some(settings::TAG_NEW_CREATE),
+            Editor::Move { parent: Some(_), .. } => Some(SAVE),
             current if view.original.as_ref() != Some(current) || !view.hex.is_empty() => match current {
                 Editor::NewFolder { .. } => Some("server.folder.create"),
                 Editor::RenameFolder { .. } | Editor::EditTag { .. } => Some(SAVE),
@@ -119,6 +120,7 @@ impl Page {
         let same = match (&self.folders_view.editor, &editor) {
             (Some(Editor::NewFolder { anchor: old, .. }), Editor::NewFolder { anchor, .. }) => old == anchor,
             (Some(Editor::RenameFolder { id: old, .. }), Editor::RenameFolder { id, .. })
+            | (Some(Editor::Move { id: old, .. }), Editor::Move { id, .. })
             | (Some(Editor::EditTag { id: old, .. }), Editor::EditTag { id, .. }) => old == id,
             (Some(old), _) => old == &editor,
             _ => false,
@@ -705,6 +707,21 @@ mod tests {
             other.adopt_unsaved(reopened.take_unsaved());
             assert_eq!(other.folder_draft_save(), None);
         }
+    }
+
+    #[test]
+    fn r3_4_move_destination_survives_refocus_and_uses_the_shared_save() {
+        let mut page = mailbox_page();
+        let moved = || Editor::Move { id: "p".into(), choices: vec![("a".into(), "Sent".into())], parent: None };
+        assert!(page.folders_editor(moved(), PARENT));
+        let i = page.row_by_key(settings::page::FOLDERS, PARENT).unwrap();
+        page.apply(page.control_id(i), FormValue::Choice(1));
+        assert!(page.folders_editor(moved(), PARENT));
+        assert!(matches!(&page.folders_view.editor, Some(Editor::Move { parent: Some(id), .. }) if id == "a"));
+        assert_eq!(page.folders_view.reveal.as_deref(), Some(PARENT));
+        assert!(!page.folders_editor(Editor::NewTag, settings::TAG_NEW_NAME));
+        assert_eq!(page.save_inline_editor(), Act::Button(SAVE.into()));
+        assert!(matches!(&page.folders_view.editor, Some(Editor::Move { parent: Some(id), .. }) if id == "a"));
     }
 
     #[test]

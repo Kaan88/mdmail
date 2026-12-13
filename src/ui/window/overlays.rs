@@ -85,7 +85,9 @@ pub(super) struct Overlays {
     pub sheet: Option<Sheet>,
     pub centre: Option<super::centre::Centre>,
     pub approval_notice: Option<Rect>,
-    pub approval_notice_buttons: Vec<Button>,
+    pub tooltip: Option<Rect>,
+    pub drop_refusal: Option<Rect>,
+    overlay_presses: Vec<(Button, Target)>,
     /// The sign-in form is the one "Add account" opened (Escape goes back).
     pub adding: bool,
 }
@@ -93,6 +95,90 @@ pub(super) struct Overlays {
 impl Overlays {
     /// A modal overlay is up (it has the keyboard and every press).
     pub fn modal(&self) -> bool { self.pal.is_some() || self.sheet.is_some() }
+}
+
+#[cfg(test)]
+mod mail_pointer_tests {
+    use super::*;
+
+    #[test]
+    fn r3_2_file_drop_refusal_blocks_clicks_over_mail() {
+        let mut shell = Shell::new(true);
+        shell.file_drop.refusal = Some("Drop files onto an open draft to attach them.");
+        let mut bmp = mdshared_text::Bitmap::new(620, 620);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let r = shell.file_drop_refusal_rect(&mut p, 620., 620.).unwrap();
+        shell.draw_file_drop_refusal(&mut p, 620., 620.);
+        let press = Event::Press { x: r.cx(), y: r.cy(), button: Button::Left, clicks: 1 };
+        assert_eq!(shell.overlay_pointer(&press, None), Some(None));
+        shell.file_drop.refusal = None;
+        let release = Event::Release { x: r.cx(), y: r.cy(), button: Button::Left };
+        assert_eq!(shell.overlay_pointer(&release, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&press, None), None);
+    }
+
+    #[test]
+    fn r3_2_transfer_progress_body_blocks_clicks_over_mail() {
+        let mut shell = Shell::new(true);
+        shell.preview_transfer(super::super::mail_transfer::JobKind::Export);
+        let card = Rect::new(256., 64., 340., 66.);
+        let cancel = Rect::new(518., 75., 66., 30.);
+        let transfer = Some((card, cancel));
+        let press = |x, y| Event::Press { x, y, button: Button::Left, clicks: 1 };
+        assert_eq!(shell.overlay_pointer(&press(card.cx(), card.cy()), transfer), Some(None));
+        assert_eq!(shell.overlay_pointer(&Event::Release { x: 400., y: 500., button: Button::Left }, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&press(cancel.cx(), cancel.cy()), transfer), None);
+    }
+}
+
+impl Shell {
+    fn painted_note_at(&self, x: f32, y: f32) -> bool {
+        self.ov.drop_refusal.is_some_and(|r| self.file_drop.refusal.is_some() && r.contains(x, y))
+            || self.ov.tooltip.is_some_and(|r| r.contains(x, y))
+    }
+
+    pub(super) fn painted_overlay_target(&self, x: f32, y: f32, transfer: Option<(Rect, Rect)>) -> Option<Target> {
+        if self.painted_note_at(x, y) { return Some(Target::OverlayBody); }
+        if let Some((_, cancel)) = transfer.filter(|(card, _)| card.contains(x, y)) {
+            return (!cancel.contains(x, y)).then_some(Target::OverlayBody);
+        }
+        self.toast_at(x, y).or_else(|| self.hidden_approval_hit(x, y).then_some(Target::OverlayBody))
+    }
+
+    /// Own the whole button sequence, even when a toast expires or the pointer leaves its card.
+    pub(super) fn overlay_pointer(&mut self, event: &Event, transfer: Option<(Rect, Rect)>) -> Option<Option<Target>> {
+        let popups = self.popups();
+        let hit = |shell: &Self, x, y| {
+            if popups.owns(event) || shell.modal_open() || shell.cal_modal() { None }
+            else { shell.painted_overlay_target(x, y, transfer) }
+        };
+        match *event {
+            Event::Focus(false) => self.ov.overlay_presses.clear(),
+            Event::Press { x, y, button, .. } => {
+                self.ov.overlay_presses.retain(|(held, _)| *held != button);
+                let target = hit(self, x, y)?;
+                self.ov.overlay_presses.push((button, target));
+                return Some(None);
+            }
+            Event::Release { x, y, button } => {
+                let i = self.ov.overlay_presses.iter().position(|(held, _)| *held == button)?;
+                let (_, pressed) = self.ov.overlay_presses.swap_remove(i);
+                let action = (button == Button::Left && !matches!(pressed, Target::OverlayBody | Target::ToastBody(_))
+                    && hit(self, x, y) == Some(pressed)).then_some(pressed);
+                return Some(action);
+            }
+            Event::PressLost { button } => {
+                let i = self.ov.overlay_presses.iter().position(|(held, _)| *held == button)?;
+                self.ov.overlay_presses.swap_remove(i);
+                return Some(None);
+            }
+            Event::PointerMove { .. } if !self.ov.overlay_presses.is_empty() => return Some(None),
+            Event::Wheel { .. } if hit(self, self.pointer.0, self.pointer.1).is_some() => return Some(None),
+            _ => {}
+        }
+        None
+    }
 }
 
 /// The sheet's tab for a rail view (Mail, Calendar, Contacts, Files; the rest show Mail's).

@@ -153,8 +153,7 @@ impl Shell {
                     self.status = "The folder cannot go there.".as_warning();
                     return;
                 }
-                self.move_folder(cx, &id, &parent);
-                if let Some(page) = self.settings_page.as_mut() { page.close_folders_editor(); }
+                self.move_folder(cx, &id, &parent, true);
                 if self.demo { self.refresh_folder_settings(); }
             }
             (rd::SAVE, Some(Editor::Move { .. })) => self.status = "Choose a folder.".as_warning(),

@@ -68,6 +68,10 @@ struct WrappedSetting {
     dropdown: bool,
 }
 
+impl WrappedSetting {
+    fn above_control(self) -> bool { matches!(self.key, ai::MEMORY_SYNC | ai::ACTION_MODE) }
+}
+
 /// The inline form's style, as the settings mockups draw it (kit `.set-row`, `.seg.neutral`,
 /// `.dropdown`). The sizes are fixed; the colours follow the palette, so they are given when it
 /// is known (`draw_page`, every frame; a change of colour lays nothing out again).
@@ -151,6 +155,7 @@ pub enum InlineEditorTarget {
     Folder(String),
     FolderRole { role: String, target: Option<String> },
     Calendar(calendar::Editor, String),
+    CloseCalendar,
 }
 
 impl InlineEditorTarget {
@@ -158,7 +163,7 @@ impl InlineEditorTarget {
         match self {
             Self::Contact(_) => settings::page::CONTACTS,
             Self::Folder(_) | Self::FolderRole { .. } => settings::page::FOLDERS,
-            Self::Calendar(..) => settings::page::CALENDAR,
+            Self::Calendar(..) | Self::CloseCalendar => settings::page::CALENDAR,
         }
     }
 }
@@ -254,7 +259,9 @@ fn unify(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// A save of every draft in progress: the page and search to come back to, the drafts left.
 /// `forms`: the server sections whose Save this run has already asked for.
-struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str>, inline: Vec<(&'static str, &'static str)> }
+struct SaveRun { back: String, query: String, ready: bool, queue: Vec<Lines>, forms: Vec<&'static str>, inline: Vec<&'static str> }
+
+const INLINE_PAGES: [&str; 3] = [settings::page::CONTACTS, settings::page::FOLDERS, settings::page::CALENDAR];
 
 /// What Settings holds that is not saved: multi-line drafts and the AI page's form (with the
 /// form as it was read). In memory only, and only for the account it was typed for.
@@ -263,8 +270,14 @@ pub struct Unsaved {
     login: Option<String>,
     drafts: Vec<Lines>,
     ai: Option<(crate::assistant::config::Settings, crate::assistant::config::Settings)>,
+    inline: InlineDrafts,
+}
+
+#[derive(Default)]
+struct InlineDrafts {
     contacts: contacts::View,
     folders: Option<(folders::View, String, String)>,
+    calendar: calendar::Draft,
 }
 
 /// Keys whose value lives in the assistant's file or the keystore (`Settings::set` saves
@@ -351,7 +364,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
         "section" if security::has_heading_action(r) => Row::header(" "),
-        "folder-swatches" | "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-space" => Row::header(" "),
+        "folder-swatches" | "wrapped-label" | "wrapped-help" | "wrapped-memory" | "wrapped-actions" | "wrapped-space" => Row::header(" "),
         "section" | "empty" | "filter-space" => Row::header(r.label.clone()),
         "filter-code" => return None,
         "toggle" | "account-folder" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
@@ -1082,7 +1095,7 @@ impl Page {
     /// form: an editor's Done puts its text there). A script or a form being saved is not
     /// counted (its save is on its way).
     pub fn has_unsaved(&self) -> bool {
-        self.has_unsaved_other_than_inline() || self.contacts_view.draft_save().is_some() || self.folder_draft_save().is_some()
+        self.has_unsaved_other_than_inline() || INLINE_PAGES.into_iter().any(|tab| self.inline_dirty_on(tab))
     }
 
     pub(super) fn has_unsaved_other_than_inline(&self) -> bool {
@@ -1093,7 +1106,11 @@ impl Page {
     }
 
     pub(super) fn inline_editor_dirty(&self) -> bool {
-        match self.tab_id() {
+        self.inline_dirty_on(self.tab_id())
+    }
+
+    fn inline_dirty_on(&self, tab: &str) -> bool {
+        match tab {
             settings::page::CONTACTS => self.contacts_view.draft_save().is_some(),
             settings::page::FOLDERS => self.folder_draft_save().is_some(),
             settings::page::CALENDAR => self.calendar_draft_dirty(),
@@ -1129,6 +1146,7 @@ impl Page {
         self.drafts.retain(|d| d.saving.is_some());
         self.contacts_view.discard_draft();
         self.discard_folder_draft();
+        self.calendar_discard_draft();
         if let Some(cache) = &self.srv { crate::server_settings::discard_unsaved(cache); }
         self.load();
     }
@@ -1143,10 +1161,7 @@ impl Page {
         let (saving, queue): (Vec<Lines>, Vec<Lines>) = std::mem::take(&mut self.drafts).into_iter()
             .filter(|d| d.login == login).partition(|d| d.saving.is_some());
         self.drafts = saving;
-        let inline = [
-            self.contacts_view.draft_save().map(|save| (settings::page::CONTACTS, save)),
-            self.folder_draft_save().map(|save| (settings::page::FOLDERS, save)),
-        ].into_iter().flatten().collect();
+        let inline = INLINE_PAGES.into_iter().filter(|tab| self.inline_dirty_on(tab)).collect();
         self.save_run = Some(SaveRun { back: self.tab_id().to_string(), query: self.query.clone(), ready: self.server_ready, queue, forms: vec![], inline });
         if !self.query.is_empty() {
             self.query.clear();
@@ -1162,12 +1177,12 @@ impl Page {
         // the one before: kept when refused (still changed) or saving
         self.stash_lines();
         let run = self.save_run.as_mut()?;
-        if let Some((tab, key)) = run.inline.pop() {
+        if let Some(tab) = run.inline.pop() {
             if !self.open_id(tab) {
                 return Some(Act::Say("The page for this draft is unavailable.".into()));
             }
             self.server_ready = self.srv.is_some();
-            return Some(Act::Button(key.into()));
+            return Some(self.save_inline_editor());
         }
         let Some(d) = run.queue.pop() else { return self.save_next_form() };
         if !self.open_id(&d.tab) {
@@ -1239,27 +1254,33 @@ impl Page {
 
     /// What is unsaved, taken to move into the page that replaces this one.
     pub fn take_unsaved(&mut self) -> Unsaved {
+        self.flush_deferred();
         self.stash_lines();
         let ai = if self.ai_dirty() { self.ai_form.clone().zip(self.ai_saved.clone()) } else { None };
+        let inline = self.take_inline_drafts();
+        Unsaved { login: self.login.clone(), drafts: std::mem::take(&mut self.drafts), ai, inline }
+    }
+
+    fn take_inline_drafts(&mut self) -> InlineDrafts {
         self.contacts_view.retain_draft();
         let folders = (self.folder_draft_save().is_some() || self.folders_view.saving.is_some()).then(|| {
             self.retain_folder_draft();
             (std::mem::take(&mut self.folders_view), std::mem::take(&mut self.tag_name), std::mem::take(&mut self.tag_colour))
         });
-        Unsaved { login: self.login.clone(), drafts: std::mem::take(&mut self.drafts), ai,
-            contacts: std::mem::take(&mut self.contacts_view), folders }
+        InlineDrafts { contacts: std::mem::take(&mut self.contacts_view), folders, calendar: self.take_calendar_draft() }
     }
 
     /// What a page opened before kept, when it was typed for this account: dropped otherwise.
     pub fn adopt_unsaved(&mut self, u: Unsaved) {
         if u.login != self.login { return; }
         self.drafts = u.drafts.into_iter().filter(|d| d.login == self.login).collect();
-        self.contacts_view = u.contacts;
-        if let Some((view, name, colour)) = u.folders {
+        self.contacts_view = u.inline.contacts;
+        if let Some((view, name, colour)) = u.inline.folders {
             self.folders_view = view;
             self.tag_name = name;
             self.tag_colour = colour;
         }
+        self.adopt_calendar_draft(u.inline.calendar);
         if let Some((form, saved)) = u.ai {
             self.ai_form = Some(form);
             self.ai_saved = Some(saved);
@@ -1311,8 +1332,9 @@ impl Page {
                     std::iter::once(row).chain((1..count).map(|_| row_of("wrapped-space", String::new(), "", "", ""))).collect::<Vec<_>>()
                 };
                 let help = self.scope_help(layout.key, &rows[i].desc).unwrap_or_else(|| rows[i].desc.clone());
-                if layout.key == ai::MEMORY_SYNC {
-                    rows.splice(i..i, block("wrapped-memory", layout.label_rows, &rows[i].label, &help));
+                if layout.above_control() {
+                    let kind = if layout.key == ai::MEMORY_SYNC { "wrapped-memory" } else { "wrapped-actions" };
+                    rows.splice(i..i, block(kind, layout.label_rows, &rows[i].label, &help));
                 } else {
                     if layout.help_rows > 0 {
                         rows.splice(i+1..i+1, block("wrapped-help", layout.help_rows, &help, ""));
@@ -1375,7 +1397,7 @@ impl Page {
                 if let Some(layout) = self.wrapped.filter(|layout| layout.key == r.key) {
                     let mut render = r.clone();
                     if layout.label_rows > 0 { render.label.clear(); }
-                    if layout.help_rows > 0 {
+                    if layout.help_rows > 0 || layout.above_control() {
                         render.desc.clear();
                         return form_row(id, &render);
                     }
@@ -1766,6 +1788,9 @@ impl Page {
             else { self.form.show_as_segments(id); }
         }
         // the mockups' Density is four segments (the toolkit would make it a drop-down past 330 px)
+        if self.wrapped.is_some_and(|layout| layout.key == ai::ACTION_MODE && layout.dropdown) {
+            if let Some(i) = self.row_by_key(settings::page::AI, ai::ACTION_MODE) { self.form.show_as_dropdown(self.control_id(i)); }
+        }
         if let Some(id) = self.rows.iter().position(|r| r.kind == "select" && r.key == "density") { self.form.show_as_segments(id as u32); }
         self.decorate_ai_tabs();
         let id_of = |rows: &[SettingRow], key: &str| rows.iter().position(|r| r.kind == "select" && r.key == key).map(|i| i as u32);
@@ -3391,6 +3416,7 @@ impl Page {
         let key = match self.tab_id() {
             settings::page::PRIVACY => Some("readReceiptResponse"),
             settings::page::NOTIFICATIONS => Some(crate::notify::PREVIEW_KEY),
+            settings::page::AI if self.rows.iter().any(|row| row.key == ai::ACTION_MODE) => Some(ai::ACTION_MODE),
             settings::page::AI => Some(ai::MEMORY_SYNC),
             _ => None,
         };
@@ -3408,13 +3434,13 @@ impl Page {
                 p.paragraph_height_wrapped(Face::Ui, size, (width - 20.0).max(1.0), text, mdshared_ui::gfx::Wrap::Anywhere)
             };
             let blocks = |height: f32| ((height + 4.0) / 25.0).ceil() as usize;
-            if key == ai::MEMORY_SYNC {
+            if matches!(key, ai::MEMORY_SYNC | ai::ACTION_MODE) {
                 return wrap_help.then(|| WrappedSetting {
                     key,
                     // A blank toolkit header reserves 38 logical pixels in this inline form.
                     label_rows: ((height(p, &row.label, 13.0) + height(p, &help, 12.0) + 6.0) / 38.0).ceil() as usize,
                     help_rows: 0,
-                    dropdown: false,
+                    dropdown: key == ai::ACTION_MODE && choices + 32.0 > width,
                 });
             }
             (stack_label || wrap_help).then(|| WrappedSetting {
@@ -3458,7 +3484,7 @@ impl Page {
         let clip = p.clip(body);
         for (i, row) in self.rows.iter().enumerate() {
             let (size, ink) = match row.kind.as_str() {
-                "wrapped-label" | "wrapped-memory" => (13.0, pal.text),
+                "wrapped-label" | "wrapped-memory" | "wrapped-actions" => (13.0, pal.text),
                 "wrapped-help" => (12.0, pal.muted),
                 _ => continue,
             };
@@ -3466,7 +3492,7 @@ impl Page {
             let wrap = mdshared_ui::gfx::Wrap::Anywhere;
             let (x, y, width) = (rect.x + 10.0, rect.y + 3.0, (rect.w - 20.0).max(1.0));
             p.paragraph_wrapped(Face::Ui, size, x, y, width, &row.label, ink, wrap);
-            if row.kind == "wrapped-memory" && !row.desc.is_empty() {
+            if matches!(row.kind.as_str(), "wrapped-memory" | "wrapped-actions") && !row.desc.is_empty() {
                 let height = p.paragraph_height_wrapped(Face::Ui, size, width, &row.label, wrap);
                 p.paragraph_wrapped(Face::Ui, 12.0, x, y + height + 3.0, width, &row.desc, pal.muted, wrap);
             }
@@ -5383,6 +5409,31 @@ mod tests {
         page.press(footer.cx(), footer.cy(), Mods::default(), 1);
         page.release(footer.cx(), footer.cy());
         assert!(!page.show_advanced);
+    }
+
+    #[test]
+    fn r3_5_compact_actions_place_the_label_and_approval_note_above_the_choices() {
+        let _scope = settings::CacheScope::new();
+        let mut page = narrow_ai_test_page();
+        page.ai_view.tab = ai::Tab::Assistant;
+        page.load();
+        let mut bmp = mdshared_text::Bitmap::new(520, 610);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let mut m = Metrics::DEFAULT;
+        m.apply_readability(&Settings::with_prefs(json!({"fontSize":"xx-large"}).as_object().unwrap().clone()));
+        page.draw_page(&mut p, &mdshared_ui::theme::LIGHT, Rect::new(104., 40., 416., 570.), &m, false, &mut Animator::new());
+        let actions = page.row_by_key(settings::page::AI, "ai.actions").unwrap();
+        assert_eq!(page.rows[actions].options, ["Off", "Ask first", "Automatic"]);
+        let control = page.form.control_rect(page.form_index(actions).unwrap());
+        let note = page.rows.iter().position(|r| r.kind.starts_with("wrapped-") && r.label == "Actions")
+            .expect("a compact Actions label");
+        assert_eq!(page.rows[note].desc, "Sending and deleting always ask for approval.");
+        let first = page.row_rect_of(note).unwrap();
+        let last = page.row_rect_of(note + page.rows[note].index as usize - 1).unwrap();
+        let h = p.paragraph_height(Face::Ui, 13.0, first.w - 20.0, "Actions")
+            + p.paragraph_height(Face::Ui, 12.0, first.w - 20.0, &page.rows[note].desc) + 6.0;
+        assert!(first.y + h <= control.y && last.bottom() <= control.y);
     }
 
     #[test]

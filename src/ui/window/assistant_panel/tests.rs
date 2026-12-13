@@ -1218,11 +1218,11 @@ fn pr70_1_compact_notice_owns_the_click_and_preserves_approval() {
     let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
     shell.draw_hidden_approval(&mut painter, &frame);
     for clicks in [1, 2] {
-        assert!(shell.hidden_approval_pointer(&Event::Press { x: 390.0, y: 570.0, button: Button::Left, clicks }));
-        assert!(shell.hidden_approval_pointer(&Event::PointerMove { x: 250.0, y: 330.0 }));
-        assert!(shell.hidden_approval_pointer(&Event::Release { x: 250.0, y: 330.0, button: Button::Left }));
+        assert_eq!(shell.overlay_pointer(&Event::Press { x: 390.0, y: 570.0, button: Button::Left, clicks }, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&Event::PointerMove { x: 250.0, y: 330.0 }, None), Some(None));
+        assert_eq!(shell.overlay_pointer(&Event::Release { x: 250.0, y: 330.0, button: Button::Left }, None), Some(None));
     }
-    assert!(!shell.hidden_approval_pointer(&Event::Press { x: 250.0, y: 330.0, button: Button::Left, clicks: 1 }));
+    assert_eq!(shell.overlay_pointer(&Event::Press { x: 250.0, y: 330.0, button: Button::Left, clicks: 1 }, None), None);
     assert_eq!(shell.ai.log.pending, Some(0));
     assert_eq!(reply.unwrap().try_recv(), Err(mpsc::TryRecvError::Empty));
 }

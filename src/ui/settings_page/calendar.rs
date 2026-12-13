@@ -104,6 +104,25 @@ struct Panel {
     custom: bool,
 }
 
+#[derive(Default)]
+pub(super) struct Draft {
+    panel: Option<Panel>,
+    saving: Option<Arc<()>>,
+    error: String,
+}
+
+impl Editor {
+    fn focus(self, id: &str) -> String {
+        match self {
+            Self::New => NAME.into(),
+            Self::Edit => format!("server.cal.rename:{id}"),
+            Self::Reminders => "calendar.add-alert:0".into(),
+            Self::Color => COLOR.into(),
+            Self::Delete => SAVE.into(),
+        }
+    }
+}
+
 impl Panel {
     fn new(editor: Editor, id: &str, epoch: u64, before: Value) -> Self {
         let custom = palette_index(before["color"].as_str().unwrap_or_default()) == CAL_COLORS.len();
@@ -603,6 +622,18 @@ impl Page {
         self.calendar.saving.is_none() && self.calendar.panel.as_ref().is_some_and(|p| p.draft != p.before)
     }
 
+    pub(super) fn take_calendar_draft(&mut self) -> Draft {
+        if !self.calendar_draft_dirty() && self.calendar.saving.is_none() { return Draft::default(); }
+        Draft { panel: self.calendar.panel.take(), saving: self.calendar.saving.take(), error: std::mem::take(&mut self.calendar.error) }
+    }
+
+    pub(super) fn adopt_calendar_draft(&mut self, draft: Draft) {
+        self.calendar.focus = draft.panel.as_ref().map(|p| p.editor.focus(&p.id));
+        self.calendar.panel = draft.panel;
+        self.calendar.saving = draft.saving;
+        self.calendar.error = draft.error;
+    }
+
     pub(in crate::ui) fn calendar_open(&mut self, editor: Editor, id: &str) -> Act {
         self.flush_deferred();
         if self.calendar_waits() {
@@ -611,22 +642,14 @@ impl Page {
         if self.calendar.saving.is_some() {
             return Act::Redraw;
         }
-        let focus = || match editor {
-            Editor::New => NAME.into(),
-            Editor::Edit => format!("server.cal.rename:{id}"),
-            Editor::Reminders => "calendar.add-alert:0".into(),
-            Editor::Color => COLOR.into(),
-            Editor::Delete => SAVE.into(),
-        };
         if let Some(panel) = &self.calendar.panel {
             if panel.editor == editor && panel.id == id {
-                self.calendar.focus = Some(focus());
+                self.calendar.focus = Some(editor.focus(id));
                 return Act::Redraw;
             }
             if self.calendar_draft_dirty() {
                 return Act::ReplaceInline(InlineEditorTarget::Calendar(editor, id.into()));
             }
-            return Act::Say("Save or cancel the open calendar editor first.".into());
         }
         let Some(cache) = &self.srv else {
             return Act::None;
@@ -653,21 +676,25 @@ impl Page {
         }
         self.calendar.error.clear();
         self.calendar.panel = Some(Panel::new(editor, id, epoch, before));
-        self.calendar.focus = Some(focus());
+        self.calendar.focus = Some(editor.focus(id));
         self.load();
         Act::Redraw
     }
 
     pub(super) fn calendar_cancel_editor(&mut self) -> Act {
+        self.calendar_discard_draft();
+        self.load();
+        Act::Redraw
+    }
+
+    pub(super) fn calendar_discard_draft(&mut self) {
         if self.calendar.saving.is_some() {
-            return Act::Redraw;
+            return;
         }
         if let Some(panel) = self.calendar.panel.take() {
             self.calendar.focus = Some(if panel.id.is_empty() { HEADING.into() } else { format!("calset:{}", panel.id) });
             self.calendar.error.clear();
-            self.load();
         }
-        Act::Redraw
     }
 
     pub(super) fn calendar_apply(&mut self, key: &str, value: &FormValue) -> Option<Act> {
@@ -992,10 +1019,13 @@ impl Page {
             return None;
         }
         if *key == KeyName::Escape {
+            if repeat { return Some(Act::None); }
             if self.calendar.cancel() {
                 return Some(Act::Redraw);
             }
             if self.calendar.panel.is_some() {
+                self.flush_deferred();
+                if self.calendar_draft_dirty() { return Some(Act::ReplaceInline(InlineEditorTarget::CloseCalendar)); }
                 return Some(self.calendar_cancel_editor());
             }
         }
@@ -1418,6 +1448,57 @@ mod tests {
                 }])
             });
         (client, writes)
+    }
+
+    #[test]
+    fn r3_1_calendar_drafts_survive_same_account_settings_reopen() {
+        for (editor, id, key, value, property) in [
+            (Editor::New, "", NAME, FormValue::Text("Calendar draft R3".into()), "name"),
+            (Editor::Edit, "a", "server.cal.rename:a", FormValue::Text("Family draft".into()), "name"),
+            (Editor::Color, "a", COLOR, FormValue::Choice(2), "color"),
+        ] {
+            let mut original = page();
+            original.login = Some("first-account".into());
+            assert_eq!(original.calendar_open(editor, id), Act::Redraw);
+            original.calendar_apply(key, &value);
+            let changed = original.calendar.panel.as_ref().unwrap().draft[property].clone();
+            assert!(original.calendar_draft_dirty());
+            let mut restored = page();
+            restored.login = original.login.clone();
+            restored.adopt_unsaved(original.take_unsaved());
+            let panel = restored.calendar.panel.as_ref().expect("inline draft survived Mail → Settings");
+            assert_eq!((panel.editor, panel.id.as_str(), &panel.draft[property]), (editor, id, &changed));
+            assert!(restored.has_unsaved());
+            restored.begin_save();
+            assert!(matches!(restored.save_next_draft(), Some(Act::CalendarSave(..))));
+            restored.end_save();
+            let mut other = page();
+            other.login = Some("second-account".into());
+            other.adopt_unsaved(restored.take_unsaved());
+            assert!(other.calendar.panel.is_none());
+        }
+    }
+
+    #[test]
+    fn r3_3_escape_repeat_after_confirmation_keeps_the_calendar_draft() {
+        let mut page = page();
+        page.calendar_open(Editor::New, "");
+        page.calendar_apply(NAME, &FormValue::Text("Calendar draft R3".into()));
+        assert!(matches!(page.calendar_open(Editor::Edit, "a"), Act::ReplaceInline(_)));
+        // The window's save dialog consumed the first Escape. Deliver the held key's next event.
+        page.key_with_repeat(&KeyName::Escape, Mods::default(), None, true);
+        assert_eq!(page.calendar.panel.as_ref().unwrap().draft["name"], "Calendar draft R3");
+        page.key_with_repeat(&KeyName::Escape, Mods::default(), None, false);
+        assert!(page.calendar_draft_dirty(), "a fresh Escape needs an explicit decision too");
+    }
+
+    #[test]
+    fn r3_6_a_clean_calendar_editor_is_replaced_without_a_prompt() {
+        let mut page = page();
+        assert_eq!(page.calendar_open(Editor::New, ""), Act::Redraw);
+        assert_eq!(page.calendar_open(Editor::Edit, "a"), Act::Redraw);
+        let editor = page.calendar.panel.as_ref().unwrap();
+        assert_eq!((editor.editor, editor.id.as_str()), (Editor::Edit, "a"));
     }
 
     #[test]

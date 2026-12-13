@@ -295,14 +295,15 @@ impl Shell {
         self.toasts.hits.iter().map(|(_, toast)| toast.rect)
     }
 
-    /// What of a toast is at `x, y`: the Undo link of the sending toast, or a toast's close button.
+    /// Hit the whole painted card. Only currently active toasts expose their controls.
     pub(super) fn toast_at(&self, x: f32, y: f32) -> Option<Target> {
         let undo_key = if self.undo_offered() { self.toasts.key } else { None };
         for (key, rt) in &self.toasts.hits {
-            if !self.toasts.stack.current().any(|(k, _)| k == *key) { continue; }
-            match rt.hit(x, y) {
-                Some(ToastHit::Action) if Some(*key) == undo_key => return Some(Target::Undo),
-                Some(ToastHit::Action) => {
+            let Some(hit) = rt.hit(x, y) else { continue; };
+            if !self.toasts.stack.current().any(|(k, _)| k == *key) { return Some(Target::ToastBody(*key)); }
+            match hit {
+                ToastHit::Action if Some(*key) == undo_key => return Some(Target::Undo),
+                ToastHit::Action => {
                     if let Some((id, _)) = self.toasts.send_restore_toast.filter(|(_, toast)| toast == key) {
                         return Some(Target::RetryUndoSend(id));
                     }
@@ -313,9 +314,10 @@ impl Shell {
                         return Some(Target::UndoMail(*seq));
                     }
                 }
-                Some(ToastHit::Close) => return Some(Target::ToastClose(*key)),
-                _ => {}
+                ToastHit::Close => return Some(Target::ToastClose(*key)),
+                ToastHit::Body => {}
             }
+            return Some(Target::ToastBody(*key));
         }
         None
     }
@@ -458,32 +460,6 @@ impl Shell {
                 || self.toasts.undo_key(seq).is_some_and(|key| self.toasts.stack.current().any(|(k, _)| k == key)))
     }
 
-    pub(super) fn toast_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
-        let toast_target = |t| matches!(t, Target::Undo | Target::UndoMail(_) | Target::StatusAction(_) | Target::ToastClose(_));
-        let pressed = self.pressed.filter(|&t| toast_target(t));
-        match *event {
-            Event::Press { x, y, button: Button::Left, .. } => {
-                let Some(target) = self.toast_at(x, y) else { return false };
-                self.pressed = Some(target);
-            }
-            Event::Release { x, y, button: Button::Left } if pressed.is_some() => {
-                self.pressed = None;
-                if let Some(target) = pressed.filter(|&t| Some(t) == self.toast_at(x, y)) { self.activate(cx, target); }
-            }
-            Event::PressLost { .. } if pressed.is_some() => self.pressed = None,
-            Event::PointerMove { x, y } => {
-                let target = self.toast_at(x, y);
-                if target.is_none() && !self.hover.is_some_and(toast_target) { return false; }
-                self.hover = target;
-                cx.request_redraw_all();
-                return target.is_some();
-            }
-            _ => return false,
-        }
-        cx.request_redraw_all();
-        true
-    }
-
     /// Whether anything of the toasts is on screen or on its way.
     pub(super) fn toasts_shown(&self) -> bool { !self.toasts.stack.is_empty() }
 }
@@ -506,6 +482,35 @@ fn select_retry_scope<'a>(ids: &'a [String], scope: &[(String, String)], real_id
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3_2_status_toast_body_keeps_unread_mail_untouched() {
+        let mut shell = Shell::new(true);
+        let mut bmp = mdshared_text::Bitmap::new(620, 620);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+        let page = Rect::new(104., 40., 516., 580.);
+        let text = "Changes saved to this computer.";
+        let rt = mdshared_ui::overlay::Bubble::toast_with(&mut p, page, None, text, None, None, true);
+        let key = shell.toasts.stack.show(Toast::new(text).closable(true), None);
+        let close = rt.close.unwrap();
+        let (x, y) = (365., 575.);
+        assert_eq!(rt.hit(x, y), Some(ToastHit::Body));
+        shell.toasts.hits.push((key, rt));
+        assert_eq!(shell.toast_at(close.cx(), close.cy()), Some(Target::ToastClose(key)));
+        shell.mlist.rebuild((0..12).map(|i| mail::Mail { id: i.to_string(), unread: true, ..Default::default() }).collect());
+        let press = Event::Press { x, y, button: Button::Left, clicks: 1 };
+        let release = Event::Release { x, y, button: Button::Left };
+        let pressed = shell.overlay_pointer(&press, None);
+        shell.toasts.hits.clear(); // the status can disappear between press and release
+        let released = shell.overlay_pointer(&release, None);
+        if pressed.is_none() && released.is_none() {
+            shell.mlist.click(5, Mods::default());
+            mail::mark_read_local(&mut shell.mlist.rows, "5");
+        }
+        assert_eq!(shell.mlist.rows.iter().filter(|row| row.unread).count(), 12);
+        assert_eq!((pressed, released), (Some(None), Some(None)));
+    }
 
     #[test]
     fn rereview_retry_indexes_message_ids_once() {

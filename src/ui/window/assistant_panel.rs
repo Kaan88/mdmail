@@ -1014,31 +1014,6 @@ impl Shell {
         p.paragraph(Face::Ui, small, notice.x + 12.0, notice.y + 14.0 + title_h, w - 24.0, help, pal.muted);
     }
 
-    pub(super) fn hidden_approval_pointer(&mut self, event: &Event) -> bool {
-        // A press belongs to the notice until its release even if the pointer leaves the
-        // card, the window grows, or the approval is resolved in the meantime.
-        match *event {
-            Event::Release { button, .. } | Event::PressLost { button } => {
-                let captured = &mut self.ov.approval_notice_buttons;
-                let Some(i) = captured.iter().position(|held| *held == button) else { return false; };
-                captured.swap_remove(i);
-                return true;
-            }
-            Event::Focus(false) => {
-                self.ov.approval_notice_buttons.clear();
-                return false;
-            }
-            Event::PointerMove { .. } if !self.ov.approval_notice_buttons.is_empty() => return true,
-            _ => {}
-        }
-        let Some((x, y)) = popup::event_point(event, self.pointer) else { return false; };
-        if !self.hidden_approval_hit(x, y) || self.popups().owns(event) || self.toast_at(x, y).is_some() { return false; }
-        if let Event::Press { button, .. } = *event {
-            if !self.ov.approval_notice_buttons.contains(&button) { self.ov.approval_notice_buttons.push(button); }
-        }
-        true
-    }
-
     pub(super) fn hidden_approval_hit(&self, x: f32, y: f32) -> bool {
         self.ov.approval_notice.is_some_and(|r| r.contains(x, y)) && self.ai_open_intent() && self.ai.log.pending.is_some()
     }
