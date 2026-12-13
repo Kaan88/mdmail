@@ -124,8 +124,10 @@ pub(crate) fn handles(key: &str) -> bool {
 impl Page {
     pub(super) fn contacts_rows(&self, rows: Vec<SettingRow>, prefs: &settings::Settings) -> Vec<SettingRow> {
         let mut out = Vec::new();
-        let cache = self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
+        // hidden_reason locks the server cache itself: ask it before taking the lock below, or a
+        // live session (capabilities known) waits on its own lock and the window freezes
         let unavailable = self.hidden_reason(settings::page::CONTACTS).is_some();
+        let cache = self.srv.as_ref().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
         let error = cache
             .as_ref()
             .filter(|_| !self.server_ready && !self.server_loading)
@@ -661,6 +663,21 @@ mod tests {
         page.server_ready = true;
         page.load();
         page
+    }
+
+    #[test]
+    fn contacts_page_with_live_capabilities_builds_without_relocking_the_server_cache() {
+        // A live session knows its capabilities, so hidden_reason locks the server cache. Building
+        // the rows used to hold that lock already: the UI thread waited on itself (2026-12-14).
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut page = page();
+            page.set_caps(Some(crate::ui::settings_page::Caps { contacts: true, ..Default::default() }));
+            page.load();
+            let _ = done.send(page.rows.iter().any(|r| r.key == NEW_BOOK));
+        });
+        let shown = finished.recv_timeout(std::time::Duration::from_secs(30)).expect("the Contacts page deadlocked");
+        assert!(shown, "the address books are listed");
     }
 
     fn index(page: &Page, key: &str) -> usize {
