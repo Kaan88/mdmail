@@ -317,6 +317,7 @@ pub(super) struct TemplateState {
 struct TemplateEdit {
     before: TemplateState,
     after: TemplateState,
+    added: [Vec<crate::recipients::Recipient>; 3],
     undone: bool,
 }
 
@@ -396,6 +397,7 @@ pub struct Composer {
     pub save_note: String,
     pub save_error: bool,
     pub recipient_required: bool,
+    pub recipient_invalid: Option<Fld>,
     pub copy_notice: bool,
     pub recovery_failed: bool,
     /// The body changed since it was last copied into `rte` (`sync_body`).
@@ -566,6 +568,7 @@ impl Composer {
             save_note: String::new(),
             save_error: false,
             recipient_required: false,
+            recipient_invalid: None,
             copy_notice: false,
             body_dirty: false,
             from_override: None,
@@ -621,13 +624,33 @@ impl Composer {
         }
     }
 
+    pub(super) fn recipient_error(&self, field: Fld) -> Option<String> {
+        if self.recipient_invalid == Some(field) {
+            return compose::invalid_recipient_message(&self.text(field));
+        }
+        (field == Fld::To && self.recipient_required && [Fld::To, Fld::Cc, Fld::Bcc].into_iter()
+            .all(|field| self.text(field).trim().is_empty())).then(|| compose::RECIPIENT_REQUIRED.into())
+    }
+
     /// Sets a field's whole content (recipients become chips).
     pub fn set_text(&mut self, f: Fld, t: &str) {
         if f == Fld::Subject { return self.fields[f as usize].0.field_mut().set_text(t); }
-        self.recip[f as usize] = crate::chips::commit("", t);
+        self.set_recipient_chips(f, crate::chips::commit("", t));
         self.fields[f as usize].0.field_mut().set_text("");
         self.sugg = None;
         self.armed = None;
+    }
+
+    pub(super) fn set_recipient_chips(&mut self, field: Fld, chips: String) {
+        let index = field as usize;
+        if !self.template_edits.is_empty() && self.recip[index] != chips {
+            let current = crate::recipients::parse_list(&chips);
+            // Once removed by the writer, an address typed again belongs to the writer.
+            for edit in self.template_edits.iter_mut().filter(|edit| !edit.undone) {
+                edit.added[index].retain(|recipient| current.contains(recipient));
+            }
+        }
+        self.recip[index] = chips;
     }
 
     /// The chips of a recipient field.
@@ -654,14 +677,14 @@ impl Composer {
         let input = self.input(f).to_string();
         if crate::chips::is_pasted_list(&input) {
             if let Some((list, rest)) = crate::chips::paste(&self.recip[i], &input) {
-                self.recip[i] = list;
+                self.set_recipient_chips(f, list);
                 self.fields[i].0.field_mut().set_text(&rest);
                 self.sugg = None;
                 return;
             }
         }
         if input.ends_with([',', ';']) {
-            self.recip[i] = crate::chips::commit(&self.recip[i], input.trim_end_matches([',', ';']));
+            self.set_recipient_chips(f, crate::chips::commit(&self.recip[i], input.trim_end_matches([',', ';'])));
             self.fields[i].0.field_mut().set_text("");
             self.sugg = None;
             return;
@@ -691,7 +714,7 @@ impl Composer {
         let Some(x) = s.list.get(i) else { return false };
         let empty = Sources::default();
         let Some(list) = crate::chips::insert(&self.recip[s.fld as usize], x, src.unwrap_or(&empty)) else { return false };
-        self.recip[s.fld as usize] = list;
+        self.set_recipient_chips(s.fld, list);
         self.fields[s.fld as usize].0.field_mut().set_text("");
         true
     }
@@ -710,7 +733,7 @@ impl Composer {
     }
 
     pub fn remove_chip(&mut self, f: Fld, i: usize) {
-        self.recip[f as usize] = crate::chips::remove(&self.recip[f as usize], i);
+        self.set_recipient_chips(f, crate::chips::remove(&self.recip[f as usize], i));
         self.armed = None;
     }
 
@@ -718,7 +741,7 @@ impl Composer {
     pub fn edit_chip(&mut self, f: Fld, i: usize) {
         let input = self.input(f).to_string();
         if let Some((list, typed)) = crate::chips::edit_chip(&self.recip[f as usize], &input, i) {
-            self.recip[f as usize] = list;
+            self.set_recipient_chips(f, list);
             if let Some(t) = typed { self.fields[f as usize].0.field_mut().set_text(&t); }
         }
         self.armed = None;
@@ -731,7 +754,7 @@ impl Composer {
         let open = self.sugg.as_ref().is_some_and(|s| s.fld == f && !s.list.is_empty());
         let input = self.input(f).to_string();
         if crate::chips::blur_commits(&input, open) {
-            self.recip[f as usize] = crate::chips::commit(&self.recip[f as usize], &input);
+            self.set_recipient_chips(f, crate::chips::commit(&self.recip[f as usize], &input));
             self.fields[f as usize].0.field_mut().set_text("");
         }
         if self.sugg.as_ref().is_some_and(|s| s.fld == f) { self.sugg = None; }
@@ -831,9 +854,18 @@ impl Composer {
 
     pub(super) fn record_template(&mut self, before: TemplateState) {
         let after = self.template_state();
+        let added = std::array::from_fn(|i| {
+            let mut previous = crate::recipients::parse_list(&before.recip[i]);
+            crate::recipients::parse_list(&after.recip[i]).into_iter().filter(|recipient| {
+                if let Some(index) = previous.iter().position(|old| old == recipient) {
+                    previous.remove(index);
+                    false
+                } else { true }
+            }).collect()
+        });
         self.template_edits.retain(|edit| !edit.undone);
         if self.template_edits.len() == 32 { self.template_edits.remove(0); }
-        self.template_edits.push(TemplateEdit { before, after, undone: false });
+        self.template_edits.push(TemplateEdit { before, after, added, undone: false });
     }
 
     fn template_history(&mut self, redo: bool) -> bool {
@@ -856,6 +888,7 @@ impl Composer {
         if !same_body { return false; }
         from.doc = doc.clone();
         let (from, to) = (from.clone(), to.clone());
+        let added = edit.added.clone();
         edit.undone = !redo;
         if from.doc != to.doc {
             use mdshared_ui::textarea::MenuAction;
@@ -873,14 +906,26 @@ impl Composer {
             if let Some(rich) = &mut self.rich_body { rich.select(selection); }
         }
         for (i, field) in Fld::ALL.into_iter().enumerate() {
-            if self.input(field) == from.text[i] {
+            if from.text[i] != to.text[i] && self.input(field) == from.text[i] {
                 self.fields[i].0.field_mut().set_text(&to.text[i]);
             }
         }
-        for (i, recipients) in self.recip.iter_mut().enumerate() {
-            if *recipients == from.recip[i] { recipients.clone_from(&to.recip[i]); }
+        for (field, introduced) in [Fld::To, Fld::Cc, Fld::Bcc].into_iter().zip(added) {
+            if introduced.is_empty() { continue; }
+            let mut recipients = crate::recipients::parse_list(&self.recip[field as usize]);
+            for address in introduced {
+                let current = recipients.iter().position(|recipient| recipient == &address);
+                match (redo, current) {
+                    (true, None) => recipients.push(address),
+                    (false, Some(index)) => { recipients.remove(index); }
+                    _ => {}
+                }
+            }
+            self.set_recipient_chips(field, crate::recipients::format_list(&recipients));
         }
-        if self.show_cc == from.show_cc { self.show_cc = to.show_cc || self.recip[1..].iter().any(|s| !s.is_empty()); }
+        if self.show_cc == from.show_cc {
+            self.show_cc = to.show_cc || [Fld::Cc, Fld::Bcc].into_iter().any(|field| !self.text(field).is_empty());
+        }
         if self.template_sender() == from.sender {
             self.from_index = compose::identity_by(&to.sender.identity, &to.sender.address).unwrap_or(to.sender.index);
             self.from_chosen = to.sender.chosen;
@@ -1466,7 +1511,7 @@ impl Composer {
     /// Puts back what `check_send` changed in the fields (typed recipients committed).
     pub fn show_form(&mut self, f: &Fields) {
         for (i, t) in [&f.to, &f.cc, &f.bcc].into_iter().enumerate() {
-            self.recip[i] = t.clone();
+            self.set_recipient_chips(Fld::ALL[i], t.clone());
             if self.fields[i].0.text() != f.typed[i] { self.fields[i].0.field_mut().set_text(&f.typed[i]); }
         }
         if self.input(Fld::Subject) != f.subject { self.fields[Fld::Subject as usize].0.field_mut().set_text(&f.subject); }
@@ -2070,18 +2115,84 @@ impl Composer {
     pub(super) fn refresh_signature(&mut self) {
         self.sync_body();
         // A custom address still uses the selected identity for submission.
-        if !compose::apply_signature(self.from_index as i32) { return; }
-        let selection = self.body.selection();
-        self.reload_body();
-        let text = self.body.text();
-        let at_boundary = |mut at: usize| {
-            at = at.min(text.len());
-            while !text.is_char_boundary(at) { at -= 1; }
-            at
-        };
-        let selection = at_boundary(selection.start)..at_boundary(selection.end);
-        self.body.select_range(selection.clone());
-        if let Some(rich) = self.rich_body.as_mut() { rich.select(selection); }
+        let Some(change) = compose::change_signature(self.from_index as i32) else { return };
+        if let Some(rich) = self.rich_body.as_mut() {
+            rich.apply_format(|editor| editor.rebase_signature(&change));
+            self.sync_rich_preview();
+            self.body_dirty = true;
+            self.sync_body();
+        } else {
+            self.rebase_textarea_signature(&change);
+        }
+        for edit in &mut self.template_edits {
+            for state in [&mut edit.before, &mut edit.after] {
+                change.apply(&mut state.doc, &mut Default::default());
+            }
+        }
+    }
+
+    fn rebase_textarea_signature(&mut self, change: &compose::SignatureChange) {
+        use crate::rte::quote::{self, QuoteView};
+
+        let note = self.note.clone();
+        let note_error = self.note_error;
+        let mut current = 0;
+        self.seal_body_edit();
+        while self.body.undo() {
+            self.take_body_undo_events();
+            self.body_dirty = true;
+            self.sync_body();
+            current += 1;
+        }
+        // TextArea's native operations own their history. Replay those existing revisions
+        // with the automatic signature rebased, retaining the redo branch and selections.
+        let mut revisions = Vec::new();
+        loop {
+            let original = self.body.text();
+            let selection = self.body.selection();
+            let mut doc = crate::rte::doc();
+            change.apply(&mut doc, &mut Default::default());
+            let (text, quote) = QuoteView::lift(&self.writing_projection(&doc, original));
+            let (start, end, after) = quote::edit_region(original, &text);
+            let mapped = |at: usize| {
+                if at <= start { at } else if at >= end { after + at - end } else { start }
+            };
+            revisions.push((doc, text, quote, mapped(selection.start)..mapped(selection.end)));
+            if !self.body.redo() { break; }
+            self.take_body_undo_events();
+            self.body_dirty = true;
+            self.sync_body();
+        }
+        let mut steps_after = 0;
+        for (i, (doc, text, quote, selection)) in revisions.into_iter().enumerate() {
+            let changed = if i == 0 {
+                self.set_textarea_body(&text);
+                self.pending_quote_fold = None;
+                false
+            } else {
+                let (from, to, end) = quote::edit_region(self.body.text(), &text);
+                let changed = self.body.replace_range(from..to, &text[from..end]);
+                self.take_body_undo_events();
+                changed
+            };
+            if i > current && changed { steps_after += 1; }
+            self.body.select_range(selection);
+            self.keep_body_snapshot(self.writing_state(), &doc, quote.as_ref());
+            self.quote = quote;
+            self.rich_body_text = Some(text);
+            self.body_dirty = false;
+            compose::commit_rich_document(doc);
+        }
+        for _ in 0..steps_after {
+            self.body.undo();
+            self.take_body_undo_events();
+            self.body_dirty = true;
+            self.sync_body();
+        }
+        self.note = note;
+        self.note_error = note_error;
+        self.images_dirty.set(true);
+        self.spelling.body_changed();
     }
 
     fn reload_body_with_editor(&mut self, rich_enabled: bool) {
@@ -2633,6 +2744,10 @@ pub struct SendWarn {
     pub hover: Option<Part>,
     /// The dialog part the left button went down on (a click is a press and a release on it).
     pub pressed: Option<Part>,
+    pub scroll: f32,
+    pub scroll_max: f32,
+    scroll_track: Rect,
+    pub(super) needs_scroll: bool,
 }
 
 /// What the window does with an event while the send warnings dialog is up (`Composer::warn_event`).
@@ -2695,6 +2810,10 @@ impl Composer {
                     KeyName::Tab => { w.step(!kp.mods.shift); WarnDo::Take(true) }
                     // the arrows only come back to Back to editing: Send anyway takes a Tab or a click
                     KeyName::Left | KeyName::Up | KeyName::Right | KeyName::Down => { w.focus = Part::WarnBack; w.kbd = true; WarnDo::Take(true) }
+                    KeyName::PageUp if w.scroll_max > 0.0 => w.scroll_by(-w.scroll_track.h * 0.8),
+                    KeyName::PageDown if w.scroll_max > 0.0 => w.scroll_by(w.scroll_track.h * 0.8),
+                    KeyName::Home if w.scroll_max > 0.0 => w.scroll_by(-w.scroll_max),
+                    KeyName::End if w.scroll_max > 0.0 => w.scroll_by(w.scroll_max),
                     KeyName::Escape if !kp.repeat => WarnDo::Act(Part::WarnBack),
                     // a held key repeats: only the press itself acts (a repeat would send)
                     KeyName::Enter | KeyName::Space if !kp.repeat => {
@@ -2706,6 +2825,7 @@ impl Composer {
             }
             // typed text, the wheel, the other buttons, a native child (the reader's page) asking
             // for the keyboard: nothing behind the dialog gets them
+            Event::Wheel { dy, .. } if w.scroll_max > 0.0 => w.scroll_by(-dy),
             Event::Press { .. } | Event::Release { .. } | Event::Wheel { .. } | Event::Text(_) | Event::Preedit(_) | Event::ChildFocus(_) => WarnDo::Take(false),
             _ => WarnDo::Window,
         }
@@ -2713,6 +2833,25 @@ impl Composer {
 }
 
 impl SendWarn {
+    fn scroll_by(&mut self, dy: f32) -> WarnDo {
+        self.scroll = (self.scroll + dy).clamp(0.0, self.scroll_max);
+        WarnDo::Take(true)
+    }
+
+    fn rows(&self) -> Vec<(&str, &str)> {
+        match self.kind {
+            WarnKind::Confirm => Vec::new(),
+            WarnKind::Combined => self.msg.lines().map(|line| {
+                if let Some(detail) = line.strip_prefix("The original's attachments are not attached. ") {
+                    ("The original's attachments are not attached.", detail)
+                } else if let Some(detail) = line.strip_prefix("Still to fill in: ") {
+                    ("Still to fill in", detail)
+                } else { (line, "") }
+            }).collect(),
+            WarnKind::Placeholder => vec![("Still to fill in", self.title.strip_prefix("Still to fill in: ").unwrap_or(&self.title))],
+            _ => vec![(&self.title, &self.msg)],
+        }
+    }
     /// The dialog for `check_send`'s stop text, when it is a warning to confirm (not an error).
     pub fn classify(text: &str, at: Option<i64>) -> Option<SendWarn> {
         const ADVICE: [&str; 3] = ["Press Send again to send anyway.", "Choose Schedule send again for the same time to schedule anyway.", "Press Send again to send."];
@@ -2734,7 +2873,8 @@ impl SendWarn {
         } else {
             return None;
         };
-        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None })
+        Some(SendWarn { kind, title, msg, at, dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None,
+            scroll: 0.0, scroll_max: 0.0, scroll_track: Rect::default(), needs_scroll: false })
     }
 
     /// The dialog's title.
@@ -2757,7 +2897,8 @@ impl SendWarn {
     /// editing the default; asked every time until the composer is sent or changed.
     pub fn missing(why: &str, at: Option<i64>) -> SendWarn {
         SendWarn { kind: WarnKind::Missing, title: "The original's attachments are not attached.".into(), msg: why.to_string(), at,
-            dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None }
+            dont: false, focus: Part::WarnBack, kbd: false, hover: None, pressed: None,
+            scroll: 0.0, scroll_max: 0.0, scroll_track: Rect::default(), needs_scroll: false }
     }
 }
 
@@ -2773,37 +2914,62 @@ pub(super) fn warn_dialog(heading: &str, content_h: f32) -> super::dialog::Dialo
 
 /// Draws the send warnings dialog over the window and lays out its parts.
 fn draw_warn(p: &mut Painter, pal: &Palette, window: Rect, c: &mut Composer, high_contrast: bool) {
+    use mdshared_ui::gfx::Wrap;
     use mdshared_ui::infobar::{self, InfoBar, Severity};
     // this frame's parts only (nothing else clears them while another view is up)
     c.parts.retain(|(p, _)| !matches!(p, Part::WarnDont | Part::WarnBack | Part::WarnSend));
     let Some(w) = c.warn.clone() else { return };
-    let inner_w = WARN_W - 2.0 * mdshared_ui::overlay::DIALOG_PAD;
-    // the row's own icon, as the mockup has them (the attachment's clip)
-    let bars = match w.kind {
-        WarnKind::Confirm => Vec::new(),
-        WarnKind::Combined => w.msg.lines().map(|line| InfoBar::new(Severity::Warning, line, "").closable(false)).collect(),
-        WarnKind::Attachment | WarnKind::Missing => vec![InfoBar::new(Severity::Warning, &w.title, &w.msg).closable(false).icon(icons::CLIP)],
-        _ => vec![InfoBar::new(Severity::Warning, &w.title, &w.msg).closable(false)],
-    };
-    let bar_heights: Vec<_> = bars.iter().map(|bar| bar.height(p, inner_w)).collect();
+    let nominal = mdshared_ui::overlay::dialog_card(WARN_W, 0.0, window.w, window.h);
+    let inner_w = nominal.w - 2.0 * mdshared_ui::overlay::DIALOG_PAD;
+    let detail_w = (inner_w - 56.0).max(1.0);
+    let rows = w.rows();
+    let row_heights: Vec<_> = rows.iter().map(|(_, details)| {
+        44.0 + p.paragraph_height_wrapped(Face::Ui, tk::TEXT, detail_w, details, Wrap::Anywhere)
+    }).collect();
     // a warning no setting turns off has no "Don't warn me" check
     let check_h = if w.kind.check_label().is_empty() { 0.0 } else { 30.0 };
-    let content_h = bar_heights.iter().map(|h| h + 8.0).sum::<f32>() + check_h;
+    let rows_h = row_heights.iter().map(|h| h + 8.0).sum::<f32>();
+    let row_view_h = rows_h.min((window.h - 180.0 - check_h).max(40.0));
+    let content_h = row_view_h + check_h;
     let dlg = warn_dialog(w.heading(), content_h);
     let is = |part| w.hover == Some(part);
-    let look = super::dialog::Look { disabled: 0,
+    let viewport_limit = (window.h - 180.0 - check_h).max(40.0);
+    let needs_scroll = rows_h > viewport_limit && w.scroll < rows_h - viewport_limit - 0.5 && (w.needs_scroll || w.scroll_max == 0.0);
+    let look = super::dialog::Look { disabled: if needs_scroll { 2 } else { 0 },
         hover: if is(Part::WarnBack) { Some(0) } else if is(Part::WarnSend) { Some(1) } else { None },
         pressed: match w.pressed { Some(Part::WarnBack) => Some(0), Some(Part::WarnSend) => Some(1), _ => None },
         focus: (w.kbd || high_contrast).then_some(if w.focus == Part::WarnSend { 1 } else { 0 }).filter(|_| w.focus != Part::WarnDont),
     };
     let (frame, _) = dlg.frame(p, pal, window, 13.0, look, 1.0, super::kit::key("send-warn"));
-    let (x, mut y) = (frame.content.x, frame.content.y);
+    let (x, y) = (frame.content.x, frame.content.y);
     let inner_w = frame.content.w;
-    for (b, bar_h) in bars.iter().zip(bar_heights) {
-        let r = Rect::new(x, y, inner_w, bar_h);
-        infobar::draw_infobar_with(p, pal, r, b, infobar::Look { high_contrast, ..Default::default() });
-        y += bar_h + 8.0;
+    let viewport = Rect::new(x, y, inner_w, row_view_h.min((frame.content.h - check_h).max(0.0)));
+    let scroll_max = (rows_h - viewport.h).max(0.0);
+    let scroll = w.scroll.min(scroll_max);
+    let track = Rect::new(viewport.right() - 5.0, viewport.y, 5.0, viewport.h);
+    if let Some(w) = &mut c.warn {
+        w.scroll = scroll;
+        w.scroll_max = scroll_max;
+        w.scroll_track = track;
+        w.needs_scroll = needs_scroll;
     }
+    let clip = p.clip(viewport);
+    let mut top = y - scroll;
+    for ((title, details), height) in rows.into_iter().zip(row_heights) {
+        let width = inner_w - if scroll_max > 0.0 { 9.0 } else { 0.0 };
+        let bar = InfoBar::new(Severity::Warning, title, "").closable(false);
+        let bar = if matches!(w.kind, WarnKind::Attachment | WarnKind::Missing) { bar.icon(icons::CLIP) } else { bar };
+        let r = Rect::new(x, top, width, height);
+        infobar::draw_infobar_with(p, pal, r, &bar, infobar::Look { high_contrast, ..Default::default() });
+        p.paragraph_wrapped(Face::Ui, tk::TEXT, x + 36.0, top + 35.0, detail_w, details, pal.text, Wrap::Anywhere);
+        top += height + 8.0;
+    }
+    p.restore(clip);
+    if scroll_max > 0.0 {
+        let thumb_h = (viewport.h * viewport.h / rows_h).max(14.0).min(viewport.h);
+        p.rbox(Rect::new(track.x, track.y + (track.h - thumb_h) * scroll / scroll_max, track.w, thumb_h), tk::RADIUS_SM.min(track.w / 2.0), pal.muted);
+    }
+    let y = viewport.bottom();
     // the check: "Don't warn me ... again"
     let label = w.kind.check_label();
     let chk = Rect::new(x - 4.0, y, p.measure(Face::Ui, tk::TEXT, label) + 34.0, check_h);
@@ -3217,9 +3383,8 @@ fn draw_form(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, c: &mut C
             p.fill(Rect::new(dr.x + field::RADIUS, dr.bottom() - p.px(), (dr.w - 2.0 * field::RADIUS).max(0.0), p.px()), pal.page);
         }
         y = top + row_h;
-        if fld == Fld::To && c.recipient_required && [Fld::To, Fld::Cc, Fld::Bcc].into_iter().all(|fld| c.text(fld).trim().is_empty()) {
-            p.text(Face::Ui, m.text_small, x0, y + 8.0, "Add at least one recipient.", pal.danger, right - x0);
-            y += 18.0;
+        if let Some(error) = c.recipient_error(fld) {
+            y += p.paragraph(Face::Ui, m.text_small, x0, y, right - x0, &error, pal.danger) + 4.0;
         }
         hairline(p, pal, x, y - 1.0, w);
         if c.sugg.as_ref().is_some_and(|s| s.fld == fld) { sugg_anchor = Some(Rect::new(x0, top, cr - x0, row_h)); }
@@ -3868,6 +4033,56 @@ mod tests {
         assert_eq!(c.text(Fld::Cc), "cc@example.com");
         assert_eq!(c.from_index, 1);
         assert_eq!(compose::outgoing(&c.saved_form()).inline[0].1.blob_id, "template-logo");
+    }
+
+    #[test]
+    fn rereview_template_undo_removes_inserted_recipients_and_keeps_later_edits() {
+        let _mode = compose::RichEditorScope::enabled();
+        let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+        let mut composer = Composer::new("New", "", &opening);
+        for field in [Fld::To, Fld::Cc, Fld::Bcc] {
+            composer.set_text(field, "keep@example.org, remove@example.org");
+        }
+        let before = composer.template_state();
+        composer.insert_template_body(&serde_json::json!({"body":"Template"}), &Default::default());
+        for field in [Fld::To, Fld::Cc, Fld::Bcc] {
+            composer.set_text(field, "keep@example.org, remove@example.org, Ada <ada@example.org>");
+        }
+        composer.record_template(before);
+        for field in [Fld::To, Fld::Cc, Fld::Bcc] {
+            composer.set_text(field, "keep@example.org, Ada <ada@example.org>, pat@example.org");
+        }
+        assert!(composer.undo_body());
+        let output = compose::outgoing(&composer.saved_form());
+        for field in [output.to, output.cc, output.bcc] {
+            assert_eq!(field, "keep@example.org, pat@example.org");
+        }
+    }
+
+    #[test]
+    fn rereview_changing_signature_keeps_body_undo_and_redo() {
+        let ids = [
+            serde_json::json!({"id":"personal","email":"me@example.org","textSignature":"Personal"}),
+            serde_json::json!({"id":"work","email":"me@work.example","textSignature":"Work"}),
+        ];
+        for rich in [true, false] {
+            let _mode = compose::RichEditorScope::for_mode(rich);
+            let opening = compose::start(compose::ComposeKind::New, None, "", &[]);
+            compose::set_ordered_identities(&ids, &opening.reply);
+            let mut composer = Composer::new("New", "", &opening);
+            assert_eq!(composer.rich_body_active(), rich);
+            composer.refresh_signature();
+            assert!(composer.insert_body_text("Authored paragraph"));
+            composer.body_dirty = true;
+            composer.from_index = 1;
+            composer.refresh_signature();
+            assert!(composer.undo_body(), "rich editor: {rich}");
+            assert!(!composer.body.text().contains("Authored paragraph"));
+            assert!(composer.body.text().contains("Work"));
+            assert!(!composer.body.text().contains("Personal"));
+            assert!(composer.body_menu_action(mdshared_ui::textarea::MenuAction::Redo));
+            assert!(composer.body.text().contains("Authored paragraph"));
+        }
     }
 
     #[test]

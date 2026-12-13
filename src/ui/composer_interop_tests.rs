@@ -103,6 +103,7 @@ fn reply_kind(kind: ComposeKind, m: &Value, user: &str, how: How) -> crate::jmap
     match compose::check_send(&mut f, &prefs, None, "") {
         SendCheck::Go(o, _) => o,
         SendCheck::Stop(w) => panic!("stopped: {w}"),
+        SendCheck::Recipient(_, w) => panic!("recipient: {w}"),
         SendCheck::Queued => panic!("queued"),
     }
 }

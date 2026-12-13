@@ -210,9 +210,16 @@ struct FolderDrop { id: String, zone: &'static str }
 /// press or key meant for what was there before must not answer it).
 pub const ASK_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
+#[test]
+fn rereview_fresh_retry_is_ready_without_the_confirmation_delay() {
+    let question = Ask::RetryForward { row: "message".into(), error: "Offline".into() };
+    assert!(!settling(&question, Some(std::time::Duration::from_millis(100))));
+}
+
 /// Whether input to the question `a`, up since `at`, is still held back (`ASK_SETTLE`, only
 /// for retention and the asynchronous After export prompt).
 pub fn settling(a: &Ask, since: Option<std::time::Duration>) -> bool {
+    if matches!(a, Ask::RetryForward { .. }) { return false; }
     // a question whose Enter runs its action can come up a moment after the user's own act (a
     // copy waiting for its rows): it takes no stray key until it settles
     (a.tone() == crate::ui::confirm::Tone::Plain || matches!(a, Ask::Retention { .. } | Ask::AfterFolderExport { .. } | Ask::MaskedAddress(_))) && since.is_some_and(|d| d < ASK_SETTLE)
@@ -1273,6 +1280,10 @@ impl Shell {
     pub(super) fn folder_ui_event(&mut self, cx: &mut Cx<'_, Msg>, event: &Event) -> bool {
         if let Some(a) = self.fm.ask.clone() {
             let hit = |s: &Self, x: f32, y: f32| s.fm.ask_hits.iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h);
+            if matches!(a, Ask::RetryForward { .. }) && self.fm.ask_hits.is_empty()
+                && matches!(event, Event::Key(k) if matches!(k.name, Some(KeyName::Enter | KeyName::Space))) {
+                return true;
+            }
             // a question that turns on deleting for good takes nothing for a moment after it shows
             if settling(&a, self.fm.ask_at.map(|t| t.elapsed())) && matches!(event, Event::Press { .. } | Event::Key(_) | Event::Release { .. } | Event::Text(_)) {
                 return true;
@@ -1738,6 +1749,7 @@ impl Shell {
             _ => json!({"dragging": self.fm.drag.is_dragging() || self.fm.reorder.is_dragging(), "target": format!("{:?}", self.fm.drag.target()),
                 "folder_drop": self.fm.reorder.target().map(|t| json!({"id": t.id, "zone": t.zone})), "renaming": self.fm.rename.as_ref().map(|r| r.1.name().to_string()), "ask": format!("{:?}", self.fm.ask),
                 "ask_focus": self.fm.ask.as_ref().map(|_| format!("{:?}", self.fm.ask_focus)),
+                "ask_ready": !self.fm.ask_hits.is_empty(),
                 "ask_title": self.fm.ask.as_ref().map(|a| self.ask_words(a).0)}).to_string(),
         }
     }

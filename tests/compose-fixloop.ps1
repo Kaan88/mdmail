@@ -22,6 +22,14 @@ $scenarios = @{
     '8' = 'demo_accepts_a_scheduled_reply'
     '12' = 'late_signatures_and_from_changes_keep_the_written_body'
     '14' = 'ctrl_z_undoes_the_template_subject_and_body'
+    'r1' = 'template_undo_keeps_only_the_later_recipient'
+    'r2' = 'late_forward_keeps_the_new_composer_and_focus'
+    'r4' = 'resend_after_undo_warns_about_the_missing_file'
+    'r5' = 'truncated_reader_body_cannot_be_forwarded'
+    'r6' = 'body_undo_works_after_switching_signatures'
+    'r8' = 'combined_warnings_wrap_and_scroll_at_minimum_width'
+    'r11' = 'malformed_recipient_has_inline_error_and_focus'
+    'r12' = 'retry_accepts_a_fresh_enter_as_soon_as_visible'
 }
 
 function Command([string]$Line) {
@@ -33,7 +41,7 @@ function Command([string]$Line) {
 
 function Step([string]$Line) { Command $Line | Out-Null }
 function State { Command 'composer state' | ConvertFrom-Json }
-function Shot([string]$Name = "comp-$id-$suffix") {
+function Shot([string]$Name = $(if ($id.StartsWith('r')) { "pr67-$($id.Substring(1))-$suffix" } else { "comp-$id-$suffix" })) {
     Step "screenshot $(Join-Path $Output "$Name.png")"
 }
 
@@ -57,6 +65,23 @@ function SelectFirstMessage {
     throw 'The demo did not load the message list'
 }
 
+function WaitForwardRetry {
+    foreach ($attempt in 1..60) {
+        $dialog = Command 'drag-state' | ConvertFrom-Json
+        if ($dialog.ask_ready -and $dialog.ask -match 'RetryForward') { return }
+        Start-Sleep -Milliseconds 40
+    }
+    throw 'Retry dialog never became ready'
+}
+
+function WaitForwardComposer {
+    foreach ($attempt in 1..60) {
+        if ((State).title -eq 'Forward') { return }
+        Start-Sleep -Milliseconds 40
+    }
+    throw 'The forward composer did not open'
+}
+
 function ComposeMessage([string]$Subject = 'Sender check') {
     Step 'composer new Ada <ada.fernwood@example.com>'
     Step "composer set subject $Subject"
@@ -78,7 +103,7 @@ foreach ($id in $Finding) {
     $env:MDMAIL_PROFILE = "compose-review-$suffix-$id-$Port"
     $env:MDMAIL_AUTOMATION_PORT = [string]$Port
     $env:MDMAIL_SHOTS_DIR = $Output
-    $env:MDMAIL_DEMO_LATENCY_MS = if ($id -eq '1') { '1200' } else { '0' }
+    $env:MDMAIL_DEMO_LATENCY_MS = if ($id -in @('1','r2','r12')) { '1200' } else { '0' }
     $env:APPDATA = $runtime
     $env:LOCALAPPDATA = $runtime
     $env:TEMP = $runtime
@@ -112,6 +137,145 @@ foreach ($id in $Finding) {
         Ready
 
         switch ($id) {
+            'r1' {
+                Step 'click 110 253'
+                Ready
+                Step 'open a0-sent-m12'
+                Ready
+                Step 'tool more'
+                Step 'menu-pick Save as template'
+                Ready
+                Step 'key Ctrl+a'
+                Step 'type Recipient template'
+                Step 'click 848 470'
+                Ready
+                Step 'composer new'
+                Step 'composer templates'
+                Ready
+                Step 'click 488 298'
+                Ready
+                Check ((State).to -match 'ada@') 'Template recipient was not inserted'
+                $to = (State).to
+                Step "composer set to $to, pat@example.org"
+                Step 'composer blur'
+                Step 'key Ctrl+z'
+                Ready
+                Shot
+                $state = State
+                Check (($state.to -match 'ada@') -eq $Before.IsPresent -and $state.to -match 'pat@example.org') 'Template undo left an unintended recipient'
+                Check (!$state.subject) 'Template undo left the template subject'
+                Step 'composer set subject Message for Pat only'
+                Step 'composer set body Hello Pat.'
+                Step 'composer send'
+                $outgoing = (Command 'composer outbox' | ConvertFrom-Json).sent[-1]
+                Check (($outgoing -match 'ada@') -eq $Before.IsPresent -and $outgoing -match 'pat@example.org') 'The outgoing envelope differs from the corrected recipients'
+            }
+            'r2' {
+                Step 'pane off'
+                SelectFirstMessage
+                Step 'select a0-inbox-m3'
+                Step 'key f'
+                Step 'composer new'
+                Step 'composer set subject Separate message to Pat'
+                Step 'composer type body Message for Pat only.'
+                Start-Sleep -Milliseconds 1550
+                Shot
+                $state = State
+                Check (($state.title -eq 'Forward') -eq $Before.IsPresent) 'The pending forward replaced the separate compose'
+                if (!$Before) {
+                    Check ($state.subject -eq 'Separate message to Pat' -and $state.body -match 'Message for Pat only' -and $state.focus -match 'Body' -and !$state.attachments.Count) 'The separate draft or focus changed during the forward fetch'
+                }
+            }
+            'r4' {
+                ComposeMessage 'Budget update'
+                if ($Before) { Step 'composer missing budget.xlsx could not be copied.' }
+                else { Step 'composer fixture-missing-file budget.xlsx' }
+                Step 'composer send'
+                Check ((State).warn -eq 'Missing') 'The first send must warn'
+                Step 'composer warn send'
+                Step 'composer undo'
+                Step 'composer set body Revised budget update.'
+                Step 'composer send'
+                Ready
+                Shot
+                Check (((State).warn -eq 'Missing') -ne $Before.IsPresent) 'Undo Send lost the missing-file warning'
+                if (!$Before) {
+                    Step 'composer warn back'
+                    Step 'composer attachdemo budget.xlsx 1'
+                    Step 'composer send'
+                    Check (!(State).open) 'The restored marker did not clear when the missing file was attached'
+                }
+            }
+            'r5' {
+                $message = Join-Path $runtime 'partial-message.json'
+                '{"subject":"Partial message","htmlBody":[{"partId":"h","type":"text/html"}],"textBody":[{"partId":"t","type":"text/plain"}],"bodyValues":{"h":{"value":"<p>First half</p>","isTruncated":true},"t":{"value":"First half","isTruncated":true}}}' |
+                    Set-Content -LiteralPath $message -Encoding utf8
+                Step "reader-pref body-from $message"
+                Step 'open 0'
+                Ready
+                Step 'tool forward'
+                Ready
+                Check ((State).open -eq $Before.IsPresent) 'A truncated reader body opened in a forward'
+                if (!$Before) { Shot }
+            }
+            'r6' {
+                ComposeMessage 'Signature history'
+                Step 'composer fixture-signatures'
+                Step 'composer type body Authored paragraph.\n'
+                Step 'composer from-pick 1'
+                Step 'composer blur'
+                Step 'key Ctrl+z'
+                Ready
+                Shot
+                $body = (State).body
+                Check (($body -match 'Authored paragraph') -eq $Before.IsPresent -and $body -match 'Work sign-off') 'Identity change erased history or Undo brought back the old signature'
+            }
+            'r8' {
+                Step 'resize 520 480'
+                Step 'theme dark'
+                ComposeMessage ''
+                $file = ('approved-financial-' * 15) + 'ENDING.xlsx'
+                Step "composer missing $file"
+                Step ('composer set body Attached {{project_owner}}, {{billing_contact}}, {{contract_number}}, {{delivery_location}}, {{reviewer_name}}, {{purchase_order}}, {{final_approval}}.')
+                Step 'composer send'
+                Ready
+                $warning = Command 'composer warn state' | ConvertFrom-Json
+                Shot
+                Check (($warning.scroll_max -gt 0) -ne $Before.IsPresent) 'Long warnings have no scrollable viewport'
+                if (!$Before) {
+                    Step 'composer warn send'
+                    Check ((State).warn -eq 'Combined') 'Send anyway accepted warnings that had not yet been shown'
+                    Step 'key PageDown'
+                    Ready
+                    $scrolled = Command 'composer warn state' | ConvertFrom-Json
+                    Check ($scrolled.scroll -gt 0 -and $scrolled.msg -match 'ENDING.xlsx' -and $scrolled.msg -match 'final_approval') 'The full warnings must remain readable and keyboard scrollable'
+                    Shot 'pr67-8-scrolled-after'
+                }
+            }
+            'r11' {
+                Step 'resize 520 480'
+                Step 'composer new'
+                Step 'composer type to broken-address'
+                Step 'composer set subject Please confirm'
+                Step 'composer set body Hello.'
+                Step 'composer blur'
+                Step 'composer send'
+                Ready
+                Shot
+                $state = State
+                Check (($state.focus -match 'Field\(To\)' -and $state.recipient_error -match 'broken-address') -ne $Before.IsPresent) 'Invalid To has no field-level reason or focus'
+            }
+            'r12' {
+                Step 'pane off'
+                SelectFirstMessage
+                Step 'select a0-inbox-m3'
+                Step 'composer fail-forward'
+                Step 'key f'
+                if ($Before) { Start-Sleep -Milliseconds 1370 } else { WaitForwardRetry }
+                Step 'key Enter'
+                if ($Before) { Start-Sleep -Milliseconds 1450 } else { WaitForwardComposer }
+                Check ((State).open -ne $Before.IsPresent) 'A fresh Enter did not restart the fetch promptly'
+            }
             '1' {
                 Step 'pane off'
                 SelectFirstMessage
@@ -121,11 +285,11 @@ foreach ($id in $Finding) {
                 if (!$Before) {
                     Step 'composer send'
                     Check (!(State).open -and !(Command 'composer outbox' | ConvertFrom-Json).sent.Count) 'The forward could send before the original arrived'
-                    Start-Sleep -Milliseconds 1500
+                    WaitForwardRetry
                     Shot 'comp-1-retry-after'
                     Step 'key Enter'
                 }
-                Start-Sleep -Milliseconds 1400
+                if ($Before) { Start-Sleep -Milliseconds 1400 } else { WaitForwardComposer }
                 $forward = Command 'composer outgoing' | ConvertFrom-Json
                 Shot
                 Check ($forward.text.Contains('the picture of the lake house') -ne $Before.IsPresent) 'Forward body did not match the expected version'

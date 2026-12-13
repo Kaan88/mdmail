@@ -51,6 +51,7 @@ pub(super) enum AutomaticSignature {
     #[default]
     None,
     Inserted { identity: String, blocks: Vec<Block>, above: bool },
+    Saved(String),
     Preserve,
 }
 
@@ -226,6 +227,24 @@ pub(crate) fn quoted_of(m: &Value) -> (String, String) {
         (h, t)
     } else {
         (text_quote_html(&text), text)
+    }
+}
+
+/// Readers may display a partial value. A composer uses every text/HTML body part
+/// to build a quote or a copy, so a missing or truncated part blocks that operation.
+pub(crate) fn require_complete_body(message: &Value) -> Result<(), String> {
+    let incomplete = ["textBody", "htmlBody"].iter().any(|key| {
+        message[*key].as_array().into_iter().flatten().any(|part| {
+            part["partId"].as_str().is_some_and(|id| {
+                let body = &message["bodyValues"][id];
+                body["isTruncated"] == true || !body["value"].is_string()
+            })
+        })
+    });
+    if incomplete {
+        Err("The full message body could not be loaded. The server returned an incomplete copy.".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -697,64 +716,137 @@ pub(crate) fn restore_template_sender(state: TemplateSenderState) {
     });
 }
 
-/// Insert the signature of identity `from_index` once (as rich blocks), following Bulwark's
-/// signature settings. True when it was inserted (the signature a message starts with is no
-/// edit: the caller rebases autosave).
-pub fn apply_signature(from_index: i32) -> bool {
+#[derive(Clone)]
+pub(crate) struct SignatureChange {
+    before: AutomaticSignature,
+    after: AutomaticSignature,
+}
+
+impl SignatureChange {
+    pub(crate) fn apply(&self, doc: &mut Doc, selection: &mut rte::model::Sel) -> bool {
+        let splice = |doc: &mut Doc, selection: &mut rte::model::Sel, range: std::ops::Range<usize>, blocks: Vec<Block>| {
+            for pos in [&mut selection.anchor, &mut selection.focus] {
+                if pos.b >= range.end {
+                    pos.b = pos.b - range.len() + blocks.len();
+                } else if pos.b >= range.start {
+                    *pos = rte::model::Pos::new(range.start, 0);
+                }
+            }
+            doc.blocks.splice(range, blocks);
+        };
+        if let AutomaticSignature::Inserted { blocks, above, .. } = &self.before {
+            let Some(start) = doc.blocks.windows(blocks.len()).position(|part| part == blocks) else { return false };
+            let end = start + blocks.len();
+            let range = if *above && doc.blocks.get(end).is_some_and(|b| b == &Block::para("")) { start..end + 1 }
+                else if !above && start > 0 && doc.blocks[start - 1] == Block::para("") { start - 1..end }
+                else { start..end };
+            splice(doc, selection, range, Vec::new());
+        }
+        if let AutomaticSignature::Inserted { blocks, above, .. } = &self.after {
+            let quote = doc.blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. })).filter(|_| *above);
+            let mut blocks = blocks.clone();
+            let at = if let Some(quote) = quote {
+                blocks.push(Block::para(""));
+                if quote > 0 && !doc.blocks[quote - 1].is_empty() { quote - 1 } else { quote }
+            } else {
+                blocks.insert(0, Block::para(""));
+                doc.blocks.len()
+            };
+            splice(doc, selection, at..at, blocks);
+        }
+        doc.fix();
+        selection.anchor = doc.clamp(selection.anchor);
+        selection.focus = doc.clamp(selection.focus);
+        true
+    }
+}
+
+fn signature_blocks((text, html): &(String, String), separator: bool) -> Vec<Block> {
+    let has_html = !rte::html::html_text(html).trim().is_empty();
+    if !has_html && text.trim().is_empty() { return Vec::new(); }
+    let mut blocks = if separator { vec![Block::para("-- ")] } else { Vec::new() };
+    blocks.extend(if has_html { rte::html::import(html) } else { rte::html::import_text(text.trim_end()) });
+    for block in &mut blocks { block.signature = true; }
+    blocks
+}
+
+fn saved_signature(doc: &Doc, sender: &str) -> AutomaticSignature {
+    let Some(start) = doc.blocks.iter().position(|block| block.signature) else { return AutomaticSignature::Preserve };
+    let end = start + doc.blocks[start..].iter().take_while(|block| block.signature).count();
+    if doc.blocks[end..].iter().any(|block| block.signature) { return AutomaticSignature::Preserve; }
+    let blocks = &doc.blocks[start..end];
+    let above = doc.blocks[end..].iter().any(|block| matches!(block.kind, Kind::Quoted { .. }));
+    ST.with(|s| {
+        let s = s.borrow();
+        // Leave the ownership undecided while the sender's identities are still loading.
+        if s.identities.is_empty() { return AutomaticSignature::Saved(sender.into()); }
+        let mut matches = s.identities.iter().enumerate().filter_map(|(index, address)| {
+            let (_, address) = crate::recipients::split_mailbox(address);
+            if !address.eq_ignore_ascii_case(sender) { return None; }
+            let signature = s.signatures.get(index)?;
+            let equal = [true, false].into_iter().any(|separator| signature_blocks(signature, separator) == blocks);
+            equal.then(|| s.identity_ids.get(index).filter(|id| !id.is_empty()).cloned()
+                .unwrap_or_else(|| s.identities[index].clone()))
+        });
+        match (matches.next(), matches.next()) {
+            (Some(identity), None) => AutomaticSignature::Inserted { identity, blocks: blocks.to_vec(), above },
+            _ => AutomaticSignature::Preserve,
+        }
+    })
+}
+
+/// Change an unedited automatic signature without changing the writer's text.
+pub(crate) fn change_signature(from_index: i32) -> Option<SignatureChange> {
     let prefs = crate::settings::Settings::load();
     let (identity, signature, new, previous) = ST.with(|s| {
         let s = s.borrow();
         let index = usize::try_from(from_index).ok();
         let identity = index.and_then(|i| s.identity_ids.get(i).filter(|id| !id.is_empty()).or_else(|| s.identities.get(i))).cloned();
         let signature = index.and_then(|i| s.signatures.get(i)).cloned().unwrap_or_default();
-        (identity, signature, s.kind_new, s.signature.clone())
+        let new = s.kind_new || (s.reopened && s.in_reply_to.is_empty());
+        (identity, signature, new, s.signature.clone())
     });
-    let mut doc = rte::doc();
-    let old = match previous {
-        AutomaticSignature::Preserve => return false,
-        AutomaticSignature::Inserted { identity: old_id, blocks, above } => {
-            if identity.as_ref() == Some(&old_id) { return false; }
-            let Some(start) = doc.blocks.windows(blocks.len()).position(|part| part == blocks) else {
+    let doc = rte::doc();
+    let previous = match previous {
+        AutomaticSignature::Saved(sender) => saved_signature(&doc, &sender),
+        previous => previous,
+    };
+    match &previous {
+        AutomaticSignature::Preserve | AutomaticSignature::Saved(_) => {
+            ST.with(|s| s.borrow_mut().signature = previous);
+            return None;
+        }
+        AutomaticSignature::Inserted { identity: original, blocks, .. } => {
+            if identity.as_ref() == Some(original) {
+                ST.with(|s| s.borrow_mut().signature = previous);
+                return None;
+            }
+            if !doc.blocks.windows(blocks.len()).any(|part| part == blocks) {
                 ST.with(|s| s.borrow_mut().signature = AutomaticSignature::Preserve);
-                return false;
-            };
-            let end = start + blocks.len();
-            let range = if above && doc.blocks.get(end).is_some_and(|b| b == &Block::para("")) { start..end + 1 }
-                else if !above && start > 0 && doc.blocks[start - 1] == Block::para("") { start - 1..end }
-                else { start..end };
-            doc.blocks.drain(range);
-            true
+                return None;
+            }
         }
-        AutomaticSignature::None => false,
-    };
-    let (text, html) = signature;
-    let html_has_text = !rte::html::html_text(&html).trim().is_empty();
-    let enabled = if new { prefs.bool("signatureNewMailEnabled", true) } else { prefs.bool("signatureReplyForwardEnabled", true) };
+        AutomaticSignature::None => {}
+    }
+    let enabled = prefs.bool(if new { "signatureNewMailEnabled" } else { "signatureReplyForwardEnabled" }, true);
+    let blocks = signature_blocks(&signature, prefs.bool("signatureSeparatorEnabled", true));
     let next = match identity {
-        Some(identity) if enabled && (html_has_text || !text.trim().is_empty()) => {
-            let mut sig = Vec::new();
-            if prefs.bool("signatureSeparatorEnabled", true) { sig.push(Block::para("-- ")); }
-            sig.extend(if html_has_text { rte::html::import(&html) } else { rte::html::import_text(text.trim_end()) });
-            for block in &mut sig { block.signature = true; }
-            let saved = sig.clone();
-            let quote = doc.blocks.iter().position(|b| matches!(b.kind, Kind::Quoted { .. }));
-            let above = quote.filter(|_| prefs.str("signaturePosition", "below_quote") == "above_quote");
-            let at = if let Some(quote) = above {
-                sig.push(Block::para(""));
-                if quote > 0 && !doc.blocks[quote - 1].is_empty() { quote - 1 } else { quote }
-            } else {
-                sig.insert(0, Block::para(""));
-                doc.blocks.len()
-            };
-            doc.blocks.splice(at..at, sig);
-            AutomaticSignature::Inserted { identity, blocks: saved, above: above.is_some() }
-        }
-        _ if old => AutomaticSignature::None,
-        _ => return false,
+        Some(identity) if enabled && !blocks.is_empty() => AutomaticSignature::Inserted {
+            identity, blocks, above: prefs.str("signaturePosition", "below_quote") == "above_quote"
+        },
+        _ if matches!(previous, AutomaticSignature::Inserted { .. }) => AutomaticSignature::None,
+        _ => return None,
     };
+    ST.with(|s| s.borrow_mut().signature = next.clone());
+    Some(SignatureChange { before: previous, after: next })
+}
+
+#[cfg(test)]
+pub fn apply_signature(from_index: i32) -> bool {
+    let Some(change) = change_signature(from_index) else { return false };
+    let mut doc = rte::doc();
+    change.apply(&mut doc, &mut Default::default());
     rte::set_doc(doc);
-    for b in rte::doc().blocks { if let Kind::Image(img) = &b.kind { rte::register_image(img); } }
-    ST.with(|s| s.borrow_mut().signature = next);
     true
 }
 
@@ -1190,6 +1282,9 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
     if let Some((start, end)) = value.as_deref().and_then(|v| v.trim().split_once('-')) {
         if let (Ok(start), Ok(end)) = (start.parse(), end.parse()) {
             rte::html::restore_signature_lines(&mut doc, (start, end));
+            if let Some((_, sender)) = &o.reply.draft_from {
+                ST.with(|s| s.borrow_mut().signature = AutomaticSignature::Saved(sender.clone()));
+            }
         }
     }
     let retained = bind_inline(&mut doc, &plan.inline);
@@ -1222,6 +1317,24 @@ pub fn start_draft(m: &Value) -> (Opening, Vec<(String, Attachment)>) {
 /// the sent message, which must stay as it is (no draft id), nor a reply to it (no In-Reply-To or
 /// References). Its attachments are still the sent message's parts (same account: no copy).
 pub fn start_as_new(m: &Value) -> Opening {
+    let o = start_copy(m);
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.draft_account = None;
+        s.reopened = false;
+        s.saved_attachment_count = 0;
+        s.in_reply_to.clear();
+        s.references.clear();
+        s.answering = None;
+        s.forwarding = false;
+        s.kind_new = true;
+    });
+    o
+}
+
+pub(crate) fn start_editable_copy(m: &Value) -> Opening { start_copy(m) }
+
+fn start_copy(m: &Value) -> Opening {
     let plain_copy = !composer_draft(m);
     let (o, _) = start_draft(m);
     if plain_copy {
@@ -1246,14 +1359,7 @@ pub fn start_as_new(m: &Value) -> Opening {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         s.draft_id = None;
-        s.draft_account = None;
-        s.reopened = false;
-        s.saved_attachment_count = 0;
-        s.in_reply_to.clear();
-        s.references.clear();
-        s.answering = None;
-        s.forwarding = false;
-        s.kind_new = true;
+        s.saved_attachment_count = s.attachments.len();
     });
     o
 }
@@ -1798,11 +1904,17 @@ pub enum SendCheck {
     Queued,
     /// Not sent: the status line to show (a warning to confirm, or what is wrong).
     Stop(String),
+    Recipient(usize, String),
     /// Send this message now (`send_at` set for a scheduled one), held for `delay` seconds of undo.
     Go(Outgoing, u64),
 }
 
 pub const RECIPIENT_REQUIRED: &str = "Add at least one recipient.";
+
+pub(crate) fn invalid_recipient_message(field: &str) -> Option<String> {
+    let bad = crate::recipients::invalid_addresses(&crate::recipients::parse_list(field));
+    (!bad.is_empty()).then(|| format!("Not a valid address: {}", bad.join(", ")))
+}
 
 /// Bulwark's checks before a message goes out, staged: recipients, sendConfirmation, the
 /// composer's warnings. `at`: the scheduled time (Unix ms) or None to
@@ -1820,15 +1932,14 @@ pub fn check_send(f: &mut Fields, prefs: &crate::settings::Settings, at: Option<
         return SendCheck::Stop("Wait for the images to finish uploading.".into());
     }
     f.commit_typed();
-    let all = crate::recipients::parse_list(&format!("{}, {}, {}", f.to, f.cc, f.bcc));
-    let bad = crate::recipients::invalid_addresses(&all);
-    if !bad.is_empty() {
-        // Bulwark validation.invalid_recipients: never send a malformed mailbox
-        return SendCheck::Stop(format!("Not a valid address: {}", bad.join(", ")));
+    for (index, field) in [&f.to, &f.cc, &f.bcc].into_iter().enumerate() {
+        if let Some(message) = invalid_recipient_message(field) {
+            return SendCheck::Recipient(index, message);
+        }
     }
     let mut o = outgoing(f);
     if crate::jmap::parse_addresses(&format!("{},{},{}", o.to, o.cc, o.bcc)).is_empty() {
-        return SendCheck::Stop(RECIPIENT_REQUIRED.into());
+        return SendCheck::Recipient(0, RECIPIENT_REQUIRED.into());
     }
     let fp = draft_fingerprint(&o);
     // picking a time is the confirmation for a scheduled send
@@ -2588,6 +2699,59 @@ mod gate_tests {
     use super::*;
 
     #[test]
+    fn rereview_editable_reply_copy_keeps_thread_and_account() {
+        let message = serde_json::json!({
+            "id":"source", "__draftAccount":"owner",
+            "inReplyTo":["original@example.org"], "references":["ancestor@example.org", "original@example.org"],
+            "htmlBody":[{"partId":"h","type":"text/html"}],
+            "bodyValues":{"h":{"value":"<form><input></form><p>Reply</p>"}}
+        });
+        start_editable_copy(&message);
+        assert_eq!(unresolved_reply().as_deref(), Some("original@example.org"));
+        restore_answering("original@example.org", Some("owner"), "original-id".into());
+        let outgoing = outgoing(&Fields::default());
+        assert_eq!(outgoing.in_reply_to, ["original@example.org"]);
+        assert_eq!(outgoing.references, ["ancestor@example.org", "original@example.org"]);
+        assert_eq!(outgoing.answering.as_deref(), Some("original-id"));
+        assert_eq!(outgoing.mail_account.as_deref(), Some("owner"));
+        assert!(outgoing.replaces_draft.is_none());
+    }
+
+    #[test]
+    fn rereview_incomplete_secondary_parts_cannot_be_used_in_composition() {
+        let message = serde_json::json!({
+            "id":"partial",
+            "textBody":[{"partId":"t","type":"text/plain"}, {"partId":"end","type":"text/plain"}],
+            "bodyValues":{"t":{"value":"Start of reply"}, "end":{"value":"Incomplete ending","isTruncated":true}}
+        });
+        assert!(!crate::reader::displayed_truncated(&message));
+        assert!(require_complete_body(&message).is_err());
+        let mut complete = message.clone();
+        complete["bodyValues"]["end"]["isTruncated"] = serde_json::json!(false);
+        assert!(require_complete_body(&complete).is_ok());
+    }
+
+    #[test]
+    fn rereview_saved_signature_range_can_change_identity_but_preserves_edits() {
+        let ids = [
+            serde_json::json!({"id":"personal","email":"me@example.org","textSignature":"Personal"}),
+            serde_json::json!({"id":"work","email":"me@work.example","textSignature":"Work"}),
+        ];
+        for (signature, replaced) in [("Personal", true), ("My own sign-off", false)] {
+            let message = serde_json::json!({
+                "id":"draft", "from":[{"email":"me@example.org"}],
+                "header:X-Mdmail-Draft-Signature:asText":"2-4",
+                "textBody":[{"partId":"t","type":"text/plain"}],
+                "bodyValues":{"t":{"value":format!("Hello\n\n-- \n{signature}")}}
+            });
+            let (opening, _) = start_draft(&message);
+            set_ordered_identities(&ids, &opening.reply);
+            assert_eq!(apply_signature(1), replaced);
+            assert!(rte::to_text().contains(if replaced { "Work" } else { signature }));
+        }
+    }
+
+    #[test]
     fn one_confirmation_lists_every_send_warning() {
         let prefs = crate::settings::Settings::with_prefs(serde_json::Map::new());
         let outgoing = Outgoing { text: "Hi {{name}}, please see the attached agenda.".into(), ..Default::default() };
@@ -2662,6 +2826,7 @@ mod gate_tests {
                 assert!(o.to.contains("bob@example.org"), "{}", o.to);
             }
             SendCheck::Stop(s) => panic!("stopped: {s}"),
+            SendCheck::Recipient(_, s) => panic!("recipient: {s}"),
             SendCheck::Queued => panic!("queued"),
         }
         assert!(f.typed[0].is_empty() && f.to.contains("bob@example.org"), "the typed address became a chip");

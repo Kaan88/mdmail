@@ -533,13 +533,13 @@ impl Shell {
         let id = id.to_string();
         let loaded = (self.reader.guard.current() == Some(id.as_str()) && self.rx.msg.is_some())
             || self.reader.cards.get(&id).is_some_and(|b| b.msg.is_some());
+        if kind == Kind::Forward {
+            let cached = loaded.then(|| self.card_message(&id)).flatten();
+            return self.forward_message(cx, &id, cached);
+        }
         match (loaded, self.card_message(&id)) {
             (true, Some(m)) => self.compose_answer(cx, kind, &id, &m),
             _ => {
-                if kind == Kind::Forward {
-                    if self.answer_in_owner_login(cx, kind, &id) { return; }
-                    self.status = "Loading the original for forwarding…".as_info();
-                }
                 self.rx.cards.then = Some((id.clone(), kind));
                 self.load_card(cx, &id);
                 cx.request_redraw_all();
@@ -886,20 +886,7 @@ impl Shell {
                     let prepared = crate::prepare_message_body(&m);
                     (Arc::new(m), prepared)
                 }).ok_or_else(|| "The demo has no such message.".to_string());
-                let delay = super::preload::demo_latency();
-                let forward = self.rx.cards.then.as_ref().is_some_and(|(row, kind)| row == id && *kind == Kind::Forward);
-                let res = if forward && std::mem::take(&mut self.demo_out.fail_forward) {
-                    Err("The demo could not fetch the message.".into())
-                } else { res };
-                if forward && !delay.is_zero() {
-                    let id = id.to_string();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(delay);
-                        post::hop(move |sh, cx| sh.card_landed(cx, &id, res, hide_inline, None));
-                    });
-                } else {
-                    self.card_landed(cx, id, res, hide_inline, None);
-                }
+                self.card_landed(cx, id, res, hide_inline, None);
             }
             Session::Live { .. } => {
                 // at most LOADS_MAX fetches at once (Expand all on a long conversation queues the
@@ -971,20 +958,14 @@ impl Shell {
                     else { self.status = "This draft opens from the Drafts folder.".as_warning(); }
                 }
                 if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) {
-                    if kind == Kind::Forward { self.status.clear(); }
                     self.compose_answer(cx, kind, id, &m);
                 }
                 self.refresh_quick_who();
             }
             Err(e) => {
                 if let Some(b) = self.reader.cards.get_mut(id) { b.failed(e.clone()); }
-                if let Some((_, kind)) = self.rx.cards.then.take_if(|(t, _)| t == id) {
-                    if kind == Kind::Forward {
-                        self.status.clear();
-                        self.ask_open(super::folder_menu::Ask::RetryForward { row: id.into(), error: e });
-                    } else {
-                        self.status = format!("Could not load the message: {e}").as_error();
-                    }
+                if self.rx.cards.then.take_if(|(t, _)| t == id).is_some() {
+                    self.status = format!("Could not load the message: {e}").as_error();
                 }
                 if self.rx.cards.draft.as_deref() == Some(id) { self.rx.cards.draft = None; }
             }

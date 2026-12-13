@@ -82,6 +82,23 @@ impl Editor {
     pub fn can_undo(&self) -> bool { !self.undo.is_empty() }
     pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
 
+    /// An automatic signature change is outside body editing. Rebase the text history so
+    /// undoing a paragraph cannot put the previous sender's signature back.
+    pub(crate) fn rebase_signature(&mut self, change: &crate::compose::SignatureChange) {
+        if !change.apply(&mut self.doc, &mut self.sel) { return; }
+        let undo = std::mem::take(&mut self.undo);
+        self.undo_bytes = 0;
+        for (mut step, _) in undo {
+            change.apply(&mut step.snapshot.0, &mut step.snapshot.1);
+            self.push_undo(step);
+        }
+        for step in &mut self.redo {
+            change.apply(&mut step.snapshot.0, &mut step.snapshot.1);
+        }
+        self.break_group();
+        self.version = self.version.wrapping_add(1);
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some((Step { snapshot: (d, s, marks), marks_only }, bytes)) = self.undo.pop_back() else { return false };
         self.undo_bytes -= bytes;

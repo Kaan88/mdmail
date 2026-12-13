@@ -58,6 +58,39 @@ pub(crate) const ARCHIVE_AFTER_REPLY: &str = "archiveAfterReply";
 
 fn archive_after_reply() -> bool { settings::bool_pref(ARCHIVE_AFTER_REPLY, false) }
 
+fn restore_draft_metadata(composer: &mut Composer, message: &Value) {
+    composer.priority = compose::draft_priority(message);
+    composer.classification = crate::classification::Label::from_draft(message);
+    composer.missing = compose::missing_mark(message);
+    composer.missing_files = compose::missing_files(message);
+}
+
+#[test]
+fn rereview_editable_copy_keeps_priority_classification_and_missing_parts() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let files = vec![("budget.xlsx".to_string(), 1000_usize)];
+    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&files).unwrap());
+    let message = serde_json::json!({
+        "id": "existing-draft",
+        "headers": [
+            {"name":"Importance", "value":"high"},
+            {"name":"SIO-Label", "value":"marking=\"Confidential\""},
+            {"name":crate::jmap::MISSING_HEADER, "value":format!("v1:{encoded}")}
+        ],
+        "htmlBody": [{"partId":"h","type":"text/html"}],
+        "bodyValues": {"h":{"value":"<form><input></form><p>A reply</p>"}}
+    });
+    let opening = compose::start_editable_copy(&message);
+    let mut composer = Composer::new("Editable draft copy", "", &opening);
+    restore_draft_metadata(&mut composer, &message);
+    let outgoing = compose::outgoing(&composer.saved_form());
+    assert_eq!(outgoing.priority, 1);
+    assert_eq!(outgoing.classification, Some(crate::classification::Label::Confidential));
+    assert_eq!(outgoing.missing_files, files);
+    assert!(outgoing.missing_attachments.unwrap().contains("budget.xlsx"));
+    assert!(outgoing.replaces_draft.is_none());
+}
+
 /// What an inline reply says when the list, a folder or the search is used under it and the
 /// reply cannot be parked this moment (it is sending or saving).
 pub(super) const INLINE_FIRST: &str = "Wait for the reply to finish sending or saving.";
@@ -129,6 +162,8 @@ pub struct Sent {
     read_receipt: bool,
     request_dsn: bool,
     file_in: Option<(String, String)>,
+    missing: Option<String>,
+    missing_files: Vec<(String, usize)>,
     /// `compose`'s state (threading, attachments, identities) as it was sent.
     pub state: compose::Snapshot,
     /// Its writing habits, counted when the send can no longer be undone.
@@ -237,6 +272,7 @@ struct PendingSend {
 /// The composer's window state that outlives one composer.
 #[derive(Default)]
 pub struct CompState {
+    forward_request: u64,
     filing_poll: bool,
     writing_pop: Option<Popover>,
     /// The suggestions' sources (contacts, groups, recent recipients) of this session.
@@ -436,10 +472,91 @@ impl Shell {
         self.compose_answer_in(cx, kind, id, m, true);
     }
 
+    /// A forward from the list opens only when its complete original has arrived and the user
+    /// is still where they requested it. Opening any composer supersedes the request.
+    pub(super) fn forward_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str, cached: Option<Value>) {
+        let kind = actions::Kind::Forward;
+        if self.answer_in_owner_login(cx, kind, id) { return; }
+        self.comp.forward_request = self.comp.forward_request.wrapping_add(1);
+        if let Some(message) = cached.filter(|m| compose::require_complete_body(m).is_ok()) {
+            return self.compose_answer_in(cx, kind, id, &message, false);
+        }
+        if self.composer_busy(cx) { return; }
+        const LOADING: &str = "Loading the original for forwarding…";
+        self.status = LOADING.as_info();
+        cx.request_redraw_all();
+        let request = self.comp.forward_request;
+        let generation = crate::autosave::gen();
+        let list = mail::list_generation();
+        let focus = self.focus.focused();
+        let selection = self.mlist.single().map(|row| row.id.clone());
+        let reading = self.reader.guard.current().map(str::to_owned);
+        let id = id.to_string();
+        let row = id.clone();
+        let landed = move |sh: &mut Shell, cx: &mut Cx<'_, Msg>, result: Result<Value, String>| {
+            if sh.comp.forward_request != request { return; }
+            if sh.status.text() == LOADING { sh.status.clear(); }
+            if sh.composer.is_some() || crate::autosave::gen() != generation || sh.view != RailItem::Mail
+                || mail::list_generation() != list || sh.focus.focused() != focus
+                || sh.mlist.single().map(|row| &row.id) != selection.as_ref()
+                || sh.reader.guard.current() != reading.as_deref() || sh.modal_open()
+            {
+                return cx.request_redraw_all();
+            }
+            match result.and_then(|message| compose::require_complete_body(&message).map(|()| message)) {
+                Ok(message) => sh.compose_answer_in(cx, kind, &row, &message, false),
+                Err(error) => sh.ask_open(super::folder_menu::Ask::RetryForward { row, error }),
+            }
+            cx.request_redraw_all();
+        };
+        if self.demo {
+            let result = if std::mem::take(&mut self.demo_out.fail_forward) {
+                Err("The demo could not fetch the message.".into())
+            } else {
+                let mut message = self.rx.demo_thread.iter().find(|m| m["id"] == id).cloned()
+                    .or_else(|| demo::body(&id, self.demo_now)).or_else(|| crate::ui::demo_mock::thread_body(&id, self.demo_now))
+                    .or_else(|| self.demo_out.thread.iter().find(|m| m["id"] == id).cloned());
+                if let Some(m) = message.as_mut() {
+                    if self.rx.reader_fixture { crate::tnef::demo_message(m); }
+                    if let Some(body) = &self.rx.demo_body {
+                        for field in ["htmlBody", "textBody", "bodyValues"] { m[field] = body[field].clone(); }
+                    }
+                }
+                message.ok_or_else(|| "The demo has no such message.".into())
+            };
+            let delay = super::preload::demo_latency();
+            if delay.is_zero() {
+                landed(self, cx, result);
+            } else {
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    post::hop(move |sh, cx| landed(sh, cx, result));
+                });
+            }
+        } else {
+            let source = self.row_client(&id);
+            let account = self.rec_account();
+            let real = crate::unified::real_id(&id).to_owned();
+            std::thread::spawn(move || {
+                let result = source.ok_or("The message's account is not connected.".into())
+                    .and_then(|source| source.email_full(&real, false));
+                post::hop(move |sh, cx| {
+                    if sh.rec_account() == account && !sh.account_transition_active() { landed(sh, cx, result); }
+                });
+            });
+        }
+    }
+
     /// `switch`: a message of another signed-in login (the unified view) is answered from that
     /// login, with its identities, so that login comes up first. False (the assistant's draft
     /// card, a reply quoting a selection): written here, as the active login's.
     pub(super) fn compose_answer_in(&mut self, cx: &mut Cx<'_, Msg>, kind: actions::Kind, id: &str, m: &serde_json::Value, switch: bool) {
+        if kind == actions::Kind::Forward {
+            if let Err(error) = compose::require_complete_body(m) {
+                self.ask_open(super::folder_menu::Ask::RetryForward { row: id.into(), error });
+                return cx.request_redraw_all();
+            }
+        }
         if switch && self.answer_in_owner_login(cx, kind, id) { return; }
         if self.composer_busy(cx) { return; }
         let (me, _) = self.compose_login();
@@ -577,6 +694,10 @@ impl Shell {
     pub(super) fn compose_draft(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value) {
         // already parked: it comes back from its slot (one composer per draft)
         if let Some(id) = self.parked_rich_draft(m) { return self.resume(cx, id); }
+        if let Err(e) = compose::require_complete_body(m) {
+            self.status = e.as_warning();
+            return cx.request_redraw_all();
+        }
         if !compose::composer_draft(m) {
             self.ask_open(super::folder_menu::Ask::EditableDraftCopy(Box::new(m.clone())));
             return cx.request_redraw_all();
@@ -593,10 +714,26 @@ impl Shell {
             _ => None,
         };
         let (o, _) = compose::start_draft(m);
-        if let (Session::Live { client }, Some(id)) = (&self.session, m["id"].as_str()) {
+        self.open_composer(cx, "Draft", "", o, true);
+        self.resolve_draft_original(m);
+        if let Some(k) = self.composer.as_mut() {
+            if let Some(scope) = scope {
+                k.recovery = scope;
+                k.note = crate::mail_operations::SEND_UNCONFIRMED.into();
+                k.note_error = true;
+            }
+            restore_draft_metadata(k, m);
+            let f = k.saved_form();
+            crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
+        }
+    }
+
+    fn resolve_draft_original(&mut self, m: &Value) {
+        if let (Session::Live { client }, Some(id), Some(gen)) =
+            (&self.session, m["id"].as_str(), self.composer.as_ref().map(|k| k.gen)) {
             let owner = match m["__rowId"].as_str() {
                 Some(row) => self.row_client(row),
-                None => Some(client.in_account(account)),
+                None => Some(client.in_account(compose::draft_account().as_deref())),
             };
             if let Some(owner) = owner {
                 let key = draft_origin_key(&owner, id);
@@ -607,29 +744,16 @@ impl Shell {
                     let draft_account = compose::draft_account();
                     std::thread::spawn(move || {
                         if let Ok(Some(original)) = owner.answered_original(&irt) {
-                            post::hop(move |_, cx| {
-                                compose::restore_answering(&irt, draft_account.as_deref(), original);
-                                // the File in button shows now that it answers a message
-                                cx.request_redraw_all();
+                            post::hop(move |sh, cx| {
+                                if sh.composer.as_ref().is_some_and(|k| k.gen == gen) {
+                                    compose::restore_answering(&irt, draft_account.as_deref(), original);
+                                    cx.request_redraw_all();
+                                }
                             });
                         }
                     });
                 }
             }
-        }
-        self.open_composer(cx, "Draft", "", o, true);
-        if let Some(k) = self.composer.as_mut() {
-            if let Some(scope) = scope {
-                k.recovery = scope;
-                k.note = crate::mail_operations::SEND_UNCONFIRMED.into();
-                k.note_error = true;
-            }
-            k.priority = compose::draft_priority(m);
-            k.classification = crate::classification::Label::from_draft(m);
-            k.missing = compose::missing_mark(m);
-            k.missing_files = compose::missing_files(m);
-            let f = k.saved_form();
-            crate::autosave::start(compose::content_key(&f), compose::cheap_key(&f), true);
         }
     }
 
@@ -645,12 +769,14 @@ impl Shell {
             return cx.request_redraw_all();
         };
         let real = crate::unified::real_id(id).to_string();
+        let gen = crate::autosave::gen();
+        let active = match &self.session { Session::Live { client } => client.clone(), _ => return };
         self.status = "Opening the message\u{2026}".as_info();
         cx.request_redraw_all();
         std::thread::spawn(move || {
             let full = c.email_full(&real, false);
             post::hop(move |sh, cx| {
-                if !sh.is_live(&c) { return; }
+                if !sh.is_live(&active) || crate::autosave::gen() != gen { return; }
                 match full {
                     Ok(m) => { sh.status.clear(); sh.compose_as_new(cx, &m, false); }
                     Err(e) => sh.status = format!("Could not open the message: {e}").as_error(),
@@ -661,12 +787,56 @@ impl Shell {
     }
 
     pub(super) fn compose_as_new(&mut self, cx: &mut Cx<'_, Msg>, m: &serde_json::Value, from_draft: bool) {
+        if let Err(e) = compose::require_complete_body(m) {
+            self.status = e.as_warning();
+            return cx.request_redraw_all();
+        }
         if self.composer_busy(cx) { return; }
+        if from_draft {
+            if let (Session::Live { client }, Some(irt)) = (&self.session, m["inReplyTo"][0].as_str()) {
+                let client = client.clone();
+                let owner = match m["__rowId"].as_str() {
+                    Some(row) => self.row_client(row),
+                    None => Some(client.in_account(m["__draftAccount"].as_str())),
+                };
+                let Some(owner) = owner else {
+                    self.status = "The draft's account is no longer connected.".as_warning();
+                    return cx.request_redraw_all();
+                };
+                self.status = "Finding the original message for this reply…".as_info();
+                let message = m.clone();
+                let irt = irt.to_owned();
+                let gen = crate::autosave::gen();
+                std::thread::spawn(move || {
+                    let result = owner.answered_original(&irt);
+                    post::hop(move |sh, cx| {
+                        if !sh.is_live(&client) || crate::autosave::gen() != gen || sh.composer.is_some() { return; }
+                        match result {
+                            Ok(original) => {
+                                sh.status.clear();
+                                sh.open_message_copy(cx, &message, true, original);
+                            }
+                            Err(error) => sh.status = format!("Could not find the original reply target. Reopen the draft to retry. {error}").as_error(),
+                        }
+                        cx.request_redraw_all();
+                    });
+                });
+                return cx.request_redraw_all();
+            }
+        }
+        self.open_message_copy(cx, m, from_draft, None);
+    }
+
+    fn open_message_copy(&mut self, cx: &mut Cx<'_, Msg>, m: &Value, from_draft: bool, original: Option<String>) {
         let simplified = !compose::composer_draft(m);
-        let o = compose::start_as_new(m);
+        let o = if from_draft { compose::start_editable_copy(m) } else { compose::start_as_new(m) };
+        if let (Some(original), Some(irt)) = (original, compose::unresolved_reply()) {
+            compose::restore_answering(&irt, compose::draft_account().as_deref(), original);
+        }
         self.open_composer(cx, if from_draft { "Editable draft copy" } else { "New message" }, "", o, true);
         if let Some(k) = self.composer.as_mut() {
             k.copy_notice = simplified;
+            if from_draft { restore_draft_metadata(k, m); }
         }
     }
 
@@ -1315,7 +1485,7 @@ impl Shell {
                     // Enter makes a chip of what is typed (Bulwark)
                     KeyName::Enter if !k.input(f).trim().is_empty() => {
                         let t = k.input(f).to_string();
-                        k.recip[f as usize] = crate::chips::commit(&k.recip[f as usize], &t);
+                        k.set_recipient_chips(f, crate::chips::commit(&k.recip[f as usize], &t));
                         k.fields[f as usize].0.field_mut().set_text("");
                         k.sugg = None;
                         true
@@ -1469,6 +1639,7 @@ impl Shell {
             CPart::WarnDont => if let Some(w) = self.composer.as_mut().and_then(|k| k.warn.as_mut()) { w.dont = !w.dont; w.focus = CPart::WarnDont; },
             CPart::WarnBack => if let Some(k) = self.composer.as_mut() { k.warn = None; k.note.clear(); compose::clear_acks(); },
             CPart::WarnSend => {
+                if self.composer.as_ref().and_then(|k| k.warn.as_ref()).is_some_and(|w| w.needs_scroll) { return; }
                 let w = self.composer.as_mut().and_then(|k| k.warn.take());
                 if let Some(w) = w {
                     compose::approve_send_warnings();
@@ -1634,7 +1805,7 @@ impl Shell {
                 for (field, addrs) in [(Fld::To, fields.to), (Fld::Cc, fields.cc), (Fld::Bcc, fields.bcc)] {
                     if let Some(addrs) = addrs {
                         let i = field as usize;
-                        k.recip[i] = crate::chips::commit(&k.recip[i], &addrs);
+                        k.set_recipient_chips(field, crate::chips::commit(&k.recip[i], &addrs));
                         if field != Fld::To { k.show_cc = true; }
                     }
                 }
@@ -2144,17 +2315,24 @@ impl Shell {
         };
         match check {
             SendCheck::Queued => { k.busy = Some("Sending\u{2026}"); }
+            SendCheck::Recipient(index, why) => {
+                let field = Fld::ALL[index];
+                k.busy = None;
+                k.recipient_required = why == compose::RECIPIENT_REQUIRED;
+                k.recipient_invalid = (!k.recipient_required).then_some(field);
+                if field != Fld::To { k.show_cc = true; }
+                k.armed = k.chips(field).iter().position(|chip| chip.kind == 2).map(|i| (field, i));
+                self.focus.focus(Fid::Comp(CPart::Field(field)));
+                if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
+            }
             SendCheck::Stop(why) => {
                 k.busy = None;
                 k.warn = composer::SendWarn::classify(&why, at);
                 let modal = k.warn.is_some();
-                k.recipient_required = why == compose::RECIPIENT_REQUIRED;
-                if k.recipient_required {
-                    self.focus.focus(Fid::Comp(CPart::Field(Fld::To)));
-                } else {
-                    k.note = why;
-                    k.note_error = true;
-                }
+                k.recipient_required = false;
+                k.recipient_invalid = None;
+                k.note = why;
+                k.note_error = true;
                 // a quit waiting on this send (queued behind a save) is not going to happen
                 if self.comp.quitting { self.quit_refused(cx, "The message was not sent"); }
                 // the dialog is modal: the keyboard comes into it from wherever it was (Ctrl+Enter
@@ -2166,6 +2344,7 @@ impl Shell {
             }
             SendCheck::Go(mut o, delay) => {
                 k.recipient_required = false;
+                k.recipient_invalid = None;
                 let after = AfterSend::plan(compose::answering(), k.file_in.as_ref().map(|(id, _)| id.clone()), archive_after_reply());
                 if at.is_some() { o.scheduled_filing = after.as_ref().map(|after| after.filing.clone()); }
                 if k.recovery.is_empty() { k.recovery = crate::recovery::new_id(); }
@@ -2224,6 +2403,8 @@ impl Shell {
                     read_receipt: k.read_receipt,
                     request_dsn: k.request_dsn,
                     file_in: k.file_in.clone(),
+                    missing: k.missing.clone(),
+                    missing_files: k.missing_files.clone(),
                     state: compose::snapshot(),
                     style,
                     names,
@@ -2550,6 +2731,7 @@ impl Shell {
                 // the composer again with what it was sent with: threading, attachments,
                 // identities and From; the draft is the one the server restored
                 compose::restore(u.state);
+                compose::clear_acks();
                 let _ = compose::take_draft_id();
                 if let Some(location) = &draft { compose::set_draft_location(location, crate::autosave::gen()); }
                 crate::rte::set_doc(u.doc);
@@ -2562,6 +2744,8 @@ impl Shell {
                     k.read_receipt = u.read_receipt;
                     k.request_dsn = u.request_dsn;
                     k.file_in = u.file_in;
+                    k.missing = u.missing;
+                    k.missing_files = u.missing_files;
                     k.from_chosen = true;
                     k.from_addr = compose::from_address(u.from_index as i32);
                     k.from_id = compose::identity_id_at(u.from_index);
@@ -2963,7 +3147,8 @@ impl Shell {
                     }),
                     "suggestion": k.ghost_shown().map(|g| serde_json::json!({"insert": g.insert, "announce": g.announce()})),
                     "subject": k.text(Fld::Subject), "body": k.body.text(),
-                    "note": if k.recipient_required && k.text(Fld::To).is_empty() { compose::RECIPIENT_REQUIRED } else if k.note.is_empty() { &k.save_note } else { &k.note },
+                    "note": k.recipient_error(Fld::To).as_deref().unwrap_or(if k.note.is_empty() { &k.save_note } else { &k.note }),
+                    "recipient_error": ([Fld::To, Fld::Cc, Fld::Bcc]).into_iter().find_map(|field| k.recipient_error(field)),
                     "save_note": k.save_note, "busy": k.busy, "recipient_required": k.recipient_required,
                     "from_override": k.from_override, "from_error": k.over_error, "copy_notice": k.copy_notice,
                     "delivery": delivery,
@@ -2985,6 +3170,12 @@ impl Shell {
             "missing" => {
                 let Some(k) = self.composer.as_mut() else { return "no composer".into() };
                 k.missing = Some(if arg.is_empty() { "plan.pdf: the other account did not answer".to_string() } else { arg.to_string() });
+                "ok".into()
+            }
+            "fixture-missing-file" if self.demo => {
+                let Some(k) = self.composer.as_mut() else { return "no composer".into() };
+                k.missing_files = vec![(arg.to_string(), 1000)];
+                k.missing = crate::recovery::attachment_warning(&k.missing_files);
                 "ok".into()
             }
             // park the open composer (a chip at the foot of the mail view), resume chip `n` (0 first)
@@ -3140,7 +3331,7 @@ impl Shell {
                 let Some(k) = self.composer.as_ref() else { return "no composer".into() };
                 let Some(w) = k.warn.as_ref() else { return "no warning".into() };
                 match arg {
-                    "" | "state" => serde_json::json!({"kind": format!("{:?}", w.kind), "title": w.title, "msg": w.msg, "dont": w.dont}).to_string(),
+                    "" | "state" => serde_json::json!({"kind": format!("{:?}", w.kind), "title": w.title, "msg": w.msg, "dont": w.dont, "scroll": w.scroll, "scroll_max": w.scroll_max}).to_string(),
                     "back" => { self.composer_act(cx, CPart::WarnBack); "ok".into() }
                     "send" => { self.composer_act(cx, CPart::WarnSend); "ok".into() }
                     "dont" => { self.composer_act(cx, CPart::WarnDont); "ok".into() }
