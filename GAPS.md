@@ -254,8 +254,9 @@ planned, or delete it:
 
 ## Later (settings redesign round 2 reviews, 2026-12-13)
 
-Low and pre-existing findings from the ChatGPT Pro reviews of #58–#63, checked against the code.
-None blocked a merge.
+Low and pre-existing findings from the ChatGPT Pro reviews of #58–#63 and z.ai's combined review of
+#59–#63, checked against the code (the #61 preview item by reading the review only). None blocked a
+merge.
 
 - **Settings polish (#58):**
   - On the AI Assistant page, which storage place counts as the page's usual one, and so which rows
@@ -273,8 +274,24 @@ None blocked a merge.
   - The first animated frame doesn't mark its whole damage area.
   - An imported multi-value numeric Size condition loses its threshold in the If/Then summary
     (`src/ui/settings_page/filters_x.rs:68-75, 267-279`).
-- **Folders & tags (#60):** no test for a folder role changing while its confirmation is open, and no
-  visual regression tests.
+  - A rule list reload that arrives while a dropped filter is still saving clears the drop preview,
+    so the list snaps back until the save answers (z.ai; `filters.rs:191-197`,
+    `settings_page.rs:1177-1186`).
+- **Folders & tags (#60):**
+  - No test for a folder role changing while its confirmation is open, and no visual regression
+    tests.
+  - A half-typed folder or tag name in the inline editors is dropped when Settings closes or the
+    account changes. The old page kept the New folder name in the server cache; neither page asked
+    (z.ai rated it Medium).
+  - In search results, Move and New subfolder rows are added for every folder.
+- **Out of office (#61):** the reply preview shows the last saved text while the message editor is
+  open, until Done (z.ai; `vacation.rs:236-241, 404-405`).
+- **Contacts (#62):**
+  - A failed category rename closes the editor and drops the typed name.
+  - If the session changes while a Contacts write is in flight, "Saving…" stays until the page
+    reloads (`settings_view.rs`, the write's completion runs only while live).
+- **Calendar (#63):** choosing Custom colour without a valid hex saves the previous palette colour
+  instead of refusing.
 - **Calendar (#63, pre-existing):** deleting a calendar another client has just made the default
   uses the cached `delete_prompt` check (`src/server_settings.rs:1718-1737`), with no fresh read
   before the destroy.
