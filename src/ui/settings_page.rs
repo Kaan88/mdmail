@@ -47,6 +47,10 @@ const TITLE_H: f32 = 64.0;
 const PAGE_PAD: f32 = 30.0;
 /// The inline column's width as the mockups draw it (their 820 px box less its edge).
 const COLUMN_W: f32 = 820.0;
+/// The toolkit's 12 px scrollbar track plus clearance from the card edge.
+const SCROLLBAR_LANE: f32 = 14.0;
+/// A blank, non-focusable group gives inline forms a scrollable tail.
+const FORM_TAIL: &str = "";
 
 /// The inline form's style, as the settings mockups draw it (kit `.set-row`, `.seg.neutral`,
 /// `.dropdown`). The sizes are fixed; the colours follow the palette, so they are given when it
@@ -540,9 +544,9 @@ pub struct Page {
     security_focus: Option<&'static str>,
     show_advanced: bool,
     advanced_rect: Rect,
-    security_width: f32,
+    form_width: f32,
     match_flash: Option<usize>,
-    scope: String,
+    scope_notes: std::collections::HashMap<String, catalog::Scope>,
     /// The keystore may be read and written (a live session outside the automation).
     pub store: bool,
     /// The account page's lines.
@@ -641,7 +645,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), security_width: security::COLUMN_W, match_flash: None, scope: String::new(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -688,7 +692,7 @@ impl Page {
     /// The form row under `x, y` (inside the scrolling body), as the index `row_rect` takes.
     pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
         if !self.form.body_rect().contains(x, y) { return None; }
-        (0..self.form.rows().len()).find(|&i| self.form.rect_of_row(i).contains(x, y))
+        (0..self.form.rows().len().saturating_sub(1)).find(|&i| self.form.rect_of_row(i).contains(x, y))
     }
 
     /// What besides row values a click can change: the focused row, the focus ring, the
@@ -824,13 +828,13 @@ impl Page {
             self.ai_saved = self.ai_form.clone();
         }
         let mut rows = self.rows_of(&s, &id, &self.config());
+        let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
+            self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
+        // Count the page's rows before narrowing the form to the search results.
+        let common = scopes.common(&rows);
         if id == settings::page::ACCOUNT {
             self.account_view.rows(&mut rows, &self.query, &self.account.email, self.accounts_only);
         }
-        let scopes = catalog::Scopes::new(&s, self.inbox_sync_supported,
-            self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).count() > 1);
-        let (scope, mixed) = scopes.page(&id, &rows, &self.account.email);
-        self.scope = scope;
         self.disabled = rows.iter().filter_map(|r| {
             let (parent, _) = catalog::dependency(&r.key)?;
             catalog::parent_off(&rows, parent).then(|| r.key.clone())
@@ -855,13 +859,6 @@ impl Page {
             filtered
         };
         for row in &mut rows {
-            let folder_scope_visible = id == settings::page::ACCOUNT && (row.kind == "account-folder" || row.key == account::SEARCH_FOLDERS);
-            if let Some(scope) = (mixed && id != settings::page::SECURITY && !folder_scope_visible).then(|| scopes.row(row)).flatten() {
-                let label = scope.label();
-                row.desc = if row.desc.is_empty() { format!("{label}.") }
-                    else if row.desc.starts_with(ai::KEY_REENTRY) { format!("{} {label}.", row.desc) }
-                    else { format!("{label}. {}", row.desc) };
-            }
             if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| id != settings::page::ACCOUNT || self.disabled.contains(&row.key)) {
                 row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
             }
@@ -909,6 +906,10 @@ impl Page {
             }
         }
         if id == settings::page::SECURITY { security::prepare_rows(&mut rows); }
+        self.scope_notes = rows.iter().filter_map(|row| {
+            let scope = scopes.row(row)?;
+            (Some(scope) != common).then(|| (row.key.clone(), scope))
+        }).collect();
         self.title = if self.accounts_only { "Manage accounts".into() } else { s.title(&id) };
         self.set_form_rows(rows);
         if editor_changed {
@@ -1099,6 +1100,21 @@ impl Page {
         pass
     }
 
+    fn column_limit(&self) -> f32 {
+        match self.tab_id() {
+            settings::page::ACCOUNT => account::COLUMN,
+            settings::page::SECURITY => security::COLUMN_W,
+            _ => COLUMN_W,
+        }
+    }
+
+    fn scope_help(&self, key: &str, description: &str) -> Option<String> {
+        let note = self.scope_notes.get(key)?.note();
+        Some(if description.is_empty() { format!("{note}.") }
+            else if description.starts_with(ai::KEY_REENTRY) { format!("{description} {note}.") }
+            else { format!("{note}. {description}") })
+    }
+
     fn set_form_rows(&mut self, mut rows: Vec<SettingRow>) {
         let tab = self.tab_id().to_string();
         let stable_fields = tab == settings::page::SECURITY || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
@@ -1140,8 +1156,17 @@ impl Page {
         });
         if !same_page { self.filters.dismiss_delete(); }
         if !same_page || ids_changed || self.rows.len() != rows.len() { self.filters.invalidate(); }
-        let controls = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
-            .filter_map(|(i, r)| form_row(self.editor_ids.get(&r.key).copied().unwrap_or(i as u32), r)).collect();
+        let mut controls: Vec<_> = rows.iter().enumerate().filter(|(_, r)| !self.ai_split.wide || Self::in_ai_details_form(r))
+            .filter_map(|(i, r)| {
+                let row = form_row(self.editor_ids.get(&r.key).copied().unwrap_or(i as u32), r)?;
+                if matches!(row, Row::Toggle { .. } | Row::Text { .. } | Row::Choice { .. }) {
+                    if let Some(help) = self.scope_help(&r.key, if r.kind == "model" { "" } else { &r.desc }) {
+                        return Some(row.help(help));
+                    }
+                }
+                Some(row)
+            }).collect();
+        if !controls.is_empty() { controls.push(Row::header(FORM_TAIL)); }
         if !same_page || self.form.rows().is_empty() {
             let form = if self.ai_split.wide {
                 // Form::new preselects its first control. The split list owns focus until
@@ -1152,13 +1177,8 @@ impl Page {
             } else {
                 Form::new("", controls)
             };
-            let column = match tab.as_str() {
-                settings::page::ACCOUNT => account::COLUMN,
-                settings::page::SECURITY => self.security_width,
-                _ => COLUMN_W,
-            };
-            if tab == settings::page::ACCOUNT { self.account_view.column_width = column; }
-            self.form = form.inline(column).style(form_style(None));
+            self.form_width = self.column_limit();
+            self.form = form.inline(self.form_width).style(form_style(None));
             self.form.set_high_contrast(self.hc);
             self.form.set_undo(true);
         } else {
@@ -1414,6 +1434,8 @@ impl Page {
     /// What the inline form draws beyond its rows: each group's description under its heading,
     /// the theme as cards and the mail layout as previews (the mockups' appearance page).
     fn decorate(&mut self) {
+        // Keep Password & sign-in's taller end spacing from the redesigned form.
+        if self.tab_id() == settings::page::SECURITY { self.form.describe_group(FORM_TAIL, " "); }
         for r in 0..self.rows.len() {
             let row = &self.rows[r];
             let control_id = self.control_id(r);
@@ -1485,7 +1507,10 @@ impl Page {
             // every action row is told its line, an empty one too: the marks are kept by id
             // through `set_rows`, and the id may now be another row
             if matches!(control, Some(Row::Action { .. })) {
-                let help = action_help(row);
+                let help = if row.key == "settings.account" && self.tab_id() != settings::page::ACCOUNT {
+                    self.account.email.clone()
+                } else { action_help(row) };
+                let help = self.scope_help(&row.key, &help).unwrap_or(help);
                 self.form.describe_action(control.as_ref().and_then(Row::id).unwrap(), help);
             }
         }
@@ -2695,31 +2720,13 @@ impl Page {
         if !sub.is_empty() {
             p.text(Face::Ui, m.text, page.x + pad - 3.0, page.y + 64.0 + title_extra + subtitle_extra / 2.0, sub, pal.muted, width);
         }
-        let scope_y = page.y + TITLE_H + title_extra + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
-        let body_top = if security {
-            scope_y + 4.0
-        } else {
-            let chip_height = super::tokens::CHIP_H_LARGE * m.text_scale;
-            let chip_pad = super::tokens::CHIP_H / 2.0;
-            let chip_width = (p.measure(Face::Ui, m.text_small, &self.scope) + 2.0 * chip_pad).min(width);
-            let chip = Rect::new(page.x + pad, scope_y, chip_width, chip_height);
-            p.rbox(chip, super::tokens::RADIUS_CHIP, pal.on);
-            p.text(Face::Ui, m.text_small, chip.x + chip_pad, chip.cy(), &self.scope, pal.text, (chip.w - 2.0 * chip_pad).max(0.0));
-            chip.bottom() + if account { 14.0 } else { chip_pad }
-        };
+        let body_top = page.y + TITLE_H + title_extra + 4.0 + if sub.is_empty() { 0.0 } else { 28.0 + subtitle_extra };
         // the find box has the keyboard: no caret in the page (two carets otherwise)
         if self.lines.is_some() { return self.draw_lines(p, pal, page, pad, body_top, m.text, caret_on && !self.find_focus); }
         // the form's own scrollbar sits at this rectangle's right edge
-        let mut body = Rect::new(page.x + pad - 2.0, body_top - 2.0, (page.right() - 8.0 - page.x - pad + 2.0).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
-        if account {
-            body.w = (body.w - 6.0).max(0.0);
-            let column = (body.w - account::SCROLLBAR_LANE).clamp(1.0, account::COLUMN);
-            if self.account_view.column_width != column {
-                self.account_view.column_width = column;
-                let form = std::mem::replace(&mut self.form, Form::new("", vec![]));
-                self.form = form.inline(column);
-            }
-        }
+        let right_inset = if account { 14.0 } else { 8.0 };
+        let body_x = page.x + pad - 2.0;
+        let mut body = Rect::new(body_x, body_top - 2.0, (page.right() - right_inset - body_x).max(0.0), (page.bottom() - body_top + 2.0).max(0.0));
         let mut editor_palette = *pal;
         let pal = if filter_editor {
             p.fill_a(page, [0, 0, 0], 0.23);
@@ -2752,6 +2759,14 @@ impl Page {
             if self.ai_view.tab != ai::Tab::Connections { body.w = body.w.min(COLUMN_W); }
             body = self.draw_ai_split(p, pal, body, m, self.kb && caret_on && !self.find_focus);
         }
+        // The form keeps the full viewport for pointer, focus and its scrollbar. Only
+        // the content column gets narrower. Preserve Security's existing wider clearance.
+        let lane = SCROLLBAR_LANE + if security { 6.0 } else { 0.0 };
+        let form_width = (body.w - lane).clamp(1.0, self.column_limit());
+        if form_width != self.form_width {
+            self.form_width = form_width;
+            self.form = std::mem::replace(&mut self.form, Form::new("", vec![])).inline(form_width);
+        }
         // the switches' knobs, the chosen segments, hover fills, the scrollbar and the open menu's rows
         // move by the toolkit's own motion (`Form::draw_animated`)
         // named by the page and the filter: another page's rows at the same index start at rest
@@ -2762,11 +2777,6 @@ impl Page {
             style.card_fill = Some(pal.page);
             style.row_pad_y = Some(8.0);
             style.row_pad_y_help = Some(8.0);
-            let width = (body.w - 20.0).clamp(1.0, security::COLUMN_W);
-            if width != self.security_width {
-                self.security_width = width;
-                self.form = std::mem::replace(&mut self.form, Form::new("", vec![])).inline(width);
-            }
         } else if account {
             style.card_fill = Some(pal.page);
             style.row_pad_y = Some(5.0);
@@ -3990,11 +4000,66 @@ mod tests {
             page.draw_page(&mut painter, &pal, area, &Metrics::DEFAULT, false, &mut anim);
             let column = page.form.column_rect();
             assert!(column.w <= account::COLUMN);
-            assert!(column.right() <= page.form.body_rect().right() - account::SCROLLBAR_LANE);
+            assert!(column.right() <= page.form.body_rect().right() - SCROLLBAR_LANE);
             if width > account::COLUMN { assert!((column.cx() - area.cx()).abs() <= 2.0); }
             let last = page.form.rows().last();
             assert!(matches!(last, Some(Row::Header(title)) if title.is_empty()));
         }
+    }
+
+    #[test]
+    fn settings_form_reserves_the_scrollbar_lane_and_scrolls_past_the_last_row() {
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        let mut bitmap = mdshared_text::Bitmap::new(1200, 420);
+        let mut gfx = mdshared_ui::gfx::Gfx::new();
+        let mut painter = Painter::new(&mut bitmap, &mut gfx, 1.0);
+        let mut anim = Animator::new();
+        for (width, dark) in [(1200.0, false), (390.0, true)] {
+            let pal = super::super::metrics::Colours::new(dark).pal;
+            for tab in [settings::page::NOTIFICATIONS, settings::page::FILTERS] {
+                assert!(page.open_id(tab));
+                // Exercise the same layout with a known last focusable row even without a server.
+                page.set_form_rows((0..20).map(|i| row_of("toggle", format!("test.{i}"), "Setting", "", "")).collect());
+                page.draw_page(&mut painter, &pal, Rect::new(0.0, 0.0, width, 420.0),
+                    &Metrics::DEFAULT, true, &mut anim);
+                let body = page.form.body_rect();
+                assert!(page.form.column_rect().right() <= body.right() - SCROLLBAR_LANE);
+                assert!(page.form.focus_row(18));
+                // The first Tab shows the existing focus if its ring is hidden.
+                page.form.key_with_repeat(&KeyName::Tab, Mods::default(), None, false);
+                page.form.key_with_repeat(&KeyName::Tab, Mods::default(), None, false);
+                assert_eq!(page.form.focus_id(), Some(19));
+                let last = page.row_rect_of(19).unwrap();
+                assert!(last.y >= body.y && last.bottom() <= body.bottom());
+
+                assert!(page.wheel(body.cx(), body.cy(), 10_000.0));
+                let last = page.row_rect_of(19).unwrap();
+                assert!(body.bottom() - last.bottom() >= 24.0);
+                assert!(page.row_at(last.cx(), last.bottom() + 24.0).is_none());
+                assert!(!page.wheel(body.cx(), body.cy(), 10_000.0));
+            }
+        }
+    }
+
+    #[test]
+    fn storage_help_marks_an_exception_even_when_search_shows_only_that_row() {
+        let _scope = settings::CacheScope::new();
+        let mut page = Page::new(false, settings::Account::default());
+        page.inbox_sync_supported = true;
+        assert!(page.open_id(settings::page::NOTIFICATIONS));
+        let note_at = |page: &Page, key| {
+            let model = page.row_by_key(settings::page::NOTIFICATIONS, key).unwrap();
+            let index = page.form_index(model).unwrap();
+            let Row::Toggle { help, .. } = &page.form.rows()[index] else { panic!("expected a toggle") };
+            assert!(!page.rows[model].desc.starts_with("Only on this computer."));
+            help.starts_with("Only on this computer.")
+        };
+        assert!(note_at(&page, crate::notify::DEVICE_KEY));
+        assert!(!note_at(&page, "emailNotificationsEnabled"));
+        page.search("show system notifications");
+        assert_eq!(page.tab_id(), settings::page::NOTIFICATIONS);
+        assert!(note_at(&page, crate::notify::DEVICE_KEY));
     }
 
     #[test]

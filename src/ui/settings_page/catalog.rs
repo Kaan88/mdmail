@@ -328,11 +328,11 @@ pub(super) fn account_page(id: &str) -> bool { matches!(id, settings::page::SECU
 pub(super) enum Scope { Device, Synced, Account, SyncedAccount }
 
 impl Scope {
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn note(self) -> &'static str {
         match self {
-            Self::Device => "This device",
-            Self::Synced => "Synced",
-            Self::Account => "This account",
+            Self::Device => "Only on this computer",
+            Self::Synced => "Synced across your devices",
+            Self::Account => "For this account only",
             Self::SyncedAccount => "Synced for this account",
         }
     }
@@ -384,6 +384,7 @@ impl<'a> Scopes<'a> {
             key if key.starts_with("folder.counter:") => ("folderCountModes", true),
             // the reply-only switch is a synced preference of this account, not a server setting
             key if key.starts_with("server.ident.offer:") => (crate::identities::KEY_REPLY_ONLY, true),
+            "server.sec.client.id" | "server.sec.client.secret" => return Some(Device),
             key if key.starts_with("server.") || key.starts_with("folder.") || row.kind == "rule" => return Some(Account),
             key if key.starts_with("files:") => ("filesSettings", false),
             key if key.starts_with("workday:") => ("calendarWorkingDays", false),
@@ -412,20 +413,17 @@ impl<'a> Scopes<'a> {
         })
     }
 
-    /// Use a single scope only when the controls agree. Otherwise each row carries its own label.
-    pub(super) fn page(&self, id: &str, rows: &[SettingRow], email: &str) -> (String, bool) {
-        let mut scopes = rows.iter().filter_map(|row| self.row(row));
-        let first = scopes.next().unwrap_or(if account_page(id) { Scope::Account } else { Scope::Device });
-        if scopes.any(|scope| scope != first) {
-            return (if !email.is_empty() && account_page(id) { format!("Mixed scope · {email}") }
-                else { "Mixed scope".into() }, true);
+    /// The most common storage on the page. A tie with device storage leaves the
+    /// device-only rows marked. Other ties follow the order below.
+    pub(super) fn common(&self, rows: &[SettingRow]) -> Option<Scope> {
+        use Scope::*;
+        let mut counts = [0; 4];
+        for scope in rows.iter().filter_map(|row| self.row(row)) {
+            counts[scope as usize] += 1;
         }
-        let label = match first {
-            Scope::Account if !email.is_empty() => format!("Account: {email}"),
-            Scope::SyncedAccount if !email.is_empty() => format!("Synced · {email}"),
-            _ => first.label().into(),
-        };
-        (label, false)
+        [Account, SyncedAccount, Synced, Device].into_iter()
+            .filter(|&scope| counts[scope as usize] > 0)
+            .min_by_key(|&scope| std::cmp::Reverse(counts[scope as usize]))
     }
 }
 
@@ -518,7 +516,7 @@ mod tests {
             let action = SettingRow { key: key.into(), kind: "button".into(), ..SettingRow::default() };
             assert_eq!(scopes.row(&action), None, "{key}");
             let toggle = SettingRow { key: "emailNotificationsEnabled".into(), kind: "toggle".into(), ..SettingRow::default() };
-            assert_eq!(scopes.page("notifications", &[toggle, action], ""), ("Synced".into(), false));
+            assert_eq!(scopes.common(&[toggle, action]), Some(Scope::Synced));
         }
     }
 
@@ -562,11 +560,17 @@ mod tests {
         assert_eq!(files.row(&offer), Some(Scope::SyncedAccount));
         assert_eq!(Scopes::new(&empty, false, false).row(&offer), Some(Scope::Account));
         assert_eq!(files.row(&row("server.ident.name:i1")), Some(Scope::Account), "the identity itself lives on the server");
+        assert_eq!(files.row(&row("server.sec.client.id")), Some(Scope::Device));
+        assert_eq!(files.row(&row("server.sec.client.secret")), Some(Scope::Device));
         assert_eq!(files.row(&row("spam.showClean")), Some(Scope::Device));
-        let rows = [row(crate::notify::DEVICE_KEY), row("emailNotificationsEnabled")];
-        assert_eq!(inbox.page("notifications", &rows, ""), ("Mixed scope".into(), true));
-        assert_eq!(inbox.page(settings::page::SECURITY, &[row("server.sec.app.create")], "ann@example.test"),
-            ("Account: ann@example.test".into(), false));
+        let device = row(crate::notify::DEVICE_KEY);
+        let synced = row("emailNotificationsEnabled");
+        let account = row("server.sec.app.create");
+        assert_eq!(inbox.common(&[device.clone(), synced.clone()]), Some(Scope::Synced));
+        assert_eq!(inbox.common(&[synced.clone(), device.clone(), device.clone()]), Some(Scope::Device));
+        assert_eq!(inbox.common(&[synced, account.clone(), device]), Some(Scope::Account));
+        assert_eq!(inbox.common(&[account]), Some(Scope::Account));
+        assert_eq!(inbox.common(&[]), None);
     }
 
     #[test]

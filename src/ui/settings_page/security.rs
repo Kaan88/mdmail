@@ -59,7 +59,6 @@ pub(super) fn prepare_rows(rows: &mut Vec<SettingRow>) {
             rows[i - 1].options.push("heading-action".into());
         }
     }
-    rows.push(SettingRow { kind: "section".into(), desc: " ".into(), ..Default::default() });
 }
 
 pub(super) fn controls(row: &SettingRow) -> Option<RowControls> {

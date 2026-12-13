@@ -9,7 +9,6 @@ pub(super) const ALL_MAIL_VIEW: &str = "all-mail:all:";
 pub(super) const FOLDERS: &str = "Folders in the unified lists";
 pub(super) const DETAILS: &str = "account.details";
 pub(super) const COLUMN: f32 = 720.0;
-pub(super) const SCROLLBAR_LANE: f32 = 14.0;
 
 #[derive(Default)]
 pub(super) struct View {
@@ -17,7 +16,6 @@ pub(super) struct View {
     folder_query: String,
     pub reveal_name: bool,
     pub reveal_addresses: bool,
-    pub column_width: f32,
 }
 
 impl View {
@@ -143,7 +141,6 @@ impl View {
                     visible[i].label = email.into();
                 }
             }
-            visible.push(row_of("section", String::new(), "", "", ""));
         }
         *rows = visible;
     }
@@ -225,7 +222,7 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
         } else if advanced(row) {
             let label = p.measure(Face::Ui, 13.0, &row.label);
             let x = rect.x + 14.0 + label + 8.0;
-            let y = rect.cy() - if row.desc.is_empty() { 8.0 } else { 16.0 };
+            let y = rect.cy() - if row.desc.is_empty() && !page.scope_notes.contains_key(&row.key) { 8.0 } else { 16.0 };
             if x + 59.0 < rect.cx() {
                 p.rbox(Rect::new(x, y, 59.0, 16.0), 4.0, pal.on);
                 p.text(Face::Semibold, 10.0, x + 6.0, y + 8.0, "Advanced", pal.accent, 49.0);
