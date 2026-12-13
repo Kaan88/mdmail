@@ -134,11 +134,11 @@ impl View {
         if !searching {
             if let Some(i) = visible.iter().position(|r| r.key == DETAILS).filter(|_| !email.is_empty()) {
                 if visible.get(i + 1).is_some_and(|r| r.key == "settings.account") {
-                    visible[i].label.clear();
-                    visible[i].desc.clear();
-                    visible[i + 1].label = email.into();
-                    visible[i + 1].desc = "Settings of the selected account.".into();
-                    visible[i + 1].text = email.into();
+                    // The chooser row draws the heading too, so it only needs one row.
+                    visible.remove(i);
+                    visible[i].label = email.into();
+                    visible[i].desc = "Settings of the selected account.".into();
+                    visible[i].text = email.into();
                 } else {
                     visible[i].label = email.into();
                 }
@@ -193,7 +193,10 @@ pub(super) fn draw_rows(page: &Page, p: &mut Painter, pal: &Palette, body: Rect)
                 p.fill(Rect::new(x, frame.y + 8.0, 1.0, (frame.h - 16.0).max(0.0)), pal.line);
             }
             p.fill(Rect::new(column.x, rect.y - 1.0, column.w, 2.0), pal.page);
-            let right = page.form_index(i).map(|f| page.form.slot_rect(f, Slot::Button).x).unwrap_or(rect.right());
+            // The form also frames the whole group. Clear its trailing rule below this card.
+            p.fill(Rect::new(column.x, rect.bottom() - 1.0, column.w, 2.0), pal.page);
+            // The form's control span starts at whichever action is actually present.
+            let right = page.form_index(i).map(|f| page.form.control_rect(f).x).unwrap_or(rect.right());
             let left = Rect::new(rect.x + 6.0, rect.y + 5.0, (right - rect.x - 14.0).max(0.0), (rect.h - 11.0).max(0.0));
             p.fill(left, pal.page);
             let avatar = Rect::new(left.x + 11.0, rect.cy() - 14.0, 28.0, 28.0);

@@ -45,12 +45,11 @@ fn account_rows(accounts: &[Account], active: usize, offline: bool) -> Vec<crate
             if i == active && !a.needs_attention { "Sign out" } else { "Remove" });
         row.kind = "account-card".into();
         row.on = i == active;
-        let (action, key) = if offline && !a.needs_attention && !a.login.sign_again {
-            ("Use saved sign-in", format!("accounts.resume.{i}"))
-        } else {
-            ("Sign in again", format!("accounts.repair.{i}"))
-        };
-        row.options = vec![action.into(), key];
+        if (a.needs_attention || a.login.sign_again) && i != active {
+            row.options = vec!["Sign in again".into(), format!("accounts.repair.{i}")];
+        } else if offline && i != active {
+            row.options = vec!["Use saved sign-in".into(), format!("accounts.resume.{i}")];
+        }
         rows.push(row);
     }
     rows.push(button("accounts.add".into(), if offline { "Sign in to mdmail" } else { "Add another account" }.into(),
@@ -74,6 +73,30 @@ fn account_settings_offer_actions_for_every_switcher_entry() {
     }
     assert!(rows.iter().any(|r| r.label == "mail" && r.desc.contains("Needs attention")));
     assert!(rows.iter().any(|r| r.key == "accounts.remove.4" && r.options == ["Sign in again", "accounts.repair.4"]));
+}
+
+#[test]
+fn only_inactive_account_cards_offer_repair_or_resume() {
+    let fixture: Value = serde_json::from_str(include_str!("../../../docs/mockups/fixtures/settings-accounts.json")).unwrap();
+    let accounts: Vec<_> = [("active", false, false), ("healthy", false, false),
+        ("attention", true, false), ("sign-again", false, true)].into_iter().map(|(name, needs_attention, sign_again)| {
+        let mut entry = fixture["accounts"][0].clone();
+        entry["user"] = json!(format!("{name}@example.com"));
+        entry["signAgain"] = json!(sign_again);
+        Account::from_saved(crate::oauth::SavedLogin { id: crate::oauth::LoginId::from_entry(&entry), needs_attention })
+    }).collect();
+    for offline in [false, true] {
+        let rows = account_rows(&accounts, 0, offline);
+        let actions = |i| rows.iter().find(|r| r.key == format!("accounts.remove.{i}")).unwrap().options.as_slice();
+        assert!(actions(0).is_empty(), "active card (offline={offline})");
+        if offline {
+            assert_eq!(actions(1), ["Use saved sign-in", "accounts.resume.1"]);
+        } else {
+            assert!(actions(1).is_empty(), "healthy inactive online card");
+        }
+        assert_eq!(actions(2), ["Sign in again", "accounts.repair.2"]);
+        assert_eq!(actions(3), ["Sign in again", "accounts.repair.3"]);
+    }
 }
 
 fn removed_draft_rows() -> Vec<crate::ui_types::SettingRow> {
