@@ -289,11 +289,117 @@ pub fn set_color(defs: &mut [TagDef], id: &str, color: &str) {
     if let Some(d) = defs.iter_mut().find(|d| d.id == id) { d.color = color.to_string(); }
 }
 
+/// The scan makes one query and at most 20 Email/get calls. A server-imposed query limit
+/// can make the sample smaller. Each get asks for id and keywords only.
+pub const SCAN_LIMIT: usize = 1_000;
+
+#[derive(Debug)]
+pub struct Discovery {
+    pub scanned: usize,
+    pub found: Vec<(String, usize)>,
+}
+
+pub fn scan(client: &crate::jmap::Client) -> Result<Discovery, String> {
+    let limit = SCAN_LIMIT.min(client.max_get().saturating_mul(20));
+    let reply = client.call(json!([["Email/query", {
+        "accountId": client.account, "limit": limit,
+        "sort": [{"property": "receivedAt", "isAscending": false}]
+    }, "tags"]]))?;
+    let ids = reply.first().filter(|r| r[0] == "Email/query" && r[2] == "tags")
+        .and_then(|r| r[1]["ids"].as_array()).ok_or("The server did not return message IDs.")?;
+    let mut seen = HashSet::new();
+    let ids: Vec<_> = ids.iter().take(limit).filter(|v| v.as_str().is_some_and(|id| seen.insert(id))).cloned().collect();
+    let messages = client.get_all("Email/get", &client.account, &ids, Some(&json!(["id", "keywords"])))?;
+    Ok(discover(messages.iter().filter(|m| m["id"].as_str().is_some_and(|id| seen.contains(id)))))
+}
+
+pub fn discover<'a>(messages: impl IntoIterator<Item = &'a Value>) -> Discovery {
+    let mut counts = std::collections::BTreeMap::new();
+    let mut seen = HashSet::new();
+    for m in messages {
+        if !m["id"].as_str().is_some_and(|id| seen.insert(id)) { continue; }
+        for (keyword, on) in m["keywords"].as_object().into_iter().flatten() {
+            if let Some(tag) = keyword.strip_prefix(PREFIX).filter(|tag| *on == true && valid_id(tag)) {
+                *counts.entry(tag.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    Discovery { scanned: seen.len(), found: counts.into_iter().collect() }
+}
+
+pub fn discovered_label(id: &str) -> String {
+    let level = id.rsplit(SEPARATOR).next().unwrap_or(id);
+    let label = level.replace(['-', '_'], " ");
+    let label = label.trim();
+    if label.is_empty() { level.to_string() } else { colour_label(label) }
+}
+
+/// Register the exact suffix already on the messages. Slugging it would give the tag a
+/// different keyword. Read and save under the same settings lock as concurrent sync.
+pub fn adopt(login: &str, id: &str) -> Result<(), String> {
+    if !valid_id(id) { return Err("That keyword cannot be used as a tag.".into()); }
+    crate::settings::with_live(|s| {
+        let mut defs = parse(value_for(s.prefs.get(KEY), login));
+        if defs.iter().any(|tag| tag.id == id) { return Ok(()); }
+        let base = discovered_label(id);
+        let mut label = base.clone();
+        let mut suffix = 2;
+        while name_taken(&defs, parent_of(id), &label, None) {
+            label = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let color = next_colour(&defs).to_string();
+        defs.push(TagDef { id: id.into(), label, color });
+        if store(&mut s.prefs, login, to_value(&defs)) { s.save(); }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn d(id: &str) -> TagDef { TagDef { id: id.into(), label: id.rsplit('/').next().unwrap().into(), color: "blue".into() } }
+
+    #[test]
+    fn scan_requests_only_one_bounded_sample_and_preserves_exact_keywords() {
+        let _scope = crate::settings::CacheScope::new();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = count.clone();
+        let c = crate::jmap::Client::fake("https://tags.example.test", "acct", &[], move |calls| {
+            Ok(calls.as_array().unwrap().iter().map(|call| {
+                requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let args = &call[1];
+                assert_eq!(args["accountId"], "acct");
+                match call[0].as_str().unwrap() {
+                    "Email/query" => {
+                        assert_eq!(args["limit"], SCAN_LIMIT);
+                        assert_eq!(args["sort"], json!([{"property":"receivedAt","isAscending":false}]));
+                        json!(["Email/query", {"ids": (0..1_010).map(|n| format!("m{n}")).collect::<Vec<_>>()}, call[2]])
+                    }
+                    "Email/get" => {
+                        assert_eq!(args["properties"], json!(["id","keywords"]));
+                        let ids = args["ids"].as_array().unwrap();
+                        assert!(ids.len() <= 500);
+                        assert!(!ids.iter().any(|id| id == "m1000"));
+                        let list = ids.iter().map(|id| json!({"id":id, "keywords":{
+                            "$label:Work/Q3_Audit":true, "$label:bad//tag":true, "$flagged":true, "$label:off":false
+                        }})).collect::<Vec<_>>();
+                        json!(["Email/get", {"list": list}, call[2]])
+                    }
+                    _ => panic!("unexpected request {call}"),
+                }
+            }).collect())
+        });
+        let result = scan(&c).unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(result.scanned, SCAN_LIMIT);
+        assert_eq!(result.found, vec![("Work/Q3_Audit".into(), SCAN_LIMIT)]);
+        adopt("scan-fixture", "Work/Q3_Audit").unwrap();
+        adopt("scan-fixture", "Work/Q3_Audit").unwrap();
+        assert_eq!(defs_for("scan-fixture").iter().filter(|d| d.id == "Work/Q3_Audit").count(), 1);
+        assert!(!defs_for("another-login").iter().any(|d| d.id == "Work/Q3_Audit"));
+    }
 
     #[test]
     fn renamed_parent_and_flat_paths() {

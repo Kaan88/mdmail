@@ -5054,7 +5054,7 @@ fn rgb_of(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 fn fmt_count(n: usize) -> String { mdshared_app::fmt::count(n as u64) }
 
 /// The line icon for a folder row's icon (`mail::Folder::icon`, the old Segoe glyph codes).
-fn folder_icon(code: &str) -> &'static str {
+pub(super) fn folder_icon(code: &str) -> &'static str {
     match code {
         "\u{E715}" => icons::INBOX,
         "\u{E70B}" => icons::DRAFT,

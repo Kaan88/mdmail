@@ -30,6 +30,7 @@ mod ai_split;
 mod catalog;
 pub(crate) mod contacts;
 mod filters;
+pub(crate) mod folders;
 mod security;
 /// The settings search matcher (Bulwark's `matchesAllWords`), shared with the admin sidebar's search.
 pub(crate) use catalog::matches_all_words;
@@ -89,7 +90,8 @@ fn action_help(r: &SettingRow) -> String {
         "details" if matches!(r.key.as_str(), crate::security::TOTP_SECRET_KEY | crate::security::TOTP_URI_KEY) =>
             lines_preview(&r.text, &r.desc),
         "details" if r.key == "server.sec.shown" => r.desc.clone(),
-        "button" | "meter" | "identity" | "account-card" | "memory-note" | "contacts-item" => r.desc.clone(),
+        "button" | "meter" | "identity" | "account-card" | "memory-note" | "contacts-item"
+        | "folder-card" | "tag-card" => r.desc.clone(),
         _ => String::new(),
     }
 }
@@ -308,6 +310,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
     let id = if catalog::dependency(&r.key).is_some() { id | CHILD_ID } else { id };
     Some(match r.kind.as_str() {
         "section" if security::has_heading_action(r) => Row::header(" "),
+        "folder-swatches" => Row::header(" "),
         "section" | "empty" | "filter-space" => Row::header(r.label.clone()),
         "filter-code" => return None,
         "toggle" | "account-folder" => Row::toggle(id, r.label.clone(), r.on).help(r.desc.clone()),
@@ -347,7 +350,7 @@ pub fn form_row(id: u32, r: &SettingRow) -> Option<Row> {
         // Primary pill and its overflow button (`Form::show_with_controls`, `decorate`)
         "identity" | "account-card" | "contacts-item" => Row::action(id, r.label.clone(), r.text.clone()),
         "memory-note" => Row::action(id, r.label.clone(), "Delete").help(r.desc.clone()),
-        "button" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
+        "button" | "folder-card" | "tag-card" => Row::action(id, r.label.clone(), if r.text.is_empty() { "Open" } else { r.text.as_str() }),
         // a read-only value (the account's address): the label and its text, muted, no control
         // (`Form::show_as_value`, `decorate`); with no text it is a note ("Could not load from the
         // server", `Form::show_as_note`). Their ids are their own (`VALUE_ID`, `NOTE_ID`): the
@@ -402,7 +405,7 @@ pub fn subtitle(id: &str) -> &'static str {
         settings::page::FILTERS => "Rules the server runs on new mail, top to bottom. A filter that stops later filters ends the run for that message.",
         settings::page::VACATION => "The automatic reply while you are away.",
         settings::page::RECOVERY => "Put back messages the server keeps after they were deleted.",
-        settings::page::FOLDERS => "Organise mail with folders and tags.",
+        settings::page::FOLDERS => "Manage your folders, sidebar appearance, and the tags saved with your messages.",
         settings::page::CALENDAR => "Views, working days, invitations, calendars and tasks.",
         settings::page::CONTACTS => "Address books, contact order, and vCard import and export.",
         settings::page::FILES => "How files show, sort and look.",
@@ -567,6 +570,7 @@ pub struct Page {
     /// The new tag typed on the Folders page and the colour chosen for it, until Create makes it.
     pub tag_name: String,
     pub tag_colour: String,
+    pub(crate) folders_view: folders::View,
     pub accounts_only: bool,
     /// The pointer is over this page in the list.
     pub hover: Option<usize>,
@@ -655,7 +659,7 @@ impl Page {
         if !store && crate::ui::demo::mockups() && crate::automation::enabled() {
             tabs = s.tab_models();
         }
-        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
+        let mut p = Page { tabs, tab: 0, form: Form::new("", vec![]), form_tab: None, rows: vec![], disabled: Default::default(), reveal_match: false, security_focus: None, show_advanced: true, advanced_rect: Rect::default(), form_width: COLUMN_W, account_heading: Default::default(), match_flash: None, scope_notes: Default::default(), store, account, account_view: Default::default(), managed_accounts: vec![], login: None, other_address_input: String::new(), tag_name: String::new(), tag_colour: "blue".into(), folders_view: Default::default(), accounts_only: false, hover: None, pending: None, nav: vec![], nav_scroll: 0.0, nav_area: Rect::default(), nav_content: 0.0, nav_reveal: true, single: false, back_list: true, list_wiped: false, drew_single: None, back: Rect::default(), title: String::new(),
             find: FramedField::new().with_undo().with_icon(crate::ui::icons::SEARCH).with_placeholder("Search settings").with_quiet_edge(), find_input: crate::ui::textin::input("mdmail.field.settings-find"),
             find_focus: false, find_escape: false, find_rect: Rect::default(), query: String::new(), hc: false, shown: vec![], srv: None, caps: None, kb: false, lines: None, server_ready: false, server_loading: false, inbox_sync_supported: false, deferred: vec![],
             ai_form: None, ai_saved: None, drafts: vec![], save_run: None, ai_check: None, ai_feedback: Default::default(), ai_view: Default::default(), ai_split: Default::default(), ai_reveal_focus: None, ai_save: Rect::default(), filters: Default::default(), contacts_view: Default::default(), editor_ids: Default::default(), press: Default::default(), refreshed: None, sync_passphrase: Default::default(), refused: vec![] };
@@ -811,6 +815,10 @@ impl Page {
             && self.managed_accounts.iter().filter(|r| r.key.starts_with("accounts.remove.")).nth(1).is_some()
     }
 
+    fn editor_account_caption(&self) -> Option<String> {
+        self.shows_page_account().then(|| format!("For {}", self.account.email))
+    }
+
     pub(super) fn header_account_anchor(&self) -> Option<Rect> {
         let r = self.account_heading.chooser;
         (r.w > 0.0 && self.shows_page_account() && !self.in_list() && self.lines.is_none()
@@ -867,6 +875,7 @@ impl Page {
             catalog::parent_off(&rows, parent).then(|| r.key.clone())
         }).collect();
         let label = self.title_of(&id);
+        if id == settings::page::FOLDERS { rows = self.prepare_folder_rows(rows); }
         let mut rows = if self.query.is_empty() || catalog::page_hit(&id, &label, &self.query) {
             rows
         } else {
@@ -885,6 +894,7 @@ impl Page {
             }
             filtered
         };
+        if id == settings::page::FOLDERS { self.folders_search_editor(&mut rows); }
         for row in &mut rows {
             if let Some((_, reason)) = catalog::dependency(&row.key).filter(|_| id != settings::page::ACCOUNT || self.disabled.contains(&row.key)) {
                 row.desc = if row.desc.is_empty() { reason.into() } else { format!("{reason} {}", row.desc) };
@@ -929,6 +939,7 @@ impl Page {
                 settings::page::ACCOUNT => account::hide_advanced(&mut rows),
                 settings::page::SECURITY => security::hide_advanced(&mut rows),
                 settings::page::CONTACTS => contacts::hide_advanced(&mut rows),
+                settings::page::FOLDERS => folders::hide_advanced(&mut rows),
                 _ => {}
             }
         }
@@ -1132,6 +1143,7 @@ impl Page {
             settings::page::ACCOUNT => account::COLUMN,
             settings::page::SECURITY => security::COLUMN_W,
             settings::page::CONTACTS => contacts::COLUMN,
+            settings::page::FOLDERS => folders::COLUMN,
             _ => COLUMN_W,
         }
     }
@@ -1145,7 +1157,8 @@ impl Page {
 
     fn set_form_rows(&mut self, mut rows: Vec<SettingRow>) {
         let tab = self.tab_id().to_string();
-        let stable_fields = tab == settings::page::SECURITY || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
+        let stable_fields = matches!(tab.as_str(), settings::page::SECURITY | settings::page::FOLDERS)
+            || tab == settings::page::FILTERS && rows.iter().any(|r| r.key == "server.rule.heading");
         if stable_fields {
             // A preview can arrive while another field still has local typing. When the
             // toolkit receives the same text under the same id it retains the field and caret.
@@ -1345,6 +1358,7 @@ impl Page {
                 !sync_only && !row.key.starts_with("deviceSync.")
             });
         }
+        if id == settings::page::FOLDERS { self.add_folder_search_rows(&mut rows); }
         without_store_rows(rows, self.store)
     }
 
@@ -1430,7 +1444,8 @@ impl Page {
     /// level, too long). The name is kept for another try when it fails.
     pub(super) fn create_tag(&mut self) -> Result<String, String> {        let login = self.login.clone().unwrap_or_else(crate::mail::view_login);
         let mut defs = crate::tags::defs_for(&login);
-        let id = crate::tags::add_path(&mut defs, &self.tag_name, &self.tag_colour)?;
+        let colour = self.custom_tag_colour(&self.tag_colour)?;
+        let id = crate::tags::add_path(&mut defs, &self.tag_name, &colour)?;
         crate::tags::save_for(&login, &defs);
         self.tag_name.clear();
         self.load();
@@ -1489,7 +1504,7 @@ impl Page {
                 if matches!(control, Some(Row::Text { .. })) {
                     let suffix = if ai::key_test(&row.key).is_some() {
                         FieldSuffix::new().show_secret("Show", "Hide").button("Test connection")
-                    } else if row.key.starts_with("tag.rename:") {
+                    } else if row.key.starts_with("tag.rename:") && (self.tab_id() != settings::page::FOLDERS || self.folders_view.editor.is_none()) {
                         FieldSuffix::new().button(row.options.get(row.index as usize).map_or("Colour", String::as_str))
                     } else { FieldSuffix::default() };
                     self.form.show_with_suffix(id, suffix);
@@ -1529,6 +1544,8 @@ impl Page {
                 if self.tab_id() == settings::page::CONTACTS {
                     if let Some(controls) = self.contacts_controls(row) { c = controls; }
                     contacts::decorate_action(&mut self.form, control_id, &row.key, self.contacts_view.saving());
+                } else if self.tab_id() == settings::page::FOLDERS {
+                    if let Some(controls) = self.folder_controls(row) { c = controls; }
                 }
                 self.form.show_with_controls(control.as_ref().and_then(Row::id).unwrap(), c);
             }
@@ -1769,6 +1786,7 @@ impl Page {
         if let FormValue::Text(text) = &v {
             if self.tab_id() == settings::page::CONTACTS && self.edit_contacts_text(&r, text) { return Act::Redraw; }
         }
+        if let Some(action) = self.folder_value(&r.key, &v) { return action; }
         if r.key == account::ALL_MAIL_VIEW || r.key.starts_with("all-mail:folder:") {
             return if matches!(v, FormValue::Bool(on) if on != r.on) { Act::Button(r.key) } else { Act::None };
         }
@@ -1964,6 +1982,7 @@ impl Page {
                         Act::Button(test)
                     } else { Act::None };
                 }
+                if let Some(action) = self.folder_action(r, press) { return action; }
                 if let Some(id) = key.strip_prefix("tag.rename:") {
                     return Act::Button(format!("tag.menu:{id}"));
                 }
@@ -2202,6 +2221,9 @@ impl Page {
             };
         }
         if let Some(action) = self.filter_key(key, mods, repeat) { return action; }
+        if *key == KeyName::Escape && self.folder_cancel_pointer() { return Act::Redraw; }
+        if !repeat && *key == KeyName::Escape && !self.dropdown_open()
+            && self.tab_id() == settings::page::FOLDERS && self.close_folders_editor() { return Act::Redraw; }
         // Escape while a button is held only lets go of it
         if *key == KeyName::Escape && self.press.cancel() { return Act::Redraw; }
         if self.lines.is_some() {
@@ -2348,6 +2370,7 @@ impl Page {
         if self.in_list() { return Act::None; }
         if self.single && !self.back_list && self.back.contains(x, y) { self.press.arm(Some(SetHit::Back)); return Act::Redraw; }
         if let Some(action) = self.filter_press(x, y) { return action; }
+        if self.folder_press(x, y) { return Act::Redraw; }
         if matches!(hit, Some(SetHit::AiSave | SetHit::AiSplit(_))) { self.press.arm(hit); }
         else { self.press.cancel(); }
         // a press beside the card closes an open dropdown, never the view: the card is the page
@@ -2367,6 +2390,7 @@ impl Page {
     /// The release on the route of [`press_with`](Self::press_with).
     pub fn release_with(&mut self, x: f32, y: f32, ptr: TextPtr<'_>) -> Act {
         if let Some(action) = self.filter_release(x, y) { return action; }
+        if let Some(action) = self.folder_release(x, y) { return action; }
         if self.press.armed().is_some() {
             let at = self.button_at(x, y);
             return match self.press.release(at) { Some(h) => self.button_act(h), None => Act::Redraw };
@@ -2380,7 +2404,7 @@ impl Page {
     }
 
     pub(super) fn cancel_pointer(&mut self) -> Act {
-        let held = self.press.cancel() | self.filters.cancel();
+        let held = self.press.cancel() | self.filters.cancel() | self.folder_cancel_pointer();
         let outcome = self.form.cancel();
         let a = self.finish_pointer(outcome);
         if held && a == Act::None { Act::Redraw } else { a }
@@ -2438,7 +2462,8 @@ impl Page {
         let card = self.filter_pointer(x, y);
         let account = self.header_account_anchor().is_some_and(|r| r.contains(x, y));
         let account_changed = std::mem::replace(&mut self.account_heading.hovered, account) != account;
-        self.ai_split.pointer_move(x, y) || changed || card || account_changed
+        let folder = self.folder_pointer(x, y);
+        self.ai_split.pointer_move(x, y) || changed || card || account_changed || folder
     }
 
     pub fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -2503,7 +2528,7 @@ impl Page {
         match key {
             KeyName::Enter | KeyName::Space => self.lines.is_some() || self.dropdown_open()
                 || matches!(slot, Some(Slot::ShowSecret | Slot::Button))
-                || matches!(kind, Some("button" | "toggle" | "model" | "select" | "rule" | "identity" | "textarea")),
+            || matches!(kind, Some("button" | "toggle" | "model" | "select" | "rule" | "identity" | "textarea" | "folder-card" | "tag-card")),
             KeyName::Left | KeyName::Right | KeyName::Home | KeyName::End => self.lines.is_none() && !self.dropdown_open()
                 && matches!(kind, Some("toggle" | "select" | "rule")),
             _ => false,
@@ -2515,7 +2540,8 @@ impl Page {
         match self.rows.get(i) {
             Some(r) if r.kind == "identity" && r.options.iter().any(|f| f == crate::server_settings::IDENT_MORE)
                 && self.form.open_more(i as u32) => Act::Redraw,
-            Some(r) if r.kind == "contacts-item" && self.form.open_more(self.control_id(i)) => Act::Redraw,
+            Some(r) if matches!(r.kind.as_str(), "contacts-item" | "folder-card" | "tag-card")
+                && self.form.open_more(self.control_id(i)) => Act::Redraw,
             _ => Act::None,
         }
     }
@@ -2809,10 +2835,12 @@ impl Page {
         let security = self.tab_id() == settings::page::SECURITY;
         let account = self.tab_id() == settings::page::ACCOUNT;
         let contacts = self.tab_id() == settings::page::CONTACTS;
+        let folders = self.tab_id() == settings::page::FOLDERS;
         let filter_editor = filters && self.lines.is_none() && self.filter_editor_open();
         let pad = if account { ((page.w - account::COLUMN) / 2.0).max(24.0_f32.min(page.w * 0.07)).round() }
             else if security || contacts { ((page.w - self.column_limit()) * 0.5).max(24.0_f32.min(page.w * 0.06)).round() }
             else if filters { ((page.w - 760.0) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
+            else if folders { ((page.w - folders::COLUMN) * 0.5).max(PAGE_PAD.min(page.w * 0.06)).round() }
             else { PAGE_PAD.min(page.w * 0.06).round() };
         // kit `.set-h1`: --text-display, 28 px; the subtitle 13 px muted, 28 below its centre
         let title_extra = ((m.text_display - Metrics::DEFAULT.text_display) * 1.15).max(0.0);
@@ -2868,12 +2896,12 @@ impl Page {
             // The 266 px body fits the pinned form's 230 px field, its row inset
             // and the scrollbar lane, with room before the field's left edge.
             let inset = ((shell.w - 266.0) / 2.0).clamp(4.0, 16.0);
-            let caption = if shows_account { m.text * 1.6 } else { 0.0 };
+            let account_caption = self.editor_account_caption();
+            let caption = if account_caption.is_some() { m.text * 1.6 } else { 0.0 };
             let x = shell.x + inset;
             let w = (shell.w - 2.0 * inset).max(0.0);
-            if shows_account {
-                p.text(Face::Ui, m.text, x, shell.y + 12.0 + caption / 2.0,
-                    &format!("For {}", self.account.email), pal.muted, w);
+            if let Some(account_caption) = account_caption {
+                p.text(Face::Ui, m.text, x, shell.y + 12.0 + caption / 2.0, &account_caption, pal.muted, w);
             }
             body = Rect::new(x, shell.y + 12.0 + caption, w, (shell.h - 24.0 - caption).max(0.0));
             editor_palette.page = pal.popup;
@@ -2923,10 +2951,14 @@ impl Page {
             style.card_fill = Some(pal.page);
             style.row_pad_y = Some(5.0);
             style.row_pad_y_help = Some(6.0);
+        } else if folders {
+            style.card_fill = Some(pal.page);
+            style.row_pad_y_help = Some(8.0);
         }
         if self.tab_id() == crate::settings::page::AI { style.card_fill = Some(pal.popup); }
         self.form.set_style(style);
         if contacts { self.reveal_contact_control(p, body); }
+        if folders { self.reveal_folder_control(p, body); }
         if let Some(key) = self.security_focus.take().filter(|_| security) {
             if let Some(index) = self.row_by_key(settings::page::SECURITY, key) {
                 self.form.layout(p, body);
@@ -2953,7 +2985,8 @@ impl Page {
         }
         if self.reveal_match {
             self.reveal_match = self.server_loading && self.rows.iter().any(|r| r.label == "Loading settings…");
-            let preferred = security.then(|| security::search_target(&self.rows, &self.query)).flatten();
+            let preferred = security.then(|| security::search_target(&self.rows, &self.query)).flatten()
+                .or_else(|| folders.then(|| self.folders_search_target()).flatten());
             let exact = account.then(|| self.rows.iter().position(|row| row.kind != "section"
                 && (row.label.eq_ignore_ascii_case(&self.query) || row.text.eq_ignore_ascii_case(&self.query)))).flatten();
             let matched = preferred.or(exact).or_else(|| self.rows.iter().position(|row| row.kind != "section" && catalog::row_hit(row, &self.query)));
@@ -2977,6 +3010,7 @@ impl Page {
         if contacts && !self.dropdown_open() { self.draw_contacts_accents(p, pal, body); }
         if security && !self.dropdown_open() { security::draw_details(self, p, pal, body); }
         if account && !self.dropdown_open() { account::draw_rows(self, p, pal, body); }
+        if folders && !self.dropdown_open() { self.draw_folders(p, pal, body); }
         if !self.dropdown_open() { self.draw_filters(p, pal, m.text, m.text_small, anim); }
         // the row where this frame put it (Tab may have scrolled it into view): the blink redraws that
         if want {
@@ -4161,7 +4195,7 @@ mod tests {
         let mut anim = Animator::new();
         for (width, dark) in [(1200.0, false), (390.0, true)] {
             let pal = super::super::metrics::Colours::new(dark).pal;
-            for tab in [settings::page::NOTIFICATIONS, settings::page::FILTERS, settings::page::CONTACTS] {
+            for tab in [settings::page::NOTIFICATIONS, settings::page::FILTERS, settings::page::CONTACTS, settings::page::FOLDERS] {
                 assert!(page.open_id(tab));
                 // Exercise the same layout with a known last focusable row even without a server.
                 page.set_form_rows((0..20).map(|i| row_of("toggle", format!("test.{i}"), "Setting", "", "")).collect());
@@ -4169,11 +4203,11 @@ mod tests {
                     &Metrics::DEFAULT, true, &mut anim);
                 let body = page.form.body_rect();
                 assert!(page.form.column_rect().right() <= body.right() - SCROLLBAR_LANE);
-                assert!(page.form.focus_row(18));
+                assert!(page.form.focus_row(page.control_id(18)));
                 // The first Tab shows the existing focus if its ring is hidden.
                 page.form.key_with_repeat(&KeyName::Tab, Mods::default(), None, false);
                 page.form.key_with_repeat(&KeyName::Tab, Mods::default(), None, false);
-                assert_eq!(page.form.focus_id(), Some(19));
+                assert_eq!(page.form.focus_id(), Some(page.control_id(19)));
                 let last = page.row_rect_of(19).unwrap();
                 assert!(last.y >= body.y && last.bottom() <= body.bottom());
 
@@ -4253,6 +4287,7 @@ mod tests {
             Rect::new(0.0, 0.0, 900.0, 320.0), &Metrics::DEFAULT, true, &mut anim);
         draw(&mut page);
         let chooser = page.header_account_anchor().unwrap();
+        assert!(page.row_by_key(settings::page::FOLDERS, "settings.account").is_none());
         let body = page.form.body_rect();
         assert!(chooser.bottom() < body.y);
         assert!(page.wheel(body.cx(), body.cy(), 1000.0));
@@ -4561,6 +4596,8 @@ mod tests {
         let mut p = Page::new(false, settings::Account::default());
         p.login = Some(login.into());
         assert!(p.open_id("folders"));
+        // Search still exposes the original fields and colour menu.
+        p.search("folders & tags");
         let at = |p: &Page, k: &str| p.rows.iter().position(|r| r.key == k);
         // a fresh account starts with the seven colour tags (Bulwark's): the section lists them,
         // then the new tag's name, colour and Create
@@ -4598,11 +4635,11 @@ mod tests {
         // rename and colour through the section's rows (the page saves them at once)
         let i = at(&p, "tag.rename:work/clients").unwrap();
         // a sibling has that name: said under the field (the field model), which keeps the text
-        assert_eq!(p.apply(i as u32, FormValue::Text("Budget".into())), Act::Redraw);
+        assert_eq!(p.apply(p.control_id(i), FormValue::Text("Budget".into())), Act::Redraw);
         assert!(p.field_error("tag.rename:work/clients").is_some());
         assert_eq!(p.rows[at(&p, "tag.rename:work/clients").unwrap()].text, "Budget");
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Clients"));
-        assert!(matches!(p.apply(i as u32, FormValue::Text("Customers".into())), Act::Applied(_)));
+        assert!(matches!(p.apply(p.control_id(i), FormValue::Text("Customers".into())), Act::Applied(_)));
         assert_eq!(p.field_error("tag.rename:work/clients"), None);
         assert_eq!(crate::tags::defs_for(login).iter().find(|t| t.id == "work/clients").map(|t| t.label.as_str()), Some("Customers"));
         assert!(matches!(p.tag_menu_pick(login, "work", 4), Act::Applied(_)));

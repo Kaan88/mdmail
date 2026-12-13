@@ -360,12 +360,13 @@ pub fn subtree_has_role(list: &[Value], id: &str) -> bool {
     list.iter().any(|m| m["id"].as_str().is_some_and(|i| ids.iter().any(|x| x == i)) && m["role"].as_str().is_some_and(|r| !r.is_empty()))
 }
 
-/// Whether folder `target` can take folder `id` as a child ("" is the top level): not itself,
-/// not one of its own subfolders, and not where it already is.
+/// Whether a custom folder can move to a different existing parent ("" is the top level).
 pub fn can_move_folder(list: &[Value], id: &str, target: &str) -> bool {
-    if target == id || (!target.is_empty() && subtree(list, id).iter().any(|s| s == target)) { return false; }
-    let parent = list.iter().find(|m| m["id"] == id).and_then(|m| m["parentId"].as_str()).unwrap_or("");
-    parent != target
+    let Some(folder) = list.iter().find(|m| m["id"] == id) else { return false };
+    folder["role"].as_str().unwrap_or("").is_empty()
+        && folder["parentId"].as_str().unwrap_or("") != target
+        && (target.is_empty() || (list.iter().any(|m| m["id"] == target)
+            && !subtree(list, id).iter().any(|s| s == target)))
 }
 
 /// Whether any folder has `id` as its parent.
