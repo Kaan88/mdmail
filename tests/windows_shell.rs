@@ -7,6 +7,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use serde_json::{json, Value};
 use windows::core::{BOOL, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
@@ -53,13 +54,17 @@ fn helper_for(pid: u32) -> HWND {
 }
 
 fn start_demo(scratch: Option<&Path>) -> (Demo, BufReader<TcpStream>) {
+    start_demo_with_data(scratch, "mockups")
+}
+
+fn start_demo_with_data(scratch: Option<&Path>, data: &str) -> (Demo, BufReader<TcpStream>) {
     let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
     let mut app = Command::new(env!("CARGO_BIN_EXE_mdmail"));
     app
         .env("MDMAIL_PROFILE", format!("test-quit-{}-{port}", std::process::id()))
         .env("MDMAIL_AUTOMATION", "1")
         .env("MDMAIL_AUTOMATION_PORT", port.to_string())
-        .env("MDMAIL_DEMO", "mockups")
+        .env("MDMAIL_DEMO", data)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .creation_flags(0x08000000);
     if let Some(root) = scratch {
@@ -79,6 +84,20 @@ fn start_demo(scratch: Option<&Path>) -> (Demo, BufReader<TcpStream>) {
     };
     assert!(command(&mut io, "desk").starts_with('{'), "demo is ready");
     (demo, io)
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("mdmail-{label}-{:016x}", getrandom::u64().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
 fn wait_for_success(demo: &mut Demo) {
@@ -153,14 +172,7 @@ fn repeated_installer_quit_waits_for_the_unsaved_draft_after_a_failure() {
 
 #[test]
 fn conversation_shortcuts_keep_their_card_after_leaving_details_focus() {
-    use serde_json::{json, Value};
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-    }
-
-    let scratch = Scratch(std::env::temp_dir().join(format!("mdmail-details-{:016x}", getrandom::u64().unwrap())));
-    std::fs::create_dir(&scratch.0).unwrap();
+    let scratch = Scratch::new("details");
     let fixture = scratch.0.join("thread.json");
     let main = |id, date| json!({
         "id": id, "threadId": "details-test", "subject": "Details focus regression",
@@ -200,4 +212,137 @@ fn conversation_shortcuts_keep_their_card_after_leaving_details_focus() {
     assert_eq!(state(&mut io)["conv"]["focus"], 0);
     assert_eq!(command(&mut io, "key v"), "ok");
     assert_eq!(state(&mut io)["picker"]["ids"], json!(["earlier-card"]), "Move must target the card reached with p");
+}
+
+const DIGEST: &str = "a0-inbox-m0";
+const BANK: &str = "a0-inbox-m1";
+const DELIA: &str = "a0-inbox-m2";
+const HANA: &str = "a0-inbox-m6";
+
+struct PointerDemo {
+    // Drop the app before removing its throwaway profile.
+    _app: Demo,
+    io: BufReader<TcpStream>,
+    scratch: Scratch,
+}
+
+impl PointerDemo {
+    fn start() -> Self {
+        let scratch = Scratch::new("pointer");
+        let (app, io) = start_demo_with_data(Some(&scratch.0), "1");
+        let mut test = Self { _app: app, io, scratch };
+        test.send("resize 1280 800");
+        test
+    }
+
+    fn send(&mut self, line: &str) {
+        let answer = command(&mut self.io, line);
+        assert!(answer.starts_with("ok") || answer.starts_with("tab "), "{line}: {answer}");
+    }
+
+    fn state(&mut self, line: &str) -> Value {
+        let answer = command(&mut self.io, line);
+        serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{line}: {e}: {answer}"))
+    }
+
+    fn has_row(&mut self, id: &str) -> bool {
+        self.state("list-rows").as_array().unwrap().iter().any(|row| row["id"] == id)
+    }
+
+    fn row_coordinates(&mut self, id: &str) -> (f64, f64, f64) {
+        let rows = self.state("list-rows");
+        let row = rows.as_array().unwrap().iter().find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} not visible: {rows}"));
+        (row["x"].as_f64().unwrap(), row["y"].as_f64().unwrap(), row["h"].as_f64().unwrap())
+    }
+
+    fn avatar(&mut self, id: &str) {
+        let (x, y, h) = self.row_coordinates(id);
+        assert!(h >= 40.0, "the regular list has avatars");
+        self.send(&format!("click {} {}", x + 36.0, y + 27.0));
+    }
+
+    fn repaint(&mut self) {
+        self.send(&format!("screenshot {}", self.scratch.0.join("frame.png").display()));
+    }
+}
+
+#[test]
+fn pr65_7_last_uncheck_preserves_the_explicitly_unread_message() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {DELIA}"));
+    test.send("tool unread");
+    assert_eq!(test.state("shell")["unread_selected"], true);
+    let unread = test.state("reader")["inbox_unread"].clone();
+
+    test.avatar(DIGEST);
+    test.avatar(BANK);
+    test.avatar(BANK);
+    test.avatar(DIGEST);
+
+    let shell = test.state("shell");
+    assert_eq!(shell["selected"], json!([DELIA]));
+    assert_eq!(shell["reader_id"], DELIA);
+    assert_eq!(shell["unread_selected"], true, "restoring the reader must preserve the unread reminder");
+    assert_eq!(test.state("reader")["inbox_unread"], unread);
+    assert!(shell["mark_pending"].is_null());
+}
+
+#[test]
+fn pr65_8_left_floating_delete_requires_a_painted_button() {
+    let mut test = PointerDemo::start();
+    for line in ["settings tab appearance", "settings set density 0", "settings close",
+        "settings tab message_list", "settings set hoverActionsMode 1", "settings set hoverActionsCorner 1", "settings close"] {
+        test.send(line);
+    }
+
+    let (x, y, h) = test.row_coordinates(DELIA);
+    assert!(h < 40.0);
+    let (x, y) = (x + 33.0, y + h / 2.0);
+    test.send("hover 680 100");
+    test.repaint();
+    test.send(&format!("click {x} {y}"));
+    assert!(test.has_row(DELIA), "the first press must not hit the newly revealed Delete button");
+
+    test.send(&format!("hover {x} {y}"));
+    test.repaint();
+    test.send(&format!("click {x} {y}"));
+    assert!(!test.has_row(DELIA), "the painted Delete button must still work");
+}
+
+#[test]
+fn pr65_9_replacing_the_folder_list_discards_the_saved_reader() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    test.avatar(DIGEST);
+    test.avatar(DELIA);
+    assert_eq!(test.state("shell")["reader"], "2 selected");
+    test.avatar(DELIA);
+    test.send("folder a0-archive");
+    test.send("folder a0-inbox");
+    assert!(test.state("shell")["reader_id"].is_null());
+
+    test.avatar(BANK);
+    test.avatar(BANK);
+    let shell = test.state("shell");
+    assert_eq!(shell["selected"], json!([]));
+    assert!(shell["reader_id"].is_null(), "a fresh check session cannot restore the previous Inbox visit");
+}
+
+#[test]
+fn pr65_10_one_check_restores_the_reader_and_keeps_the_bulk_target() {
+    let mut test = PointerDemo::start();
+    test.send(&format!("open {HANA}"));
+    test.avatar(DIGEST);
+    assert_eq!(test.state("shell")["reader_id"], HANA);
+    test.avatar(DELIA);
+    assert_eq!(test.state("shell")["reader"], "2 selected");
+    test.avatar(DELIA);
+
+    let shell = test.state("shell");
+    assert_eq!(shell["reader_id"], HANA);
+    assert_eq!(shell["selected"], json!([DIGEST]));
+    test.send("key e");
+    assert!(!test.has_row(DIGEST), "Archive must use the remaining check");
+    assert!(test.has_row(HANA), "the restored reader is not the bulk target");
 }

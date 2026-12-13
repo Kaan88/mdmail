@@ -507,6 +507,10 @@ fn search_step(text: &str, running: Option<&str>) -> SearchStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenMode { Activate, LayoutPreview, RestoreChecks }
 
+impl OpenMode {
+    fn selection_starts_read_and_receipt(self) -> bool { self == Self::Activate }
+}
+
 impl Shell {
     pub(crate) fn oauth_storage_warning(&mut self, cx: &mut Cx<'_, Msg>, key: &str, warning: &str) {
         if self.accounts.iter().any(|account| account.login.key == key) {
@@ -2135,7 +2139,7 @@ impl Shell {
         if self.mlist.checking() && self.mlist.selected_count() == 1 {
             if matches!(self.reader.shown, rp::Shown::Many(_)) {
                 if let Some(id) = self.retained_check_reader().map(str::to_owned) {
-                    self.open_message_in(cx, &id, false, false, OpenMode::RestoreChecks);
+                    self.open_selected_message(cx, &id, OpenMode::RestoreChecks);
                 } else { self.close_reader_for(cx, mode); }
             }
             return;
@@ -2148,12 +2152,14 @@ impl Shell {
         }
         match self.mlist.single().map(|m| m.id.clone()) {
             Some(id) if self.reader.guard.is_open(&id) => self.refresh_retained_header(),
-            Some(id) => {
-                let activate = mode == OpenMode::Activate;
-                self.open_message_in(cx, &id, activate, activate, mode);
-            }
+            Some(id) => self.open_selected_message(cx, &id, mode),
             None => self.close_reader_for(cx, mode),
         }
+    }
+
+    fn open_selected_message(&mut self, cx: &mut Cx<'_, Msg>, id: &str, mode: OpenMode) {
+        let automatic = mode.selection_starts_read_and_receipt();
+        self.open_message_in(cx, id, automatic, automatic, mode);
     }
 
     /// Opens message `id` in the reader: the list's copy for the header at once, the full
@@ -6472,6 +6478,41 @@ mod light_page_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pr65_7_check_restore_suppresses_automatic_receipts() {
+        use super::*;
+        let client = Arc::new(jmap::Client::fake("https://mx.example.test", "restore-reader", &[], |_| unreachable!()));
+        let message = json!({
+            "id": "restore-reader-receipt",
+            "keywords": {},
+            "from": [{"email": "sender@example.test"}],
+            "headers": [{"name": "Disposition-Notification-To", "value": "sender@example.test"}],
+        });
+        let prefs = Arc::new(json!({"readReceiptResponse": "always"}).as_object().unwrap().clone());
+        let id = message["id"].as_str().unwrap();
+        let followup = |mode: OpenMode| {
+            crate::reader::loaded(client.clone(), &message, id, &prefs, mode.selection_starts_read_and_receipt())
+        };
+        assert!(followup(OpenMode::Activate).auto_receipt.is_some(), "a normal open is eligible to send");
+        assert!(followup(OpenMode::RestoreChecks).auto_receipt.is_none(), "restoring the reader must not queue a receipt");
+    }
+
+    #[test]
+    fn pr65_9_saved_reader_expires_with_its_list_generation() {
+        use super::*;
+        let mut sh = Shell::new(true);
+        let first = mail::start_list(json!({"inMailbox": "inbox"}));
+        sh.mlist.replace(vec![mail::Mail { id: "retained".into(), ..Default::default() }]);
+        sh.checks_return = Some((first.generation, "retained".into()));
+        assert_eq!(sh.retained_check_reader(), Some("retained"));
+
+        let second = mail::start_list(json!({"inMailbox": "archive"}));
+        assert_ne!(second.generation, first.generation);
+        // A message may be in both scopes. Its presence does not make the old reader current.
+        assert!(sh.mlist.index_of("retained").is_some());
+        assert_eq!(sh.retained_check_reader(), None);
+    }
+
     #[test]
     fn a_dialog_that_opens_mid_drag_lets_go_of_the_list_and_tree_bars() {
         use super::*;

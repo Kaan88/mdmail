@@ -761,6 +761,12 @@ impl RowControls {
         if action == RowAction::CopyCode { return self.code_rect(r, m, row); }
         self.parts(r, m, true).into_iter().find(|(a, _)| *a == action).map(|(_, rect)| rect)
     }
+
+    pub fn action_menu_anchor(&self, r: Rect, m: &Metrics, row: &Mail, action: RowAction, width: f32) -> (f32, f32) {
+        let button = if action == RowAction::More { self.rect_of(r, m, row, action) }
+            else { self.more_rect(r, m) }.unwrap_or(r);
+        ((button.right() - width).max(r.x), button.bottom())
+    }
 }
 
 impl Look {
@@ -1076,6 +1082,54 @@ fn marks(p: &mut Painter, pal: &Palette, row: &Mail, mut mx: f32, y: f32, step: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compact_left_controls(more: bool) -> RowControls {
+        RowControls {
+            more,
+            floating: true,
+            corner: "top-left".into(),
+            actions: vec![RowAction::Delete, RowAction::Star, RowAction::Read, RowAction::Archive],
+        }
+    }
+
+    #[test]
+    fn pr65_8_idle_compact_sender_stays_outside_the_left_action_lane() {
+        let controls = compact_left_controls(false);
+        let metrics = Metrics::default();
+        let row = Rect::new(285.0, 193.0, 382.0, 26.0);
+        let geo = super::super::skeleton::row_geo(row, &metrics);
+        let sender_x = controls.compact_text_left(&geo, &metrics);
+        let parts = controls.parts(row, &metrics, true);
+        assert!(controls.parts(row, &metrics, false).is_empty());
+        assert!(parts.iter().any(|(action, _)| *action == RowAction::Delete));
+        assert!(parts.iter().all(|(_, button)| button.right() < sender_x), "left buttons must end before the resting sender starts");
+        assert_eq!(controls.hit(row, &metrics, &Mail::default(), true, sender_x + 12.0, row.cy()), None);
+    }
+
+    #[test]
+    fn pr65_11_persistent_more_keeps_its_idle_rectangle() {
+        let controls = compact_left_controls(true);
+        let metrics = Metrics::default();
+        let row = Rect::new(285.0, 193.0, 995.0, 26.0);
+        let message = Mail::default();
+        let idle = controls.more_rect(row, &metrics).unwrap();
+        let hovered = controls.rect_of(row, &metrics, &message, RowAction::More).unwrap();
+        assert_eq!(idle, hovered);
+        assert_eq!(controls.hit(row, &metrics, &message, true, idle.cx(), idle.cy()), Some(RowAction::More));
+    }
+
+    #[test]
+    fn pr65_11_left_overflow_menu_anchors_below_its_button() {
+        let controls = compact_left_controls(false);
+        let metrics = Metrics::default();
+        let row = Rect::new(285.0, 193.0, 382.0, 26.0);
+        let message = Mail::default();
+        assert!(controls.more_rect(row, &metrics).is_none(), "the overflow button only appears on hover");
+        let button = controls.rect_of(row, &metrics, &message, RowAction::More).unwrap();
+        let (x, y) = controls.action_menu_anchor(row, &metrics, &message, RowAction::More, 240.0);
+        assert_eq!(y, button.bottom());
+        assert!((x..x + 240.0).contains(&button.cx()), "the popup should open beneath the clicked button");
+    }
 
     fn rows(spec: &[(&str, usize)]) -> Vec<Mail> {
         let mut out = Vec::new();
