@@ -1751,6 +1751,43 @@ mod real_sync_tests {
     }
 
     #[test]
+    fn files_sync_reports_changed_all_mail_and_unified_settings() {
+        let _serial = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let world = World::new();
+        let folders = crate::shared_mail::ALL_FOLDERS;
+        let view = crate::shared_mail::ALL_VIEW;
+        let switches = [view, "enableUnifiedMailbox", "unifiedCrossAccount"];
+        let scope = world.client.account_scope();
+        let mut prefs = Settings::load();
+        prefs.prefs.remove("deviceSync.only.preferences");
+        prefs.prefs.remove("deviceSync.only.mail");
+        for key in switches { prefs.prefs.insert(key.into(), json!(false)); }
+        prefs.prefs.insert(folders.into(), json!({(&scope): ["inbox"]}));
+        prefs.save();
+        sync(&world.client, None, false).unwrap();
+
+        let mut document = world.document();
+        let record = |value| crate::device_sync::Record {
+            stamp: crate::device_sync::Stamp(i64::MAX / 2, "other-device".into()),
+            value: Some(value),
+        };
+        for key in switches {
+            document.items.get_mut(&format!("preferences/{key}")).unwrap()
+                .insert(String::new(), record(json!(true)));
+        }
+        let prefix = format!("mail/{folders}/");
+        let (_, accounts) = document.items.iter_mut().find(|(name, _)| name.starts_with(&prefix)).unwrap();
+        accounts.insert(world.client.account.clone(), record(json!(["archive"])));
+        world.set_document(&document);
+
+        let (_, changes) = sync(&world.client, None, false).unwrap();
+        for key in switches.into_iter().chain([folders]) {
+            assert!(changes.iter().any(|changed| changed == key), "{key}");
+        }
+        assert_eq!(Settings::load().prefs[folders][scope], json!(["archive"]));
+    }
+
+    #[test]
     fn sync_ignores_legacy_mcp_blocks_without_touching_the_profile_file_or_reuploading() {
         let _files = settings::TEST_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let world = World::new();

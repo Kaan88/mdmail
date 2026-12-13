@@ -257,27 +257,14 @@ planned, or delete it:
 Whole-release reviews by z.ai and GPT Sol of `v0.13.0...main`, checked against the code. The owner
 released 0.14.0 as is and chose to fix these later. Fix first:
 
-- **Switching sign-in method adds a second account (Medium, confirmed).** Saved logins match by
-  principal, kind and server (`src/login_store.rs:40`), and `save` ignores the repair id
-  (`:612-613`; `src/app.rs:140-168`). "Sign in again" on a password or app-password account with
-  password + authenticator code or browser SSO saves a new oauth row; the old row and its
-  login-scoped state stay, so the account is listed twice. #44 made this switch an ordinary path.
-  Rebind the selected login id after checking server and principal match.
 - **`settings rows` diagnostic prints secrets (Low).** Only `password` rows are masked
   (`src/ui/window/settings_view.rs:1907-1916`). The new app password or API key (`textarea`,
   `src/security.rs:540`), the two-step secret and otpauth link (`details`, `:598-601`) and the typed
   code (`:603`) print in clear. Only with `MDMAIL_AUTOMATION=1` on an `auto-<port>` profile. Mask by
   key, and extend `settings_rows_diagnostic_masks_every_password_row`.
-- **Changelog 0.14.0 wording.** It doesn't mention the Filters recent-mail preview, the AI approval
-  listing position and affected filters, or Password & sign-in's "How you sign in" and "Sign in
-  again…". Full permissions depend on the Stalwart client allowing
-  `urn:stalwart:oauth:scope:full`. "MCP server list is gone" means from device sync.
 - **Search can't find the own sign-in client (Low).** "Client ID", "Client secret" and "Your own
   sign-in client" have no catalog entry; "sign in again" maps to Masked addresses
   (`src/ui/settings_page/catalog.rs`, `src/security.rs:561-585`).
-- **All mail values arriving by sync don't refresh (Medium).** Only the local click handler refreshes
-  the sidebar and the open All mail view (`src/ui/window/all_mail_settings.rs:5-10`); the Files apply
-  arm and the Inbox callback don't (`src/ui/window.rs:5224-5241`).
 
 Rare or pre-existing, recorded only:
 

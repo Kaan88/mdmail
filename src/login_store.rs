@@ -37,7 +37,11 @@ impl LoginId {
     }
 
     pub fn descriptor_eq(&self, other: &Self) -> bool {
-        self.principal() == other.principal() && self.kind == other.kind && self.server == other.server
+        self.kind == other.kind && self.same_principal(other)
+    }
+
+    fn same_principal(&self, other: &Self) -> bool {
+        self.server == other.server && self.principal() == other.principal()
     }
 
     pub fn principal(&self) -> &str { if self.principal.is_empty() { &self.user } else { &self.principal } }
@@ -609,7 +613,10 @@ impl<'a> Store<'a> {
         let (marker, index) = self.committed()?;
         if !descriptor.verified_descriptor() { return Err(Error::Read); }
         let mut row = descriptor.clone();
-        row.key = index.rows.iter().find(|row| row.descriptor_eq(descriptor))
+        // The form supplies a key for a repair. Keep the selected login's UUID when
+        // authentication verifies the same server and principal, even with a different kind.
+        row.key = index.rows.iter().find(|row| row.key == descriptor.key && row.same_principal(descriptor))
+            .or_else(|| index.rows.iter().find(|row| row.descriptor_eq(descriptor)))
             .map_or_else(new_id, |row| row.key.clone());
         row.sign_again = false;
         let secret = Self::credential(entry);
@@ -761,6 +768,71 @@ mod tests {
 
     fn oauth(refresh: &str) -> Value {
         json!({"refresh":refresh,"endpoint":"https://mx.example.test/token","client":"fixture"})
+    }
+
+    #[test]
+    fn repairing_password_with_oauth_keeps_the_login_and_its_state() {
+        let dir = Temp::new();
+        let backend = Fake::default();
+        let store = Store::new(&backend, "fixture", &dir.0);
+        let user = "robin@example.test";
+        let old = store.save(&account(user, "https://mx.example.test", "password"),
+            &json!({"pass":"app-password","appPassword":true})).unwrap();
+        let scope = account_scope(&old.key, "account-1");
+        let prefs = crate::settings::Settings::with_prefs(
+            json!({(crate::shared_mail::ALL_FOLDERS): {(scope): ["archive"]}}).as_object().unwrap().clone());
+        let draft_path = dir.0.join("recovery").join("drafts.json");
+        let draft = crate::recovery::Entry::from_outgoing("draft-1", &old.key, "Draft", "", 0,
+            &crate::jmap::Outgoing::default());
+        crate::recovery::put_at(&draft_path, draft).unwrap();
+
+        let mut repair = account(user, "https://mx.example.test/.well-known/jmap", "oauth");
+        repair.key.clone_from(&old.key);
+        let new = store.save(&repair, &oauth("replacement")).unwrap();
+        let index = store.open().unwrap();
+        assert_eq!(index.rows, vec![new.clone()]);
+        assert_eq!(new.key, old.key);
+        assert_eq!(index.startup.as_deref(), Some(old.key.as_str()));
+        assert_eq!(new.kind, "oauth");
+        let entry = store.entry(&new).unwrap();
+        assert_eq!(entry["refresh"], "replacement");
+        assert!(entry.get("pass").is_none());
+        assert_eq!(crate::shared_mail::all_folder_ids(&prefs, &account_scope(&new.key, "account-1"), None),
+            Some(vec!["archive".into()]));
+        assert!(crate::recovery::read_at(&draft_path).iter().any(|draft| draft.account == new.key && draft.id == "draft-1"));
+    }
+
+    #[test]
+    fn a_repair_for_a_different_server_or_principal_keeps_the_original_login() {
+        for (server, principal) in [("https://mx.example.test", "someone-else"), ("https://other.example.test", "robin")] {
+            let dir = Temp::new();
+            let backend = Fake::default();
+            let store = Store::new(&backend, "fixture", &dir.0);
+            let user = "robin@example.test";
+            let mut saved = account(user, "https://mx.example.test", "password");
+            saved.principal = "robin".into();
+            let old = store.save(&saved, &json!({"pass":"original"})).unwrap();
+            let mut repair = account(user, server, "oauth");
+            repair.principal = principal.into();
+            repair.key.clone_from(&old.key);
+            let separate = store.save(&repair, &oauth("replacement")).unwrap();
+            assert_ne!(old.key, separate.key);
+            assert_eq!(store.open().unwrap().rows, vec![separate, old.clone()]);
+            assert_eq!(store.entry(&old).unwrap()["pass"], "original");
+        }
+    }
+
+    #[test]
+    fn repairing_with_the_same_kind_replaces_the_credential() {
+        let dir = Temp::new();
+        let backend = Fake::default();
+        let store = Store::new(&backend, "fixture", &dir.0);
+        let descriptor = account("robin@example.test", "https://mx.example.test", "oauth");
+        let old = store.save(&descriptor, &oauth("original")).unwrap();
+        let repaired = store.save(&old, &oauth("replacement")).unwrap();
+        assert_eq!(repaired, old);
+        assert_eq!(store.open().unwrap().rows, vec![repaired.clone()]);
+        assert_eq!(store.entry(&repaired).unwrap()["refresh"], "replacement");
     }
 
     #[test]
@@ -963,7 +1035,9 @@ mod tests {
             let row = store.save(&account("mail", "https://mx.test", "password"), &entry).unwrap();
             let before = store.raw(&store.target(&row.key)).unwrap();
             let locked = std::fs::OpenOptions::new().read(true).share_mode(3).open(&store.file).unwrap();
-            assert_eq!(store.save(&row, &json!({"pass":"new"})), Err(Error::Write));
+            let mut repair = row.clone();
+            repair.kind = "oauth".into();
+            assert_eq!(store.save(&repair, &oauth("replacement")), Err(Error::Write));
             assert_eq!(store.raw(&store.target(&row.key)).unwrap(), before);
             drop(locked);
             assert_eq!(store.read().unwrap().unwrap().rows, vec![row]);
