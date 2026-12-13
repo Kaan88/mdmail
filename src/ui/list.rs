@@ -632,6 +632,19 @@ pub struct RowControls {
     actions: Vec<RowAction>,
 }
 
+#[test]
+fn compact_hover_leaves_room_for_the_subject_and_offers_more() {
+    let controls = RowControls { more: false, floating: false, corner: "top-right".into(),
+        actions: vec![RowAction::Delete, RowAction::Star, RowAction::Read, RowAction::Archive] };
+    let row = Rect::new(0.0, 0.0, 382.0, 26.0);
+    let metrics = Metrics::default();
+    let parts = controls.parts(row, &metrics, true);
+    assert_eq!(parts.iter().map(|(a, _)| *a).collect::<Vec<_>>(), [RowAction::More, RowAction::Star, RowAction::Delete]);
+    let geo = super::skeleton::row_geo(row, &metrics);
+    let end = parts.last().unwrap().1.x - 4.0;
+    assert!(end - geo.text_x - compact_sender_width(geo.b.w) - 12.0 >= 120.0);
+}
+
 impl RowControls {
     pub fn load() -> Self {
         use crate::settings;
@@ -652,6 +665,15 @@ impl RowControls {
         let h = (b.h - 4.0).clamp(14.0, 26.0);
         let w = 26.0;
         let top = if geo.dense { b.cy() } else { geo.lines[0] };
+        if geo.dense && hot {
+            // Preserve room for the sender and subject. The full row menu holds overflow.
+            let slots = if b.w >= 320.0 { 3 } else if b.w >= 240.0 { 2 } else { 1 };
+            let more = self.more || self.actions.len() > slots;
+            return self.actions.iter().copied().take(slots - usize::from(more))
+                .chain(more.then_some(RowAction::More)).rev().enumerate()
+                .map(|(i, action)| (action, Rect::new(geo.right - w - i as f32 * (w + 2.0), top - h / 2.0, w, h)))
+                .collect();
+        }
         let mut right = geo.right;
         let mut parts = Vec::new();
         if self.more {
@@ -701,6 +723,8 @@ impl Look {
 
 fn col(c: crate::ui_types::Color) -> Rgb { [c.red(), c.green(), c.blue()] }
 
+fn compact_sender_width(row_width: f32) -> f32 { (row_width * 0.32).min(160.0) }
+
 /// A rounded avatar tile with the sender's letters, as the mockups draw it.
 pub fn draw_tile(p: &mut Painter, cols: &Colours, r: Rect, name: &str, letters: &str) {
     p.rbox(r, (r.w * 0.23).round(), cols.tile(name));
@@ -731,15 +755,17 @@ pub fn draw(p: &mut Painter, cols: &Colours, m: &Metrics, area: Rect, list: &mut
                 let st = RowState { selected, hot, pressed: hot && look.pressed, cursor, checks, check, ctx: ctx == Some(i), avatar_hot: look.avatar_hot == Some(i) };
                 let row = &list.rows[i];
                 let parts = controls.parts(r, m, hot || cursor || look.button_focus == Some(i));
-                let right = parts.iter().filter(|(action, _)| *action == RowAction::More || !controls.floating)
+                let dense = super::skeleton::row_geo(r, m).dense;
+                let replace_status = dense && !parts.is_empty() && (hot || cursor || look.button_focus == Some(i));
+                let right = parts.iter().filter(|(action, _)| dense || *action == RowAction::More || !controls.floating)
                     .map(|(_, rect)| rect.x - 4.0).fold(f32::INFINITY, f32::min);
                 let code = controls.code_rect(r, m, row);
                 super::kit::animate(p, super::kit::key(("list-row", row.list_key())), r, super::kit::Ix::of(hot, look.pressed), |p, h, pr| {
-                    draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, right, code, controls.more);
+                    draw_row(p, cols, m, r, row, RowState { hot: h, pressed: pr, ..st }, sender_look, right, code, controls.more, replace_status);
                 });
                 for (action, rect) in parts {
                     let blocked = hot && look.blocked_buttons.contains(&action);
-                    if !blocked && ((hot && look.button_hot == Some(action)) || (controls.floating && action != RowAction::More)) {
+                    if !blocked && ((hot && look.button_hot == Some(action)) || (!dense && controls.floating && action != RowAction::More)) {
                         p.rbox(rect, tk::RADIUS_SM, if hot && look.button_hot == Some(action) { pal.press } else { pal.popup });
                     }
                     if action == RowAction::More && look.button_focus == Some(i) { mdshared_ui::focus::draw_ring(p, &pal, rect, 4.0); }
@@ -825,7 +851,7 @@ fn draw_avatar_check(p: &mut Painter, cols: &Colours, av: Rect, name: &str, lett
 /// (13 relaxed), a 32 px avatar (40 relaxed) and three 19 px lines; below 40 px the one-line
 /// `.mrow.dense` (`.xdense` at 12 px): sender column, subject, preview, marks, time.
 fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, st: RowState, sender_look: &super::senders::Look,
-            line_one_right: f32, code: Option<Rect>, more: bool) {
+    line_one_right: f32, code: Option<Rect>, more: bool, replace_status: bool) {
     let pal = cols.pal;
     let geo = super::skeleton::row_geo(r, m);
     let (dense, b) = (geo.dense, geo.b);
@@ -862,12 +888,11 @@ fn draw_row(p: &mut Painter, cols: &Colours, m: &Metrics, r: Rect, row: &Mail, s
         let size = if r.h < 30.0 * m.text_scale.max(1.0) { m.text_small } else { m.text };
         let y = b.cy();
         let x = b.x + 14.0;
-        let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
-        // the kit's `.mrow.dense` is a flex row with a 12 px gap: the clip, the star and the time sit 12 apart
-        let mx = marks(p, &pal, row, right - tw - 12.0, y, 25.0);
-        // the sender column is 160 px (`.mrow.dense .from`) whatever the marks and the time take, so the
-        // subjects line up; the subject is what gives way (the kit's flex shrink)
-        let col_w = 160.0_f32.min((mx - x - 12.0).max(0.0));
+        let mx = if replace_status { right } else {
+            let tw = p.text_right(Face::Ui, m.text_small, right, y, &row.time, pal.muted);
+            marks(p, &pal, row, right - tw - 12.0, y, 25.0)
+        };
+        let col_w = compact_sender_width(b.w).min((mx - x - 12.0).max(0.0));
         p.text(strong, size, x, y, &sender, sender_c, col_w);
         let sx = x + col_w + 12.0;
         let room = (mx - sx).max(0.0);

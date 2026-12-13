@@ -281,6 +281,7 @@ pub struct Shell {
     shared: crate::Shared,
     tree: FolderTree,
     tree_scroll: f32,
+    strip_scroll: f32,
     /// The folder tree's scrollbar, and the strip it ran in when last drawn (none: no tree).
     tree_bar: kit::scroll::Scroll,
     tree_bar_at: Option<Rect>,
@@ -552,6 +553,7 @@ impl Shell {
             shared: Arc::new(std::sync::Mutex::new(None)),
             tree: FolderTree::new(),
             tree_scroll: 0.0,
+            strip_scroll: 0.0,
             tree_bar: kit::scroll::Scroll::new(TREE_BAR_TIMER),
             tree_bar_at: None,
             list_bar_at: None,
@@ -815,6 +817,9 @@ impl Shell {
         let before = self.focus.focused();
         self.responsive = responsive;
         self.compact_side_open = false;
+        if self.folded() && !was_folded {
+            self.reveal_strip_selection(self.frame(cx).side);
+        }
         self.hover = None;
         self.pressed = None;
         self.side.release();
@@ -1784,6 +1789,7 @@ impl Shell {
         if !from_favourite { self.tree.select_folder(id); }
         self.open = Some(id.to_string());
         if !from_favourite { self.reveal_selection(cx); }
+        if self.folded() { self.reveal_strip_selection(self.frame(cx).side); }
         if keep_search {
             let text = self.searching.clone().unwrap_or_default();
             let filter = crate::folder_search_filter(self.open.clone(), self.with_tab(Some(text.clone())));
@@ -2595,6 +2601,7 @@ impl Shell {
             self.side.toggle_collapse(Side::A);
             self.timers.arm(Timer::SaveLayout, cx.now());
         }
+        if self.folded() { self.reveal_strip_selection(self.frame(cx).side); }
         self.hover = None;
         cx.request_redraw_all();
     }
@@ -2660,8 +2667,7 @@ impl Shell {
                 if self.own_side_drawn() { return None; }
                 if s.compose.contains(x, y) { return Some(Target::Compose); }
                 if s.unfold.contains(x, y) { return Some(Target::Fold); }
-                return (0..self.tree.strip().len()).map(|i| (i, self.strip_rect(s.items, i)))
-                    .find(|(_, r)| r.contains(x, y) && r.bottom() <= s.items.bottom()).map(|(i, _)| Target::Strip(i));
+                return self.strip_at(s.items, x, y).map(Target::Strip);
             }
             let s = self.side_parts(f.side);
             if s.head.contains(x, y) { return Some(Target::Head); }
@@ -3439,7 +3445,7 @@ impl Shell {
 
     fn strip_key(&mut self, cx: &mut Cx<'_, Msg>, name: &KeyName) {
         let strip = self.tree.strip();
-        let at = self.tree.outline.selected().and_then(|s| strip.iter().position(|k| k == s));
+        let at = strip.iter().position(|key| self.tree.strip_selected(key));
         let to = match (name, at) {
             (KeyName::Down, Some(i)) => (i + 1).min(strip.len().saturating_sub(1)),
             (KeyName::Up, Some(i)) => i.saturating_sub(1),
@@ -4470,8 +4476,8 @@ impl Shell {
             Fid::Fold => Some(self.side_parts(f.side).fold),
             Fid::Tree if self.folded() => {
                 let s = layout::strip_parts(f.side, &self.m);
-                let i = self.tree.outline.selected().and_then(|k| self.tree.strip().iter().position(|x| x == k))?;
-                Some(self.strip_rect(s.items, i))
+                let i = self.tree.strip().iter().position(|key| self.tree.strip_selected(key))?;
+                rp::clip_to_view(self.strip_rect(s.items, i)?, s.items)
             }
             Fid::Tree => {
                 let area = self.side_parts(f.side).tree;
@@ -4572,8 +4578,45 @@ impl Shell {
     }
 
     /// Where the folded strip's button `i` is (its group breaks counted).
-    fn strip_rect(&self, items: Rect, i: usize) -> Rect {
-        layout::strip_item(items, &self.m, i, self.tree.strip_breaks(i))
+    fn strip_rect(&self, items: Rect, i: usize) -> Option<Rect> {
+        let entries = self.tree.strip_entries();
+        let (breaks, _) = entries.get(i)?;
+        Some(self.scrolled_strip_rect(items, i, *breaks, self.strip_scroll.min(self.strip_limit(items, &entries))))
+    }
+
+    fn scrolled_strip_rect(&self, items: Rect, i: usize, breaks: usize, scroll: f32) -> Rect {
+        let mut rect = layout::strip_item(items, &self.m, i, breaks);
+        rect.y -= scroll;
+        rect
+    }
+
+    fn strip_scroll_limit(&self, items: Rect) -> f32 {
+        self.strip_limit(items, &self.tree.strip_entries())
+    }
+
+    fn strip_limit(&self, items: Rect, entries: &[(usize, Key)]) -> f32 {
+        let Some((breaks, _)) = entries.last() else { return 0.0 };
+        (layout::strip_item(items, &self.m, entries.len() - 1, *breaks).bottom() - items.bottom()).max(0.0)
+    }
+
+    fn strip_at(&self, items: Rect, x: f32, y: f32) -> Option<usize> {
+        if !items.contains(x, y) { return None; }
+        let entries = self.tree.strip_entries();
+        let scroll = self.strip_scroll.min(self.strip_limit(items, &entries));
+        entries.iter().enumerate().position(|(i, (breaks, _))| self.scrolled_strip_rect(items, i, *breaks, scroll).contains(x, y))
+    }
+
+    fn scroll_strip(&mut self, dy: f32, items: Rect) {
+        let max = self.strip_scroll_limit(items);
+        self.strip_scroll = (self.strip_scroll.min(max) - dy).clamp(0.0, max);
+    }
+
+    fn reveal_strip_selection(&mut self, side: Rect) {
+        let items = layout::strip_parts(side, &self.m).items;
+        let Some(i) = self.tree.strip().iter().position(|key| self.tree.strip_selected(key)) else { return };
+        let Some(rect) = self.strip_rect(items, i) else { return };
+        let dy = if rect.y < items.y { items.y - rect.y } else { (items.bottom() - rect.bottom()).min(0.0) };
+        self.scroll_strip(dy, items);
     }
 
     fn avatar(&self, p: &mut Painter, r: Rect, name: &str) {
@@ -4782,16 +4825,18 @@ impl Shell {
         let m = self.m;
         let s = layout::strip_parts(f.side, &m);
         self.draw_compose(p, s.compose, true);
-        let strip = self.tree.strip();
+        let strip = self.tree.strip_entries();
+        let scroll = self.strip_scroll.min(self.strip_limit(s.items, &strip));
         let clip = p.clip(s.items);
-        for (i, k) in strip.iter().enumerate() {
-            let r = self.strip_rect(s.items, i);
+        for (i, (breaks, k)) in strip.iter().enumerate() {
+            let r = self.scrolled_strip_rect(s.items, i, *breaks, scroll);
             if r.y > s.items.bottom() { break; }
-            if i > 0 && self.tree.strip_breaks(i) > self.tree.strip_breaks(i - 1) {
+            if r.bottom() <= s.items.y { continue; }
+            if i > 0 && *breaks > strip[i - 1].0 {
                 // the group break: a 28 px line, 7 above the button (the kit's .hr, margin 6)
                 p.fill(Rect::new(s.items.cx() - 14.0, r.y - 7.0, 28.0, 1.0), pal.line);
             }
-            let selected = self.tree.outline.selected() == Some(k);
+            let selected = self.tree.strip_selected(k);
             self.button_fill(p, r, Target::Strip(i), selected);
             if self.tree.ctx() == Some(k) { ctxtarget::mark(p, &self.col.pal, r, 6.0); }
             // carried mail over it: the drop target lights up, as in the tree
@@ -5077,6 +5122,7 @@ pub(super) fn folder_icon(code: &str) -> &'static str {
         "\u{E7B3}" => icons::EYE,
         "\u{E8BD}" => icons::MESSAGE,
         "\u{E119}" => icons::MAIL,
+        "\u{E8C3}" => icons::UNREAD,
         _ => icons::FOLDER,
     }
 }
@@ -5630,7 +5676,7 @@ impl App for Shell {
                 // an event's edge in the calendar's time grid: a drag there resizes it
                 let ns = self.cal_on() && self.cal.page.as_ref().is_some_and(|p| p.resize_cursor(x, y));
                 // the reader header's clickable parts (and the star beside the sender): a hand
-                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Details | rp::Part::Star));
+                let hand = matches!(t, Some(Target::Part(p)) if matches!(p, rp::Part::Sender | rp::Part::ToMe | rp::Part::Details | rp::Part::CardDetails(_) | rp::Part::Star));
                 cx.set_cursor(if grip { Cursor::ResizeEw } else if ns { Cursor::ResizeNs } else if text { Cursor::Text } else if hand { Cursor::Hand } else { Cursor::Default });
             }
             Event::PointerLeave => {
@@ -5656,8 +5702,7 @@ impl App for Shell {
                     Some(Target::Title) => cx.drag_window(),
                     Some(Target::ListRow(r)) => {
                         self.focus.focus(Fid::List);
-                        // a drag may start here; on a row of a selection of several the click
-                        // waits for the release (a drag takes the whole selection)
+                        // A plain click waits for release so a possible drag never opens mail.
                         let row = self.mlist.row_rect(self.list_body(&f), r).unwrap_or_default();
                         if clicks == 1 && self.drag_press(x, y, r, cx.mods(), row) {
                         } else {
@@ -5784,6 +5829,13 @@ impl App for Shell {
                     }
                 } else if self.reader_shown() && f.reader.contains(px, py) {
                     if self.reader.wheel(dx, dy) { cx.request_redraw(f.reader); }
+                } else if self.has_folders() && self.folded() && !self.own_side_drawn() {
+                    let strip = layout::strip_parts(f.side, &self.m).items;
+                    if strip.contains(px, py) {
+                        self.scroll_strip(dy, strip);
+                        self.hover = self.target(cx, px, py);
+                        cx.request_redraw(f.side);
+                    }
                 } else if self.has_folders() && !self.folded() && tree.contains(px, py) {
                     self.scroll_tree(dy, tree.h);
                     self.hover = self.target(cx, px, py);

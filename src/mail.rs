@@ -313,10 +313,11 @@ fn folder_rows_hiding(hide_unsubscribed: bool) -> Vec<Folder> {
             });
         }
         if crate::unified::enabled() {
+            let starred = if crate::unified::cross_account() { "Starred across accounts" } else { "Starred (combined)" };
             for (id, key, name, icon) in [
-                (crate::unified::UNREAD_FOLDER, crate::unified::UNREAD_PREF, "Unread", "\u{E715}"),
-                (crate::unified::STARRED_FOLDER, crate::unified::STARRED_PREF, "Starred", "\u{E735}"),
-                (crate::shared_mail::ALL_MAIL, crate::shared_mail::ALL_VIEW, "All mail", "\u{E715}"),
+                (crate::unified::UNREAD_FOLDER, crate::unified::UNREAD_PREF, "Unread", "\u{E8C3}"),
+                (crate::unified::STARRED_FOLDER, crate::unified::STARRED_PREF, starred, "\u{E734}"),
+                (crate::shared_mail::ALL_MAIL, crate::shared_mail::ALL_VIEW, "All mail", "\u{E119}"),
             ] {
                 if prefs.bool(key, false) {
                     out.push(Folder { id: id.into(), name: name.into(), icon: icon.into(), ..Folder::default() });

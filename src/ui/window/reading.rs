@@ -1210,14 +1210,16 @@ impl Shell {
             if let Some(verdict) = verdict.filter(|v| *v != "clean" && !self.rx.closed.contains("spam")) {
                 let junk = self.acting_role(std::slice::from_ref(id)) == "junk";
                 let (a, l) = if junk { ("notspam", "Not spam") } else { ("spam", "Report spam") };
-                let (severity, title) = if verdict == "spam" {
-                    (Severity::Error, "Spam verdict: this message is likely spam")
-                } else { (Severity::Warning, "Spam verdict: this message looks suspicious") };
+                let (severity, title, message) = if verdict == "spam" {
+                    (Severity::Error, "Likely spam", "The mail server flagged this message as likely spam.")
+                } else {
+                    (Severity::Warning, "Suspicious message", "The mail server flagged this message as suspicious.")
+                };
                 v.push(BannerView {
                     key: "spam".into(),
                     severity,
                     title: title.into(),
-                    message: String::new(),
+                    message: message.into(),
                     actions: vec![(a.into(), l.into(), true)],
                     closable: true,
                 });
@@ -2742,6 +2744,7 @@ impl Shell {
             Part::Sender => self.sender_menu(cx),
             // The recipient line and the visible link toggle the same details.
             Part::ToMe | Part::Details => self.reader.toggle_recipients(),
+            Part::CardDetails(key) => self.reader.toggle_card_details(key),
             // each card's buttons answer that message; the reply bar answers the newest
             Part::CardReply(i) => self.card_answer(cx, Kind::Reply, i as usize),
             Part::QuickReply => self.quick_reply(cx),

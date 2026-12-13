@@ -25,6 +25,12 @@ use crate::ui::press::Pressed;
 use mdshared_ui::dnd::{self, Drag, Release, Step};
 use mdshared_ui::gfx::Gfx;
 use mdshared_ui::rename::{self, Outcome, Place, Rename, Select};
+use std::time::{Duration, Instant};
+
+const MAIL_DRAG_EXPAND: &str = "mdmail.mail-drag.expand";
+const MAIL_DRAG_SCROLL: &str = "mdmail.mail-drag.scroll";
+const MAIL_DRAG_DWELL: Duration = Duration::from_millis(550);
+const MAIL_DRAG_TICK: Duration = Duration::from_millis(30);
 
 /// A choice of a sidebar menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -180,9 +186,10 @@ pub struct FolderUi {
     gfx: Gfx,
     /// The mail being dragged (list ids) and the sidebar row under it.
     pub drag: Drag<Vec<String>, MailDrop>,
-    /// A press on a row of a selection of several: the click it is, held until the release
-    /// (a drag takes the whole selection).
-    deferred: Option<usize>,
+    /// Row identity stays stable if the list reloads between press and release.
+    deferred: Option<(String, bool)>,
+    expand_at: Option<(Key, Instant)>,
+    drag_scroll_armed: bool,
     /// The id of the next folder the demo makes.
     demo_next: u32,
     pub transfer: Option<super::mail_transfer::Job>,
@@ -1344,8 +1351,12 @@ impl Shell {
         self.folder_drag_event(cx, event) || self.drag_event(cx, event)
     }
 
-    /// The rename field's timer (edge scroll, its menu). True: it was its.
+    /// The sidebar drag and rename timers.
     pub(super) fn folder_ui_timer(&mut self, cx: &mut Cx<'_, Msg>, name: &str) -> bool {
+        if matches!(name, MAIL_DRAG_EXPAND | MAIL_DRAG_SCROLL) {
+            self.mail_drag_tick(cx, name);
+            return true;
+        }
         let Some(place) = self.rename_place(cx) else { return false };
         let Some((_, field)) = self.fm.rename.as_mut() else { return false };
         let out = field.timer_fired(cx, &mut self.fm.gfx, place, name);
@@ -1481,41 +1492,113 @@ impl Shell {
         p.rbox(Rect::new(x, y, (row.right() - x - 8.0).max(2.0), 2.0), tk::RADIUS_HAIR, self.col.pal.accent);
     }
 
-    /// A plain press on list row `r`: a drag may start from it. True when the click waits for
-    /// the release (the row is one of a selection of several, which a drag takes whole).
+    /// A plain press on a list row can become a drag or a click on release.
     pub(super) fn drag_press(&mut self, x: f32, y: f32, r: usize, mods: Mods, row: Rect) -> bool {
         self.fm.deferred = None;
         if mods.ctrl || mods.shift || self.composer.is_some() { return false; }
         let many = self.mlist.selected_count() > 1 && self.mlist.sel.contains(r) && !self.mlist.tick_armed(r);
-        let ids: Vec<String> = if many { self.targets(true) } else { self.mlist.rows.get(r).map(|m| vec![m.id.clone()]).unwrap_or_default() };
+        let Some(id) = self.mlist.rows.get(r).map(|m| m.id.clone()) else { return false };
+        let ids = if many { self.targets(true) } else { vec![id.clone()] };
         if ids.is_empty() { return false; }
         self.fm.drag.press(x, y, ids, row);
-        if many { self.fm.deferred = Some(r); }
-        many
+        self.fm.deferred = Some((id, many));
+        true
     }
 
-    /// The sidebar row under the pointer as a drop target.
-    fn drop_target_at(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<MailDrop> {
-        if !self.has_folders() || self.view != RailItem::Mail { return None; }
+    fn mail_drag_area(&self, cx: &Cx<'_, Msg>) -> Option<Rect> {
+        if !self.has_folders() || self.view != RailItem::Mail || self.composer.is_some() { return None; }
         let side = self.frame(cx).side;
-        let key = if self.folded() {
-            // the folded strip: its buttons are the same folders and tags
-            let s = layout::strip_parts(side, &self.m);
-            let strip = self.tree.strip();
-            let i = (0..strip.len()).find(|i| { let r = self.strip_rect(s.items, *i); r.contains(x, y) && r.bottom() <= s.items.bottom() })?;
-            strip.get(i)?.clone()
+        Some(if self.folded() { layout::strip_parts(side, &self.m).items } else { self.side_parts(side).tree })
+    }
+
+    fn mail_drag_key(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> Option<Key> {
+        let area = self.mail_drag_area(cx)?;
+        if self.folded() {
+            self.tree.strip().get(self.strip_at(area, x, y)?).cloned()
         } else {
-            let area = self.side_parts(side).tree;
-            if !area.contains(x, y) { return None; }
             let i = self.tree.outline.row_at(area, self.m.row_pitch, self.tree_scroll, x, y)?;
-            self.tree.outline.visible().get(i)?.id.clone()
-        };
+            self.tree.outline.visible().get(i).map(|r| r.id.clone())
+        }
+    }
+
+    fn drop_target_for(&self, key: &Key) -> Option<MailDrop> {
         let open = self.open.clone().unwrap_or_default();
-        match &key {
+        match key {
             Key::Folder(f) | Key::Favourite(f) => mdnd::mail_drop_target(Some(f), None, &open, |f| f == PENDING || crate::shared_mail::is_shared(f) || mail::is_virtual_folder(f)),
             Key::Tag(t) => mdnd::mail_drop_target(None, Some(t), &open, |_| false),
             Key::Section(_) | Key::TagGroup(_) => None,
         }
+    }
+
+    fn clear_mail_drag_timers(&mut self, cx: &mut Cx<'_, Msg>) {
+        self.fm.expand_at = None;
+        self.fm.drag_scroll_armed = false;
+        cx.cancel_timer(MAIL_DRAG_EXPAND);
+        cx.cancel_timer(MAIL_DRAG_SCROLL);
+    }
+
+    fn update_mail_drag_target(&mut self, cx: &mut Cx<'_, Msg>, x: f32, y: f32) {
+        let key = self.mail_drag_key(cx, x, y);
+        self.fm.drag.set_target(key.as_ref().and_then(|k| self.drop_target_for(k)));
+        let parent = key.filter(|k| !self.folded() && matches!(k, Key::Folder(_) | Key::Tag(_) | Key::Section(_) | Key::TagGroup(_))
+            && self.tree.outline.has_children(k) && !self.tree.outline.is_expanded(k));
+        if self.fm.expand_at.as_ref().map(|(k, _)| k) != parent.as_ref() {
+            cx.cancel_timer(MAIL_DRAG_EXPAND);
+            self.fm.expand_at = parent.map(|k| (k, cx.now() + MAIL_DRAG_DWELL));
+            if let Some((_, due)) = self.fm.expand_at { cx.timer_at(MAIL_DRAG_EXPAND, due); }
+        }
+        if self.mail_drag_scroll_step(cx, x, y) != 0.0 {
+            if !self.fm.drag_scroll_armed {
+                self.fm.drag_scroll_armed = true;
+                cx.timer_at(MAIL_DRAG_SCROLL, cx.now() + MAIL_DRAG_TICK);
+            }
+        } else {
+            self.fm.drag_scroll_armed = false;
+            cx.cancel_timer(MAIL_DRAG_SCROLL);
+        }
+    }
+
+    fn mail_drag_scroll_step(&self, cx: &Cx<'_, Msg>, x: f32, y: f32) -> f32 {
+        let Some(area) = self.mail_drag_area(cx).filter(|r| r.contains(x, y)) else { return 0.0 };
+        let (max, offset) = if self.folded() {
+            let max = self.strip_scroll_limit(area);
+            (max, self.strip_scroll.min(max))
+        } else {
+            ((self.tree.outline.visible().len() as f32 * self.m.row_pitch - area.h).max(0.0), self.tree_scroll)
+        };
+        let edge = 28.0_f32.min(area.h / 2.0);
+        if y < area.y + edge && offset > 0.0 {
+            4.0 + (area.y + edge - y) * 0.4
+        } else if y > area.bottom() - edge && offset < max {
+            -4.0 - (y - (area.bottom() - edge)) * 0.4
+        } else { 0.0 }
+    }
+
+    fn scroll_mail_drag_area(&mut self, area: Rect, dy: f32) {
+        if self.folded() { self.scroll_strip(dy, area); }
+        else { self.scroll_tree(dy, area.h); }
+    }
+
+    fn mail_drag_tick(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
+        let Some((x, y)) = self.fm.drag.pointer().filter(|_| self.fm.drag.is_dragging()) else { return };
+        if name == MAIL_DRAG_EXPAND {
+            let Some((parent, due)) = self.fm.expand_at.take() else { return };
+            if cx.now() < due {
+                cx.timer_at(MAIL_DRAG_EXPAND, due);
+                self.fm.expand_at = Some((parent, due));
+                return;
+            }
+            if !self.folded() && self.mail_drag_key(cx, x, y).as_ref() == Some(&parent) {
+                self.tree.outline.expand(&parent);
+            }
+        } else {
+            if !std::mem::take(&mut self.fm.drag_scroll_armed) { return; }
+            if let Some(area) = self.mail_drag_area(cx) {
+                self.scroll_mail_drag_area(area, self.mail_drag_scroll_step(cx, x, y));
+            }
+        }
+        self.update_mail_drag_target(cx, x, y);
+        cx.request_redraw_all();
     }
 
     /// A drag's events: moves while held, the release, Escape and a lost press. True: taken.
@@ -1528,10 +1611,10 @@ impl Shell {
                 if step == Step::Started {
                     self.pressed = None;
                     self.rx.pressed_row = None;
+                    self.tip_hide();
                     self.rx.last = format!("drag {}", self.fm.drag.source().map(|s| s.len()).unwrap_or(0));
                 }
-                let t = self.drop_target_at(cx, *x, *y);
-                self.fm.drag.set_target(t);
+                self.update_mail_drag_target(cx, *x, *y);
                 // the rows under the pointer do not light up as hovered while mail is carried
                 let old = self.hover.take();
                 self.redraw_targets(cx, old, None);
@@ -1539,26 +1622,64 @@ impl Shell {
                 cx.request_redraw_all();
                 true
             }
-            Event::Release { .. } => {
-                let was = self.fm.drag.is_dragging();
+            Event::Wheel { dy, .. } if self.fm.drag.is_dragging() => {
+                let Some((x, y)) = self.fm.drag.pointer() else { return true };
+                if let Some(area) = self.mail_drag_area(cx).filter(|r| r.contains(x, y)) {
+                    self.scroll_mail_drag_area(area, *dy);
+                    self.update_mail_drag_target(cx, x, y);
+                    cx.request_redraw_all();
+                }
+                true
+            }
+            Event::PointerLeave if self.fm.drag.is_dragging() => {
+                self.clear_mail_drag_timers(cx);
+                self.fm.drag.set_target(None);
+                cx.request_redraw_all();
+                true
+            }
+            Event::Release { x, y, button: Button::Left } => {
+                self.clear_mail_drag_timers(cx);
+                if self.fm.drag.is_dragging() {
+                    let target = self.mail_drag_key(cx, *x, *y).as_ref().and_then(|k| self.drop_target_for(k));
+                    self.fm.drag.set_target(target);
+                }
+                let deferred = self.fm.deferred.take();
                 match self.fm.drag.release() {
                     Release::Click(_) => {
-                        if let Some(r) = self.fm.deferred.take() { self.mlist.click(r, Mods::default()); self.activate_list_selection(cx); }
+                        if let (Some((id, many)), Some(Target::ListRow(r) | Target::RowControl(r, _))) =
+                            (deferred, self.target(cx, *x, *y))
+                        {
+                            if self.mlist.rows.get(r).is_some_and(|row| row.id == id) {
+                                self.mlist.click(r, Mods::default());
+                                if !many && self.responsive.single && !self.pane_off && !self.mlist.checking() && self.mlist.single().is_some() {
+                                    self.open_full(cx);
+                                } else {
+                                    self.activate_list_selection(cx);
+                                }
+                            }
+                        }
                     }
-                    Release::Drop { source, target } => { self.fm.deferred = None; self.drop_mail(cx, source, target); }
-                    Release::Cancel(_) | Release::Nothing => { self.fm.deferred = None; }
+                    Release::Drop { source, target } => self.drop_mail(cx, source, target),
+                    Release::Cancel(_) | Release::Nothing => {}
                 }
                 cx.request_redraw_all();
-                was
+                true
             }
-            Event::Key(k) if k.name == Some(KeyName::Escape) && self.fm.drag.is_dragging() => {
+            Event::Key(k) if k.name == Some(KeyName::Escape) => {
+                self.clear_mail_drag_timers(cx);
                 self.fm.drag.cancel();
                 self.fm.deferred = None;
                 self.rx.last = "drag cancelled".into();
                 cx.request_redraw_all();
                 true
             }
-            Event::PressLost { .. } => { self.fm.drag.cancel(); self.fm.deferred = None; cx.request_redraw_all(); false }
+            Event::PressLost { .. } | Event::Focus(false) => {
+                self.clear_mail_drag_timers(cx);
+                self.fm.drag.cancel();
+                self.fm.deferred = None;
+                cx.request_redraw_all();
+                false
+            }
             _ => false,
         }
     }
